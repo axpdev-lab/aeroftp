@@ -369,7 +369,8 @@
             "fieldExpectsEmail": "Acest câmp necesită adresa de e-mail a contului dumneavoastră",
             "fieldNotEmail": "Folosiți aici numele de utilizator, nu adresa de e-mail",
             "fieldAwsAccessKeyId": "Un access key ID AWS începe cu AKIA sau ASIA și are 20 de caractere",
-            "fieldR2AccountId": "ID-ul contului Cloudflare are 32 de caractere hexazecimale"
+            "fieldR2AccountId": "ID-ul contului Cloudflare are 32 de caractere hexazecimale",
+            "launchFolderUnavailable": "Folderul linkului {folder} nu a putut fi deschis, așa că se afișează {shown}."
         },
         "connectUrl": {
             "title": "Conectare la URL",
@@ -6763,6 +6764,16 @@
             "signInNeedsProfileTitle": "{provider} necesită autentificarea salvată",
             "signInNeedsProfile": "{provider} se autentifică prin propria autorizare în browser, pe care un link nu o poate transporta. Adăugați și autorizați contul în Serverele mele, apoi deschideți {scheme}://<nume profil>/folder/.",
             "signInNameTheProfile": "Sunt salvate mai multe conturi {provider}. Indicați-l pe cel de deschis: {scheme}://<nume profil>/folder/."
+        },
+        "urlHandlers": {
+            "title": "Linkuri de protocol",
+            "confirm": "O altă aplicație dorește să deschidă acest link",
+            "insecure": "Această conexiune poate fi necriptată",
+            "enabled": "Acceptă linkuri",
+            "saved": "Folosește acreditările salvate",
+            "makeDefault": "Setează ca implicit",
+            "enableFirst": "Activați mai întâi „Acceptă linkuri” pentru a seta AeroFTP ca implicit",
+            "regionConflict": "Gazda se află în regiunea {hostRegion}, dar linkul solicită regiunea {region}"
         }
     }
 }

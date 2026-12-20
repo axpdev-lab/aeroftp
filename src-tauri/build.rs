@@ -175,6 +175,7 @@ const DEPENDENCY_CATEGORIES: &[(&str, &[&str])] = &[
             "hound",
             "libc",
             "posix-acl",
+            "rustix", // Rename without replace for the aerorsync tree download.
             "webkit2gtk",
             "whisper-rs",
             "windows",
@@ -314,8 +315,18 @@ fn main() {
     // `tauri_codegen::context_codegen` produces it in both cases, from the same
     // tauri.conf.json, with the `dev` flag read from the `tauri` crate's
     // `custom-protocol` feature.
+    //
+    // The Windows manifest replaces Tauri's default with one that adds the
+    // PerMonitorV2 DPI declaration; the reason, and why it reaches the CLI
+    // binaries too, is in windows/app.manifest.
+    println!("cargo:rerun-if-changed=windows/app.manifest");
     tauri_build::try_build(
-        tauri_build::Attributes::new().codegen(tauri_build::CodegenContext::new()),
+        tauri_build::Attributes::new()
+            .codegen(tauri_build::CodegenContext::new())
+            .windows_attributes(
+                tauri_build::WindowsAttributes::new()
+                    .app_manifest(include_str!("windows/app.manifest")),
+            ),
     )
     .unwrap_or_else(|error| panic!("build.rs: tauri-build failed: {error:#}"));
 }

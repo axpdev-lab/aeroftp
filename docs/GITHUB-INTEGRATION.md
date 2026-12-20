@@ -286,11 +286,17 @@ Unless explicitly stated otherwise, the points below describe the desktop applic
 
 - Does not request email or profile scopes
 - does not read user data outside repositories explicitly granted by the user
-- does not clone repositories or access local Git credentials
+- does not clone repositories; it reads a local Git checkout only for the Push First check described below, and that push runs with your own Git SSH and credential setup, never with AeroFTP's GitHub token
 - does not require or expose raw GitHub tokens to AI agents using AeroFTP profiles
 - does not send GitHub credentials to frontend JavaScript after authentication is complete
 
 For clarity: the official website's issue-reporting page is a separate OAuth flow and is not the same permission surface as the desktop repository integration described above.
+
+### Pushing Local Commits First
+
+When you upload into a repository from a local folder that is a Git checkout of the connected repository, and that checkout has commits the connected branch does not have, AeroFTP warns before the upload (Continue or Cancel). It offers Push First only when the push is bound to the connected repository, branch and commit. Push First runs `git push` in that checkout with your global Git identity, SSH and credential settings.
+
+Since v4.2.9 this push, like the AeroAgent Git tools, runs no code from the repository's own configuration: hooks, filters, fsmonitor, external diff and textconv helpers, lazy promisor fetches and alias or protocol overrides are disabled, and a checkout whose local or included configuration sets something that could run a command or redirect the push (for example `core.sshCommand`, a credential helper, `url.*` rewrites, proxy settings or config-based hooks) is refused. The push target is resolved as Git resolves it, checked against the connected repository, and pinned for the push, so a configuration edit made after the check cannot redirect it; anything that does not resolve cleanly is refused. A failed push reports one of a fixed set of messages (the branch changed since the check, the branch has commits that are not local, GitHub refused the update, authentication failed, GitHub could not be reached, or a hint to run `git push` in a terminal) and never repeats Git's raw output.
 
 ### Credential Handling
 

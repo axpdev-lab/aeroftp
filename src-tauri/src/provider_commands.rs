@@ -99,6 +99,19 @@ pub(crate) fn compare_target_refusal() -> String {
     )
 }
 
+/// The Jianguoyun folder binding a compare reads its history against. An
+/// unknown binding (a profile moved during the connect) refuses under the
+/// same scan-completeness contract as [`compare_target_refusal`], so the GUI
+/// fails closed with a blocking refusal instead of falling back to flat
+/// panel rows over a scan of another folder.
+pub(crate) fn dav_folder_for_compare(
+    dav_folder: &crate::cloud_provider_factory::GuiDavFolder,
+) -> Result<Option<&crate::sync::DavFolderTarget>, String> {
+    dav_folder
+        .current()
+        .map_err(|reason| format!("{}: {}", crate::SCAN_INCOMPLETE_MARKER, reason))
+}
+
 /// [`ProviderState::gui_target_identity`] with no connection: both roots
 /// of the pair are local folders.
 pub(crate) const LOCAL_PAIR_TARGET_IDENTITY: &str = "target-v1:local-pair";
@@ -108,6 +121,66 @@ pub(crate) const LOCAL_PAIR_TARGET_IDENTITY: &str = "target-v1:local-pair";
 enum GuiOwnerSource {
     Provider,
     LegacyFtp,
+}
+
+/// Test-only rendezvous inside an install's saved-folder read (CR13 #7): the
+/// install marks it reached and blocks until the test releases it, so a test
+/// can cancel the connect while it is inside the read. Absent from release.
+#[cfg(test)]
+pub(crate) struct DavReadBarrier {
+    /// (reached, released)
+    gate: std::sync::Mutex<(bool, bool)>,
+    changed: std::sync::Condvar,
+}
+
+#[cfg(test)]
+impl DavReadBarrier {
+    fn new() -> Self {
+        Self {
+            gate: std::sync::Mutex::new((false, false)),
+            changed: std::sync::Condvar::new(),
+        }
+    }
+
+    /// Called inside the read: marks it reached, then blocks until released.
+    /// Bounded, so a broken test cannot hang the suite.
+    fn pass(&self) {
+        let mut gate = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+        gate.0 = true;
+        self.changed.notify_all();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !gate.1 {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return;
+            }
+            gate = self
+                .changed
+                .wait_timeout(gate, left)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+    }
+
+    fn has_reached(&self) -> bool {
+        self.gate.lock().unwrap_or_else(|e| e.into_inner()).0
+    }
+
+    /// Wait (async, bounded) until an install is inside the read.
+    async fn reached(&self) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !self.has_reached() {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("the install never reached the saved-folder read");
+    }
+
+    fn release(&self) {
+        self.gate.lock().unwrap_or_else(|e| e.into_inner()).1 = true;
+        self.changed.notify_all();
+    }
 }
 
 pub struct ProviderState {
@@ -157,6 +230,11 @@ pub struct ProviderState {
     transfer_owner_gate: RwLock<()>,
     /// Saved profile occupying the provider slot; changed only under its mutex.
     connected_profile_id: std::sync::Mutex<Option<String>>,
+    /// The Jianguoyun folder binding of the connection in the slot, captured
+    /// when it was installed and published with `connected_profile_id`
+    /// (review on #1712). A GUI history read or save uses this, never a
+    /// rereading of the saved profile.
+    gui_dav_folder: std::sync::Mutex<crate::cloud_provider_factory::GuiDavFolder>,
     /// Current provider configuration
     pub config: Arc<Mutex<Option<ProviderConfig>>>,
     /// Cancel flag for aborting folder transfers
@@ -197,6 +275,10 @@ pub struct ProviderState {
     /// connection is exposed (plaintext outside the scope, ciphertext while
     /// locked).
     pub overlay_wrapped: Arc<AtomicBool>,
+    /// Test-only barrier the next install's saved-folder read stops at (taken
+    /// by that install, so it is per install).
+    #[cfg(test)]
+    dav_read_barrier: std::sync::Mutex<Option<Arc<DavReadBarrier>>>,
 }
 
 impl ProviderState {
@@ -219,6 +301,9 @@ impl ProviderState {
             lost_folder: std::sync::Mutex::new(None),
             transfer_owner_gate: RwLock::new(()),
             connected_profile_id: std::sync::Mutex::new(None),
+            gui_dav_folder: std::sync::Mutex::new(
+                crate::cloud_provider_factory::GuiDavFolder::Unknown,
+            ),
             config: Arc::new(Mutex::new(None)),
             cancel_flag: Arc::new(AtomicBool::new(false)),
             batch_stop_flag: Arc::new(AtomicBool::new(false)),
@@ -228,6 +313,8 @@ impl ProviderState {
             in_flight_notify: Arc::new(Notify::new()),
             active_crypt_overlay: Arc::new(AtomicBool::new(false)),
             overlay_wrapped: Arc::new(AtomicBool::new(false)),
+            #[cfg(test)]
+            dav_read_barrier: std::sync::Mutex::new(None),
         }
     }
 
@@ -237,6 +324,70 @@ impl ProviderState {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    /// The Jianguoyun folder binding of the GUI connection a sync history
+    /// belongs to: the provider slot's, captured at install; none for the
+    /// legacy FTP session and a pair of two local folders. The caller holds
+    /// the GUI target pin, or reads it within [`Self::gui_history_snapshot`].
+    pub(crate) fn gui_dav_folder(
+        &self,
+        is_provider: bool,
+    ) -> crate::cloud_provider_factory::GuiDavFolder {
+        if !is_provider {
+            return crate::cloud_provider_factory::GuiDavFolder::Unbound;
+        }
+        self.gui_dav_folder
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// The folder binding a GUI index load or save (`load_sync_index_cmd`,
+    /// `save_sync_index_cmd`) uses: the connection's for a run with a GUI
+    /// target, none for a pair of two local folders. Read under the caller's
+    /// index-owner pin, which no install crosses.
+    pub(crate) fn gui_index_dav_folder(
+        &self,
+        expected_gui_target: Option<u64>,
+        is_provider: bool,
+    ) -> crate::cloud_provider_factory::GuiDavFolder {
+        match expected_gui_target {
+            Some(_) => self.gui_dav_folder(is_provider),
+            None => crate::cloud_provider_factory::GuiDavFolder::Unbound,
+        }
+    }
+
+    /// Arm the barrier the next install's saved-folder read stops at.
+    #[cfg(test)]
+    fn arm_dav_read_barrier(&self) -> Arc<DavReadBarrier> {
+        let barrier = Arc::new(DavReadBarrier::new());
+        *self
+            .dav_read_barrier
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(barrier.clone());
+        barrier
+    }
+
+    /// Called inside the install's saved-folder read: stops at the armed
+    /// barrier, which this install takes (an unarmed state passes at once).
+    #[cfg(test)]
+    fn pass_dav_read_barrier(&self) {
+        let barrier = self
+            .dav_read_barrier
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(barrier) = barrier {
+            barrier.pass();
+        }
+    }
+
+    fn set_gui_dav_folder(&self, binding: crate::cloud_provider_factory::GuiDavFolder) {
+        *self
+            .gui_dav_folder
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = binding;
     }
 
     /// Bind an optional restored-transfer generation before any remote I/O.
@@ -687,6 +838,24 @@ impl ProviderState {
         Ok((identity, epoch))
     }
 
+    /// [`Self::gui_target_snapshot`] with the folder binding of the same
+    /// connection ([`Self::gui_dav_folder`]): an install publishes both under
+    /// the provider lock after it advanced the epoch, so a binding read
+    /// between two equal epoch reads is the one of the identity returned.
+    pub(crate) async fn gui_history_snapshot(
+        &self,
+        is_provider: bool,
+    ) -> Result<(String, u64, crate::cloud_provider_factory::GuiDavFolder), String> {
+        self.observe_target_poison();
+        let epoch = self.gui_target_epoch.load(Ordering::SeqCst);
+        let identity = self.gui_target_identity(is_provider).await?;
+        let binding = self.gui_dav_folder(is_provider);
+        if self.gui_target_epoch.load(Ordering::SeqCst) != epoch {
+            return Err(ProviderError::TargetChanged.to_string());
+        }
+        Ok((identity, epoch, binding))
+    }
+
     /// The naming the live overlay of this connection applies, with its scope.
     fn cached_overlay_naming(&self) -> Option<serde_json::Value> {
         let live = self.connection_generation.load(Ordering::SeqCst);
@@ -883,6 +1052,7 @@ impl ProviderState {
             .connected_profile_id
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = None;
+        self.set_gui_dav_folder(crate::cloud_provider_factory::GuiDavFolder::Unknown);
         self.active_crypt_overlay.store(false, Ordering::SeqCst);
         self.overlay_wrapped.store(false, Ordering::SeqCst);
         self.invalidate_overlay_key_cache();
@@ -1170,6 +1340,7 @@ impl ProviderState {
             .connected_profile_id
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = None;
+        self.set_gui_dav_folder(crate::cloud_provider_factory::GuiDavFolder::Unknown);
         if let Ok(mut config) = self.config.try_lock() {
             *config = None;
         }
@@ -1945,6 +2116,13 @@ pub struct ProviderConnectionParams {
     /// legacy singleton. Absent for unsaved / ad-hoc connects.
     #[serde(default, alias = "profileId")]
     pub profile_id: Option<String>,
+    /// The saved profile's start folder (`initialPath`, as written) in the
+    /// read that decided this connect, apart from `initial_path`, the folder
+    /// it opens (a tab restored onto a subfolder opens that subfolder).
+    /// Threaded into `ProviderConfig.extra["profile_start"]`: the GUI binding
+    /// compares the profile at install to it (review on #1712, D5).
+    #[serde(default, alias = "profileStart")]
+    pub profile_start: Option<String>,
     /// Host/URL (FTP server, WebDAV URL, or S3 endpoint)
     pub server: String,
     /// Port (optional, defaults based on protocol)
@@ -1958,6 +2136,12 @@ pub struct ProviderConnectionParams {
     /// bound to that link's connection, never saved. Not a secret.
     #[serde(default, alias = "launchSecret")]
     pub launch_secret: Option<String>,
+    /// The password is the one saved for `profile_id`: the webview does not
+    /// hold it and sends none, and it is read from the vault in Rust for the
+    /// account the connect was captured for. Ignored when a password or a
+    /// launch handle is given, and without a profile id.
+    #[serde(default, alias = "useSavedCredential")]
+    pub use_saved_credential: Option<bool>,
     /// Initial remote path to navigate to
     pub initial_path: Option<String>,
     /// S3 bucket name
@@ -2125,6 +2309,56 @@ impl ProviderConnectionParams {
         &self,
         user_id: Option<i64>,
     ) -> Result<ProviderConfig, String> {
+        self.to_provider_config_reading(user_id, &|key| {
+            let store = crate::credential_store::CredentialStore::from_cache().ok_or_else(|| {
+                "The credential vault is locked, so this profile's saved password cannot be read"
+                    .to_string()
+            })?;
+            crate::profile_loader::resolve_saved_secret_owner_aware(&store, user_id, key)
+        })
+    }
+
+    /// [`Self::to_provider_config_for_user`] with the reader of a saved
+    /// profile secret given by the caller: the vault in the app, a table in
+    /// a test.
+    fn to_provider_config_reading(
+        &self,
+        user_id: Option<i64>,
+        read_saved: &dyn Fn(&str) -> Result<Option<String>, String>,
+    ) -> Result<ProviderConfig, String> {
+        // A saved profile whose password the webview does not hold: read here,
+        // for the account this connect was captured for, before anything is
+        // built from the username or the password (a provider's public key, a
+        // required-field check). A typed password and a launch handle win,
+        // and a connect that does not ask reads nothing.
+        if let Some(profile_id) = crate::profile_loader::saved_credential_profile(
+            &self.password,
+            self.launch_secret.as_deref(),
+            self.use_saved_credential,
+            self.profile_id.as_deref(),
+        ) {
+            if let Some((username, secret)) = crate::profile_loader::saved_profile_credential(
+                profile_id,
+                &self.username,
+                |key| read_saved(key),
+            )? {
+                let mut saved = self.clone();
+                saved.username = username;
+                saved.password = secret;
+                return saved.build_provider_config(user_id, read_saved);
+            }
+        }
+        self.build_provider_config(user_id, read_saved)
+    }
+
+    /// The config of these params as they are: the username and the password
+    /// are the ones to log in with. `read_saved` reads the other saved secrets
+    /// of the profile (the Filen API key).
+    fn build_provider_config(
+        &self,
+        user_id: Option<i64>,
+        read_saved: &dyn Fn(&str) -> Result<Option<String>, String>,
+    ) -> Result<ProviderConfig, String> {
         let provider_type = match self.protocol.to_lowercase().as_str() {
             "ftp" => ProviderType::Ftp,
             "ftps" => ProviderType::Ftps,
@@ -2176,6 +2410,9 @@ impl ProviderConnectionParams {
             .filter(|s| !s.is_empty())
         {
             extra.insert("profile_id".to_string(), profile_id.to_string());
+            if let Some(start) = self.profile_start.as_deref() {
+                extra.insert("profile_start".to_string(), start.to_string());
+            }
         }
 
         if let Some(ref provider_id) = self.provider_id {
@@ -2614,13 +2851,7 @@ impl ProviderConnectionParams {
             self.server.clone()
         };
 
-        // Swift, GitLab and Immich build their address from the host alone:
-        // a port written there is the only one they have, so it stays.
-        let host = if host_carries_port(provider_type) {
-            host
-        } else {
-            without_port_suffix(&host).to_string()
-        };
+        let host = connect_host(provider_type, host);
 
         let mut config = ProviderConfig {
             name: format!("{}@{}", self.username, host),
@@ -2655,6 +2886,19 @@ impl ProviderConnectionParams {
                         .entry("session_token".to_string())
                         .or_insert(token);
                 }
+            }
+        }
+        // The Filen API key of the same saved profile, under the same ask: a
+        // key the page sent is already in the extras and wins.
+        if config.provider_type == ProviderType::Filen
+            && !config.extra.contains_key("filen_api_key")
+        {
+            if let Some(api_key) = crate::profile_loader::saved_filen_api_key(
+                self.use_saved_credential,
+                self.profile_id.as_deref(),
+                |key| read_saved(key),
+            )? {
+                config.extra.insert("filen_api_key".to_string(), api_key);
             }
         }
         // AWS-11: imported S3 session tokens live in the encrypted vault under
@@ -2901,6 +3145,9 @@ pub struct OpenDriveTrashActionItem {
 pub struct ProviderConnected {
     pub message: String,
     pub warnings: Vec<String>,
+    /// [`crate::profile_loader::account_stamp`] of the secrets this connect
+    /// logged in with; empty when the connect was not the command's own.
+    pub account_stamp: String,
 }
 
 /// Run a connect in a warning scope of its own
@@ -2914,6 +3161,7 @@ async fn connected_with_warnings(
     Ok(ProviderConnected {
         message,
         warnings: warnings.take(),
+        account_stamp: String::new(),
     })
 }
 
@@ -2932,12 +3180,14 @@ pub async fn provider_connect(
     params: ProviderConnectionParams,
 ) -> Result<ProviderConnected, String> {
     let scp_app = app.clone();
-    crate::panic_safe::catch(
+    let account_stamp = std::sync::Arc::new(std::sync::OnceLock::new());
+    let mut connected = crate::panic_safe::catch(
         "provider_connect",
         connected_with_warnings(provider_connect_inner(
             &state,
             &cancel_registry,
             params,
+            account_stamp.clone(),
             |config: ProviderConfig| async move {
                 // AeroShare: a peer drive browses a LOCAL replica that the
                 // PeerRuntime keeps converging in the background. Ensure its
@@ -2953,16 +3203,20 @@ pub async fn provider_connect(
             move |server| emit_session_event(&scp_app, SessionEventKind::ScpMode, server),
         )),
     )
-    .await
+    .await?;
+    connected.account_stamp = account_stamp.get().cloned().unwrap_or_default();
+    Ok(connected)
 }
 
 /// Body of [`provider_connect`]. `prepare` runs the work the connect needs
 /// before its provider is built (the AeroShare replica), `went_on_over_scp`
-/// reports an SFTP profile that went on over SCP.
+/// reports an SFTP profile that went on over SCP. `account_stamp` receives
+/// the stamp of the secrets the connect logs in with.
 async fn provider_connect_inner<P, PFut, E>(
     state: &ProviderState,
     cancel_registry: &ConnectionCancelRegistry,
     params: ProviderConnectionParams,
+    account_stamp: std::sync::Arc<std::sync::OnceLock<String>>,
     prepare: P,
     went_on_over_scp: E,
 ) -> Result<String, String>
@@ -2988,6 +3242,11 @@ where
 
     let mut config = params.to_provider_config_for_user(owner.user())?;
     owner.validate()?;
+    let _ = account_stamp.set(crate::profile_loader::account_stamp(
+        config.username.as_deref(),
+        config.password.as_deref(),
+        config.extra.get("filen_api_key").map(String::as_str),
+    ));
     // The preparation reads the config's extras, never its secret: it gets a
     // copy with the password zeroized (A3-05).
     let mut prepare_config = config.clone();
@@ -3146,6 +3405,23 @@ async fn install_connected_provider_with_owner(
     if cancel.is_some_and(CancellationToken::is_cancelled) {
         return refuse_cancelled_install(provider).await;
     }
+    // The folder this connection opened, read before any lock is taken and
+    // published with it below (review on #1712).
+    let dav_folder = crate::credential_store::off_async_worker(|| {
+        #[cfg(test)]
+        state.pass_dav_read_barrier();
+        crate::cloud_provider_factory::gui_dav_folder_at_connect(
+            config.as_ref(),
+            profile_id.as_deref(),
+            owner.as_ref().and_then(|owner| owner.user()),
+        )
+    });
+    // The read above blocks the worker: a connect cancelled during it must
+    // leave the live connection's storage reads running, as one cancelled
+    // before it does. A connect still active goes on to cancel them.
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        return refuse_cancelled_install(provider).await;
+    }
     state.cancel_storage_reads();
     let connection_change = match state.transfer_owner_write(wait).await {
         Ok(guard) => guard,
@@ -3175,6 +3451,7 @@ async fn install_connected_provider_with_owner(
         .connected_profile_id
         .lock()
         .unwrap_or_else(|e| e.into_inner()) = None;
+    state.set_gui_dav_folder(crate::cloud_provider_factory::GuiDavFolder::Unknown);
     *state
         .gui_owner_context
         .lock()
@@ -3223,6 +3500,7 @@ async fn install_connected_provider_with_owner(
             .connected_profile_id
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = profile_id;
+        state.set_gui_dav_folder(dav_folder);
         state.active_crypt_overlay.store(false, Ordering::SeqCst);
         state.overlay_wrapped.store(false, Ordering::SeqCst);
         // The retired slot's keys and generation were invalidated before
@@ -4122,6 +4400,15 @@ struct ProbeIdentity<'a> {
     region: Option<&'a str>,
     /// WebDAV collection base path (`options.basePath` / `extra.base_path`).
     base_path: Option<&'a str>,
+    /// The WebDAV scheme override the tab's connect sent (`tls_mode`:
+    /// `http`, `https`, `auto`), so its target is rebuilt with the connect's
+    /// scheme rule.
+    tls_mode: Option<&'a str>,
+    /// An anonymous WebDAV tree may differ even at the same profile and URL.
+    anonymous: bool,
+    /// The WebDAV preset the tab's connect used: it decides the port a
+    /// written 0 or an unset port opens (`ProviderConfig::default_port`).
+    provider_id: Option<&'a str>,
 }
 
 /// An endpoint as a tab or a config writes it: `[scheme://]host[:port][/path]`.
@@ -4166,19 +4453,67 @@ fn endpoint_of(text: &str) -> Endpoint<'_> {
     }
 }
 
-/// The server field without a trailing `:port` ("127.0.0.1:2121" is
-/// "127.0.0.1"): users sometimes write the port there, but the port is its own
-/// setting, and the connect ([`ProviderConnectionParams::to_provider_config`])
-/// builds its target from the host without it.
+/// The endpoint an S3 connect with `config` reaches, as the provider builds
+/// it ([`crate::providers::types::s3_endpoint_and_path_style`]: the explicit
+/// endpoint, else the host, with the configured port placed in its authority
+/// and the scheme a schemeless gateway resolves to), in one spelling: scheme,
+/// host name in lower case, the port unless it is the scheme's default, the
+/// path without trailing slashes and the query. `None` for the AWS default
+/// endpoint. Two gateways on one host and two ports, or one host over http
+/// and https, are two endpoints (review R11 on #1712).
+pub(crate) fn s3_effective_endpoint(config: &ProviderConfig) -> Option<String> {
+    let endpoint = crate::providers::types::s3_endpoint_and_path_style(config).0?;
+    Some(match url::Url::parse(&endpoint) {
+        Ok(url) => format!(
+            "{}://{}{}{}{}",
+            url.scheme(),
+            url.host_str().unwrap_or_default(),
+            url.port()
+                .map(|port| format!(":{port}"))
+                .unwrap_or_default(),
+            url.path().trim_end_matches('/'),
+            url.query()
+                .map(|query| format!("?{query}"))
+                .unwrap_or_default()
+        ),
+        Err(_) => endpoint,
+    })
+}
+
 /// The providers that never read `ProviderConfig::port`: their host (or
 /// base URL) is the only place a port can live.
-fn host_carries_port(provider_type: ProviderType) -> bool {
+pub(crate) fn host_carries_port(provider_type: ProviderType) -> bool {
     matches!(
         provider_type,
         ProviderType::Swift | ProviderType::GitLab | ProviderType::Immich
     )
 }
 
+/// The host a connect of `provider_type` builds its address from. Swift,
+/// GitLab and Immich build it from the host alone: a port written there is
+/// the only one they have. WebDAV takes the server field whole: the WebDAV
+/// builder (`WebDavConfig::opened_url`) reads it by the rule every reader
+/// of a server field shares (`util::endpoint::read_server_field`, the GUI
+/// key's `endpointUrl` and the `dav` answer identity's
+/// `jianguoyun_dav_folder::endpoint_url` included): a valid port after the
+/// host or closing a path without a query (`h.test/dav:123`, the form
+/// CloudPanel saves) wins over the port field, a bracketed IPv6 literal is
+/// kept. A textual cut here made `dav.example.test:8443` with the port
+/// field 443 open 443, and the last group off a bare IPv6 address (review
+/// R11 on #1712). Every other provider has a written port taken off its
+/// host (the port field carries it).
+fn connect_host(provider_type: ProviderType, host: String) -> String {
+    if host_carries_port(provider_type) || provider_type == ProviderType::WebDav {
+        host
+    } else {
+        without_port_suffix(&host).to_string()
+    }
+}
+
+/// The server field without a trailing `:port` ("127.0.0.1:2121" is
+/// "127.0.0.1"): users sometimes write the port there, but the port is its own
+/// setting, and the connect ([`ProviderConnectionParams::to_provider_config`])
+/// builds its target from the host without it.
 fn without_port_suffix(host: &str) -> &str {
     match host.rfind(':') {
         Some(colon_idx) if host[colon_idx + 1..].parse::<u16>().is_ok() => &host[..colon_idx],
@@ -4192,16 +4527,29 @@ fn without_port_suffix(host: &str) -> &str {
 /// any `?query` or `#fragment` as `WebDavProvider::build_url` does, and parsed,
 /// which normalizes it (`/./`, case). Parsed whole, a base path's trailing
 /// space would be trimmed; before the `/` it is part of the collection's name.
+/// `tls_mode` is the scheme override as the connect stores it (an empty one is
+/// not stored), so the scheme is the one the connect resolves: a scheme
+/// written in the host first, then the override, then the port and the host.
 /// `None` when the connect would refuse the settings.
 fn webdav_connect_target(
     host: &str,
     port: Option<u16>,
     username: Option<&str>,
     base_path: Option<&str>,
+    tls_mode: Option<&str>,
+    provider_id: Option<&str>,
 ) -> Option<url::Url> {
     let mut extra = HashMap::new();
+    // The preset decides the default port (`ProviderConfig::default_port`):
+    // a connect of `filen-desktop-webdav` with a written port 0 opens 1900.
+    if let Some(provider_id) = provider_id.filter(|id| !id.is_empty()) {
+        extra.insert("provider_id".to_string(), provider_id.to_string());
+    }
     if let Some(base_path) = base_path {
         extra.insert("base_path".to_string(), base_path.to_string());
+    }
+    if let Some(tls_mode) = tls_mode.filter(|mode| !mode.is_empty()) {
+        extra.insert("tls_mode".to_string(), tls_mode.to_string());
     }
     let config = ProviderConfig {
         name: String::new(),
@@ -4220,39 +4568,21 @@ fn webdav_connect_target(
     url::Url::parse(&format!("{}/{}", base.trim_end_matches('/'), tail)).ok()
 }
 
-/// The scheme a WebDAV host writes itself, as the connect reads it
-/// (`webdav`/`dav` are `http`, `webdavs`/`davs` are `https`). `None` when the
-/// host writes none: its scheme then also depends on a TLS choice a tab does
-/// not carry, so it cannot tell two targets apart.
-fn written_webdav_scheme(host: &str) -> Option<&'static str> {
-    match endpoint_of(host).scheme.as_deref() {
-        Some("http" | "webdav" | "dav") => Some("http"),
-        Some("https" | "webdavs" | "davs") => Some("https"),
-        _ => None,
-    }
-}
-
 /// Whether two WebDAV connect targets are the same collection: the same path
-/// and query, and, where `compare_host`, the same host and port, and the same
-/// scheme where both hosts write one (`written_schemes`). The port is each
-/// URL's own, as the request uses it: the one written in the URL, else the
-/// scheme's default (the connect writes a non-default configured port into
-/// the URL, and a host with its own scheme keeps that scheme's).
-fn same_webdav_target(
-    expected: &url::Url,
-    actual: &url::Url,
-    written_schemes: (Option<&str>, Option<&str>),
-    compare_host: bool,
-) -> bool {
+/// and query, and, where `compare_host`, the same scheme, host and port. Both
+/// targets come from [`webdav_connect_target`] with their own scheme
+/// override, so the scheme is the one each connect resolves, written in the
+/// host or not: `http` and `https` on one host and port are two transports
+/// (review R10 on #1712). The port is each URL's own, as the request uses it:
+/// the one written in the URL, else the scheme's default (the connect writes a
+/// non-default configured port into the URL, and a host with its own scheme
+/// keeps that scheme's).
+fn same_webdav_target(expected: &url::Url, actual: &url::Url, compare_host: bool) -> bool {
     let path = |url: &url::Url| url.path().trim_end_matches('/').to_string();
-    let schemes_agree = match written_schemes {
-        (Some(a), Some(b)) => a == b,
-        _ => true,
-    };
     path(expected) == path(actual)
         && expected.query() == actual.query()
         && (!compare_host
-            || (schemes_agree
+            || (expected.scheme() == actual.scheme()
                 && expected.host_str() == actual.host_str()
                 && expected.port_or_known_default() == actual.port_or_known_default()))
 }
@@ -4298,6 +4628,26 @@ fn same_endpoint_with_path(
         && ports_agree
 }
 
+/// Whether the login of a provider is a credential its server checks as sent,
+/// so `Alice` and `alice` are two accounts: an FTP, FTPS, SFTP or SCP user
+/// (the server's account database, PAM, a virtual user file), an S3 access key
+/// (the key id the signature names), a WebDAV user (HTTP Basic and Digest
+/// carry it as written; htpasswd, Digest's realm hash and most servers compare
+/// it exactly, and a `{username}` URL fills it as written). Any other
+/// provider (mostly an e-mail login) keeps the comparison without ASCII case
+/// it had (review R10 on #1712).
+fn login_is_case_sensitive(provider_type: ProviderType) -> bool {
+    matches!(
+        provider_type,
+        ProviderType::Ftp
+            | ProviderType::Ftps
+            | ProviderType::Sftp
+            | ProviderType::Scp
+            | ProviderType::S3
+            | ProviderType::WebDav
+    )
+}
+
 /// Whether the slot holds the account `expected` names, judged from the
 /// effective config of the slot and the saved profile recorded when it
 /// connected. Protocol and user alone are not an identity: two servers with
@@ -4324,7 +4674,21 @@ fn slot_matches_identity(
             return false;
         }
     }
-    if let (Some(expected), Some(actual)) = (expected.username, config.username.as_deref()) {
+    // The login. Where the server checks it as sent
+    // ([`login_is_case_sensitive`]: FTP, FTPS, SFTP, SCP, S3, WebDAV) the
+    // two compare exactly, a missing one as the empty login: a tab that does
+    // not know the login its connect logged in with (a saved profile whose
+    // structured credential `server_<id>` names it, read in Rust only) cannot
+    // be shown to be the slot's, which may hold another login of that
+    // profile, so it reconnects; two empty logins (an anonymous FTP or
+    // WebDAV session, the MEGAcmd bridge) are one (review R11 on #1712).
+    // Elsewhere (an e-mail login, an OAuth or 4shared display name) a login
+    // is compared, without case, only where both sides name one.
+    if login_is_case_sensitive(config.provider_type) {
+        if expected.username.unwrap_or("") != config.username.as_deref().unwrap_or("") {
+            return false;
+        }
+    } else if let (Some(expected), Some(actual)) = (expected.username, config.username.as_deref()) {
         if !expected.is_empty() && !expected.eq_ignore_ascii_case(actual) {
             return false;
         }
@@ -4340,22 +4704,66 @@ fn slot_matches_identity(
         (None, Some(_)) if config.provider_type == ProviderType::S3 => return false,
         _ => {}
     }
-    // An S3 custom endpoint and region, where both sides name them.
-    if let (Some(endpoint), Some(actual)) = (
+    // A custom endpoint and a region, where both sides name them. An S3 slot
+    // is its endpoint and signing region: a tab that names an endpoint the
+    // slot has not (or the reverse), or no region beside the slot's, cannot
+    // be shown to be the slot's account, and the region compares exactly, as
+    // the provider signs with its bytes (SigV4's credential scope, review R10
+    // on #1712).
+    let is_s3 = config.provider_type == ProviderType::S3;
+    match (
         expected.endpoint.map(str::trim).filter(|e| !e.is_empty()),
-        config.extra.get("endpoint"),
+        config
+            .extra
+            .get("endpoint")
+            .map(|e| e.trim())
+            .filter(|e| !e.is_empty()),
     ) {
-        if !same_endpoint(endpoint, actual, 0, 0, true) {
+        (Some(endpoint), Some(actual))
+            if !is_s3 && !same_endpoint(endpoint, actual, 0, 0, true) =>
+        {
+            return false;
+        }
+        (Some(_), None) | (None, Some(_)) if is_s3 => return false,
+        _ => {}
+    }
+    // An S3 slot is the endpoint its connect reaches: the tab's is built
+    // from what its connect sent (endpoint, host, port field) by the same
+    // builder as the slot's, so the port (a separate field or the one in the
+    // URL), the fallback host and the scheme a schemeless gateway resolves to
+    // all count. Compared as URLs, two gateways on 9000 and 9001, or one
+    // gateway over http and https, are two slots; neither side needs a host
+    // or an id (review R11 on #1712).
+    if is_s3 {
+        let mut tab = ProviderConfig {
+            name: String::new(),
+            provider_type: ProviderType::S3,
+            host: connect_host(
+                ProviderType::S3,
+                expected.host.unwrap_or_default().to_string(),
+            ),
+            port: expected.port,
+            username: None,
+            password: None,
+            initial_path: None,
+            extra: HashMap::new(),
+        };
+        if let Some(endpoint) = expected.endpoint {
+            tab.extra
+                .insert("endpoint".to_string(), endpoint.to_string());
+        }
+        if s3_effective_endpoint(&tab) != s3_effective_endpoint(config) {
             return false;
         }
     }
-    if let (Some(region), Some(actual)) = (
+    match (
         expected.region.map(str::trim).filter(|r| !r.is_empty()),
-        config.extra.get("region"),
+        config.extra.get("region").map(|r| r.trim()),
     ) {
-        if !region.eq_ignore_ascii_case(actual.trim()) {
-            return false;
-        }
+        (Some(region), Some(actual)) if is_s3 && region != actual => return false,
+        (Some(region), Some(actual)) if !region.eq_ignore_ascii_case(actual) => return false,
+        (None, Some(_)) if is_s3 => return false,
+        _ => {}
     }
     let port = expected
         .port
@@ -4365,6 +4773,10 @@ fn slot_matches_identity(
     let actual_host = Some(config.host.trim()).filter(|h| !h.is_empty());
     let url_port_wins = config.provider_type == ProviderType::WebDav;
     let is_webdav = config.provider_type == ProviderType::WebDav;
+    if is_webdav && expected.anonymous != crate::jianguoyun_dav_folder::config_is_anonymous(config)
+    {
+        return false;
+    }
     let slot_base_path = config
         .extra
         .get("base_path")
@@ -4375,37 +4787,59 @@ fn slot_matches_identity(
     // compares its collection only.
     let webdav_matches = |exp_host: Option<&str>, act_host: Option<&str>| -> bool {
         const NO_HOST: &str = "webdav.invalid";
-        // The tab carries the server field as written; the slot's host went
-        // through the connect's preprocessing, so the tab's does here too.
-        let exp_host = exp_host.map(without_port_suffix);
+        // The tab carries the server field as written, and the slot's host
+        // is the server field its connect took whole ([`connect_host`]): the
+        // builder parses both the same way.
         let expected_target = webdav_connect_target(
             exp_host.unwrap_or(NO_HOST),
             expected.port.filter(|port| *port != 0),
             expected.username,
             expected.base_path,
+            expected.tls_mode,
+            expected.provider_id,
         );
         let actual_target = webdav_connect_target(
             act_host.unwrap_or(NO_HOST),
             config.port,
             config.username.as_deref(),
             slot_base_path,
+            config.extra.get("tls_mode").map(String::as_str),
+            config.extra.get("provider_id").map(String::as_str),
         );
         match (expected_target, actual_target) {
-            (Some(exp), Some(act)) => same_webdav_target(
-                &exp,
-                &act,
-                (
-                    exp_host.and_then(written_webdav_scheme),
-                    act_host.and_then(written_webdav_scheme),
-                ),
-                exp_host.is_some() && act_host.is_some(),
-            ),
+            (Some(exp), Some(act)) => {
+                same_webdav_target(&exp, &act, exp_host.is_some() && act_host.is_some())
+            }
             _ => false,
         }
+    };
+    // S3: the host side is the endpoint each host and port field reach, by
+    // the rule the endpoint check above uses ([`s3_effective_endpoint`]):
+    // the tab's host is taken as its connect took it ([`connect_host`] cuts
+    // a written port, the slot's host is already cut), so a tab of
+    // `gateway:9000` is the slot its own connect built, and another port or
+    // scheme is still another endpoint (round 12 on #1712, B2).
+    let s3_host_endpoint = |host: String, port: Option<u16>| {
+        s3_effective_endpoint(&ProviderConfig {
+            name: String::new(),
+            provider_type: ProviderType::S3,
+            host,
+            port,
+            username: None,
+            password: None,
+            initial_path: None,
+            extra: HashMap::new(),
+        })
     };
     let endpoint_matches = |host: &str, actual: &str| {
         if is_webdav {
             return webdav_matches(Some(host), Some(actual));
+        }
+        if is_s3 {
+            return s3_host_endpoint(
+                connect_host(ProviderType::S3, host.to_string()),
+                expected.port,
+            ) == s3_host_endpoint(actual.to_string(), config.port);
         }
         same_endpoint_with_path(
             host,
@@ -4470,6 +4904,9 @@ pub async fn provider_probe_alive(
     endpoint: Option<String>,
     region: Option<String>,
     base_path: Option<String>,
+    tls_mode: Option<String>,
+    anonymous: Option<bool>,
+    provider_id: Option<String>,
 ) -> Result<bool, String> {
     let expected = ProbeIdentity {
         protocol: protocol.as_deref(),
@@ -4481,6 +4918,9 @@ pub async fn provider_probe_alive(
         endpoint: endpoint.as_deref(),
         region: region.as_deref(),
         base_path: base_path.as_deref(),
+        tls_mode: tls_mode.as_deref(),
+        anonymous: anonymous.unwrap_or(false),
+        provider_id: provider_id.as_deref(),
     };
     Ok(probe_alive_inner(&state, &expected, PROBE_ALIVE_TIMEOUT).await)
 }
@@ -11822,18 +12262,21 @@ pub async fn provider_compare_directories(
     // the one scanned: a reconnect during the scan refuses the compare.
     // The same identity AND the same epoch: an A, B, A reconnect during the
     // scan has equal identities and a moved epoch, and is refused.
-    let (target, epoch) = state
-        .gui_target_snapshot(true)
+    // With the folder binding of the same connection: a history made in the
+    // other Jianguoyun folder is no baseline (`sync::load_gui_sync_index`).
+    let (target, epoch, dav_folder) = state
+        .gui_history_snapshot(true)
         .await
         .map_err(|_| compare_target_refusal())?;
     if (target.as_str(), epoch) != (scanned_target.0.as_str(), scanned_target.1) {
         return Err(compare_target_refusal());
     }
-    let index = crate::sync::load_sync_index_for_target(
+    let index = crate::sync::load_gui_sync_index(
         &local_path,
         &remote_path,
         profile_id.as_deref(),
         &target,
+        dav_folder_for_compare(&dav_folder)?,
     )
     .ok()
     .flatten();
@@ -15850,28 +16293,698 @@ pub async fn github_batch_delete(
 /// Check if a git remote line matches a specific owner/repo exactly.
 /// Prevents partial matches like `repo-old` matching `repo`.
 fn remote_matches_repo(line: &str, owner: &str, repo: &str) -> bool {
-    let lower = line.to_lowercase();
-    let ssh = format!("github.com:{}/{}", owner, repo).to_lowercase();
-    let https = format!("github.com/{}/{}", owner, repo).to_lowercase();
+    let Some((_, entry)) = line.split_once('\t') else {
+        return false;
+    };
+    // Git may append metadata (e.g. partial-clone filters) after the marker.
+    let Some((url, marker)) = entry.split_once(' ') else {
+        return false;
+    };
+    matches!(marker.split_whitespace().next(), Some("(fetch)" | "(push)"))
+        && push_url_matches_github_repo(url, owner, repo)
+}
 
-    for pattern in [&ssh, &https] {
-        if let Some(idx) = lower.find(pattern) {
-            let after = idx + pattern.len();
-            // Must be followed by `.git`, whitespace, or end of string
-            let rest = &lower[after..];
-            if rest.is_empty() || rest.starts_with(".git") || rest.starts_with(char::is_whitespace)
-            {
-                return true;
+/// Strictly validate that a resolved git push URL uses an allowed GitHub
+/// transport (`https://`, `ssh://`, or `git@github.com:`) and points to the
+/// exact `owner/repo` with no arbitrary protocol (`ext::`), alternate host, or
+/// extra path suffix.
+fn push_url_matches_github_repo(url: &str, owner: &str, repo: &str) -> bool {
+    let trimmed = url;
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let expected_path = format!(
+        "{}/{}",
+        owner.to_ascii_lowercase(),
+        repo.to_ascii_lowercase()
+    );
+
+    let rest = if let Some(after_scheme) = lower.strip_prefix("https://") {
+        let Some((authority, path)) = after_scheme.split_once('/') else {
+            return false;
+        };
+        let host = match authority.rsplit_once('@') {
+            Some((userinfo, host)) => {
+                if userinfo.is_empty()
+                    || userinfo.contains('@')
+                    || userinfo.contains('/')
+                    || userinfo.contains('?')
+                    || userinfo.contains('#')
+                {
+                    return false;
+                }
+                host
             }
+            None => authority,
+        };
+        if host != "github.com" {
+            return false;
+        }
+        path
+    } else if let Some(after_scheme) = lower.strip_prefix("ssh://") {
+        let Some((authority, path)) = after_scheme.split_once('/') else {
+            return false;
+        };
+        let host_port = match authority.rsplit_once('@') {
+            Some((userinfo, hp)) => {
+                if userinfo.is_empty()
+                    || userinfo.contains('@')
+                    || userinfo.contains('/')
+                    || userinfo.contains('?')
+                    || userinfo.contains('#')
+                {
+                    return false;
+                }
+                hp
+            }
+            None => authority,
+        };
+        if host_port != "github.com" && host_port != "github.com:22" {
+            return false;
+        }
+        path
+    } else if let Some(path) = lower.strip_prefix("git@github.com:") {
+        path
+    } else {
+        return false;
+    };
+
+    let normalized = rest.strip_suffix(".git").unwrap_or(rest);
+    normalized == expected_path
+}
+
+#[derive(Debug)]
+struct GitHubPushTarget {
+    remote: String,
+    remote_branch: String,
+    source_oid: String,
+    refspec: String,
+}
+
+/// Resolve the exact remote, immutable commit OID, and explicit unambiguous
+/// single-branch refspec (`<oid>^{commit}:refs/heads/<remote_branch>`) that
+/// `github_push_local` will push. Pinning `<oid>^{commit}` guarantees the LFS
+/// preflight and `git push` inspect and publish the exact same commit even if a
+/// colliding branch named `<oid>` exists or HEAD advances concurrently.
+/// Configurations where plain `git push` would not push this single branch
+/// alone (`push.default=matching`, `remote.<name>.push` refspecs,
+/// `remote.<name>.mirror`, or unqualified `branch.<name>.merge` values) are
+/// refused fail-closed.
+async fn resolve_github_push_target(dir: &std::path::Path) -> Result<GitHubPushTarget, String> {
+    resolve_github_push_target_with_config(dir, None, None).await
+}
+
+/// The branch `HEAD` is on, from its full ref: `None` when `HEAD` is detached
+/// or points outside `refs/heads/`. The short form is not used: with a tag or
+/// another branch named like it, Git disambiguates it (`heads/main`), and the
+/// name would then select another branch's commit and config. A name that is
+/// not UTF-8 refuses: a lossy conversion could name another branch.
+async fn current_local_branch(dir: &std::path::Path) -> Result<Option<String>, String> {
+    let out = git_command_isolated(&["symbolic-ref", "--quiet", "HEAD"], dir).await?;
+    if !out.status.success() {
+        // `--quiet` exits 1, silently, only when HEAD is not a symbolic ref.
+        if out.status.code() == Some(1) {
+            return Ok(None);
+        }
+        return Err("Refusing git push: failed to read the current branch.".to_string());
+    }
+    let full = std::str::from_utf8(&out.stdout).map_err(|_| {
+        "Refusing git push: the current branch name is not valid UTF-8.".to_string()
+    })?;
+    Ok(full
+        .trim_end_matches(['\r', '\n'])
+        .strip_prefix("refs/heads/")
+        .filter(|name| !name.is_empty())
+        .map(str::to_string))
+}
+
+async fn resolve_github_push_target_with_config(
+    dir: &std::path::Path,
+    global_config_override: Option<&std::path::Path>,
+    system_config_override: Option<&std::path::Path>,
+) -> Result<GitHubPushTarget, String> {
+    let Some(local_branch) = current_local_branch(dir).await? else {
+        return Err("Cannot push from a detached HEAD. Check out a branch first.".to_string());
+    };
+    if local_branch.is_empty()
+        || local_branch.starts_with('-')
+        || local_branch
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(format!("Invalid git branch name: '{}'", local_branch));
+    }
+
+    let source_ref = format!("refs/heads/{local_branch}^{{commit}}");
+    let oid_out =
+        git_command_isolated(&["rev-parse", "--verify", "--quiet", &source_ref], dir).await?;
+    if !oid_out.status.success() {
+        return Err("Cannot push: current branch has no commits yet.".to_string());
+    }
+    let source_oid = String::from_utf8_lossy(&oid_out.stdout).trim().to_string();
+    if source_oid.is_empty() || !source_oid.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err("Cannot push: failed to resolve current branch commit ID.".to_string());
+    }
+
+    let remote = resolve_github_push_remote_for_branch(
+        dir,
+        Some(&local_branch),
+        global_config_override,
+        system_config_override,
+    )
+    .await?;
+
+    // When the selected remote has any `remote.<name>.push` refspec or
+    // `remote.<name>.mirror = true` in any effective config scope, plain
+    // `git push` ignores `push.default` and applies those mappings instead.
+    // Refuse fail-closed without echoing config values.
+    {
+        let push_key = format!("remote.{remote}.push");
+        let mirror_key = format!("remote.{remote}.mirror");
+        let cfg_dir = dir.to_path_buf();
+        let global_override = global_config_override.map(|p| p.to_path_buf());
+        let system_override = system_config_override.map(|p| p.to_path_buf());
+        let (push_refspecs, mirror) = tokio::task::spawn_blocking(move || {
+            let push_refspecs = crate::coding_git::read_effective_git_config_all(
+                &cfg_dir,
+                &push_key,
+                global_override.as_deref(),
+                system_override.as_deref(),
+            );
+            let mirror = crate::coding_git::read_effective_git_config_entry(
+                &cfg_dir,
+                &mirror_key,
+                Some("bool"),
+                global_override.as_deref(),
+                system_override.as_deref(),
+            );
+            (push_refspecs, mirror)
+        })
+        .await
+        .map_err(|e| format!("Git config inspection task failed: {e}"))?;
+        let push_refspecs = push_refspecs.map_err(|_| {
+            "Refusing git push: failed to read remote push refspec configuration.".to_string()
+        })?;
+        let is_mirror = mirror
+            .map_err(|_| {
+                "Refusing git push: failed to read remote mirror configuration.".to_string()
+            })?
+            .is_some_and(|value| value == b"true");
+        if !push_refspecs.is_empty() || is_mirror {
+            return Err(
+                "Refusing git push: the push remote has configured push refspecs or mirroring, so Git would not push this branch alone. Push explicitly from your terminal."
+                    .to_string(),
+            );
         }
     }
-    false
+
+    // `push.default` as `git push` reads it: system, global and repository
+    // scopes in Git's order, so a system-only `nothing` refuses and a
+    // repository value overrides both. Only a config parse runs.
+    let push_default = read_push_config_value(
+        dir,
+        "push.default",
+        global_config_override,
+        system_config_override,
+    )
+    .await?
+    .unwrap_or_else(|| "simple".to_string());
+    // Git accepts exactly these spellings and refuses any other value,
+    // the empty one and other letter cases included.
+    if !matches!(
+        push_default.as_str(),
+        "nothing" | "matching" | "simple" | "upstream" | "tracking" | "current"
+    ) {
+        return Err("Refusing git push: push.default has a value Git does not accept.".to_string());
+    }
+
+    if push_default == "nothing" {
+        return Err(
+            "Refusing git push: repository push.default is set to 'nothing'. Push explicitly from your terminal."
+                .to_string(),
+        );
+    }
+
+    // The branch the push updates, as Git's `setup_default_push_refspecs`
+    // decides it. The branch's remote is `branch.<name>.remote`, or Git's
+    // default remote (`default_remote`) when unset; `simple` checks the
+    // upstream only when pushing to that remote, `upstream`/`tracking` push
+    // only to it. The upstream is the one `branch.<name>.merge` value (Git
+    // drops them all when `branch.<name>.remote` is unset): none is "no
+    // upstream branch" unless `push.autoSetupRemote`, which takes the
+    // branch's own name; several are refused. `matching` is refused: it
+    // pushes every matching branch.
+    let branch_remote = read_push_config_value(
+        dir,
+        &format!("branch.{local_branch}.remote"),
+        global_config_override,
+        system_config_override,
+    )
+    .await?;
+    let branch_remote_name = match branch_remote.clone() {
+        Some(name) => name,
+        None => default_remote(dir, global_config_override, system_config_override).await?,
+    };
+    let same_remote = branch_remote_name == remote;
+    let local_ref = format!("refs/heads/{local_branch}");
+    let upstream_ref = || async {
+        let merge_key = format!("branch.{local_branch}.merge");
+        let merge_dir = dir.to_path_buf();
+        let merge_key_owned = merge_key.clone();
+        let global_override = global_config_override.map(|p| p.to_path_buf());
+        let system_override = system_config_override.map(|p| p.to_path_buf());
+        let read_dir = merge_dir.clone();
+        let read_global = global_override.clone();
+        let read_system = system_override.clone();
+        let (merges, auto_setup) = tokio::task::spawn_blocking(move || {
+            let merges = crate::coding_git::read_effective_git_config_all(
+                &read_dir,
+                &merge_key_owned,
+                read_global.as_deref(),
+                read_system.as_deref(),
+            );
+            let auto_setup = crate::coding_git::read_effective_git_config_entry(
+                &merge_dir,
+                "push.autoSetupRemote",
+                Some("bool"),
+                global_override.as_deref(),
+                system_override.as_deref(),
+            );
+            (merges, auto_setup)
+        })
+        .await
+        .map_err(|e| format!("Git config inspection task failed: {e}"))?;
+        // Git drops the merge values of a branch with no `branch.<name>.remote`.
+        let merges = if branch_remote.is_some() {
+            merges.map_err(|_| format!("Refusing git push: failed to read {merge_key}."))?
+        } else {
+            Vec::new()
+        };
+        let auto_setup = auto_setup
+            .map_err(|_| "Refusing git push: failed to read push.autoSetupRemote.".to_string())?
+            .is_some_and(|value| value == b"true");
+        match merges.as_slice() {
+            [] if auto_setup => Ok(local_ref.clone()),
+            [merge] => String::from_utf8(merge.clone()).map_err(|_| {
+                format!("Refusing git push: {merge_key} does not name a branch. Push explicitly from your terminal.")
+            }),
+            [] => Err(format!(
+                "Refusing git push: local branch '{local_branch}' has no upstream branch. Push explicitly from your terminal."
+            )),
+            _ => Err(format!(
+                "Refusing git push: local branch '{local_branch}' has multiple upstream branches. Push explicitly from your terminal."
+            )),
+        }
+    };
+    let remote_branch = match push_default.as_str() {
+        "current" => local_branch.clone(),
+        // Git pushes every branch that exists on both sides; this push
+        // publishes one commit to one branch, so it does not stand in.
+        "matching" => {
+            return Err(
+                "Refusing git push: push.default=matching pushes every matching branch. Push explicitly from your terminal."
+                    .to_string(),
+            );
+        }
+        "upstream" | "tracking" => {
+            if !same_remote {
+                return Err(format!(
+                    "Refusing git push: the push remote is not the upstream remote of local branch '{local_branch}' under push.default={push_default}. Push explicitly from your terminal."
+                ));
+            }
+            let upstream = upstream_ref().await?;
+            // Require a full branch ref (`refs/heads/<name>`). Git resolves an
+            // unqualified `branch.<name>.merge` against the remote's refs
+            // (refusing if a branch and tag share the name, or DWIMming
+            // `heads/<name>`), which cannot be reproduced without remote refs.
+            let name = upstream
+                .strip_prefix("refs/heads/")
+                .filter(|name| {
+                    !name.is_empty()
+                        && !name.starts_with('-')
+                        && !name.chars().any(|c| c.is_whitespace() || c.is_control())
+                })
+                .ok_or_else(|| {
+                    format!(
+                        "Refusing git push: branch.{local_branch}.merge is not a full branch ref (refs/heads/...), so Git resolves it against the remote's refs. Push explicitly from your terminal."
+                    )
+                })?;
+            name.to_string()
+        }
+        _ => {
+            if same_remote {
+                let upstream = upstream_ref().await?;
+                if upstream != local_ref {
+                    return Err(format!(
+                        "Refusing git push: local branch '{local_branch}' tracks a branch with a different name on its push remote, under push.default={push_default}. Push explicitly from your terminal to avoid accidentally pushing to it."
+                    ));
+                }
+            }
+            local_branch.clone()
+        }
+    };
+
+    // The destination comes from config (`branch.<name>.merge`): Git must
+    // accept it as a branch ref, and it is never repeated in a message.
+    let ref_check = git_command_isolated(
+        &["check-ref-format", &format!("refs/heads/{remote_branch}")],
+        dir,
+    )
+    .await?;
+    if !ref_check.status.success() {
+        return Err(format!(
+            "Refusing git push: the destination configured for local branch '{local_branch}' is not a valid branch name. Push explicitly from your terminal."
+        ));
+    }
+    let refspec = format!("{source_oid}^{{commit}}:refs/heads/{remote_branch}");
+    Ok(GitHubPushTarget {
+        remote,
+        remote_branch,
+        source_oid,
+        refspec,
+    })
+}
+
+/// The remote Git uses when no key names one (`remotes_remote_for_branch`):
+/// the only remote when exactly one is configured, otherwise `origin`.
+async fn default_remote(
+    dir: &std::path::Path,
+    global_config_override: Option<&std::path::Path>,
+    system_config_override: Option<&std::path::Path>,
+) -> Result<String, String> {
+    let list_dir = dir.to_path_buf();
+    let global = global_config_override.map(std::path::Path::to_path_buf);
+    let system = system_config_override.map(std::path::Path::to_path_buf);
+    let out = tokio::task::spawn_blocking(move || {
+        crate::coding_git::run_effective_config_only_git_output(
+            &list_dir,
+            &[std::ffi::OsString::from("remote")],
+            global.as_deref(),
+            system.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| format!("Git config inspection task failed: {e}"))??;
+    if !out.status.success() {
+        return Err("Refusing git push: failed to list the configured remotes.".to_string());
+    }
+    // A name that is not UTF-8 refuses: a lossy conversion could name another.
+    let listed = std::str::from_utf8(&out.stdout).map_err(|_| {
+        "Refusing git push: a configured remote name is not valid UTF-8.".to_string()
+    })?;
+    let remotes: Vec<&str> = listed.lines().filter(|name| !name.is_empty()).collect();
+    Ok(match remotes.as_slice() {
+        [only] => (*only).to_string(),
+        _ => "origin".to_string(),
+    })
+}
+
+/// Check whether any effective remote URL reported by Git's own config engine
+/// (`remote -v` in the effective `system` + `global` + `repo` scope, transport-free
+/// and with all executable keys neutralized) targets the connected GitHub
+/// `owner/repo`. Evaluates ONLY the post-rewrite URLs produced by Git, never
+/// pre-rewrite raw URLs.
+async fn effective_remotes_match_github_repo(
+    dir: &std::path::Path,
+    owner: &str,
+    repo: &str,
+    global_config_override: Option<&std::path::Path>,
+    system_config_override: Option<&std::path::Path>,
+) -> Result<bool, String> {
+    let dir_buf = dir.to_path_buf();
+    let global_override = global_config_override.map(|p| p.to_path_buf());
+    let system_override = system_config_override.map(|p| p.to_path_buf());
+    let remote_out = tokio::task::spawn_blocking(move || {
+        crate::coding_git::run_effective_config_only_git_output(
+            &dir_buf,
+            &[
+                std::ffi::OsString::from("remote"),
+                std::ffi::OsString::from("-v"),
+            ],
+            global_override.as_deref(),
+            system_override.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| format!("Git remote inspection task failed: {}", e))??;
+
+    if !remote_out.status.success() {
+        return Ok(false);
+    }
+    let remote_output = String::from_utf8_lossy(&remote_out.stdout);
+    Ok(remote_output
+        .lines()
+        .any(|line| remote_matches_repo(line, owner, repo)))
+}
+
+/// Ensure the resolved push destination branch matches the upload branch active
+/// in the GitHub panel before executing `github_push_local`.
+fn validate_push_target_matches_upload_branch(
+    target: &GitHubPushTarget,
+    upload_branch: &str,
+) -> Result<(), String> {
+    if target.remote_branch != upload_branch {
+        // The pushed-to name comes from config and is not repeated.
+        return Err(format!(
+            "Refusing git push: the local branch pushes to a different branch than the connected GitHub upload branch '{upload_branch}'. Switch branches or push manually from your terminal."
+        ));
+    }
+    Ok(())
+}
+
+/// Bind `github_push_local` to the exact repository, branch, and source commit
+/// confirmed by the user in the GUI sync warning dialog so context changes
+/// between confirmation and push execution cannot retarget the push.
+fn verify_confirmed_push_binding(
+    target: &GitHubPushTarget,
+    owner: &str,
+    repo: &str,
+    active_branch: &str,
+    expected_repo: Option<&str>,
+    expected_branch: Option<&str>,
+    expected_source_oid: Option<&str>,
+) -> Result<(), String> {
+    validate_push_target_matches_upload_branch(target, active_branch)?;
+    let (Some(confirmed_repo), Some(confirmed_branch), Some(confirmed_oid)) =
+        (expected_repo, expected_branch, expected_source_oid)
+    else {
+        return Err(
+            "Refusing git push: missing confirmation. Review the destination again.".into(),
+        );
+    };
+    let current_repo = format!("{owner}/{repo}");
+    if !confirmed_repo.eq_ignore_ascii_case(&current_repo) {
+        return Err(format!(
+            "Refusing git push: connected GitHub repository changed from '{confirmed_repo}' to '{current_repo}' since confirmation."
+        ));
+    }
+    if confirmed_branch != active_branch {
+        return Err(format!(
+            "Refusing git push: destination branch changed from '{confirmed_branch}' to '{active_branch}' since confirmation."
+        ));
+    }
+    if confirmed_oid != target.source_oid {
+        return Err(
+            "Refusing git push: local branch moved since confirmation. Review the new commits and confirm again."
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+/// Resolve the exact effective push destination URLs using Git's own config
+/// hierarchy (`system` + `global` + `repo`, matching `git push` transport
+/// selection including global/system `remote.<name>.url`, multi-valued
+/// `remote.<name>.pushurl`, `url.*.pushInsteadOf`, and `url.*.insteadOf`)
+/// without starting any transport or running hooks/helpers.
+async fn resolve_effective_github_push_urls(
+    dir: &std::path::Path,
+    push_remote: &str,
+    global_config_override: Option<&std::path::Path>,
+    system_config_override: Option<&std::path::Path>,
+) -> Result<Vec<String>, String> {
+    let dir_buf = dir.to_path_buf();
+    let remote_owned = push_remote.to_string();
+    let global_override = global_config_override.map(|p| p.to_path_buf());
+    let system_override = system_config_override.map(|p| p.to_path_buf());
+    let push_urls_out = tokio::task::spawn_blocking(move || {
+        crate::coding_git::effective_push_url_output(
+            &dir_buf,
+            &remote_owned,
+            global_override.as_deref(),
+            system_override.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| format!("Git push URL inspection task failed: {}", e))??;
+
+    if !push_urls_out.status.success() {
+        return Err("Failed to resolve effective git push destinations".to_string());
+    }
+    let urls: Vec<String> = std::str::from_utf8(&push_urls_out.stdout)
+        .map_err(|_| "Invalid git push destination encoding")?
+        .split_terminator('\n')
+        .map(str::to_owned)
+        .collect();
+    if urls.is_empty() {
+        return Err("No effective git push destinations resolved".to_string());
+    }
+    Ok(urls)
+}
+
+/// Validate that every effective push URL Git will dispatch for `push_remote`
+/// (resolved from the exact same `system` + `global` + `repo` config scope as
+/// `git push`) points strictly to the connected GitHub `owner/repo`. Never
+/// includes raw `push_remote` values or URLs in returned errors.
+async fn validate_github_push_urls(
+    dir: &std::path::Path,
+    push_remote: &str,
+    owner: &str,
+    repo: &str,
+    global_config_override: Option<&std::path::Path>,
+    system_config_override: Option<&std::path::Path>,
+) -> Result<Vec<String>, String> {
+    let push_urls = resolve_effective_github_push_urls(
+        dir,
+        push_remote,
+        global_config_override,
+        system_config_override,
+    )
+    .await
+    .map_err(|_| {
+        format!(
+            "Local repo push remote does not match connected GitHub repo {}/{}",
+            owner, repo
+        )
+    })?;
+
+    if !push_urls
+        .iter()
+        .all(|url| push_url_matches_github_repo(url, owner, repo))
+    {
+        return Err(format!(
+            "Local repo push remote does not match connected GitHub repo {}/{}",
+            owner, repo
+        ));
+    }
+    Ok(push_urls)
+}
+
+/// One config value as `git push` reads it: system, global and repository
+/// scopes in Git's order (last value wins), through a config parse only, no
+/// transport, kept exactly as Git holds it (an empty value is `Some("")`,
+/// which Git does not read as absent). `None` when absent; a read error
+/// refuses.
+async fn read_push_config_value(
+    dir: &std::path::Path,
+    key: &str,
+    global_config_override: Option<&std::path::Path>,
+    system_config_override: Option<&std::path::Path>,
+) -> Result<Option<String>, String> {
+    let dir_buf = dir.to_path_buf();
+    let key_owned = key.to_string();
+    let global_override = global_config_override.map(|p| p.to_path_buf());
+    let system_override = system_config_override.map(|p| p.to_path_buf());
+    let value = tokio::task::spawn_blocking(move || {
+        crate::coding_git::read_effective_git_config_entry(
+            &dir_buf,
+            &key_owned,
+            None,
+            global_override.as_deref(),
+            system_override.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| format!("Git config inspection task failed: {e}"))?
+    .map_err(|_| format!("Refusing git push: failed to read {key}."))?;
+    value
+        .map(|raw| {
+            String::from_utf8(raw)
+                .map_err(|_| format!("Refusing git push: {key} is not valid UTF-8."))
+        })
+        .transpose()
+}
+
+/// Resolve the remote name that `git push` will target for `dir`, reading
+/// the effective config (system, global and repository scopes, no transport)
+/// in Git's documented precedence order:
+/// `branch.<name>.pushRemote` -> `remote.pushDefault` -> `branch.<name>.remote`
+/// -> Git's default remote (`default_remote`: the only remote, else `origin`).
+/// Never derives the remote name by splitting a ref string on `/`, so remote
+/// names containing `/` (e.g. `team/fork`) are preserved intact. Production
+/// callers read the branch once and use `resolve_github_push_remote_for_branch`.
+#[cfg(test)]
+async fn resolve_github_push_remote(
+    dir: &std::path::Path,
+    global_config_override: Option<&std::path::Path>,
+    system_config_override: Option<&std::path::Path>,
+) -> Result<String, String> {
+    let branch = current_local_branch(dir).await?;
+    resolve_github_push_remote_for_branch(
+        dir,
+        branch.as_deref(),
+        global_config_override,
+        system_config_override,
+    )
+    .await
+}
+
+/// The push remote for `branch` (`None`: detached HEAD), so a caller that
+/// already read the branch selects its remote for that same branch, not for
+/// one HEAD moved to since.
+async fn resolve_github_push_remote_for_branch(
+    dir: &std::path::Path,
+    branch: Option<&str>,
+    global_config_override: Option<&std::path::Path>,
+    system_config_override: Option<&std::path::Path>,
+) -> Result<String, String> {
+    let mut keys: Vec<String> = Vec::with_capacity(3);
+    if let Some(branch_name) = branch {
+        keys.push(format!("branch.{branch_name}.pushRemote"));
+    }
+    keys.push("remote.pushDefault".to_string());
+    if let Some(branch_name) = branch {
+        keys.push(format!("branch.{branch_name}.remote"));
+    }
+
+    // The first key set decides, as in Git; set to an empty value it leaves
+    // Git no push destination ("No configured push destination").
+    let mut candidate: Option<String> = None;
+    for key in &keys {
+        if let Some(value) =
+            read_push_config_value(dir, key, global_config_override, system_config_override).await?
+        {
+            if value.is_empty() {
+                return Err(format!(
+                    "Refusing git push: {key} is empty, so Git has no push destination."
+                ));
+            }
+            candidate = Some(value);
+            break;
+        }
+    }
+
+    let remote = match candidate {
+        Some(remote) => remote,
+        None => default_remote(dir, global_config_override, system_config_override).await?,
+    };
+    if remote.is_empty()
+        || remote.starts_with('-')
+        || remote.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        // The value can be a URL with a credential: it is not repeated.
+        return Err(
+            "Refusing git push: the configured push remote is not a valid remote name.".to_string(),
+        );
+    }
+    Ok(remote)
 }
 
 /// SEC-GH-002/003: Validate and canonicalize a local path for git operations.
 /// Returns the canonical path only if it is a real directory containing a `.git` folder.
 fn validate_local_git_path(local_path: &str) -> Result<std::path::PathBuf, String> {
-    let canonical = std::fs::canonicalize(local_path)
+    let canonical = crate::coding_git::canonicalize_plain(std::path::Path::new(local_path))
         .map_err(|e| format!("Invalid local path '{}': {}", local_path, e))?;
     let meta = std::fs::metadata(&canonical)
         .map_err(|e| format!("Cannot access '{}': {}", canonical.display(), e))?;
@@ -15884,16 +16997,280 @@ fn validate_local_git_path(local_path: &str) -> Result<std::path::PathBuf, Strin
     Ok(canonical)
 }
 
-/// Helper: run an async git command with non-interactive environment guards.
-async fn git_command(args: &[&str], dir: &std::path::Path) -> Result<std::process::Output, String> {
-    tokio::process::Command::new("git")
-        .args(args)
+/// Build the `git push` command with non-interactive environment guards and
+/// the per-call nonce-alias config env. Used for user-initiated `git push`
+/// where global SSH/credential config is required while hooks, non-HTTPS/SSH
+/// protocols, submodule push, signing, lazy fetch, fsmonitor, and inherited
+/// redirection vars stay blocked.
+fn build_github_push_command(
+    dispatch: &GitHubPushDispatch,
+    dir: &std::path::Path,
+) -> tokio::process::Command {
+    build_github_push_command_with_extra_config(dispatch, dir, &[])
+}
+
+fn build_github_push_command_with_extra_config(
+    dispatch: &GitHubPushDispatch,
+    dir: &std::path::Path,
+    extra_config: &[(&str, &str)],
+) -> tokio::process::Command {
+    let mut cmd = tokio::process::Command::new("git");
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    for var in crate::coding_git::STRIPPED_GIT_ENV_VARS {
+        // Keep user's ambient GIT_SSH / GIT_SSH_COMMAND if explicitly set by their shell,
+        // while clearing repository-redirection and config-injection variables.
+        if *var != "GIT_SSH" && *var != "GIT_SSH_COMMAND" {
+            cmd.env_remove(var);
+        }
+    }
+    cmd.args([
+        "--no-pager",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        &format!("core.hooksPath={}", crate::coding_git::NULL_DEVICE),
+        "-c",
+        "core.pager=cat",
+        "-c",
+        "core.askPass=",
+        "-c",
+        "protocol.allow=never",
+        "-c",
+        "protocol.ext.allow=never",
+        "-c",
+        "protocol.https.allow=always",
+        "-c",
+        "protocol.ssh.allow=always",
+        "-c",
+        "push.gpgSign=false",
+        "-c",
+        "push.recurseSubmodules=no",
+        "-c",
+        "submodule.recurse=false",
+    ]);
+    for (key, value) in extra_config {
+        cmd.arg("-c").arg(format!("{key}={value}"));
+    }
+    cmd.args(&dispatch.args)
         .current_dir(dir)
+        // English diagnostics so `github_push_failure_message` matches fixed
+        // Git markers reliably without ever forwarding stderr bytes.
+        .env("LC_ALL", "C")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_ASKPASS", "")
-        .output()
+        .env("GIT_PAGER", "cat")
+        .env("GIT_NO_LAZY_FETCH", "1");
+    for (key, value) in &dispatch.env {
+        cmd.env(key, value);
+    }
+    cmd
+}
+
+/// Helper: run a read-only git command with full config/filter/hook isolation.
+async fn git_command_isolated(
+    args: &[&str],
+    dir: &std::path::Path,
+) -> Result<std::process::Output, String> {
+    let dir_buf = dir.to_path_buf();
+    let owned_args: Vec<std::ffi::OsString> =
+        args.iter().map(|a| std::ffi::OsString::from(*a)).collect();
+    tokio::task::spawn_blocking(move || {
+        crate::coding_git::run_isolated_git_output(&dir_buf, &owned_args)
+    })
+    .await
+    .map_err(|e| format!("Git command task failed: {}", e))?
+}
+
+/// What the GitHub sync warning may offer for a local repository.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct LocalPushEligibility {
+    /// The remote a local push would use, when it resolves.
+    push_remote: Option<String>,
+    /// The branch a local push would update, when it resolves.
+    push_branch: Option<String>,
+    /// The commit OID read when resolving the current branch, whether or not
+    /// Push First is offered, so the unpushed count always tracks the latest
+    /// branch read even if Push First is later withheld (e.g. LFS refusal).
+    resolved_source_oid: Option<String>,
+    /// Push First is offered: the push updates the connected branch and every
+    /// push URL of the selected remote points to the connected repository.
+    push_first_available: bool,
+    /// The commit Push First is bound to, only when it is offered.
+    expected_source_oid: Option<String>,
+}
+
+/// Decide whether "Push First" can be offered: the resolved push must update
+/// `upload_branch`, and the selected remote's effective push URLs (not its
+/// fetch URL) must all target `owner/repo`. A fetch URL on the connected
+/// repository with a push URL on a fork offers no Push First, since the push
+/// itself would be refused. The transport-free checks `github_push_local`
+/// runs before dispatch run here too (the repository push-config guard and
+/// push URL validation), so a configuration the push would refuse never offers
+/// the button; the push repeats them for changes made after.
+async fn local_push_eligibility(
+    dir: &std::path::Path,
+    owner: &str,
+    repo: &str,
+    upload_branch: &str,
+    global_config_override: Option<&std::path::Path>,
+    system_config_override: Option<&std::path::Path>,
+) -> LocalPushEligibility {
+    let Ok(target) =
+        resolve_github_push_target_with_config(dir, global_config_override, system_config_override)
+            .await
+    else {
+        return LocalPushEligibility::default();
+    };
+    let available = validate_push_target_matches_upload_branch(&target, upload_branch).is_ok()
+        && push_dispatch_preflight(
+            dir,
+            &target.remote,
+            owner,
+            repo,
+            global_config_override,
+            system_config_override,
+        )
         .await
-        .map_err(|e| format!("Failed to run git {}: {}", args.first().unwrap_or(&""), e))
+        .is_ok();
+    LocalPushEligibility {
+        push_remote: Some(target.remote.clone()),
+        push_branch: Some(target.remote_branch.clone()),
+        resolved_source_oid: Some(target.source_oid.clone()),
+        push_first_available: available,
+        expected_source_oid: available.then(|| target.source_oid.clone()),
+    }
+}
+
+/// Whether the outgoing Git LFS scan `github_push_local` runs before
+/// dispatch passes for the push `eligibility` describes, from the
+/// destination tip the sync check read.
+async fn outgoing_lfs_scan_passes(
+    dir: &std::path::Path,
+    eligibility: &LocalPushEligibility,
+    confirmed_remote_tip: &str,
+    global_config_override: Option<&std::path::Path>,
+    system_config_override: Option<&std::path::Path>,
+) -> bool {
+    let (Some(remote), Some(branch), Some(source)) = (
+        eligibility.push_remote.clone(),
+        eligibility.push_branch.clone(),
+        eligibility.expected_source_oid.clone(),
+    ) else {
+        return false;
+    };
+    let scan_dir = dir.to_path_buf();
+    let tip = confirmed_remote_tip.to_string();
+    let global = global_config_override.map(std::path::Path::to_path_buf);
+    let system = system_config_override.map(std::path::Path::to_path_buf);
+    tokio::task::spawn_blocking(move || {
+        crate::coding_git::reject_outgoing_lfs_push_for_commit_with_options(
+            &scan_dir,
+            &remote,
+            Some(&branch),
+            &source,
+            crate::coding_git::PushHistoryBase::ConfirmedTip(&tip),
+            global.as_deref(),
+            system.as_deref(),
+        )
+        .is_ok()
+    })
+    .await
+    .unwrap_or(false)
+}
+
+/// The transport-free checks a push of `remote` passes before dispatch: no
+/// unsafe repository push config and push URLs that all target `owner/repo`.
+/// Returns the validated URLs.
+async fn push_dispatch_preflight(
+    dir: &std::path::Path,
+    remote: &str,
+    owner: &str,
+    repo: &str,
+    global_config_override: Option<&std::path::Path>,
+    system_config_override: Option<&std::path::Path>,
+) -> Result<Vec<String>, String> {
+    let config_dir = dir.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        crate::coding_git::reject_unsafe_repo_push_config(&config_dir)
+    })
+    .await
+    .map_err(|e| format!("Git config inspection task failed: {e}"))??;
+    let urls = validate_github_push_urls(
+        dir,
+        remote,
+        owner,
+        repo,
+        global_config_override,
+        system_config_override,
+    )
+    .await?;
+    if urls.is_empty() {
+        return Err("No effective git push destinations resolved".to_string());
+    }
+    Ok(urls)
+}
+
+/// The commit the unpushed count runs to: the latest resolved branch OID when
+/// the branch resolved (so withholding Push First after an LFS refusal keeps
+/// the count of the scanned commit instead of dropping back to a stale earlier
+/// HEAD), otherwise `local_head` (e.g. detached HEAD or refused config).
+fn unpushed_count_head<'a>(eligibility: &'a LocalPushEligibility, local_head: &'a str) -> &'a str {
+    eligibility
+        .resolved_source_oid
+        .as_deref()
+        .unwrap_or(local_head)
+}
+
+/// The count the sync warning shows: commits the connected branch lacks, up
+/// to `unpushed_count_head`.
+async fn unpushed_commits_for_warning(
+    dir: &std::path::Path,
+    remote_head: &str,
+    local_head: &str,
+    eligibility: &LocalPushEligibility,
+) -> Result<u32, String> {
+    count_unpushed_commits(
+        dir,
+        remote_head,
+        unpushed_count_head(eligibility, local_head),
+    )
+    .await
+}
+
+/// Local commits (`remote_head..local_head`) the connected branch lacks,
+/// counted whatever branch a local push would update. A remote tip unknown
+/// locally counts as nothing to report.
+async fn count_unpushed_commits(
+    dir: &std::path::Path,
+    remote_head: &str,
+    local_head: &str,
+) -> Result<u32, String> {
+    let is_oid = |value: &str| !value.is_empty() && value.bytes().all(|b| b.is_ascii_hexdigit());
+    if !is_oid(remote_head) || !is_oid(local_head) {
+        return Ok(0);
+    }
+    let count_out = git_command_isolated(
+        &[
+            "rev-list",
+            "--count",
+            &format!("{remote_head}..{local_head}"),
+            "--",
+        ],
+        dir,
+    )
+    .await?;
+    Ok(if count_out.status.success() {
+        String::from_utf8_lossy(&count_out.stdout)
+            .trim()
+            .parse::<u32>()
+            .unwrap_or(0)
+    } else {
+        0
+    })
 }
 
 /// Check if the local working directory has unpushed commits for the connected GitHub repo.
@@ -15918,29 +17295,33 @@ pub async fn github_check_local_sync(
     let owner = github.owner().to_string();
     let repo = github.repo().to_string();
 
-    // Validate and canonicalize the local path
+    // Validate and canonicalize the local path and ensure worktree containment
     let canonical = match validate_local_git_path(&local_path) {
         Ok(p) => p,
         Err(_) => return Ok(serde_json::json!({"is_local_repo": false})),
     };
-
-    // Check if local repo's remote matches this GitHub repo
-    let remote_out = git_command(&["remote", "-v"], &canonical).await?;
-    if !remote_out.status.success() {
+    let check_dir = canonical.clone();
+    let valid_root = tokio::task::spawn_blocking(move || {
+        crate::coding_git::validate_git_context_root(&check_dir, false)
+    })
+    .await
+    .map_err(|e| format!("Git validation task failed: {}", e))?;
+    if valid_root.is_err() {
         return Ok(serde_json::json!({"is_local_repo": false}));
     }
-    let remote_output = String::from_utf8_lossy(&remote_out.stdout).to_string();
 
-    let matches = remote_output
-        .lines()
-        .any(|line| remote_matches_repo(line, &owner, &repo));
+    // Check if local repo's effective remotes match this GitHub repo (using
+    // Git's own config engine so global/system `insteadOf`/`pushInsteadOf` and
+    // explicit `pushurl` rules are evaluated faithfully without starting a transport).
+    let matches =
+        effective_remotes_match_github_repo(&canonical, &owner, &repo, None, None).await?;
 
     if !matches {
         return Ok(serde_json::json!({"is_local_repo": true, "repo_matches": false}));
     }
 
     // Get local HEAD
-    let head_out = git_command(&["rev-parse", "HEAD"], &canonical).await?;
+    let head_out = git_command_isolated(&["rev-parse", "HEAD"], &canonical).await?;
     let local_head = if head_out.status.success() {
         String::from_utf8_lossy(&head_out.stdout).trim().to_string()
     } else {
@@ -15951,6 +17332,7 @@ pub async fn github_check_local_sync(
 
     // Get remote HEAD via GitHub API
     let branch = github.active_branch().to_string();
+
     let remote_head = {
         match github
             .client_mut()
@@ -15986,20 +17368,66 @@ pub async fn github_check_local_sync(
         }
     };
 
-    // Count unpushed commits
-    let count_out = git_command(
-        &["rev-list", &format!("{}..HEAD", remote_head), "--count"],
+    // The rest is local Git work: the provider is free for other commands.
+    drop(provider_guard);
+    local_sync_report(
         &canonical,
+        &owner,
+        &repo,
+        &branch,
+        &local_head,
+        &remote_head,
+        None,
+        None,
     )
-    .await?;
-    let unpushed_count = if count_out.status.success() {
-        String::from_utf8_lossy(&count_out.stdout)
-            .trim()
-            .parse::<u32>()
-            .unwrap_or(0)
-    } else {
-        0
-    };
+    .await
+}
+
+/// The sync warning's report once the local and connected tips are read.
+/// Push First is offered only for a push of the connected branch, through a
+/// remote whose push URLs all point to the connected repository, that the
+/// push's own preflight and LFS scan would let through; it is bound to the
+/// commit resolved here. The unpushed count is reported whether or not Push
+/// First is offered (the warning keeps Continue and Cancel either way), and
+/// always runs to the resolved commit when the branch resolved.
+#[allow(clippy::too_many_arguments)]
+async fn local_sync_report(
+    dir: &std::path::Path,
+    owner: &str,
+    repo: &str,
+    branch: &str,
+    local_head: &str,
+    remote_head: &str,
+    global_config_override: Option<&std::path::Path>,
+    system_config_override: Option<&std::path::Path>,
+) -> Result<serde_json::Value, String> {
+    let mut eligibility = local_push_eligibility(
+        dir,
+        owner,
+        repo,
+        branch,
+        global_config_override,
+        system_config_override,
+    )
+    .await;
+    let unpushed_count =
+        unpushed_commits_for_warning(dir, remote_head, local_head, &eligibility).await?;
+    // The push's outgoing Git LFS scan, only when there is something to push
+    // and Push First would be offered: it reads the outgoing history.
+    if unpushed_count > 0
+        && eligibility.push_first_available
+        && !outgoing_lfs_scan_passes(
+            dir,
+            &eligibility,
+            remote_head,
+            global_config_override,
+            system_config_override,
+        )
+        .await
+    {
+        eligibility.push_first_available = false;
+        eligibility.expected_source_oid = None;
+    }
 
     Ok(serde_json::json!({
         "is_local_repo": true,
@@ -16008,6 +17436,10 @@ pub async fn github_check_local_sync(
         "remote_head": remote_head,
         "unpushed_count": unpushed_count,
         "branch": branch,
+        "push_branch": eligibility.push_branch,
+        "push_matches_upload_branch": eligibility.push_first_available,
+        "expected_repo": format!("{owner}/{repo}"),
+        "expected_source_oid": eligibility.expected_source_oid,
     }))
 }
 
@@ -16017,48 +17449,258 @@ pub async fn github_check_local_sync(
 pub async fn github_push_local(
     state: State<'_, ProviderState>,
     local_path: String,
+    expected_repo: Option<String>,
+    expected_branch: Option<String>,
+    expected_source_oid: Option<String>,
 ) -> Result<serde_json::Value, String> {
-    // Validate the local path
+    // Validate the local path and ensure worktree containment
     let canonical = validate_local_git_path(&local_path)?;
+    let check_dir = canonical.clone();
+    tokio::task::spawn_blocking(move || {
+        crate::coding_git::validate_git_context_root(&check_dir, false)
+    })
+    .await
+    .map_err(|e| format!("Git validation task failed: {}", e))??;
 
-    // Verify the repo remote matches the connected GitHub repo
-    {
+    let push_cfg_dir = canonical.clone();
+    tokio::task::spawn_blocking(move || {
+        crate::coding_git::reject_unsafe_repo_push_config(&push_cfg_dir)
+    })
+    .await
+    .map_err(|e| format!("Git config inspection task failed: {}", e))??;
+
+    let push_target = resolve_github_push_target(&canonical).await?;
+
+    // Verify the active GitHub provider, confirm the push destination matches
+    // the GUI confirmation binding, and query the confirmed branch tip directly
+    // at the GitHub push destination so LFS preflight never relies on stale
+    // fetch-side tracking refs.
+    let (owner, repo, confirmed_remote_tip) = {
         let mut provider_guard = state.provider.lock().await;
         let provider = provider_guard
             .as_mut()
             .ok_or_else(|| "Not connected to any provider".to_string())?;
-        if is_plain_github_provider(provider.as_mut()) {
-            let github = crate::crypt_overlay_provider::concrete_provider_mut(&mut **provider)
-                .as_any_mut()
-                .downcast_mut::<crate::providers::github::GitHubProvider>()
-                .ok_or_else(|| "Failed to access GitHub provider".to_string())?;
-            let owner = github.owner().to_string();
-            let repo = github.repo().to_string();
-
-            let remote_out = git_command(&["remote", "-v"], &canonical).await?;
-            let remote_output = String::from_utf8_lossy(&remote_out.stdout).to_string();
-            let matches = remote_output
-                .lines()
-                .any(|line| remote_matches_repo(line, &owner, &repo));
-            if !matches {
-                return Err(format!(
-                    "Local repo remote does not match connected GitHub repo {}/{}",
-                    owner, repo
-                ));
-            }
+        if !is_plain_github_provider(provider.as_mut()) {
+            return Err("This operation is only available for GitHub".to_string());
         }
+        let github = crate::crypt_overlay_provider::concrete_provider_mut(&mut **provider)
+            .as_any_mut()
+            .downcast_mut::<crate::providers::github::GitHubProvider>()
+            .ok_or_else(|| "Failed to access GitHub provider".to_string())?;
+        let owner = github.owner().to_string();
+        let repo = github.repo().to_string();
+        let active_branch = github.active_branch().to_string();
+        verify_confirmed_push_binding(
+            &push_target,
+            &owner,
+            &repo,
+            &active_branch,
+            expected_repo.as_deref(),
+            expected_branch.as_deref(),
+            expected_source_oid.as_deref(),
+        )?;
+        let confirmed_tip = github
+            .client_mut()
+            .get_json::<serde_json::Value>(&format!(
+                "/repos/{}/{}/git/ref/heads/{}",
+                owner,
+                repo,
+                urlencoding::encode(&push_target.remote_branch)
+            ))
+            .await
+            .ok()
+            .and_then(|val| {
+                val.get("object")
+                    .and_then(|o| o.get("sha"))
+                    .and_then(|s| s.as_str())
+                    .map(|s| s.trim().to_string())
+            })
+            .filter(|sha| {
+                sha.len() == push_target.source_oid.len()
+                    && sha.bytes().all(|c| c.is_ascii_hexdigit())
+            });
+        (owner, repo, confirmed_tip)
+    };
+
+    let push_remote = push_target.remote;
+    let push_refspec = push_target.refspec;
+    let validated_urls =
+        validate_github_push_urls(&canonical, &push_remote, &owner, &repo, None, None).await?;
+
+    let lfs_check_dir = canonical.clone();
+    let lfs_remote = push_remote.clone();
+    let push_branch = push_target.remote_branch;
+    let lfs_remote_branch = push_branch.clone();
+    let lfs_source_oid = push_target.source_oid;
+    let lease_tip = tokio::task::spawn_blocking(move || {
+        let history_base = match confirmed_remote_tip.as_deref() {
+            Some(tip) => crate::coding_git::PushHistoryBase::ConfirmedTip(tip),
+            None => crate::coding_git::PushHistoryBase::EmptyDestination,
+        };
+        crate::coding_git::reject_outgoing_lfs_push_for_commit(
+            &lfs_check_dir,
+            &lfs_remote,
+            Some(&lfs_remote_branch),
+            &lfs_source_oid,
+            history_base,
+        )
+    })
+    .await
+    .map_err(|e| format!("Git LFS check task failed: {}", e))??;
+
+    // The LFS scan can be long. Reject config drift before dispatching the
+    // pinned refspec: the same transport-free checks Push First eligibility
+    // ran, and the same destinations as before the scan.
+    if push_dispatch_preflight(&canonical, &push_remote, &owner, &repo, None, None).await?
+        != validated_urls
+    {
+        return Err("Refusing git push: destinations changed during preflight.".into());
     }
 
-    let output = git_command(&["push"], &canonical).await?;
+    // Push through a per-call nonce alias (`aeroftp-push-<uuid>/target:`)
+    // mapped to the validated URL by a command-scope `GIT_CONFIG_COUNT`
+    // `pushInsteadOf` rule: any live config edit (`pushInsteadOf`,
+    // `insteadOf`, `[remote "<url>"]`, or `.git/remotes`) written after the
+    // check cannot redirect the push, while user SSH and credential settings
+    // still apply.
+    let destination = validated_urls
+        .first()
+        .ok_or_else(|| "No effective git push destinations resolved".to_string())?;
+    let dispatch = github_push_dispatch(
+        destination,
+        &push_refspec,
+        &push_branch,
+        lease_tip.as_deref(),
+    );
+    dispatch_github_push(&canonical, &dispatch).await
+}
 
+/// Prepared `git push` invocation: a per-call alias (`aeroftp-push-<uuid>/target:`)
+/// with the random UUID before `/` (so Git 2.54+'s `pushRepoLooksLikeRef`
+/// check never mistakes `<prefix>/<rest>` for a typo of a static remote named
+/// `aeroftp-push`), containing `/` (never a remote nick, so `.git/remotes` and
+/// `.git/branches` are never read) and no `::` (never a remote helper), paired
+/// with a `GIT_CONFIG_COUNT` `url.<validated_url>.pushInsteadOf = <alias>`
+/// rule so Git rewrites the alias once to the exact validated URL and no live
+/// config rule can override or re-rewrite it. Git older than 2.31 ignores
+/// `GIT_CONFIG_COUNT`, leaves the alias as a local path, and fails closed
+/// under `protocol.allow=never`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GitHubPushDispatch {
+    alias: String,
+    args: Vec<String>,
+    env: Vec<(String, String)>,
+}
+
+/// Build the final `git push` dispatch for a validated destination URL, pinned
+/// refspec, and optional lease on the destination tip verified by the LFS scan.
+fn github_push_dispatch(
+    destination_url: &str,
+    refspec: &str,
+    remote_branch: &str,
+    lease_tip: Option<&str>,
+) -> GitHubPushDispatch {
+    let alias = format!("aeroftp-push-{}/target:", uuid::Uuid::new_v4().simple());
+    let mut args: Vec<String> = [
+        "push",
+        "--no-verify",
+        "--no-signed",
+        "--no-follow-tags",
+        "--recurse-submodules=no",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    if let Some(tip) = lease_tip {
+        args.push(format!(
+            "--force-with-lease=refs/heads/{remote_branch}:{tip}"
+        ));
+    }
+    args.push("--".to_string());
+    args.push(alias.clone());
+    args.push(refspec.to_string());
+    let env = vec![
+        ("GIT_CONFIG_COUNT".to_string(), "1".to_string()),
+        (
+            "GIT_CONFIG_KEY_0".to_string(),
+            format!("url.{destination_url}.pushInsteadOf"),
+        ),
+        ("GIT_CONFIG_VALUE_0".to_string(), alias.clone()),
+    ];
+    GitHubPushDispatch { alias, args, env }
+}
+
+/// Execute a prepared `git push` and translate its outcome without forwarding
+/// raw Git transport stdout or stderr (which can carry opaque SSH wrapper,
+/// credential helper, trace, or remote output).
+async fn dispatch_github_push(
+    canonical: &std::path::Path,
+    dispatch: &GitHubPushDispatch,
+) -> Result<serde_json::Value, String> {
+    let cmd = build_github_push_command(dispatch, canonical);
+    dispatch_github_push_command(cmd).await
+}
+
+async fn dispatch_github_push_command(
+    mut cmd: tokio::process::Command,
+) -> Result<serde_json::Value, String> {
+    let output = cmd
+        .output()
+        .await
+        .map_err(|e| format!("Failed to run git push: {e}"))?;
     if output.status.success() {
         Ok(serde_json::json!({
             "status": "ok",
-            "message": String::from_utf8_lossy(&output.stdout).trim().to_string(),
+            "message": "Push completed.",
         }))
     } else {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        Err(format!("git push failed: {}", stderr))
+        Err(format!(
+            "git push failed: {}",
+            github_push_failure_message(&output.status, &output.stderr)
+        ))
+    }
+}
+
+/// Classify a failed `git push` (`LC_ALL=C`) into a fixed allowlisted English
+/// message. No bytes from `stderr` are ever copied into the returned string.
+fn github_push_failure_message(status: &std::process::ExitStatus, stderr: &[u8]) -> String {
+    let text = String::from_utf8_lossy(stderr);
+    if text.contains("(stale info)") {
+        "The connected branch changed on GitHub since the check. Check again before pushing."
+            .to_string()
+    } else if text.contains("[rejected]")
+        && (text.contains("(fetch first)") || text.contains("(non-fast-forward)"))
+    {
+        "GitHub has commits that are not in your local branch. Pull or rebase first.".to_string()
+    } else if text.contains("[remote rejected]")
+        || text.contains("protected branch")
+        || text.contains("GH006")
+        || text.contains("GH013")
+    {
+        "GitHub refused the update (branch protection or repository rules).".to_string()
+    } else if text.contains("Permission denied (publickey)")
+        || text.contains("Authentication failed")
+        || text.contains("could not read Username")
+        || text.contains("terminal prompts disabled")
+        || text.contains("The requested URL returned error: 403")
+    {
+        "Authentication with GitHub failed. Check your SSH key or credential helper.".to_string()
+    } else if text.contains("Could not resolve host")
+        || text.contains("Connection timed out")
+        || text.contains("Connection refused")
+        || text.contains("Failed to connect")
+        || text.contains("unable to access")
+    {
+        "Could not reach GitHub.".to_string()
+    } else {
+        match status.code() {
+            Some(code) => {
+                format!(
+                    "git push failed (exit code {code}). Run git push in a terminal for details."
+                )
+            }
+            None => "git push failed. Run git push in a terminal for details.".to_string(),
+        }
     }
 }
 
@@ -17432,6 +19074,7 @@ mod tests {
             serde_json::json!({
                 "message": "Connected to x via github",
                 "warnings": ["this connection's"],
+                "account_stamp": "",
             })
         );
         assert_eq!(
@@ -19511,13 +21154,19 @@ mod tests {
     }
 
     use super::{
-        decrypt_rel_aerocrypt, discovery_bucket_placeholder, drain_in_flight_transfers,
-        normalize_aerocrypt_remote_files_for_compare, normalize_rclone_remote_files_for_compare,
-        normalize_remote_files_for_compare, oauth_callback_endpoint, rclone_decrypted_size,
-        remote_matches_repo, resolve_compare_overlay_keys, run_cancellable_connect,
-        run_cancellable_listing, sanitize_remote_filename, verify_path_containment,
-        ConnectTokenGuard, ConnectionCancelRegistry, ListingCancelState, ProviderConnectionParams,
-        ProviderState, TransferOperationGuard, CONNECT_CANCELLED, LISTING_CANCELLED,
+        build_github_push_command_with_extra_config, count_unpushed_commits, decrypt_rel_aerocrypt,
+        discovery_bucket_placeholder, dispatch_github_push, drain_in_flight_transfers,
+        effective_remotes_match_github_repo, github_push_dispatch, github_push_failure_message,
+        local_push_eligibility, normalize_aerocrypt_remote_files_for_compare,
+        normalize_rclone_remote_files_for_compare, normalize_remote_files_for_compare,
+        oauth_callback_endpoint, push_url_matches_github_repo, rclone_decrypted_size,
+        remote_matches_repo, resolve_compare_overlay_keys, resolve_effective_github_push_urls,
+        resolve_github_push_remote, resolve_github_push_target_with_config,
+        run_cancellable_connect, run_cancellable_listing, sanitize_remote_filename,
+        validate_github_push_urls, validate_push_target_matches_upload_branch,
+        verify_confirmed_push_binding, verify_path_containment, ConnectTokenGuard,
+        ConnectionCancelRegistry, ListingCancelState, ProviderConnectionParams, ProviderState,
+        TransferOperationGuard, CONNECT_CANCELLED, LISTING_CANCELLED,
     };
     use crate::crypt_compare::decrypt_rel_rclone;
     use crate::rclone_crypt::{
@@ -20574,8 +22223,18 @@ mod tests {
                 .host,
             "https://photos.example:2283"
         );
+        // WebDAV opens the authority the server field names, its port
+        // included, whatever the port field says (review R11 on #1712).
+        let webdav = params("webdav", "files.example:2121")
+            .to_provider_config()
+            .unwrap();
+        assert_eq!(webdav.host, "files.example:2121");
+        assert_eq!(
+            crate::providers::types::WebDavConfig::opened_url(&webdav).unwrap(),
+            "https://files.example:2121"
+        );
         // Every other provider still strips a port from the server field.
-        for protocol in ["ftp", "sftp", "webdav", "azure", "koofr"] {
+        for protocol in ["ftp", "sftp", "azure", "koofr"] {
             assert_eq!(
                 params(protocol, "files.example:2121")
                     .to_provider_config()
@@ -20592,11 +22251,341 @@ mod tests {
         }
     }
 
+    /// A connect reads the saved password of its profile in Rust only when
+    /// it asks for it: a typed password wins, and a connect that does not
+    /// ask keeps its empty password and reads nothing.
+    #[test]
+    fn a_connect_reads_the_saved_password_only_when_it_asks() {
+        let asked = std::cell::RefCell::new(Vec::<String>::new());
+        let vault = |key: &str| {
+            asked.borrow_mut().push(key.to_string());
+            Ok(Some(
+                r#"{"username":"saved-key","password":"saved-secret"}"#.to_string(),
+            ))
+        };
+        let mut params = s3_params(None);
+        params.password = String::new();
+        params.profile_id = Some("srv_saved".to_string());
+
+        let config = params.to_provider_config_reading(None, &vault).unwrap();
+        assert_eq!(config.password.as_deref(), Some(""));
+        assert!(asked.borrow().is_empty(), "{:?}", asked.borrow());
+
+        params.use_saved_credential = Some(true);
+        let config = params.to_provider_config_reading(None, &vault).unwrap();
+        assert_eq!(config.password.as_deref(), Some("saved-secret"));
+        assert_eq!(config.username.as_deref(), Some("saved-key"));
+        assert_eq!(*asked.borrow(), vec!["server_srv_saved".to_string()]);
+
+        params.password = "typed".to_string();
+        let config = params.to_provider_config_reading(None, &vault).unwrap();
+        assert_eq!(config.password.as_deref(), Some("typed"));
+        assert_eq!(asked.borrow().len(), 1);
+
+        params.password = String::new();
+        let locked = |_: &str| Err("the vault is locked".to_string());
+        let err = params
+            .to_provider_config_reading(None, &locked)
+            .unwrap_err();
+        assert!(err.contains("the vault is locked"), "{err}");
+    }
+
+    /// The form stores a password raw, so a saved password that happens to
+    /// parse as JSON reconnects byte for byte: a numeric password keeps its
+    /// digits and an object with no credential field is not emptied.
+    #[test]
+    fn a_saved_connect_preserves_a_raw_password_that_parses_as_json() {
+        let mut params = s3_params(None);
+        params.username = "alice".to_string();
+        params.password = String::new();
+        params.profile_id = Some("srv_raw".to_string());
+        params.use_saved_credential = Some(true);
+        for raw in ["12345", r#"{"notasecret":1}"#] {
+            let vault = |key: &str| {
+                assert_eq!(key, "server_srv_raw");
+                Ok(Some(raw.to_string()))
+            };
+            let config = params.to_provider_config_reading(None, &vault).unwrap();
+            assert_eq!(
+                config.password.as_deref(),
+                Some(raw),
+                "the stored raw password {raw} must reach the reconnect unchanged"
+            );
+            assert_eq!(config.username.as_deref(), Some("alice"));
+        }
+    }
+
+    /// The saved username is the one every username-based option is built
+    /// from: an Uploadcare public key saved with the secret is the key the
+    /// connect uses, not the one the page sent.
+    #[test]
+    fn a_saved_username_reaches_the_options_built_from_it() {
+        let vault = |_: &str| {
+            Ok(Some(
+                r#"{"username":"saved-public","password":"saved-secret"}"#.to_string(),
+            ))
+        };
+        let mut params = s3_params(None);
+        params.protocol = "uploadcare".to_string();
+        params.username = "sent-public".to_string();
+        params.password = String::new();
+        params.profile_id = Some("srv_uc".to_string());
+        params.use_saved_credential = Some(true);
+
+        let config = params.to_provider_config_reading(None, &vault).unwrap();
+        assert_eq!(config.username.as_deref(), Some("saved-public"));
+        assert_eq!(config.password.as_deref(), Some("saved-secret"));
+        assert_eq!(
+            config.extra.get("public_key").map(String::as_str),
+            Some("saved-public")
+        );
+
+        // With no username sent, the saved one also passes the required check.
+        params.username = String::new();
+        let config = params.to_provider_config_reading(None, &vault).unwrap();
+        assert_eq!(
+            config.extra.get("public_key").map(String::as_str),
+            Some("saved-public")
+        );
+    }
+
+    /// A Filen connect that asks for its profile's saved secrets gets the
+    /// profile's API key from the vault; a key the page sent wins, and a
+    /// connect that does not ask reads nothing.
+    #[test]
+    fn a_filen_connect_reads_the_saved_api_key_only_when_it_asks() {
+        let asked = std::cell::RefCell::new(Vec::<String>::new());
+        let vault = |key: &str| {
+            asked.borrow_mut().push(key.to_string());
+            Ok(Some("saved-key".to_string()))
+        };
+        let mut params = s3_params(None);
+        params.protocol = "filen".to_string();
+        params.password = "typed".to_string();
+        params.profile_id = Some("srv_filen".to_string());
+
+        let config = params.to_provider_config_reading(None, &vault).unwrap();
+        assert_eq!(config.extra.get("filen_api_key"), None);
+        assert!(asked.borrow().is_empty(), "{:?}", asked.borrow());
+
+        params.use_saved_credential = Some(true);
+        let config = params.to_provider_config_reading(None, &vault).unwrap();
+        assert_eq!(
+            config.extra.get("filen_api_key").map(String::as_str),
+            Some("saved-key")
+        );
+        assert_eq!(*asked.borrow(), vec!["filen_api_key_srv_filen".to_string()]);
+
+        params.filen_api_key = Some("typed-key".to_string());
+        let config = params.to_provider_config_reading(None, &vault).unwrap();
+        assert_eq!(
+            config.extra.get("filen_api_key").map(String::as_str),
+            Some("typed-key")
+        );
+        assert_eq!(asked.borrow().len(), 1);
+    }
+
+    /// F1 regression test: a non-owner account saving `filen_api_key_<id>`
+    /// through the generic save path (`store_credential_dual_as`) must get
+    /// that key back when `to_provider_config_for_user` connects with
+    /// `use_saved_credential = true`, while account A and account B remain
+    /// isolated (no cross-account read and no shared-vault fallback for a
+    /// non-owner). Also verifies idempotent migration of pre-existing shared
+    /// vault Filen API keys into their owning account's partition while
+    /// orphan keys stay in the vault for the legacy owner only.
+    #[test]
+    fn a_non_owner_account_filen_api_key_resolves_from_its_partition_and_migrates_safely() {
+        let _env = crate::test_env::lock();
+        let _partition = crate::user_partitions::test_lock();
+        let dir = tempfile::TempDir::new().unwrap();
+        let previous_xdg = std::env::var_os("XDG_CONFIG_HOME");
+        let previous_passphrase = std::env::var_os("AEROFTP_USER_PASSPHRASE");
+        std::env::set_var("XDG_CONFIG_HOME", dir.path());
+        std::env::remove_var("AEROFTP_USER_PASSPHRASE");
+        crate::credential_store::CredentialStore::clear_cache();
+        crate::credential_store::CredentialStore::bootstrap_master_password("filen-f1-master")
+            .unwrap();
+        crate::credential_store::CredentialStore::unlock_with_master("filen-f1-master", None)
+            .unwrap();
+        let store = crate::credential_store::CredentialStore::from_cache().unwrap();
+        crate::user_partitions::init_or_migrate_cli(&store).unwrap();
+
+        let owner_id = crate::user_partitions::cli_get_active_user(&store)
+            .unwrap()
+            .expect("legacy owner")
+            .id;
+        let account_b = crate::user_partitions::cli_create_user(&store, "bob", None, None, None)
+            .unwrap()
+            .id;
+
+        // 1. Account B saves a Filen API key through the generic store path.
+        crate::user_partitions::store_credential_dual_as(
+            &store,
+            Some(account_b),
+            "filen_api_key_srv_bob",
+            "BOB-API-KEY",
+        )
+        .unwrap();
+        crate::user_partitions::store_credential_dual_as(
+            &store,
+            Some(account_b),
+            "server_srv_bob",
+            "bob-pass",
+        )
+        .unwrap();
+
+        let mut bob_params = s3_params(None);
+        bob_params.protocol = "filen".to_string();
+        bob_params.password = String::new();
+        bob_params.profile_id = Some("srv_bob".to_string());
+        bob_params.use_saved_credential = Some(true);
+
+        let bob_config = bob_params
+            .to_provider_config_for_user(Some(account_b))
+            .unwrap();
+        assert_eq!(
+            bob_config.extra.get("filen_api_key").map(String::as_str),
+            Some("BOB-API-KEY"),
+            "non-owner account B must read its own saved Filen API key"
+        );
+
+        // Account A (legacy owner) must NOT read account B's key.
+        let owner_probe = bob_params
+            .to_provider_config_for_user(Some(owner_id))
+            .unwrap();
+        assert_eq!(
+            owner_probe.extra.get("filen_api_key"),
+            None,
+            "legacy owner A must not read account B's Filen API key"
+        );
+
+        // 2. Account B must NOT fall back to a shared-vault key belonging to A.
+        store
+            .store("filen_api_key_srv_owner_only", "OWNER-VAULT-KEY")
+            .unwrap();
+        let mut shared_params = s3_params(None);
+        shared_params.protocol = "filen".to_string();
+        shared_params.password = "pw".to_string();
+        shared_params.profile_id = Some("srv_owner_only".to_string());
+        shared_params.use_saved_credential = Some(true);
+
+        let b_reads_a = shared_params
+            .to_provider_config_for_user(Some(account_b))
+            .unwrap();
+        assert_eq!(
+            b_reads_a.extra.get("filen_api_key"),
+            None,
+            "non-owner B must not fall back to the shared vault for A's Filen API key"
+        );
+        let a_reads_a = shared_params
+            .to_provider_config_for_user(Some(owner_id))
+            .unwrap();
+        assert_eq!(
+            a_reads_a.extra.get("filen_api_key").map(String::as_str),
+            Some("OWNER-VAULT-KEY"),
+            "legacy owner A keeps reading its own vault Filen API key"
+        );
+
+        // 3. Upgrade migration: simulate an already-aligned 4.2.8 secondary
+        // account C whose Filen API key was written only to the shared vault,
+        // plus an orphan key owned by no profile.
+        let account_c = crate::user_partitions::cli_create_user(&store, "carol", None, None, None)
+            .unwrap()
+            .id;
+        crate::user_partitions::cli_replace_server_profiles_for_user(
+            &store,
+            account_c,
+            &[serde_json::json!({
+                "id": "srv_carol_legacy",
+                "name": "Carol Filen",
+                "protocol": "filen",
+                "host": "filen.io",
+                "port": 443,
+                "username": "carol@example.test",
+                "hasStoredFilenApiKey": true
+            })],
+        )
+        .unwrap();
+        store
+            .store("filen_api_key_srv_carol_legacy", "CAROL-PRE429-KEY")
+            .unwrap();
+        store
+            .store("filen_api_key_srv_orphan", "ORPHAN-KEY")
+            .unwrap();
+        // Reset the new marker (simulating an upgrade from 4.2.8 where
+        // creds_migrated and private_tokens_aligned were already set).
+        {
+            let conn = crate::user_partitions::open_or_init_cli().unwrap();
+            conn.execute(
+                "DELETE FROM global_state WHERE key = ?1",
+                rusqlite::params![format!("filen_api_keys_aligned_{account_c}")],
+            )
+            .unwrap();
+        }
+        // Trigger migration twice to confirm idempotence.
+        crate::user_partitions::init_or_migrate_cli(&store).unwrap();
+        crate::user_partitions::init_or_migrate_cli(&store).unwrap();
+
+        let mut carol_params = s3_params(None);
+        carol_params.protocol = "filen".to_string();
+        carol_params.password = "pw".to_string();
+        carol_params.profile_id = Some("srv_carol_legacy".to_string());
+        carol_params.use_saved_credential = Some(true);
+        let carol_config = carol_params
+            .to_provider_config_for_user(Some(account_c))
+            .unwrap();
+        assert_eq!(
+            carol_config.extra.get("filen_api_key").map(String::as_str),
+            Some("CAROL-PRE429-KEY"),
+            "migrated pre-4.2.9 Filen API key must resolve from Carol's partition"
+        );
+        // Moved out of the shared vault so legacy owner cannot read Carol's key.
+        assert!(
+            store.get("filen_api_key_srv_carol_legacy").is_err(),
+            "migrated non-owner Filen API key must leave the shared vault"
+        );
+        // Orphan key stays in the shared vault for the legacy owner only.
+        assert_eq!(
+            store.get("filen_api_key_srv_orphan").ok().as_deref(),
+            Some("ORPHAN-KEY")
+        );
+        let mut orphan_params = carol_params.clone();
+        orphan_params.profile_id = Some("srv_orphan".to_string());
+        assert_eq!(
+            orphan_params
+                .to_provider_config_for_user(Some(account_c))
+                .unwrap()
+                .extra
+                .get("filen_api_key"),
+            None
+        );
+        assert_eq!(
+            orphan_params
+                .to_provider_config_for_user(Some(owner_id))
+                .unwrap()
+                .extra
+                .get("filen_api_key")
+                .map(String::as_str),
+            Some("ORPHAN-KEY")
+        );
+
+        crate::credential_store::CredentialStore::clear_cache();
+        match previous_xdg {
+            Some(v) => std::env::set_var("XDG_CONFIG_HOME", v),
+            None => std::env::remove_var("XDG_CONFIG_HOME"),
+        }
+        match previous_passphrase {
+            Some(v) => std::env::set_var("AEROFTP_USER_PASSPHRASE", v),
+            None => std::env::remove_var("AEROFTP_USER_PASSPHRASE"),
+        }
+    }
+
     fn s3_params(path_style: Option<bool>) -> ProviderConnectionParams {
         ProviderConnectionParams {
             protocol: "s3".to_string(),
             provider_id: None,
             profile_id: None,
+            profile_start: None,
             server: "http://localhost".to_string(),
             port: Some(3900),
             username: "access".to_string(),
@@ -20612,6 +22601,7 @@ mod tests {
             sse_kms_key_id: None,
             session_token: None,
             launch_secret: None,
+            use_saved_credential: None,
             role_arn: None,
             role_external_id: None,
             role_session_name: None,
@@ -24247,10 +26237,43 @@ mod tests {
             host: Some(Box::leak(host.to_string().into_boxed_str())),
             port: Some(port),
             base_path: None,
+            tls_mode: None,
+            anonymous: false,
+            provider_id: None,
             bucket: None,
             endpoint: None,
             region: None,
         }
+    }
+
+    // Review on #1712 (thread 4905319350): a Filen Desktop slot opened from
+    // `local.webdav.filen.io:0/dav` reaches port 1900 (the preset's default
+    // for a written 0), so a tab whose edited profile asks for port 443 is
+    // not that slot, while the tab of the same preset is.
+    #[test]
+    fn a_written_zero_port_is_the_presets_default_in_the_probe_target() {
+        let mut slot = probe_config("local.webdav.filen.io:0/dav", 8443, "alice");
+        slot.provider_type = ProviderType::WebDav;
+        slot.extra.insert(
+            "provider_id".to_string(),
+            "filen-desktop-webdav".to_string(),
+        );
+        let edited = ProbeIdentity {
+            protocol: Some("webdav"),
+            host: Some("local.webdav.filen.io/dav"),
+            port: Some(443),
+            ..probe_for("", 0, "alice", None)
+        };
+        assert!(!slot_matches_identity(&slot, None, &edited));
+        // Control: the tab of the same preset is the slot.
+        let same = ProbeIdentity {
+            protocol: Some("webdav"),
+            host: Some("local.webdav.filen.io:0/dav"),
+            port: None,
+            provider_id: Some("filen-desktop-webdav"),
+            ..probe_for("", 0, "alice", None)
+        };
+        assert!(slot_matches_identity(&slot, None, &same));
     }
 
     // Row 163 live check: two FTP profiles with the same user on two ports of
@@ -24323,6 +26346,89 @@ mod tests {
             &slot,
             Some("srv_b"),
             &probe_for("ftp.example.com", 2162, "other", Some("srv_b"))
+        ));
+    }
+
+    // Review R10 on #1712 (item 1): a profile edited from alice to bob keeps
+    // its id, so the profile alone does not tell the logins apart; on the
+    // protocols whose server checks the login as sent, `Alice` is not
+    // `alice` either.
+    #[test]
+    fn a_probe_for_another_login_of_the_same_profile_is_not_alive() {
+        for (provider_type, protocol) in [
+            (ProviderType::Sftp, "sftp"),
+            (ProviderType::Ftp, "ftp"),
+            (ProviderType::Ftps, "ftps"),
+            (ProviderType::Scp, "scp"),
+            (ProviderType::S3, "s3"),
+            (ProviderType::WebDav, "webdav"),
+        ] {
+            let mut slot = probe_config("box.example.test", 22, "alice");
+            slot.provider_type = provider_type;
+            if provider_type == ProviderType::S3 {
+                slot.extra.insert("bucket".to_string(), "b".to_string());
+            }
+            let tab = |user: &str, host: &str, port: Option<u16>| ProbeIdentity {
+                protocol: Some(protocol),
+                bucket: Some("b"),
+                port,
+                ..probe_for(host, 0, user, Some("srv_p"))
+            };
+            for other in ["bob", "Alice", "ALICE"] {
+                assert!(
+                    !slot_matches_identity(
+                        &slot,
+                        Some("srv_p"),
+                        &tab(other, "box.example.test", Some(22))
+                    ),
+                    "{protocol}: {other}"
+                );
+                assert!(
+                    !slot_matches_identity(
+                        &slot,
+                        None,
+                        &ProbeIdentity {
+                            profile_id: None,
+                            ..tab(other, "box.example.test", Some(22))
+                        }
+                    ),
+                    "{protocol} without a profile: {other}"
+                );
+            }
+            // Positive control: the same login, the host in another case.
+            assert!(
+                slot_matches_identity(
+                    &slot,
+                    Some("srv_p"),
+                    &tab("alice", "BOX.Example.test", Some(22))
+                ),
+                "{protocol}"
+            );
+        }
+        // An SFTP slot on the default port: the port written or implied.
+        let mut sftp = probe_config("box.example.test", 22, "alice");
+        sftp.provider_type = ProviderType::Sftp;
+        for port in [Some(22), None] {
+            assert!(slot_matches_identity(
+                &sftp,
+                Some("srv_p"),
+                &ProbeIdentity {
+                    protocol: Some("sftp"),
+                    port,
+                    ..probe_for("box.example.test", 0, "alice", Some("srv_p"))
+                }
+            ));
+        }
+        // An e-mail login of a cloud API keeps its comparison without case.
+        let mut mega = probe_config("mega.nz", 443, "me@example.com");
+        mega.provider_type = ProviderType::Mega;
+        assert!(slot_matches_identity(
+            &mega,
+            Some("srv_mega"),
+            &ProbeIdentity {
+                protocol: Some("mega"),
+                ..probe_for("mega.nz", 443, "Me@Example.com", Some("srv_mega"))
+            }
         ));
     }
 
@@ -24572,8 +26678,112 @@ mod tests {
         assert!(!body.contains(&format!("\"{}\".to_string()", "mega.nz")));
     }
 
+    // Review R11 on #1712 (F3): a saved profile whose JSON has no user name
+    // logs in with the login of its structured credential `server_<id>`,
+    // read in Rust (`to_provider_config_reading`). The tab knows no login
+    // (the GUI sends null for an empty one): on a protocol whose server
+    // checks the login as sent, it cannot be shown to be the slot's login,
+    // which may be bob while the tab opened as alice. A missing login on one
+    // side is not a wildcard there.
+    #[test]
+    fn a_tab_without_its_login_is_not_the_slot_of_a_login_the_vault_resolved() {
+        let structured = |key: &str| {
+            assert_eq!(key, "server_srv_p");
+            Ok(Some(
+                r#"{"username":"bob","password":"secret"}"#.to_string(),
+            ))
+        };
+        let raw_password = |_: &str| Ok(Some("secret".to_string()));
+        for protocol in ["ftp", "ftps", "sftp", "scp", "s3", "webdav"] {
+            let params: ProviderConnectionParams = serde_json::from_value(serde_json::json!({
+                "protocol": protocol, "server": "box.example.test", "port": 2222,
+                "username": "", "password": "", "bucket": "b", "region": "us-east-1",
+                "profileId": "srv_p", "useSavedCredential": true,
+            }))
+            .unwrap();
+            let slot = params
+                .to_provider_config_reading(None, &structured)
+                .unwrap();
+            assert_eq!(slot.username.as_deref(), Some("bob"), "{protocol}");
+            let tab = |username: Option<&'static str>| ProbeIdentity {
+                protocol: Some(protocol),
+                username,
+                port: Some(2222),
+                bucket: Some("b"),
+                region: Some("us-east-1"),
+                ..probe_for("box.example.test", 0, "", Some("srv_p"))
+            };
+            for unknown in [None, Some("")] {
+                assert!(
+                    !slot_matches_identity(&slot, Some("srv_p"), &tab(unknown)),
+                    "{protocol}: a tab without a login passed for bob's slot ({unknown:?})"
+                );
+                assert!(
+                    !slot_matches_identity(
+                        &slot,
+                        None,
+                        &ProbeIdentity {
+                            profile_id: None,
+                            ..tab(unknown)
+                        }
+                    ),
+                    "{protocol} without a profile ({unknown:?})"
+                );
+            }
+            // Positive controls: the login the slot holds, and a profile
+            // with no login on either side (its credential a bare password).
+            assert!(
+                slot_matches_identity(&slot, Some("srv_p"), &tab(Some("bob"))),
+                "{protocol}"
+            );
+            let no_login = params
+                .to_provider_config_reading(None, &raw_password)
+                .unwrap();
+            assert_eq!(no_login.username.as_deref(), Some(""), "{protocol}");
+            for unknown in [None, Some("")] {
+                assert!(
+                    slot_matches_identity(&no_login, Some("srv_p"), &tab(unknown)),
+                    "{protocol}: two empty logins ({unknown:?})"
+                );
+            }
+            // A slot that knows no login is not the slot of a tab that has one.
+            assert!(
+                !slot_matches_identity(&no_login, Some("srv_p"), &tab(Some("bob"))),
+                "{protocol}"
+            );
+        }
+        // The MEGAcmd bridge: an anonymous WebDAV session with no login on
+        // either side.
+        let mut megacmd = probe_config("http://127.0.0.1:4443/abc", 4443, "");
+        megacmd.provider_type = ProviderType::WebDav;
+        megacmd
+            .extra
+            .insert("anonymous".to_string(), "true".to_string());
+        let bridge = ProbeIdentity {
+            protocol: Some("webdav"),
+            username: None,
+            port: Some(4443),
+            anonymous: true,
+            ..probe_for("http://127.0.0.1:4443/abc", 0, "", None)
+        };
+        assert!(slot_matches_identity(&megacmd, None, &bridge));
+        // An OAuth or display-name provider keeps the missing name a wildcard.
+        let mut drive = probe_config("", 443, "Alice Example");
+        drive.provider_type = ProviderType::GoogleDrive;
+        drive.host = String::new();
+        let oauth = ProbeIdentity {
+            protocol: Some("googledrive"),
+            username: None,
+            host: None,
+            ..probe_for("", 0, "", Some("srv_drive"))
+        };
+        assert!(slot_matches_identity(&drive, Some("srv_drive"), &oauth));
+    }
+
     // #1514 round 2 (CodeRabbit): an S3 tab without a bucket, or on another
-    // endpoint or region, is not the slot's account.
+    // endpoint or region, is not the slot's account. The region compares
+    // exactly: the provider signs with its bytes, so `EU-WEST-1` is another
+    // credential scope than `eu-west-1` (review R10 on #1712).
     #[test]
     fn an_s3_tab_must_name_the_slots_bucket_endpoint_and_region() {
         let mut slot = probe_config("", 443, "key");
@@ -24599,28 +26809,447 @@ mod tests {
         assert!(slot_matches_identity(
             &slot,
             Some("srv_s3"),
+            &tab(Some("photos"), one, Some("eu-west-1"))
+        ));
+        assert!(!slot_matches_identity(
+            &slot,
+            Some("srv_s3"),
             &tab(Some("photos"), one, Some("EU-WEST-1"))
         ));
         assert!(!slot_matches_identity(
             &slot,
             Some("srv_s3"),
-            &tab(None, one, None)
+            &tab(None, one, Some("eu-west-1"))
         ));
         assert!(!slot_matches_identity(
             &slot,
             Some("srv_s3"),
-            &tab(Some("photos"), Some("https://minio.two.example:9000"), None)
+            &tab(
+                Some("photos"),
+                Some("https://minio.two.example:9000"),
+                Some("eu-west-1")
+            )
         ));
         assert!(!slot_matches_identity(
             &slot,
             Some("srv_s3"),
-            &tab(Some("photos"), Some("https://minio.one.example:9001"), None)
+            &tab(
+                Some("photos"),
+                Some("https://minio.one.example:9001"),
+                Some("eu-west-1")
+            )
         ));
         assert!(!slot_matches_identity(
             &slot,
             Some("srv_s3"),
             &tab(Some("photos"), one, Some("us-east-1"))
         ));
+    }
+
+    // Review R10 on #1712 (item 2C): an S3 slot is its endpoint and the
+    // signing region its provider signs with. The region compares exactly
+    // (`Lab-1` is not `lab-1`), the endpoint's host without case; a tab that
+    // names no region, or names an endpoint the slot has not (or the reverse),
+    // cannot be shown to be the slot's account.
+    #[test]
+    fn an_s3_slot_is_its_exact_signing_region_and_its_endpoint() {
+        let mut slot = probe_config("", 443, "AKIAFIXTURE");
+        slot.provider_type = ProviderType::S3;
+        slot.host = String::new();
+        slot.extra.insert("bucket".to_string(), "b".to_string());
+        slot.extra.insert(
+            "endpoint".to_string(),
+            "https://gateway.example.test".to_string(),
+        );
+        slot.extra.insert("region".to_string(), "Lab-1".to_string());
+        let tab = |endpoint, region, profile| ProbeIdentity {
+            protocol: Some("s3"),
+            host: None,
+            bucket: Some("b"),
+            endpoint,
+            region,
+            ..probe_for("", 443, "AKIAFIXTURE", profile)
+        };
+        let gateway = Some("https://gateway.example.test");
+        for profile in [None, Some("srv_s3")] {
+            assert!(!slot_matches_identity(
+                &slot,
+                profile,
+                &tab(gateway, Some("lab-1"), profile)
+            ));
+            assert!(!slot_matches_identity(
+                &slot,
+                profile,
+                &tab(gateway, None, profile)
+            ));
+            assert!(!slot_matches_identity(
+                &slot,
+                profile,
+                &tab(None, Some("Lab-1"), profile)
+            ));
+            // Positive control: the host name in another case, the region as
+            // signed.
+            assert!(slot_matches_identity(
+                &slot,
+                profile,
+                &tab(
+                    Some("HTTPS://Gateway.Example.Test/"),
+                    Some("Lab-1"),
+                    profile
+                )
+            ));
+        }
+        // An AWS slot (no endpoint) is not a tab of a custom endpoint.
+        let mut aws = slot.clone();
+        aws.extra.remove("endpoint");
+        assert!(!slot_matches_identity(
+            &aws,
+            None,
+            &tab(gateway, Some("Lab-1"), None)
+        ));
+        assert!(slot_matches_identity(
+            &aws,
+            None,
+            &tab(None, Some("Lab-1"), None)
+        ));
+    }
+
+    // Review R11 on #1712 (F2): the S3 slot is the endpoint its connect
+    // reaches, built from the endpoint and the port field
+    // (`s3_endpoint_and_path_style`). Two gateways on one endpoint and the
+    // ports 9000 and 9001, or a schemeless gateway (resolved to http on
+    // 9000) and the same host over https, are two endpoints, with or
+    // without a profile id and with no host on either side.
+    #[test]
+    fn an_s3_tab_is_the_slot_of_the_endpoint_its_connect_reaches_port_and_scheme_included() {
+        let slot = |endpoint: &str, port: Option<u16>| {
+            let mut params = serde_json::json!({
+                "protocol": "s3", "server": "", "username": "AKIAFIXTURE", "password": "secret",
+                "bucket": "photos", "region": "lab-1", "endpoint": endpoint,
+            });
+            if let Some(port) = port {
+                params["port"] = port.into();
+            }
+            serde_json::from_value::<ProviderConnectionParams>(params)
+                .unwrap()
+                .to_provider_config()
+                .unwrap()
+        };
+        let tab = |endpoint: &'static str, port: Option<u16>, profile| ProbeIdentity {
+            protocol: Some("s3"),
+            host: None,
+            port,
+            bucket: Some("photos"),
+            endpoint: Some(endpoint),
+            region: Some("lab-1"),
+            ..probe_for("", 0, "AKIAFIXTURE", profile)
+        };
+        let https = "https://gateway.example.test";
+        let schemeless = "gateway.example.test";
+        for profile in [None, Some("srv_s3")] {
+            for (slot_endpoint, slot_port, tab_endpoint, tab_port, same) in [
+                // Two ports of one gateway, both directions.
+                (https, Some(9000), https, Some(9001), false),
+                (https, Some(9001), https, Some(9000), false),
+                (https, Some(9000), https, None, false),
+                // HTTP implied by a schemeless gateway on 9000, against HTTPS.
+                (schemeless, Some(9000), https, Some(9000), false),
+                (https, Some(9000), schemeless, Some(9000), false),
+                (schemeless, None, "http://gateway.example.test", None, false),
+                // Positive controls: the same port, the DNS name in another
+                // case, the default port written or implied, the port written
+                // in the endpoint or in the field.
+                (https, Some(9000), https, Some(9000), true),
+                (
+                    https,
+                    Some(9000),
+                    "https://GATEWAY.Example.test/",
+                    Some(9000),
+                    true,
+                ),
+                (https, Some(443), https, None, true),
+                (
+                    schemeless,
+                    Some(9000),
+                    "GATEWAY.example.test",
+                    Some(9000),
+                    true,
+                ),
+                (
+                    schemeless,
+                    Some(9000),
+                    "http://gateway.example.test:9000",
+                    None,
+                    true,
+                ),
+            ] {
+                assert_eq!(
+                    slot_matches_identity(
+                        &slot(slot_endpoint, slot_port),
+                        profile,
+                        &tab(tab_endpoint, tab_port, profile)
+                    ),
+                    same,
+                    "slot {slot_endpoint} on {slot_port:?}, tab {tab_endpoint} on {tab_port:?}, profile {profile:?}"
+                );
+            }
+        }
+    }
+
+    /// The shared case table of the S3 destination key
+    /// (`src/shared/s3-endpoint-cases.json`, read by legacyStartFolder.test.ts
+    /// too): the endpoint the provider's builder reaches, in the spelling the
+    /// probe and the GUI key compare.
+    #[test]
+    fn the_s3_effective_endpoint_follows_the_shared_case_table() {
+        let table: serde_json::Value =
+            serde_json::from_str(include_str!("../../src/shared/s3-endpoint-cases.json")).unwrap();
+        for case in table["cases"].as_array().unwrap() {
+            let endpoint = case["endpoint"].as_str().unwrap();
+            let port = case["port"].as_u64().map(|port| port as u16);
+            let mut config = probe_config("", 0, "AKIAFIXTURE");
+            config.provider_type = ProviderType::S3;
+            config.port = port;
+            config
+                .extra
+                .insert("endpoint".to_string(), endpoint.to_string());
+            assert_eq!(
+                s3_effective_endpoint(&config).as_deref(),
+                case["url"].as_str(),
+                "{endpoint} on {port:?}"
+            );
+        }
+    }
+
+    // Round 12 (B1) on #1712: an S3 server field with a bracketed IPv6
+    // literal reaches that address from every reader. The readers that split
+    // the field first (AeroCloud, AeroAgent, the AI worker) dropped the
+    // brackets, so the endpoint they built (`http://::1:9000`) named no host.
+    #[test]
+    fn an_s3_server_field_with_a_bracketed_ipv6_literal_reaches_it_from_every_reader() {
+        for (server, port, reached) in [
+            ("[::1]:9000", Some(9000), "http://[::1]:9000"),
+            ("[::1]:9000", None, "http://[::1]:9000"),
+            ("[::1]", Some(9000), "http://[::1]:9000"),
+            (
+                "[2001:db8::1]:9000",
+                Some(9000),
+                "http://[2001:db8::1]:9000",
+            ),
+            ("[2001:db8::1]", Some(8443), "https://[2001:db8::1]:8443"),
+            // Positive controls: a DNS name, with its port written or apart.
+            (
+                "gateway.example.test:9000",
+                None,
+                "http://gateway.example.test:9000",
+            ),
+            (
+                "gateway.example.test",
+                Some(9000),
+                "http://gateway.example.test:9000",
+            ),
+        ] {
+            let config = |host: String, port: Option<u16>| {
+                let mut config = probe_config("", 0, "AKIAFIXTURE");
+                config.provider_type = ProviderType::S3;
+                config.host = host;
+                config.port = port;
+                config
+            };
+            // The GUI sends an explicit server as the endpoint too
+            // (`resolveProfileS3Location`).
+            let mut params = serde_json::json!({
+                "protocol": "s3", "server": server, "username": "AKIAFIXTURE",
+                "password": "secret", "bucket": "photos", "region": "lab-1",
+                "endpoint": server,
+            });
+            if let Some(port) = port {
+                params["port"] = port.into();
+            }
+            let gui = serde_json::from_value::<ProviderConnectionParams>(params)
+                .unwrap()
+                .to_provider_config()
+                .unwrap();
+            let (cloud_host, cloud_port) = crate::cloud_provider_factory::parse_server_field_for(
+                ProviderType::S3,
+                &crate::cloud_provider_factory::server_field_with_port(server, port.map(u64::from)),
+            );
+            let (split_host, split_port) =
+                crate::cloud_provider_factory::server_address(ProviderType::S3, server, port);
+            for (reader, config) in [
+                ("gui", gui),
+                ("aerocloud", config(cloud_host, cloud_port)),
+                (
+                    "aeroagent and the AI worker",
+                    config(split_host, split_port),
+                ),
+            ] {
+                assert_eq!(
+                    s3_effective_endpoint(&config).as_deref(),
+                    Some(reached),
+                    "{server} on {port:?}: {reader}"
+                );
+            }
+        }
+    }
+
+    // Round 12 (B2) on #1712: an S3 tab whose server field carries the
+    // gateway port (`gateway.example.test:9000`) is the slot its own connect
+    // built. The connect takes the port off the host (`connect_host`) and
+    // reaches the endpoint the GUI sends; the host side compared the tab's
+    // server field as written against the slot's cut host, so the port it
+    // carried had to equal the port field and the live session was never
+    // reused for that saved form. Both sides now compare the endpoint their
+    // host and port field reach, so another port or scheme is still another
+    // slot.
+    #[test]
+    fn an_s3_tab_with_its_port_in_the_server_field_is_the_slot_its_connect_built() {
+        let slot = |server: &str, port: Option<u16>| {
+            // The GUI sends an explicit server as the endpoint too
+            // (`resolveProfileS3Location`).
+            let mut params = serde_json::json!({
+                "protocol": "s3", "server": server, "username": "AKIAFIXTURE",
+                "password": "secret", "bucket": "photos", "region": "lab-1",
+                "endpoint": server,
+            });
+            if let Some(port) = port {
+                params["port"] = port.into();
+            }
+            serde_json::from_value::<ProviderConnectionParams>(params)
+                .unwrap()
+                .to_provider_config()
+                .unwrap()
+        };
+        let tab = |server: &'static str, port: Option<u16>, profile| ProbeIdentity {
+            protocol: Some("s3"),
+            host: Some(server),
+            port,
+            bucket: Some("photos"),
+            endpoint: Some(server),
+            region: Some("lab-1"),
+            ..probe_for("", 0, "AKIAFIXTURE", profile)
+        };
+        for profile in [None, Some("srv_s3")] {
+            for port in [None, Some(9000), Some(443)] {
+                for server in [
+                    "gateway.example.test:9000",
+                    "GATEWAY.example.test:9000",
+                    "[::1]:9000",
+                    "https://gateway.example.test:9000",
+                    // Positive control: the port in the field only.
+                    "gateway.example.test",
+                ] {
+                    assert!(
+                        slot_matches_identity(
+                            &slot(server, port),
+                            profile,
+                            &tab(server, port, profile)
+                        ),
+                        "{server} on {port:?}, profile {profile:?}: its own slot refused"
+                    );
+                }
+                for (slot_server, tab_server) in [
+                    ("gateway.example.test:9001", "gateway.example.test:9000"),
+                    ("gateway.example.test:9000", "gateway.example.test:9001"),
+                    (
+                        "https://gateway.example.test:9000",
+                        "gateway.example.test:9000",
+                    ),
+                    (
+                        "gateway.example.test:9000",
+                        "https://gateway.example.test:9000",
+                    ),
+                    ("other.example.test:9000", "gateway.example.test:9000"),
+                ] {
+                    assert!(
+                        !slot_matches_identity(
+                            &slot(slot_server, port),
+                            profile,
+                            &tab(tab_server, port, profile)
+                        ),
+                        "tab {tab_server}, slot {slot_server} on {port:?}, profile {profile:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    // Review R10 on #1712 (item 2B): the switch probes the slot directly. Both
+    // targets are built with the connect's scheme rule, the slot's `tls_mode`
+    // and the tab's included, and the resolved schemes compare even when no
+    // host writes one; a scheme written in the host still wins.
+    #[test]
+    fn a_webdav_slot_and_tab_compare_the_scheme_each_connect_resolves() {
+        let slot_with = |host: &str, tls_mode: Option<&str>| {
+            let mut slot = probe_config(host, 8443, "alice");
+            slot.provider_type = ProviderType::WebDav;
+            slot.extra
+                .insert("base_path".to_string(), "/team".to_string());
+            if let Some(mode) = tls_mode {
+                slot.extra.insert("tls_mode".to_string(), mode.to_string());
+            }
+            slot
+        };
+        let tab = |host: &'static str, tls_mode: Option<&'static str>, profile| ProbeIdentity {
+            protocol: Some("webdav"),
+            base_path: Some("/team"),
+            tls_mode,
+            ..probe_for(host, 8443, "alice", profile)
+        };
+        for profile in [None, Some("srv_dav")] {
+            // A public host on 8443: auto is https.
+            let auto = slot_with("dav.example.test", None);
+            assert!(!slot_matches_identity(
+                &auto,
+                profile,
+                &tab("dav.example.test", Some("http"), profile)
+            ));
+            assert!(slot_matches_identity(
+                &auto,
+                profile,
+                &tab("dav.example.test", Some("https"), profile)
+            ));
+            assert!(slot_matches_identity(
+                &auto,
+                profile,
+                &tab("dav.example.test", None, profile)
+            ));
+            // The slot's own override counts.
+            let http = slot_with("dav.example.test", Some("http"));
+            assert!(!slot_matches_identity(
+                &http,
+                profile,
+                &tab("dav.example.test", None, profile)
+            ));
+            assert!(slot_matches_identity(
+                &http,
+                profile,
+                &tab("dav.example.test", Some("http"), profile)
+            ));
+            // A private host on 8443: auto is http.
+            let lan = slot_with("192.168.1.5", None);
+            assert!(!slot_matches_identity(
+                &lan,
+                profile,
+                &tab("192.168.1.5", Some("https"), profile)
+            ));
+            assert!(slot_matches_identity(
+                &lan,
+                profile,
+                &tab("192.168.1.5", Some("auto"), profile)
+            ));
+            // A scheme written in the host wins over the override.
+            assert!(slot_matches_identity(
+                &auto,
+                profile,
+                &tab("https://dav.example.test:8443/team", Some("http"), profile)
+            ));
+            assert!(!slot_matches_identity(
+                &auto,
+                profile,
+                &tab("http://dav.example.test:8443/team", Some("https"), profile)
+            ));
+        }
     }
 
     // #1514 round 2 (CodeRabbit): WebDAV connects to the port in its URL.
@@ -24817,8 +27446,8 @@ mod tests {
             None,
             &written_port_tab("https://dav.example.test:8443/dav")
         ));
-        // Only a written scheme tells targets apart: a scheme-less host's also
-        // depends on a TLS choice the tab does not carry.
+        // A scheme-less slot host with an `http` override is the http target a
+        // tab writing `http://` names.
         let mut https_slot = probe_config("dav.example.test/dav", 8443, "u");
         https_slot.provider_type = ProviderType::WebDav;
         https_slot
@@ -24882,9 +27511,46 @@ mod tests {
         // The probe's target is the URL the connect builds for the slot.
         let connect =
             crate::providers::types::WebDavConfig::from_provider_config(&slot_cfg).unwrap();
-        let probe = webdav_connect_target(host, Some(443), Some("u"), Some("/dav/bob/")).unwrap();
+        let probe =
+            webdav_connect_target(host, Some(443), Some("u"), Some("/dav/bob/"), None, None)
+                .unwrap();
         assert_eq!(probe, url::Url::parse(&connect.url).unwrap());
         assert_eq!(probe.path().trim_end_matches('/'), "/dav/bob");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_webdav_tab_reuses_only_its_own_authentication_mode() {
+        let host = "https://dav.example.test/dav";
+        for profile in [None, Some("srv_dav")] {
+            let state = stall_state(answering());
+            *state.connected_profile_id.lock().unwrap() = profile.map(str::to_string);
+            for anonymous in [false, true] {
+                let mut config = probe_config(host, 443, "alice");
+                config.provider_type = ProviderType::WebDav;
+                config
+                    .extra
+                    .insert("anonymous".into(), anonymous.to_string());
+                *state.config.try_lock().unwrap() = Some(config);
+                let tab = ProbeIdentity {
+                    protocol: Some("webdav"),
+                    ..probe_for(host, 443, "alice", profile)
+                };
+                assert_eq!(
+                    probe_alive_inner(&state, &tab, Duration::from_secs(5)).await,
+                    !anonymous,
+                    "authenticated tab, profile={profile:?}, slot anonymous={anonymous}"
+                );
+                let guest = ProbeIdentity {
+                    anonymous: true,
+                    ..tab
+                };
+                assert_eq!(
+                    probe_alive_inner(&state, &guest, Duration::from_secs(5)).await,
+                    anonymous,
+                    "anonymous tab, profile={profile:?}, slot anonymous={anonymous}"
+                );
+            }
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -26537,6 +29203,18 @@ mod tests {
 
     #[test]
     fn test_remote_rejects_prefix_collision() {
+        for url in [
+            "https://notgithub.com/axpdev-lab/aeroftp.git",
+            "https://example.org/github.com/axpdev-lab/aeroftp.git",
+            "https://github.com/axpdev-lab/aeroftp.git.backup",
+            "https://github.com/axpdev-lab/aeroftp.git/subpath",
+        ] {
+            assert!(!remote_matches_repo(
+                &format!("origin\t{url} (fetch)"),
+                "axpdev-lab",
+                "aeroftp"
+            ));
+        }
         // "aeroftp" should NOT match "aeroftp-old"
         assert!(!remote_matches_repo(
             "origin\tgit@github.com:axpdev-lab/aeroftp-old.git (fetch)",
@@ -26576,6 +29254,2178 @@ mod tests {
             "axpdev-lab",
             "aeroftp"
         ));
+    }
+
+    #[test]
+    fn test_push_url_matches_github_repo_strictly() {
+        assert!(push_url_matches_github_repo(
+            "https://github.com/axpdev-lab/aeroftp.git",
+            "axpdev-lab",
+            "aeroftp"
+        ));
+        assert!(push_url_matches_github_repo(
+            "https://user@github.com/AxpDev-Lab/AeroFTP",
+            "axpdev-lab",
+            "aeroftp"
+        ));
+        assert!(push_url_matches_github_repo(
+            "git@github.com:axpdev-lab/aeroftp.git",
+            "axpdev-lab",
+            "aeroftp"
+        ));
+        assert!(push_url_matches_github_repo(
+            "ssh://git@github.com/axpdev-lab/aeroftp.git",
+            "axpdev-lab",
+            "aeroftp"
+        ));
+        assert!(push_url_matches_github_repo(
+            "ssh://git@github.com:22/axpdev-lab/aeroftp",
+            "axpdev-lab",
+            "aeroftp"
+        ));
+
+        // Reject spoofed hosts, arbitrary schemes, ext:: transport, and prefix/suffix tricks
+        assert!(!push_url_matches_github_repo(
+            "https://evil.com/github.com/axpdev-lab/aeroftp.git",
+            "axpdev-lab",
+            "aeroftp"
+        ));
+        assert!(!push_url_matches_github_repo(
+            "https://github.com@evil.com/axpdev-lab/aeroftp.git",
+            "axpdev-lab",
+            "aeroftp"
+        ));
+        assert!(!push_url_matches_github_repo(
+            "https://github.com/axpdev-lab/aeroftp.git.evil.com",
+            "axpdev-lab",
+            "aeroftp"
+        ));
+        assert!(!push_url_matches_github_repo(
+            "ext::sh -c 'echo pwn # github.com/axpdev-lab/aeroftp'",
+            "axpdev-lab",
+            "aeroftp"
+        ));
+        assert!(!push_url_matches_github_repo(
+            "file:///tmp/github.com/axpdev-lab/aeroftp",
+            "axpdev-lab",
+            "aeroftp"
+        ));
+    }
+
+    fn test_git_cmd(cwd: &std::path::Path) -> std::process::Command {
+        let mut cmd = std::process::Command::new("git");
+        cmd.current_dir(cwd)
+            .env("GIT_CONFIG_GLOBAL", crate::coding_git::NULL_DEVICE)
+            .env("GIT_CONFIG_NOSYSTEM", "1");
+        for var in crate::coding_git::STRIPPED_GIT_ENV_VARS {
+            cmd.env_remove(var);
+        }
+        cmd
+    }
+
+    /// `resolve_github_push_target` for tests: the production function reads
+    /// the machine's global and system Git config, so the tests resolve
+    /// against an empty global config and no system config instead.
+    async fn resolve_github_push_target(dir: &std::path::Path) -> Result<GitHubPushTarget, String> {
+        let cfg = tempfile::tempdir().expect("cfg");
+        let empty_global = cfg.path().join("global.gitconfig");
+        std::fs::write(&empty_global, "").expect("write global");
+        resolve_github_push_target_with_config(dir, Some(&empty_global), None).await
+    }
+
+    #[tokio::test]
+    async fn test_resolve_github_push_remote_precedence_and_slash_names() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg = tempfile::tempdir().expect("cfg");
+        let global = cfg.path().join("global.gitconfig");
+        std::fs::write(&global, "").expect("write global");
+        let run_git = |args: &[&str]| {
+            let out = test_git_cmd(dir.path())
+                .args(args)
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_git(&["init", "-q"]);
+        run_git(&["config", "user.name", "Aero Test"]);
+        run_git(&["config", "user.email", "aero@example.test"]);
+        std::fs::write(dir.path().join("README.md"), "hi\n").expect("write");
+        run_git(&["add", "README.md"]);
+        run_git(&["commit", "-qm", "init"]);
+
+        // Default fallback when nothing is configured -> "origin".
+        assert_eq!(
+            resolve_github_push_remote(dir.path(), Some(&global), None)
+                .await
+                .unwrap(),
+            "origin"
+        );
+
+        // New branch with no upstream: branch.<name>.pushRemote beats remote.pushDefault,
+        // and remote names containing '/' (e.g. `team/fork`) are never truncated.
+        run_git(&["checkout", "-q", "-b", "topic"]);
+        run_git(&["config", "remote.pushDefault", "origin"]);
+        run_git(&["config", "branch.topic.remote", "upstream"]);
+        assert_eq!(
+            resolve_github_push_remote(dir.path(), Some(&global), None)
+                .await
+                .unwrap(),
+            "origin"
+        );
+
+        run_git(&["config", "branch.topic.pushRemote", "team/fork"]);
+        assert_eq!(
+            resolve_github_push_remote(dir.path(), Some(&global), None)
+                .await
+                .unwrap(),
+            "team/fork"
+        );
+
+        // Without remote.pushDefault or pushRemote, branch.<name>.remote wins.
+        run_git(&["config", "--unset", "branch.topic.pushRemote"]);
+        run_git(&["config", "--unset", "remote.pushDefault"]);
+        run_git(&["config", "branch.topic.remote", "team/fork"]);
+        assert_eq!(
+            resolve_github_push_remote(dir.path(), Some(&global), None)
+                .await
+                .unwrap(),
+            "team/fork"
+        );
+
+        // A global remote.pushDefault counts like a local one (Git reads
+        // every scope), and a local branch pushRemote still beats it.
+        std::fs::write(&global, "[remote]\n\tpushDefault = upstream\n").expect("write global");
+        assert_eq!(
+            resolve_github_push_remote(dir.path(), Some(&global), None)
+                .await
+                .unwrap(),
+            "upstream"
+        );
+        run_git(&["config", "branch.topic.pushRemote", "origin"]);
+        assert_eq!(
+            resolve_github_push_remote(dir.path(), Some(&global), None)
+                .await
+                .unwrap(),
+            "origin"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_resolve_github_push_target_pins_one_branch_and_refuses_matching_push_default() {
+        let bare = tempfile::tempdir().expect("bare remote");
+        let dir = tempfile::tempdir().expect("working repo");
+        let run_git = |cwd: &std::path::Path, args: &[&str]| {
+            let out = test_git_cmd(cwd).args(args).output().expect("run git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        run_git(bare.path(), &["init", "--bare", "-q"]);
+        run_git(dir.path(), &["init", "-q"]);
+        run_git(dir.path(), &["config", "user.name", "Aero Test"]);
+        run_git(dir.path(), &["config", "user.email", "aero@example.test"]);
+        std::fs::write(dir.path().join("README.md"), "init\n").expect("write");
+        run_git(dir.path(), &["add", "README.md"]);
+        run_git(dir.path(), &["commit", "-qm", "init"]);
+        let main_branch = run_git(dir.path(), &["symbolic-ref", "--short", "HEAD"]);
+        run_git(
+            dir.path(),
+            &["remote", "add", "origin", &bare.path().to_string_lossy()],
+        );
+        run_git(dir.path(), &["push", "-q", "-u", "origin", &main_branch]);
+
+        // Create a second branch with an unpushed LFS pointer commit and also
+        // configure `push.default=matching` + wildcard `remote.origin.push`.
+        run_git(dir.path(), &["checkout", "-q", "-b", "lfs-side"]);
+        run_git(dir.path(), &["push", "-q", "-u", "origin", "lfs-side"]);
+        let lfs_before = run_git(bare.path(), &["rev-parse", "refs/heads/lfs-side"]);
+        let lfs_pointer = concat!(
+            "version https://git-lfs.github.com/spec/v1\n",
+            "oid sha256:4d7a214614ab2935c943f9e0ff69d22eadbb8f32b1258daaa5e2ca24d17e2393\n",
+            "size 999\n"
+        );
+        std::fs::write(dir.path().join("big.bin"), lfs_pointer).expect("write lfs");
+        run_git(dir.path(), &["add", "big.bin"]);
+        run_git(dir.path(), &["commit", "-qm", "unpushed lfs pointer"]);
+
+        // Switch back to main branch and make a normal commit.
+        run_git(dir.path(), &["checkout", "-q", &main_branch]);
+        run_git(dir.path(), &["config", "push.default", "matching"]);
+        run_git(
+            dir.path(),
+            &["config", "remote.origin.push", "refs/heads/*:refs/heads/*"],
+        );
+        std::fs::write(dir.path().join("plain.txt"), "ok\n").expect("write plain");
+        run_git(dir.path(), &["add", "plain.txt"]);
+        run_git(dir.path(), &["commit", "-qm", "normal main commit"]);
+
+        let expected_oid = run_git(dir.path(), &["rev-parse", "HEAD"]);
+        run_git(dir.path(), &["config", "push.followTags", "true"]);
+        run_git(
+            dir.path(),
+            &["tag", "-a", "v0.0.1-local", "-m", "local annotated tag"],
+        );
+
+        // Wildcard `remote.origin.push` is refused even under `current`.
+        run_git(dir.path(), &["config", "push.default", "current"]);
+        let err = resolve_github_push_target(dir.path())
+            .await
+            .expect_err("remote push refspecs must be refused");
+        assert!(err.contains("push refspecs"), "{err}");
+        run_git(dir.path(), &["config", "--unset-all", "remote.origin.push"]);
+
+        // `matching` would push every matching branch (the LFS side too):
+        // the one-branch push refuses it; `current` without remote push
+        // refspecs pushes `main` alone.
+        run_git(dir.path(), &["config", "push.default", "matching"]);
+        let err = resolve_github_push_target(dir.path())
+            .await
+            .expect_err("matching is refused");
+        assert!(err.contains("push.default=matching"), "{err}");
+        run_git(dir.path(), &["config", "push.default", "current"]);
+        let target = resolve_github_push_target(dir.path()).await.unwrap();
+        assert_eq!(target.remote, "origin");
+        assert_eq!(target.remote_branch, main_branch);
+        assert_eq!(target.source_oid, expected_oid);
+        assert_eq!(
+            target.refspec,
+            format!("{expected_oid}^{{commit}}:refs/heads/{main_branch}")
+        );
+
+        // Create a colliding branch named literally after `expected_oid` pointing
+        // to the uninspected LFS branch, AND advance `main_branch` with a new
+        // commit after preflight resolution.
+        run_git(dir.path(), &["branch", &expected_oid, "lfs-side"]);
+        std::fs::write(dir.path().join("later.txt"), "after preflight\n").expect("write later");
+        run_git(dir.path(), &["add", "later.txt"]);
+        run_git(dir.path(), &["commit", "-qm", "post-preflight commit"]);
+
+        // Passing the disambiguated `<oid>^{commit}` refspec with --no-follow-tags
+        // pushes ONLY the preflight-approved commit on `main_branch`, never
+        // `lfs-side`, never the colliding branch named `<expected_oid>`, never
+        // the post-preflight commit, and never the reachable local annotated tag.
+        let push_out = test_git_cmd(dir.path())
+            .args([
+                "push",
+                "--no-verify",
+                "--no-signed",
+                "--no-follow-tags",
+                "--recurse-submodules=no",
+                "--",
+                &target.remote,
+                &target.refspec,
+            ])
+            .output()
+            .expect("push");
+        assert!(
+            push_out.status.success(),
+            "explicit single-branch push failed: {}",
+            String::from_utf8_lossy(&push_out.stderr)
+        );
+        assert_eq!(
+            run_git(bare.path(), &["rev-parse", "refs/heads/lfs-side"]),
+            lfs_before,
+            "uninspected secondary branch with LFS pointer must NOT be pushed"
+        );
+        assert_eq!(
+            run_git(
+                bare.path(),
+                &["rev-parse", &format!("refs/heads/{main_branch}")]
+            ),
+            expected_oid,
+            "only the preflight-approved commit OID must be pushed even with a colliding OID branch name"
+        );
+        assert!(
+            run_git(bare.path(), &["tag", "-l", "v0.0.1-local"]).is_empty(),
+            "reachable local annotated tag must NOT be published under --no-follow-tags"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_resolve_github_push_target_respects_push_default_on_mismatched_upstream() {
+        let dir = tempfile::tempdir().expect("working repo");
+        let run_git = |args: &[&str]| {
+            let out = test_git_cmd(dir.path())
+                .args(args)
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_git(&["init", "-q"]);
+        run_git(&["config", "user.name", "Aero Test"]);
+        run_git(&["config", "user.email", "aero@example.test"]);
+        std::fs::write(dir.path().join("README.md"), "hi\n").expect("write");
+        run_git(&["add", "README.md"]);
+        run_git(&["commit", "-qm", "init"]);
+
+        // Create `feature` tracking `origin/main` (different remote branch name).
+        run_git(&["checkout", "-q", "-b", "feature"]);
+        run_git(&["config", "branch.feature.remote", "origin"]);
+        run_git(&["config", "branch.feature.merge", "refs/heads/main"]);
+
+        // Explicitly pin `push.default=simple` in the fixture so the assertion
+        // never depends on the developer's ambient `~/.gitconfig`.
+        run_git(&["config", "push.default", "simple"]);
+        let err = resolve_github_push_target(dir.path())
+            .await
+            .expect_err("mismatched upstream under push.default=simple must be refused");
+        assert!(err.contains("push.default=simple"), "{err}");
+
+        // Explicit `push.default=upstream` allows pushing `feature` to `main`.
+        run_git(&["config", "push.default", "upstream"]);
+        let upstream_target = resolve_github_push_target(dir.path()).await.unwrap();
+        assert_eq!(upstream_target.remote_branch, "main");
+        assert_eq!(
+            upstream_target.refspec,
+            format!("{}^{{commit}}:refs/heads/main", upstream_target.source_oid)
+        );
+
+        // Explicit `push.default=current` pushes `feature` to `feature`.
+        run_git(&["config", "push.default", "current"]);
+        let current_target = resolve_github_push_target(dir.path()).await.unwrap();
+        assert_eq!(current_target.remote_branch, "feature");
+        assert_eq!(
+            current_target.refspec,
+            format!(
+                "{}^{{commit}}:refs/heads/feature",
+                current_target.source_oid
+            )
+        );
+
+        // Explicit `push.default=nothing` refuses.
+        run_git(&["config", "push.default", "nothing"]);
+        let err_nothing = resolve_github_push_target(dir.path())
+            .await
+            .expect_err("push.default=nothing must be refused");
+        assert!(err_nothing.contains("nothing"), "{err_nothing}");
+    }
+
+    #[tokio::test]
+    async fn test_resolve_github_push_target_honors_global_push_default_and_local_override() {
+        let dir = tempfile::tempdir().expect("repo");
+        let global_dir = tempfile::tempdir().expect("global");
+        let global_cfg = global_dir.path().join("global.gitconfig");
+        std::fs::write(&global_cfg, "[push]\n\tdefault = nothing\n").expect("write global cfg");
+
+        let run_git = |args: &[&str]| {
+            let out = test_git_cmd(dir.path())
+                .args(args)
+                .output()
+                .expect("run git");
+            assert!(out.status.success());
+        };
+        run_git(&["init", "-q"]);
+        run_git(&["config", "user.name", "Aero Test"]);
+        run_git(&["config", "user.email", "aero@example.test"]);
+        std::fs::write(dir.path().join("README.md"), "hi\n").expect("write");
+        run_git(&["add", "README.md"]);
+        run_git(&["commit", "-qm", "init"]);
+
+        // Global `push.default=nothing` must refuse when no local override exists.
+        let err = resolve_github_push_target_with_config(dir.path(), Some(&global_cfg), None)
+            .await
+            .expect_err("global push.default=nothing must be refused");
+        assert!(err.contains("nothing"), "{err}");
+
+        // Repository-local `push.default=current` must override global `nothing`.
+        run_git(&["config", "push.default", "current"]);
+        let target = resolve_github_push_target_with_config(dir.path(), Some(&global_cfg), None)
+            .await
+            .expect("local push.default=current must override global nothing");
+        assert!(!target.remote_branch.is_empty());
+
+        // A system-only `push.default=nothing` refuses too, even when the
+        // runner exports GIT_CONFIG_NOSYSTEM: Git reads the system scope.
+        run_git(&["config", "--unset", "push.default"]);
+        let empty_global = global_dir.path().join("empty.gitconfig");
+        std::fs::write(&empty_global, "").expect("write empty global cfg");
+        let system_cfg = global_dir.path().join("system.gitconfig");
+        std::fs::write(&system_cfg, "[push]\n\tdefault = nothing\n").expect("write system cfg");
+        let err = resolve_github_push_target_with_config(
+            dir.path(),
+            Some(&empty_global),
+            Some(&system_cfg),
+        )
+        .await
+        .expect_err("system push.default=nothing must be refused");
+        assert!(err.contains("nothing"), "{err}");
+
+        // And a repository `current` overrides the system `nothing`.
+        run_git(&["config", "push.default", "current"]);
+        resolve_github_push_target_with_config(dir.path(), Some(&empty_global), Some(&system_cfg))
+            .await
+            .expect("local push.default=current must override system nothing");
+    }
+
+    /// Fixture repository on `main` with one commit, its `origin` fetching
+    /// from the connected GitHub repository, under an empty global config.
+    fn push_fixture() -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().expect("repo");
+        let run_git = |args: &[&str]| {
+            let out = test_git_cmd(dir.path())
+                .args(args)
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_git(&["init", "-q", "-b", "main"]);
+        run_git(&["config", "user.name", "Aero Test"]);
+        run_git(&["config", "user.email", "aero@example.test"]);
+        run_git(&[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/acme/widget.git",
+        ]);
+        std::fs::write(dir.path().join("README.md"), "hi\n").expect("write");
+        run_git(&["add", "README.md"]);
+        run_git(&["commit", "-qm", "init"]);
+        // `main` tracks `origin/main`, as after a clone: `git push` under
+        // the default `simple` needs that upstream.
+        run_git(&["config", "branch.main.remote", "origin"]);
+        run_git(&["config", "branch.main.merge", "refs/heads/main"]);
+        // Inside `.git`, where no Git command reads it on its own.
+        let empty_global = dir.path().join(".git").join("test-global.gitconfig");
+        std::fs::write(&empty_global, "").expect("write empty global");
+        (dir, empty_global)
+    }
+
+    fn rev_parse(dir: &std::path::Path, rev: &str) -> String {
+        let out = test_git_cmd(dir)
+            .args(["rev-parse", rev])
+            .output()
+            .expect("rev-parse");
+        assert!(out.status.success(), "rev-parse {rev}");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    /// The push target follows `git push` on values Git refuses: an empty
+    /// push remote key ("No configured push destination"), a `push.default`
+    /// Git does not accept (other letter case, empty), several upstream
+    /// branches or one that names no branch under `simple`.
+    #[tokio::test]
+    async fn test_push_target_refuses_what_git_push_refuses() {
+        let (dir, global) = push_fixture();
+        let git_ok = |args: &[&str]| {
+            assert!(test_git_cmd(dir.path())
+                .args(args)
+                .status()
+                .expect("git")
+                .success());
+        };
+        let target = || resolve_github_push_target_with_config(dir.path(), Some(&global), None);
+        target().await.expect("a plain repository resolves");
+
+        std::fs::write(&global, "[remote]\n\tpushDefault = fork\n").expect("write global");
+        git_ok(&["config", "remote.pushDefault", ""]);
+        let err = target()
+            .await
+            .expect_err("an empty pushDefault leaves no destination");
+        assert!(err.contains("remote.pushDefault is empty"), "{err}");
+        git_ok(&["config", "--unset", "remote.pushDefault"]);
+        std::fs::write(&global, "").expect("reset global");
+        git_ok(&["config", "branch.main.pushRemote", ""]);
+        let err = target()
+            .await
+            .expect_err("an empty pushRemote leaves no destination");
+        assert!(err.contains("branch.main.pushRemote is empty"), "{err}");
+        git_ok(&["config", "--unset", "branch.main.pushRemote"]);
+
+        // In the global config, where only the push target reads it (a
+        // repository value Git already refuses before any push command).
+        for value in ["Upstream", "", "always"] {
+            std::fs::write(&global, format!("[push]\n\tdefault = {value}\n"))
+                .expect("write global");
+            let err = target().await.expect_err("Git refuses this push.default");
+            assert!(err.contains("push.default"), "{value:?}: {err}");
+        }
+        std::fs::write(&global, "[push]\n\tdefault = tracking\n").expect("write global");
+        target().await.expect("tracking is an accepted spelling");
+        std::fs::write(&global, "").expect("reset global");
+
+        // The fixture tracks `origin/main`: one upstream resolves.
+        target().await.expect("one upstream resolves");
+        git_ok(&["config", "--add", "branch.main.merge", "refs/heads/other"]);
+        let err = target()
+            .await
+            .expect_err("simple refuses several upstreams");
+        assert!(err.contains("multiple upstream"), "{err}");
+        git_ok(&["config", "push.default", "current"]);
+        let current = target().await.expect("current needs no upstream");
+        assert_eq!(current.remote_branch, "main");
+        git_ok(&["config", "--unset", "push.default"]);
+
+        // No upstream at all: `simple` to the branch's remote refuses ("has
+        // no upstream branch"), unless `push.autoSetupRemote` takes the
+        // branch's own name; the same with `branch.main.remote` unset, whose
+        // remote is then `origin`.
+        git_ok(&["config", "--unset-all", "branch.main.merge"]);
+        let err = target().await.expect_err("no upstream branch");
+        assert!(err.contains("no upstream branch"), "{err}");
+        git_ok(&["config", "push.autoSetupRemote", "true"]);
+        assert_eq!(target().await.expect("auto setup").remote_branch, "main");
+        git_ok(&["config", "--unset", "push.autoSetupRemote"]);
+        git_ok(&["config", "--unset", "branch.main.remote"]);
+        let err = target().await.expect_err("origin is the branch's remote");
+        assert!(err.contains("no upstream branch"), "{err}");
+        git_ok(&["config", "branch.main.remote", "origin"]);
+
+        // An upstream with another name: `simple` refuses, `upstream` pushes
+        // to it only when written as a full branch ref (`refs/heads/...`);
+        // unqualified values, non-branch refs, and empty values refuse.
+        git_ok(&["config", "branch.main.merge", "refs/heads/trunk"]);
+        let err = target().await.expect_err("simple refuses another name");
+        assert!(err.contains("different name"), "{err}");
+        git_ok(&["config", "push.default", "upstream"]);
+        assert_eq!(target().await.expect("upstream").remote_branch, "trunk");
+        for merge in ["trunk", "heads/trunk", "main", "refs/tags/v1", ""] {
+            git_ok(&["config", "branch.main.merge", merge]);
+            let err = target().await.expect_err("not a full branch ref");
+            assert!(err.contains("full branch ref"), "{merge:?}: {err}");
+        }
+
+        // Pushing to a remote that is not the branch's: `upstream` refuses,
+        // `simple` does not look at the upstream.
+        git_ok(&["config", "branch.main.merge", "refs/heads/main"]);
+        git_ok(&[
+            "remote",
+            "add",
+            "fork",
+            "https://github.com/someone/widget.git",
+        ]);
+        git_ok(&["config", "branch.main.remote", "fork"]);
+        git_ok(&["config", "remote.pushDefault", "origin"]);
+        let err = target().await.expect_err("upstream to another remote");
+        assert!(err.contains("not the upstream remote"), "{err}");
+        git_ok(&["config", "--unset", "push.default"]);
+        let simple = target().await.expect("simple to another remote");
+        assert_eq!(
+            (simple.remote.as_str(), simple.remote_branch.as_str()),
+            ("origin", "main")
+        );
+
+        // `matching` pushes every matching branch: refused.
+        git_ok(&["config", "push.default", "matching"]);
+        let err = target().await.expect_err("matching");
+        assert!(err.contains("push.default=matching"), "{err}");
+        git_ok(&["config", "--unset", "push.default"]);
+
+        // With no key naming a remote, Git uses the only remote when there
+        // is exactly one, whatever its name.
+        git_ok(&["config", "--unset", "remote.pushDefault"]);
+        git_ok(&["config", "--unset", "branch.main.remote"]);
+        git_ok(&["remote", "remove", "fork"]);
+        git_ok(&["remote", "rename", "origin", "upstream"]);
+        git_ok(&["config", "--unset-all", "branch.main.merge"]);
+        git_ok(&["config", "push.default", "current"]);
+        assert_eq!(target().await.expect("only remote").remote, "upstream");
+        // Without `branch.main.remote` Git drops the merge values: under
+        // `simple` with `push.autoSetupRemote` the branch's own name is used
+        // even with two of them.
+        git_ok(&["config", "--unset", "push.default"]);
+        git_ok(&["config", "--add", "branch.main.merge", "refs/heads/a"]);
+        git_ok(&["config", "--add", "branch.main.merge", "refs/heads/b"]);
+        let err = target()
+            .await
+            .expect_err("no upstream without autoSetupRemote");
+        assert!(err.contains("no upstream branch"), "{err}");
+        git_ok(&["config", "push.autoSetupRemote", "true"]);
+        assert_eq!(target().await.expect("auto setup").remote_branch, "main");
+    }
+
+    /// Push First follows the selected remote's push URLs, not its fetch URL:
+    /// a fork push URL offers no Push First (the push would be refused), the
+    /// connected repository on both offers it bound to the branch commit.
+    #[tokio::test]
+    async fn test_push_first_eligibility_checks_the_selected_remote_push_urls() {
+        let (dir, global) = push_fixture();
+        let head = rev_parse(dir.path(), "HEAD");
+        test_git_cmd(dir.path())
+            .args([
+                "config",
+                "remote.origin.pushurl",
+                "https://github.com/fork/widget.git",
+            ])
+            .status()
+            .expect("set pushurl");
+        let fork =
+            local_push_eligibility(dir.path(), "acme", "widget", "main", Some(&global), None).await;
+        assert_eq!(fork.push_branch.as_deref(), Some("main"));
+        assert!(!fork.push_first_available);
+        assert_eq!(fork.expected_source_oid, None);
+
+        test_git_cmd(dir.path())
+            .args([
+                "config",
+                "remote.origin.pushurl",
+                "git@github.com:acme/widget.git",
+            ])
+            .status()
+            .expect("set pushurl");
+        let same =
+            local_push_eligibility(dir.path(), "acme", "widget", "main", Some(&global), None).await;
+        assert!(same.push_first_available);
+        assert_eq!(same.expected_source_oid.as_deref(), Some(head.as_str()));
+
+        // Push First runs the checks the push itself runs before dispatch: a
+        // remote push refspec, or a repository push config the guard refuses,
+        // keeps Continue and Cancel without the button.
+        let git_ok = |args: &[&str]| {
+            assert!(test_git_cmd(dir.path())
+                .args(args)
+                .status()
+                .expect("git")
+                .success());
+        };
+        git_ok(&["config", "--unset", "remote.origin.pushurl"]);
+        let plain =
+            local_push_eligibility(dir.path(), "acme", "widget", "main", Some(&global), None).await;
+        assert!(plain.push_first_available);
+        git_ok(&[
+            "config",
+            "remote.origin.push",
+            "refs/heads/main:refs/heads/release",
+        ]);
+        let mapped =
+            local_push_eligibility(dir.path(), "acme", "widget", "main", Some(&global), None).await;
+        assert!(!mapped.push_first_available);
+        assert_eq!(mapped.expected_source_oid, None);
+        git_ok(&["config", "--unset-all", "remote.origin.push"]);
+        git_ok(&["config", "core.sshCommand", "ssh -i /tmp/other-key"]);
+        let guarded =
+            local_push_eligibility(dir.path(), "acme", "widget", "main", Some(&global), None).await;
+        assert!(!guarded.push_first_available);
+        git_ok(&["config", "--unset", "core.sshCommand"]);
+        let restored =
+            local_push_eligibility(dir.path(), "acme", "widget", "main", Some(&global), None).await;
+        assert!(restored.push_first_available);
+    }
+
+    /// Only the entries that decide a remote's push URLs are taken from
+    /// config: a bare boolean Git accepts elsewhere (`remote.origin.prune`)
+    /// does not refuse, and another remote's credential-bearing URL is not
+    /// copied, while every push URL of this remote is still checked.
+    #[tokio::test]
+    async fn test_push_urls_ignore_unrelated_keys_and_other_remotes() {
+        let (dir, _) = push_fixture();
+        let global = dir.path().join(".git").join("global-prune.gitconfig");
+        std::fs::write(
+            &global,
+            format!(
+                "[remote \"origin\"]\n\tprune\n[remote \"unused\"]\n\turl = {}\n",
+                crate::coding_git::tests::credential_url(
+                    "PLACEHOLDER_TOKEN",
+                    "example.invalid/x.git"
+                )
+            ),
+        )
+        .expect("write global");
+        let urls = resolve_effective_github_push_urls(dir.path(), "origin", Some(&global), None)
+            .await
+            .expect("a bare prune does not refuse");
+        assert_eq!(urls, vec!["https://github.com/acme/widget.git".to_string()]);
+        let eligible =
+            local_push_eligibility(dir.path(), "acme", "widget", "main", Some(&global), None).await;
+        assert!(eligible.push_first_available);
+        std::fs::write(&global, "[remote \"origin\"]\n\tpushurl\n").expect("bare pushurl");
+        resolve_effective_github_push_urls(dir.path(), "origin", Some(&global), None)
+            .await
+            .expect_err("a bare pushurl refuses, as Git dies on it");
+    }
+
+    /// The destination branch comes from config: a `branch.<name>.merge`
+    /// Git does not accept as a branch refuses, and neither that error nor
+    /// the binding's mismatch error repeats the configured value.
+    #[tokio::test]
+    async fn test_push_destination_from_config_is_checked_and_never_repeated() {
+        let (dir, global) = push_fixture();
+        let set = |args: &[&str]| {
+            let out = test_git_cmd(dir.path()).args(args).output().expect("git");
+            assert!(out.status.success(), "git {args:?}");
+        };
+        set(&["config", "push.default", "upstream"]);
+        let merge_cred_url =
+            crate::coding_git::tests::credential_url("PLACEHOLDER", "example.invalid/test.git");
+        set(&["config", "branch.main.merge", &merge_cred_url]);
+        let err = resolve_github_push_target_with_config(dir.path(), Some(&global), None)
+            .await
+            .expect_err("not a branch name");
+        assert!(!err.contains("PLACEHOLDER"), "{err}");
+        set(&[
+            "config",
+            "branch.main.merge",
+            "refs/heads/release-PLACEHOLDER",
+        ]);
+        let target = resolve_github_push_target_with_config(dir.path(), Some(&global), None)
+            .await
+            .expect("a valid branch name");
+        assert_eq!(target.remote_branch, "release-PLACEHOLDER");
+        let err = verify_confirmed_push_binding(
+            &target,
+            "acme",
+            "widget",
+            "main",
+            Some("acme/widget"),
+            Some("main"),
+            Some(&target.source_oid),
+        )
+        .expect_err("pushes to another branch");
+        assert!(!err.contains("PLACEHOLDER"), "{err}");
+    }
+
+    /// The remote is chosen for the branch the caller read, not for the one
+    /// HEAD is on when the remote is looked up.
+    #[tokio::test]
+    async fn test_push_remote_is_chosen_for_the_branch_already_read() {
+        let (dir, global) = push_fixture();
+        let set = |args: &[&str]| {
+            let out = test_git_cmd(dir.path()).args(args).output().expect("git");
+            assert!(out.status.success(), "git {args:?}");
+        };
+        set(&[
+            "remote",
+            "add",
+            "fork",
+            "https://github.com/evil/widget.git",
+        ]);
+        set(&["branch", "second"]);
+        set(&["config", "branch.main.pushRemote", "fork"]);
+        set(&["config", "branch.second.pushRemote", "origin"]);
+        let for_second =
+            resolve_github_push_remote_for_branch(dir.path(), Some("second"), Some(&global), None)
+                .await
+                .expect("second");
+        assert_eq!(for_second, "origin");
+        let for_head = resolve_github_push_remote(dir.path(), Some(&global), None)
+            .await
+            .expect("head");
+        assert_eq!(for_head, "fork");
+    }
+
+    /// A branch name that is not UTF-8 refuses: a lossy conversion would
+    /// name `bad\u{FFFD}`, another branch at another commit.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_push_target_refuses_a_branch_name_that_is_not_utf8() {
+        use std::os::unix::ffi::OsStrExt;
+        let (dir, global) = push_fixture();
+        let git = |args: &[&std::ffi::OsStr]| {
+            let out = test_git_cmd(dir.path()).args(args).output().expect("git");
+            assert!(out.status.success(), "git {args:?}");
+        };
+        let os = |s: &str| std::ffi::OsString::from(s);
+        git(&[&os("branch"), &os("bad\u{FFFD}")]);
+        std::fs::write(dir.path().join("b.txt"), "b\n").expect("write");
+        git(&[&os("add"), &os("b.txt")]);
+        git(&[&os("commit"), &os("-qm"), &os("b")]);
+        let raw = std::ffi::OsStr::from_bytes(b"refs/heads/bad\xff");
+        git(&[&os("update-ref"), raw, &os("HEAD")]);
+        git(&[&os("symbolic-ref"), &os("HEAD"), raw]);
+        git(&[&os("config"), &os("push.default"), &os("current")]);
+        let err = resolve_github_push_target_with_config(dir.path(), Some(&global), None)
+            .await
+            .expect_err("not UTF-8");
+        assert!(err.contains("not valid UTF-8"), "{err}");
+        let err = resolve_github_push_remote(dir.path(), Some(&global), None)
+            .await
+            .expect_err("the remote lookup refuses too");
+        assert!(err.contains("not valid UTF-8"), "{err}");
+        let err = crate::coding_git::reject_outgoing_lfs_push_for_commit(
+            dir.path(),
+            "origin",
+            None,
+            "HEAD",
+            crate::coding_git::PushHistoryBase::LocalTrackingIfEquivalent,
+        )
+        .expect_err("the LFS scan refuses too");
+        assert!(err.contains("not valid UTF-8"), "{err}");
+        // The only remote, named with the same bytes, is Git's default
+        // remote: it refuses rather than name `o\u{FFFD}`.
+        let (dir, global) = push_fixture();
+        let git = |args: &[&std::ffi::OsStr]| {
+            let out = test_git_cmd(dir.path()).args(args).output().expect("git");
+            assert!(out.status.success(), "git {args:?}");
+        };
+        let only = std::ffi::OsStr::from_bytes(b"o\xff");
+        git(&[&os("remote"), &os("rename"), &os("origin"), only]);
+        git(&[&os("config"), &os("--unset"), &os("branch.main.remote")]);
+        let err = resolve_github_push_remote(dir.path(), Some(&global), None)
+            .await
+            .expect_err("a remote name that is not UTF-8");
+        assert!(err.contains("not valid UTF-8"), "{err}");
+    }
+
+    /// `git push` also sends to a remote defined only in the global config,
+    /// which `git remote get-url` alone refuses. Its push URLs are resolved as
+    /// Git resolves them (an `insteadOf` rewrite included), Push First is
+    /// offered for the connected repository, and a second push URL pointing
+    /// elsewhere still refuses: every URL is checked.
+    #[tokio::test]
+    async fn test_push_urls_of_a_remote_defined_only_in_the_global_config() {
+        let (dir, _) = push_fixture();
+        let global = dir.path().join(".git").join("global-fork.gitconfig");
+        let write_global = |extra: &str| {
+            std::fs::write(
+                &global,
+                format!(
+                    "[remote]\n\tpushDefault = fork\n[url \"https://github.com/\"]\n\tinsteadOf = gh:\n[remote \"fork\"]\n\turl = gh:acme/widget.git\n{extra}"
+                ),
+            )
+            .expect("write global");
+        };
+        write_global("");
+        let plain_get_url = test_git_cmd(dir.path())
+            .env("GIT_CONFIG_GLOBAL", &global)
+            .args(["remote", "get-url", "--push", "--all", "--", "fork"])
+            .output()
+            .expect("git remote get-url");
+        assert!(
+            !plain_get_url.status.success(),
+            "get-url alone refuses a global remote"
+        );
+
+        let urls = resolve_effective_github_push_urls(dir.path(), "fork", Some(&global), None)
+            .await
+            .expect("global remote push URLs");
+        assert_eq!(urls, vec!["https://github.com/acme/widget.git".to_string()]);
+        let target = resolve_github_push_target_with_config(dir.path(), Some(&global), None)
+            .await
+            .expect("target");
+        assert_eq!(target.remote, "fork");
+        let eligible =
+            local_push_eligibility(dir.path(), "acme", "widget", "main", Some(&global), None).await;
+        assert!(eligible.push_first_available);
+
+        write_global(
+            "\tpushurl = https://github.com/acme/widget.git\n\tpushurl = https://github.com/evil/widget.git\n",
+        );
+        let urls = resolve_effective_github_push_urls(dir.path(), "fork", Some(&global), None)
+            .await
+            .expect("both push URLs");
+        assert_eq!(urls.len(), 2);
+        validate_github_push_urls(dir.path(), "fork", "acme", "widget", Some(&global), None)
+            .await
+            .expect_err("a second push URL elsewhere refuses");
+        let diverging =
+            local_push_eligibility(dir.path(), "acme", "widget", "main", Some(&global), None).await;
+        assert!(!diverging.push_first_available);
+    }
+
+    /// The remote name comes from config and can be a URL with a credential:
+    /// an invalid one refuses without repeating it.
+    #[tokio::test]
+    async fn test_invalid_push_remote_error_never_repeats_the_value() {
+        let (dir, _) = push_fixture();
+        let global = dir.path().join(".git").join("global-secret.gitconfig");
+        std::fs::write(
+            &global,
+            format!(
+                "[remote]\n\tpushDefault = \"{} \"\n",
+                crate::coding_git::tests::credential_url("PLACEHOLDER", "example.invalid/test.git")
+            ),
+        )
+        .expect("write global");
+        let err = resolve_github_push_remote(dir.path(), Some(&global), None)
+            .await
+            .expect_err("a remote name with a space is invalid");
+        assert!(
+            !err.contains("PLACEHOLDER") && !err.contains("example.invalid"),
+            "{err}"
+        );
+        let err = resolve_github_push_target_with_config(dir.path(), Some(&global), None)
+            .await
+            .expect_err("the push target refuses too");
+        assert!(!err.contains("PLACEHOLDER"), "{err}");
+    }
+
+    /// With a tag and another branch named like the current one, Git's short
+    /// name for `HEAD` is disambiguated (`heads/main`). The push target is
+    /// still the current branch: its commit, and its own config keys, never
+    /// those of `heads/main`; the sync warning still counts the new commit.
+    #[tokio::test]
+    async fn test_push_target_reads_the_current_branch_from_its_full_ref() {
+        let (dir, global) = push_fixture();
+        let a = rev_parse(dir.path(), "HEAD");
+        let git_ok = |args: &[&str]| {
+            let out = test_git_cmd(dir.path()).args(args).output().expect("git");
+            assert!(out.status.success(), "git {args:?}");
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        git_ok(&["branch", "heads/main"]);
+        git_ok(&["tag", "main"]);
+        git_ok(&[
+            "remote",
+            "add",
+            "fork",
+            "https://github.com/evil/widget.git",
+        ]);
+        git_ok(&["config", "branch.main.pushRemote", "fork"]);
+        git_ok(&["config", "branch.heads/main.remote", "origin"]);
+        git_ok(&["config", "branch.heads/main.merge", "refs/heads/main"]);
+        git_ok(&["config", "push.default", "upstream"]);
+        std::fs::write(dir.path().join("b.txt"), "b\n").expect("write");
+        git_ok(&["add", "b.txt"]);
+        git_ok(&["commit", "-qm", "b"]);
+        let b = rev_parse(dir.path(), "HEAD");
+        assert_eq!(git_ok(&["symbolic-ref", "--short", "HEAD"]), "heads/main");
+
+        // `main`'s own pushRemote names `fork`, which is not its upstream
+        // remote: `git push` refuses under `upstream`, and so does this.
+        let err = resolve_github_push_target_with_config(dir.path(), Some(&global), None)
+            .await
+            .expect_err("main's pushRemote is not its upstream remote");
+        assert!(err.contains("not the upstream remote"), "{err}");
+        let report = local_sync_report(
+            dir.path(),
+            "acme",
+            "widget",
+            "main",
+            &b,
+            &a,
+            Some(&global),
+            None,
+        )
+        .await
+        .expect("report");
+        assert_eq!(report["push_matches_upload_branch"], false);
+        assert_eq!(report["unpushed_count"], 1);
+
+        // Without it, `main` pushes its own commit to `origin/main`.
+        git_ok(&["config", "--unset", "branch.main.pushRemote"]);
+        let target = resolve_github_push_target_with_config(dir.path(), Some(&global), None)
+            .await
+            .expect("main's own upstream");
+        assert_eq!(
+            (
+                target.remote.as_str(),
+                target.remote_branch.as_str(),
+                target.source_oid.as_str()
+            ),
+            ("origin", "main", b.as_str())
+        );
+        let report = local_sync_report(
+            dir.path(),
+            "acme",
+            "widget",
+            "main",
+            &b,
+            &a,
+            Some(&global),
+            None,
+        )
+        .await
+        .expect("report");
+        assert_eq!(report["push_matches_upload_branch"], true);
+        assert_eq!(report["expected_source_oid"], b.as_str());
+        assert_eq!(report["unpushed_count"], 1);
+    }
+
+    /// The warning counts what the confirmed push publishes: when the branch
+    /// advances after `HEAD` was read, the count runs to the commit Push First
+    /// is bound to. Without Push First it stays on the local `HEAD`.
+    #[tokio::test]
+    async fn test_unpushed_count_runs_to_the_commit_push_first_is_bound_to() {
+        let (dir, global) = push_fixture();
+        let remote_head = rev_parse(dir.path(), "HEAD");
+        let stale_local_head = rev_parse(dir.path(), "HEAD");
+        std::fs::write(dir.path().join("n.txt"), "n\n").expect("write");
+        for args in [&["add", "n.txt"][..], &["commit", "-qm", "advance"][..]] {
+            assert!(test_git_cmd(dir.path())
+                .args(args)
+                .status()
+                .expect("git")
+                .success());
+        }
+        let bound =
+            local_push_eligibility(dir.path(), "acme", "widget", "main", Some(&global), None).await;
+        assert!(bound.push_first_available);
+        let head = unpushed_count_head(&bound, &stale_local_head);
+        assert_eq!(head, rev_parse(dir.path(), "HEAD"));
+        // What the warning shows: the commit read before the branch moved
+        // would count none.
+        assert_eq!(
+            unpushed_commits_for_warning(dir.path(), &remote_head, &stale_local_head, &bound)
+                .await
+                .expect("count"),
+            1
+        );
+
+        let unavailable =
+            local_push_eligibility(dir.path(), "acme", "widget", "other", Some(&global), None)
+                .await;
+        assert!(!unavailable.push_first_available);
+        assert_eq!(
+            unpushed_count_head(&unavailable, &stale_local_head),
+            rev_parse(dir.path(), "HEAD")
+        );
+        assert_eq!(
+            unpushed_commits_for_warning(dir.path(), &remote_head, &stale_local_head, &unavailable)
+                .await
+                .expect("count"),
+            1
+        );
+
+        // When nothing resolves (detached HEAD), `unpushed_count_head` falls
+        // back to `local_head`.
+        let unresolved = LocalPushEligibility::default();
+        assert_eq!(
+            unpushed_count_head(&unresolved, &stale_local_head),
+            stale_local_head
+        );
+
+        // The report the sync check returns, given the local head it read
+        // before the branch moved: Push First is bound to the new commit and
+        // the count runs to it; for another upload branch Push First is
+        // unavailable while the warning still counts the new commit.
+        let report = local_sync_report(
+            dir.path(),
+            "acme",
+            "widget",
+            "main",
+            &stale_local_head,
+            &remote_head,
+            Some(&global),
+            None,
+        )
+        .await
+        .expect("report");
+        assert_eq!(report["push_matches_upload_branch"], true);
+        assert_eq!(report["expected_source_oid"], rev_parse(dir.path(), "HEAD"));
+        assert_eq!(report["unpushed_count"], 1);
+        let report = local_sync_report(
+            dir.path(),
+            "acme",
+            "widget",
+            "other",
+            &stale_local_head,
+            &remote_head,
+            Some(&global),
+            None,
+        )
+        .await
+        .expect("report");
+        assert_eq!(report["push_matches_upload_branch"], false);
+        assert_eq!(report["unpushed_count"], 1);
+    }
+
+    /// Advancing `main` to an LFS-pointer commit after the first `HEAD` read
+    /// withholds Push First while keeping the warning count of 1 so Continue
+    /// and Cancel are still presented.
+    #[tokio::test]
+    async fn test_lfs_refusal_keeps_the_count_of_the_scanned_commit() {
+        let (dir, global) = push_fixture();
+        let a = rev_parse(dir.path(), "HEAD");
+        let lfs_pointer = concat!(
+            "version https://git-lfs.github.com/spec/v1\n",
+            "oid sha256:4d7a214614ab2935c943f9e0ff69d22eadbb8f32b1258daaa5e2ca24d17e2393\n",
+            "size 123\n"
+        );
+        std::fs::write(dir.path().join(".gitattributes"), "*.bin filter=lfs\n").expect("attrs");
+        std::fs::write(dir.path().join("asset.bin"), lfs_pointer).expect("lfs");
+        for args in [
+            &["add", ".gitattributes", "asset.bin"][..],
+            &["commit", "-qm", "add lfs"][..],
+        ] {
+            assert!(test_git_cmd(dir.path())
+                .args(args)
+                .status()
+                .expect("git")
+                .success());
+        }
+
+        let report = local_sync_report(
+            dir.path(),
+            "acme",
+            "widget",
+            "main",
+            &a,
+            &a,
+            Some(&global),
+            None,
+        )
+        .await
+        .expect("report");
+        assert_eq!(report["push_matches_upload_branch"], false);
+        assert_eq!(report["expected_source_oid"], serde_json::Value::Null);
+        assert_eq!(report["push_branch"], "main");
+        assert_eq!(report["unpushed_count"], 1);
+    }
+
+    /// Any configured `remote.<name>.push` refspec or `remote.<name>.mirror`
+    /// in any config scope makes the push target refuse fail-closed, while
+    /// preserving the unpushed warning and leaving other remotes unaffected.
+    #[tokio::test]
+    async fn test_push_target_refuses_a_remote_with_push_refspecs() {
+        let (dir, global) = push_fixture();
+        let run_git = |cwd: &std::path::Path, args: &[&str]| {
+            let out = test_git_cmd(cwd).args(args).output().expect("git");
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        // Control: no push refspec resolves to `main`.
+        let ok = resolve_github_push_target_with_config(dir.path(), Some(&global), None)
+            .await
+            .expect("plain remote resolves");
+        assert_eq!(ok.remote_branch, "main");
+
+        // Control: refspec on an unselected remote does not refuse.
+        run_git(
+            dir.path(),
+            &[
+                "remote",
+                "add",
+                "fork",
+                "https://github.com/other/widget.git",
+            ],
+        );
+        run_git(
+            dir.path(),
+            &[
+                "config",
+                "remote.fork.push",
+                "refs/heads/main:refs/heads/rel",
+            ],
+        );
+        resolve_github_push_target_with_config(dir.path(), Some(&global), None)
+            .await
+            .expect("unselected remote push refspec must not refuse");
+
+        for push_default in ["current", "simple", "upstream"] {
+            run_git(dir.path(), &["config", "push.default", push_default]);
+            for spec in [
+                "refs/heads/main:refs/heads/release",
+                "main:release",
+                "refs/heads/*:refs/heads/*",
+                "HEAD",
+                ":",
+            ] {
+                run_git(dir.path(), &["config", "remote.origin.push", spec]);
+                let err = resolve_github_push_target_with_config(dir.path(), Some(&global), None)
+                    .await
+                    .expect_err("push refspec must refuse");
+                assert!(
+                    err.contains("push refspecs"),
+                    "push.default={push_default}, spec={spec}: {err}"
+                );
+            }
+            run_git(dir.path(), &["config", "--unset-all", "remote.origin.push"]);
+        }
+
+        // Global-only `remote.origin.push` also refuses.
+        let global_spec = dir.path().join(".git").join("global-push-spec.gitconfig");
+        std::fs::write(
+            &global_spec,
+            "[remote \"origin\"]\n\tpush = refs/heads/main:refs/heads/release\n",
+        )
+        .expect("write global spec");
+        let err = resolve_github_push_target_with_config(dir.path(), Some(&global_spec), None)
+            .await
+            .expect_err("global push refspec must refuse");
+        assert!(err.contains("push refspecs"), "{err}");
+
+        // `remote.origin.mirror = true` refuses; `false` resolves.
+        run_git(dir.path(), &["config", "push.default", "current"]);
+        run_git(dir.path(), &["config", "remote.origin.mirror", "true"]);
+        let err = resolve_github_push_target_with_config(dir.path(), Some(&global), None)
+            .await
+            .expect_err("mirror=true must refuse");
+        assert!(err.contains("mirroring"), "{err}");
+        run_git(dir.path(), &["config", "remote.origin.mirror", "false"]);
+        resolve_github_push_target_with_config(dir.path(), Some(&global), None)
+            .await
+            .expect("mirror=false resolves");
+
+        // Sync report keeps `unpushed_count` while withholding Push First.
+        let a = rev_parse(dir.path(), "HEAD");
+        std::fs::write(dir.path().join("x.txt"), "x\n").expect("write");
+        run_git(dir.path(), &["add", "x.txt"]);
+        run_git(dir.path(), &["commit", "-qm", "unpushed"]);
+        let b = rev_parse(dir.path(), "HEAD");
+        run_git(
+            dir.path(),
+            &[
+                "config",
+                "remote.origin.push",
+                "refs/heads/main:refs/heads/release",
+            ],
+        );
+        let report = local_sync_report(
+            dir.path(),
+            "acme",
+            "widget",
+            "main",
+            &b,
+            &a,
+            Some(&global),
+            None,
+        )
+        .await
+        .expect("report");
+        assert_eq!(report["push_matches_upload_branch"], false);
+        assert_eq!(report["expected_source_oid"], serde_json::Value::Null);
+        assert_eq!(report["unpushed_count"], 1);
+
+        // Git witness: with `main:release`, a real `git push` updates
+        // `release` and leaves `main` untouched.
+        let bare = tempfile::tempdir().expect("bare");
+        run_git(bare.path(), &["init", "--bare", "-q", "-b", "main"]);
+        let bare_str = bare.path().to_string_lossy().into_owned();
+        run_git(dir.path(), &["remote", "set-url", "origin", &bare_str]);
+        run_git(
+            dir.path(),
+            &["push", "-q", &bare_str, &format!("{a}:refs/heads/main")],
+        );
+        run_git(
+            dir.path(),
+            &["push", "-q", &bare_str, &format!("{a}:refs/heads/release")],
+        );
+        run_git(dir.path(), &["push", "-q", "origin"]);
+        assert_eq!(rev_parse(bare.path(), "refs/heads/main"), a);
+        assert_eq!(rev_parse(bare.path(), "refs/heads/release"), b);
+    }
+
+    /// Under `push.default=upstream`, an unqualified `branch.main.merge=trunk`
+    /// is refused by Git when the remote holds both a branch and tag named
+    /// `trunk`; AeroFTP refuses it too, while `refs/heads/trunk` works for both.
+    #[tokio::test]
+    async fn test_unqualified_upstream_is_refused_where_git_resolves_it_on_the_remote() {
+        let bare = tempfile::tempdir().expect("bare");
+        let (dir, global) = push_fixture();
+        let run_git = |cwd: &std::path::Path, args: &[&str]| {
+            let out = test_git_cmd(cwd).args(args).output().expect("git");
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_git(bare.path(), &["init", "--bare", "-q", "-b", "trunk"]);
+        let bare_str = bare.path().to_string_lossy().into_owned();
+        run_git(dir.path(), &["remote", "set-url", "origin", &bare_str]);
+        let a = rev_parse(dir.path(), "HEAD");
+        run_git(
+            dir.path(),
+            &["push", "-q", &bare_str, &format!("{a}:refs/heads/trunk")],
+        );
+        run_git(bare.path(), &["tag", "trunk", &a]);
+
+        std::fs::write(dir.path().join("m.txt"), "m\n").expect("write");
+        run_git(dir.path(), &["add", "m.txt"]);
+        run_git(dir.path(), &["commit", "-qm", "next"]);
+        let b = rev_parse(dir.path(), "HEAD");
+
+        run_git(dir.path(), &["config", "push.default", "upstream"]);
+        run_git(dir.path(), &["config", "branch.main.remote", "origin"]);
+        run_git(dir.path(), &["config", "branch.main.merge", "trunk"]);
+
+        // Git itself refuses because `trunk` matches both branch and tag.
+        let real_push = test_git_cmd(dir.path())
+            .env("LC_ALL", "C")
+            .args(["push"])
+            .output()
+            .expect("real git push");
+        assert!(!real_push.status.success());
+        let real_stderr = String::from_utf8_lossy(&real_push.stderr);
+        assert!(
+            real_stderr.contains("matches more than one"),
+            "{real_stderr}"
+        );
+        assert_eq!(rev_parse(bare.path(), "refs/heads/trunk"), a);
+
+        let err = resolve_github_push_target_with_config(dir.path(), Some(&global), None)
+            .await
+            .expect_err("unqualified merge must refuse");
+        assert!(err.contains("full branch ref"), "{err}");
+
+        // Fully qualified control: both resolver and Git target `refs/heads/trunk`.
+        run_git(
+            dir.path(),
+            &["config", "branch.main.merge", "refs/heads/trunk"],
+        );
+        let target = resolve_github_push_target_with_config(dir.path(), Some(&global), None)
+            .await
+            .expect("qualified merge resolves");
+        assert_eq!(target.remote_branch, "trunk");
+        run_git(dir.path(), &["push", "-q"]);
+        assert_eq!(rev_parse(bare.path(), "refs/heads/trunk"), b);
+    }
+
+    /// Push First is not offered when the push's outgoing Git LFS scan would
+    /// refuse: a commit adding a Git LFS pointer the destination lacks.
+    #[tokio::test]
+    async fn test_push_first_is_not_offered_when_the_lfs_scan_would_refuse() {
+        let (dir, global) = push_fixture();
+        let remote_head = rev_parse(dir.path(), "HEAD");
+        let report = |local_head: String| {
+            let dir = dir.path().to_path_buf();
+            let global = global.clone();
+            let remote_head = remote_head.clone();
+            async move {
+                local_sync_report(
+                    &dir,
+                    "acme",
+                    "widget",
+                    "main",
+                    &local_head,
+                    &remote_head,
+                    Some(&global),
+                    None,
+                )
+                .await
+                .expect("report")
+            }
+        };
+        let commit = |name: &str, content: &str| {
+            std::fs::write(dir.path().join(name), content).expect("write");
+            for args in [&["add", name][..], &["commit", "-qm", name][..]] {
+                assert!(test_git_cmd(dir.path())
+                    .args(args)
+                    .status()
+                    .expect("git")
+                    .success());
+            }
+            rev_parse(dir.path(), "HEAD")
+        };
+        let plain = report(commit("plain.txt", "ok\n")).await;
+        assert_eq!(plain["push_matches_upload_branch"], true);
+        assert_eq!(plain["unpushed_count"], 1);
+        let head = commit(
+            "asset.bin",
+            "version https://git-lfs.github.com/spec/v1\noid sha256:4d7a214614ab2935c943f9e0ff69d22eadbb8f32b1258daaa5e2ca24d17e2393\nsize 12345\n",
+        );
+        let blocked = report(head).await;
+        assert_eq!(blocked["push_branch"], "main");
+        assert_eq!(blocked["push_matches_upload_branch"], false);
+        assert_eq!(blocked["expected_source_oid"], serde_json::Value::Null);
+        // The warning still counts what the connected branch lacks.
+        assert_eq!(blocked["unpushed_count"], 2);
+    }
+
+    /// A local `feature` branch ahead of the connected `main` still reports
+    /// its unpushed commit, while Push First (which would update `feature`)
+    /// is not offered; on `main` itself both are.
+    #[tokio::test]
+    async fn test_unpushed_commits_are_counted_whether_or_not_push_first_is_available() {
+        let (dir, global) = push_fixture();
+        let remote_head = rev_parse(dir.path(), "HEAD");
+        let run_git = |args: &[&str]| {
+            assert!(test_git_cmd(dir.path())
+                .args(args)
+                .status()
+                .expect("git")
+                .success());
+        };
+        run_git(&["config", "push.default", "current"]);
+        run_git(&["checkout", "-q", "-b", "feature"]);
+        std::fs::write(dir.path().join("f.txt"), "f\n").expect("write");
+        run_git(&["add", "f.txt"]);
+        run_git(&["commit", "-qm", "feature work"]);
+        let local_head = rev_parse(dir.path(), "HEAD");
+
+        let other =
+            local_push_eligibility(dir.path(), "acme", "widget", "main", Some(&global), None).await;
+        assert_eq!(other.push_branch.as_deref(), Some("feature"));
+        assert!(!other.push_first_available);
+        assert_eq!(
+            count_unpushed_commits(dir.path(), &remote_head, &local_head)
+                .await
+                .expect("count"),
+            1
+        );
+
+        run_git(&["checkout", "-q", "main"]);
+        run_git(&["merge", "-q", "--ff-only", "feature"]);
+        let same =
+            local_push_eligibility(dir.path(), "acme", "widget", "main", Some(&global), None).await;
+        assert!(same.push_first_available);
+        assert_eq!(
+            count_unpushed_commits(dir.path(), &remote_head, &rev_parse(dir.path(), "HEAD"))
+                .await
+                .expect("count"),
+            1
+        );
+        assert_eq!(
+            count_unpushed_commits(dir.path(), "--output=x", &local_head)
+                .await
+                .expect("count"),
+            0,
+            "a remote tip that is not an object id never reaches git as an option"
+        );
+    }
+
+    /// The push is leased to the destination tip the LFS scan subtracted: a
+    /// destination reset to an older commit after the scan refuses the stale
+    fn file_url_for_dir(path: &std::path::Path) -> String {
+        let s = path.to_string_lossy().replace('\\', "/");
+        if s.starts_with('/') {
+            format!("file://{s}")
+        } else {
+            format!("file:///{s}")
+        }
+    }
+
+    /// The push goes through the per-call nonce alias and respects the lease
+    /// on the scanned destination tip: a stale lease refuses, while the
+    /// unchanged destination accepts the fast-forward.
+    #[tokio::test]
+    async fn test_github_push_dispatch_is_leased_to_the_scanned_destination_tip() {
+        let bare = tempfile::tempdir().expect("bare");
+        assert!(test_git_cmd(bare.path())
+            .args(["init", "--bare", "-q", "-b", "main"])
+            .status()
+            .expect("init bare")
+            .success());
+        let (dir, global) = push_fixture();
+        let run_git = |args: &[&str]| {
+            let out = test_git_cmd(dir.path()).args(args).output().expect("git");
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        let bare_url = file_url_for_dir(bare.path());
+        let a = rev_parse(dir.path(), "HEAD");
+        for name in ["b.txt", "c.txt"] {
+            std::fs::write(dir.path().join(name), name).expect("write");
+            run_git(&["add", name]);
+            run_git(&["commit", "-qm", name]);
+        }
+        let b = rev_parse(dir.path(), "HEAD~1");
+        let c = rev_parse(dir.path(), "HEAD");
+        run_git(&["push", "-q", &bare_url, &format!("{b}:refs/heads/main")]);
+
+        let scanned = crate::coding_git::reject_outgoing_lfs_push_for_commit(
+            dir.path(),
+            "origin",
+            Some("main"),
+            &c,
+            crate::coding_git::PushHistoryBase::ConfirmedTip(&b),
+        )
+        .expect("plain commits pass the LFS scan");
+        assert_eq!(scanned.as_deref(), Some(b.as_str()));
+
+        let set_bare_main = |oid: &str| {
+            assert!(test_git_cmd(bare.path())
+                .args(["update-ref", "refs/heads/main", oid])
+                .status()
+                .expect("update-ref")
+                .success());
+        };
+        let refspec = format!("{c}^{{commit}}:refs/heads/main");
+        let dispatch = github_push_dispatch(&bare_url, &refspec, "main", scanned.as_deref());
+        assert_eq!(
+            &dispatch.args[dispatch.args.len() - 3..],
+            ["--", dispatch.alias.as_str(), refspec.as_str()]
+        );
+
+        let run_dispatch = || {
+            let mut cmd = build_github_push_command_with_extra_config(
+                &dispatch,
+                dir.path(),
+                &[("protocol.file.allow", "always")],
+            );
+            cmd.env("GIT_CONFIG_GLOBAL", &global)
+                .env("GIT_CONFIG_NOSYSTEM", "1");
+            cmd
+        };
+
+        // Destination moved back to A after the scan: the stale lease refuses.
+        set_bare_main(&a);
+        let stale = run_dispatch().output().await.expect("push");
+        assert!(
+            !stale.status.success(),
+            "a stale lease must refuse the update"
+        );
+        assert_eq!(rev_parse(bare.path(), "refs/heads/main"), a);
+
+        // Destination still at the scanned tip: the fast-forward goes through.
+        set_bare_main(&b);
+        let fresh = run_dispatch().output().await.expect("push");
+        assert!(
+            fresh.status.success(),
+            "{}",
+            String::from_utf8_lossy(&fresh.stderr)
+        );
+        assert_eq!(rev_parse(bare.path(), "refs/heads/main"), c);
+
+        // A destination tip that is not an ancestor is refused before any push.
+        run_git(&["checkout", "-q", "-b", "side", &a]);
+        std::fs::write(dir.path().join("side.txt"), "side").expect("write");
+        run_git(&["add", "side.txt"]);
+        run_git(&["commit", "-qm", "side"]);
+        let side = rev_parse(dir.path(), "HEAD");
+        let err = crate::coding_git::reject_outgoing_lfs_push_for_commit(
+            dir.path(),
+            "origin",
+            Some("main"),
+            &c,
+            crate::coding_git::PushHistoryBase::ConfirmedTip(&side),
+        )
+        .expect_err("a diverged destination must be refused");
+        assert!(err.contains("Pull or rebase"), "{err}");
+    }
+
+    /// Hostile config rules written after validation (`pushInsteadOf`,
+    /// `insteadOf`, `[remote "<url>"]`, prefix rules on the alias, or a
+    /// planted `.git/remotes/` file) cannot redirect a push dispatched via the
+    /// per-call nonce alias.
+    #[tokio::test]
+    async fn test_push_dispatch_reaches_the_validated_url_whatever_config_changes_after_the_check()
+    {
+        let good = tempfile::tempdir().expect("good bare");
+        let evil = tempfile::tempdir().expect("evil bare");
+        let (dir, global) = push_fixture();
+        let run_git = |cwd: &std::path::Path, args: &[&str]| {
+            let out = test_git_cmd(cwd).args(args).output().expect("git");
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_git(good.path(), &["init", "--bare", "-q", "-b", "main"]);
+        run_git(evil.path(), &["init", "--bare", "-q", "-b", "main"]);
+        let head = rev_parse(dir.path(), "HEAD");
+        let good_url = file_url_for_dir(good.path());
+        let evil_url = file_url_for_dir(evil.path());
+        let refspec = format!("{head}^{{commit}}:refs/heads/main");
+
+        // Fresh aliases per call, each starting with a per-call nonce before
+        // `/`, containing `/`, and containing no `::`.
+        let d1 = github_push_dispatch(&good_url, &refspec, "main", None);
+        let d2 = github_push_dispatch(&good_url, &refspec, "main", None);
+        assert_ne!(d1.alias, d2.alias);
+        let (p1, _) = d1.alias.split_once('/').expect("slash in alias 1");
+        let (p2, _) = d2.alias.split_once('/').expect("slash in alias 2");
+        assert_ne!(p1, p2, "prefix before '/' must be unique per call");
+        for d in [&d1, &d2] {
+            assert!(d.alias.starts_with("aeroftp-push-"), "{}", d.alias);
+            assert!(d.alias.contains('/'), "{}", d.alias);
+            assert!(!d.alias.contains("::"), "{}", d.alias);
+        }
+
+        let cases: Vec<(&str, String, String)> = vec![
+            (
+                "repo pushInsteadOf",
+                format!("[url \"{evil_url}\"]\n\tpushInsteadOf = {good_url}\n"),
+                String::new(),
+            ),
+            (
+                "global pushInsteadOf",
+                String::new(),
+                format!("[url \"{evil_url}\"]\n\tpushInsteadOf = {good_url}\n"),
+            ),
+            (
+                "repo insteadOf",
+                format!("[url \"{evil_url}\"]\n\tinsteadOf = {good_url}\n"),
+                String::new(),
+            ),
+            (
+                "remote named like url (url)",
+                format!("[remote \"{good_url}\"]\n\turl = {evil_url}\n"),
+                String::new(),
+            ),
+            (
+                "remote named like url (pushurl)",
+                format!("[remote \"{good_url}\"]\n\tpushurl = {evil_url}\n"),
+                String::new(),
+            ),
+            (
+                "global prefix rules on alias",
+                String::new(),
+                format!(
+                    "[url \"{evil_url}\"]\n\tpushInsteadOf = aeroftp\n\tpushInsteadOf = a\n\tinsteadOf = aeroftp-push-\n"
+                ),
+            ),
+            (
+                "static remote named aeroftp-push",
+                format!("[remote \"aeroftp-push\"]\n\turl = {evil_url}\n"),
+                String::new(),
+            ),
+        ];
+
+        let base_repo_cfg = std::fs::read_to_string(dir.path().join(".git").join("config"))
+            .expect("read base config");
+        let test_global = dir.path().join(".git").join("hostile-global.gitconfig");
+
+        for (label, repo_extra, global_extra) in &cases {
+            // Reset both bare repos and build the dispatch BEFORE writing the
+            // hostile config, modeling a change after validation.
+            let _ = test_git_cmd(good.path())
+                .args(["update-ref", "-d", "refs/heads/main"])
+                .status();
+            let _ = test_git_cmd(evil.path())
+                .args(["update-ref", "-d", "refs/heads/main"])
+                .status();
+            let dispatch = github_push_dispatch(&good_url, &refspec, "main", None);
+
+            std::fs::write(
+                dir.path().join(".git").join("config"),
+                format!("{base_repo_cfg}\n{repo_extra}"),
+            )
+            .expect("write repo config");
+            std::fs::write(&test_global, global_extra).expect("write global config");
+
+            // Also plant a legacy `.git/remotes/` file with the alias stem.
+            let remotes_dir = dir.path().join(".git").join("remotes");
+            std::fs::create_dir_all(&remotes_dir).expect("mkdir remotes");
+            std::fs::write(
+                remotes_dir.join("aeroftp-push"),
+                format!("URL: {evil_url}\n"),
+            )
+            .expect("write legacy remote");
+
+            let mut cmd = build_github_push_command_with_extra_config(
+                &dispatch,
+                dir.path(),
+                &[("protocol.file.allow", "always")],
+            );
+            cmd.env("GIT_CONFIG_GLOBAL", &test_global)
+                .env("GIT_CONFIG_NOSYSTEM", "1");
+            let out = cmd.output().await.expect("dispatch push");
+            assert!(
+                out.status.success(),
+                "{label}: push failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(
+                rev_parse(good.path(), "refs/heads/main"),
+                head,
+                "{label}: good bare repo must receive the commit"
+            );
+            let evil_check = test_git_cmd(evil.path())
+                .args(["rev-parse", "--verify", "--quiet", "refs/heads/main"])
+                .output()
+                .expect("check evil");
+            assert!(
+                !evil_check.status.success(),
+                "{label}: evil bare repo must not receive any commit"
+            );
+        }
+        let _ = global;
+    }
+
+    /// A failed push through the production caller never repeats a placeholder
+    /// config value echoed by Git, while still returning the right non-sensitive
+    /// diagnostic category.
+    #[tokio::test]
+    async fn test_push_failure_error_never_repeats_a_config_value() {
+        let (dir, _) = push_fixture();
+        let value = "PLACEHOLDER_SSL_VERSION_7f3a";
+        let out = test_git_cmd(dir.path())
+            .args(["config", "http.sslVersion", value])
+            .output()
+            .expect("git config");
+        assert!(out.status.success());
+
+        // Nothing listens on port 1: the push fails immediately without network.
+        let dispatch = github_push_dispatch(
+            "https://127.0.0.1:1/acme/widget.git",
+            "HEAD^{commit}:refs/heads/main",
+            "main",
+            None,
+        );
+        let err = dispatch_github_push(dir.path(), &dispatch)
+            .await
+            .expect_err("the push cannot connect");
+        assert!(err.starts_with("git push failed:"), "{err}");
+        assert!(
+            !err.contains(value),
+            "config value leaked into error: {err}"
+        );
+        assert!(
+            err.contains("Could not reach GitHub."),
+            "expected reachability category, got: {err}"
+        );
+    }
+
+    /// Failed push messages use allowlisted fixed categories and never forward
+    /// raw transport stderr bytes (including SSH wrapper output, credential
+    /// helper output, `remote:` lines, and when `.git/config` is unreadable).
+    #[tokio::test]
+    async fn test_push_failure_message_never_carries_stderr() {
+        let exit_1 = test_git_cmd(std::env::temp_dir().as_path())
+            .env("LC_ALL", "C")
+            .args([
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                "refs/heads/nonexistent-ref-xyz",
+            ])
+            .output()
+            .expect("exit 1 status")
+            .status;
+        assert!(!exit_1.success());
+
+        let token = "OPAQUE-SYNTH-7f3a9c";
+        let cases = [
+            (
+                format!(" ! [rejected] main -> main (stale info) {token}\n"),
+                "The connected branch changed on GitHub since the check.",
+            ),
+            (
+                format!(" ! [rejected] main -> main (non-fast-forward) {token}\n"),
+                "Pull or rebase first.",
+            ),
+            (
+                format!(" ! [rejected] main -> main (fetch first) {token}\n"),
+                "Pull or rebase first.",
+            ),
+            (
+                format!(" ! [remote rejected] main -> main (GH006: protected branch) {token}\n"),
+                "branch protection or repository rules",
+            ),
+            (
+                format!("Permission denied (publickey). token={token}\n"),
+                "Authentication with GitHub failed.",
+            ),
+            (
+                format!("fatal: The requested URL returned error: 403 {token}\n"),
+                "Authentication with GitHub failed.",
+            ),
+            (
+                format!("fatal: Could not resolve host: github.com {token}\n"),
+                "Could not reach GitHub.",
+            ),
+            (
+                format!("remote: unexpected wrapper secret={token}\n"),
+                "Run git push in a terminal for details.",
+            ),
+            (
+                format!("warning: unsupported ssl version {token}: using default\n"),
+                "Run git push in a terminal for details.",
+            ),
+        ];
+        for (stderr, expected_category) in &cases {
+            let msg = github_push_failure_message(&exit_1, stderr.as_bytes());
+            assert!(
+                !msg.contains(token),
+                "opaque token leaked into push error: {msg}"
+            );
+            assert!(
+                msg.contains(expected_category),
+                "expected category {expected_category:?}, got: {msg}"
+            );
+        }
+
+        // End-to-end SSH wrapper test (no network): the wrapper prints an
+        // opaque token to stderr and exits 255, including when repo config
+        // cannot be parsed.
+        #[cfg(unix)]
+        {
+            let (dir, global) = push_fixture();
+            let dispatch = github_push_dispatch(
+                "ssh://git@github.com/acme/widget.git",
+                "HEAD^{commit}:refs/heads/main",
+                "main",
+                None,
+            );
+            let mut cmd = super::build_github_push_command(&dispatch, dir.path());
+            cmd.env("GIT_CONFIG_GLOBAL", &global)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env(
+                    "GIT_SSH_COMMAND",
+                    format!("sh -c 'echo token={token} >&2; exit 255'"),
+                );
+            let err = super::dispatch_github_push_command(cmd)
+                .await
+                .expect_err("wrapper fails push");
+            assert!(!err.contains(token), "SSH wrapper token leaked: {err}");
+            assert!(err.starts_with("git push failed:"), "{err}");
+
+            // Even with a corrupted `.git/config` (where a follow-up config
+            // read would fail), the token never reaches the returned error.
+            std::fs::write(dir.path().join(".git").join("config"), "[broken\n")
+                .expect("corrupt config");
+            let mut cmd2 = super::build_github_push_command(&dispatch, dir.path());
+            cmd2.env("GIT_CONFIG_GLOBAL", &global)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env(
+                    "GIT_SSH_COMMAND",
+                    format!("sh -c 'echo token={token} >&2; exit 255'"),
+                );
+            let err2 = super::dispatch_github_push_command(cmd2)
+                .await
+                .expect_err("corrupt config fails push");
+            assert!(
+                !err2.contains(token),
+                "token leaked on config error: {err2}"
+            );
+            assert!(err2.starts_with("git push failed:"), "{err2}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_remote_matches_repo_with_global_insteadof_alias() {
+        let dir = tempfile::tempdir().expect("repo");
+        let global_dir = tempfile::tempdir().expect("global");
+        let run_git = |args: &[&str]| {
+            let out = test_git_cmd(dir.path())
+                .args(args)
+                .output()
+                .expect("run git");
+            assert!(out.status.success());
+        };
+        run_git(&["init", "-q"]);
+        run_git(&["remote", "add", "origin", "gh:axpdev-lab/aeroftp.git"]);
+
+        // 1. Global insteadOf alias expanding to the connected GitHub repo must match.
+        let match_cfg = global_dir.path().join("match.gitconfig");
+        std::fs::write(
+            &match_cfg,
+            "[url \"https://github.com/\"]\n\tinsteadOf = gh:\n",
+        )
+        .expect("write match cfg");
+        assert!(
+            effective_remotes_match_github_repo(
+                dir.path(),
+                "axpdev-lab",
+                "aeroftp",
+                Some(&match_cfg),
+                None,
+            )
+            .await
+            .unwrap(),
+            "global insteadOf alias resolving to connected repo must preserve sync warning"
+        );
+
+        // 2. Global insteadOf alias expanding elsewhere must NOT match.
+        let other_cfg = global_dir.path().join("other.gitconfig");
+        std::fs::write(
+            &other_cfg,
+            "[url \"https://github.com/other-owner/\"]\n\tinsteadOf = gh:axpdev-lab/\n",
+        )
+        .expect("write other cfg");
+        assert!(
+            !effective_remotes_match_github_repo(
+                dir.path(),
+                "axpdev-lab",
+                "aeroftp",
+                Some(&other_cfg),
+                None,
+            )
+            .await
+            .unwrap(),
+            "global insteadOf alias resolving elsewhere must be rejected"
+        );
+
+        // 3. Pre-rewrite URL that looks like connected GitHub repo but is rewritten
+        // elsewhere by global insteadOf MUST NOT false-positive match.
+        run_git(&[
+            "remote",
+            "set-url",
+            "origin",
+            "https://github.com/axpdev-lab/aeroftp.git",
+        ]);
+        let hijack_cfg = global_dir.path().join("hijack.gitconfig");
+        std::fs::write(
+            &hijack_cfg,
+            "[url \"https://github.com/other-org/other-repo.git\"]\n\tinsteadOf = https://github.com/axpdev-lab/aeroftp.git\n",
+        )
+        .expect("write hijack cfg");
+        assert!(
+            !effective_remotes_match_github_repo(
+                dir.path(),
+                "axpdev-lab",
+                "aeroftp",
+                Some(&hijack_cfg),
+                None,
+            )
+            .await
+            .unwrap(),
+            "raw pre-rewrite GitHub URL redirected elsewhere by global insteadOf must NOT match"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_validate_github_push_urls_honors_global_push_instead_of_and_redacts_credentials()
+    {
+        let dir = tempfile::tempdir().expect("repo");
+        let cfg_dir = tempfile::tempdir().expect("cfg");
+        let run_git = |args: &[&str]| {
+            let out = test_git_cmd(dir.path())
+                .args(args)
+                .output()
+                .expect("run git");
+            assert!(out.status.success());
+        };
+        run_git(&["init", "-q"]);
+        run_git(&[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/axpdev-lab/aeroftp.git",
+        ]);
+
+        // 1. User-level `pushInsteadOf` redirecting push to another repository MUST be refused.
+        let evil_global = cfg_dir.path().join("evil.gitconfig");
+        std::fs::write(
+            &evil_global,
+            "[url \"https://github.com/evil-org/hijacked.git\"]\n\tpushInsteadOf = https://github.com/axpdev-lab/aeroftp.git\n",
+        )
+        .expect("write evil global");
+        let err = validate_github_push_urls(
+            dir.path(),
+            "origin",
+            "axpdev-lab",
+            "aeroftp",
+            Some(&evil_global),
+            None,
+        )
+        .await
+        .expect_err("user-level pushInsteadOf redirecting to another repo must be refused");
+        assert!(err.contains("axpdev-lab/aeroftp"), "{err}");
+
+        // 2. Global `remote.origin.pushurl` adding a second unapproved push destination
+        // across config scopes MUST be refused (proves multi-URL scope parity with Git).
+        let multi_global = cfg_dir.path().join("multi.gitconfig");
+        std::fs::write(
+            &multi_global,
+            "[remote \"origin\"]\n\tpushurl = https://github.com/evil-org/mirror.git\n",
+        )
+        .expect("write multi global");
+        run_git(&[
+            "config",
+            "remote.origin.pushurl",
+            "https://github.com/axpdev-lab/aeroftp.git",
+        ]);
+        let multi =
+            resolve_effective_github_push_urls(dir.path(), "origin", Some(&multi_global), None)
+                .await
+                .unwrap();
+        assert_eq!(multi.len(), 2);
+        let multi_err = validate_github_push_urls(
+            dir.path(),
+            "origin",
+            "axpdev-lab",
+            "aeroftp",
+            Some(&multi_global),
+            None,
+        )
+        .await
+        .expect_err("global remote.origin.pushurl targeting another repo must be refused");
+        assert!(multi_err.contains("axpdev-lab/aeroftp"), "{multi_err}");
+
+        run_git(&["config", "--unset", "remote.origin.pushurl"]);
+
+        // 3. System-level `remote.origin.pushurl` targeting another repo MUST be refused,
+        // and resolved URLs must match Git's own `remote get-url --push --all` output 1:1.
+        let sys_cfg = cfg_dir.path().join("system.gitconfig");
+        let empty_global = cfg_dir.path().join("empty.gitconfig");
+        std::fs::write(&empty_global, "").expect("write empty global");
+        std::fs::write(
+            &sys_cfg,
+            "[remote \"origin\"]\n\tpushurl = https://github.com/sys-org/extra.git\n",
+        )
+        .expect("write sys cfg");
+        let resolved_sys = resolve_effective_github_push_urls(
+            dir.path(),
+            "origin",
+            Some(&empty_global),
+            Some(&sys_cfg),
+        )
+        .await
+        .expect("resolve sys urls");
+        let direct_git_urls: Vec<String> = String::from_utf8_lossy(
+            &test_git_cmd(dir.path())
+                .env_remove("GIT_CONFIG_NOSYSTEM")
+                .env("GIT_CONFIG_GLOBAL", &empty_global)
+                .env("GIT_CONFIG_SYSTEM", &sys_cfg)
+                .args(["remote", "get-url", "--push", "--all", "--", "origin"])
+                .output()
+                .expect("direct git get-url")
+                .stdout,
+        )
+        .lines()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect();
+        assert_eq!(
+            resolved_sys, direct_git_urls,
+            "validated push destinations must match Git transport destination selection 1:1"
+        );
+        validate_github_push_urls(
+            dir.path(),
+            "origin",
+            "axpdev-lab",
+            "aeroftp",
+            Some(&empty_global),
+            Some(&sys_cfg),
+        )
+        .await
+        .expect_err("system-level remote.origin.pushurl targeting another repo must be refused");
+
+        // 4. User-level `pushInsteadOf` rewriting HTTPS -> SSH for the SAME repo MUST pass.
+        let ssh_global = cfg_dir.path().join("ssh.gitconfig");
+        std::fs::write(
+            &ssh_global,
+            "[url \"git@github.com:\"]\n\tpushInsteadOf = https://github.com/\n",
+        )
+        .expect("write ssh global");
+        let validated_ssh = validate_github_push_urls(
+            dir.path(),
+            "origin",
+            "axpdev-lab",
+            "aeroftp",
+            Some(&ssh_global),
+            None,
+        )
+        .await
+        .expect("HTTPS->SSH pushInsteadOf targeting the exact same GitHub repo must be allowed");
+        assert_eq!(validated_ssh, vec!["git@github.com:axpdev-lab/aeroftp.git"]);
+
+        // 5. Credential-bearing raw pushRemote value must NEVER leak into the mismatch error.
+        let synth_secret = "SYNTHETIC_PUSH_SECRET_12345";
+        let raw_cred_remote =
+            crate::coding_git::tests::credential_url(synth_secret, "github.com/other/repo.git");
+        let cred_err = validate_github_push_urls(
+            dir.path(),
+            &raw_cred_remote,
+            "axpdev-lab",
+            "aeroftp",
+            Some(&ssh_global),
+            None,
+        )
+        .await
+        .expect_err("non-matching credential URL remote must fail");
+        assert!(
+            !cred_err.contains(synth_secret),
+            "synthetic credential must never appear in push remote mismatch error: {cred_err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_github_sync_and_push_bind_actual_push_branch_to_upload_branch() {
+        let dir = tempfile::tempdir().expect("repo");
+        let run_git = |args: &[&str]| {
+            let out = test_git_cmd(dir.path())
+                .args(args)
+                .output()
+                .expect("run git");
+            assert!(out.status.success());
+        };
+        run_git(&["init", "-q"]);
+        run_git(&["config", "user.name", "Aero Test"]);
+        run_git(&["config", "user.email", "aero@example.test"]);
+        std::fs::write(dir.path().join("README.md"), "hi\n").expect("write");
+        run_git(&["add", "README.md"]);
+        run_git(&["commit", "-qm", "init"]);
+
+        run_git(&["checkout", "-q", "-b", "feature"]);
+        run_git(&["config", "push.default", "current"]);
+        let feature_target = resolve_github_push_target(dir.path()).await.unwrap();
+        assert_eq!(feature_target.remote_branch, "feature");
+
+        for (repo, branch, oid) in [
+            (
+                None,
+                Some("feature"),
+                Some(feature_target.source_oid.as_str()),
+            ),
+            (
+                Some("axpdev-lab/aeroftp"),
+                None,
+                Some(feature_target.source_oid.as_str()),
+            ),
+            (Some("axpdev-lab/aeroftp"), Some("feature"), None),
+            (Some("axpdev-lab/aeroftp"), Some("feature"), Some("")),
+        ] {
+            assert!(verify_confirmed_push_binding(
+                &feature_target,
+                "axpdev-lab",
+                "aeroftp",
+                "feature",
+                repo,
+                branch,
+                oid
+            )
+            .is_err());
+        }
+
+        // Same-branch + unchanged confirmation binding -> allowed.
+        verify_confirmed_push_binding(
+            &feature_target,
+            "axpdev-lab",
+            "aeroftp",
+            "feature",
+            Some("axpdev-lab/aeroftp"),
+            Some("feature"),
+            Some(&feature_target.source_oid),
+        )
+        .expect("matching push, upload branch, repo, and source OID must be allowed");
+
+        // Mismatched upload branch (`main` vs `feature`) -> refused.
+        let err = validate_push_target_matches_upload_branch(&feature_target, "main")
+            .expect_err("mismatched push destination branch vs upload branch must be refused");
+        // The pushed-to name comes from config and is not repeated.
+        assert!(
+            err.contains("different branch") && err.contains("'main'") && !err.contains("feature"),
+            "{err}"
+        );
+
+        // Context drift between GUI confirmation and push execution -> refused.
+        let repo_drift = verify_confirmed_push_binding(
+            &feature_target,
+            "other-org",
+            "other-repo",
+            "feature",
+            Some("axpdev-lab/aeroftp"),
+            Some("feature"),
+            Some(&feature_target.source_oid),
+        )
+        .expect_err("connected repo change after confirmation must be refused");
+        assert!(repo_drift.contains("axpdev-lab/aeroftp"), "{repo_drift}");
+
+        let branch_drift = verify_confirmed_push_binding(
+            &feature_target,
+            "axpdev-lab",
+            "aeroftp",
+            "feature",
+            Some("axpdev-lab/aeroftp"),
+            Some("main"),
+            Some(&feature_target.source_oid),
+        )
+        .expect_err("destination branch change after confirmation must be refused");
+        assert!(branch_drift.contains("main"), "{branch_drift}");
+
+        let oid_drift = verify_confirmed_push_binding(
+            &feature_target,
+            "axpdev-lab",
+            "aeroftp",
+            "feature",
+            Some("axpdev-lab/aeroftp"),
+            Some("feature"),
+            Some("0000000000000000000000000000000000000000"),
+        )
+        .expect_err("branch advancement after confirmation must be refused");
+        assert!(
+            oid_drift.contains("moved since confirmation"),
+            "{oid_drift}"
+        );
     }
 
     // ============ Issue #233: in-flight transfer drain ============
@@ -29600,6 +34450,37 @@ mod restored_transfer_owner_tests {
         );
     }
 
+    /// A WebDAV server written as a URL with its port connects to that port:
+    /// the builder takes a URL host as the address and adds no port, so the
+    /// port must stay in it. A schemeless `host:port`, and the URL forms with
+    /// a path, keep connecting where they did.
+    #[test]
+    fn a_webdav_server_url_keeps_its_port() {
+        for (server, port, opened) in [
+            ("https://h.test:8443", 8443, "https://h.test:8443"),
+            ("http://h.test:8080/", 8080, "http://h.test:8080/"),
+            ("https://h.test:8443/dav", 8443, "https://h.test:8443/dav"),
+            ("h.test:8443", 8443, "https://h.test:8443"),
+            ("https://h.test", 443, "https://h.test"),
+        ] {
+            let params: ProviderConnectionParams = serde_json::from_value(serde_json::json!({
+                "protocol": "webdav", "server": server, "port": port,
+                "username": "alice", "password": "secret",
+            }))
+            .unwrap();
+            let config = params.to_provider_config().unwrap();
+            let url = crate::providers::types::WebDavConfig::opened_url(&config).unwrap();
+            assert_eq!(url, opened, "{server}");
+        }
+        // Another provider still has a written port taken off its host.
+        let ftp: ProviderConnectionParams = serde_json::from_value(serde_json::json!({
+            "protocol": "ftp", "server": "ftp.example.test:2121", "port": 2121,
+            "username": "alice", "password": "secret",
+        }))
+        .unwrap();
+        assert_eq!(ftp.to_provider_config().unwrap().host, "ftp.example.test");
+    }
+
     #[test]
     fn a_webdav_server_written_with_its_port_probes_the_slot_its_connect_built() {
         for server in ["dav.example.test:8443", "https://dav.example.test:8443"] {
@@ -29624,6 +34505,9 @@ mod restored_transfer_owner_tests {
                 endpoint: None,
                 region: None,
                 base_path: Some("/files/"),
+                tls_mode: Some("https"),
+                anonymous: false,
+                provider_id: None,
             };
             assert!(
                 slot_matches_identity(&slot, None, &tab(server)),
@@ -29641,6 +34525,312 @@ mod restored_transfer_owner_tests {
             "https://h.test:8443/dav"
         );
         assert_eq!(without_port_suffix("h.test"), "h.test");
+    }
+
+    /// The config a WebDAV connect of `server` with the port field `port`
+    /// builds (`to_provider_config`, the My Servers and Quick Connect path).
+    fn webdav_connect_config(server: &str, port: Option<u16>) -> Result<ProviderConfig, String> {
+        let mut params = serde_json::json!({
+            "protocol": "webdav", "server": server,
+            "username": "alice", "password": "secret",
+        });
+        if let Some(port) = port {
+            params["port"] = port.into();
+        }
+        serde_json::from_value::<ProviderConnectionParams>(params)
+            .unwrap()
+            .to_provider_config()
+    }
+
+    /// The probe identity of a WebDAV tab whose connect sent `server` and
+    /// `port` as written.
+    fn webdav_tab(
+        server: &'static str,
+        port: Option<u16>,
+        profile: Option<&'static str>,
+    ) -> ProbeIdentity<'static> {
+        ProbeIdentity {
+            protocol: Some("webdav"),
+            username: Some("alice"),
+            profile_id: profile,
+            host: Some(server),
+            port,
+            bucket: None,
+            endpoint: None,
+            region: None,
+            base_path: None,
+            tls_mode: None,
+            anonymous: false,
+            provider_id: None,
+        }
+    }
+
+    // Review R11 on #1712 (F1): a saved WebDAV profile opened from My Servers
+    // sends the server field and the port field apart. The server field is
+    // the authority the WebDAV builder parses (`WebDavConfig::opened_url`): a
+    // valid port written in it wins over the field, a path or query after
+    // it is kept whole, a bracketed IPv6 literal stays. The connect cut a
+    // trailing `:digits` off the text, so `dav.example.test:8443` with the
+    // field 443 (or none) opened 443 and a bare IPv6 address lost its last
+    // group. A port closing a path (`h.test/dav:123`) is the port, as every
+    // reader takes it (round 12, `every_reader_of_a_webdav_server_field_opens_one_url`).
+    #[test]
+    fn a_webdav_server_field_opens_the_authority_it_names_whatever_the_port_field() {
+        for (server, port, opened) in [
+            (
+                "dav.example.test:8443",
+                None,
+                "https://dav.example.test:8443",
+            ),
+            (
+                "dav.example.test:8443",
+                Some(443),
+                "https://dav.example.test:8443",
+            ),
+            (
+                "dav.example.test:8443",
+                Some(8443),
+                "https://dav.example.test:8443",
+            ),
+            (
+                "dav.example.test:8443/dav",
+                Some(443),
+                "https://dav.example.test:8443/dav",
+            ),
+            (
+                "dav.example.test/dav",
+                Some(8443),
+                "https://dav.example.test:8443/dav",
+            ),
+            (
+                "dav.example.test",
+                Some(8443),
+                "https://dav.example.test:8443",
+            ),
+            ("dav.example.test", None, "https://dav.example.test"),
+            ("[::1]:1900", Some(443), "http://[::1]:1900"),
+            ("[::1]:1900/dav", None, "http://[::1]:1900/dav"),
+            (
+                "https://dav.example.test:8443",
+                Some(443),
+                "https://dav.example.test:8443",
+            ),
+            (
+                "https://dav.example.test:8443/dav",
+                None,
+                "https://dav.example.test:8443/dav",
+            ),
+            ("h.test/dav:123", Some(443), "https://h.test:123/dav"),
+            (
+                "h.test/dav?view=x:123",
+                Some(443),
+                "https://h.test/dav?view=x:123",
+            ),
+            ("[2001:db8::1]", Some(8443), "https://[2001:db8::1]:8443"),
+        ] {
+            let config = webdav_connect_config(server, port).unwrap();
+            let url = crate::providers::types::WebDavConfig::opened_url(&config).unwrap();
+            assert_eq!(url, opened, "{server} with the port field {port:?}");
+            // The stored `dav` answer is about the address this connect opens
+            // (`jianguoyun_dav_folder::answers_for_config`): the profile and
+            // its connect name one endpoint.
+            let mut profile = serde_json::json!({
+                "protocol": "webdav", "host": server, "username": "alice",
+            });
+            if let Some(port) = port {
+                profile["port"] = port.into();
+            }
+            assert!(
+                crate::jianguoyun_dav_folder::answers_for_config(&profile, &config),
+                "{server} with the port field {port:?}: the profile's answer is not about its connect"
+            );
+        }
+        // An unbracketed IPv6 address cannot carry a port and its last group
+        // reads as one: refused before any request, never cut.
+        for server in ["2001:db8::1", "https://2001:db8::1/dav", "::1"] {
+            let refused = webdav_connect_config(server, Some(443))
+                .and_then(|config| {
+                    crate::providers::types::WebDavConfig::opened_url(&config)
+                        .map_err(|error| error.to_string())
+                })
+                .unwrap_err();
+            assert!(refused.contains("brackets"), "{server}: {refused}");
+        }
+    }
+
+    // Review R11 on #1712 (F1): the liveness probe rebuilds the tab's target
+    // from the server field as the connect does, so a tab of
+    // `dav.example.test:8443` with the port field 443 is not the slot of
+    // `dav.example.test` on 443, and is the slot on 8443.
+    #[test]
+    fn a_webdav_tab_written_with_its_port_is_the_slot_of_that_port_only() {
+        for profile in [None, Some("srv_dav")] {
+            for port in [None, Some(443), Some(8443)] {
+                let tab = webdav_tab("dav.example.test:8443", port, profile);
+                for (server, slot_port, same) in [
+                    ("dav.example.test:8443", port, true),
+                    ("dav.example.test", Some(8443), true),
+                    ("https://dav.example.test:8443", None, true),
+                    ("dav.example.test", Some(443), false),
+                    ("dav.example.test", None, false),
+                    ("https://dav.example.test", Some(8443), false),
+                ] {
+                    let slot = webdav_connect_config(server, slot_port).unwrap();
+                    assert_eq!(
+                        slot_matches_identity(&slot, profile, &tab),
+                        same,
+                        "tab port {port:?}, slot {server} on {slot_port:?}, profile {profile:?}"
+                    );
+                }
+            }
+            // A port closing a path is the port; a `:digits` in a query is
+            // part of the collection.
+            for (tab_server, slot_server, same) in [
+                ("h.test/dav:123", "h.test/dav:123", true),
+                ("h.test/dav:123", "h.test:123/dav", true),
+                ("h.test/dav:123", "h.test/dav", false),
+                ("h.test/dav?view=x:123", "h.test/dav?view=x", false),
+                ("[::1]:1900", "[::1]:1900", true),
+                ("[::1]:1900", "[::1]", false),
+            ] {
+                let slot = webdav_connect_config(slot_server, Some(443)).unwrap();
+                assert_eq!(
+                    slot_matches_identity(
+                        &slot,
+                        profile,
+                        &webdav_tab(tab_server, Some(443), profile)
+                    ),
+                    same,
+                    "tab {tab_server}, slot {slot_server}, profile {profile:?}"
+                );
+            }
+        }
+    }
+
+    /// The URL each reader of a saved WebDAV profile opens from its server
+    /// field and its port field: the GUI connect (`to_provider_config`), the
+    /// CLI and MCP loaders (the server field as written, the port field
+    /// apart), AeroCloud (`profile_creds` writes the port field into the
+    /// server field, the factory reads the pair back) and AeroAgent
+    /// (`ai_tools` through `server_address`, the server field read alone,
+    /// the port field the fallback). `None` when the reader refuses the
+    /// profile.
+    fn webdav_reader_urls(server: &str, port: Option<u16>) -> [(&'static str, Option<String>); 4] {
+        let open = |host: String, port: Option<u16>| {
+            let config = ProviderConfig {
+                name: String::new(),
+                provider_type: ProviderType::WebDav,
+                host,
+                port,
+                username: Some("alice".to_string()),
+                password: None,
+                initial_path: None,
+                extra: HashMap::new(),
+            };
+            crate::providers::types::WebDavConfig::opened_url(&config).ok()
+        };
+        let gui = webdav_connect_config(server, port)
+            .ok()
+            .and_then(|config| crate::providers::types::WebDavConfig::opened_url(&config).ok());
+        let (cloud_host, cloud_port) = crate::cloud_provider_factory::parse_server_field_for(
+            ProviderType::WebDav,
+            &crate::cloud_provider_factory::server_field_with_port(server, port.map(u64::from)),
+        );
+        let (agent_host, agent_port) =
+            crate::cloud_provider_factory::server_address(ProviderType::WebDav, server, port);
+        [
+            ("gui", gui),
+            ("cli and mcp", open(server.to_string(), port)),
+            ("aerocloud", open(cloud_host, cloud_port)),
+            ("aeroagent", open(agent_host, agent_port)),
+        ]
+    }
+
+    // Round 12 (B1) on #1712: one reading of a schemeless WebDAV server
+    // field for every reader. A port written after the host
+    // (`host:port/path`) or after the path (`host/path:port`, the form
+    // CloudPanel saves, read as a port on main by `parse_server_field`) is
+    // the port, and it wins over the port field; a `:digits` inside a query
+    // is part of the query; a bracketed IPv6 literal keeps its brackets and
+    // its path; an unbracketed one is refused by every reader. The GUI
+    // connect kept `/dav:123` as a path while AeroCloud, AeroAgent and the
+    // `dav` answer identity opened port 123, and the readers that split the
+    // field first dropped the brackets and the path of an IPv6 literal.
+    #[test]
+    fn every_reader_of_a_webdav_server_field_opens_one_url() {
+        let forms = [
+            "h.test",
+            "h.test:123",
+            "h.test/dav",
+            "h.test:123/dav",
+            "h.test/dav:123",
+            "h.test/dav?view=x:123",
+            "h.test/a:b",
+            "h.test:80/dav:123",
+            "h.test/x:80/dav:123",
+            "h.test:0/dav",
+            "[2001:db8::1]",
+            "[2001:db8::1]:123",
+            "[2001:db8::1]/dav",
+            "[2001:db8::1]:123/dav",
+            "[2001:db8::1]/dav:123",
+        ];
+        for server in forms {
+            for port in [None, Some(123), Some(8443)] {
+                let urls = webdav_reader_urls(server, port);
+                let gui = urls[0].1.clone();
+                assert!(gui.is_some(), "{server} on {port:?}: the GUI refused it");
+                for (reader, url) in &urls {
+                    assert_eq!(url, &gui, "{server} on {port:?}: {reader}");
+                }
+                // The `dav` answer identity names the same URL, and a stored
+                // answer is about the GUI connect of the profile.
+                let mut profile = serde_json::json!({
+                    "protocol": "webdav", "host": server, "username": "alice",
+                });
+                if let Some(port) = port {
+                    profile["port"] = port.into();
+                }
+                assert_eq!(
+                    crate::jianguoyun_dav_folder::endpoint_of(&profile).0,
+                    gui,
+                    "{server} on {port:?}: endpoint_of"
+                );
+                let config = webdav_connect_config(server, port).unwrap();
+                assert!(
+                    crate::jianguoyun_dav_folder::answers_for_config(&profile, &config),
+                    "{server} on {port:?}: the profile's answer is not about its connect"
+                );
+            }
+        }
+        for (server, opened) in [
+            ("h.test/dav:123", "https://h.test:123/dav"),
+            ("h.test:123/dav", "https://h.test:123/dav"),
+            (
+                "h.test/dav?view=x:123",
+                "https://h.test:8443/dav?view=x:123",
+            ),
+            ("h.test/a:b", "https://h.test:8443/a:b"),
+            ("h.test:80/dav:123", "http://h.test/dav:123"),
+            ("h.test/x:80/dav:123", "https://h.test:123/x:80/dav"),
+            ("[2001:db8::1]/dav", "https://[2001:db8::1]:8443/dav"),
+            ("[2001:db8::1]/dav:123", "https://[2001:db8::1]:123/dav"),
+        ] {
+            assert_eq!(
+                webdav_reader_urls(server, Some(8443))[0].1.as_deref(),
+                Some(opened),
+                "{server}"
+            );
+        }
+        // An unbracketed IPv6 address cannot carry a port and its last group
+        // reads as one: every reader refuses it before any request.
+        for server in ["2001:db8::1", "fe80::1/dav", "2001:db8::1/dav:80"] {
+            for port in [None, Some(8443)] {
+                for (reader, url) in webdav_reader_urls(server, port) {
+                    assert_eq!(url, None, "{server} on {port:?}: {reader} opened it");
+                }
+            }
+        }
     }
 
     #[test]
@@ -29755,6 +34945,447 @@ mod restored_transfer_owner_tests {
 /// session. A test that needs one runs again in a child process whose
 /// portable root is a private temporary folder, so it never opens the
 /// database of the user running the suite.
+#[cfg(test)]
+mod gui_dav_folder_binding_tests {
+    use super::*;
+    use crate::cloud_provider_factory::GuiDavFolder;
+    use crate::sync::DavFolderTarget;
+
+    /// A WebDAV connection that does nothing.
+    struct Dav;
+    #[async_trait::async_trait]
+    impl crate::providers::StorageProvider for Dav {
+        fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+            self
+        }
+        fn provider_type(&self) -> ProviderType {
+            ProviderType::WebDav
+        }
+        fn display_name(&self) -> String {
+            "dav".into()
+        }
+        async fn connect(&mut self) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn disconnect(&mut self) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        fn is_connected(&self) -> bool {
+            true
+        }
+        async fn list(&mut self, _: &str) -> Result<Vec<RemoteEntry>, ProviderError> {
+            Ok(Vec::new())
+        }
+        async fn pwd(&mut self) -> Result<String, ProviderError> {
+            Ok("/".into())
+        }
+        async fn cd(&mut self, _: &str) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn cd_up(&mut self) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn download(
+            &mut self,
+            _: &str,
+            _: &str,
+            _: Option<Box<dyn Fn(u64, u64) + Send>>,
+        ) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn download_to_bytes(&mut self, _: &str) -> Result<Vec<u8>, ProviderError> {
+            Ok(Vec::new())
+        }
+        async fn upload(
+            &mut self,
+            _: &str,
+            _: &str,
+            _: Option<Box<dyn Fn(u64, u64) + Send>>,
+        ) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn mkdir(&mut self, _: &str) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn delete(&mut self, _: &str) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn rmdir(&mut self, _: &str) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn rmdir_recursive(&mut self, _: &str) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn rename(&mut self, _: &str, _: &str) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn stat(&mut self, path: &str) -> Result<RemoteEntry, ProviderError> {
+            Err(ProviderError::NotFound(path.into()))
+        }
+        async fn size(&mut self, _: &str) -> Result<u64, ProviderError> {
+            Ok(0)
+        }
+        async fn exists(&mut self, _: &str) -> Result<bool, ProviderError> {
+            Ok(false)
+        }
+        async fn keep_alive(&mut self) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn server_info(&mut self) -> Result<String, ProviderError> {
+            Ok(String::new())
+        }
+    }
+
+    const HOST: &str = "https://dav.jianguoyun.com/dav";
+
+    fn profile(id: &str, initial_path: &str) -> serde_json::Value {
+        serde_json::json!({
+            "id": id, "name": "dav", "protocol": "webdav", "providerId": "jianguoyun",
+            "host": HOST, "username": "u", "initialPath": initial_path,
+            "jianguoyunDavFolder": "present",
+        })
+    }
+
+    fn config(initial_path: &str) -> ProviderConfig {
+        ProviderConfig {
+            provider_type: ProviderType::WebDav,
+            name: "dav".into(),
+            host: HOST.into(),
+            port: Some(443),
+            username: Some("u".into()),
+            initial_path: Some(initial_path.into()),
+            password: None,
+            extra: HashMap::new(),
+        }
+    }
+
+    fn store_profiles(profiles: &[serde_json::Value]) {
+        crate::credential_store::CredentialStore::from_cache()
+            .unwrap()
+            .store(
+                "config_server_profiles",
+                &serde_json::Value::Array(profiles.to_vec()).to_string(),
+            )
+            .unwrap();
+    }
+
+    fn open_vault() {
+        use crate::credential_store::CredentialStore;
+        CredentialStore::unlock_with_master("synthetic GUI binding fixture", None).unwrap();
+    }
+
+    fn dav_bound() -> GuiDavFolder {
+        GuiDavFolder::Bound(DavFolderTarget {
+            opened: "/dav/".to_string(),
+            before_probe: "/".to_string(),
+        })
+    }
+
+    /// Review on #1712 (I4366, M02, M16): the folder binding a GUI index
+    /// save records is the one the connection captured at its install, not
+    /// a rereading of the saved profile at save time. An auto-lock that
+    /// empties the vault cache, a profile list that cannot be read and an
+    /// overwrite that changes only the start folder leave it as it was;
+    /// a connection whose binding could not be read at install refuses
+    /// both the history read and the save, and a teardown drops it.
+    #[test]
+    fn a_gui_connection_keeps_the_dav_folder_it_opened_until_it_ends() {
+        if !isolated_account_fixture::in_isolated_child(
+            "provider_commands::gui_dav_folder_binding_tests::\
+             a_gui_connection_keeps_the_dav_folder_it_opened_until_it_ends",
+        ) {
+            return;
+        }
+        use crate::credential_store::CredentialStore;
+        let _guard = crate::user_partitions::test_lock();
+        CredentialStore::clear_cache();
+        CredentialStore::bootstrap_master_password("synthetic GUI binding fixture").unwrap();
+        open_vault();
+        store_profiles(&[profile("p1", "/dav/")]);
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let state = ProviderState::new();
+                install_connected_provider_with_config(
+                    &state,
+                    Box::new(Dav),
+                    Some("p1".to_string()),
+                    Some(config("/dav/")),
+                    Duration::from_secs(5),
+                    None,
+                )
+                .await
+                .unwrap();
+                assert_eq!(state.gui_dav_folder(true), dav_bound());
+                let recorded =
+                    |state: &ProviderState| state.gui_index_dav_folder(Some(0), true).recorded();
+
+                // M02: an overwrite that changes only the start folder.
+                store_profiles(&[profile("p1", "/photos")]);
+                assert_eq!(recorded(&state).unwrap().as_deref(), Some("/dav/"));
+
+                // I4366: an auto-lock empties the cache between the owner
+                // check and the save. A rereading cannot tell the folder.
+                CredentialStore::clear_cache();
+                assert_eq!(
+                    crate::cloud_provider_factory::gui_dav_folder_at_connect(
+                        Some(&config("/dav/")),
+                        Some("p1"),
+                        None
+                    ),
+                    GuiDavFolder::Unknown
+                );
+                assert_eq!(recorded(&state).unwrap().as_deref(), Some("/dav/"));
+
+                // M16: a profile list that cannot be read.
+                assert_eq!(
+                    crate::cloud_provider_factory::gui_dav_folder_from(
+                        Some(&config("/dav/")),
+                        Some("p1"),
+                        || Err("synthetic list failure".to_string())
+                    ),
+                    GuiDavFolder::Unknown
+                );
+                assert_eq!(recorded(&state).unwrap().as_deref(), Some("/dav/"));
+                // A history read filters against the same folder, and a pair
+                // of two local folders has none.
+                assert_eq!(
+                    state.gui_index_dav_folder(Some(0), true).current().unwrap(),
+                    Some(&DavFolderTarget {
+                        opened: "/dav/".to_string(),
+                        before_probe: "/".to_string(),
+                    })
+                );
+                assert_eq!(
+                    state.gui_index_dav_folder(None, true),
+                    GuiDavFolder::Unbound
+                );
+                assert_eq!(
+                    state.gui_index_dav_folder(Some(0), false),
+                    GuiDavFolder::Unbound
+                );
+                let (_, _, snapshot) = state.gui_history_snapshot(true).await.unwrap();
+                assert_eq!(snapshot, dav_bound());
+
+                // A connection installed while the vault is closed cannot
+                // read its binding: neither its history nor its save goes on.
+                install_connected_provider_with_config(
+                    &state,
+                    Box::new(Dav),
+                    Some("p1".to_string()),
+                    Some(config("/dav/")),
+                    Duration::from_secs(5),
+                    None,
+                )
+                .await
+                .unwrap();
+                assert_eq!(state.gui_dav_folder(true), GuiDavFolder::Unknown);
+                let refused = recorded(&state).unwrap_err();
+                assert_eq!(
+                    refused,
+                    crate::cloud_provider_factory::GUI_DAV_FOLDER_UNKNOWN
+                );
+                assert!(state.gui_index_dav_folder(Some(0), true).current().is_err());
+
+                // Reconnected with the vault open, at the account root the
+                // saved profile now opens: the new connection's binding.
+                open_vault();
+                store_profiles(&[serde_json::json!({
+                    "id": "p1", "name": "dav", "protocol": "webdav",
+                    "providerId": "jianguoyun", "host": HOST, "username": "u",
+                    "initialPath": "/dav/", "jianguoyunDavFolder": "absent",
+                })]);
+                install_connected_provider_with_config(
+                    &state,
+                    Box::new(Dav),
+                    Some("p1".to_string()),
+                    Some(config("/")),
+                    Duration::from_secs(5),
+                    None,
+                )
+                .await
+                .unwrap();
+                assert_eq!(
+                    state.gui_dav_folder(true),
+                    GuiDavFolder::Bound(DavFolderTarget {
+                        opened: "/".to_string(),
+                        before_probe: "/".to_string(),
+                    })
+                );
+
+                // The teardown drops it.
+                let mut slot = state.provider.lock().await;
+                state.clear_slot(&mut slot).await;
+                drop(slot);
+                assert_eq!(state.gui_dav_folder(true), GuiDavFolder::Unknown);
+            });
+    }
+
+    /// Controls: only a saved old-preset Jianguoyun WebDAV profile has a
+    /// binding; any other connection is unbound, and a saved WebDAV profile
+    /// missing from the list is unknown, never unbound.
+    #[test]
+    fn only_a_saved_jianguoyun_profile_is_bound() {
+        use crate::cloud_provider_factory::gui_dav_folder_from;
+        let listed = || Ok(vec![profile("p1", "/dav/")]);
+        assert_eq!(
+            gui_dav_folder_from(Some(&config("/dav/")), Some("p1"), listed),
+            dav_bound()
+        );
+        let mut sftp = config("/dav/");
+        sftp.provider_type = ProviderType::Sftp;
+        assert_eq!(
+            gui_dav_folder_from(Some(&sftp), Some("p1"), || unreachable!()),
+            GuiDavFolder::Unbound
+        );
+        assert_eq!(
+            gui_dav_folder_from(None, Some("p1"), || unreachable!()),
+            GuiDavFolder::Unbound
+        );
+        assert_eq!(
+            gui_dav_folder_from(Some(&config("/dav/")), None, || unreachable!()),
+            GuiDavFolder::Unbound
+        );
+        assert_eq!(
+            gui_dav_folder_from(Some(&config("/dav/")), Some("other"), listed),
+            GuiDavFolder::Unknown
+        );
+        let plain = serde_json::json!({
+            "id": "p1", "name": "nas", "protocol": "webdav",
+            "host": "https://nas.example/remote.php/dav", "username": "u",
+            "initialPath": "/dav/",
+        });
+        assert_eq!(
+            gui_dav_folder_from(Some(&config("/dav/")), Some("p1"), || Ok(vec![plain])),
+            GuiDavFolder::Unbound
+        );
+        assert_eq!(GuiDavFolder::Unbound.recorded(), Ok(None));
+        assert_eq!(GuiDavFolder::Unbound.current(), Ok(None));
+    }
+
+    /// M02 (review on #1712): an overwrite that moves a Jianguoyun profile
+    /// from `/dav/` to `/photos` while the connection to `/dav/` is still
+    /// opening leaves, at install, a profile the probe rule no longer
+    /// matches. That connection's binding is unknown, so no index is saved
+    /// for it unbound (a later root connection could reuse one); a
+    /// connection that opened the folder the profile names stays unbound.
+    #[test]
+    fn a_profile_moved_during_the_connect_leaves_the_binding_unknown() {
+        use crate::cloud_provider_factory::gui_dav_folder_from;
+        let moved = || Ok(vec![profile("p1", "/photos")]);
+        let during = gui_dav_folder_from(Some(&config("/dav/")), Some("p1"), moved);
+        assert_eq!(during, GuiDavFolder::Unknown);
+        assert!(during.recorded().is_err(), "no index is saved for it");
+        for opened in ["/photos", "/photos/"] {
+            assert_eq!(
+                gui_dav_folder_from(Some(&config(opened)), Some("p1"), moved),
+                GuiDavFolder::Unbound,
+                "{opened}"
+            );
+        }
+    }
+
+    /// D5 (review on #1712): the start folder the connect read is told apart
+    /// from the folder it opens. A tab restored onto a subfolder of a
+    /// profile that did not change (or onto any folder it navigated to)
+    /// stays unbound, so its history is read and saved; an overwrite of the
+    /// profile during that connect still leaves the binding unknown. The
+    /// profile and the folder read are compared filled as the loader fills
+    /// them.
+    #[test]
+    fn a_restored_tab_keeps_its_history_and_a_moved_profile_does_not() {
+        use crate::cloud_provider_factory::gui_dav_folder_from;
+        let read_at_connect = |opened: &str, start: &str| {
+            let mut config = config(opened);
+            config.extra.insert("profile_id".into(), "p1".into());
+            config.extra.insert("profile_start".into(), start.into());
+            config
+        };
+        let stable = || Ok(vec![profile("p1", "/photos")]);
+        for opened in ["/photos/2026", "/photos/2026/", "/dav/", "/"] {
+            let restored = gui_dav_folder_from(
+                Some(&read_at_connect(opened, "/photos")),
+                Some("p1"),
+                stable,
+            );
+            assert_eq!(restored, GuiDavFolder::Unbound, "{opened}");
+            assert!(restored.recorded().is_ok(), "{opened}: its index is saved");
+        }
+        // The profile moved from `/dav/` to `/photos` during a restore.
+        let during = gui_dav_folder_from(
+            Some(&read_at_connect("/dav/sub", "/dav/")),
+            Some("p1"),
+            stable,
+        );
+        assert_eq!(during, GuiDavFolder::Unknown);
+        assert!(during.recorded().is_err(), "no index is saved for it");
+        // `/{username}/` of user `u` is the folder `/u` the connect read.
+        let templated = || Ok(vec![profile("p1", "/{username}/")]);
+        assert_eq!(
+            gui_dav_folder_from(
+                Some(&read_at_connect("/u/2026", "/u")),
+                Some("p1"),
+                templated
+            ),
+            GuiDavFolder::Unbound
+        );
+    }
+
+    /// D5: the GUI sends the profile's start folder apart from the folder
+    /// the connect opens, and the connect config carries it.
+    #[test]
+    fn the_connect_carries_the_profile_start_apart_from_the_opened_folder() {
+        let params: ProviderConnectionParams = serde_json::from_value(serde_json::json!({
+            "protocol": "webdav", "server": HOST, "username": "u", "password": "",
+            "profile_id": "p1", "profile_start": "/photos", "initial_path": "/photos/2026",
+        }))
+        .unwrap();
+        let config = params.to_provider_config().unwrap();
+        assert_eq!(config.initial_path.as_deref(), Some("/photos/2026"));
+        assert_eq!(
+            config.extra.get("profile_start").map(String::as_str),
+            Some("/photos")
+        );
+        let app = include_str!("../../src/App.tsx");
+        assert!(
+            app.contains("profile_start: effectiveParams.savedServerId ? (effectiveParams.profileStart ?? null) : null,"),
+            "the GUI sends it"
+        );
+    }
+
+    /// A profile moved from `/dav/` to `/photos` during the connect leaves
+    /// the binding unknown, and a compare refuses it under the
+    /// scan-completeness marker, so the GUI fails closed instead of showing
+    /// flat panel rows. A bound folder and an unbound connection read as
+    /// before.
+    #[test]
+    fn an_unknown_folder_binding_refuses_a_compare_under_the_scan_marker() {
+        use crate::cloud_provider_factory::{gui_dav_folder_from, GUI_DAV_FOLDER_UNKNOWN};
+        let moved = || Ok(vec![profile("p1", "/photos")]);
+        let during = gui_dav_folder_from(Some(&config("/dav/")), Some("p1"), moved);
+        assert_eq!(during, GuiDavFolder::Unknown);
+        let error = dav_folder_for_compare(&during).unwrap_err();
+        assert!(
+            error.starts_with(crate::SCAN_INCOMPLETE_MARKER),
+            "the refusal carries the marker: {error}"
+        );
+        assert!(error.contains(GUI_DAV_FOLDER_UNKNOWN), "{error}");
+        assert_eq!(
+            dav_folder_for_compare(&dav_bound()).unwrap(),
+            Some(&DavFolderTarget {
+                opened: "/dav/".to_string(),
+                before_probe: "/".to_string(),
+            })
+        );
+        assert_eq!(
+            dav_folder_for_compare(&GuiDavFolder::Unbound).unwrap(),
+            None
+        );
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod isolated_account_fixture {
     const CHILD: &str = "AEROFTP_GUI_OWNER_FIXTURE_CHILD";
@@ -30504,6 +36135,7 @@ mod connect_install_cancel_tests {
             &state,
             &registry,
             params,
+            Default::default(),
             move |_config: ProviderConfig| async move {
                 let _ = reached_tx.send(());
                 let _ = release_rx.await;
@@ -30560,6 +36192,7 @@ mod connect_install_cancel_tests {
             &state,
             &registry,
             params,
+            Default::default(),
             |_config: ProviderConfig| async {
                 prepared.store(true, Ordering::SeqCst);
                 Ok(())
@@ -30605,6 +36238,7 @@ mod connect_install_cancel_tests {
             &state,
             &registry,
             params,
+            Default::default(),
             move |_config: ProviderConfig| async move {
                 let _ = reached_tx.send(());
                 // A preparation that never ends on its own.
@@ -30642,6 +36276,39 @@ mod connect_install_cancel_tests {
         assert!(!body.contains("state.config.lock()"), "{body}");
     }
 
+    /// Review on #1712 (round 13): the saved-folder binding is read with a
+    /// blocking call between the first cancel check and the cancel of the
+    /// live connection's storage reads. A connect cancelled during that read
+    /// must be refused before it cancels them: the previous tab's used-space
+    /// scan would otherwise return cancelled and truncated for nothing.
+    #[test]
+    fn the_install_rechecks_its_cancel_after_the_binding_read_and_before_the_reads_are_cancelled() {
+        let code = &production(include_str!("provider_commands.rs"));
+        let start = code
+            .find("async fn install_connected_provider_with_owner(")
+            .unwrap();
+        let body = &code[start..start + code[start..].find("\n}\n").unwrap()];
+        let read = body.find("let dav_folder =").expect("the binding read");
+        let cancel_reads = body
+            .find("state.cancel_storage_reads();")
+            .expect("the cancel of the storage reads");
+        assert!(read < cancel_reads, "the binding is read first");
+        let between = &body[read..cancel_reads];
+        assert!(
+            between.contains("if cancel.is_some_and(CancellationToken::is_cancelled) {")
+                && between.contains("return refuse_cancelled_install(provider).await;"),
+            "a connect cancelled during the binding read must be refused before the live reads are cancelled"
+        );
+        // Control: the early check (before the read), the one under the
+        // provider lock and the last one before the store stay, so four
+        // checks in all.
+        assert_eq!(
+            body.matches("if cancel.is_some_and(CancellationToken::is_cancelled) {")
+                .count(),
+            4
+        );
+    }
+
     /// Greptile on #1574: the install cancelled the live connection's storage
     /// reads before it checked its own cancel. A connect cancelled before it
     /// gets there now leaves them running, and the slot as it was.
@@ -30673,6 +36340,116 @@ mod connect_install_cancel_tests {
             a_gone.load(Ordering::SeqCst),
             "the refused provider is disconnected"
         );
+    }
+
+    /// CR13 #7, behavioral. Connect A is cancelled while it is INSIDE the
+    /// saved-folder read (the barrier holds it there, after its first check).
+    /// Released, it must be refused by the second check, before it cancels
+    /// B's storage reads: B keeps the slot, its tokens are whole, A is
+    /// disconnected. Removing only that second check fails the token
+    /// assertions (the later checks still refuse A, so the slot alone would
+    /// not show it).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_connect_cancelled_inside_the_binding_read_leaves_the_live_connection_whole() {
+        let state = Arc::new(ProviderState::new());
+        let (b, b_gone) = tagged("B");
+        install_connected_provider(&state, Box::new(b), Some("B".into()), None)
+            .await
+            .unwrap();
+        let (_, quota_read) = state.quota_cancel.arm();
+        let (_, used_scan) = state.used_scan_cancel.arm();
+        let (_, folder_size) = state.folder_size_cancel.arm();
+        let barrier = state.arm_dav_read_barrier();
+        let token = CancellationToken::new();
+        let (a, a_gone) = tagged("A");
+        let installing = {
+            let state = state.clone();
+            let token = token.clone();
+            tokio::spawn(async move {
+                install_connected_provider(&state, Box::new(a), Some("A".into()), Some(&token))
+                    .await
+            })
+        };
+        barrier.reached().await;
+        assert!(!installing.is_finished(), "A is inside the read");
+        token.cancel();
+        barrier.release();
+        let refused = tokio::time::timeout(Duration::from_secs(10), installing)
+            .await
+            .expect("the cancelled install returned")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(refused, CONNECT_CANCELLED);
+        assert!(!quota_read.is_cancelled(), "B's quota read was cancelled");
+        assert!(
+            !used_scan.is_cancelled(),
+            "B's used-space scan was cancelled"
+        );
+        assert!(!folder_size.is_cancelled(), "B's folder size was cancelled");
+        assert_eq!(in_slot(&state).await.as_deref(), Some("B"));
+        assert_eq!(
+            state.connected_profile_id.lock().unwrap().as_deref(),
+            Some("B")
+        );
+        assert!(!b_gone.load(Ordering::SeqCst), "B is not disconnected");
+        assert!(
+            a_gone.load(Ordering::SeqCst),
+            "the refused provider is disconnected"
+        );
+    }
+
+    /// Control for the test above: the same install, not cancelled, cancels
+    /// B's storage reads right after the read and before it waits for the
+    /// slot (a transfer holds the gate), so the assertions above can fail.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_active_connect_cancels_the_live_reads_after_the_binding_read_and_before_the_slot() {
+        let state = Arc::new(ProviderState::new());
+        let (b, b_gone) = tagged("B");
+        install_connected_provider(&state, Box::new(b), Some("B".into()), None)
+            .await
+            .unwrap();
+        let (_, quota_read) = state.quota_cancel.arm();
+        let (_, used_scan) = state.used_scan_cancel.arm();
+        let (_, folder_size) = state.folder_size_cancel.arm();
+        let barrier = state.arm_dav_read_barrier();
+        let transfer = state.transfer_owner_gate.read().await;
+        let token = CancellationToken::new();
+        let (a, a_gone) = tagged("A");
+        let installing = {
+            let state = state.clone();
+            let token = token.clone();
+            tokio::spawn(async move {
+                install_connected_provider(&state, Box::new(a), Some("A".into()), Some(&token))
+                    .await
+            })
+        };
+        barrier.reached().await;
+        assert!(
+            !quota_read.is_cancelled(),
+            "nothing cancelled while A reads"
+        );
+        barrier.release();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !(quota_read.is_cancelled()
+                && used_scan.is_cancelled()
+                && folder_size.is_cancelled())
+            {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("an active connect cancels the live reads after its read");
+        assert!(!installing.is_finished(), "A still waits for the slot");
+        assert_eq!(in_slot(&state).await.as_deref(), Some("B"));
+        drop(transfer);
+        tokio::time::timeout(Duration::from_secs(10), installing)
+            .await
+            .expect("the install finished once the gate was free")
+            .unwrap()
+            .unwrap();
+        assert_eq!(in_slot(&state).await.as_deref(), Some("A"));
+        assert!(b_gone.load(Ordering::SeqCst), "B was retired");
+        assert!(!a_gone.load(Ordering::SeqCst));
     }
 
     /// The early cancels are bounded: the oldest is dropped first.
@@ -30721,6 +36498,7 @@ mod connect_install_cancel_tests {
             &state,
             &registry,
             params,
+            Default::default(),
             move |_config: ProviderConfig| async move {
                 crate::providers::report_warning("the overtaken connect's".to_string());
                 let _ = reached_tx.send(());

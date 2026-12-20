@@ -49,7 +49,10 @@
 //!   `send_signature_phase_from_baseline` (single `read_block` pass for
 //!   rolling + wire strong). There is no bulk `tokio::fs::read` of the
 //!   baseline on the production download path. Peak RSS is
-//!   `O(block_size + writer_buffer)`, independent of baseline size.
+//!   `O(block_size + writer_buffer + n_blocks)`: the baseline bytes are
+//!   read one block at a time, but the signature table (one sum block per
+//!   baseline block, sent as one MSG_DATA payload and kept in
+//!   `sent_signatures`) grows with the baseline's block count.
 
 // SPDX-License-Identifier: MPL-2.0 OR GPL-3.0-or-later
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
@@ -613,6 +616,7 @@ where
         acls,
         EffectiveMetadataFlags::product(preserve_acls, preserve_xattrs),
     );
+    check_source_xattrs(local_path, &source_entry)?;
 
     let mut driver = AerorsyncDriver::new(transport, cancel)
         .with_preamble_profile(preamble_profile)
@@ -717,12 +721,15 @@ where
     {
         let target_os = fs::read_link(local_path).await.map_err(TransferError::Io)?;
         let Some(target) = target_os.to_str().map(str::to_owned) else {
-            // The proto-31 flist codec transports the target as UTF-8;
-            // a non-UTF-8 target cannot round-trip, and degrading to the
-            // classic path would materialise the target content instead.
+            // The file-list codec carries a target as raw bytes, but
+            // AeroFTP uploads and creates links from UTF-8 targets only
+            // (the download side refuses the same names, see
+            // `create_symlink_atomic`). The refusal is a product policy,
+            // and it stays hard: degrading to the classic path would
+            // materialise the target's content instead of the link.
             return Err(TransferError::Hard {
                 detail: format!(
-                    "symlink target of {} is not valid UTF-8; cannot transport it on the wire",
+                    "symlink target of {} is not valid UTF-8; AeroFTP uploads symlinks with UTF-8 targets only",
                     local_path.display()
                 ),
             });
@@ -738,6 +745,7 @@ where
             None,
             EffectiveMetadataFlags::product(false, preserve_xattrs),
         );
+        check_source_xattrs(local_path, &source_entry)?;
 
         let mut driver = AerorsyncDriver::new(transport, cancel)
             .with_preamble_profile(preamble_profile)
@@ -886,8 +894,10 @@ impl AerorsyncDeltaTransport {
 /// The delta [`StreamingAtomicWriter`] and the classic SFTP `AtomicFile`
 /// fallback both target the SAME deterministic `<target>.aerotmp`, and the
 /// classic path opens it with `create_new(true)`. The writer's `Drop`
-/// intentionally keeps the temp, so any abandon path that wants the classic
-/// fallback to succeed must remove it explicitly: otherwise a transient
+/// intentionally keeps that shared temp (a temporary of
+/// `create_exclusive`, unique to its writer, is removed by its own guard
+/// instead, see [`StreamingAtomicWriter::discard`]), so any abandon path
+/// that wants the classic fallback to succeed must remove it explicitly: otherwise a transient
 /// delta failure degrades into a hard `AlreadyExists` on the retry. The
 /// original target file is never touched here (no rename happened on these
 /// paths; if a rename had committed, `remove_file` is a harmless no-op).
@@ -896,8 +906,7 @@ impl AerorsyncDeltaTransport {
 /// writer is dropped after: released first, another download of the target
 /// could take the temp in between and have it removed here.
 pub(crate) async fn discard_streaming_temp(writer: StreamingAtomicWriter) {
-    let _ = fs::remove_file(writer.temp_path()).await;
-    drop(writer);
+    writer.discard().await;
 }
 
 /// Audit S1: is a peer-supplied symlink target safe to materialise on a
@@ -2087,6 +2096,29 @@ impl AerorsyncBatch {
 
 // --- helpers -------------------------------------------------------------
 
+/// Refuse, before the session opens, an upload whose `user.*` xattrs
+/// exceed what the file-list codec carries (see
+/// `xattr_fs::check_xattrs_for_send`). A hard error like an ACL over its
+/// limits: the classic path would drop the attributes the user asked to
+/// keep.
+fn check_source_xattrs(local_path: &Path, entry: &FileListEntry) -> Result<(), TransferError> {
+    // A back reference points at a set already sent, so only a literal
+    // list carries pairs to check.
+    if let Some(crate::aerorsync::real_wire::XattrWireEntry::Literal(pairs)) = &entry.xattrs {
+        crate::aerorsync::xattr_fs::check_xattrs_for_send(pairs).map_err(|e| {
+            TransferError::Hard {
+                detail: format!(
+                    "{}: {e}; AeroFTP preserves at most {} user xattrs of {} bytes in all",
+                    local_path.display(),
+                    crate::aerorsync::xattr_fs::MAX_XATTR_PAIRS,
+                    crate::aerorsync::xattr_fs::MAX_XATTR_TOTAL_BYTES
+                ),
+            }
+        })?;
+    }
+    Ok(())
+}
+
 /// Build the single-file `FileListEntry` for the upload path. The flag
 /// shape mirrors the frozen oracle's first MSG_DATA (oracle bytes
 /// [59..126], decoded in
@@ -2659,6 +2691,8 @@ mod tests {
             preserve_links: true,
             preserve_devices: false,
             preserve_specials: false,
+            safe_file_list: true,
+            require_utf8_names: false,
         };
 
         // Sender's signature-phase echo: ndx + iflags + an empty sum_head
@@ -2701,7 +2735,7 @@ mod tests {
             &opts,
             &mut FileListCodecState::new(),
         )));
-        inbound.extend_from_slice(&mux(&encode_file_list_terminator(&opts, 0)));
+        inbound.extend_from_slice(&mux(&encode_file_list_terminator(&opts)));
         inbound.extend_from_slice(&mux(&prefix));
         inbound.extend_from_slice(&mux(&delta_bytes));
         inbound.extend_from_slice(&mux(&summary));
@@ -3701,6 +3735,45 @@ mod tests {
         std::fs::metadata(path).expect("metadata on freshly created file")
     }
 
+    /// An upload whose xattrs exceed the codec's ceilings is a hard error
+    /// that names the file and the limit, raised before the session opens
+    /// (both upload paths call this right after `build_source_entry`); an
+    /// entry within them, or with xattrs off, passes.
+    #[test]
+    fn upload_xattrs_over_the_codec_ceilings_are_a_hard_error() {
+        use crate::aerorsync::real_wire::{XattrPair, MAX_XATTR_PAIRS};
+        let dir = fresh_tempdir();
+        let path = dir.path().join("many.bin");
+        let meta = metadata_for(&path);
+        let base = build_source_entry(
+            &path,
+            1,
+            &meta,
+            xxh128_digest_bytes(&[]),
+            None,
+            None,
+            EffectiveMetadataFlags::capture(false, false),
+        );
+        assert_eq!(base.xattrs, None);
+        assert!(check_source_xattrs(&path, &base).is_ok());
+        let entry = |n: usize| FileListEntry {
+            xattrs: Some(crate::aerorsync::real_wire::XattrWireEntry::Literal(
+                (0..n)
+                    .map(|i| XattrPair::inline(format!("user.{i}"), vec![1u8]))
+                    .collect(),
+            )),
+            ..base.clone()
+        };
+        assert!(check_source_xattrs(&path, &entry(MAX_XATTR_PAIRS)).is_ok());
+        match check_source_xattrs(&path, &entry(MAX_XATTR_PAIRS + 1)) {
+            Err(TransferError::Hard { detail }) => {
+                assert!(detail.contains("many.bin"), "{detail}");
+                assert!(detail.contains("pair count 257 exceeds 256"), "{detail}");
+            }
+            other => panic!("expected a hard error, got {other:?}"),
+        }
+    }
+
     #[test]
     fn build_source_entry_extracts_basename_and_sets_size() {
         let dir = fresh_tempdir();
@@ -3933,6 +4006,50 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, TransferError::Hard { .. }));
         assert!(!dest.exists(), "unsafe symlink must not be materialised");
+        assert_eq!(
+            temporaries_of(&dest),
+            Vec::<std::ffi::OsString>::new(),
+            "no temp may be left behind on refusal"
+        );
+    }
+
+    /// CodeRabbit on #1645 (8d80d4001): the driver refuses a non-UTF-8 target
+    /// before commit, so its tests never reach this branch. Fed directly, a
+    /// nonempty non-UTF-8 target is refused with the UTF-8 error, and an
+    /// existing destination is left as it was with no temporary beside it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn create_symlink_atomic_refuses_a_non_utf8_target_and_keeps_the_destination() {
+        let dir = fresh_tempdir();
+        let dest = dir.path().join("keep-me.lnk");
+        std::fs::write(&dest, b"existing content").unwrap();
+        let entry = crate::aerorsync::real_wire::FileListEntry {
+            flags: 1 << 13,
+            path: b"keep-me.lnk".to_vec(),
+            size: 6,
+            mtime: 0,
+            mtime_nsec: Some(0),
+            mode: 0o120_777,
+            uid: None,
+            uid_name: None,
+            gid: None,
+            gid_name: None,
+            checksum: vec![],
+            symlink_target: Some(b"\xff\xfe-tgt".to_vec()),
+            rdev: None,
+            xattrs: None,
+            acls: None,
+        };
+        let err = create_symlink_atomic(&entry, &dest, "/remote/keep-me.lnk")
+            .await
+            .unwrap_err();
+        let TransferError::Hard { detail } = &err else {
+            panic!("a non-UTF-8 target must be a hard refusal, got {err:?}");
+        };
+        assert!(detail.contains("not UTF-8"), "{detail}");
+        let meta = std::fs::symlink_metadata(&dest).unwrap();
+        assert!(meta.file_type().is_file(), "destination replaced");
+        assert_eq!(std::fs::read(&dest).unwrap(), b"existing content");
         assert_eq!(
             temporaries_of(&dest),
             Vec::<std::ffi::OsString>::new(),
@@ -4262,9 +4379,12 @@ mod tests {
         )
         .await
         .unwrap_err();
+        let TransferError::Hard { detail } = &err else {
+            panic!("non-UTF-8 target must fail closed, got {err:?}");
+        };
         assert!(
-            matches!(err, TransferError::Hard { .. }),
-            "non-UTF-8 target must fail closed, got {err:?}"
+            detail.contains("AeroFTP uploads symlinks with UTF-8 targets only"),
+            "the refusal names the product policy, not the wire: {detail}"
         );
     }
 
@@ -4298,9 +4418,11 @@ mod tests {
             mtime: 1_750_000_000,
             mtime_nsec: Some(0),
             mode: 0o120_777,
-            uid: Some(1000),
+            // The session preserves neither owner nor group, so no id
+            // travels and the encoder refuses one.
+            uid: None,
             uid_name: None,
-            gid: Some(1000),
+            gid: None,
             gid_name: None,
             checksum: vec![],
             symlink_target: Some(target.as_bytes().to_vec()),
@@ -4320,6 +4442,8 @@ mod tests {
             preserve_links: true,
             preserve_devices: false,
             preserve_specials: false,
+            safe_file_list: true,
+            require_utf8_names: false,
         };
         let mut finish_tail = vec![0x00; 3];
         finish_tail.extend_from_slice(&encode_summary_frame(
@@ -4346,7 +4470,7 @@ mod tests {
             &opts,
             &mut FileListCodecState::new(),
         )));
-        inbound.extend_from_slice(&mux(&encode_file_list_terminator(&opts, 0)));
+        inbound.extend_from_slice(&mux(&encode_file_list_terminator(&opts)));
         inbound.extend_from_slice(&mux(&finish_tail));
         inbound.extend_from_slice(&mux(&[0x00]));
         inbound

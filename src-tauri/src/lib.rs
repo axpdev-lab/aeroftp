@@ -848,6 +848,7 @@ pub(crate) mod test_env {
     }
 }
 pub mod connection_manifest;
+pub mod jianguoyun_dav_folder;
 pub mod launch_url;
 pub mod portal_chooser;
 pub mod profile_auth;
@@ -920,6 +921,7 @@ pub mod profile_import_plan;
 pub mod profile_secret_copy;
 pub mod profile_security;
 mod trash_guard;
+mod url_handlers;
 // The CLI's import listings mark a profile whose endpoint would need cleartext
 // consent, and they share the predicate with the S3 provider rather than
 // re-deciding it. The module stays private; only the predicate is re-exported.
@@ -16800,11 +16802,35 @@ fn ui_origin_owned() -> bool {
     second_launch_gate().owned
 }
 
+/// Opens the second-launch gate once the UI origin is verified as ours, and
+/// returns the launch kept during the check. A cold `--extract-here` start
+/// (`extract_only`) is published first: from the moment the gate opens, a
+/// launch it lets through finds the mode and boots the main window it needs,
+/// while the window itself is still only built once the origin is ours.
+fn own_ui_origin(
+    extract_only: bool,
+    boot: &AppBootState,
+    gate: &std::sync::Mutex<SecondLaunchGate>,
+) -> Option<Launch> {
+    if extract_only {
+        boot.extract_only
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    let mut gate = gate
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    gate.own()
+}
+
 /// What a second launch can open in the running process.
 trait SecondLaunch {
     fn open_extract(&mut self, mode: &str, path: &str);
+    /// Boot the full app first when this process has no main window (an
+    /// extract-only process, or a closed main window; see
+    /// [`ensure_app_booted`]); nothing to do otherwise.
+    fn ensure_app(&mut self) {}
     fn raise_main(&mut self);
-    fn deliver(&mut self, argv: &[String], cwd: &str);
+    fn deliver(&mut self, requests: Vec<open_request::OpenRequest>);
 }
 
 /// The running app, as a second launch reaches it.
@@ -16814,17 +16840,14 @@ impl SecondLaunch for AppSecondLaunch<'_> {
     fn open_extract(&mut self, mode: &str, path: &str) {
         open_extract_window(self.0, mode, path);
     }
+    fn ensure_app(&mut self) {
+        ensure_app_booted(self.0);
+    }
     fn raise_main(&mut self) {
         open_request::raise_main_window(self.0);
     }
-    fn deliver(&mut self, argv: &[String], cwd: &str) {
-        // Every openable path: an associated format, or "Open with AeroFTP"
-        // on any other file, which opens in AeroFile (#347). A relative path
-        // is the second instance's, read against its folder.
-        open_request::deliver(
-            self.0,
-            open_request::from_argv(argv, (!cwd.is_empty()).then(|| std::path::Path::new(cwd))),
-        );
+    fn deliver(&mut self, requests: Vec<open_request::OpenRequest>) {
+        open_request::deliver(self.0, requests);
     }
 }
 
@@ -16872,14 +16895,42 @@ async fn parse_launch_url(
 /// OS "Extract here / to folder" verb (Deliverable G) opens only the
 /// dedicated extract window, leaving the main window exactly as the user left
 /// it (possibly hidden); any other launch raises the main window and opens
-/// the paths it names.
+/// the paths it names. An OS handler launch (`--url-handler`,
+/// `--desktop-open`) that names nothing openable boots and raises nothing:
+/// it exists only to open what it names.
 fn handle_second_launch(argv: &[String], cwd: &str, to: &mut impl SecondLaunch) {
     if let Some((mode, path)) = parse_extract_intent(argv) {
         to.open_extract(&mode, &path);
         return;
     }
+    // Every openable path: an associated format, or "Open with AeroFTP" on
+    // any other file, which opens in AeroFile (#347). A relative path is the
+    // second instance's, read against its folder. Read once, here: a link's
+    // password becomes a launch-secret handle as it is read.
+    let requests =
+        open_request::from_argv(argv, (!cwd.is_empty()).then(|| std::path::Path::new(cwd)));
+    if requests.is_empty() && open_request::is_handler_launch(argv) {
+        log::info!("An OS handler launch named nothing AeroFTP opens: nothing raised");
+        return;
+    }
+    to.ensure_app();
     to.raise_main();
-    to.deliver(argv, cwd);
+    to.deliver(requests);
+}
+
+/// One URL of a macOS `Opened` event, split out as a pure function so it is
+/// tested off macOS too (in the Linux test module): a `file:` URL is a local
+/// path and is read as a path only, never parsed as an untrusted link; any
+/// other URL is a remote link for the one launch-URL parser. The scheme
+/// decides: `to_file_path` alone also reads `ftp://localhost/...` as a path.
+#[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
+fn opened_url_request(url: &Url) -> Option<open_request::OpenRequest> {
+    if url.scheme() == "file" {
+        let path = url.to_file_path().ok()?;
+        open_request::classify(&path.to_string_lossy(), None)
+    } else {
+        open_request::external_url(url.as_str())
+    }
 }
 
 /// How long a refusal to start may wait for its answer before the process
@@ -18440,12 +18491,132 @@ fn should_show_splash(autostart_launch: bool) -> bool {
     !autostart_launch
 }
 
+/// Whether a boot attempt builds the splash: the first start does, unless it
+/// is an OS autostart launch ([`should_show_splash`]). A retried boot builds
+/// none once an earlier attempt built one (`splash_created`), nor once the
+/// startup finisher was claimed (`startup_finish_claimed`): an attempt that
+/// failed after the main window existed leaves that window free to run
+/// `app_ready`, and a splash built after it would wait on "Almost ready..."
+/// for a finisher that never runs again.
+fn should_create_splash(
+    autostart_launch: bool,
+    splash_created: bool,
+    startup_finish_claimed: bool,
+) -> bool {
+    should_show_splash(autostart_launch) && !splash_created && !startup_finish_claimed
+}
+
+/// Whether a boot attempt shows the main window it has just built, at once:
+/// a `rebuild` does, and so does any attempt once the startup finisher was
+/// claimed (`startup_finish_claimed`), as after a first boot that failed
+/// after its main window existed, whose page then ran `app_ready`. Only that
+/// finisher shows a first start's window (hidden on an autostart launch), and
+/// it never runs again, so a window built later would stay hidden with the
+/// link or file that asked for it. Every such attempt was asked for by a
+/// link or a file (`BootFrom::OnDemand`), so the window is shown, as a
+/// rebuild shows it.
+fn presents_built_main_window(rebuild: bool, startup_finish_claimed: bool) -> bool {
+    rebuild || startup_finish_claimed
+}
+
 #[cfg(test)]
 mod startup_splash_tests {
     #[test]
     fn autostart_never_creates_a_splash_window() {
         assert!(!super::should_show_splash(true));
         assert!(super::should_show_splash(false));
+    }
+
+    #[test]
+    fn a_splash_is_built_only_by_a_first_start_that_has_not_finished() {
+        assert!(super::should_create_splash(false, false, false));
+        assert!(!super::should_create_splash(true, false, false));
+        assert!(!super::should_create_splash(false, true, false));
+        assert!(!super::should_create_splash(false, false, true));
+        // `boot_app` decides with the process's own splash and finisher
+        // state, so the property the boot tests pin is the one it runs.
+        let src = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/lib.rs"));
+        let start = src
+            .find(concat!("fn ", "boot_app("))
+            .expect("boot_app is defined");
+        let boot = &src[start..];
+        let decision = boot
+            .find("let show_splash = should_create_splash(")
+            .expect("boot_app decides the splash through should_create_splash");
+        let call = &boot[decision..decision + boot[decision..].find(");").unwrap()];
+        assert!(call.contains("is_autostart_launch()"), "{call}");
+        assert!(call.contains("SPLASH_CREATED_AT.get().is_some()"), "{call}");
+        assert!(
+            call.contains("STARTUP_FINISH_CLAIMED.load(Ordering::SeqCst)"),
+            "{call}"
+        );
+        // The menu such a retried boot builds is installed by the boot itself
+        // once the startup has finished, with the menu bar as Settings left it.
+        let kept = boot
+            .find("app.manage(std::sync::Mutex::new(Some(menu)));")
+            .expect("boot_app keeps its menu aside");
+        let after = &boot[kept..kept + 1200];
+        let late = after
+            .find("if APP_READY_DONE.load(Ordering::SeqCst) {")
+            .expect("boot_app checks whether the startup already finished");
+        let late = &after[late..];
+        assert!(late.contains("install_deferred_app_menu(app);"), "{late}");
+        assert!(
+            late.contains("MAIN_MENU_BAR_VISIBLE.load(Ordering::SeqCst)"),
+            "{late}"
+        );
+        let finish = &src[src
+            .find(concat!("async fn ", "finish_startup("))
+            .expect("finish_startup")..];
+        assert!(finish.contains("install_deferred_app_menu(&app_main);"));
+        // The labels the frontend sent before any boot kept a menu aside are
+        // kept, not dropped: rebuild_menu keeps that menu itself.
+        let rebuild = &src[src
+            .find(concat!("fn ", "rebuild_menu_on_main("))
+            .expect("rebuild_menu_on_main is defined")..];
+        let rebuild = &rebuild[..rebuild.find("\n}\n").unwrap()];
+        let deferred = &rebuild[rebuild
+            .find("if !APP_READY_DONE.load(Ordering::SeqCst) {")
+            .expect("rebuild_menu_on_main defers before app_ready")..];
+        let keep = deferred
+            .find("*guard = Some(menu);")
+            .expect("an existing slot takes the menu");
+        let manage = deferred
+            .find("app.manage(std::sync::Mutex::new(Some(menu)));")
+            .expect("a missing slot is created with the menu");
+        assert!(keep < manage && manage < deferred.find("relabel_installed_menu").unwrap());
+    }
+
+    #[test]
+    fn a_main_window_built_after_the_startup_finished_is_shown_at_once() {
+        // A first start's window waits for the finisher; a rebuild, or any
+        // attempt once the finisher was claimed, shows its own.
+        assert!(!super::presents_built_main_window(false, false));
+        assert!(super::presents_built_main_window(true, false));
+        assert!(super::presents_built_main_window(false, true));
+        assert!(super::presents_built_main_window(true, true));
+        // `boot_app` decides with the process's own finisher state, right
+        // after it builds a missing main window, and answers the raise that
+        // asked for it.
+        let src = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/lib.rs"));
+        let start = src
+            .find(concat!("fn ", "boot_app("))
+            .expect("boot_app is defined");
+        let boot = &src[start..];
+        let built = boot
+            .find("let main = build_main_window(app)?;")
+            .expect("boot_app builds a missing main window");
+        let block = &boot[built..built + boot[built..].find("\n    }\n").unwrap()];
+        let decided = block
+            .find("if presents_built_main_window(rebuild, STARTUP_FINISH_CLAIMED.load(Ordering::SeqCst)) {")
+            .expect("boot_app decides through presents_built_main_window");
+        let raise = block
+            .find("open_request::take_deferred_raise();")
+            .expect("the raise is answered");
+        let shown = block
+            .find("present_main_window(&main, true,")
+            .expect("the window is shown");
+        assert!(decided < raise && raise < shown, "{block}");
     }
 
     #[test]
@@ -18621,7 +18792,6 @@ async fn app_ready(app: AppHandle, start_minimized: Option<bool>) {
 /// with `appmenu-gtk-module` loaded (the GNOME default `GTK_MODULES`) GTK then
 /// recursed until the main thread overflowed its stack and the app aborted.
 async fn finish_startup(app: AppHandle, start_minimized: bool, by: &'static str) {
-    use tauri_plugin_window_state::{StateFlags, WindowExt};
     if STARTUP_FINISH_CLAIMED.swap(true, Ordering::SeqCst) {
         info!("Startup already finished or finishing; {by} has nothing to do");
         return;
@@ -18634,6 +18804,11 @@ async fn finish_startup(app: AppHandle, start_minimized: bool, by: &'static str)
     // as the proof that the frontend booted; pinned by
     // .github/scripts/test_snap_gui_check.py.
     info!("Finishing startup ({by})");
+    // A launch that asked for the main window before it existed (a link
+    // whose confirmation waits in the queue, a file) is shown even when an
+    // autostart launch would start the window hidden.
+    let start_minimized =
+        startup_keeps_main_hidden(start_minimized, open_request::take_deferred_raise());
 
     // IMPORTANT: Do NOT set APP_READY_DONE here! Setting it early creates a race
     // condition: rebuild_menu sees the flag and relabels the installed menu (none
@@ -18688,17 +18863,7 @@ async fn finish_startup(app: AppHandle, start_minimized: bool, by: &'static str)
         let app_main = app.clone();
         let _ = app.run_on_main_thread(move || {
             // 3. Splash is dead: safe to set the global app menu.
-            if let Some(deferred) =
-                app_main.try_state::<std::sync::Mutex<Option<tauri::menu::Menu<tauri::Wry>>>>()
-            {
-                if let Ok(mut guard) = deferred.lock() {
-                    if let Some(menu) = guard.take() {
-                        let _ = app_main.set_menu(menu);
-                        strip_menu_from_secondary_windows(&app_main);
-                        info!("App menu set (deferred)");
-                    }
-                }
-            }
+            install_deferred_app_menu(&app_main);
 
             // 4. Restore saved size/position/maximized state, then show the main
             // window without a menu unless Settings turned the bar on
@@ -18707,29 +18872,7 @@ async fn finish_startup(app: AppHandle, start_minimized: bool, by: &'static str)
             // user opt-in) the window stays hidden and the user reaches the app
             // via the tray icon.
             if let Some(main_window) = app_main.get_webview_window("main") {
-                if !MAIN_MENU_BAR_VISIBLE.load(Ordering::SeqCst) {
-                    let _ = main_window.remove_menu();
-                }
-                let _ = main_window
-                    .restore_state(StateFlags::SIZE | StateFlags::POSITION | StateFlags::MAXIMIZED);
-                // Heal a poisoned 0x0 size restored from a saved state (#290) before
-                // the window is shown, so it never flashes at zero size on that path.
-                log_window_diagnostics(&main_window, "app_ready pre-show");
-                heal_restored_window_size(&main_window);
-                if start_minimized {
-                    info!("Main window kept hidden (autostart minimized)");
-                } else {
-                    let _ = main_window.show();
-                    let _ = main_window.set_focus();
-                    info!("Main window shown");
-                    log_window_diagnostics(&main_window, "app_ready post-show");
-                    // macOS 26 Tahoe: the window can collapse to a 0x0 content frame
-                    // at show() time even with a valid built size and no saved state
-                    // at all (#290). Re-assert the size once it is on screen; the
-                    // +300ms/+1200ms re-heal below catches a collapse that lands a
-                    // frame or two after present.
-                    heal_restored_window_size(&main_window);
-                }
+                present_main_window(&main_window, !start_minimized, "app_ready");
             }
 
             // 5. LAST (still on the main thread, right after the menu is installed):
@@ -18757,6 +18900,64 @@ async fn finish_startup(app: AppHandle, start_minimized: bool, by: &'static str)
             }
         });
     }
+}
+
+/// Step 3 of the startup: the app menu `boot_app` built and kept aside, set
+/// globally once the splash is gone, then taken off the secondary windows.
+/// Also run by a boot that keeps its menu aside after the startup already
+/// finished. Runs on the main thread; a menu already installed is not set
+/// again.
+fn install_deferred_app_menu(app: &tauri::AppHandle) {
+    if let Some(deferred) =
+        app.try_state::<std::sync::Mutex<Option<tauri::menu::Menu<tauri::Wry>>>>()
+    {
+        if let Ok(mut guard) = deferred.lock() {
+            if let Some(menu) = guard.take() {
+                let _ = app.set_menu(menu);
+                strip_menu_from_secondary_windows(app);
+                info!("App menu set (deferred)");
+            }
+        }
+    }
+}
+
+/// Step 4 of the startup, shared with the rebuild of a main window that was
+/// closed: the menu bar as Settings left it, the saved size, position and
+/// maximized state, then the window shown and focused unless `show` is false.
+/// Runs on the main thread.
+fn present_main_window(main_window: &tauri::WebviewWindow, show: bool, by: &str) {
+    use tauri_plugin_window_state::{StateFlags, WindowExt};
+    if !MAIN_MENU_BAR_VISIBLE.load(Ordering::SeqCst) {
+        let _ = main_window.remove_menu();
+    }
+    let _ =
+        main_window.restore_state(StateFlags::SIZE | StateFlags::POSITION | StateFlags::MAXIMIZED);
+    // Heal a poisoned 0x0 size restored from a saved state (#290) before
+    // the window is shown, so it never flashes at zero size on that path.
+    log_window_diagnostics(main_window, &format!("{by} pre-show"));
+    heal_restored_window_size(main_window);
+    if !show {
+        info!("Main window kept hidden (autostart minimized)");
+        return;
+    }
+    let _ = main_window.show();
+    let _ = main_window.set_focus();
+    info!("Main window shown");
+    log_window_diagnostics(main_window, &format!("{by} post-show"));
+    // macOS 26 Tahoe: the window can collapse to a 0x0 content frame
+    // at show() time even with a valid built size and no saved state
+    // at all (#290). Re-assert the size once it is on screen; the
+    // +300ms/+1200ms re-heal of `finish_startup` catches a collapse that
+    // lands a frame or two after present.
+    heal_restored_window_size(main_window);
+}
+
+/// Whether the startup keeps the main window hidden: only for a launch that
+/// starts minimized (autostart), and never once a launch asked for the window
+/// before it existed (`raise_deferred`), since what that launch opened (a
+/// link's confirmation, a file) would otherwise wait out of reach.
+fn startup_keeps_main_hidden(start_minimized: bool, raise_deferred: bool) -> bool {
+    start_minimized && !raise_deferred
 }
 
 /// Whether the user turned the native menu bar on for the main window
@@ -19122,6 +19323,12 @@ fn rebuild_menu_on_main(
             if let Ok(mut guard) = deferred.lock() {
                 *guard = Some(menu);
             }
+        } else {
+            // No boot has kept its menu aside yet (an on-demand boot that
+            // failed before that point): keep this one, with the labels the
+            // frontend sent. The finisher installs it, and a retried boot's
+            // own `manage` of its untranslated menu is then a no-op.
+            app.manage(std::sync::Mutex::new(Some(menu)));
         }
     } else {
         // The app menu is installed: give its items the new labels in place.
@@ -19893,17 +20100,24 @@ async fn compare_directories(
     // reconnect during the scan refuses the compare.
     // The same identity AND the same epoch: an A, B, A reconnect during the
     // scan has equal identities and a moved epoch, and is refused.
-    let (target, epoch) = provider_state
-        .gui_target_snapshot(false)
+    // The legacy FTP session has no Jianguoyun folder binding: a history a
+    // probed run made is no baseline here (`sync::load_gui_sync_index`).
+    let (target, epoch, dav_folder) = provider_state
+        .gui_history_snapshot(false)
         .await
         .map_err(|_| provider_commands::compare_target_refusal())?;
     if (target.as_str(), epoch) != (scanned_target.0.as_str(), scanned_target.1) {
         return Err(provider_commands::compare_target_refusal());
     }
-    let index =
-        sync::load_sync_index_for_target(&local_path, &remote_path, profile_id.as_deref(), &target)
-            .ok()
-            .flatten();
+    let index = sync::load_gui_sync_index(
+        &local_path,
+        &remote_path,
+        profile_id.as_deref(),
+        &target,
+        provider_commands::dav_folder_for_compare(&dav_folder)?,
+    )
+    .ok()
+    .flatten();
     let report = classify_walked_pair(
         &local_path,
         None,
@@ -20661,10 +20875,22 @@ async fn load_sync_index_cmd(
         }
         None => provider_commands::LOCAL_PAIR_TARGET_IDENTITY.to_string(),
     };
+    // The folder the connection opened, captured at its install and read
+    // under the same pin (review on #1712). A run between two local folders
+    // has none.
+    let dav_folder =
+        provider_state.gui_index_dav_folder(expected_gui_target, is_provider.unwrap_or(false));
+    dav_folder.current()?;
     tokio::task::spawn_blocking(move || {
         // Held by the blocking work itself: it counts until that work ends.
         let _native_work = native_work;
-        load_sync_index_cmd_blocking(local_path, remote_path, profile_id, &target)
+        load_sync_index_cmd_blocking(
+            local_path,
+            remote_path,
+            profile_id,
+            &target,
+            dav_folder.current()?,
+        )
     })
     .await
     .unwrap_or_else(|err| Err(format!("load_sync_index_cmd task failed: {err}")))
@@ -20737,16 +20963,25 @@ mod sync_remote_root_tests {
 /// pool. With `profile_id`, an index another profile wrote is not returned
 /// (see `sync::history_serves`); one another target wrote is not either, and
 /// one that records no target is returned untrusted (see
-/// `sync::bind_index_to_target`).
+/// `sync::bind_index_to_target`). One made in another Jianguoyun folder than
+/// `dav_folder` keeps only its read point and recovery fences (see
+/// `sync::load_gui_sync_index`).
 fn load_sync_index_cmd_blocking(
     local_path: String,
     remote_path: String,
     profile_id: Option<String>,
     target: &str,
+    dav_folder: Option<&sync::DavFolderTarget>,
 ) -> Result<Option<SyncIndex>, String> {
     validate_path(&local_path)?;
     validate_sync_remote_root(&remote_path)?;
-    sync::load_sync_index_for_target(&local_path, &remote_path, profile_id.as_deref(), target)
+    sync::load_gui_sync_index(
+        &local_path,
+        &remote_path,
+        profile_id.as_deref(),
+        target,
+        dav_folder,
+    )
 }
 
 #[tauri::command]
@@ -20779,6 +21014,14 @@ async fn save_sync_index_cmd(
         }
         None => provider_commands::LOCAL_PAIR_TARGET_IDENTITY.to_string(),
     };
+    // The Jianguoyun folder binding of this save, read under the same pin
+    // from the native GUI connection, which captured it at its install
+    // (review on #1712): the folder the live provider opened, never a value
+    // the page sent nor a rereading of the saved profile. One that could not
+    // be read is refused, never recorded as a history with no binding.
+    let dav_folder = provider_state
+        .gui_index_dav_folder(expected_gui_target, is_provider.unwrap_or(false))
+        .recorded()?;
     tokio::task::spawn_blocking(move || {
         // Held by the blocking work itself: it counts until that work ends.
         let _native_work = native_work;
@@ -20789,6 +21032,7 @@ async fn save_sync_index_cmd(
             &intent_tokens.unwrap_or_default(),
             &retire_fence_tokens.unwrap_or_default(),
             &target,
+            dav_folder.as_deref(),
         )
     })
     .await
@@ -28906,12 +29150,13 @@ async fn store_credential(
     };
     let store = credential_store::CredentialStore::from_cache()
         .ok_or_else(|| "STORE_NOT_READY".to_string())?;
-    // Dual-write. The vault is written for every key (source of truth +
-    // fallback); `server_*` (MUV-3) and `ai_apikey_*` (MUV-5) keys are also
-    // mirrored into the active user's partition by the prefix classifier, as
-    // are the four per-profile overlay secret prefixes. OAuth
-    // and GitHub tokens stay vault-only on this generic path: they are mirrored
-    // by their own type-explicit call-sites (MUV-4/5).
+    // Partition-aware write. Private tokens (`private_token_type`, including
+    // `filen_api_key_*` and `aws_session_token_*`) owned by a non-owner
+    // account write strictly to that account's partition without touching the
+    // shared vault. The legacy owner and MUV-3/MUV-5 keys (`server_*`,
+    // `ai_apikey_*`, and the four per-profile overlay secret prefixes) write
+    // the vault and mirror into the active user's partition. Unclassified keys
+    // stay vault-only on this generic path.
     // The vault write may wait for another process's lock: keep it off the
     // async workers. The account is the one active now, not when the blocking
     // job runs or its write gets the lock.
@@ -28934,7 +29179,10 @@ async fn get_credential(webview: tauri::Webview, account: String) -> Result<Stri
     only_main_window(webview.label(), "get_credential")?;
     let store = credential_store::CredentialStore::from_cache()
         .ok_or_else(|| "STORE_NOT_READY".to_string())?;
-    if account.starts_with("server_") || account.starts_with("ai_apikey_") {
+    if account.starts_with("server_")
+        || account.starts_with("ai_apikey_")
+        || user_partitions::private_token_type(&account).is_some()
+    {
         let secret = user_partitions::resolve_active_credential_owner_aware(&store, &account)
             .map_err(|e| format!("Failed to get credential: {}", e))?
             .ok_or_else(|| {
@@ -29311,9 +29559,7 @@ pub(crate) fn copy_profile_secrets_for(
             // Owner-aware: a shared vault entry under the same key may be another
             // account's (an imported profile keeps its id), so only the proven
             // legacy owner falls back to it.
-            Some(user) => {
-                user_partitions::resolve_credential_for_user_owner_aware(store, user, key)
-            }
+            Some(user) => profile_secret_copy::read_owner_aware_secret(store, user, key),
             None => profile_secret_copy::read_vault_secret(store, key),
         },
         |base, target_key, value| {
@@ -29327,6 +29573,11 @@ pub(crate) fn copy_profile_secrets_for(
                 .map_err(|error| error.to_string());
             }
             match (user_id, profile_secret_copy::copied_secret_type(base)) {
+                (Some(user), Some(kind)) if kind == "filen_api_key" => {
+                    user_partitions::store_signed_in_credential_for_user_typed_dual(
+                        store, user, target_key, kind, value,
+                    )
+                }
                 (Some(user), Some(kind)) => user_partitions::store_credential_for_user_typed_dual(
                     store, user, target_key, kind, value,
                 ),
@@ -29533,6 +29784,110 @@ mod copy_profile_secrets_for_tests {
                 "{key}"
             );
         }
+    }
+
+    /// MAY-06 regression: verified Filen API keys written by bridge import or
+    /// profile duplication for a non-owner account carry the sign-in stamp so
+    /// they survive private-token alignment even when the legacy owner holds a
+    /// profile with the same id.
+    #[test]
+    fn imported_and_duplicated_filen_api_keys_survive_realignment_on_shared_profile_id() {
+        let env = Accounts::new();
+        let owner_profile = |id: &str| {
+            serde_json::json!({
+                "id": id,
+                "name": id,
+                "protocol": "filen",
+                "host": "filen.io",
+                "port": 443,
+                "username": "a@example.test",
+            })
+        };
+        user_partitions::cli_replace_server_profiles_for_user(
+            &env.store,
+            env.owner,
+            &[owner_profile("srv_imp"), owner_profile("srv_dup")],
+        )
+        .unwrap();
+        user_partitions::cli_replace_server_profiles_for_user(
+            &env.store,
+            env.other,
+            &[
+                owner_profile("srv_src"),
+                owner_profile("srv_imp"),
+                owner_profile("srv_dup"),
+            ],
+        )
+        .unwrap();
+        // Legacy owner holds its own keys in the shared vault for both shared ids.
+        env.store
+            .store("filen_api_key_srv_imp", "OWNER-IMP-KEY")
+            .unwrap();
+        env.store
+            .store("filen_api_key_srv_dup", "OWNER-DUP-KEY")
+            .unwrap();
+
+        // Non-owner B imports srv_imp and duplicates srv_src -> srv_dup.
+        bridge_commands::store_bridge_import_secret_for_user(
+            &env.store,
+            Some(env.other),
+            "filen_api_key_srv_imp",
+            "BOB-IMP-KEY",
+        )
+        .unwrap();
+        user_partitions::store_credential_dual_as(
+            &env.store,
+            Some(env.other),
+            "filen_api_key_srv_src",
+            "BOB-DUP-KEY",
+        )
+        .unwrap();
+        copy_profile_secrets_for(&env.store, Some(env.other), "srv_src", "srv_dup", None).unwrap();
+
+        // Force a full private-token + Filen realignment pass for account B.
+        {
+            let conn = user_partitions::open_or_init_cli().unwrap();
+            conn.execute(
+                "DELETE FROM global_state WHERE key IN (?1, ?2)",
+                rusqlite::params![
+                    format!("private_tokens_aligned_{}", env.other),
+                    format!("filen_api_keys_aligned_{}", env.other),
+                ],
+            )
+            .unwrap();
+        }
+        user_partitions::init_or_migrate_cli(&env.store).unwrap();
+
+        assert_eq!(
+            user_partitions::resolve_credential_for_user_owner_aware(
+                &env.store,
+                env.other,
+                "filen_api_key_srv_imp",
+            )
+            .unwrap()
+            .map(|v| v.to_string()),
+            Some("BOB-IMP-KEY".to_string()),
+            "imported non-owner Filen key on shared id must survive alignment"
+        );
+        assert_eq!(
+            user_partitions::resolve_credential_for_user_owner_aware(
+                &env.store,
+                env.other,
+                "filen_api_key_srv_dup",
+            )
+            .unwrap()
+            .map(|v| v.to_string()),
+            Some("BOB-DUP-KEY".to_string()),
+            "duplicated non-owner Filen key on shared id must survive alignment"
+        );
+        assert_eq!(
+            env.store.get("filen_api_key_srv_imp").ok().as_deref(),
+            Some("OWNER-IMP-KEY")
+        );
+        assert_eq!(
+            env.store.get("filen_api_key_srv_dup").ok().as_deref(),
+            Some("OWNER-DUP-KEY")
+        );
     }
 
     #[test]
@@ -29801,6 +30156,121 @@ mod copy_profile_secrets_for_tests {
             user_partitions::resolve_credential_for_user_owner_aware(&env.store, env.other, key)
                 .unwrap(),
             None
+        );
+    }
+
+    /// CodeRabbit r4931246070: a pre-4.2.9 Filen key of an account other
+    /// than the legacy owner waits in the shared vault while profile tags are
+    /// pending, and the account's owner-aware read finds nothing. The copy
+    /// fails with nothing written, instead of reporting the key as absent and
+    /// leaving a duplicate no later alignment gives a key. Red if the copy
+    /// reports `filen_api_key -> false`.
+    #[test]
+    fn a_duplicate_of_a_filen_key_awaiting_alignment_is_refused() {
+        let env = Accounts::new();
+        let key = "filen_api_key_srv_pre";
+        env.store.store(key, "PRE-UPGRADE-KEY").unwrap();
+        user_partitions::open_or_init_cli()
+            .unwrap()
+            .execute_batch(&format!(
+                "DELETE FROM global_state WHERE key = 'filen_api_keys_aligned_{other}';
+                 INSERT INTO global_state(key, value, updated_at)
+                 VALUES ('profile_tags_pending_{owner}', '1', 0);",
+                other = env.other,
+                owner = env.owner,
+            ))
+            .unwrap();
+        let error = copy_profile_secrets_for(
+            &env.store,
+            Some(env.other),
+            "srv_pre",
+            "srv_pre_copy",
+            Some("filen"),
+        )
+        .unwrap_err();
+        assert!(
+            error.ends_with(profile_secret_copy::FILEN_KEY_AWAITS_ALIGNMENT),
+            "{error}"
+        );
+        assert_eq!(rows_of(env.other, "filen_api_key_srv_pre_copy"), 0);
+        assert!(env.store.get("filen_api_key_srv_pre_copy").is_err());
+        assert_eq!(
+            env.store.get(key).ok().as_deref(),
+            Some("PRE-UPGRADE-KEY"),
+            "the source key stays for its alignment"
+        );
+    }
+
+    /// CodeRabbit on e387d05e5: the alignment check of a duplicate's source
+    /// Filen key may itself complete the account's alignment. A key moved
+    /// into the account's partition between that check and the read is
+    /// copied, not taken for absent nor refused. Red if the read comes
+    /// before the check.
+    #[test]
+    fn a_filen_key_aligned_between_the_check_and_the_read_is_copied() {
+        // Runs for every source key the copy reads: only the Filen key moves.
+        fn complete_alignment(store: &CredentialStore, user: i64, key: &str) {
+            if !key.starts_with("filen_api_key_") {
+                return;
+            }
+            user_partitions::open_or_init_cli()
+                .unwrap()
+                .execute_batch(&format!(
+                    "DELETE FROM global_state WHERE key LIKE 'profile_tags_pending_%';
+                     INSERT OR REPLACE INTO global_state(key, value, updated_at)
+                     VALUES ('filen_api_keys_aligned_{user}', '1', 0);"
+                ))
+                .unwrap();
+            user_partitions::store_signed_in_credential_for_user_typed_dual(
+                store,
+                user,
+                key,
+                "filen_api_key",
+                "PRE-UPGRADE-KEY",
+            )
+            .unwrap();
+            // A pass the write itself ran may have removed it already.
+            let _ = store.delete(key);
+            assert!(store.get(key).is_err(), "the vault let go of the key");
+        }
+        let env = Accounts::new();
+        let key = "filen_api_key_srv_pre";
+        env.store.store(key, "PRE-UPGRADE-KEY").unwrap();
+        user_partitions::open_or_init_cli()
+            .unwrap()
+            .execute_batch(&format!(
+                "DELETE FROM global_state WHERE key = 'filen_api_keys_aligned_{other}';
+                 INSERT INTO global_state(key, value, updated_at)
+                 VALUES ('profile_tags_pending_{owner}', '1', 0);",
+                other = env.other,
+                owner = env.owner,
+            ))
+            .unwrap();
+        profile_secret_copy::BETWEEN_ALIGNMENT_CHECK_AND_READ
+            .with(|between| between.set(Some(complete_alignment)));
+        let copied = copy_profile_secrets_for(
+            &env.store,
+            Some(env.other),
+            "srv_pre",
+            "srv_pre_copy",
+            Some("filen"),
+        );
+        profile_secret_copy::BETWEEN_ALIGNMENT_CHECK_AND_READ.with(|between| between.set(None));
+        assert_eq!(copied.unwrap().get("filen_api_key"), Some(&true));
+        assert_eq!(
+            user_partitions::resolve_credential_for_user_owner_aware(
+                &env.store,
+                env.other,
+                "filen_api_key_srv_pre_copy"
+            )
+            .unwrap()
+            .map(|value| value.to_string())
+            .as_deref(),
+            Some("PRE-UPGRADE-KEY")
+        );
+        assert!(
+            env.store.get("filen_api_key_srv_pre_copy").is_err(),
+            "the copy stays out of the shared vault"
         );
     }
 
@@ -31675,7 +32145,11 @@ pub(crate) fn redact_imported_server(
     // outside `prepare_import`.
     let mut sanitized_options = s.options.clone();
     let _ = extract_and_strip_inline_s3_session_token(&mut sanitized_options);
-    serde_json::json!({
+    let dav_answer = s
+        .jianguoyun_dav_folder
+        .as_deref()
+        .and_then(jianguoyun_dav_folder::answer_value);
+    let mut profile = serde_json::json!({
         "id": s.id,
         "name": s.name,
         "host": s.host,
@@ -31719,7 +32193,20 @@ pub(crate) fn redact_imported_server(
         // only reads `server_modes_<id>` when this is true, and finds the
         // creds restored above (or prompts normally if the export omitted them).
         "persistModeCredentials": s.persist_mode_credentials,
-    })
+        // The Jianguoyun `dav` probe answer is a fact about the server
+        // account: it round-trips like the overlay binding, and a profile
+        // without one emits no key at all, so an overwrite keeps the stored
+        // answer instead of writing a null over it. Only the two answers the
+        // probe writes pass: any other value (a backup can carry a secret in
+        // any field) is dropped as if absent, never echoed to the webview.
+        "jianguoyunDavFolder": dav_answer,
+    });
+    if dav_answer.is_none() {
+        if let Some(object) = profile.as_object_mut() {
+            object.remove("jianguoyunDavFolder");
+        }
+    }
+    profile
 }
 
 // ============ Full Keystore Export/Import =====
@@ -32603,6 +33090,112 @@ mod per_profile_vault_keys_tests {
         }
     }
 
+    /// The Jianguoyun `dav` probe answer is a fact about the server account:
+    /// an imported profile carries it into the stored list unchanged.
+    #[test]
+    fn import_keeps_the_jianguoyun_dav_folder_answer() {
+        let server = crate::profile_export::ServerProfileExport {
+            id: "srv_dav".to_string(),
+            name: "Dav".to_string(),
+            host: "https://dav.jianguoyun.com/dav".to_string(),
+            port: 443,
+            username: "a@b.c".to_string(),
+            protocol: Some("webdav".to_string()),
+            jianguoyun_dav_folder: Some("present".to_string()),
+            ..Default::default()
+        };
+        let restored = super::restored_import_secrets(
+            std::slice::from_ref(&server),
+            &std::collections::HashMap::new(),
+        );
+        let profile = super::redact_imported_server(&server, &restored);
+        assert_eq!(profile["jianguoyunDavFolder"], "present");
+        let mut list = vec![serde_json::json!({"id": "other"})];
+        crate::profile_import_plan::lay_import_over(&mut list, std::slice::from_ref(&profile));
+        assert_eq!(list[1]["jianguoyunDavFolder"], "present");
+        // An overwrite of a profile that already has the answer keeps the
+        // file's value, like every other top-level field.
+        let mut existing = vec![serde_json::json!({
+            "id": "srv_dav",
+            "jianguoyunDavFolder": "absent",
+        })];
+        let mut overwritten = profile.clone();
+        overwritten["importOutcome"] = serde_json::json!("overwritten");
+        crate::profile_import_plan::lay_import_over(
+            &mut existing,
+            std::slice::from_ref(&overwritten),
+        );
+        assert_eq!(existing[0]["jianguoyunDavFolder"], "present");
+        // A profile the probe never answered emits no key at all, never a
+        // null an overwrite could write over a stored answer.
+        let silent = super::redact_imported_server(
+            &crate::profile_export::ServerProfileExport {
+                id: "srv_dav".to_string(),
+                name: "Dav".to_string(),
+                host: "https://dav.jianguoyun.com/dav".to_string(),
+                port: 443,
+                username: "a@b.c".to_string(),
+                protocol: Some("webdav".to_string()),
+                jianguoyun_dav_folder: None,
+                ..Default::default()
+            },
+            &restored,
+        );
+        assert!(silent.get("jianguoyunDavFolder").is_none(), "{silent}");
+    }
+
+    /// A backup can carry anything in `jianguoyunDavFolder`: only the two
+    /// answers the probe writes pass the import. A credential-shaped value
+    /// reaches neither the preview returned to the webview nor the stored
+    /// list, and an overwrite with it keeps the stored answer, as a missing
+    /// one does.
+    #[test]
+    fn import_drops_a_jianguoyun_dav_folder_value_that_is_not_an_answer() {
+        let secret = "backup-password-that-must-never-reach-the-webview";
+        let restored = super::restored_import_secrets(&[], &std::collections::HashMap::new());
+        for value in [secret, "PRESENT", "", "present "] {
+            let server = crate::profile_export::ServerProfileExport {
+                id: "srv_dav".to_string(),
+                name: "Dav".to_string(),
+                host: "https://dav.jianguoyun.com/dav".to_string(),
+                port: 443,
+                username: "a@b.c".to_string(),
+                protocol: Some("webdav".to_string()),
+                jianguoyun_dav_folder: Some(value.to_string()),
+                ..Default::default()
+            };
+            let preview = super::redact_imported_server(&server, &restored);
+            assert!(preview.get("jianguoyunDavFolder").is_none(), "{value:?}");
+            assert!(!preview.to_string().contains(secret));
+            // The stored profile is the same connection the backup names, so
+            // the overwrite keeps its answer as a missing one would (an
+            // overwrite that moves the target drops it: review on #1712, I4365).
+            let mut current = preview.clone();
+            current["jianguoyunDavFolder"] = serde_json::json!("present");
+            let mut stored = vec![current];
+            let mut overwritten = preview.clone();
+            overwritten["importOutcome"] = serde_json::json!("overwritten");
+            crate::profile_import_plan::lay_import_over(
+                &mut stored,
+                std::slice::from_ref(&overwritten),
+            );
+            assert_eq!(stored[0]["jianguoyunDavFolder"], "present", "{value:?}");
+            assert!(!serde_json::to_string(&stored).unwrap().contains(secret));
+        }
+        // The two real answers pass unchanged.
+        for answer in ["present", "absent"] {
+            let server = crate::profile_export::ServerProfileExport {
+                id: "srv_dav".to_string(),
+                jianguoyun_dav_folder: Some(answer.to_string()),
+                ..Default::default()
+            };
+            assert_eq!(
+                super::redact_imported_server(&server, &restored)["jianguoyunDavFolder"],
+                answer
+            );
+        }
+    }
+
     #[test]
     fn native_backup_restore_writes_typed_aws_session_token_and_sets_flag() {
         let server = crate::profile_export::ServerProfileExport {
@@ -33191,10 +33784,6 @@ pub fn run() {
     if file_associations::handle_uninstall_history_arg() {
         return;
     }
-    #[cfg(not(target_os = "linux"))]
-    use tauri::menu::IconMenuItem;
-    use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
-
     // Pin the rustls CryptoProvider for this (GUI) process before any TLS
     // connector is built. See `install_crypto_provider`.
     debug_assert!(
@@ -33331,7 +33920,7 @@ pub fn run() {
     // UI due to ATS (App Transport Security) blocking plain HTTP in WKWebView.
     // See docs/dev/platform/MACOS-UNIFIED-AUDIT-2026-03-30.md
     #[cfg(target_os = "linux")]
-    let port: u16 = 14321;
+    let port: u16 = UI_PORT;
     #[cfg(target_os = "linux")]
     let localhost_nonce = uuid::Uuid::new_v4().to_string();
 
@@ -33415,8 +34004,6 @@ pub fn run() {
                 .build(),
         )
         .setup(move |app| {
-            use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder};
-
             // Bridge `tracing::*` events to the `log` facade so the
             // tauri-plugin-log Webview target picks them up too. Without this
             // bridge every provider that uses `tracing::info!` (S3, WebDAV,
@@ -33503,11 +34090,13 @@ pub fn run() {
             }
             // The origin is ours from here on: release builds on Linux just
             // verified it, and the others have no shared origin to check. A
-            // second launch that came during the check is handled now.
-            let kept = second_launch_gate().own();
-            if let Some((argv, cwd)) = kept {
-                handle_second_launch(&argv, &cwd, &mut AppSecondLaunch(app.handle()));
-            }
+            // cold "Extract here" mode is published as the gate opens, so a
+            // launch let through from now on boots the main window it needs.
+            // A second launch that came during the check is handled below,
+            // once the windows of this launch exist.
+            let early_args: Vec<String> = std::env::args().collect();
+            let extract = parse_extract_intent(&early_args);
+            let kept = own_ui_origin(extract.is_some(), &APP_BOOT, &SECOND_LAUNCH_GATE);
 
             // OS "Extract here / to folder" verb on a COLD launch (no instance was
             // running): open ONLY the dedicated extract window and skip the rest of
@@ -33516,867 +34105,21 @@ pub fn run() {
             // extract.html webview needs. The process exits when that window closes.
             // Subsequent launches while running are handled by the single-instance
             // hook above. This is the Option B "skip the heavy boot" short-circuit.
-            {
-                let early_args: Vec<String> = std::env::args().collect();
-                if let Some((mode, path)) = parse_extract_intent(&early_args) {
-                    open_extract_window(app.handle(), &mode, &path);
-                    return Ok(());
+            if let Some((mode, path)) = extract {
+                open_extract_window(app.handle(), &mode, &path);
+                if let Some((argv, cwd)) = kept {
+                    handle_second_launch(&argv, &cwd, &mut AppSecondLaunch(app.handle()));
                 }
+                return Ok(());
+            }
+            if let Some((argv, cwd)) = kept {
+                handle_second_launch(&argv, &cwd, &mut AppSecondLaunch(app.handle()));
             }
 
-            // Ensure AppConfig directory exists with restricted permissions (0700).
-            // In portable mode this resolves to <exe-dir>/data/config; otherwise
-            // to the OS-native app config dir.
-            if let Ok(config_dir) = portable::app_config_dir(app.handle()) {
-                let _ = std::fs::create_dir_all(&config_dir);
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = std::fs::set_permissions(
-                        &config_dir,
-                        std::fs::Permissions::from_mode(0o700),
-                    );
-                }
-            }
-
-            // Initialize Chat History SQLite database
-            match chat_history::init_db(app.handle()) {
-                Ok(conn) => {
-                    if let Err(e) = chat_history::migrate_from_json(&conn, app.handle()) {
-                        log::warn!("Chat history migration failed: {e}");
-                    }
-                    app.manage(chat_history::ChatHistoryDb(std::sync::Mutex::new(conn)));
-                }
-                Err(e) => {
-                    log::error!("Chat history DB init failed: {e}");
-                    // Fallback: in-memory DB so commands don't panic
-                    let conn = rusqlite::Connection::open_in_memory().expect("in-memory SQLite");
-                    let _ = chat_history::init_db_schema(&conn);
-                    app.manage(chat_history::ChatHistoryDb(std::sync::Mutex::new(conn)));
-                }
-            }
-
-            // Initialize the additive multi-user partition DB. Migration needs
-            // an unlocked credential vault, so startup only creates/validates
-            // schema; commands run the idempotent legacy import when possible.
-            if let Err(e) = user_partitions::init_empty_db(app.handle()) {
-                log::error!("User partitions DB init failed: {e}");
-            }
-
-            // Initialize File Tags SQLite database
-            match file_tags::init_db(app.handle()) {
-                Ok(conn) => {
-                    app.manage(file_tags::FileTagsDb(std::sync::Mutex::new(conn)));
-                }
-                Err(e) => {
-                    log::error!("File tags DB init failed: {e}");
-                    let conn = rusqlite::Connection::open_in_memory().expect("in-memory SQLite");
-                    let _ = file_tags::init_db_schema(&conn);
-                    app.manage(file_tags::FileTagsDb(std::sync::Mutex::new(conn)));
-                }
-            }
-
-            // Initialize Agent Memory SQLite database
-            match agent_memory_db::init_db(app.handle()) {
-                Ok(conn) => {
-                    app.manage(agent_memory_db::AgentMemoryDb(std::sync::Mutex::new(conn)));
-                }
-                Err(e) => {
-                    log::error!("Agent memory DB init failed: {e}");
-                    let conn = rusqlite::Connection::open_in_memory().expect("in-memory SQLite");
-                    let _ = agent_memory_db::init_db_schema(&conn);
-                    app.manage(agent_memory_db::AgentMemoryDb(std::sync::Mutex::new(conn)));
-                }
-            }
-
-            // Initialize Speed Test History SQLite database
-            match speedtest::init_history_db(app.handle()) {
-                Ok(conn) => {
-                    app.manage(speedtest::SpeedTestHistoryDb(std::sync::Mutex::new(conn)));
-                }
-                Err(e) => {
-                    log::error!("Speed test history DB init failed: {e}");
-                    let conn = rusqlite::Connection::open_in_memory().expect("in-memory SQLite");
-                    let _ = speedtest::init_history_schema(&conn);
-                    app.manage(speedtest::SpeedTestHistoryDb(std::sync::Mutex::new(conn)));
-                }
-            }
-
-            // Initialize Vault History SQLite database
-            {
-                let config_dir = portable::app_config_dir(app.handle()).unwrap_or_default();
-                let db_path = config_dir.join("vault_history.db");
-                match rusqlite::Connection::open(&db_path) {
-                    Ok(conn) => {
-                        if let Err(e) = vault_history::init_db(&conn) {
-                            log::error!("Vault history schema init failed: {e}");
-                        }
-                        // Restrict the unencrypted history DB to the owner (CLAUDE-AV-023).
-                        vault_history::harden_db_file(&db_path);
-                        app.manage(vault_history::VaultHistoryDb(std::sync::Mutex::new(conn)));
-                    }
-                    Err(e) => {
-                        log::error!("Vault history DB open failed: {e}");
-                        let conn =
-                            rusqlite::Connection::open_in_memory().expect("in-memory SQLite");
-                        if let Err(e2) = vault_history::init_db(&conn) {
-                            log::error!("Vault history in-memory schema init failed: {e2}");
-                        }
-                        app.manage(vault_history::VaultHistoryDb(std::sync::Mutex::new(conn)));
-                    }
-                }
-            }
-
-            // Start mount watcher: emits 'volumes-changed' events instead of 5s polling
-            filesystem::start_mount_watcher(app.handle().clone());
-            // Portable MTP/WPD devices: debounced 'mtp-devices-changed' (Windows WPD
-            // wake; no-op elsewhere). Separate from lettered-volume LAST_DRIVE_MASK.
-            providers::mtp::start_mtp_device_watcher(app.handle().clone());
-
-            // Proactive AeroVault overlay sweeper: polls every OVERLAY_SWEEPER_INTERVAL_SECS,
-            // evicts sessions past their idle timeout and emits `aerovault-overlay-expired`
-            // so the frontend can drop overlay state without waiting for the next user action.
-            {
-                let overlay_sessions = app.state::<AeroVaultOverlayState>().sessions_handle();
-                let app_handle = app.handle().clone();
-                tauri::async_runtime::spawn(async move {
-                    let mut ticker = tokio::time::interval(std::time::Duration::from_secs(
-                        OVERLAY_SWEEPER_INTERVAL_SECS,
-                    ));
-                    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-                    loop {
-                        ticker.tick().await;
-                        let expired = {
-                            let mut sessions = overlay_sessions.lock().await;
-                            drain_expired_overlay_sessions(&mut sessions, Instant::now())
-                        };
-                        for (session_id, source) in expired {
-                            let _ = app_handle.emit(
-                                "aerovault-overlay-expired",
-                                serde_json::json!({
-                                    "session_id": session_id,
-                                    "source": source,
-                                }),
-                            );
-                        }
-                    }
-                });
-            }
-
-            // Local panel filesystem watcher state (one watcher slot, swapped on path change)
-            app.manage(local_panel_watcher::LocalPanelWatcherState::default());
-
-            // === Main window ===
-            // Built programmatically (not via tauri.conf.json) so the URL can
-            // be platform-specific and the window is created AFTER the UI
-            // server ownership check, with the final URL up-front and no
-            // post-creation navigation.
-            //
-            // On Linux production we load directly from the localhost server
-            // because WebKitGTK has historically had rendering issues with
-            // `tauri://` for Monaco, xterm.js and iframes; serving via HTTP
-            // avoids them entirely. Keeping `http://127.0.0.1:14321` as the
-            // webview origin also means upgrades from older AeroFTP releases
-            // preserve every localStorage/IndexedDB value (theme, local tabs,
-            // recent paths, etc.), which are origin-scoped in WebKit.
-            //
-            // Tauri is pinned to 2.11.0 in Cargo.toml, and the reason is not
-            // the one stated here before: 2.11.1 did not introduce a check
-            // that classifies `http://127.0.0.1:*` as remote. Comparing the
-            // two crate sources, the only edit to `is_local_url()` is inside
-            // the Windows/Android cfg, and neither version ever compares the
-            // host to 127.0.0.1. `is_local_url()` already returned false for
-            // this origin under 2.11.0, because `get_app_url()` yields
-            // `tauri://localhost` when `frontendDist` is a directory; what
-            // 2.11.1 changed is that the IPC gate now enforces that answer on
-            // app commands (`|| !is_local`). AeroFTP does not load
-            // remote/untrusted content, so the CVE vector does not apply to
-            // our surface. The full derivation, including why the obvious
-            // remedy erases the assets this very server exists to serve, is
-            // inline on the `tauri` pin in Cargo.toml.
-            //
-            // Window is hidden until the frontend signals `app_ready` so the
-            // splash can stay visible during initial load.
-            let main_url: WebviewUrl = {
-                #[cfg(dev)]
-                {
-                    WebviewUrl::App("index.html".into())
-                }
-                #[cfg(all(not(dev), target_os = "linux"))]
-                {
-                    WebviewUrl::External(
-                        url::Url::parse(&format!("http://127.0.0.1:{}/index.html", port))
-                            .expect("valid localhost URL"),
-                    )
-                }
-                #[cfg(all(not(dev), not(target_os = "linux")))]
-                {
-                    WebviewUrl::App("index.html".into())
-                }
-            };
-
-            // Note: `.transparent(false)` is the default and is gated behind
-            // the `macos-private-api` feature on macOS, so we omit the call
-            // to keep the build portable.
-            //
-            // Portable mode: route WebView2/WebKitGTK state to <exe-dir>/data/webview
-            // so two portable installations in different folders cannot share
-            // localStorage, IndexedDB or cookies through the identifier-scoped
-            // default. Installed builds (None branch) keep Tauri's default
-            // identifier-scoped folder for zero-migration parity.
-            // Clamp the initial inner size to the primary monitor so that on a
-            // 13.3" Retina default-scaled at 1280x800 the window does not open
-            // off-screen and the user is not forced to double-click the
-            // titlebar to fit. Falls back to the historical 1540x1050 if the
-            // monitor cannot be probed (very early startup, headless run).
-            // Margins reserve space for the menu bar / dock. Issue #241.
-            // Shared with the post-restore self-heal so a poisoned restored
-            // size falls back to the exact first-launch dimensions (#290).
-            let (initial_w, initial_h) = computed_initial_inner_size(app.handle());
-
-            let main_builder = WebviewWindowBuilder::new(app, "main", main_url)
-                .title("AeroFTP")
-                .inner_size(initial_w, initial_h)
-                .min_inner_size(MAIN_MIN_INNER_W, MAIN_MIN_INNER_H)
-                .center()
-                .resizable(true)
-                .maximizable(true)
-                .minimizable(true)
-                .closable(true)
-                .visible(false);
-            // Windows WebView2 intercepts OS file drops unless the native
-            // handler is disabled, which breaks HTML5 DnD (CHANGELOG). On
-            // Linux/WebKitGTK the opposite is true: HTML5 DataTransfer from
-            // Nautilus advertises text/uri-list but getData/files stay empty,
-            // so Hash Forge / vault / local-panel need Tauri's GTK-level
-            // onDragDropEvent paths. Keep the native handler everywhere
-            // except Windows.
-            #[cfg(windows)]
-            let main_builder = main_builder.disable_drag_drop_handler();
-            #[cfg(not(windows))]
-            let main_builder = main_builder;
-            // Window chrome (issue #290, macOS Tahoe "no window after splash").
-            // A fully borderless window (decorations(false)) cannot become the
-            // key window on macOS and fails to present after the splash closes,
-            // leaving only a Dock icon and no visible window. On macOS we keep
-            // native decorations but switch to the Overlay title-bar style with
-            // a hidden title: the native traffic lights stay (key-able window,
-            // top-left) while the frontend still draws its own title bar over the
-            // content. Linux/Windows keep the borderless custom title bar, which
-            // presents reliably there. Overlay requires decorations: true, so the
-            // macOS branch deliberately does not call decorations(false).
-            #[cfg(target_os = "macos")]
-            let main_builder = main_builder
-                .title_bar_style(tauri::TitleBarStyle::Overlay)
-                .hidden_title(true);
-            #[cfg(not(target_os = "macos"))]
-            let main_builder = main_builder.decorations(false);
-            // Linux: the compositor rounds only the windows it decorates, so
-            // this borderless one had square corners, where Windows 11 rounds
-            // them itself. A transparent window lets the page cut its own
-            // (`html.rounded-window` in styles.css, set by WindowResizeEdges),
-            // but only on a composited screen and with WebKit rendering on the
-            // GPU, which the DMA-BUF renderer switch set above also turns off;
-            // see `linux_window_corners` for why each one matters.
-            // AEROFTP_SQUARE_CORNERS=1 keeps the window opaque: the way out
-            // for a driver that cannot draw a transparent window, where the
-            // app itself might show nothing to switch it off from.
-            #[cfg(target_os = "linux")]
-            let main_builder = match linux_window_corners::decide(
-                std::env::var_os("AEROFTP_SQUARE_CORNERS").is_some(),
-                gtk::gdk::Screen::default().is_some_and(|s| s.is_composited()),
-                linux_window_corners::gpu_compositing(
-                    std::env::var_os("WEBKIT_DISABLE_COMPOSITING_MODE").as_deref(),
-                    std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").as_deref(),
-                ),
-            ) {
-                linux_window_corners::Corners::Rounded => {
-                    info!("Main window: rounded corners (transparent window)");
-                    main_builder
-                        .transparent(true)
-                        .initialization_script("window.__AEROFTP_ROUNDED_CORNERS__ = true;")
-                }
-                linux_window_corners::Corners::Square(reason) => {
-                    info!("Main window: square corners, {reason}");
-                    main_builder
-                }
-            };
-            let main_builder = match portable::wait_for_startup_webview_data_dir()? {
-                Some(dir) => main_builder.data_directory(dir),
-                None => main_builder,
-            };
-            let _main = main_builder.build()?;
-            // A crashed WebKitGTK web process otherwise leaves the window grey
-            // until the app is restarted from the tray.
-            #[cfg(target_os = "linux")]
-            webview_recovery::install(&_main);
-            // A touchpad pinch magnified the whole window: hand it to the
-            // frontend instead (#1075).
-            #[cfg(target_os = "linux")]
-            webview_pinch::install(&_main);
-
-            let accel = |id: &'static str| -> Option<&'static str> {
-                // The table is read on every platform (and pinned by its
-                // test); Linux then drops the accelerators, as the desktop's
-                // own shortcut system owns them.
-                let bound = initial_menu_accelerator(id);
-                #[cfg(target_os = "linux")]
-                {
-                    let _ = bound;
-                    None
-                }
-                #[cfg(not(target_os = "linux"))]
-                {
-                    bound
-                }
-            };
-
-            // Create menu items
-            let quit = MenuItem::with_id(app, "quit", "Quit AeroFTP", true, accel("quit"))?;
-            let about = MenuItem::with_id(app, "about", "About AeroFTP", true, None::<&str>)?;
-            let settings =
-                MenuItem::with_id(app, "settings", "Settings...", true, accel("settings"))?;
-            let refresh = MenuItem::with_id(app, "refresh", "Refresh", true, accel("refresh"))?;
-            let shortcuts = MenuItem::with_id(
-                app,
-                "shortcuts",
-                "Keyboard Shortcuts",
-                true,
-                accel("shortcuts"),
-            )?;
-            let support =
-                MenuItem::with_id(app, "support", "Support Development ❤️", true, None::<&str>)?;
-
-            // File menu
-            let file_menu = Submenu::with_id_and_items(
-                app,
-                "menu_file",
-                "File",
-                true,
-                &[
-                    &MenuItem::with_id(app, "new_folder", "New Folder", true, accel("new_folder"))?,
-                    &MenuItem::with_id(
-                        app,
-                        "connect_url",
-                        "Connect to URL...",
-                        true,
-                        accel("connect_url"),
-                    )?,
-                    &PredefinedMenuItem::separator(app)?,
-                    &settings,
-                    &PredefinedMenuItem::separator(app)?,
-                    &MenuItem::with_id(
-                        app,
-                        "toggle_debug_mode",
-                        "Debug Mode",
-                        true,
-                        accel("toggle_debug_mode"),
-                    )?,
-                    &MenuItem::with_id(
-                        app,
-                        "show_dependencies",
-                        "Dependencies...",
-                        true,
-                        None::<&str>,
-                    )?,
-                    &PredefinedMenuItem::separator(app)?,
-                    &quit,
-                ],
-            )?;
-
-            // Edit menu
-            let edit_menu = Submenu::with_id_and_items(
-                app,
-                "menu_edit",
-                "Edit",
-                true,
-                &[
-                    &PredefinedMenuItem::undo(app, None)?,
-                    &PredefinedMenuItem::redo(app, None)?,
-                    &PredefinedMenuItem::separator(app)?,
-                    &PredefinedMenuItem::cut(app, None)?,
-                    &PredefinedMenuItem::copy(app, None)?,
-                    &PredefinedMenuItem::paste(app, None)?,
-                    &PredefinedMenuItem::separator(app)?,
-                    &PredefinedMenuItem::select_all(app, None)?,
-                    &PredefinedMenuItem::separator(app)?,
-                    &MenuItem::with_id(app, "rename", "Rename", true, accel("rename"))?,
-                    &MenuItem::with_id(app, "delete", "Delete", true, accel("delete"))?,
-                ],
-            )?;
-
-            // View menu
-            let devtools_submenu = Submenu::with_id_and_items(
-                app,
-                "menu_devtools",
-                "DevTools",
-                true,
-                &[
-                    &MenuItem::with_id(
-                        app,
-                        "toggle_devtools",
-                        "Toggle DevTools",
-                        true,
-                        accel("toggle_devtools"),
-                    )?,
-                    &PredefinedMenuItem::separator(app)?,
-                    &MenuItem::with_id(
-                        app,
-                        "toggle_editor",
-                        "Toggle Editor",
-                        true,
-                        accel("toggle_editor"),
-                    )?,
-                    &MenuItem::with_id(
-                        app,
-                        "toggle_terminal",
-                        "Toggle Terminal",
-                        true,
-                        accel("toggle_terminal"),
-                    )?,
-                    &MenuItem::with_id(
-                        app,
-                        "toggle_agent",
-                        "Toggle Agent",
-                        true,
-                        accel("toggle_agent"),
-                    )?,
-                ],
-            )?;
-
-            let view_menu = Submenu::with_id_and_items(
-                app,
-                "menu_view",
-                "View",
-                true,
-                &[
-                    &MenuItem::with_id(
-                        app,
-                        "toggle_aerofile",
-                        "AeroFile",
-                        true,
-                        accel("toggle_aerofile"),
-                    )?,
-                    &PredefinedMenuItem::separator(app)?,
-                    &refresh,
-                    &PredefinedMenuItem::separator(app)?,
-                    &MenuItem::with_id(
-                        app,
-                        "toggle_theme",
-                        "Toggle Theme",
-                        true,
-                        accel("toggle_theme"),
-                    )?,
-                    &PredefinedMenuItem::separator(app)?,
-                    &devtools_submenu,
-                ],
-            )?;
-
-            // Help menu
-            let check_update =
-                MenuItem::with_id(app, "check_update", "Check for Updates", true, None::<&str>)?;
-
-            let help_menu = Submenu::with_id_and_items(
-                app,
-                "menu_help",
-                "Help",
-                true,
-                &[
-                    &check_update,
-                    &PredefinedMenuItem::separator(app)?,
-                    &shortcuts,
-                    &PredefinedMenuItem::separator(app)?,
-                    &support,
-                    &PredefinedMenuItem::separator(app)?,
-                    &about,
-                ],
-            )?;
-
-            // === Splash Screen ===
-            // Create splash BEFORE setting the global app menu so it never inherits it.
-            // The main window was built earlier with `visible(false)` and stays
-            // hidden until the frontend signals readiness via the `app_ready`
-            // command. An OS autostart launch must not present the splash window.
-            let show_splash = should_show_splash(is_autostart_launch());
-            if show_splash {
-                let splash_url = {
-                    // In dev the splash follows the configured `devUrl`, joined the
-                    // way Tauri resolves `WebviewUrl::App` for the main window. A dev
-                    // instance started with a `--config` devUrl override on another
-                    // port otherwise loaded its splash from whatever Vite answered on
-                    // 5173 (another session's), or a blank page if none did. The
-                    // literal is only the fallback for a config without `devUrl`;
-                    // `tests/portal-chooser/recon-session.sh` greps a binary for it
-                    // to recognise a dev build, so it must stay in this branch.
-                    #[cfg(dev)]
-                    {
-                        let dev_splash = app
-                            .config()
-                            .build
-                            .dev_url
-                            .as_ref()
-                            .and_then(|base| base.join("splash.html").ok())
-                            .unwrap_or_else(|| {
-                                url::Url::parse("http://127.0.0.1:5173/splash.html")
-                                    .expect("valid localhost URL")
-                            });
-                        WebviewUrl::External(dev_splash)
-                    }
-                    #[cfg(all(not(dev), target_os = "linux"))]
-                    {
-                        WebviewUrl::External(
-                            url::Url::parse(&format!("http://127.0.0.1:{}/splash.html", port))
-                                .unwrap(),
-                        )
-                    }
-                    #[cfg(all(not(dev), not(target_os = "linux")))]
-                    {
-                        WebviewUrl::App("splash.html".into())
-                    }
-                };
-
-                // Splash shares the same WebView data directory as main in portable
-                // mode so storage events emitted on first load don't fight a second
-                // identifier-scoped folder.
-                let splash_builder = WebviewWindowBuilder::new(app, "splashscreen", splash_url)
-                    .title("AeroFTP")
-                    .inner_size(420.0, 340.0)
-                    .resizable(false)
-                    .decorations(false)
-                    // Inject the real app version (single source of truth: the crate
-                    // version, bumped on every release) so the splash never drifts
-                    // from the published version again (#367). Runs before the page's
-                    // own scripts; splash.html reads it with a hardcoded fallback.
-                    .initialization_script(concat!(
-                        "window.__AEROFTP_VERSION__ = \"",
-                        env!("CARGO_PKG_VERSION"),
-                        "\";"
-                    ))
-                    .center();
-                let splash_builder = match portable::wait_for_startup_webview_data_dir()? {
-                    Some(dir) => splash_builder.data_directory(dir),
-                    None => splash_builder,
-                };
-                let _splash = splash_builder.build()?;
-
-                SPLASH_CREATED_AT.get_or_init(std::time::Instant::now);
-                info!("Splash screen created");
-            } else {
-                info!("Splash screen skipped for OS autostart launch");
-            }
-
-            // Build menu but do NOT set it globally yet: GTK applies global menus
-            // to ALL windows instantly, causing a menu flash on the splash screen.
-            // The menu will be set in app_ready() after the splash is closed.
-            // Connection > SITE Command, as rebuild_menu_on_main builds it:
-            // disabled until the frontend reports an active FTP/FTPS session.
-            let site_command =
-                MenuItem::with_id(app, "site_command", "SITE Command...", false, None::<&str>)?;
-            let connection_menu = Submenu::with_id_and_items(
-                app,
-                "menu_connection",
-                "Connection",
-                true,
-                &[&site_command],
-            )?;
-
-            let menu = Menu::with_items(
-                app,
-                &[
-                    &file_menu,
-                    &edit_menu,
-                    &view_menu,
-                    &connection_menu,
-                    &help_menu,
-                ],
-            )?;
-            app.manage(std::sync::Mutex::new(Some(menu)));
-
-            // Safety timeout: if the frontend does not signal app_ready within 10
-            // seconds, finish the startup anyway through the same sequence as
-            // app_ready (splash torn down first, then the menu, then the window).
-            // Skipped when app_ready already ran or is running. This watchdog is
-            // independent of splash creation. If the frontend is unavailable its
-            // minimized preference is also unavailable, so recovery deliberately
-            // shows the main window rather than leaving startup incomplete.
-            let app_handle = app.handle().clone();
-            tauri::async_runtime::spawn(async move {
-                tokio::time::sleep(std::time::Duration::from_secs(10)).await;
-                if APP_READY_DONE.load(Ordering::SeqCst) {
-                    return;
-                }
-                finish_startup(app_handle, false, "safety timeout").await;
-            });
-            // ============ System Tray Icon =====            // Create tray menu.
-            // Sync Now, Pause Sync and Open Cloud Folder are only meaningful
-            // when AeroCloud is configured. When it is not, the local folder is
-            // just the unrealised default (~/AeroCloud), so those three entries
-            // start disabled. A later enable or disable updates the live items
-            // on the GTK main thread, the same marshal as the tray badge.
-            let cloud_enabled = cloud_config::load_cloud_config().enabled;
-            #[cfg(target_os = "linux")]
-            let (
-                tray_sync_now,
-                tray_pause,
-                tray_open_folder,
-                tray_check_update,
-                tray_show,
-                tray_quit,
-            ) = (
-                MenuItem::with_id(
-                    app,
-                    "tray_sync_now",
-                    "Sync Now",
-                    cloud_enabled,
-                    None::<&str>,
-                )?,
-                MenuItem::with_id(app, "tray_pause", "Pause Sync", cloud_enabled, None::<&str>)?,
-                MenuItem::with_id(
-                    app,
-                    "tray_open_folder",
-                    "Open Cloud Folder",
-                    cloud_enabled,
-                    None::<&str>,
-                )?,
-                MenuItem::with_id(
-                    app,
-                    "tray_check_update",
-                    "Check for Updates",
-                    true,
-                    None::<&str>,
-                )?,
-                MenuItem::with_id(app, "tray_show", "Show AeroFTP", true, None::<&str>)?,
-                MenuItem::with_id(app, "tray_quit", "Quit", true, None::<&str>)?,
-            );
-            #[cfg(not(target_os = "linux"))]
-            let (
-                tray_sync_now,
-                tray_pause,
-                tray_open_folder,
-                tray_check_update,
-                tray_show,
-                tray_quit,
-            ) = (
-                IconMenuItem::with_id(
-                    app,
-                    "tray_sync_now",
-                    "Sync Now",
-                    cloud_enabled,
-                    Some(tray_badge::tray_menu_icon(tray_badge::TrayMenuGlyph::Sync)),
-                    None::<&str>,
-                )?,
-                IconMenuItem::with_id(
-                    app,
-                    "tray_pause",
-                    "Pause Sync",
-                    cloud_enabled,
-                    Some(tray_badge::tray_menu_icon(tray_badge::TrayMenuGlyph::Pause)),
-                    None::<&str>,
-                )?,
-                IconMenuItem::with_id(
-                    app,
-                    "tray_open_folder",
-                    "Open Cloud Folder",
-                    cloud_enabled,
-                    Some(tray_badge::tray_menu_icon(
-                        tray_badge::TrayMenuGlyph::Folder,
-                    )),
-                    None::<&str>,
-                )?,
-                IconMenuItem::with_id(
-                    app,
-                    "tray_check_update",
-                    "Check for Updates",
-                    true,
-                    Some(tray_badge::tray_menu_icon(
-                        tray_badge::TrayMenuGlyph::Update,
-                    )),
-                    None::<&str>,
-                )?,
-                IconMenuItem::with_id(
-                    app,
-                    "tray_show",
-                    "Show AeroFTP",
-                    true,
-                    Some(tray_badge::tray_menu_icon(tray_badge::TrayMenuGlyph::Show)),
-                    None::<&str>,
-                )?,
-                IconMenuItem::with_id(
-                    app,
-                    "tray_quit",
-                    "Quit",
-                    true,
-                    Some(tray_badge::tray_menu_icon(tray_badge::TrayMenuGlyph::Quit)),
-                    None::<&str>,
-                )?,
-            );
-            tray_badge::remember_tray_cloud_items(
-                tray_sync_now.clone(),
-                tray_pause.clone(),
-                tray_open_folder.clone(),
-            );
-
-            let tray_separator = PredefinedMenuItem::separator(app)?;
-            #[cfg(target_os = "linux")]
-            tray_badge::install_linux_tray_menu_icons();
-            let tray_menu = Menu::with_items(
-                app,
-                &[
-                    &tray_sync_now,
-                    &tray_pause,
-                    &tray_separator,
-                    &tray_open_folder,
-                    &tray_check_update,
-                    &PredefinedMenuItem::separator(app)?,
-                    &tray_show,
-                    &tray_quit,
-                ],
-            )?;
-
-            // Build tray icon using white monochrome icon (standard for system tray)
-            let tray_png = image::load_from_memory(include_bytes!(
-                "../../icons/AeroFTP_simbol_white_120x120.png"
-            ))
-            .expect("Failed to decode tray icon");
-            let tray_rgba = tray_png.to_rgba8();
-            let (w, h) = tray_rgba.dimensions();
-            let icon = tauri::image::Image::new_owned(tray_rgba.into_raw(), w, h);
-
-            let tray_builder = TrayIconBuilder::with_id("main")
-                .icon(icon)
-                .tooltip("AeroCloud - Idle")
-                .menu(&tray_menu)
-                .on_menu_event(|app, event| {
-                    // LT1 / tracker Known #7: tray menu activation on Linux can be
-                    // delivered from a GDBus/appindicator worker whose thread is
-                    // NOT Tauri's main_thread_id. Emit is thread-safe; window
-                    // show/unminimize/focus and exit_app must not assume main.
-                    // Window ops already go through send_user_message; exit_app
-                    // is pure logic + app.exit. Keep the match lean and avoid any
-                    // direct GTK/libappindicator mutation here.
-                    let id = event.id().as_ref();
-                    info!("Tray menu event: {}", id);
-                    match id {
-                        "tray_sync_now" => {
-                            let _ = app.emit("menu-event", "cloud_sync_now");
-                        }
-                        "tray_pause" => {
-                            let _ = app.emit("menu-event", "cloud_pause");
-                        }
-                        "tray_open_folder" => {
-                            let _ = app.emit("menu-event", "cloud_open_folder");
-                        }
-                        "tray_check_update" => {
-                            let _ = app.emit("menu-event", "check_update");
-                        }
-                        "tray_show" => {
-                            let app_main = app.clone();
-                            let _ = app.run_on_main_thread(move || {
-                                if let Some(window) = app_main.get_webview_window("main") {
-                                    // unminimize() is required when the window was
-                                    // sent to the taskbar via the minimize (-)
-                                    // button: show() alone only un-hides a hidden
-                                    // (close-to-tray) window, so a minimized window
-                                    // would stay minimized (#270 comment 17195020).
-                                    let _ = window.show();
-                                    let _ = window.unminimize();
-                                    let _ = window.set_focus();
-                                }
-                            });
-                        }
-                        "tray_quit" => {
-                            exit_app(app);
-                        }
-                        _ => {}
-                    }
-                })
-                .on_tray_icon_event(|tray, event| {
-                    // LT1 / tracker Known #7: same thread discipline as on_menu_event.
-                    // Click on tray icon shows the window.
-                    if let tauri::tray::TrayIconEvent::Click {
-                        button: MouseButton::Left,
-                        button_state: MouseButtonState::Up,
-                        ..
-                    } = event
-                    {
-                        let app_main = tray.app_handle().clone();
-                        let _ = tray.app_handle().run_on_main_thread(move || {
-                            if let Some(window) = app_main.get_webview_window("main") {
-                                // Mirror the tray "Show AeroFTP" menu: unminimize()
-                                // so a left-click also restores a window that was
-                                // minimized via the (-) button, not just one that
-                                // was hidden to tray (#270 comment 17195020).
-                                let _ = window.show();
-                                let _ = window.unminimize();
-                                let _ = window.set_focus();
-                            }
-                        });
-                    }
-                });
-
-            // libappindicator-sys panics (it `expect`s, it does not return a
-            // Result) when it cannot dlopen the appindicator library, so `?`
-            // never sees it. Minimal or immutable distros such as Fedora
-            // Silverblue ship without libappindicator, so probe the library
-            // first and run tray-less instead of crashing on launch (#362).
-            #[cfg(target_os = "linux")]
-            fn appindicator_available() -> bool {
-                use std::ffi::CString;
-                const CANDIDATES: [&str; 4] = [
-                    "libayatana-appindicator3.so.1",
-                    "libappindicator3.so.1",
-                    "libayatana-appindicator3.so",
-                    "libappindicator3.so",
-                ];
-                for name in CANDIDATES {
-                    if let Ok(c) = CString::new(name) {
-                        // SAFETY: dlopen with a valid NUL-terminated name; the
-                        // handle is released immediately on a successful probe.
-                        unsafe {
-                            let handle =
-                                libc::dlopen(c.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL);
-                            if !handle.is_null() {
-                                libc::dlclose(handle);
-                                return true;
-                            }
-                        }
-                    }
-                }
-                false
-            }
-            #[cfg(not(target_os = "linux"))]
-            fn appindicator_available() -> bool {
-                true
-            }
-
-            let tray_available = appindicator_available();
-            TRAY_AVAILABLE.store(tray_available, std::sync::atomic::Ordering::SeqCst);
-            if tray_available {
-                let _tray = tray_builder.build(app)?;
-                info!("System tray icon initialized");
-                let cloud = cloud_config::load_cloud_config();
-                let initial = tray_badge::TrayBadgeState::at_startup(cloud.enabled, cloud.paused);
-                if initial != tray_badge::TrayBadgeState::Default {
-                    tray_badge::update_tray_badge(app.handle(), initial);
-                }
-            } else {
-                log::warn!(
-                    "System tray unavailable: libappindicator / ayatana-appindicator3 \
-                     not found. Running without a tray icon (install \
-                     libayatana-appindicator3 to enable it). See \
-                     https://github.com/axpdev-lab/aeroftp/issues/362"
-                );
-            }
-
-            // Paths passed on the first launch. The window drains the queue
-            // when its boot is done and the app is unlocked, so no delay is
-            // guessed here.
-            open_request::deliver(
-                app.handle(),
-                open_request::from_argv(&std::env::args().collect::<Vec<_>>(), None),
-            );
-
-            Ok(())
+            // Everything else: the main window, splash, menus, tray, stores.
+            // An extract-only process runs the same boot later, on demand
+            // (see `ensure_app_booted`).
+            start_app(app.handle(), BootFrom::Launch)
         })
         .on_menu_event(|app, event| {
             let id = event.id().as_ref();
@@ -34585,6 +34328,9 @@ pub fn run() {
             parse_launch_url,
             file_associations::file_associations_set_default,
             file_associations::file_associations_open_settings,
+            // OS URL-scheme handler registration (native protocol handlers)
+            url_handlers::url_handlers_status,
+            url_handlers::url_handlers_apply,
             // Microsoft Store (MSIX) autostart via the manifest StartupTask
             store_startup_task::store_startup_task_state,
             store_startup_task::store_startup_task_enable,
@@ -34727,6 +34473,7 @@ pub fn run() {
             user_partitions::user_partitions_store_legacy_server_profiles,
             user_partitions::user_partitions_read_legacy_server_profiles,
             user_partitions::user_partitions_relocate_server_profile,
+            user_partitions::settle_saved_jianguoyun_dav_folder,
             user_partitions::user_partitions_add_user,
             user_partitions::user_partitions_copy_user,
             user_partitions::user_partitions_unlock_user,
@@ -35417,21 +35164,1078 @@ pub fn run() {
         .expect("error while building tauri application")
         .run(|_app, _event| {
             // macOS hands files to a running app as an open event, not argv:
-            // a Finder double-click or "Open With" lands here, cold or warm.
+            // a Finder double-click, "Open With" or a registered URL scheme
+            // lands here, cold or warm.
             #[cfg(target_os = "macos")]
             if let tauri::RunEvent::Opened { urls } = &_event {
-                let requests: Vec<_> = urls
-                    .iter()
-                    .filter_map(|url| url.to_file_path().ok())
-                    .filter_map(|path| open_request::classify(&path.to_string_lossy(), None))
-                    .collect();
-                if !requests.is_empty() {
-                    // A window hidden to the tray must come back to show it.
-                    open_request::raise_main_window(_app);
-                    open_request::deliver(_app, requests);
+                let requests: Vec<_> = urls.iter().filter_map(opened_url_request).collect();
+                route_opened_requests(_app, requests, ensure_app_booted);
+            }
+        });
+}
+
+/// The links and files the OS hands the running app (macOS `Opened`): a
+/// process with no main window boots it first (`ensure_booted`), a window
+/// hidden to the tray comes back, and the requests are queued for the main
+/// window, which confirms an untrusted link before anything connects.
+#[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
+fn route_opened_requests<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    requests: Vec<open_request::OpenRequest>,
+    ensure_booted: impl FnOnce(&tauri::AppHandle<R>) -> bool,
+) {
+    if requests.is_empty() {
+        return;
+    }
+    ensure_booted(app);
+    open_request::raise_main_window(app);
+    open_request::deliver(app, requests);
+}
+
+/// Where the full boot was asked from.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum BootFrom {
+    /// The normal start: the paths of the first launch are opened too.
+    Launch,
+    /// A link or a file that reached a process with no main window: an
+    /// extract-only one, or one whose main window was closed. The process's
+    /// own argv (the archive being extracted, the first launch's paths) is
+    /// not reopened.
+    OnDemand,
+}
+
+/// Where the app boot stands in this process. The process-wide services and
+/// the main window are tracked apart: the services start once, whatever
+/// happens to the window, and the window is built again when it is missing.
+struct AppBootState {
+    /// This process took the cold "Extract here" short-circuit: the boot it
+    /// skipped runs on demand. Set before the second-launch gate opens.
+    extract_only: std::sync::atomic::AtomicBool,
+    /// The process-wide services (config folder, stores, watchers) started.
+    services: std::sync::atomic::AtomicBool,
+    /// A boot completed: a main window missing since then was closed, and
+    /// the next open builds it again.
+    booted: std::sync::atomic::AtomicBool,
+    /// An on-demand boot is queued on the main thread and has not run yet.
+    queued: std::sync::atomic::AtomicBool,
+}
+
+impl AppBootState {
+    /// Nothing started yet.
+    const fn new() -> Self {
+        Self {
+            extract_only: std::sync::atomic::AtomicBool::new(false),
+            services: std::sync::atomic::AtomicBool::new(false),
+            booted: std::sync::atomic::AtomicBool::new(false),
+            queued: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+}
+
+/// This process's app boot.
+static APP_BOOT: AppBootState = AppBootState::new();
+
+/// The UI origin port the release builds serve the frontend on.
+const UI_PORT: u16 = 14321;
+
+/// The whole app boot: the process-wide services, then the windows (see
+/// [`run_app_boot`]). `setup` runs it on a normal start; a process with no
+/// main window runs it on the main thread when a link or a file reaches it
+/// (see [`ensure_app_booted`]).
+fn start_app(app: &tauri::AppHandle, from: BootFrom) -> Result<(), Box<dyn std::error::Error>> {
+    run_app_boot(
+        &APP_BOOT,
+        || init_process_services(app),
+        |rebuild| boot_app(app, from, rebuild),
+    )
+}
+
+/// One attempt at the app boot. `init_services` runs the first time only, so
+/// a failed attempt retried later, or a main window rebuilt after it was
+/// closed, never starts the process-wide services twice. `boot` builds what
+/// is missing; `rebuild` tells it that an earlier attempt completed, so only
+/// a closed main window is missing. The boot counts as completed only once
+/// `boot` succeeds.
+fn run_app_boot<E>(
+    state: &AppBootState,
+    init_services: impl FnOnce(),
+    boot: impl FnOnce(bool) -> Result<(), E>,
+) -> Result<(), E> {
+    use std::sync::atomic::Ordering;
+    if !state.services.swap(true, Ordering::SeqCst) {
+        init_services();
+    }
+    boot(state.booted.load(Ordering::SeqCst))?;
+    state.booted.store(true, Ordering::SeqCst);
+    Ok(())
+}
+
+/// The process-wide part of the app boot: config folder, stores, watchers
+/// and the background tasks that serve every window. Runs once per process.
+fn init_process_services(app: &tauri::AppHandle) {
+    // Ensure AppConfig directory exists with restricted permissions (0700).
+    // In portable mode this resolves to <exe-dir>/data/config; otherwise
+    // to the OS-native app config dir.
+    if let Ok(config_dir) = portable::app_config_dir(app) {
+        let _ = std::fs::create_dir_all(&config_dir);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&config_dir, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+
+    // Initialize Chat History SQLite database
+    match chat_history::init_db(app) {
+        Ok(conn) => {
+            if let Err(e) = chat_history::migrate_from_json(&conn, app) {
+                log::warn!("Chat history migration failed: {e}");
+            }
+            app.manage(chat_history::ChatHistoryDb(std::sync::Mutex::new(conn)));
+        }
+        Err(e) => {
+            log::error!("Chat history DB init failed: {e}");
+            // Fallback: in-memory DB so commands don't panic
+            let conn = rusqlite::Connection::open_in_memory().expect("in-memory SQLite");
+            let _ = chat_history::init_db_schema(&conn);
+            app.manage(chat_history::ChatHistoryDb(std::sync::Mutex::new(conn)));
+        }
+    }
+
+    // Initialize the additive multi-user partition DB. Migration needs
+    // an unlocked credential vault, so startup only creates/validates
+    // schema; commands run the idempotent legacy import when possible.
+    if let Err(e) = user_partitions::init_empty_db(app) {
+        log::error!("User partitions DB init failed: {e}");
+    }
+
+    // Initialize File Tags SQLite database
+    match file_tags::init_db(app) {
+        Ok(conn) => {
+            app.manage(file_tags::FileTagsDb(std::sync::Mutex::new(conn)));
+        }
+        Err(e) => {
+            log::error!("File tags DB init failed: {e}");
+            let conn = rusqlite::Connection::open_in_memory().expect("in-memory SQLite");
+            let _ = file_tags::init_db_schema(&conn);
+            app.manage(file_tags::FileTagsDb(std::sync::Mutex::new(conn)));
+        }
+    }
+
+    // Initialize Agent Memory SQLite database
+    match agent_memory_db::init_db(app) {
+        Ok(conn) => {
+            app.manage(agent_memory_db::AgentMemoryDb(std::sync::Mutex::new(conn)));
+        }
+        Err(e) => {
+            log::error!("Agent memory DB init failed: {e}");
+            let conn = rusqlite::Connection::open_in_memory().expect("in-memory SQLite");
+            let _ = agent_memory_db::init_db_schema(&conn);
+            app.manage(agent_memory_db::AgentMemoryDb(std::sync::Mutex::new(conn)));
+        }
+    }
+
+    // Initialize Speed Test History SQLite database
+    match speedtest::init_history_db(app) {
+        Ok(conn) => {
+            app.manage(speedtest::SpeedTestHistoryDb(std::sync::Mutex::new(conn)));
+        }
+        Err(e) => {
+            log::error!("Speed test history DB init failed: {e}");
+            let conn = rusqlite::Connection::open_in_memory().expect("in-memory SQLite");
+            let _ = speedtest::init_history_schema(&conn);
+            app.manage(speedtest::SpeedTestHistoryDb(std::sync::Mutex::new(conn)));
+        }
+    }
+
+    // Initialize Vault History SQLite database
+    {
+        let config_dir = portable::app_config_dir(app).unwrap_or_default();
+        let db_path = config_dir.join("vault_history.db");
+        match rusqlite::Connection::open(&db_path) {
+            Ok(conn) => {
+                if let Err(e) = vault_history::init_db(&conn) {
+                    log::error!("Vault history schema init failed: {e}");
+                }
+                // Restrict the unencrypted history DB to the owner (CLAUDE-AV-023).
+                vault_history::harden_db_file(&db_path);
+                app.manage(vault_history::VaultHistoryDb(std::sync::Mutex::new(conn)));
+            }
+            Err(e) => {
+                log::error!("Vault history DB open failed: {e}");
+                let conn = rusqlite::Connection::open_in_memory().expect("in-memory SQLite");
+                if let Err(e2) = vault_history::init_db(&conn) {
+                    log::error!("Vault history in-memory schema init failed: {e2}");
+                }
+                app.manage(vault_history::VaultHistoryDb(std::sync::Mutex::new(conn)));
+            }
+        }
+    }
+
+    // Start mount watcher: emits 'volumes-changed' events instead of 5s polling
+    filesystem::start_mount_watcher(app.clone());
+    // Portable MTP/WPD devices: debounced 'mtp-devices-changed' (Windows WPD
+    // wake; no-op elsewhere). Separate from lettered-volume LAST_DRIVE_MASK.
+    providers::mtp::start_mtp_device_watcher(app.clone());
+
+    // Proactive AeroVault overlay sweeper: polls every OVERLAY_SWEEPER_INTERVAL_SECS,
+    // evicts sessions past their idle timeout and emits `aerovault-overlay-expired`
+    // so the frontend can drop overlay state without waiting for the next user action.
+    {
+        let overlay_sessions = app.state::<AeroVaultOverlayState>().sessions_handle();
+        let app_handle = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(
+                OVERLAY_SWEEPER_INTERVAL_SECS,
+            ));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                ticker.tick().await;
+                let expired = {
+                    let mut sessions = overlay_sessions.lock().await;
+                    drain_expired_overlay_sessions(&mut sessions, Instant::now())
+                };
+                for (session_id, source) in expired {
+                    let _ = app_handle.emit(
+                        "aerovault-overlay-expired",
+                        serde_json::json!({
+                            "session_id": session_id,
+                            "source": source,
+                        }),
+                    );
                 }
             }
         });
+    }
+
+    // Local panel filesystem watcher state (one watcher slot, swapped on path change)
+    app.manage(local_panel_watcher::LocalPanelWatcherState::default());
+}
+
+/// Builds the main window, hidden until the startup or the rebuild shows it.
+fn build_main_window(
+    app: &tauri::AppHandle,
+) -> Result<tauri::WebviewWindow, Box<dyn std::error::Error>> {
+    // === Main window ===
+    // Built programmatically (not via tauri.conf.json) so the URL can
+    // be platform-specific and the window is created AFTER the UI
+    // server ownership check, with the final URL up-front and no
+    // post-creation navigation.
+    //
+    // On Linux production we load directly from the localhost server
+    // because WebKitGTK has historically had rendering issues with
+    // `tauri://` for Monaco, xterm.js and iframes; serving via HTTP
+    // avoids them entirely. Keeping `http://127.0.0.1:14321` as the
+    // webview origin also means upgrades from older AeroFTP releases
+    // preserve every localStorage/IndexedDB value (theme, local tabs,
+    // recent paths, etc.), which are origin-scoped in WebKit.
+    //
+    // Tauri is pinned to 2.11.0 in Cargo.toml, and the reason is not
+    // the one stated here before: 2.11.1 did not introduce a check
+    // that classifies `http://127.0.0.1:*` as remote. Comparing the
+    // two crate sources, the only edit to `is_local_url()` is inside
+    // the Windows/Android cfg, and neither version ever compares the
+    // host to 127.0.0.1. `is_local_url()` already returned false for
+    // this origin under 2.11.0, because `get_app_url()` yields
+    // `tauri://localhost` when `frontendDist` is a directory; what
+    // 2.11.1 changed is that the IPC gate now enforces that answer on
+    // app commands (`|| !is_local`). AeroFTP does not load
+    // remote/untrusted content, so the CVE vector does not apply to
+    // our surface. The full derivation, including why the obvious
+    // remedy erases the assets this very server exists to serve, is
+    // inline on the `tauri` pin in Cargo.toml.
+    //
+    // Window is hidden until the frontend signals `app_ready` so the
+    // splash can stay visible during initial load.
+    let main_url: WebviewUrl = {
+        #[cfg(dev)]
+        {
+            WebviewUrl::App("index.html".into())
+        }
+        #[cfg(all(not(dev), target_os = "linux"))]
+        {
+            WebviewUrl::External(
+                url::Url::parse(&format!("http://127.0.0.1:{}/index.html", UI_PORT))
+                    .expect("valid localhost URL"),
+            )
+        }
+        #[cfg(all(not(dev), not(target_os = "linux")))]
+        {
+            WebviewUrl::App("index.html".into())
+        }
+    };
+
+    // Note: `.transparent(false)` is the default and is gated behind
+    // the `macos-private-api` feature on macOS, so we omit the call
+    // to keep the build portable.
+    //
+    // Portable mode: route WebView2/WebKitGTK state to <exe-dir>/data/webview
+    // so two portable installations in different folders cannot share
+    // localStorage, IndexedDB or cookies through the identifier-scoped
+    // default. Installed builds (None branch) keep Tauri's default
+    // identifier-scoped folder for zero-migration parity.
+    // Clamp the initial inner size to the primary monitor so that on a
+    // 13.3" Retina default-scaled at 1280x800 the window does not open
+    // off-screen and the user is not forced to double-click the
+    // titlebar to fit. Falls back to the historical 1540x1050 if the
+    // monitor cannot be probed (very early startup, headless run).
+    // Margins reserve space for the menu bar / dock. Issue #241.
+    // Shared with the post-restore self-heal so a poisoned restored
+    // size falls back to the exact first-launch dimensions (#290).
+    let (initial_w, initial_h) = computed_initial_inner_size(app);
+
+    let main_builder = WebviewWindowBuilder::new(app, "main", main_url)
+        .title("AeroFTP")
+        .inner_size(initial_w, initial_h)
+        .min_inner_size(MAIN_MIN_INNER_W, MAIN_MIN_INNER_H)
+        .center()
+        .resizable(true)
+        .maximizable(true)
+        .minimizable(true)
+        .closable(true)
+        .visible(false);
+    // Windows WebView2 intercepts OS file drops unless the native
+    // handler is disabled, which breaks HTML5 DnD (CHANGELOG). On
+    // Linux/WebKitGTK the opposite is true: HTML5 DataTransfer from
+    // Nautilus advertises text/uri-list but getData/files stay empty,
+    // so Hash Forge / vault / local-panel need Tauri's GTK-level
+    // onDragDropEvent paths. Keep the native handler everywhere
+    // except Windows.
+    #[cfg(windows)]
+    let main_builder = main_builder.disable_drag_drop_handler();
+    #[cfg(not(windows))]
+    let main_builder = main_builder;
+    // Window chrome (issue #290, macOS Tahoe "no window after splash").
+    // A fully borderless window (decorations(false)) cannot become the
+    // key window on macOS and fails to present after the splash closes,
+    // leaving only a Dock icon and no visible window. On macOS we keep
+    // native decorations but switch to the Overlay title-bar style with
+    // a hidden title: the native traffic lights stay (key-able window,
+    // top-left) while the frontend still draws its own title bar over the
+    // content. Linux/Windows keep the borderless custom title bar, which
+    // presents reliably there. Overlay requires decorations: true, so the
+    // macOS branch deliberately does not call decorations(false).
+    #[cfg(target_os = "macos")]
+    let main_builder = main_builder
+        .title_bar_style(tauri::TitleBarStyle::Overlay)
+        .hidden_title(true);
+    #[cfg(not(target_os = "macos"))]
+    let main_builder = main_builder.decorations(false);
+    // Linux: the compositor rounds only the windows it decorates, so
+    // this borderless one had square corners, where Windows 11 rounds
+    // them itself. A transparent window lets the page cut its own
+    // (`html.rounded-window` in styles.css, set by WindowResizeEdges),
+    // but only on a composited screen and with WebKit rendering on the
+    // GPU, which the DMA-BUF renderer switch set above also turns off;
+    // see `linux_window_corners` for why each one matters.
+    // AEROFTP_SQUARE_CORNERS=1 keeps the window opaque: the way out
+    // for a driver that cannot draw a transparent window, where the
+    // app itself might show nothing to switch it off from.
+    #[cfg(target_os = "linux")]
+    let main_builder = match linux_window_corners::decide(
+        std::env::var_os("AEROFTP_SQUARE_CORNERS").is_some(),
+        gtk::gdk::Screen::default().is_some_and(|s| s.is_composited()),
+        linux_window_corners::gpu_compositing(
+            std::env::var_os("WEBKIT_DISABLE_COMPOSITING_MODE").as_deref(),
+            std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").as_deref(),
+        ),
+    ) {
+        linux_window_corners::Corners::Rounded => {
+            info!("Main window: rounded corners (transparent window)");
+            main_builder
+                .transparent(true)
+                .initialization_script("window.__AEROFTP_ROUNDED_CORNERS__ = true;")
+        }
+        linux_window_corners::Corners::Square(reason) => {
+            info!("Main window: square corners, {reason}");
+            main_builder
+        }
+    };
+    let main_builder = match portable::wait_for_startup_webview_data_dir()? {
+        Some(dir) => main_builder.data_directory(dir),
+        None => main_builder,
+    };
+    let main = main_builder.build()?;
+    // A crashed WebKitGTK web process otherwise leaves the window grey
+    // until the app is restarted from the tray.
+    #[cfg(target_os = "linux")]
+    webview_recovery::install(&main);
+    // A touchpad pinch magnified the whole window: hand it to the
+    // frontend instead (#1075).
+    #[cfg(target_os = "linux")]
+    webview_pinch::install(&main);
+    Ok(main)
+}
+
+/// The windows of the app boot after the cold-extract short-circuit: the
+/// main window when it is missing, then splash, menus and tray. A
+/// `rebuild` (an earlier boot completed, and its main window was closed
+/// since) builds the main window again and shows it at once, since the
+/// startup sequence that shows the first one does not run twice; the splash,
+/// menus and tray it left are kept. A retried boot after the startup
+/// finished shows the main window it builds the same way (see
+/// [`presents_built_main_window`]). The main window, the splash and the
+/// tray are not built again when an earlier failed attempt built them, so
+/// the boot can be retried.
+fn boot_app(
+    app: &tauri::AppHandle,
+    from: BootFrom,
+    rebuild: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(not(target_os = "linux"))]
+    use tauri::menu::IconMenuItem;
+    use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
+    use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder};
+    if app.get_webview_window("main").is_none() {
+        let main = build_main_window(app)?;
+        if presents_built_main_window(rebuild, STARTUP_FINISH_CLAIMED.load(Ordering::SeqCst)) {
+            // The open that rebuilt it raised a window that did not exist:
+            // that raise is answered here.
+            open_request::take_deferred_raise();
+            present_main_window(&main, true, "main window rebuilt");
+        }
+    }
+    if rebuild {
+        return Ok(());
+    }
+    let port = UI_PORT;
+
+    let accel = |id: &'static str| -> Option<&'static str> {
+        // The table is read on every platform (and pinned by its
+        // test); Linux then drops the accelerators, as the desktop's
+        // own shortcut system owns them.
+        let bound = initial_menu_accelerator(id);
+        #[cfg(target_os = "linux")]
+        {
+            let _ = bound;
+            None
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            bound
+        }
+    };
+
+    // Create menu items
+    let quit = MenuItem::with_id(app, "quit", "Quit AeroFTP", true, accel("quit"))?;
+    let about = MenuItem::with_id(app, "about", "About AeroFTP", true, None::<&str>)?;
+    let settings = MenuItem::with_id(app, "settings", "Settings...", true, accel("settings"))?;
+    let refresh = MenuItem::with_id(app, "refresh", "Refresh", true, accel("refresh"))?;
+    let shortcuts = MenuItem::with_id(
+        app,
+        "shortcuts",
+        "Keyboard Shortcuts",
+        true,
+        accel("shortcuts"),
+    )?;
+    let support = MenuItem::with_id(app, "support", "Support Development ❤️", true, None::<&str>)?;
+
+    // File menu
+    let file_menu = Submenu::with_id_and_items(
+        app,
+        "menu_file",
+        "File",
+        true,
+        &[
+            &MenuItem::with_id(app, "new_folder", "New Folder", true, accel("new_folder"))?,
+            &MenuItem::with_id(
+                app,
+                "connect_url",
+                "Connect to URL...",
+                true,
+                accel("connect_url"),
+            )?,
+            &PredefinedMenuItem::separator(app)?,
+            &settings,
+            &PredefinedMenuItem::separator(app)?,
+            &MenuItem::with_id(
+                app,
+                "toggle_debug_mode",
+                "Debug Mode",
+                true,
+                accel("toggle_debug_mode"),
+            )?,
+            &MenuItem::with_id(
+                app,
+                "show_dependencies",
+                "Dependencies...",
+                true,
+                None::<&str>,
+            )?,
+            &PredefinedMenuItem::separator(app)?,
+            &quit,
+        ],
+    )?;
+
+    // Edit menu
+    let edit_menu = Submenu::with_id_and_items(
+        app,
+        "menu_edit",
+        "Edit",
+        true,
+        &[
+            &PredefinedMenuItem::undo(app, None)?,
+            &PredefinedMenuItem::redo(app, None)?,
+            &PredefinedMenuItem::separator(app)?,
+            &PredefinedMenuItem::cut(app, None)?,
+            &PredefinedMenuItem::copy(app, None)?,
+            &PredefinedMenuItem::paste(app, None)?,
+            &PredefinedMenuItem::separator(app)?,
+            &PredefinedMenuItem::select_all(app, None)?,
+            &PredefinedMenuItem::separator(app)?,
+            &MenuItem::with_id(app, "rename", "Rename", true, accel("rename"))?,
+            &MenuItem::with_id(app, "delete", "Delete", true, accel("delete"))?,
+        ],
+    )?;
+
+    // View menu
+    let devtools_submenu = Submenu::with_id_and_items(
+        app,
+        "menu_devtools",
+        "DevTools",
+        true,
+        &[
+            &MenuItem::with_id(
+                app,
+                "toggle_devtools",
+                "Toggle DevTools",
+                true,
+                accel("toggle_devtools"),
+            )?,
+            &PredefinedMenuItem::separator(app)?,
+            &MenuItem::with_id(
+                app,
+                "toggle_editor",
+                "Toggle Editor",
+                true,
+                accel("toggle_editor"),
+            )?,
+            &MenuItem::with_id(
+                app,
+                "toggle_terminal",
+                "Toggle Terminal",
+                true,
+                accel("toggle_terminal"),
+            )?,
+            &MenuItem::with_id(
+                app,
+                "toggle_agent",
+                "Toggle Agent",
+                true,
+                accel("toggle_agent"),
+            )?,
+        ],
+    )?;
+
+    let view_menu = Submenu::with_id_and_items(
+        app,
+        "menu_view",
+        "View",
+        true,
+        &[
+            &MenuItem::with_id(
+                app,
+                "toggle_aerofile",
+                "AeroFile",
+                true,
+                accel("toggle_aerofile"),
+            )?,
+            &PredefinedMenuItem::separator(app)?,
+            &refresh,
+            &PredefinedMenuItem::separator(app)?,
+            &MenuItem::with_id(
+                app,
+                "toggle_theme",
+                "Toggle Theme",
+                true,
+                accel("toggle_theme"),
+            )?,
+            &PredefinedMenuItem::separator(app)?,
+            &devtools_submenu,
+        ],
+    )?;
+
+    // Help menu
+    let check_update =
+        MenuItem::with_id(app, "check_update", "Check for Updates", true, None::<&str>)?;
+
+    let help_menu = Submenu::with_id_and_items(
+        app,
+        "menu_help",
+        "Help",
+        true,
+        &[
+            &check_update,
+            &PredefinedMenuItem::separator(app)?,
+            &shortcuts,
+            &PredefinedMenuItem::separator(app)?,
+            &support,
+            &PredefinedMenuItem::separator(app)?,
+            &about,
+        ],
+    )?;
+
+    // === Splash Screen ===
+    // Create splash BEFORE setting the global app menu so it never inherits it.
+    // The main window was built earlier with `visible(false)` and stays
+    // hidden until the frontend signals readiness via the `app_ready`
+    // command. An OS autostart launch must not present the splash window,
+    // and a retried boot builds none after an earlier one or after the
+    // startup was finished (see `should_create_splash`).
+    let show_splash = should_create_splash(
+        is_autostart_launch(),
+        SPLASH_CREATED_AT.get().is_some(),
+        STARTUP_FINISH_CLAIMED.load(Ordering::SeqCst),
+    );
+    if show_splash {
+        let splash_url = {
+            // In dev the splash follows the configured `devUrl`, joined the
+            // way Tauri resolves `WebviewUrl::App` for the main window. A dev
+            // instance started with a `--config` devUrl override on another
+            // port otherwise loaded its splash from whatever Vite answered on
+            // 5173 (another session's), or a blank page if none did. The
+            // literal is only the fallback for a config without `devUrl`;
+            // `tests/portal-chooser/recon-session.sh` greps a binary for it
+            // to recognise a dev build, so it must stay in this branch.
+            #[cfg(dev)]
+            {
+                let dev_splash = app
+                    .config()
+                    .build
+                    .dev_url
+                    .as_ref()
+                    .and_then(|base| base.join("splash.html").ok())
+                    .unwrap_or_else(|| {
+                        url::Url::parse("http://127.0.0.1:5173/splash.html")
+                            .expect("valid localhost URL")
+                    });
+                WebviewUrl::External(dev_splash)
+            }
+            #[cfg(all(not(dev), target_os = "linux"))]
+            {
+                WebviewUrl::External(
+                    url::Url::parse(&format!("http://127.0.0.1:{}/splash.html", port)).unwrap(),
+                )
+            }
+            #[cfg(all(not(dev), not(target_os = "linux")))]
+            {
+                WebviewUrl::App("splash.html".into())
+            }
+        };
+
+        // Splash shares the same WebView data directory as main in portable
+        // mode so storage events emitted on first load don't fight a second
+        // identifier-scoped folder.
+        let splash_builder = WebviewWindowBuilder::new(app, "splashscreen", splash_url)
+            .title("AeroFTP")
+            .inner_size(420.0, 340.0)
+            .resizable(false)
+            .decorations(false)
+            // Inject the real app version (single source of truth: the crate
+            // version, bumped on every release) so the splash never drifts
+            // from the published version again (#367). Runs before the page's
+            // own scripts; splash.html reads it with a hardcoded fallback.
+            .initialization_script(concat!(
+                "window.__AEROFTP_VERSION__ = \"",
+                env!("CARGO_PKG_VERSION"),
+                "\";"
+            ))
+            .center();
+        let splash_builder = match portable::wait_for_startup_webview_data_dir()? {
+            Some(dir) => splash_builder.data_directory(dir),
+            None => splash_builder,
+        };
+        let _splash = splash_builder.build()?;
+
+        SPLASH_CREATED_AT.get_or_init(std::time::Instant::now);
+        info!("Splash screen created");
+    } else {
+        info!("Splash screen skipped (OS autostart launch, or a retried boot)");
+    }
+
+    // Build menu but do NOT set it globally yet: GTK applies global menus
+    // to ALL windows instantly, causing a menu flash on the splash screen.
+    // The menu will be set in app_ready() after the splash is closed.
+    // Connection > SITE Command, as rebuild_menu_on_main builds it:
+    // disabled until the frontend reports an active FTP/FTPS session.
+    let site_command =
+        MenuItem::with_id(app, "site_command", "SITE Command...", false, None::<&str>)?;
+    let connection_menu =
+        Submenu::with_id_and_items(app, "menu_connection", "Connection", true, &[&site_command])?;
+
+    let menu = Menu::with_items(
+        app,
+        &[
+            &file_menu,
+            &edit_menu,
+            &view_menu,
+            &connection_menu,
+            &help_menu,
+        ],
+    )?;
+    app.manage(std::sync::Mutex::new(Some(menu)));
+    // A boot retried after the startup already finished (an earlier attempt
+    // failed before this point, then app_ready ran with no menu to install)
+    // installs its menu itself: no finisher will run again. This boot runs on
+    // the main thread, as the finisher's install does, so the two never
+    // interleave: before the finisher ran, the finisher takes the menu.
+    if APP_READY_DONE.load(Ordering::SeqCst) {
+        install_deferred_app_menu(app);
+        if let Some(main_window) = app.get_webview_window("main") {
+            if !MAIN_MENU_BAR_VISIBLE.load(Ordering::SeqCst) {
+                let _ = main_window.remove_menu();
+            }
+        }
+    }
+
+    // Safety timeout: if the frontend does not signal app_ready within 10
+    // seconds, finish the startup anyway through the same sequence as
+    // app_ready (splash torn down first, then the menu, then the window).
+    // Skipped when app_ready already ran or is running. This watchdog is
+    // independent of splash creation. If the frontend is unavailable its
+    // minimized preference is also unavailable, so recovery deliberately
+    // shows the main window rather than leaving startup incomplete.
+    let app_handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+        if APP_READY_DONE.load(Ordering::SeqCst) {
+            return;
+        }
+        finish_startup(app_handle, false, "safety timeout").await;
+    });
+    // ============ System Tray Icon =====            // Create tray menu.
+    // Sync Now, Pause Sync and Open Cloud Folder are only meaningful
+    // when AeroCloud is configured. When it is not, the local folder is
+    // just the unrealised default (~/AeroCloud), so those three entries
+    // start disabled. A later enable or disable updates the live items
+    // on the GTK main thread, the same marshal as the tray badge.
+    let cloud_enabled = cloud_config::load_cloud_config().enabled;
+    #[cfg(target_os = "linux")]
+    let (tray_sync_now, tray_pause, tray_open_folder, tray_check_update, tray_show, tray_quit) = (
+        MenuItem::with_id(
+            app,
+            "tray_sync_now",
+            "Sync Now",
+            cloud_enabled,
+            None::<&str>,
+        )?,
+        MenuItem::with_id(app, "tray_pause", "Pause Sync", cloud_enabled, None::<&str>)?,
+        MenuItem::with_id(
+            app,
+            "tray_open_folder",
+            "Open Cloud Folder",
+            cloud_enabled,
+            None::<&str>,
+        )?,
+        MenuItem::with_id(
+            app,
+            "tray_check_update",
+            "Check for Updates",
+            true,
+            None::<&str>,
+        )?,
+        MenuItem::with_id(app, "tray_show", "Show AeroFTP", true, None::<&str>)?,
+        MenuItem::with_id(app, "tray_quit", "Quit", true, None::<&str>)?,
+    );
+    #[cfg(not(target_os = "linux"))]
+    let (tray_sync_now, tray_pause, tray_open_folder, tray_check_update, tray_show, tray_quit) = (
+        IconMenuItem::with_id(
+            app,
+            "tray_sync_now",
+            "Sync Now",
+            cloud_enabled,
+            Some(tray_badge::tray_menu_icon(tray_badge::TrayMenuGlyph::Sync)),
+            None::<&str>,
+        )?,
+        IconMenuItem::with_id(
+            app,
+            "tray_pause",
+            "Pause Sync",
+            cloud_enabled,
+            Some(tray_badge::tray_menu_icon(tray_badge::TrayMenuGlyph::Pause)),
+            None::<&str>,
+        )?,
+        IconMenuItem::with_id(
+            app,
+            "tray_open_folder",
+            "Open Cloud Folder",
+            cloud_enabled,
+            Some(tray_badge::tray_menu_icon(
+                tray_badge::TrayMenuGlyph::Folder,
+            )),
+            None::<&str>,
+        )?,
+        IconMenuItem::with_id(
+            app,
+            "tray_check_update",
+            "Check for Updates",
+            true,
+            Some(tray_badge::tray_menu_icon(
+                tray_badge::TrayMenuGlyph::Update,
+            )),
+            None::<&str>,
+        )?,
+        IconMenuItem::with_id(
+            app,
+            "tray_show",
+            "Show AeroFTP",
+            true,
+            Some(tray_badge::tray_menu_icon(tray_badge::TrayMenuGlyph::Show)),
+            None::<&str>,
+        )?,
+        IconMenuItem::with_id(
+            app,
+            "tray_quit",
+            "Quit",
+            true,
+            Some(tray_badge::tray_menu_icon(tray_badge::TrayMenuGlyph::Quit)),
+            None::<&str>,
+        )?,
+    );
+    tray_badge::remember_tray_cloud_items(
+        tray_sync_now.clone(),
+        tray_pause.clone(),
+        tray_open_folder.clone(),
+    );
+
+    let tray_separator = PredefinedMenuItem::separator(app)?;
+    #[cfg(target_os = "linux")]
+    tray_badge::install_linux_tray_menu_icons();
+    let tray_menu = Menu::with_items(
+        app,
+        &[
+            &tray_sync_now,
+            &tray_pause,
+            &tray_separator,
+            &tray_open_folder,
+            &tray_check_update,
+            &PredefinedMenuItem::separator(app)?,
+            &tray_show,
+            &tray_quit,
+        ],
+    )?;
+
+    // Build tray icon using white monochrome icon (standard for system tray)
+    let tray_png = image::load_from_memory(include_bytes!(
+        "../../icons/AeroFTP_simbol_white_120x120.png"
+    ))
+    .expect("Failed to decode tray icon");
+    let tray_rgba = tray_png.to_rgba8();
+    let (w, h) = tray_rgba.dimensions();
+    let icon = tauri::image::Image::new_owned(tray_rgba.into_raw(), w, h);
+
+    let tray_builder = TrayIconBuilder::with_id("main")
+        .icon(icon)
+        .tooltip("AeroCloud - Idle")
+        .menu(&tray_menu)
+        .on_menu_event(|app, event| {
+            // LT1 / tracker Known #7: tray menu activation on Linux can be
+            // delivered from a GDBus/appindicator worker whose thread is
+            // NOT Tauri's main_thread_id. Emit is thread-safe; window
+            // show/unminimize/focus and exit_app must not assume main.
+            // Window ops already go through send_user_message; exit_app
+            // is pure logic + app.exit. Keep the match lean and avoid any
+            // direct GTK/libappindicator mutation here.
+            let id = event.id().as_ref();
+            info!("Tray menu event: {}", id);
+            match id {
+                "tray_sync_now" => {
+                    let _ = app.emit("menu-event", "cloud_sync_now");
+                }
+                "tray_pause" => {
+                    let _ = app.emit("menu-event", "cloud_pause");
+                }
+                "tray_open_folder" => {
+                    let _ = app.emit("menu-event", "cloud_open_folder");
+                }
+                "tray_check_update" => {
+                    let _ = app.emit("menu-event", "check_update");
+                }
+                "tray_show" => {
+                    let app_main = app.clone();
+                    let _ = app.run_on_main_thread(move || {
+                        if let Some(window) = app_main.get_webview_window("main") {
+                            // unminimize() is required when the window was
+                            // sent to the taskbar via the minimize (-)
+                            // button: show() alone only un-hides a hidden
+                            // (close-to-tray) window, so a minimized window
+                            // would stay minimized (#270 comment 17195020).
+                            let _ = window.show();
+                            let _ = window.unminimize();
+                            let _ = window.set_focus();
+                        }
+                    });
+                }
+                "tray_quit" => {
+                    exit_app(app);
+                }
+                _ => {}
+            }
+        })
+        .on_tray_icon_event(|tray, event| {
+            // LT1 / tracker Known #7: same thread discipline as on_menu_event.
+            // Click on tray icon shows the window.
+            if let tauri::tray::TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                let app_main = tray.app_handle().clone();
+                let _ = tray.app_handle().run_on_main_thread(move || {
+                    if let Some(window) = app_main.get_webview_window("main") {
+                        // Mirror the tray "Show AeroFTP" menu: unminimize()
+                        // so a left-click also restores a window that was
+                        // minimized via the (-) button, not just one that
+                        // was hidden to tray (#270 comment 17195020).
+                        let _ = window.show();
+                        let _ = window.unminimize();
+                        let _ = window.set_focus();
+                    }
+                });
+            }
+        });
+
+    // libappindicator-sys panics (it `expect`s, it does not return a
+    // Result) when it cannot dlopen the appindicator library, so `?`
+    // never sees it. Minimal or immutable distros such as Fedora
+    // Silverblue ship without libappindicator, so probe the library
+    // first and run tray-less instead of crashing on launch (#362).
+    #[cfg(target_os = "linux")]
+    fn appindicator_available() -> bool {
+        use std::ffi::CString;
+        const CANDIDATES: [&str; 4] = [
+            "libayatana-appindicator3.so.1",
+            "libappindicator3.so.1",
+            "libayatana-appindicator3.so",
+            "libappindicator3.so",
+        ];
+        for name in CANDIDATES {
+            if let Ok(c) = CString::new(name) {
+                // SAFETY: dlopen with a valid NUL-terminated name; the
+                // handle is released immediately on a successful probe.
+                unsafe {
+                    let handle = libc::dlopen(c.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL);
+                    if !handle.is_null() {
+                        libc::dlclose(handle);
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+    #[cfg(not(target_os = "linux"))]
+    fn appindicator_available() -> bool {
+        true
+    }
+
+    let tray_available = appindicator_available();
+    TRAY_AVAILABLE.store(tray_available, std::sync::atomic::Ordering::SeqCst);
+    if tray_available && app.tray_by_id("main").is_none() {
+        let _tray = tray_builder.build(app)?;
+        info!("System tray icon initialized");
+        let cloud = cloud_config::load_cloud_config();
+        let initial = tray_badge::TrayBadgeState::at_startup(cloud.enabled, cloud.paused);
+        if initial != tray_badge::TrayBadgeState::Default {
+            tray_badge::update_tray_badge(app, initial);
+        }
+    } else {
+        log::warn!(
+            "System tray unavailable: libappindicator / ayatana-appindicator3 \
+                     not found. Running without a tray icon (install \
+                     libayatana-appindicator3 to enable it). See \
+                     https://github.com/axpdev-lab/aeroftp/issues/362"
+        );
+    }
+
+    // Paths passed on the first launch. The window drains the queue
+    // when its boot is done and the app is unlocked, so no delay is
+    // guessed here.
+    if from == BootFrom::Launch {
+        // Paths passed on the first launch. The window drains the queue
+        // when its boot is done and the app is unlocked, so no delay is
+        // guessed here.
+        open_request::deliver(
+            app,
+            open_request::from_argv(&std::env::args().collect::<Vec<_>>(), None),
+        );
+    }
+    let _ = port;
+    Ok(())
+}
+
+/// Before a link or a file is delivered: a process with no main window (an
+/// extract-only one, or one whose main window was closed) has nothing to
+/// confirm or open it, so it runs the app boot on the main thread. The
+/// request waits in the queue meanwhile, and the main window drains it at
+/// the end of its own boot. Returns whether a boot was queued.
+fn ensure_app_booted(app: &tauri::AppHandle) -> bool {
+    schedule_app_boot(app, &APP_BOOT, |handle: tauri::AppHandle| {
+        if let Err(error) = start_app(&handle, BootFrom::OnDemand) {
+            log::error!("AeroFTP could not start its main window: {error}");
+        }
+    })
+}
+
+/// A task queued on the main thread.
+type MainThreadTask = Box<dyn FnOnce() + Send>;
+
+/// What the on-demand boot reads and drives: whether the main window exists,
+/// and the main thread the boot runs on. The app handle in production; the
+/// tests also use a host whose main window can be closed and whose main
+/// thread can refuse a task, which a mock app cannot do.
+trait BootHost: Clone + Send + 'static {
+    /// Whether the main window exists.
+    fn has_main_window(&self) -> bool;
+    /// Queue `task` on the main thread.
+    fn run_on_main(&self, task: MainThreadTask) -> tauri::Result<()>;
+}
+
+impl<R: tauri::Runtime> BootHost for tauri::AppHandle<R> {
+    fn has_main_window(&self) -> bool {
+        self.get_webview_window("main").is_some()
+    }
+    fn run_on_main(&self, task: MainThreadTask) -> tauri::Result<()> {
+        self.run_on_main_thread(task)
+    }
+}
+
+/// The decision and the scheduling of [`ensure_app_booted`], with the state
+/// and the boot passed in so a test drives them. A boot is queued while an
+/// extract-only process has not completed one (a failed attempt is tried
+/// again), and once a boot completed, whenever its main window was closed
+/// since. A full launch before its own boot, a booted process whose main
+/// window exists, or one whose boot is already queued, delivers as it is.
+/// Returns whether a boot was queued: a refused dispatch is reported as not
+/// queued, and leaves the next open free to try again.
+fn schedule_app_boot<H: BootHost>(
+    host: &H,
+    state: &'static AppBootState,
+    boot: impl FnOnce(H) + Send + 'static,
+) -> bool {
+    use std::sync::atomic::Ordering;
+    let wanted = if state.booted.load(Ordering::SeqCst) {
+        !host.has_main_window()
+    } else {
+        state.extract_only.load(Ordering::SeqCst)
+    };
+    if !wanted || state.queued.swap(true, Ordering::SeqCst) {
+        return false;
+    }
+    let handle = host.clone();
+    let task = Box::new(move || {
+        boot(handle);
+        state.queued.store(false, Ordering::SeqCst);
+    });
+    match host.run_on_main(task) {
+        Ok(()) => true,
+        Err(error) => {
+            state.queued.store(false, Ordering::SeqCst);
+            log::error!("AeroFTP could not schedule its main window: {error}");
+            false
+        }
+    }
 }
 
 /// The GUI's log file target. It is an explicit folder rather than the
@@ -41123,18 +41927,589 @@ mod start_refusal_tests {
 
     /// Records what a second launch opened.
     #[derive(Default)]
-    struct Opened(Vec<String>);
+    struct Opened {
+        steps: Vec<String>,
+        delivered: Vec<open_request::OpenRequest>,
+    }
 
     impl SecondLaunch for Opened {
         fn open_extract(&mut self, mode: &str, _path: &str) {
-            self.0.push(format!("extract:{mode}"));
+            self.steps.push(format!("extract:{mode}"));
+        }
+        fn ensure_app(&mut self) {
+            self.steps.push("ensure".to_string());
         }
         fn raise_main(&mut self) {
-            self.0.push("raise".to_string());
+            self.steps.push("raise".to_string());
         }
-        fn deliver(&mut self, argv: &[String], _cwd: &str) {
-            self.0.push(format!("deliver:{}", argv.len()));
+        fn deliver(&mut self, requests: Vec<open_request::OpenRequest>) {
+            self.steps.push(format!("deliver:{}", requests.len()));
+            self.delivered.extend(requests);
         }
+    }
+
+    /// Restores the data root a test replaced.
+    struct RestoreRoot(Option<std::path::PathBuf>);
+
+    impl Drop for RestoreRoot {
+        fn drop(&mut self) {
+            let _ = crate::portable::set_test_data_root(self.0.take());
+        }
+    }
+
+    /// An empty data root: every catalog scheme is enabled, whatever the
+    /// developer's own settings say. The caller holds `test_env::lock()`.
+    fn empty_data_root() -> (tempfile::TempDir, RestoreRoot) {
+        let root = tempfile::tempdir().unwrap();
+        let previous = crate::portable::set_test_data_root(Some(root.path().to_path_buf()));
+        (root, RestoreRoot(previous))
+    }
+
+    /// Empties both open-request queues and the deferred raise, which are
+    /// process-wide. The caller holds `test_env::lock()` until its last
+    /// assertion.
+    fn drain_open_state() {
+        let _ = tauri::async_runtime::block_on(open_request::take_open_requests());
+        let _ = open_request::take_deferred_raise();
+    }
+
+    /// A fresh boot state for one test (the scheduled task needs it for the
+    /// life of the process).
+    fn fresh_boot_state() -> &'static AppBootState {
+        Box::leak(Box::new(AppBootState::new()))
+    }
+
+    /// A host whose main window is a flag the test opens and closes (a mock
+    /// app never forgets a closed window), and whose main thread runs a task
+    /// at once, holds it for later, or refuses it.
+    #[derive(Clone, Default)]
+    struct TestHost {
+        main: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        refuse: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        hold: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        held: std::sync::Arc<std::sync::Mutex<Vec<MainThreadTask>>>,
+    }
+
+    impl BootHost for TestHost {
+        fn has_main_window(&self) -> bool {
+            self.main.load(std::sync::atomic::Ordering::SeqCst)
+        }
+        fn run_on_main(&self, task: MainThreadTask) -> tauri::Result<()> {
+            use std::sync::atomic::Ordering;
+            if self.refuse.load(Ordering::SeqCst) {
+                return Err(tauri::Error::FailedToReceiveMessage);
+            }
+            if self.hold.load(Ordering::SeqCst) {
+                self.held.lock().unwrap().push(task);
+            } else {
+                task();
+            }
+            Ok(())
+        }
+    }
+
+    /// The app boot on a [`TestHost`], through the real [`run_app_boot`]:
+    /// counts the process-wide services and the attempts, fails while
+    /// `failing` is set, and otherwise opens the host's main window. Records
+    /// the `rebuild` flag of every attempt.
+    #[derive(Clone, Default)]
+    struct TestBoot {
+        services: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        failing: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        attempts: std::sync::Arc<std::sync::Mutex<Vec<bool>>>,
+    }
+
+    impl TestBoot {
+        fn run(&self, state: &'static AppBootState) -> impl FnOnce(TestHost) + Send + 'static {
+            let this = self.clone();
+            move |host: TestHost| {
+                use std::sync::atomic::Ordering;
+                let _ = run_app_boot(
+                    state,
+                    || {
+                        this.services.fetch_add(1, Ordering::SeqCst);
+                    },
+                    |rebuild| {
+                        this.attempts.lock().unwrap().push(rebuild);
+                        if this.failing.load(Ordering::SeqCst) {
+                            return Err("the main window could not be built");
+                        }
+                        host.main.store(true, Ordering::SeqCst);
+                        Ok(())
+                    },
+                );
+            }
+        }
+        fn services(&self) -> usize {
+            self.services.load(std::sync::atomic::Ordering::SeqCst)
+        }
+        fn attempts(&self) -> Vec<bool> {
+            self.attempts.lock().unwrap().clone()
+        }
+    }
+
+    // An extract-only process (cold "Extract here") boots the app once when
+    // a link or a file reaches it, then the request is queued for the main
+    // window that boot creates; the extraction window stays open.
+    #[test]
+    fn a_link_to_an_extract_only_process_boots_the_app_and_is_queued() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        let _guard = crate::test_env::lock();
+        let (_root, _restore) = empty_data_root();
+        drain_open_state();
+        let app = tauri::test::mock_app();
+        let handle = app.handle().clone();
+        let state = fresh_boot_state();
+        let boots = Arc::new(AtomicUsize::new(0));
+        let boot = |boots: &Arc<AtomicUsize>| {
+            let boots = boots.clone();
+            move |app: tauri::AppHandle<tauri::test::MockRuntime>| {
+                boots.fetch_add(1, Ordering::SeqCst);
+                tauri::WebviewWindowBuilder::new(&app, "main", tauri::WebviewUrl::default())
+                    .build()
+                    .unwrap();
+                state.booted.store(true, Ordering::SeqCst);
+            }
+        };
+        // A full launch: nothing to boot here, requests just queue for the
+        // main window its own boot creates.
+        assert!(!schedule_app_boot(&handle, state, boot(&boots)));
+        assert_eq!(boots.load(Ordering::SeqCst), 0);
+        // An "Extract here" launch, before its extract window is built (the
+        // build waits for the main thread): a link held during the origin
+        // check already boots the app.
+        state.extract_only.store(true, Ordering::SeqCst);
+        assert!(schedule_app_boot(&handle, state, boot(&boots)));
+        assert_eq!(boots.load(Ordering::SeqCst), 1, "the boot ran");
+        let _extract =
+            tauri::WebviewWindowBuilder::new(&app, "extract", tauri::WebviewUrl::default())
+                .build()
+                .unwrap();
+        // With the extract window open too: once, never twice.
+        assert!(!schedule_app_boot(&handle, state, boot(&boots)));
+        assert_eq!(boots.load(Ordering::SeqCst), 1, "the boot ran once");
+        // The link reaches the queue the main window drains into the
+        // confirmation dialog, as an untrusted url-handler request.
+        let link = open_request::external_url("sftp://bob@h.example/x/").expect("enabled scheme");
+        open_request::deliver(&handle, vec![link]);
+        let queued = tauri::async_runtime::block_on(open_request::take_open_requests());
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].origin, open_request::LaunchOrigin::UrlHandler);
+        assert!(
+            app.get_webview_window("extract").is_some(),
+            "the extraction keeps its window"
+        );
+    }
+
+    #[test]
+    fn a_link_opened_while_an_extraction_runs_boots_the_main_window_that_confirms_it() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tauri::Listener;
+        let _guard = crate::test_env::lock();
+        let (_root, _restore) = empty_data_root();
+        drain_open_state();
+        let app = tauri::test::mock_app();
+        let handle = app.handle().clone();
+        // An "Extract here" launch whose extract window is already open, and
+        // whose boot has not run yet.
+        let state = fresh_boot_state();
+        state.extract_only.store(true, Ordering::SeqCst);
+        let _extract =
+            tauri::WebviewWindowBuilder::new(&app, "extract", tauri::WebviewUrl::default())
+                .build()
+                .unwrap();
+        let notified = Arc::new(AtomicUsize::new(0));
+        let seen = notified.clone();
+        handle.listen_any(open_request::OPEN_REQUEST_EVENT, move |_| {
+            seen.fetch_add(1, Ordering::SeqCst);
+        });
+        // The boot creates the main window, the consumer of the queue.
+        let boots = Arc::new(AtomicUsize::new(0));
+        let ran = boots.clone();
+        let boot = move |app: tauri::AppHandle<tauri::test::MockRuntime>| {
+            ran.fetch_add(1, Ordering::SeqCst);
+            tauri::WebviewWindowBuilder::new(&app, "main", tauri::WebviewUrl::default())
+                .build()
+                .unwrap();
+            state.booted.store(true, Ordering::SeqCst);
+        };
+        // The macOS path: an `Opened` URL, through the shared routing.
+        let url = url::Url::parse("sftp://bob@h.example/x/").unwrap();
+        let requests: Vec<_> = opened_url_request(&url).into_iter().collect();
+        assert_eq!(requests.len(), 1);
+        route_opened_requests(&handle, requests, |app| schedule_app_boot(app, state, boot));
+        assert_eq!(boots.load(Ordering::SeqCst), 1, "the boot ran once");
+        assert!(
+            app.get_webview_window("main").is_some(),
+            "the consumer exists"
+        );
+        assert!(
+            app.get_webview_window("extract").is_some(),
+            "the extraction keeps its window"
+        );
+        assert_eq!(
+            notified.load(Ordering::SeqCst),
+            1,
+            "the main window was told"
+        );
+        // What the main window drains is one untrusted link: the frontend
+        // shows the confirmation for this origin before any connect.
+        let queued = tauri::async_runtime::block_on(open_request::take_open_requests());
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].origin, open_request::LaunchOrigin::UrlHandler);
+        assert_eq!(queued[0].protocol.as_deref(), Some("sftp"));
+        // A second link boots nothing more and is queued the same way.
+        let again: Vec<_> = opened_url_request(&url).into_iter().collect();
+        route_opened_requests(&handle, again, |app| {
+            schedule_app_boot(app, state, |_| panic!("booted twice"))
+        });
+        assert_eq!(
+            tauri::async_runtime::block_on(open_request::take_open_requests()).len(),
+            1
+        );
+        assert!(!open_request::take_deferred_raise(), "the window was there");
+    }
+
+    // A refused dispatch is reported as no boot queued, and does not leave
+    // the boot marked as queued: the next open tries again. While a boot is
+    // queued and has not run, a second open queues no second one.
+    #[test]
+    fn a_refused_boot_dispatch_is_reported_and_the_next_open_tries_again() {
+        let state = fresh_boot_state();
+        state
+            .extract_only
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let host = TestHost::default();
+        let boot = TestBoot::default();
+        host.refuse.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(!schedule_app_boot(&host, state, boot.run(state)));
+        assert!(boot.attempts().is_empty(), "nothing ran");
+        assert!(!state.queued.load(std::sync::atomic::Ordering::SeqCst));
+        // The main thread takes tasks again, slowly: the open queues the
+        // boot, and a second open meanwhile queues nothing more.
+        host.refuse
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        host.hold.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(schedule_app_boot(&host, state, boot.run(state)));
+        assert!(!schedule_app_boot(&host, state, boot.run(state)));
+        let held: Vec<_> = std::mem::take(&mut *host.held.lock().unwrap());
+        assert_eq!(held.len(), 1, "one boot queued");
+        for task in held {
+            task();
+        }
+        assert_eq!(boot.attempts(), [false]);
+        assert_eq!(boot.services(), 1);
+        assert!(host.has_main_window());
+        assert!(!state.queued.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(state.booted.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    // A boot that fails leaves the promotion open: the next open boots again,
+    // and the process-wide services the failed attempt started are not
+    // started twice.
+    #[test]
+    fn a_failed_boot_is_retried_without_restarting_the_process_services() {
+        use std::sync::atomic::Ordering;
+        let state = fresh_boot_state();
+        state.extract_only.store(true, Ordering::SeqCst);
+        let host = TestHost::default();
+        let boot = TestBoot::default();
+        boot.failing.store(true, Ordering::SeqCst);
+        assert!(schedule_app_boot(&host, state, boot.run(state)));
+        assert_eq!(boot.attempts(), [false]);
+        assert_eq!(boot.services(), 1);
+        assert!(!host.has_main_window());
+        assert!(!state.booted.load(Ordering::SeqCst), "not completed");
+        // The next open retries, and this attempt succeeds.
+        boot.failing.store(false, Ordering::SeqCst);
+        assert!(schedule_app_boot(&host, state, boot.run(state)));
+        assert_eq!(boot.attempts(), [false, false], "a first boot again");
+        assert_eq!(boot.services(), 1, "the services started once");
+        assert!(host.has_main_window());
+        assert!(state.booted.load(Ordering::SeqCst));
+        // Booted, with its main window: nothing more to do.
+        assert!(!schedule_app_boot(&host, state, boot.run(state)));
+        assert_eq!(boot.attempts().len(), 2);
+    }
+
+    // A boot that fails on its splash, after the main window was built: that
+    // window still loads and its `app_ready` claims the startup finisher.
+    // The retry the next link schedules completes the boot without a
+    // splash, since nothing would ever close one built then. The fixture
+    // follows `boot_app`: the main window first, then the splash decision
+    // through the same `should_create_splash`.
+    #[test]
+    fn a_boot_retried_after_app_ready_builds_no_splash_nobody_closes() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+        let state = fresh_boot_state();
+        state.extract_only.store(true, Ordering::SeqCst);
+        let host = TestHost::default();
+        let splash_fails = Arc::new(AtomicBool::new(true));
+        let splashes = Arc::new(AtomicUsize::new(0));
+        let finish_claimed = Arc::new(AtomicBool::new(false));
+        let boot = |host: &TestHost| {
+            let (splash_fails, splashes, finish_claimed) = (
+                splash_fails.clone(),
+                splashes.clone(),
+                finish_claimed.clone(),
+            );
+            let host = host.clone();
+            move |_: TestHost| {
+                let _ = run_app_boot(
+                    state,
+                    || {},
+                    |rebuild| {
+                        host.main.store(true, Ordering::SeqCst);
+                        if rebuild {
+                            return Ok(());
+                        }
+                        if should_create_splash(
+                            false,
+                            splashes.load(Ordering::SeqCst) > 0,
+                            finish_claimed.load(Ordering::SeqCst),
+                        ) {
+                            if splash_fails.load(Ordering::SeqCst) {
+                                return Err("the splash could not be built");
+                            }
+                            splashes.fetch_add(1, Ordering::SeqCst);
+                        }
+                        Ok(())
+                    },
+                );
+            }
+        };
+        // The first attempt builds the main window, then fails on the splash.
+        assert!(schedule_app_boot(&host, state, boot(&host)));
+        assert!(host.has_main_window(), "the failure came after the window");
+        assert!(!state.booted.load(Ordering::SeqCst), "not completed");
+        assert_eq!(splashes.load(Ordering::SeqCst), 0);
+        // The surviving main window runs `app_ready`, which claims the
+        // finisher (`finish_startup`).
+        finish_claimed.store(true, Ordering::SeqCst);
+        // The next link retries, and the splash would build now: the retry
+        // completes the boot and builds none.
+        splash_fails.store(false, Ordering::SeqCst);
+        assert!(schedule_app_boot(&host, state, boot(&host)));
+        assert!(state.booted.load(Ordering::SeqCst), "the retry completed");
+        assert_eq!(
+            splashes.load(Ordering::SeqCst),
+            0,
+            "no splash after the startup finished"
+        );
+        // The first start still builds its splash.
+        assert!(should_create_splash(false, false, false));
+    }
+
+    // A first boot that fails after its main window was built leaves the
+    // boot not completed, so the next one is a first boot again, not a
+    // rebuild. Its page runs `app_ready`, which claims the finisher and
+    // shows that window; the user closes it. A later link queues the retry,
+    // which builds a new main window: nothing else will ever show it, so the
+    // retry shows it at once and answers the link's raise, as a rebuild does.
+    // The fixture follows `boot_app`: the main window and its presentation
+    // through the same `presents_built_main_window`, then the splash.
+    #[test]
+    fn a_main_window_built_by_a_retry_after_app_ready_is_shown() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+        let _guard = crate::test_env::lock();
+        let (_root, _restore) = empty_data_root();
+        drain_open_state();
+        let app = tauri::test::mock_app();
+        let handle = app.handle().clone();
+        let state = fresh_boot_state();
+        state.extract_only.store(true, Ordering::SeqCst);
+        let host = TestHost::default();
+        let splash_fails = Arc::new(AtomicBool::new(true));
+        let finish_claimed = Arc::new(AtomicBool::new(false));
+        // Each attempt's `rebuild` flag, and for each window shown at once
+        // whether a raise was waiting for it.
+        let attempts = Arc::new(Mutex::new(Vec::new()));
+        let presented = Arc::new(Mutex::new(Vec::new()));
+        let boot = |host: &TestHost| {
+            let (host, splash_fails, finish_claimed, attempts, presented) = (
+                host.clone(),
+                splash_fails.clone(),
+                finish_claimed.clone(),
+                attempts.clone(),
+                presented.clone(),
+            );
+            move |_: TestHost| {
+                let _ = run_app_boot(
+                    state,
+                    || {},
+                    |rebuild| {
+                        attempts.lock().unwrap().push(rebuild);
+                        if !host.main.swap(true, Ordering::SeqCst)
+                            && presents_built_main_window(
+                                rebuild,
+                                finish_claimed.load(Ordering::SeqCst),
+                            )
+                        {
+                            presented
+                                .lock()
+                                .unwrap()
+                                .push(open_request::take_deferred_raise());
+                        }
+                        if rebuild {
+                            return Ok(());
+                        }
+                        if should_create_splash(false, false, finish_claimed.load(Ordering::SeqCst))
+                            && splash_fails.load(Ordering::SeqCst)
+                        {
+                            return Err("the splash could not be built");
+                        }
+                        Ok(())
+                    },
+                );
+            }
+        };
+        // The first attempt builds the main window hidden (the finisher
+        // shows it), then fails on the splash.
+        assert!(schedule_app_boot(&host, state, boot(&host)));
+        assert!(host.has_main_window());
+        assert!(
+            presented.lock().unwrap().is_empty(),
+            "the finisher shows it"
+        );
+        assert!(!state.booted.load(Ordering::SeqCst), "not completed");
+        // Its page runs `app_ready`, which claims the finisher; the user
+        // closes the window, and the extraction keeps the process alive.
+        finish_claimed.store(true, Ordering::SeqCst);
+        splash_fails.store(false, Ordering::SeqCst);
+        host.main.store(false, Ordering::SeqCst);
+        // A link: the boot is queued on the main thread, the raise finds no
+        // window and waits, and the link waits in the queue.
+        host.hold.store(true, Ordering::SeqCst);
+        let url = url::Url::parse("sftp://bob@h.example/x/").unwrap();
+        let requests: Vec<_> = opened_url_request(&url).into_iter().collect();
+        route_opened_requests(&handle, requests, |_| {
+            schedule_app_boot(&host, state, boot(&host))
+        });
+        let held: Vec<_> = std::mem::take(&mut *host.held.lock().unwrap());
+        assert_eq!(held.len(), 1, "the retry is queued");
+        for task in held {
+            task();
+        }
+        // The retry is a first boot, not a rebuild, and it completes.
+        assert_eq!(*attempts.lock().unwrap(), [false, false]);
+        assert!(state.booted.load(Ordering::SeqCst));
+        assert!(host.has_main_window());
+        // Its new main window is shown at once, and the raise the link left
+        // is answered by it, so nothing is left waiting.
+        assert_eq!(*presented.lock().unwrap(), [true], "shown, with the raise");
+        assert!(!open_request::take_deferred_raise());
+        let queued = tauri::async_runtime::block_on(open_request::take_open_requests());
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].origin, open_request::LaunchOrigin::UrlHandler);
+    }
+
+    // After the promotion, closing the main window leaves the extraction
+    // running; the next open builds the main window again, as a rebuild,
+    // without starting the process-wide services again or touching the
+    // extraction window. A full launch whose main window was closed (an
+    // extraction opened by a second launch keeps the process alive) is
+    // rebuilt the same way.
+    #[test]
+    fn a_closed_main_window_is_rebuilt_without_restarting_the_process_services() {
+        use std::sync::atomic::Ordering;
+        let _guard = crate::test_env::lock();
+        let (_root, _restore) = empty_data_root();
+        drain_open_state();
+        let app = tauri::test::mock_app();
+        let handle = app.handle().clone();
+        let _extract =
+            tauri::WebviewWindowBuilder::new(&app, "extract", tauri::WebviewUrl::default())
+                .build()
+                .unwrap();
+        let state = fresh_boot_state();
+        state.extract_only.store(true, Ordering::SeqCst);
+        let host = TestHost::default();
+        let boot = TestBoot::default();
+        // The promotion: a link boots the app for its confirmation.
+        assert!(schedule_app_boot(&host, state, boot.run(state)));
+        assert!(host.has_main_window());
+        assert_eq!(boot.services(), 1);
+        // The user closes the main window; the extraction goes on.
+        host.main.store(false, Ordering::SeqCst);
+        assert!(app.get_webview_window("extract").is_some());
+        // A second link: the main window comes back for its confirmation.
+        assert!(schedule_app_boot(&host, state, boot.run(state)));
+        assert_eq!(boot.attempts(), [false, true], "the second is a rebuild");
+        assert_eq!(boot.services(), 1, "the services started once");
+        assert!(host.has_main_window(), "the main window is back");
+        assert!(
+            app.get_webview_window("extract").is_some(),
+            "the extraction keeps its window"
+        );
+        let link = open_request::external_url("sftp://bob@h.example/y/").expect("enabled scheme");
+        open_request::deliver(&handle, vec![link]);
+        let queued = tauri::async_runtime::block_on(open_request::take_open_requests());
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].origin, open_request::LaunchOrigin::UrlHandler);
+        // A full launch: no boot before its own one, a rebuild once its main
+        // window is closed.
+        let full = fresh_boot_state();
+        let host = TestHost::default();
+        let boot = TestBoot::default();
+        assert!(!schedule_app_boot(&host, full, boot.run(full)));
+        run_app_boot(
+            full,
+            || {
+                boot.services.fetch_add(1, Ordering::SeqCst);
+            },
+            |_| {
+                host.main.store(true, Ordering::SeqCst);
+                Ok::<(), ()>(())
+            },
+        )
+        .unwrap();
+        assert!(!schedule_app_boot(&host, full, boot.run(full)));
+        host.main.store(false, Ordering::SeqCst);
+        assert!(schedule_app_boot(&host, full, boot.run(full)));
+        assert_eq!(boot.attempts(), [true]);
+        assert_eq!(boot.services(), 1);
+        assert!(host.has_main_window());
+    }
+
+    // A raise asked before the main window exists (a link handled during the
+    // startup, whose confirmation waits in the queue) is kept: the startup
+    // shows the window even on an autostart launch that starts it hidden.
+    // With the window there, the raise acts at once and keeps nothing.
+    #[test]
+    fn a_raise_before_the_main_window_exists_shows_it_when_the_startup_finishes() {
+        let _guard = crate::test_env::lock();
+        drain_open_state();
+        let app = tauri::test::mock_app();
+        let handle = app.handle().clone();
+        open_request::raise_main_window(&handle);
+        let deferred = open_request::take_deferred_raise();
+        assert!(deferred, "kept for the window to come");
+        assert!(!open_request::take_deferred_raise(), "taken once");
+        assert!(!startup_keeps_main_hidden(true, deferred));
+        assert!(startup_keeps_main_hidden(true, false));
+        assert!(!startup_keeps_main_hidden(false, false));
+        let _main = tauri::WebviewWindowBuilder::new(&app, "main", tauri::WebviewUrl::default())
+            .build()
+            .unwrap();
+        open_request::raise_main_window(&handle);
+        assert!(!open_request::take_deferred_raise(), "raised at once");
+        // The startup reads the kept raise once it has claimed the finish.
+        let src = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/lib.rs"));
+        let start = src
+            .find(concat!("async fn ", "finish_startup("))
+            .expect("finish_startup");
+        let finish = &src[start..start + src[start..].find("\n}\n").expect("its end")];
+        let claim = finish
+            .find("STARTUP_FINISH_CLAIMED.swap(true")
+            .expect("claim");
+        let decided = finish
+            .find("startup_keeps_main_hidden(start_minimized, open_request::take_deferred_raise())")
+            .expect("the kept raise is read");
+        assert!(claim < decided);
     }
 
     fn launches(dir: &std::path::Path) -> (Vec<String>, Vec<String>) {
@@ -41166,7 +42541,7 @@ mod start_refusal_tests {
         let kept = gate.own().expect("the kept launch");
         let mut opened = Opened::default();
         handle_second_launch(&kept.0, &kept.1, &mut opened);
-        assert_eq!(opened.0, ["extract:here"]);
+        assert_eq!(opened.steps, ["extract:here"]);
         // Once owned, a launch is handled at once, and nothing stays kept.
         assert!(gate.own().is_none());
         let now = gate
@@ -41174,7 +42549,107 @@ mod start_refusal_tests {
             .expect("handled now");
         let mut opened = Opened::default();
         handle_second_launch(&now.0, &now.1, &mut opened);
-        assert_eq!(opened.0, ["raise", "deliver:2"]);
+        assert_eq!(opened.steps, ["ensure", "raise", "deliver:1"]);
+        assert_eq!(opened.delivered[0].kind, open_request::OpenKind::Archive);
+    }
+
+    // A cold "Extract here" start publishes its mode as the second-launch gate
+    // opens. A link kept during the origin check, and one let through right
+    // as the gate opens (before the extract window exists), both reach a
+    // process that knows it has no main window: each boots it (once) for the
+    // confirmation, and the extraction keeps its window.
+    #[test]
+    fn a_link_at_the_gate_opening_or_kept_before_it_boots_the_main_window_beside_the_extraction() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        let _guard = crate::test_env::lock();
+        let (_root, _restore) = empty_data_root();
+        drain_open_state();
+        let app = tauri::test::mock_app();
+        let handle = app.handle().clone();
+        let state = fresh_boot_state();
+        let boots = Arc::new(AtomicUsize::new(0));
+
+        /// The running app as a second launch reaches it, with the boot of
+        /// the test and its own state.
+        struct Promoting {
+            app: tauri::AppHandle<tauri::test::MockRuntime>,
+            state: &'static AppBootState,
+            boots: Arc<AtomicUsize>,
+        }
+        impl SecondLaunch for Promoting {
+            fn open_extract(&mut self, _mode: &str, _path: &str) {
+                panic!("a link is no extraction");
+            }
+            fn ensure_app(&mut self) {
+                let boots = self.boots.clone();
+                let state = self.state;
+                schedule_app_boot(&self.app, state, move |app| {
+                    boots.fetch_add(1, Ordering::SeqCst);
+                    tauri::WebviewWindowBuilder::new(&app, "main", tauri::WebviewUrl::default())
+                        .build()
+                        .unwrap();
+                    state.booted.store(true, Ordering::SeqCst);
+                });
+            }
+            fn raise_main(&mut self) {
+                open_request::raise_main_window(&self.app);
+            }
+            fn deliver(&mut self, requests: Vec<open_request::OpenRequest>) {
+                open_request::deliver(&self.app, requests);
+            }
+        }
+        let mut running = Promoting {
+            app: handle.clone(),
+            state,
+            boots: boots.clone(),
+        };
+        let link = |url: &str| -> Launch {
+            (
+                vec![
+                    "aeroftp".to_string(),
+                    "--url-handler".to_string(),
+                    url.to_string(),
+                ],
+                String::new(),
+            )
+        };
+        let gate = std::sync::Mutex::new(SecondLaunchGate::default());
+        // Kept during the origin check.
+        assert!(gate
+            .lock()
+            .unwrap()
+            .offer(link("sftp://bob@h.example/kept/"))
+            .is_none());
+        // The origin is ours: the mode is published as the gate opens.
+        let kept = own_ui_origin(true, state, &gate).expect("the kept launch");
+        assert!(state.extract_only.load(Ordering::SeqCst));
+        // At the boundary: let through before the extract window exists.
+        let now = gate
+            .lock()
+            .unwrap()
+            .offer(link("sftp://bob@h.example/now/"))
+            .expect("handled now");
+        handle_second_launch(&now.0, &now.1, &mut running);
+        assert_eq!(boots.load(Ordering::SeqCst), 1, "the main window booted");
+        // `setup` goes on: the extract window, then the kept launch.
+        let _extract =
+            tauri::WebviewWindowBuilder::new(&app, "extract", tauri::WebviewUrl::default())
+                .build()
+                .unwrap();
+        handle_second_launch(&kept.0, &kept.1, &mut running);
+        assert_eq!(boots.load(Ordering::SeqCst), 1, "booted once");
+        assert!(app.get_webview_window("main").is_some());
+        assert!(
+            app.get_webview_window("extract").is_some(),
+            "the extraction keeps its window"
+        );
+        let queued = tauri::async_runtime::block_on(open_request::take_open_requests());
+        assert_eq!(queued.len(), 2, "both links wait for their confirmation");
+        assert!(queued
+            .iter()
+            .all(|request| request.origin == open_request::LaunchOrigin::UrlHandler));
+        let _ = open_request::take_deferred_raise();
     }
 
     // After a refused start this process never owns the origin: the launch
@@ -41189,6 +42664,94 @@ mod start_refusal_tests {
         assert!(gate.pending.is_none());
         assert!(gate.offer((open, String::new())).is_none());
         assert!(!gate.owned);
+    }
+
+    // An OS handler launch (`--url-handler <url>`, `--desktop-open
+    // <target>...`) exists to open what it names: when nothing of it is
+    // accepted, the running app is neither booted nor raised. An ordinary
+    // activation with no argument still raises the app, and a desktop-open
+    // batch with one accepted file opens it. What is delivered is what
+    // `from_argv` read from the argv, flags included.
+    #[test]
+    fn an_os_handler_launch_boots_and_raises_only_for_what_it_opens() {
+        let _guard = crate::test_env::lock();
+        let (_root, _restore) = empty_data_root();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.txt");
+        std::fs::write(&file, b"x").unwrap();
+        let file = file.to_string_lossy().to_string();
+        let run = |argv: &[&str]| {
+            let argv: Vec<String> = argv.iter().map(|arg| arg.to_string()).collect();
+            let mut opened = Opened::default();
+            handle_second_launch(&argv, "", &mut opened);
+            opened
+        };
+        let accepted = run(&["aeroftp", "--url-handler", "ftp://host/path"]);
+        assert_eq!(accepted.steps, ["ensure", "raise", "deliver:1"]);
+        assert_eq!(
+            accepted.delivered[0].origin,
+            open_request::LaunchOrigin::UrlHandler
+        );
+        for nothing in [
+            vec!["aeroftp", "--url-handler", "gopher://host/path"],
+            vec!["aeroftp", "--url-handler", "ftp://host/path", "extra"],
+            vec!["aeroftp", "--url-handler"],
+            vec![
+                "aeroftp",
+                "--desktop-open",
+                "gopher://host/p",
+                "/no/such/file",
+            ],
+            vec!["aeroftp", "--desktop-open"],
+        ] {
+            assert!(run(&nothing).steps.is_empty(), "{nothing:?} raised the app");
+        }
+        let batch = run(&["aeroftp", "--desktop-open", "gopher://host/p", &file]);
+        assert_eq!(batch.steps, ["ensure", "raise", "deliver:1"]);
+        assert_eq!(batch.delivered[0].kind, open_request::OpenKind::Local);
+        assert_eq!(run(&["aeroftp"]).steps, ["ensure", "raise", "deliver:0"]);
+    }
+
+    // The macOS Opened split: a file URL is read as its path, any other URL
+    // goes to the remote-link parser; a file path is never an untrusted link.
+    #[test]
+    fn an_opened_url_splits_file_paths_from_remote_links() {
+        let _guard = crate::test_env::lock();
+        let (_root, _restore) = empty_data_root();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a b.txt");
+        std::fs::write(&file, b"x").unwrap();
+        let file_url = url::Url::from_file_path(&file).unwrap();
+        let request = opened_url_request(&file_url).unwrap();
+        assert_eq!(request.kind, open_request::OpenKind::Local);
+        assert_eq!(request.name, "a b.txt");
+        let link = url::Url::parse("sftp://host/a.zip").unwrap();
+        let request = opened_url_request(&link).unwrap();
+        assert_eq!(request.kind, open_request::OpenKind::RemoteUrl);
+    }
+
+    // The scheme decides, not whether a path can be read out of the URL:
+    // `ftp://localhost/<path>` also converts to a local path, and must stay a
+    // remote link for the confirmation; only the `file:` URL of the same path
+    // opens the local file.
+    #[test]
+    fn a_url_of_another_scheme_is_never_read_as_a_local_path() {
+        let _guard = crate::test_env::lock();
+        let (_root, _restore) = empty_data_root();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.txt");
+        std::fs::write(&file, b"x").unwrap();
+        let file_url = url::Url::from_file_path(&file).unwrap();
+        let ftp_url = url::Url::parse(&format!("ftp://localhost{}", file_url.path())).unwrap();
+        assert!(ftp_url.to_file_path().is_ok(), "the trap this guards");
+        let local = opened_url_request(&file_url).unwrap();
+        assert_eq!(local.kind, open_request::OpenKind::Local);
+        assert_eq!(local.name, "a.txt");
+        let remote = opened_url_request(&ftp_url).unwrap();
+        assert_eq!(remote.kind, open_request::OpenKind::RemoteUrl);
+        assert_eq!(remote.origin, open_request::LaunchOrigin::UrlHandler);
+        assert_eq!(remote.protocol.as_deref(), Some("ftp"));
+        assert_eq!(remote.server.as_deref(), Some("localhost"));
     }
 
     // #1519 review: a launch that arrived during the ownership check queued an
@@ -41223,7 +42786,7 @@ mod start_refusal_tests {
             .expect("refusal");
         let verified = after.find("Verified AeroFTP UI server").expect("verified");
         let own = after
-            .find("second_launch_gate().own()")
+            .find("own_ui_origin(extract.is_some(), &APP_BOOT, &SECOND_LAUNCH_GATE)")
             .expect("owned once verified");
         assert!(refuse < refusal && refusal < verified && verified < own);
         assert_eq!(production.matches(".own()").count(), 1);

@@ -114,8 +114,15 @@ run-clean.sh
 # parent directory is excluded outright.
 /scripts/*
 !/scripts/generate-windows-associations.mjs
+# Exception: URL scheme catalog parity gate (checks.yml)
+!/scripts/check-url-schemes.mjs
+# Exception: real-browser layout proofs (npm run proof:*)
+!/scripts/layout-proof/
 # Exception: Store packaging check (Invoke-Magick exit-code behavior)
 !/scripts/check-msix-packaging.mjs
+# Exception: CI check of the manifest embedded in the Windows executables
+!/scripts/check-windows-exe-manifest.mjs
+!/scripts/check-windows-exe-manifest.test.mjs
 # Exception: CI-required scripts
 !/scripts/apply-i18n-batch.py
 !/scripts/aerorsync-emit-guard-tests.sh
@@ -194,6 +201,11 @@ run-clean.sh
 # Exception: asserts a CI lane actually executed the tests it selects, called by
 # ftp-mlsd, delta-sync-integration, aerorsync-protocol and nightly-telemetry
 !/scripts/assert-tests-ran.sh
+# Exception: stops a CI test step before the job's own timeout so a hang keeps
+# its log, called by aerorsync-protocol
+!/scripts/before-job-deadline.sh
+# Exception: the tests of before-job-deadline.sh, run by aerorsync-protocol
+!/scripts/before-job-deadline.test.sh
 
 # Security reports: keep latest snapshot in repo, ignore dated copies
 /docs/security/security-report-20*.html

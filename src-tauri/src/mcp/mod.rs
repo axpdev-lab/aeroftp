@@ -175,6 +175,9 @@ fn safe_profile_record(p: &serde_json::Value) -> serde_json::Value {
         // The options choose the destination too: their digest, so the
         // connection identity of a rebuilt profile is the full one's.
         "destination": crate::ai_core::credential_provider::profile_destination(p),
+        // Where the connection opens, from fields this record drops (the
+        // Jianguoyun `dav` answer, the crypt binding).
+        "startFolder": crate::profile_loader::profile_start_folder(p),
     })
 }
 
@@ -224,5 +227,41 @@ mod tests {
         assert!(!full.destination.is_empty());
         assert_eq!(rebuilt.destination, full.destination);
         assert!(!record.to_string().contains("sentinel-bucket"), "{record}");
+    }
+
+    /// The safe record drops the Jianguoyun `dav` answer but keeps the start
+    /// folder it chooses: an approval computed from the record names the
+    /// folder the pool opens, so an answer that moves it is seen as a change.
+    #[test]
+    fn the_safe_record_keeps_the_start_folder_the_dav_answer_chooses() {
+        let profile = |answer: &str| {
+            json!({"id": "j", "name": "jg", "protocol": "webdav", "providerId": "jianguoyun",
+                "host": "https://dav.jianguoyun.com/dav", "username": "a@b.c",
+                "initialPath": "/dav/", crate::jianguoyun_dav_folder::FIELD: answer})
+        };
+        let identity = |answer: &str| {
+            let full = profile(answer);
+            let rebuilt = crate::ai_core::credential_provider::ServerProfile::from_safe_record(
+                &super::safe_profile_record(&full),
+            )
+            .expect("profile");
+            assert_eq!(
+                rebuilt.connection_identity(),
+                crate::ai_core::credential_provider::profile_identity(&full).unwrap()
+            );
+            rebuilt.connection_identity()
+        };
+        assert_ne!(identity("present"), identity("absent"));
+        // A saved or imported profile that carries a `startFolder` of its own
+        // does not choose the identity's start folder: it is derived.
+        let mut forged = profile("present");
+        forged["startFolder"] = json!("/");
+        let raw = crate::ai_core::credential_provider::ServerProfile::from_profile_json(&forged)
+            .expect("profile");
+        assert_eq!(raw.start_folder, "/dav/");
+        assert_eq!(
+            crate::ai_core::credential_provider::profile_identity(&forged),
+            crate::ai_core::credential_provider::profile_identity(&profile("present"))
+        );
     }
 }

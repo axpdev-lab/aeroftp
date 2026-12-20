@@ -24,7 +24,7 @@
 # facade is designed, every legitimate change would redden the lane and the file
 # would be updated without anyone reading the diff, which is worse than no gate.
 #
-# Items: 2763. Emitted from the module state of the commit that last changed this file.
+# Items: 3340. Emitted from the module state of the commit that last changed this file.
 #
 pub mod aerorsync
 pub mod aerorsync::aerorsync
@@ -77,6 +77,7 @@ impl core::panic::unwind_safe::RefUnwindSafe for aerorsync::aerorsync::acl_fs::A
 impl core::panic::unwind_safe::UnwindSafe for aerorsync::aerorsync::acl_fs::AclFsError
 pub fn aerorsync::aerorsync::acl_fs::access_literal(&aerorsync::aerorsync::real_wire::FileListAcls) -> core::result::Result<&aerorsync::aerorsync::real_wire::RsyncAcl, aerorsync::aerorsync::acl_fs::AclFsError>
 pub fn aerorsync::aerorsync::acl_fs::apply_access_acl_fd(std::os::fd::raw::RawFd, &aerorsync::aerorsync::real_wire::FileListAcls, u32, bool) -> aerorsync::aerorsync::acl_fs::AclApplyOutcome
+pub fn aerorsync::aerorsync::acl_fs::apply_default_acl_path(&std::path::Path, &aerorsync::aerorsync::real_wire::RsyncAcl, u32, bool) -> aerorsync::aerorsync::acl_fs::AclApplyOutcome
 pub fn aerorsync::aerorsync::acl_fs::ensure_linux_acl_support() -> core::result::Result<(), aerorsync::aerorsync::acl_fs::AclFsError>
 pub fn aerorsync::aerorsync::acl_fs::filesystem_acl_to_wire(aerorsync::aerorsync::real_wire::RsyncAcl, u32) -> core::result::Result<aerorsync::aerorsync::real_wire::FileListAcls, aerorsync::aerorsync::acl_fs::AclFsError>
 pub fn aerorsync::aerorsync::acl_fs::read_access_acl_fd(std::os::fd::raw::RawFd, u32) -> core::result::Result<aerorsync::aerorsync::real_wire::FileListAcls, aerorsync::aerorsync::acl_fs::AclFsError>
@@ -1086,6 +1087,11 @@ pub fn aerorsync::aerorsync::native_driver::AerorsyncDriver<T>::session_role(&se
 pub fn aerorsync::aerorsync::native_driver::AerorsyncDriver<T>::session_stats(&self) -> &aerorsync::aerorsync::types::SessionStats
 pub fn aerorsync::aerorsync::native_driver::AerorsyncDriver<T>::with_preamble_profile(self, aerorsync::aerorsync::native_driver::PreambleProfile) -> Self
 pub fn aerorsync::aerorsync::native_driver::AerorsyncDriver<T>::with_progress_sink(self, core::option::Option<aerorsync::aerorsync::progress::ProgressSink>) -> Self
+impl<T: aerorsync::aerorsync::transport::RawRemoteShellTransport> aerorsync::aerorsync::native_driver::AerorsyncDriver<T>
+pub async fn aerorsync::aerorsync::native_driver::AerorsyncDriver<T>::drive_download_tree(&mut self, &std::path::Path, aerorsync::aerorsync::tree_driver::TreeDownloadOptions, &dyn aerorsync::aerorsync::engine_adapter::DeltaEngineAdapter, &mut dyn aerorsync::aerorsync::events::EventSink) -> core::result::Result<aerorsync::aerorsync::tree_driver::TreeDownloadOutcome, aerorsync::aerorsync::types::AerorsyncError>
+impl<T: aerorsync::aerorsync::transport::RawRemoteShellTransport> aerorsync::aerorsync::native_driver::AerorsyncDriver<T>
+pub async fn aerorsync::aerorsync::native_driver::AerorsyncDriver<T>::receive_initial_tree_list(&mut self, aerorsync::aerorsync::tree_driver::TreeListLimits, &mut dyn aerorsync::aerorsync::events::EventSink) -> core::result::Result<aerorsync::aerorsync::tree_driver::TreeListStart, aerorsync::aerorsync::types::AerorsyncError>
+pub async fn aerorsync::aerorsync::native_driver::AerorsyncDriver<T>::receive_tree_segment(&mut self, i32, &mut aerorsync::aerorsync::tree_driver::TreeListState, aerorsync::aerorsync::tree_driver::TreeListLimits, &mut dyn aerorsync::aerorsync::events::EventSink) -> core::result::Result<aerorsync::aerorsync::tree_driver::DirSegment, aerorsync::aerorsync::types::AerorsyncError>
 impl<T> core::marker::Freeze for aerorsync::aerorsync::native_driver::AerorsyncDriver<T> where T: core::marker::Freeze, core::option::Option<<T as aerorsync::aerorsync::transport::RawRemoteShellTransport>::RawStream>: core::marker::Freeze
 impl<T> core::marker::Send for aerorsync::aerorsync::native_driver::AerorsyncDriver<T> where core::option::Option<<T as aerorsync::aerorsync::transport::RawRemoteShellTransport>::RawStream>: core::marker::Send
 impl<T> !core::marker::Sync for aerorsync::aerorsync::native_driver::AerorsyncDriver<T>
@@ -1303,6 +1309,25 @@ pub aerorsync::aerorsync::real_wire::RealWireError::DeltaTokenTruncated
 pub aerorsync::aerorsync::real_wire::RealWireError::DeltaTokenTruncated::at: &'static str
 pub aerorsync::aerorsync::real_wire::RealWireError::DeltaTokenTruncated::available: usize
 pub aerorsync::aerorsync::real_wire::RealWireError::DeltaTokenTruncated::needed: usize
+pub aerorsync::aerorsync::real_wire::RealWireError::FileListEntryRejected
+pub aerorsync::aerorsync::real_wire::RealWireError::FileListEntryRejected::reason: alloc::string::String
+pub aerorsync::aerorsync::real_wire::RealWireError::FileListEntryTooLarge
+pub aerorsync::aerorsync::real_wire::RealWireError::FileListEntryTooLarge::buffered: usize
+pub aerorsync::aerorsync::real_wire::RealWireError::FileListEntryTooLarge::limit: usize
+pub aerorsync::aerorsync::real_wire::RealWireError::FileListIoErrorUnsupported
+pub aerorsync::aerorsync::real_wire::RealWireError::FileListIoErrorUnsupported::io_error: i32
+pub aerorsync::aerorsync::real_wire::RealWireError::FileListModNsecUnsupported
+pub aerorsync::aerorsync::real_wire::RealWireError::FileListModNsecUnsupported::protocol: u32
+pub aerorsync::aerorsync::real_wire::RealWireError::FileListProtocolUnsupported
+pub aerorsync::aerorsync::real_wire::RealWireError::FileListProtocolUnsupported::protocol: u32
+pub aerorsync::aerorsync::real_wire::RealWireError::FileListTooManyEntries
+pub aerorsync::aerorsync::real_wire::RealWireError::FileListTooManyEntries::limit: usize
+pub aerorsync::aerorsync::real_wire::RealWireError::HardlinkUnsupported
+pub aerorsync::aerorsync::real_wire::RealWireError::HardlinkUnsupported::path: alloc::string::String
+pub aerorsync::aerorsync::real_wire::RealWireError::IdListRejected
+pub aerorsync::aerorsync::real_wire::RealWireError::IdListRejected::reason: alloc::string::String
+pub aerorsync::aerorsync::real_wire::RealWireError::IdListTooLong
+pub aerorsync::aerorsync::real_wire::RealWireError::IdListTooLong::limit: usize
 pub aerorsync::aerorsync::real_wire::RealWireError::InvalidAclField
 pub aerorsync::aerorsync::real_wire::RealWireError::InvalidAclField::available: usize
 pub aerorsync::aerorsync::real_wire::RealWireError::InvalidAclField::declared: i64
@@ -1328,6 +1353,10 @@ pub aerorsync::aerorsync::real_wire::RealWireError::NonAsciiAlgoList::byte: u8
 pub aerorsync::aerorsync::real_wire::RealWireError::NonAsciiAlgoList::offset: usize
 pub aerorsync::aerorsync::real_wire::RealWireError::NonUtf8Name
 pub aerorsync::aerorsync::real_wire::RealWireError::NonUtf8Name::offset: usize
+pub aerorsync::aerorsync::real_wire::RealWireError::PathTooLong
+pub aerorsync::aerorsync::real_wire::RealWireError::PathTooLong::declared: usize
+pub aerorsync::aerorsync::real_wire::RealWireError::PathTooLong::field: &'static str
+pub aerorsync::aerorsync::real_wire::RealWireError::PathTooLong::max: usize
 pub aerorsync::aerorsync::real_wire::RealWireError::SameNamePrefixTooLong
 pub aerorsync::aerorsync::real_wire::RealWireError::SameNamePrefixTooLong::l1: usize
 pub aerorsync::aerorsync::real_wire::RealWireError::SameNamePrefixTooLong::previous_len: usize
@@ -1401,6 +1430,26 @@ impl core::marker::Unpin for aerorsync::aerorsync::real_wire::XattrDatum
 impl core::marker::UnsafeUnpin for aerorsync::aerorsync::real_wire::XattrDatum
 impl core::panic::unwind_safe::RefUnwindSafe for aerorsync::aerorsync::real_wire::XattrDatum
 impl core::panic::unwind_safe::UnwindSafe for aerorsync::aerorsync::real_wire::XattrDatum
+pub enum aerorsync::aerorsync::real_wire::XattrWireEntry
+pub aerorsync::aerorsync::real_wire::XattrWireEntry::Literal(alloc::vec::Vec<aerorsync::aerorsync::real_wire::XattrPair>)
+pub aerorsync::aerorsync::real_wire::XattrWireEntry::Reference(u32)
+impl aerorsync::aerorsync::real_wire::XattrWireEntry
+pub fn aerorsync::aerorsync::real_wire::XattrWireEntry::literal_len(&self) -> usize
+impl core::clone::Clone for aerorsync::aerorsync::real_wire::XattrWireEntry
+pub fn aerorsync::aerorsync::real_wire::XattrWireEntry::clone(&self) -> aerorsync::aerorsync::real_wire::XattrWireEntry
+impl core::cmp::Eq for aerorsync::aerorsync::real_wire::XattrWireEntry
+impl core::cmp::PartialEq for aerorsync::aerorsync::real_wire::XattrWireEntry
+pub fn aerorsync::aerorsync::real_wire::XattrWireEntry::eq(&self, &aerorsync::aerorsync::real_wire::XattrWireEntry) -> bool
+impl core::fmt::Debug for aerorsync::aerorsync::real_wire::XattrWireEntry
+pub fn aerorsync::aerorsync::real_wire::XattrWireEntry::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for aerorsync::aerorsync::real_wire::XattrWireEntry
+impl core::marker::Freeze for aerorsync::aerorsync::real_wire::XattrWireEntry
+impl core::marker::Send for aerorsync::aerorsync::real_wire::XattrWireEntry
+impl core::marker::Sync for aerorsync::aerorsync::real_wire::XattrWireEntry
+impl core::marker::Unpin for aerorsync::aerorsync::real_wire::XattrWireEntry
+impl core::marker::UnsafeUnpin for aerorsync::aerorsync::real_wire::XattrWireEntry
+impl core::panic::unwind_safe::RefUnwindSafe for aerorsync::aerorsync::real_wire::XattrWireEntry
+impl core::panic::unwind_safe::UnwindSafe for aerorsync::aerorsync::real_wire::XattrWireEntry
 pub struct aerorsync::aerorsync::real_wire::AclNamedEntry
 pub aerorsync::aerorsync::real_wire::AclNamedEntry::access: u8
 pub aerorsync::aerorsync::real_wire::AclNamedEntry::id: u32
@@ -1474,7 +1523,7 @@ impl core::marker::Sync for aerorsync::aerorsync::real_wire::DeflateLiteralStrea
 impl core::marker::Unpin for aerorsync::aerorsync::real_wire::DeflateLiteralStreamEncoder
 impl core::marker::UnsafeUnpin for aerorsync::aerorsync::real_wire::DeflateLiteralStreamEncoder
 impl core::panic::unwind_safe::RefUnwindSafe for aerorsync::aerorsync::real_wire::DeflateLiteralStreamEncoder
-impl !core::panic::unwind_safe::UnwindSafe for aerorsync::aerorsync::real_wire::DeflateLiteralStreamEncoder
+impl core::panic::unwind_safe::UnwindSafe for aerorsync::aerorsync::real_wire::DeflateLiteralStreamEncoder
 pub struct aerorsync::aerorsync::real_wire::DeltaStreamReport
 pub aerorsync::aerorsync::real_wire::DeltaStreamReport::file_checksum: alloc::vec::Vec<u8>
 pub aerorsync::aerorsync::real_wire::DeltaStreamReport::ops: alloc::vec::Vec<aerorsync::aerorsync::real_wire::DeltaOp>
@@ -1533,29 +1582,56 @@ impl core::marker::Unpin for aerorsync::aerorsync::real_wire::FileListAcls
 impl core::marker::UnsafeUnpin for aerorsync::aerorsync::real_wire::FileListAcls
 impl core::panic::unwind_safe::RefUnwindSafe for aerorsync::aerorsync::real_wire::FileListAcls
 impl core::panic::unwind_safe::UnwindSafe for aerorsync::aerorsync::real_wire::FileListAcls
-pub struct aerorsync::aerorsync::real_wire::FileListDecodeOptions<'a>
+pub struct aerorsync::aerorsync::real_wire::FileListCodecState
+impl aerorsync::aerorsync::real_wire::FileListCodecState
+pub fn aerorsync::aerorsync::real_wire::FileListCodecState::new() -> Self
+pub fn aerorsync::aerorsync::real_wire::FileListCodecState::previous_name(&self) -> core::option::Option<&[u8]>
+impl core::clone::Clone for aerorsync::aerorsync::real_wire::FileListCodecState
+pub fn aerorsync::aerorsync::real_wire::FileListCodecState::clone(&self) -> aerorsync::aerorsync::real_wire::FileListCodecState
+impl core::cmp::Eq for aerorsync::aerorsync::real_wire::FileListCodecState
+impl core::cmp::PartialEq for aerorsync::aerorsync::real_wire::FileListCodecState
+pub fn aerorsync::aerorsync::real_wire::FileListCodecState::eq(&self, &aerorsync::aerorsync::real_wire::FileListCodecState) -> bool
+impl core::default::Default for aerorsync::aerorsync::real_wire::FileListCodecState
+pub fn aerorsync::aerorsync::real_wire::FileListCodecState::default() -> aerorsync::aerorsync::real_wire::FileListCodecState
+impl core::fmt::Debug for aerorsync::aerorsync::real_wire::FileListCodecState
+pub fn aerorsync::aerorsync::real_wire::FileListCodecState::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for aerorsync::aerorsync::real_wire::FileListCodecState
+impl core::marker::Freeze for aerorsync::aerorsync::real_wire::FileListCodecState
+impl core::marker::Send for aerorsync::aerorsync::real_wire::FileListCodecState
+impl core::marker::Sync for aerorsync::aerorsync::real_wire::FileListCodecState
+impl core::marker::Unpin for aerorsync::aerorsync::real_wire::FileListCodecState
+impl core::marker::UnsafeUnpin for aerorsync::aerorsync::real_wire::FileListCodecState
+impl core::panic::unwind_safe::RefUnwindSafe for aerorsync::aerorsync::real_wire::FileListCodecState
+impl core::panic::unwind_safe::UnwindSafe for aerorsync::aerorsync::real_wire::FileListCodecState
+pub struct aerorsync::aerorsync::real_wire::FileListDecodeOptions
 pub aerorsync::aerorsync::real_wire::FileListDecodeOptions::always_checksum: bool
 pub aerorsync::aerorsync::real_wire::FileListDecodeOptions::csum_len: usize
 pub aerorsync::aerorsync::real_wire::FileListDecodeOptions::preserve_acls: bool
+pub aerorsync::aerorsync::real_wire::FileListDecodeOptions::preserve_devices: bool
 pub aerorsync::aerorsync::real_wire::FileListDecodeOptions::preserve_gid: bool
+pub aerorsync::aerorsync::real_wire::FileListDecodeOptions::preserve_links: bool
+pub aerorsync::aerorsync::real_wire::FileListDecodeOptions::preserve_specials: bool
 pub aerorsync::aerorsync::real_wire::FileListDecodeOptions::preserve_uid: bool
 pub aerorsync::aerorsync::real_wire::FileListDecodeOptions::preserve_xattrs: bool
-pub aerorsync::aerorsync::real_wire::FileListDecodeOptions::previous_name: core::option::Option<&'a str>
 pub aerorsync::aerorsync::real_wire::FileListDecodeOptions::protocol: u32
+pub aerorsync::aerorsync::real_wire::FileListDecodeOptions::require_utf8_names: bool
+pub aerorsync::aerorsync::real_wire::FileListDecodeOptions::safe_file_list: bool
 pub aerorsync::aerorsync::real_wire::FileListDecodeOptions::xfer_flags_as_varint: bool
-impl<'a> aerorsync::aerorsync::real_wire::FileListDecodeOptions<'a>
-pub fn aerorsync::aerorsync::real_wire::FileListDecodeOptions<'a>::frozen_oracle_default() -> Self
-impl<'a> core::clone::Clone for aerorsync::aerorsync::real_wire::FileListDecodeOptions<'a>
-pub fn aerorsync::aerorsync::real_wire::FileListDecodeOptions<'a>::clone(&self) -> aerorsync::aerorsync::real_wire::FileListDecodeOptions<'a>
-impl<'a> core::fmt::Debug for aerorsync::aerorsync::real_wire::FileListDecodeOptions<'a>
-pub fn aerorsync::aerorsync::real_wire::FileListDecodeOptions<'a>::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-impl<'a> core::marker::Freeze for aerorsync::aerorsync::real_wire::FileListDecodeOptions<'a>
-impl<'a> core::marker::Send for aerorsync::aerorsync::real_wire::FileListDecodeOptions<'a>
-impl<'a> core::marker::Sync for aerorsync::aerorsync::real_wire::FileListDecodeOptions<'a>
-impl<'a> core::marker::Unpin for aerorsync::aerorsync::real_wire::FileListDecodeOptions<'a>
-impl<'a> core::marker::UnsafeUnpin for aerorsync::aerorsync::real_wire::FileListDecodeOptions<'a>
-impl<'a> core::panic::unwind_safe::RefUnwindSafe for aerorsync::aerorsync::real_wire::FileListDecodeOptions<'a>
-impl<'a> core::panic::unwind_safe::UnwindSafe for aerorsync::aerorsync::real_wire::FileListDecodeOptions<'a>
+impl aerorsync::aerorsync::real_wire::FileListDecodeOptions
+pub fn aerorsync::aerorsync::real_wire::FileListDecodeOptions::frozen_oracle_default() -> Self
+pub fn aerorsync::aerorsync::real_wire::FileListDecodeOptions::has_safe_file_list(&self) -> bool
+impl core::clone::Clone for aerorsync::aerorsync::real_wire::FileListDecodeOptions
+pub fn aerorsync::aerorsync::real_wire::FileListDecodeOptions::clone(&self) -> aerorsync::aerorsync::real_wire::FileListDecodeOptions
+impl core::fmt::Debug for aerorsync::aerorsync::real_wire::FileListDecodeOptions
+pub fn aerorsync::aerorsync::real_wire::FileListDecodeOptions::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Copy for aerorsync::aerorsync::real_wire::FileListDecodeOptions
+impl core::marker::Freeze for aerorsync::aerorsync::real_wire::FileListDecodeOptions
+impl core::marker::Send for aerorsync::aerorsync::real_wire::FileListDecodeOptions
+impl core::marker::Sync for aerorsync::aerorsync::real_wire::FileListDecodeOptions
+impl core::marker::Unpin for aerorsync::aerorsync::real_wire::FileListDecodeOptions
+impl core::marker::UnsafeUnpin for aerorsync::aerorsync::real_wire::FileListDecodeOptions
+impl core::panic::unwind_safe::RefUnwindSafe for aerorsync::aerorsync::real_wire::FileListDecodeOptions
+impl core::panic::unwind_safe::UnwindSafe for aerorsync::aerorsync::real_wire::FileListDecodeOptions
 pub struct aerorsync::aerorsync::real_wire::FileListEntry
 pub aerorsync::aerorsync::real_wire::FileListEntry::acls: core::option::Option<aerorsync::aerorsync::real_wire::FileListAcls>
 pub aerorsync::aerorsync::real_wire::FileListEntry::checksum: alloc::vec::Vec<u8>
@@ -1565,12 +1641,15 @@ pub aerorsync::aerorsync::real_wire::FileListEntry::gid_name: core::option::Opti
 pub aerorsync::aerorsync::real_wire::FileListEntry::mode: u32
 pub aerorsync::aerorsync::real_wire::FileListEntry::mtime: i64
 pub aerorsync::aerorsync::real_wire::FileListEntry::mtime_nsec: core::option::Option<i32>
-pub aerorsync::aerorsync::real_wire::FileListEntry::path: alloc::string::String
+pub aerorsync::aerorsync::real_wire::FileListEntry::path: alloc::vec::Vec<u8>
+pub aerorsync::aerorsync::real_wire::FileListEntry::rdev: core::option::Option<aerorsync::aerorsync::real_wire::Rdev>
 pub aerorsync::aerorsync::real_wire::FileListEntry::size: i64
-pub aerorsync::aerorsync::real_wire::FileListEntry::symlink_target: core::option::Option<alloc::string::String>
+pub aerorsync::aerorsync::real_wire::FileListEntry::symlink_target: core::option::Option<alloc::vec::Vec<u8>>
 pub aerorsync::aerorsync::real_wire::FileListEntry::uid: core::option::Option<i64>
 pub aerorsync::aerorsync::real_wire::FileListEntry::uid_name: core::option::Option<alloc::string::String>
-pub aerorsync::aerorsync::real_wire::FileListEntry::xattrs: core::option::Option<alloc::vec::Vec<aerorsync::aerorsync::real_wire::XattrPair>>
+pub aerorsync::aerorsync::real_wire::FileListEntry::xattrs: core::option::Option<aerorsync::aerorsync::real_wire::XattrWireEntry>
+impl aerorsync::aerorsync::real_wire::FileListEntry
+pub fn aerorsync::aerorsync::real_wire::FileListEntry::path_lossy(&self) -> alloc::borrow::Cow<'_, str>
 impl core::clone::Clone for aerorsync::aerorsync::real_wire::FileListEntry
 pub fn aerorsync::aerorsync::real_wire::FileListEntry::clone(&self) -> aerorsync::aerorsync::real_wire::FileListEntry
 impl core::cmp::Eq for aerorsync::aerorsync::real_wire::FileListEntry
@@ -1586,6 +1665,59 @@ impl core::marker::Unpin for aerorsync::aerorsync::real_wire::FileListEntry
 impl core::marker::UnsafeUnpin for aerorsync::aerorsync::real_wire::FileListEntry
 impl core::panic::unwind_safe::RefUnwindSafe for aerorsync::aerorsync::real_wire::FileListEntry
 impl core::panic::unwind_safe::UnwindSafe for aerorsync::aerorsync::real_wire::FileListEntry
+pub struct aerorsync::aerorsync::real_wire::FileListStreamDecoder
+impl aerorsync::aerorsync::real_wire::FileListStreamDecoder
+pub fn aerorsync::aerorsync::real_wire::FileListStreamDecoder::buffered(&self) -> usize
+pub fn aerorsync::aerorsync::real_wire::FileListStreamDecoder::entries_decoded(&self) -> usize
+pub fn aerorsync::aerorsync::real_wire::FileListStreamDecoder::feed(&mut self, &[u8])
+pub fn aerorsync::aerorsync::real_wire::FileListStreamDecoder::into_parts(self) -> (aerorsync::aerorsync::real_wire::FileListCodecState, alloc::vec::Vec<u8>)
+pub fn aerorsync::aerorsync::real_wire::FileListStreamDecoder::is_finished(&self) -> bool
+pub fn aerorsync::aerorsync::real_wire::FileListStreamDecoder::new(aerorsync::aerorsync::real_wire::FileListDecodeOptions, aerorsync::aerorsync::real_wire::FileListCodecState, usize) -> Self
+pub fn aerorsync::aerorsync::real_wire::FileListStreamDecoder::next_outcome(&mut self) -> core::result::Result<core::option::Option<aerorsync::aerorsync::real_wire::FileListDecodeOutcome>, aerorsync::aerorsync::real_wire::RealWireError>
+pub fn aerorsync::aerorsync::real_wire::FileListStreamDecoder::with_max_entry_bytes(self, usize) -> Self
+impl core::fmt::Debug for aerorsync::aerorsync::real_wire::FileListStreamDecoder
+pub fn aerorsync::aerorsync::real_wire::FileListStreamDecoder::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Freeze for aerorsync::aerorsync::real_wire::FileListStreamDecoder
+impl core::marker::Send for aerorsync::aerorsync::real_wire::FileListStreamDecoder
+impl core::marker::Sync for aerorsync::aerorsync::real_wire::FileListStreamDecoder
+impl core::marker::Unpin for aerorsync::aerorsync::real_wire::FileListStreamDecoder
+impl core::marker::UnsafeUnpin for aerorsync::aerorsync::real_wire::FileListStreamDecoder
+impl core::panic::unwind_safe::RefUnwindSafe for aerorsync::aerorsync::real_wire::FileListStreamDecoder
+impl core::panic::unwind_safe::UnwindSafe for aerorsync::aerorsync::real_wire::FileListStreamDecoder
+pub struct aerorsync::aerorsync::real_wire::IdListDecoder
+impl aerorsync::aerorsync::real_wire::IdListDecoder
+pub fn aerorsync::aerorsync::real_wire::IdListDecoder::feed(&mut self, &[u8]) -> core::result::Result<(usize, bool), aerorsync::aerorsync::real_wire::RealWireError>
+pub fn aerorsync::aerorsync::real_wire::IdListDecoder::into_list(self) -> aerorsync::aerorsync::real_wire::IdNameList
+pub fn aerorsync::aerorsync::real_wire::IdListDecoder::new(bool, usize) -> Self
+impl core::fmt::Debug for aerorsync::aerorsync::real_wire::IdListDecoder
+pub fn aerorsync::aerorsync::real_wire::IdListDecoder::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Freeze for aerorsync::aerorsync::real_wire::IdListDecoder
+impl core::marker::Send for aerorsync::aerorsync::real_wire::IdListDecoder
+impl core::marker::Sync for aerorsync::aerorsync::real_wire::IdListDecoder
+impl core::marker::Unpin for aerorsync::aerorsync::real_wire::IdListDecoder
+impl core::marker::UnsafeUnpin for aerorsync::aerorsync::real_wire::IdListDecoder
+impl core::panic::unwind_safe::RefUnwindSafe for aerorsync::aerorsync::real_wire::IdListDecoder
+impl core::panic::unwind_safe::UnwindSafe for aerorsync::aerorsync::real_wire::IdListDecoder
+pub struct aerorsync::aerorsync::real_wire::IdNameList
+pub aerorsync::aerorsync::real_wire::IdNameList::id0_name: core::option::Option<alloc::string::String>
+pub aerorsync::aerorsync::real_wire::IdNameList::names: alloc::vec::Vec<(i64, alloc::string::String)>
+impl core::clone::Clone for aerorsync::aerorsync::real_wire::IdNameList
+pub fn aerorsync::aerorsync::real_wire::IdNameList::clone(&self) -> aerorsync::aerorsync::real_wire::IdNameList
+impl core::cmp::Eq for aerorsync::aerorsync::real_wire::IdNameList
+impl core::cmp::PartialEq for aerorsync::aerorsync::real_wire::IdNameList
+pub fn aerorsync::aerorsync::real_wire::IdNameList::eq(&self, &aerorsync::aerorsync::real_wire::IdNameList) -> bool
+impl core::default::Default for aerorsync::aerorsync::real_wire::IdNameList
+pub fn aerorsync::aerorsync::real_wire::IdNameList::default() -> aerorsync::aerorsync::real_wire::IdNameList
+impl core::fmt::Debug for aerorsync::aerorsync::real_wire::IdNameList
+pub fn aerorsync::aerorsync::real_wire::IdNameList::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for aerorsync::aerorsync::real_wire::IdNameList
+impl core::marker::Freeze for aerorsync::aerorsync::real_wire::IdNameList
+impl core::marker::Send for aerorsync::aerorsync::real_wire::IdNameList
+impl core::marker::Sync for aerorsync::aerorsync::real_wire::IdNameList
+impl core::marker::Unpin for aerorsync::aerorsync::real_wire::IdNameList
+impl core::marker::UnsafeUnpin for aerorsync::aerorsync::real_wire::IdNameList
+impl core::panic::unwind_safe::RefUnwindSafe for aerorsync::aerorsync::real_wire::IdNameList
+impl core::panic::unwind_safe::UnwindSafe for aerorsync::aerorsync::real_wire::IdNameList
 pub struct aerorsync::aerorsync::real_wire::MuxDemuxer<'a>
 impl<'a> aerorsync::aerorsync::real_wire::MuxDemuxer<'a>
 pub fn aerorsync::aerorsync::real_wire::MuxDemuxer<'a>::new(&'a [u8]) -> Self
@@ -1664,6 +1796,25 @@ impl core::marker::Unpin for aerorsync::aerorsync::real_wire::NdxState
 impl core::marker::UnsafeUnpin for aerorsync::aerorsync::real_wire::NdxState
 impl core::panic::unwind_safe::RefUnwindSafe for aerorsync::aerorsync::real_wire::NdxState
 impl core::panic::unwind_safe::UnwindSafe for aerorsync::aerorsync::real_wire::NdxState
+pub struct aerorsync::aerorsync::real_wire::Rdev
+pub aerorsync::aerorsync::real_wire::Rdev::major: u32
+pub aerorsync::aerorsync::real_wire::Rdev::minor: u32
+impl core::clone::Clone for aerorsync::aerorsync::real_wire::Rdev
+pub fn aerorsync::aerorsync::real_wire::Rdev::clone(&self) -> aerorsync::aerorsync::real_wire::Rdev
+impl core::cmp::Eq for aerorsync::aerorsync::real_wire::Rdev
+impl core::cmp::PartialEq for aerorsync::aerorsync::real_wire::Rdev
+pub fn aerorsync::aerorsync::real_wire::Rdev::eq(&self, &aerorsync::aerorsync::real_wire::Rdev) -> bool
+impl core::fmt::Debug for aerorsync::aerorsync::real_wire::Rdev
+pub fn aerorsync::aerorsync::real_wire::Rdev::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Copy for aerorsync::aerorsync::real_wire::Rdev
+impl core::marker::StructuralPartialEq for aerorsync::aerorsync::real_wire::Rdev
+impl core::marker::Freeze for aerorsync::aerorsync::real_wire::Rdev
+impl core::marker::Send for aerorsync::aerorsync::real_wire::Rdev
+impl core::marker::Sync for aerorsync::aerorsync::real_wire::Rdev
+impl core::marker::Unpin for aerorsync::aerorsync::real_wire::Rdev
+impl core::marker::UnsafeUnpin for aerorsync::aerorsync::real_wire::Rdev
+impl core::panic::unwind_safe::RefUnwindSafe for aerorsync::aerorsync::real_wire::Rdev
+impl core::panic::unwind_safe::UnwindSafe for aerorsync::aerorsync::real_wire::Rdev
 pub struct aerorsync::aerorsync::real_wire::ReassemblyReport
 pub aerorsync::aerorsync::real_wire::ReassemblyReport::app_stream: alloc::vec::Vec<u8>
 pub aerorsync::aerorsync::real_wire::ReassemblyReport::frames_consumed: usize
@@ -1855,12 +2006,15 @@ pub const aerorsync::aerorsync::real_wire::ACL_XMIT_MASK_OBJ: u8
 pub const aerorsync::aerorsync::real_wire::ACL_XMIT_NAME_LIST: u8
 pub const aerorsync::aerorsync::real_wire::ACL_XMIT_OTHER_OBJ: u8
 pub const aerorsync::aerorsync::real_wire::ACL_XMIT_USER_OBJ: u8
+pub const aerorsync::aerorsync::real_wire::CF_SAFE_FLIST: i32
 pub const aerorsync::aerorsync::real_wire::CF_VARINT_FLIST_FLAGS: i32
 pub const aerorsync::aerorsync::real_wire::CHECKSUM_SEED_LEN: usize
 pub const aerorsync::aerorsync::real_wire::INT_BYTE_EXTRA: [u8; 64]
+pub const aerorsync::aerorsync::real_wire::MAXPATHLEN: usize
 pub const aerorsync::aerorsync::real_wire::MAX_ACL_NAMED_ENTRIES: usize
 pub const aerorsync::aerorsync::real_wire::MAX_ACL_NAME_LEN: usize
 pub const aerorsync::aerorsync::real_wire::MAX_DELTA_LITERAL_LEN: usize
+pub const aerorsync::aerorsync::real_wire::MAX_FILE_LIST_ENTRY_BYTES: usize
 pub const aerorsync::aerorsync::real_wire::MAX_FULL_DATUM: usize
 pub const aerorsync::aerorsync::real_wire::MAX_XATTR_NAME_LEN: usize
 pub const aerorsync::aerorsync::real_wire::MAX_XATTR_PAIRS: usize
@@ -1879,9 +2033,14 @@ pub const aerorsync::aerorsync::real_wire::RSYNC_MIN_PROTOCOL_VERSION: u32
 pub const aerorsync::aerorsync::real_wire::SUMMARY_VARLONG_MIN_BYTES: u8
 pub const aerorsync::aerorsync::real_wire::SUM_HEAD_MAX_BLOCK_LEN_PROTO30PLUS: i32
 pub const aerorsync::aerorsync::real_wire::SUM_HEAD_MAX_DIGEST_LEN: i32
+pub const aerorsync::aerorsync::real_wire::S_IFBLK: u32
+pub const aerorsync::aerorsync::real_wire::S_IFCHR: u32
 pub const aerorsync::aerorsync::real_wire::S_IFDIR: u32
+pub const aerorsync::aerorsync::real_wire::S_IFIFO: u32
 pub const aerorsync::aerorsync::real_wire::S_IFLNK: u32
 pub const aerorsync::aerorsync::real_wire::S_IFMT: u32
+pub const aerorsync::aerorsync::real_wire::S_IFREG: u32
+pub const aerorsync::aerorsync::real_wire::S_IFSOCK: u32
 pub const aerorsync::aerorsync::real_wire::TOKENRUN_LONG: u8
 pub const aerorsync::aerorsync::real_wire::TOKENRUN_REL: u8
 pub const aerorsync::aerorsync::real_wire::TOKEN_DEFLATED_DATA: u8
@@ -1912,7 +2071,8 @@ pub fn aerorsync::aerorsync::real_wire::decode_client_preamble(&[u8]) -> core::r
 pub fn aerorsync::aerorsync::real_wire::decode_delta_op(&[u8], &mut aerorsync::aerorsync::real_wire::DeltaStreamState) -> core::result::Result<(aerorsync::aerorsync::real_wire::DeltaOpOutcome, usize), aerorsync::aerorsync::real_wire::RealWireError>
 pub fn aerorsync::aerorsync::real_wire::decode_delta_stream(&[u8], usize, core::option::Option<i32>) -> core::result::Result<(aerorsync::aerorsync::real_wire::DeltaStreamReport, usize), aerorsync::aerorsync::real_wire::RealWireError>
 pub fn aerorsync::aerorsync::real_wire::decode_file_checksum(&[u8], usize) -> core::result::Result<(alloc::vec::Vec<u8>, usize), aerorsync::aerorsync::real_wire::RealWireError>
-pub fn aerorsync::aerorsync::real_wire::decode_file_list_entry(&[u8], &aerorsync::aerorsync::real_wire::FileListDecodeOptions<'_>) -> core::result::Result<(aerorsync::aerorsync::real_wire::FileListDecodeOutcome, usize), aerorsync::aerorsync::real_wire::RealWireError>
+pub fn aerorsync::aerorsync::real_wire::decode_file_list_entry(&[u8], &aerorsync::aerorsync::real_wire::FileListDecodeOptions, &mut aerorsync::aerorsync::real_wire::FileListCodecState) -> core::result::Result<(aerorsync::aerorsync::real_wire::FileListDecodeOutcome, usize), aerorsync::aerorsync::real_wire::RealWireError>
+pub fn aerorsync::aerorsync::real_wire::decode_id_list(&[u8], bool) -> core::result::Result<(aerorsync::aerorsync::real_wire::IdNameList, usize), aerorsync::aerorsync::real_wire::RealWireError>
 pub fn aerorsync::aerorsync::real_wire::decode_item_flags(&[u8]) -> core::result::Result<(u16, usize), aerorsync::aerorsync::real_wire::RealWireError>
 pub fn aerorsync::aerorsync::real_wire::decode_ndx(&[u8], &mut aerorsync::aerorsync::real_wire::NdxState) -> core::result::Result<(i32, usize), aerorsync::aerorsync::real_wire::RealWireError>
 pub fn aerorsync::aerorsync::real_wire::decode_protocol_version(&[u8]) -> core::result::Result<(u32, usize), aerorsync::aerorsync::real_wire::RealWireError>
@@ -1927,14 +2087,15 @@ pub fn aerorsync::aerorsync::real_wire::decode_varlong(&[u8], u8) -> core::resul
 pub fn aerorsync::aerorsync::real_wire::decompress_deflate_literal_stream(&[&[u8]]) -> core::result::Result<alloc::vec::Vec<u8>, aerorsync::aerorsync::real_wire::RealWireError>
 pub fn aerorsync::aerorsync::real_wire::decompress_deflate_literal_stream_boundaries(&[&[u8]]) -> core::result::Result<alloc::vec::Vec<alloc::vec::Vec<u8>>, aerorsync::aerorsync::real_wire::RealWireError>
 pub fn aerorsync::aerorsync::real_wire::decompress_zstd_literal_stream(&[&[u8]]) -> core::result::Result<alloc::vec::Vec<u8>, aerorsync::aerorsync::real_wire::RealWireError>
-pub fn aerorsync::aerorsync::real_wire::decompress_zstd_literal_stream_boundaries(&[&[u8]]) -> core::result::Result<alloc::vec::Vec<alloc::vec::Vec<u8>>, aerorsync::aerorsync::real_wire::RealWireError>
 pub fn aerorsync::aerorsync::real_wire::encode_client_negotiated_strings(&str, core::option::Option<&str>) -> alloc::vec::Vec<u8>
 pub fn aerorsync::aerorsync::real_wire::encode_client_preamble(&aerorsync::aerorsync::real_wire::ClientPreamble) -> alloc::vec::Vec<u8>
 pub fn aerorsync::aerorsync::real_wire::encode_delta_op(&aerorsync::aerorsync::real_wire::DeltaOp, &mut aerorsync::aerorsync::real_wire::DeltaStreamState) -> alloc::vec::Vec<u8>
 pub fn aerorsync::aerorsync::real_wire::encode_delta_stream(&aerorsync::aerorsync::real_wire::DeltaStreamReport) -> alloc::vec::Vec<u8>
 pub fn aerorsync::aerorsync::real_wire::encode_file_checksum(&[u8]) -> alloc::vec::Vec<u8>
-pub fn aerorsync::aerorsync::real_wire::encode_file_list_entry(&aerorsync::aerorsync::real_wire::FileListEntry, &aerorsync::aerorsync::real_wire::FileListDecodeOptions<'_>) -> alloc::vec::Vec<u8>
-pub fn aerorsync::aerorsync::real_wire::encode_file_list_terminator(&aerorsync::aerorsync::real_wire::FileListDecodeOptions<'_>) -> alloc::vec::Vec<u8>
+pub fn aerorsync::aerorsync::real_wire::encode_file_list_entry(&aerorsync::aerorsync::real_wire::FileListEntry, &aerorsync::aerorsync::real_wire::FileListDecodeOptions, &mut aerorsync::aerorsync::real_wire::FileListCodecState) -> alloc::vec::Vec<u8>
+pub fn aerorsync::aerorsync::real_wire::encode_file_list_terminator(&aerorsync::aerorsync::real_wire::FileListDecodeOptions) -> alloc::vec::Vec<u8>
+pub fn aerorsync::aerorsync::real_wire::encode_file_list_terminator_with_io_error(&aerorsync::aerorsync::real_wire::FileListDecodeOptions, i32) -> core::result::Result<alloc::vec::Vec<u8>, aerorsync::aerorsync::real_wire::RealWireError>
+pub fn aerorsync::aerorsync::real_wire::encode_id_list(&aerorsync::aerorsync::real_wire::IdNameList, bool) -> core::result::Result<alloc::vec::Vec<u8>, aerorsync::aerorsync::real_wire::RealWireError>
 pub fn aerorsync::aerorsync::real_wire::encode_item_flags(u16) -> [u8; 2]
 pub fn aerorsync::aerorsync::real_wire::encode_ndx(i32, &mut aerorsync::aerorsync::real_wire::NdxState) -> alloc::vec::Vec<u8>
 pub fn aerorsync::aerorsync::real_wire::encode_protocol_version(u32) -> [u8; 4]
@@ -1947,12 +2108,16 @@ pub fn aerorsync::aerorsync::real_wire::encode_varint(i32) -> alloc::vec::Vec<u8
 pub fn aerorsync::aerorsync::real_wire::encode_varlong(i64, u8) -> alloc::vec::Vec<u8>
 pub fn aerorsync::aerorsync::real_wire::encode_xattr_datum_section(&[aerorsync::aerorsync::real_wire::XattrPair]) -> alloc::vec::Vec<u8>
 pub fn aerorsync::aerorsync::real_wire::encode_xattr_request_section(&[aerorsync::aerorsync::real_wire::XattrPair]) -> alloc::vec::Vec<u8>
+pub fn aerorsync::aerorsync::real_wire::is_device_mode(u32) -> bool
 pub fn aerorsync::aerorsync::real_wire::is_directory_mode(u32) -> bool
+pub fn aerorsync::aerorsync::real_wire::is_regular_mode(u32) -> bool
+pub fn aerorsync::aerorsync::real_wire::is_special_mode(u32) -> bool
 pub fn aerorsync::aerorsync::real_wire::is_symlink_mode(u32) -> bool
 pub fn aerorsync::aerorsync::real_wire::reassemble_msg_data(&[u8]) -> core::result::Result<aerorsync::aerorsync::real_wire::ReassemblyReport, aerorsync::aerorsync::real_wire::RealWireError>
 pub fn aerorsync::aerorsync::real_wire::reassemble_until_terminal(&[u8]) -> core::result::Result<aerorsync::aerorsync::real_wire::ClassifiedReassemblyReport, aerorsync::aerorsync::real_wire::RealWireError>
 pub fn aerorsync::aerorsync::real_wire::reassemble_with_events(&[u8]) -> core::result::Result<aerorsync::aerorsync::real_wire::ClassifiedReassemblyReport, aerorsync::aerorsync::real_wire::RealWireError>
 pub fn aerorsync::aerorsync::real_wire::resolve_xattr_datum_section(&[u8], &mut [aerorsync::aerorsync::real_wire::XattrPair]) -> core::result::Result<usize, aerorsync::aerorsync::real_wire::RealWireError>
+pub fn aerorsync::aerorsync::real_wire::try_encode_file_list_entry(&aerorsync::aerorsync::real_wire::FileListEntry, &aerorsync::aerorsync::real_wire::FileListDecodeOptions, &mut aerorsync::aerorsync::real_wire::FileListCodecState) -> core::result::Result<alloc::vec::Vec<u8>, aerorsync::aerorsync::real_wire::RealWireError>
 pub fn aerorsync::aerorsync::real_wire::xattr_value_digest(&[u8]) -> [u8; 16]
 pub mod aerorsync::aerorsync::remote_command
 pub enum aerorsync::aerorsync::remote_command::ArgvCompression
@@ -2105,6 +2270,130 @@ impl core::marker::Unpin for aerorsync::aerorsync::russh_session_transport::Russ
 impl core::marker::UnsafeUnpin for aerorsync::aerorsync::russh_session_transport::RusshUnusedStream
 impl core::panic::unwind_safe::RefUnwindSafe for aerorsync::aerorsync::russh_session_transport::RusshUnusedStream
 impl core::panic::unwind_safe::UnwindSafe for aerorsync::aerorsync::russh_session_transport::RusshUnusedStream
+pub mod aerorsync::aerorsync::session_state
+pub enum aerorsync::aerorsync::session_state::AclTable
+pub aerorsync::aerorsync::session_state::AclTable::Access
+pub aerorsync::aerorsync::session_state::AclTable::Default
+impl core::clone::Clone for aerorsync::aerorsync::session_state::AclTable
+pub fn aerorsync::aerorsync::session_state::AclTable::clone(&self) -> aerorsync::aerorsync::session_state::AclTable
+impl core::cmp::Eq for aerorsync::aerorsync::session_state::AclTable
+impl core::cmp::PartialEq for aerorsync::aerorsync::session_state::AclTable
+pub fn aerorsync::aerorsync::session_state::AclTable::eq(&self, &aerorsync::aerorsync::session_state::AclTable) -> bool
+impl core::convert::From<aerorsync::aerorsync::session_state::AclTable> for aerorsync::aerorsync::session_state::SessionTable
+pub fn aerorsync::aerorsync::session_state::SessionTable::from(aerorsync::aerorsync::session_state::AclTable) -> Self
+impl core::fmt::Debug for aerorsync::aerorsync::session_state::AclTable
+pub fn aerorsync::aerorsync::session_state::AclTable::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Copy for aerorsync::aerorsync::session_state::AclTable
+impl core::marker::StructuralPartialEq for aerorsync::aerorsync::session_state::AclTable
+impl core::marker::Freeze for aerorsync::aerorsync::session_state::AclTable
+impl core::marker::Send for aerorsync::aerorsync::session_state::AclTable
+impl core::marker::Sync for aerorsync::aerorsync::session_state::AclTable
+impl core::marker::Unpin for aerorsync::aerorsync::session_state::AclTable
+impl core::marker::UnsafeUnpin for aerorsync::aerorsync::session_state::AclTable
+impl core::panic::unwind_safe::RefUnwindSafe for aerorsync::aerorsync::session_state::AclTable
+impl core::panic::unwind_safe::UnwindSafe for aerorsync::aerorsync::session_state::AclTable
+pub enum aerorsync::aerorsync::session_state::SessionTable
+pub aerorsync::aerorsync::session_state::SessionTable::AclAccess
+pub aerorsync::aerorsync::session_state::SessionTable::AclDefault
+pub aerorsync::aerorsync::session_state::SessionTable::IdNames
+pub aerorsync::aerorsync::session_state::SessionTable::XattrSet
+impl core::clone::Clone for aerorsync::aerorsync::session_state::SessionTable
+pub fn aerorsync::aerorsync::session_state::SessionTable::clone(&self) -> aerorsync::aerorsync::session_state::SessionTable
+impl core::cmp::Eq for aerorsync::aerorsync::session_state::SessionTable
+impl core::cmp::PartialEq for aerorsync::aerorsync::session_state::SessionTable
+pub fn aerorsync::aerorsync::session_state::SessionTable::eq(&self, &aerorsync::aerorsync::session_state::SessionTable) -> bool
+impl core::convert::From<aerorsync::aerorsync::session_state::AclTable> for aerorsync::aerorsync::session_state::SessionTable
+pub fn aerorsync::aerorsync::session_state::SessionTable::from(aerorsync::aerorsync::session_state::AclTable) -> Self
+impl core::fmt::Debug for aerorsync::aerorsync::session_state::SessionTable
+pub fn aerorsync::aerorsync::session_state::SessionTable::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::fmt::Display for aerorsync::aerorsync::session_state::SessionTable
+pub fn aerorsync::aerorsync::session_state::SessionTable::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Copy for aerorsync::aerorsync::session_state::SessionTable
+impl core::marker::StructuralPartialEq for aerorsync::aerorsync::session_state::SessionTable
+impl core::marker::Freeze for aerorsync::aerorsync::session_state::SessionTable
+impl core::marker::Send for aerorsync::aerorsync::session_state::SessionTable
+impl core::marker::Sync for aerorsync::aerorsync::session_state::SessionTable
+impl core::marker::Unpin for aerorsync::aerorsync::session_state::SessionTable
+impl core::marker::UnsafeUnpin for aerorsync::aerorsync::session_state::SessionTable
+impl core::panic::unwind_safe::RefUnwindSafe for aerorsync::aerorsync::session_state::SessionTable
+impl core::panic::unwind_safe::UnwindSafe for aerorsync::aerorsync::session_state::SessionTable
+pub enum aerorsync::aerorsync::session_state::SessionTableError
+pub aerorsync::aerorsync::session_state::SessionTableError::ReferenceOutOfRange
+pub aerorsync::aerorsync::session_state::SessionTableError::ReferenceOutOfRange::index: u32
+pub aerorsync::aerorsync::session_state::SessionTableError::ReferenceOutOfRange::len: usize
+pub aerorsync::aerorsync::session_state::SessionTableError::ReferenceOutOfRange::table: aerorsync::aerorsync::session_state::SessionTable
+pub aerorsync::aerorsync::session_state::SessionTableError::TableFull
+pub aerorsync::aerorsync::session_state::SessionTableError::TableFull::cap: usize
+pub aerorsync::aerorsync::session_state::SessionTableError::TableFull::table: aerorsync::aerorsync::session_state::SessionTable
+impl core::clone::Clone for aerorsync::aerorsync::session_state::SessionTableError
+pub fn aerorsync::aerorsync::session_state::SessionTableError::clone(&self) -> aerorsync::aerorsync::session_state::SessionTableError
+impl core::cmp::Eq for aerorsync::aerorsync::session_state::SessionTableError
+impl core::cmp::PartialEq for aerorsync::aerorsync::session_state::SessionTableError
+pub fn aerorsync::aerorsync::session_state::SessionTableError::eq(&self, &aerorsync::aerorsync::session_state::SessionTableError) -> bool
+impl core::error::Error for aerorsync::aerorsync::session_state::SessionTableError
+impl core::fmt::Debug for aerorsync::aerorsync::session_state::SessionTableError
+pub fn aerorsync::aerorsync::session_state::SessionTableError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::fmt::Display for aerorsync::aerorsync::session_state::SessionTableError
+pub fn aerorsync::aerorsync::session_state::SessionTableError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for aerorsync::aerorsync::session_state::SessionTableError
+impl core::marker::Freeze for aerorsync::aerorsync::session_state::SessionTableError
+impl core::marker::Send for aerorsync::aerorsync::session_state::SessionTableError
+impl core::marker::Sync for aerorsync::aerorsync::session_state::SessionTableError
+impl core::marker::Unpin for aerorsync::aerorsync::session_state::SessionTableError
+impl core::marker::UnsafeUnpin for aerorsync::aerorsync::session_state::SessionTableError
+impl core::panic::unwind_safe::RefUnwindSafe for aerorsync::aerorsync::session_state::SessionTableError
+impl core::panic::unwind_safe::UnwindSafe for aerorsync::aerorsync::session_state::SessionTableError
+pub struct aerorsync::aerorsync::session_state::ResolvedMetadata
+pub aerorsync::aerorsync::session_state::ResolvedMetadata::acl_access: core::option::Option<aerorsync::aerorsync::real_wire::RsyncAcl>
+pub aerorsync::aerorsync::session_state::ResolvedMetadata::acl_default: core::option::Option<aerorsync::aerorsync::real_wire::RsyncAcl>
+pub aerorsync::aerorsync::session_state::ResolvedMetadata::xattrs: core::option::Option<alloc::vec::Vec<aerorsync::aerorsync::real_wire::XattrPair>>
+impl core::clone::Clone for aerorsync::aerorsync::session_state::ResolvedMetadata
+pub fn aerorsync::aerorsync::session_state::ResolvedMetadata::clone(&self) -> aerorsync::aerorsync::session_state::ResolvedMetadata
+impl core::cmp::Eq for aerorsync::aerorsync::session_state::ResolvedMetadata
+impl core::cmp::PartialEq for aerorsync::aerorsync::session_state::ResolvedMetadata
+pub fn aerorsync::aerorsync::session_state::ResolvedMetadata::eq(&self, &aerorsync::aerorsync::session_state::ResolvedMetadata) -> bool
+impl core::default::Default for aerorsync::aerorsync::session_state::ResolvedMetadata
+pub fn aerorsync::aerorsync::session_state::ResolvedMetadata::default() -> aerorsync::aerorsync::session_state::ResolvedMetadata
+impl core::fmt::Debug for aerorsync::aerorsync::session_state::ResolvedMetadata
+pub fn aerorsync::aerorsync::session_state::ResolvedMetadata::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for aerorsync::aerorsync::session_state::ResolvedMetadata
+impl core::marker::Freeze for aerorsync::aerorsync::session_state::ResolvedMetadata
+impl core::marker::Send for aerorsync::aerorsync::session_state::ResolvedMetadata
+impl core::marker::Sync for aerorsync::aerorsync::session_state::ResolvedMetadata
+impl core::marker::Unpin for aerorsync::aerorsync::session_state::ResolvedMetadata
+impl core::marker::UnsafeUnpin for aerorsync::aerorsync::session_state::ResolvedMetadata
+impl core::panic::unwind_safe::RefUnwindSafe for aerorsync::aerorsync::session_state::ResolvedMetadata
+impl core::panic::unwind_safe::UnwindSafe for aerorsync::aerorsync::session_state::ResolvedMetadata
+pub struct aerorsync::aerorsync::session_state::SessionTables
+impl aerorsync::aerorsync::session_state::SessionTables
+pub fn aerorsync::aerorsync::session_state::SessionTables::gid_name(&self, i64) -> core::option::Option<&str>
+pub fn aerorsync::aerorsync::session_state::SessionTables::intern_acl(&mut self, aerorsync::aerorsync::session_state::AclTable, aerorsync::aerorsync::real_wire::RsyncAcl) -> core::result::Result<aerorsync::aerorsync::real_wire::AclWireEntry, aerorsync::aerorsync::session_state::SessionTableError>
+pub fn aerorsync::aerorsync::session_state::SessionTables::intern_xattrs(&mut self, alloc::vec::Vec<aerorsync::aerorsync::real_wire::XattrPair>) -> core::result::Result<aerorsync::aerorsync::real_wire::XattrWireEntry, aerorsync::aerorsync::session_state::SessionTableError>
+pub fn aerorsync::aerorsync::session_state::SessionTables::new() -> Self
+pub fn aerorsync::aerorsync::session_state::SessionTables::record_id_names(&mut self, &aerorsync::aerorsync::real_wire::IdNameList, &aerorsync::aerorsync::real_wire::IdNameList) -> core::result::Result<(), aerorsync::aerorsync::session_state::SessionTableError>
+pub fn aerorsync::aerorsync::session_state::SessionTables::record_inline_names(&mut self, &aerorsync::aerorsync::real_wire::FileListEntry) -> core::result::Result<(), aerorsync::aerorsync::session_state::SessionTableError>
+pub fn aerorsync::aerorsync::session_state::SessionTables::resolve_entry(&mut self, &aerorsync::aerorsync::real_wire::FileListEntry) -> core::result::Result<aerorsync::aerorsync::session_state::ResolvedMetadata, aerorsync::aerorsync::session_state::SessionTableError>
+pub fn aerorsync::aerorsync::session_state::SessionTables::uid_name(&self, i64) -> core::option::Option<&str>
+impl core::clone::Clone for aerorsync::aerorsync::session_state::SessionTables
+pub fn aerorsync::aerorsync::session_state::SessionTables::clone(&self) -> aerorsync::aerorsync::session_state::SessionTables
+impl core::cmp::Eq for aerorsync::aerorsync::session_state::SessionTables
+impl core::cmp::PartialEq for aerorsync::aerorsync::session_state::SessionTables
+pub fn aerorsync::aerorsync::session_state::SessionTables::eq(&self, &aerorsync::aerorsync::session_state::SessionTables) -> bool
+impl core::default::Default for aerorsync::aerorsync::session_state::SessionTables
+pub fn aerorsync::aerorsync::session_state::SessionTables::default() -> aerorsync::aerorsync::session_state::SessionTables
+impl core::fmt::Debug for aerorsync::aerorsync::session_state::SessionTables
+pub fn aerorsync::aerorsync::session_state::SessionTables::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for aerorsync::aerorsync::session_state::SessionTables
+impl core::marker::Freeze for aerorsync::aerorsync::session_state::SessionTables
+impl core::marker::Send for aerorsync::aerorsync::session_state::SessionTables
+impl core::marker::Sync for aerorsync::aerorsync::session_state::SessionTables
+impl core::marker::Unpin for aerorsync::aerorsync::session_state::SessionTables
+impl core::marker::UnsafeUnpin for aerorsync::aerorsync::session_state::SessionTables
+impl core::panic::unwind_safe::RefUnwindSafe for aerorsync::aerorsync::session_state::SessionTables
+impl core::panic::unwind_safe::UnwindSafe for aerorsync::aerorsync::session_state::SessionTables
+pub const aerorsync::aerorsync::session_state::MAX_SESSION_ACLS: usize
+pub const aerorsync::aerorsync::session_state::MAX_SESSION_ID_NAMES: usize
+pub const aerorsync::aerorsync::session_state::MAX_SESSION_XATTR_SETS: usize
 pub mod aerorsync::aerorsync::shell_escape
 pub fn aerorsync::aerorsync::shell_escape::shell_escape_posix(&str) -> alloc::string::String
 pub mod aerorsync::aerorsync::ssh_transport
@@ -2243,6 +2532,7 @@ pub struct aerorsync::aerorsync::streaming_writer::StreamingAtomicWriter
 impl aerorsync::aerorsync::streaming_writer::StreamingAtomicWriter
 pub fn aerorsync::aerorsync::streaming_writer::StreamingAtomicWriter::bytes_written(&self) -> u64
 pub fn aerorsync::aerorsync::streaming_writer::StreamingAtomicWriter::committed(&self) -> bool
+pub async fn aerorsync::aerorsync::streaming_writer::StreamingAtomicWriter::create_exclusive(&std::path::Path) -> core::io::error::Result<Self>
 pub async fn aerorsync::aerorsync::streaming_writer::StreamingAtomicWriter::finalize(self, core::option::Option<u32>, core::option::Option<(i64, u32)>, core::option::Option<alloc::vec::Vec<aerorsync::aerorsync::real_wire::XattrPair>>, core::option::Option<aerorsync::aerorsync::real_wire::FileListAcls>, bool) -> core::result::Result<alloc::vec::Vec<alloc::string::String>, aerorsync::aerorsync::streaming_writer::WriteAtomicError>
 pub async fn aerorsync::aerorsync::streaming_writer::StreamingAtomicWriter::new(&std::path::Path) -> core::io::error::Result<Self>
 pub fn aerorsync::aerorsync::streaming_writer::StreamingAtomicWriter::temp_path(&self) -> &std::path::Path
@@ -2412,6 +2702,287 @@ pub fn aerorsync::aerorsync::ssh_transport::SshRemoteShellTransport::cancel_hand
 pub fn aerorsync::aerorsync::ssh_transport::SshRemoteShellTransport::exec<'life0, 'async_trait>(&'life0 self, aerorsync::aerorsync::transport::RemoteExecRequest) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<aerorsync::aerorsync::transport::RemoteCommandOutput, aerorsync::aerorsync::types::AerorsyncError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
 pub fn aerorsync::aerorsync::ssh_transport::SshRemoteShellTransport::open_stream<'life0, 'async_trait>(&'life0 self, aerorsync::aerorsync::transport::RemoteExecRequest) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<Self::Stream, aerorsync::aerorsync::types::AerorsyncError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
 pub fn aerorsync::aerorsync::ssh_transport::SshRemoteShellTransport::probe<'life0, 'async_trait>(&'life0 self) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<aerorsync::aerorsync::transport::TransportProbe, aerorsync::aerorsync::types::AerorsyncError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
+pub mod aerorsync::aerorsync::tree_driver
+pub enum aerorsync::aerorsync::tree_driver::EntryFailure
+pub aerorsync::aerorsync::tree_driver::EntryFailure::Alias
+pub aerorsync::aerorsync::tree_driver::EntryFailure::Alias::of: i32
+pub aerorsync::aerorsync::tree_driver::EntryFailure::BasisChanged
+pub aerorsync::aerorsync::tree_driver::EntryFailure::DirectoryReplaced
+pub aerorsync::aerorsync::tree_driver::EntryFailure::LocalIo
+pub aerorsync::aerorsync::tree_driver::EntryFailure::MetadataNotApplied
+pub aerorsync::aerorsync::tree_driver::EntryFailure::NameUnrepresentable
+pub aerorsync::aerorsync::tree_driver::EntryFailure::NotADirectoryLocally
+pub aerorsync::aerorsync::tree_driver::EntryFailure::NotSentBySender
+pub aerorsync::aerorsync::tree_driver::EntryFailure::SizeMismatch
+pub aerorsync::aerorsync::tree_driver::EntryFailure::SizeMismatch::announced: i64
+pub aerorsync::aerorsync::tree_driver::EntryFailure::SizeMismatch::received: u64
+pub aerorsync::aerorsync::tree_driver::EntryFailure::SpecialUnsupported
+pub aerorsync::aerorsync::tree_driver::EntryFailure::UnsafeSymlink
+pub aerorsync::aerorsync::tree_driver::EntryFailure::WholeFileChecksumMismatch
+impl core::clone::Clone for aerorsync::aerorsync::tree_driver::EntryFailure
+pub fn aerorsync::aerorsync::tree_driver::EntryFailure::clone(&self) -> aerorsync::aerorsync::tree_driver::EntryFailure
+impl core::cmp::Eq for aerorsync::aerorsync::tree_driver::EntryFailure
+impl core::cmp::PartialEq for aerorsync::aerorsync::tree_driver::EntryFailure
+pub fn aerorsync::aerorsync::tree_driver::EntryFailure::eq(&self, &aerorsync::aerorsync::tree_driver::EntryFailure) -> bool
+impl core::fmt::Debug for aerorsync::aerorsync::tree_driver::EntryFailure
+pub fn aerorsync::aerorsync::tree_driver::EntryFailure::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Copy for aerorsync::aerorsync::tree_driver::EntryFailure
+impl core::marker::StructuralPartialEq for aerorsync::aerorsync::tree_driver::EntryFailure
+impl core::marker::Freeze for aerorsync::aerorsync::tree_driver::EntryFailure
+impl core::marker::Send for aerorsync::aerorsync::tree_driver::EntryFailure
+impl core::marker::Sync for aerorsync::aerorsync::tree_driver::EntryFailure
+impl core::marker::Unpin for aerorsync::aerorsync::tree_driver::EntryFailure
+impl core::marker::UnsafeUnpin for aerorsync::aerorsync::tree_driver::EntryFailure
+impl core::panic::unwind_safe::RefUnwindSafe for aerorsync::aerorsync::tree_driver::EntryFailure
+impl core::panic::unwind_safe::UnwindSafe for aerorsync::aerorsync::tree_driver::EntryFailure
+pub enum aerorsync::aerorsync::tree_driver::EntryResult
+pub aerorsync::aerorsync::tree_driver::EntryResult::Committed
+pub aerorsync::aerorsync::tree_driver::EntryResult::Failed(aerorsync::aerorsync::tree_driver::EntryFailure)
+pub aerorsync::aerorsync::tree_driver::EntryResult::Skipped
+impl core::clone::Clone for aerorsync::aerorsync::tree_driver::EntryResult
+pub fn aerorsync::aerorsync::tree_driver::EntryResult::clone(&self) -> aerorsync::aerorsync::tree_driver::EntryResult
+impl core::cmp::Eq for aerorsync::aerorsync::tree_driver::EntryResult
+impl core::cmp::PartialEq for aerorsync::aerorsync::tree_driver::EntryResult
+pub fn aerorsync::aerorsync::tree_driver::EntryResult::eq(&self, &aerorsync::aerorsync::tree_driver::EntryResult) -> bool
+impl core::fmt::Debug for aerorsync::aerorsync::tree_driver::EntryResult
+pub fn aerorsync::aerorsync::tree_driver::EntryResult::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Copy for aerorsync::aerorsync::tree_driver::EntryResult
+impl core::marker::StructuralPartialEq for aerorsync::aerorsync::tree_driver::EntryResult
+impl core::marker::Freeze for aerorsync::aerorsync::tree_driver::EntryResult
+impl core::marker::Send for aerorsync::aerorsync::tree_driver::EntryResult
+impl core::marker::Sync for aerorsync::aerorsync::tree_driver::EntryResult
+impl core::marker::Unpin for aerorsync::aerorsync::tree_driver::EntryResult
+impl core::marker::UnsafeUnpin for aerorsync::aerorsync::tree_driver::EntryResult
+impl core::panic::unwind_safe::RefUnwindSafe for aerorsync::aerorsync::tree_driver::EntryResult
+impl core::panic::unwind_safe::UnwindSafe for aerorsync::aerorsync::tree_driver::EntryResult
+pub enum aerorsync::aerorsync::tree_driver::TreeListError
+pub aerorsync::aerorsync::tree_driver::TreeListError::TooManyEntries
+pub aerorsync::aerorsync::tree_driver::TreeListError::TooManyEntries::limit: usize
+pub aerorsync::aerorsync::tree_driver::TreeListError::TooManySegments
+pub aerorsync::aerorsync::tree_driver::TreeListError::TooManySegments::limit: usize
+impl core::clone::Clone for aerorsync::aerorsync::tree_driver::TreeListError
+pub fn aerorsync::aerorsync::tree_driver::TreeListError::clone(&self) -> aerorsync::aerorsync::tree_driver::TreeListError
+impl core::cmp::Eq for aerorsync::aerorsync::tree_driver::TreeListError
+impl core::cmp::PartialEq for aerorsync::aerorsync::tree_driver::TreeListError
+pub fn aerorsync::aerorsync::tree_driver::TreeListError::eq(&self, &aerorsync::aerorsync::tree_driver::TreeListError) -> bool
+impl core::convert::From<aerorsync::aerorsync::tree_driver::TreeListError> for aerorsync::aerorsync::types::AerorsyncError
+pub fn aerorsync::aerorsync::types::AerorsyncError::from(aerorsync::aerorsync::tree_driver::TreeListError) -> Self
+impl core::error::Error for aerorsync::aerorsync::tree_driver::TreeListError
+impl core::fmt::Debug for aerorsync::aerorsync::tree_driver::TreeListError
+pub fn aerorsync::aerorsync::tree_driver::TreeListError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::fmt::Display for aerorsync::aerorsync::tree_driver::TreeListError
+pub fn aerorsync::aerorsync::tree_driver::TreeListError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for aerorsync::aerorsync::tree_driver::TreeListError
+impl core::marker::Freeze for aerorsync::aerorsync::tree_driver::TreeListError
+impl core::marker::Send for aerorsync::aerorsync::tree_driver::TreeListError
+impl core::marker::Sync for aerorsync::aerorsync::tree_driver::TreeListError
+impl core::marker::Unpin for aerorsync::aerorsync::tree_driver::TreeListError
+impl core::marker::UnsafeUnpin for aerorsync::aerorsync::tree_driver::TreeListError
+impl core::panic::unwind_safe::RefUnwindSafe for aerorsync::aerorsync::tree_driver::TreeListError
+impl core::panic::unwind_safe::UnwindSafe for aerorsync::aerorsync::tree_driver::TreeListError
+pub enum aerorsync::aerorsync::tree_driver::TreeNdx
+pub aerorsync::aerorsync::tree_driver::TreeNdx::DelStats
+pub aerorsync::aerorsync::tree_driver::TreeNdx::Done
+pub aerorsync::aerorsync::tree_driver::TreeNdx::FlistEof
+pub aerorsync::aerorsync::tree_driver::TreeNdx::Item(i32)
+pub aerorsync::aerorsync::tree_driver::TreeNdx::Segment
+pub aerorsync::aerorsync::tree_driver::TreeNdx::Segment::dir_ndx: i32
+impl core::clone::Clone for aerorsync::aerorsync::tree_driver::TreeNdx
+pub fn aerorsync::aerorsync::tree_driver::TreeNdx::clone(&self) -> aerorsync::aerorsync::tree_driver::TreeNdx
+impl core::cmp::Eq for aerorsync::aerorsync::tree_driver::TreeNdx
+impl core::cmp::PartialEq for aerorsync::aerorsync::tree_driver::TreeNdx
+pub fn aerorsync::aerorsync::tree_driver::TreeNdx::eq(&self, &aerorsync::aerorsync::tree_driver::TreeNdx) -> bool
+impl core::fmt::Debug for aerorsync::aerorsync::tree_driver::TreeNdx
+pub fn aerorsync::aerorsync::tree_driver::TreeNdx::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Copy for aerorsync::aerorsync::tree_driver::TreeNdx
+impl core::marker::StructuralPartialEq for aerorsync::aerorsync::tree_driver::TreeNdx
+impl core::marker::Freeze for aerorsync::aerorsync::tree_driver::TreeNdx
+impl core::marker::Send for aerorsync::aerorsync::tree_driver::TreeNdx
+impl core::marker::Sync for aerorsync::aerorsync::tree_driver::TreeNdx
+impl core::marker::Unpin for aerorsync::aerorsync::tree_driver::TreeNdx
+impl core::marker::UnsafeUnpin for aerorsync::aerorsync::tree_driver::TreeNdx
+impl core::panic::unwind_safe::RefUnwindSafe for aerorsync::aerorsync::tree_driver::TreeNdx
+impl core::panic::unwind_safe::UnwindSafe for aerorsync::aerorsync::tree_driver::TreeNdx
+pub enum aerorsync::aerorsync::tree_driver::TreePathError
+pub aerorsync::aerorsync::tree_driver::TreePathError::AbsoluteName
+pub aerorsync::aerorsync::tree_driver::TreePathError::DotComponent
+pub aerorsync::aerorsync::tree_driver::TreePathError::EmptyComponent
+pub aerorsync::aerorsync::tree_driver::TreePathError::EmptyName
+pub aerorsync::aerorsync::tree_driver::TreePathError::NulByte
+pub aerorsync::aerorsync::tree_driver::TreePathError::TooLong
+pub aerorsync::aerorsync::tree_driver::TreePathError::WindowsPathSyntax
+impl core::clone::Clone for aerorsync::aerorsync::tree_driver::TreePathError
+pub fn aerorsync::aerorsync::tree_driver::TreePathError::clone(&self) -> aerorsync::aerorsync::tree_driver::TreePathError
+impl core::cmp::Eq for aerorsync::aerorsync::tree_driver::TreePathError
+impl core::cmp::PartialEq for aerorsync::aerorsync::tree_driver::TreePathError
+pub fn aerorsync::aerorsync::tree_driver::TreePathError::eq(&self, &aerorsync::aerorsync::tree_driver::TreePathError) -> bool
+impl core::convert::From<aerorsync::aerorsync::tree_driver::TreePathError> for aerorsync::aerorsync::types::AerorsyncError
+pub fn aerorsync::aerorsync::types::AerorsyncError::from(aerorsync::aerorsync::tree_driver::TreePathError) -> Self
+impl core::error::Error for aerorsync::aerorsync::tree_driver::TreePathError
+impl core::fmt::Debug for aerorsync::aerorsync::tree_driver::TreePathError
+pub fn aerorsync::aerorsync::tree_driver::TreePathError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::fmt::Display for aerorsync::aerorsync::tree_driver::TreePathError
+pub fn aerorsync::aerorsync::tree_driver::TreePathError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Copy for aerorsync::aerorsync::tree_driver::TreePathError
+impl core::marker::StructuralPartialEq for aerorsync::aerorsync::tree_driver::TreePathError
+impl core::marker::Freeze for aerorsync::aerorsync::tree_driver::TreePathError
+impl core::marker::Send for aerorsync::aerorsync::tree_driver::TreePathError
+impl core::marker::Sync for aerorsync::aerorsync::tree_driver::TreePathError
+impl core::marker::Unpin for aerorsync::aerorsync::tree_driver::TreePathError
+impl core::marker::UnsafeUnpin for aerorsync::aerorsync::tree_driver::TreePathError
+impl core::panic::unwind_safe::RefUnwindSafe for aerorsync::aerorsync::tree_driver::TreePathError
+impl core::panic::unwind_safe::UnwindSafe for aerorsync::aerorsync::tree_driver::TreePathError
+pub struct aerorsync::aerorsync::tree_driver::DirSegment
+pub aerorsync::aerorsync::tree_driver::DirSegment::dir_ndx: core::option::Option<i32>
+pub aerorsync::aerorsync::tree_driver::DirSegment::entries: alloc::vec::Vec<aerorsync::aerorsync::tree_driver::TreeEntry>
+pub aerorsync::aerorsync::tree_driver::DirSegment::gap_ndx: i32
+pub aerorsync::aerorsync::tree_driver::DirSegment::ndx_start: i32
+impl core::clone::Clone for aerorsync::aerorsync::tree_driver::DirSegment
+pub fn aerorsync::aerorsync::tree_driver::DirSegment::clone(&self) -> aerorsync::aerorsync::tree_driver::DirSegment
+impl core::fmt::Debug for aerorsync::aerorsync::tree_driver::DirSegment
+pub fn aerorsync::aerorsync::tree_driver::DirSegment::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Freeze for aerorsync::aerorsync::tree_driver::DirSegment
+impl core::marker::Send for aerorsync::aerorsync::tree_driver::DirSegment
+impl core::marker::Sync for aerorsync::aerorsync::tree_driver::DirSegment
+impl core::marker::Unpin for aerorsync::aerorsync::tree_driver::DirSegment
+impl core::marker::UnsafeUnpin for aerorsync::aerorsync::tree_driver::DirSegment
+impl core::panic::unwind_safe::RefUnwindSafe for aerorsync::aerorsync::tree_driver::DirSegment
+impl core::panic::unwind_safe::UnwindSafe for aerorsync::aerorsync::tree_driver::DirSegment
+pub struct aerorsync::aerorsync::tree_driver::SessionFileList
+pub aerorsync::aerorsync::tree_driver::SessionFileList::gid_names: aerorsync::aerorsync::real_wire::IdNameList
+pub aerorsync::aerorsync::tree_driver::SessionFileList::segments: alloc::vec::Vec<aerorsync::aerorsync::tree_driver::DirSegment>
+pub aerorsync::aerorsync::tree_driver::SessionFileList::uid_names: aerorsync::aerorsync::real_wire::IdNameList
+impl aerorsync::aerorsync::tree_driver::SessionFileList
+pub fn aerorsync::aerorsync::tree_driver::SessionFileList::entries(&self) -> impl core::iter::traits::iterator::Iterator<Item = &aerorsync::aerorsync::tree_driver::TreeEntry>
+pub fn aerorsync::aerorsync::tree_driver::SessionFileList::is_empty(&self) -> bool
+pub fn aerorsync::aerorsync::tree_driver::SessionFileList::len(&self) -> usize
+impl core::clone::Clone for aerorsync::aerorsync::tree_driver::SessionFileList
+pub fn aerorsync::aerorsync::tree_driver::SessionFileList::clone(&self) -> aerorsync::aerorsync::tree_driver::SessionFileList
+impl core::default::Default for aerorsync::aerorsync::tree_driver::SessionFileList
+pub fn aerorsync::aerorsync::tree_driver::SessionFileList::default() -> aerorsync::aerorsync::tree_driver::SessionFileList
+impl core::fmt::Debug for aerorsync::aerorsync::tree_driver::SessionFileList
+pub fn aerorsync::aerorsync::tree_driver::SessionFileList::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Freeze for aerorsync::aerorsync::tree_driver::SessionFileList
+impl core::marker::Send for aerorsync::aerorsync::tree_driver::SessionFileList
+impl core::marker::Sync for aerorsync::aerorsync::tree_driver::SessionFileList
+impl core::marker::Unpin for aerorsync::aerorsync::tree_driver::SessionFileList
+impl core::marker::UnsafeUnpin for aerorsync::aerorsync::tree_driver::SessionFileList
+impl core::panic::unwind_safe::RefUnwindSafe for aerorsync::aerorsync::tree_driver::SessionFileList
+impl core::panic::unwind_safe::UnwindSafe for aerorsync::aerorsync::tree_driver::SessionFileList
+pub struct aerorsync::aerorsync::tree_driver::TreeDownloadOptions
+pub aerorsync::aerorsync::tree_driver::TreeDownloadOptions::fail_on_metadata_loss: bool
+pub aerorsync::aerorsync::tree_driver::TreeDownloadOptions::limits: aerorsync::aerorsync::tree_driver::TreeListLimits
+pub aerorsync::aerorsync::tree_driver::TreeDownloadOptions::preserve_acls: bool
+pub aerorsync::aerorsync::tree_driver::TreeDownloadOptions::preserve_xattrs: bool
+impl core::clone::Clone for aerorsync::aerorsync::tree_driver::TreeDownloadOptions
+pub fn aerorsync::aerorsync::tree_driver::TreeDownloadOptions::clone(&self) -> aerorsync::aerorsync::tree_driver::TreeDownloadOptions
+impl core::default::Default for aerorsync::aerorsync::tree_driver::TreeDownloadOptions
+pub fn aerorsync::aerorsync::tree_driver::TreeDownloadOptions::default() -> aerorsync::aerorsync::tree_driver::TreeDownloadOptions
+impl core::fmt::Debug for aerorsync::aerorsync::tree_driver::TreeDownloadOptions
+pub fn aerorsync::aerorsync::tree_driver::TreeDownloadOptions::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Copy for aerorsync::aerorsync::tree_driver::TreeDownloadOptions
+impl core::marker::Freeze for aerorsync::aerorsync::tree_driver::TreeDownloadOptions
+impl core::marker::Send for aerorsync::aerorsync::tree_driver::TreeDownloadOptions
+impl core::marker::Sync for aerorsync::aerorsync::tree_driver::TreeDownloadOptions
+impl core::marker::Unpin for aerorsync::aerorsync::tree_driver::TreeDownloadOptions
+impl core::marker::UnsafeUnpin for aerorsync::aerorsync::tree_driver::TreeDownloadOptions
+impl core::panic::unwind_safe::RefUnwindSafe for aerorsync::aerorsync::tree_driver::TreeDownloadOptions
+impl core::panic::unwind_safe::UnwindSafe for aerorsync::aerorsync::tree_driver::TreeDownloadOptions
+pub struct aerorsync::aerorsync::tree_driver::TreeDownloadOutcome
+pub aerorsync::aerorsync::tree_driver::TreeDownloadOutcome::io_error: i32
+pub aerorsync::aerorsync::tree_driver::TreeDownloadOutcome::results: alloc::vec::Vec<(i32, aerorsync::aerorsync::tree_driver::EntryResult)>
+pub aerorsync::aerorsync::tree_driver::TreeDownloadOutcome::summary: aerorsync::aerorsync::real_wire::SummaryFrame
+pub aerorsync::aerorsync::tree_driver::TreeDownloadOutcome::warnings: alloc::vec::Vec<alloc::string::String>
+impl core::fmt::Debug for aerorsync::aerorsync::tree_driver::TreeDownloadOutcome
+pub fn aerorsync::aerorsync::tree_driver::TreeDownloadOutcome::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Freeze for aerorsync::aerorsync::tree_driver::TreeDownloadOutcome
+impl core::marker::Send for aerorsync::aerorsync::tree_driver::TreeDownloadOutcome
+impl core::marker::Sync for aerorsync::aerorsync::tree_driver::TreeDownloadOutcome
+impl core::marker::Unpin for aerorsync::aerorsync::tree_driver::TreeDownloadOutcome
+impl core::marker::UnsafeUnpin for aerorsync::aerorsync::tree_driver::TreeDownloadOutcome
+impl core::panic::unwind_safe::RefUnwindSafe for aerorsync::aerorsync::tree_driver::TreeDownloadOutcome
+impl core::panic::unwind_safe::UnwindSafe for aerorsync::aerorsync::tree_driver::TreeDownloadOutcome
+pub struct aerorsync::aerorsync::tree_driver::TreeEntry
+pub aerorsync::aerorsync::tree_driver::TreeEntry::device_or_special: bool
+pub aerorsync::aerorsync::tree_driver::TreeEntry::entry: aerorsync::aerorsync::real_wire::FileListEntry
+pub aerorsync::aerorsync::tree_driver::TreeEntry::ndx: i32
+pub aerorsync::aerorsync::tree_driver::TreeEntry::resolved: aerorsync::aerorsync::session_state::ResolvedMetadata
+pub aerorsync::aerorsync::tree_driver::TreeEntry::wire_pos: usize
+impl core::clone::Clone for aerorsync::aerorsync::tree_driver::TreeEntry
+pub fn aerorsync::aerorsync::tree_driver::TreeEntry::clone(&self) -> aerorsync::aerorsync::tree_driver::TreeEntry
+impl core::fmt::Debug for aerorsync::aerorsync::tree_driver::TreeEntry
+pub fn aerorsync::aerorsync::tree_driver::TreeEntry::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Freeze for aerorsync::aerorsync::tree_driver::TreeEntry
+impl core::marker::Send for aerorsync::aerorsync::tree_driver::TreeEntry
+impl core::marker::Sync for aerorsync::aerorsync::tree_driver::TreeEntry
+impl core::marker::Unpin for aerorsync::aerorsync::tree_driver::TreeEntry
+impl core::marker::UnsafeUnpin for aerorsync::aerorsync::tree_driver::TreeEntry
+impl core::panic::unwind_safe::RefUnwindSafe for aerorsync::aerorsync::tree_driver::TreeEntry
+impl core::panic::unwind_safe::UnwindSafe for aerorsync::aerorsync::tree_driver::TreeEntry
+pub struct aerorsync::aerorsync::tree_driver::TreeListLimits
+pub aerorsync::aerorsync::tree_driver::TreeListLimits::max_entries: usize
+pub aerorsync::aerorsync::tree_driver::TreeListLimits::max_entry_bytes: usize
+pub aerorsync::aerorsync::tree_driver::TreeListLimits::max_segments: usize
+impl core::clone::Clone for aerorsync::aerorsync::tree_driver::TreeListLimits
+pub fn aerorsync::aerorsync::tree_driver::TreeListLimits::clone(&self) -> aerorsync::aerorsync::tree_driver::TreeListLimits
+impl core::cmp::Eq for aerorsync::aerorsync::tree_driver::TreeListLimits
+impl core::cmp::PartialEq for aerorsync::aerorsync::tree_driver::TreeListLimits
+pub fn aerorsync::aerorsync::tree_driver::TreeListLimits::eq(&self, &aerorsync::aerorsync::tree_driver::TreeListLimits) -> bool
+impl core::default::Default for aerorsync::aerorsync::tree_driver::TreeListLimits
+pub fn aerorsync::aerorsync::tree_driver::TreeListLimits::default() -> Self
+impl core::fmt::Debug for aerorsync::aerorsync::tree_driver::TreeListLimits
+pub fn aerorsync::aerorsync::tree_driver::TreeListLimits::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Copy for aerorsync::aerorsync::tree_driver::TreeListLimits
+impl core::marker::StructuralPartialEq for aerorsync::aerorsync::tree_driver::TreeListLimits
+impl core::marker::Freeze for aerorsync::aerorsync::tree_driver::TreeListLimits
+impl core::marker::Send for aerorsync::aerorsync::tree_driver::TreeListLimits
+impl core::marker::Sync for aerorsync::aerorsync::tree_driver::TreeListLimits
+impl core::marker::Unpin for aerorsync::aerorsync::tree_driver::TreeListLimits
+impl core::marker::UnsafeUnpin for aerorsync::aerorsync::tree_driver::TreeListLimits
+impl core::panic::unwind_safe::RefUnwindSafe for aerorsync::aerorsync::tree_driver::TreeListLimits
+impl core::panic::unwind_safe::UnwindSafe for aerorsync::aerorsync::tree_driver::TreeListLimits
+pub struct aerorsync::aerorsync::tree_driver::TreeListStart
+pub aerorsync::aerorsync::tree_driver::TreeListStart::gid_names: aerorsync::aerorsync::real_wire::IdNameList
+pub aerorsync::aerorsync::tree_driver::TreeListStart::initial: aerorsync::aerorsync::tree_driver::DirSegment
+pub aerorsync::aerorsync::tree_driver::TreeListStart::state: aerorsync::aerorsync::tree_driver::TreeListState
+pub aerorsync::aerorsync::tree_driver::TreeListStart::uid_names: aerorsync::aerorsync::real_wire::IdNameList
+impl core::fmt::Debug for aerorsync::aerorsync::tree_driver::TreeListStart
+pub fn aerorsync::aerorsync::tree_driver::TreeListStart::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Freeze for aerorsync::aerorsync::tree_driver::TreeListStart
+impl core::marker::Send for aerorsync::aerorsync::tree_driver::TreeListStart
+impl core::marker::Sync for aerorsync::aerorsync::tree_driver::TreeListStart
+impl core::marker::Unpin for aerorsync::aerorsync::tree_driver::TreeListStart
+impl core::marker::UnsafeUnpin for aerorsync::aerorsync::tree_driver::TreeListStart
+impl core::panic::unwind_safe::RefUnwindSafe for aerorsync::aerorsync::tree_driver::TreeListStart
+impl core::panic::unwind_safe::UnwindSafe for aerorsync::aerorsync::tree_driver::TreeListStart
+pub struct aerorsync::aerorsync::tree_driver::TreeListState
+pub aerorsync::aerorsync::tree_driver::TreeListState::buffered: alloc::vec::Vec<u8>
+pub aerorsync::aerorsync::tree_driver::TreeListState::codec_state: aerorsync::aerorsync::real_wire::FileListCodecState
+pub aerorsync::aerorsync::tree_driver::TreeListState::io_error: i32
+pub aerorsync::aerorsync::tree_driver::TreeListState::next_ndx: i32
+pub aerorsync::aerorsync::tree_driver::TreeListState::tables: aerorsync::aerorsync::session_state::SessionTables
+pub aerorsync::aerorsync::tree_driver::TreeListState::total_entries: usize
+pub aerorsync::aerorsync::tree_driver::TreeListState::total_segments: usize
+impl aerorsync::aerorsync::tree_driver::TreeListState
+pub fn aerorsync::aerorsync::tree_driver::TreeListState::new(bool) -> Self
+impl core::fmt::Debug for aerorsync::aerorsync::tree_driver::TreeListState
+pub fn aerorsync::aerorsync::tree_driver::TreeListState::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Freeze for aerorsync::aerorsync::tree_driver::TreeListState
+impl core::marker::Send for aerorsync::aerorsync::tree_driver::TreeListState
+impl core::marker::Sync for aerorsync::aerorsync::tree_driver::TreeListState
+impl core::marker::Unpin for aerorsync::aerorsync::tree_driver::TreeListState
+impl core::marker::UnsafeUnpin for aerorsync::aerorsync::tree_driver::TreeListState
+impl core::panic::unwind_safe::RefUnwindSafe for aerorsync::aerorsync::tree_driver::TreeListState
+impl core::panic::unwind_safe::UnwindSafe for aerorsync::aerorsync::tree_driver::TreeListState
+pub const aerorsync::aerorsync::tree_driver::DEFAULT_MAX_TREE_ENTRIES: usize
+pub const aerorsync::aerorsync::tree_driver::DEFAULT_MAX_TREE_SEGMENTS: usize
+pub const aerorsync::aerorsync::tree_driver::PATH_MAX_BYTES: usize
+pub fn aerorsync::aerorsync::tree_driver::classify_tree_ndx(i32) -> aerorsync::aerorsync::tree_driver::TreeNdx
+pub fn aerorsync::aerorsync::tree_driver::flist_entry_cmp(&aerorsync::aerorsync::real_wire::FileListEntry, &aerorsync::aerorsync::real_wire::FileListEntry) -> core::cmp::Ordering
+pub fn aerorsync::aerorsync::tree_driver::is_windows_path_escape(&[u8]) -> bool
+pub fn aerorsync::aerorsync::tree_driver::is_windows_unrepresentable(&[u8]) -> bool
+pub fn aerorsync::aerorsync::tree_driver::tree_entry_cmp(&aerorsync::aerorsync::tree_driver::TreeEntry, &aerorsync::aerorsync::tree_driver::TreeEntry) -> core::cmp::Ordering
+pub fn aerorsync::aerorsync::tree_driver::tree_entry_local_path(&std::path::Path, &[u8]) -> core::result::Result<std::path::PathBuf, aerorsync::aerorsync::tree_driver::TreePathError>
 pub mod aerorsync::aerorsync::types
 pub enum aerorsync::aerorsync::types::AerorsyncErrorKind
 pub aerorsync::aerorsync::types::AerorsyncErrorKind::Cancelled
@@ -2621,6 +3192,10 @@ pub fn aerorsync::aerorsync::types::AerorsyncError::unexpected_message(impl core
 pub fn aerorsync::aerorsync::types::AerorsyncError::unsupported_version(impl core::convert::Into<alloc::string::String>) -> Self
 impl core::clone::Clone for aerorsync::aerorsync::types::AerorsyncError
 pub fn aerorsync::aerorsync::types::AerorsyncError::clone(&self) -> aerorsync::aerorsync::types::AerorsyncError
+impl core::convert::From<aerorsync::aerorsync::tree_driver::TreeListError> for aerorsync::aerorsync::types::AerorsyncError
+pub fn aerorsync::aerorsync::types::AerorsyncError::from(aerorsync::aerorsync::tree_driver::TreeListError) -> Self
+impl core::convert::From<aerorsync::aerorsync::tree_driver::TreePathError> for aerorsync::aerorsync::types::AerorsyncError
+pub fn aerorsync::aerorsync::types::AerorsyncError::from(aerorsync::aerorsync::tree_driver::TreePathError) -> Self
 impl core::error::Error for aerorsync::aerorsync::types::AerorsyncError
 impl core::fmt::Debug for aerorsync::aerorsync::types::AerorsyncError
 pub fn aerorsync::aerorsync::types::AerorsyncError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
@@ -2804,6 +3379,7 @@ pub const aerorsync::aerorsync::xattr_fs::MAX_XATTR_PAIRS: usize
 pub const aerorsync::aerorsync::xattr_fs::MAX_XATTR_TOTAL_BYTES: usize
 pub const aerorsync::aerorsync::xattr_fs::USER_XATTR_PREFIX: &str
 pub fn aerorsync::aerorsync::xattr_fs::apply_xattrs(&std::path::Path, &[aerorsync::aerorsync::real_wire::XattrPair], bool) -> aerorsync::aerorsync::xattr_fs::XattrApplyOutcome
+pub fn aerorsync::aerorsync::xattr_fs::check_xattrs_for_send(&[aerorsync::aerorsync::real_wire::XattrPair]) -> core::result::Result<(), aerorsync::aerorsync::xattr_fs::XattrSanitizeError>
 pub fn aerorsync::aerorsync::xattr_fs::fs_supports_xattrs(&std::path::Path) -> bool
 pub fn aerorsync::aerorsync::xattr_fs::read_user_xattrs(&std::path::Path) -> core::option::Option<alloc::vec::Vec<aerorsync::aerorsync::real_wire::XattrPair>>
 pub fn aerorsync::aerorsync::xattr_fs::sanitize_xattrs_for_apply(&[aerorsync::aerorsync::real_wire::XattrPair]) -> core::result::Result<alloc::vec::Vec<(alloc::string::String, alloc::vec::Vec<u8>)>, aerorsync::aerorsync::xattr_fs::XattrSanitizeError>

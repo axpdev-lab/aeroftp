@@ -369,7 +369,8 @@
             "fieldExpectsEmail": "Det här fältet förväntar sig e-postadressen till ditt konto",
             "fieldNotEmail": "Använd ditt användarnamn här, inte din e-post",
             "fieldAwsAccessKeyId": "Ett AWS access key ID börjar med AKIA eller ASIA och har 20 tecken",
-            "fieldR2AccountId": "Cloudflare-konto-ID:t har 32 hexadecimala tecken"
+            "fieldR2AccountId": "Cloudflare-konto-ID:t har 32 hexadecimala tecken",
+            "launchFolderUnavailable": "Länkens mapp {folder} kunde inte öppnas, så {shown} visas i stället."
         },
         "connectUrl": {
             "title": "Anslut till URL",
@@ -6763,6 +6764,16 @@
             "signInNeedsProfileTitle": "{provider} behöver sin sparade inloggning",
             "signInNeedsProfile": "{provider} loggar in via sin egen webbläsarbehörighet, som en länk inte kan bära. Lägg till och auktorisera kontot i Mina servrar och öppna sedan {scheme}://<profilnamn>/mapp/.",
             "signInNameTheProfile": "Flera {provider}-konton är sparade. Ange vilket som ska öppnas: {scheme}://<profilnamn>/mapp/."
+        },
+        "urlHandlers": {
+            "title": "Protokolllänkar",
+            "confirm": "En annan app vill öppna den här länken",
+            "insecure": "Den här anslutningen är kanske inte krypterad",
+            "enabled": "Acceptera länkar",
+            "saved": "Använd sparade inloggningsuppgifter",
+            "makeDefault": "Gör till standard",
+            "enableFirst": "Aktivera \"Acceptera länkar\" först för att göra AeroFTP till standard",
+            "regionConflict": "Värden finns i regionen {hostRegion}, men länken begär regionen {region}"
         }
     }
 }

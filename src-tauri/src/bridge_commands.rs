@@ -789,10 +789,13 @@ fn without_private_export_options(entry: &Value) -> Value {
     entry
 }
 
-/// Write one bridge-import secret scoped to `user_id` when captured. AWS STS
-/// session tokens (`aws_session_token_*`) use the explicitly typed private-token
-/// writer so a secondary account with an empty partition gets its own partition
-/// row without ever touching the legacy owner's shared vault fallback.
+/// Write one bridge-import secret scoped to `user_id` when captured. Private
+/// tokens (`private_token_type`, including `aws_session_token_*` and
+/// `filen_api_key_*`) use the explicitly typed private-token writer so a
+/// secondary account writes strictly into its own partition row without ever
+/// touching the legacy owner's shared vault fallback. Verified imported Filen
+/// API keys are stamped as explicit account-owned writes so alignment on a
+/// shared profile id never drops them as legacy copies.
 pub(crate) fn store_bridge_import_secret_for_user(
     store: &CredentialStore,
     user_id: Option<i64>,
@@ -817,9 +820,7 @@ pub(crate) fn store_bridge_import_secret_for_user(
                     // itself fails is reported alongside the write error, not
                     // discarded: a silently skipped rollback leaves the new
                     // secret in the shared vault.
-                    let kind = key
-                        .starts_with("aws_session_token_")
-                        .then_some("aws_session_token");
+                    let kind = crate::user_partitions::private_token_type(key);
                     match crate::user_partitions::restore_credential_for_user(
                         store, uid, key, kind, secret, &prior,
                     ) {
@@ -880,21 +881,20 @@ fn store_bridge_import_secret_for_user_inner(
     key: &str,
     secret: &str,
 ) -> Result<(), String> {
-    if key.starts_with("aws_session_token_") {
+    if let Some(kind) = crate::user_partitions::private_token_type(key) {
         return match user_id {
+            Some(uid) if kind == "filen_api_key" => {
+                crate::user_partitions::store_signed_in_credential_for_user_typed_dual(
+                    store, uid, key, kind, secret,
+                )
+            }
             Some(uid) => crate::user_partitions::store_credential_for_user_typed_dual(
-                store,
-                uid,
-                key,
-                "aws_session_token",
-                secret,
+                store, uid, key, kind, secret,
             ),
             // Confirmed legacy-only (the wrapper refused an active account):
             // the shared vault is the token's only home, never a re-resolved
             // active account's partition.
-            None => store
-                .store(key, secret)
-                .map_err(|e| format!("Store credential in vault: {e}")),
+            None => crate::user_partitions::store_vault_without_account(store, key, secret),
         };
     }
     match user_id {
@@ -902,9 +902,7 @@ fn store_bridge_import_secret_for_user_inner(
             crate::user_partitions::store_credential_for_user_dual(store, uid, key, secret)
         }
         // Same legacy-only rule as the token branch above.
-        None => store
-            .store(key, secret)
-            .map_err(|e| format!("Store credential in vault: {e}")),
+        None => crate::user_partitions::store_vault_without_account(store, key, secret),
     }
 }
 
@@ -918,7 +916,7 @@ pub(crate) fn delete_bridge_import_secret_for_user(
     key: &str,
 ) -> Result<(), String> {
     match user_id {
-        Some(uid) if key.starts_with("aws_session_token_") => {
+        Some(uid) if crate::user_partitions::private_token_type(key).is_some() => {
             crate::user_partitions::delete_imported_credential_for_user(store, uid, key)
         }
         _ => crate::user_partitions::delete_credential_dual_as(store, user_id, key),
@@ -2156,12 +2154,14 @@ fn zoho_folder_id_from_initial_path(initial_path: Option<&str>) -> Option<String
 /// (`<name>-path`, `remote = <name>:<path>`), the same shape it already uses
 /// for a pinned S3 bucket. Only path-rooted protocols qualify; a root of `/`
 /// or an empty value means "the remote itself" and carries nothing.
+/// kDrive uses an explicit `root_folder_id` and the start path is carried by
+/// the alias.
 pub fn inject_rclone_path_export_options(
     options: &mut Option<Value>,
     protocol: &str,
     initial_path: Option<&str>,
 ) {
-    if !matches!(protocol, "sftp" | "ftp" | "ftps" | "webdav") {
+    if !matches!(protocol, "sftp" | "ftp" | "ftps" | "webdav" | "kdrive") {
         return;
     }
     let Some(path) = initial_path.filter(|p| !p.is_empty() && *p != "/") else {
@@ -2518,14 +2518,10 @@ fn vault_export_password_for_user(
         .ok()
         .flatten()
         .map(|s| s.to_string())?;
-    let pw = serde_json::from_str::<Value>(&stored)
-        .ok()
-        .and_then(|v| {
-            v.get("password")
-                .and_then(|x| x.as_str())
-                .map(str::to_string)
-        })
-        .unwrap_or_else(|| stored.trim_matches('"').to_string());
+    // A structured record carries its password under a credential key; a
+    // bare stored password is the password itself, quotes included, read
+    // through the same parser every other reader of this entry uses.
+    let pw = crate::profile_loader::parse_server_credential(&stored, "").1;
     Some(pw).filter(|pw| !pw.is_empty())
 }
 
@@ -2705,6 +2701,9 @@ async fn export_bridge_profiles_for_owner(
                         inject_rclone_proton_export_options(&mut opts, st, read_user, &proto, &id);
                         inject_rclone_onedrive_export_options(&mut opts, st, read_user, &proto, &id);
                         let initial_path = e.get("initialPath").and_then(|v| v.as_str());
+                        if proto == "kdrive" {
+                            inject_rclone_path_export_options(&mut opts, &proto, initial_path);
+                        }
                         inject_rclone_zoho_export_options(&mut opts, &proto, initial_path);
                         if proto == "zohoworkdrive" {
                             ensure_zoho_rclone_root_folder(&mut opts, &id, read_user).await;
@@ -3664,6 +3663,24 @@ mod tests {
                 .map(|s| s.trim().is_empty())
                 .unwrap_or(true),
             "team id must not become root_folder_id: {opts:?}"
+        );
+    }
+
+    #[test]
+    fn inject_kdrive_export_preserves_drive_id_and_adds_initial_path() {
+        let mut opts = Some(json!({ "drive_id": "12345" }));
+        inject_rclone_path_export_options(&mut opts, "kdrive", Some("/Private/Documents"));
+        assert_eq!(
+            opts.as_ref()
+                .and_then(|o| o.get("drive_id"))
+                .and_then(|v| v.as_str()),
+            Some("12345")
+        );
+        assert_eq!(
+            opts.as_ref()
+                .and_then(|o| o.get("initial_path"))
+                .and_then(|v| v.as_str()),
+            Some("/Private/Documents")
         );
     }
 
@@ -4912,6 +4929,319 @@ mod tests {
             .unwrap();
         bridge_import_scan::settle(&store, scan.id()).unwrap();
         stored("a write read by its key");
+    }
+
+    /// MAY-02 regression: cancelling a bridge import scan for a non-owner
+    /// account B whose imported Filen API key shares both profile id AND
+    /// secret value with legacy owner A must remove only B's partition row and
+    /// leave A's shared vault copy untouched.
+    #[test]
+    fn cancelling_non_owner_bridge_import_filen_key_preserves_owners_identical_vault_copy() {
+        let _env = crate::test_env::lock();
+        let _partition = crate::user_partitions::test_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let prev_xdg = std::env::var_os("XDG_CONFIG_HOME");
+        let prev_pass = std::env::var_os("AEROFTP_USER_PASSPHRASE");
+        std::env::set_var("XDG_CONFIG_HOME", dir.path());
+        std::env::remove_var("AEROFTP_USER_PASSPHRASE");
+        crate::credential_store::CredentialStore::clear_cache();
+        crate::credential_store::CredentialStore::bootstrap_master_password("may02-master")
+            .unwrap();
+        crate::credential_store::CredentialStore::unlock_with_master("may02-master", None).unwrap();
+        let store = crate::credential_store::CredentialStore::from_cache().unwrap();
+        crate::user_partitions::init_or_migrate_cli(&store).unwrap();
+
+        let owner_id = crate::user_partitions::cli_get_active_user(&store)
+            .unwrap()
+            .expect("owner")
+            .id;
+        let other_id = crate::user_partitions::cli_create_user(&store, "bob", None, None, None)
+            .unwrap()
+            .id;
+        let key = "filen_api_key_srv_shared";
+        let shared_secret = "IDENTICAL-FILEN-KEY";
+        // Legacy owner A holds the key in the shared vault.
+        store.store(key, shared_secret).unwrap();
+
+        // Non-owner B starts a bridge import scan with the same id and value.
+        let scan =
+            bridge_import_scan::Scan::begin(&store, Some(other_id), vec!["srv_shared".to_string()])
+                .unwrap();
+        scan.record(key, bridge_import_scan::Kind::Secret, shared_secret)
+            .unwrap();
+        store_bridge_import_secret_for_user(&store, Some(other_id), key, shared_secret).unwrap();
+        assert_eq!(
+            crate::user_partitions::resolve_credential_for_user_owner_aware(&store, other_id, key)
+                .unwrap()
+                .map(|v| v.to_string()),
+            Some(shared_secret.to_string())
+        );
+
+        // User cancels the import (profile never persisted for B): settle discards.
+        bridge_import_scan::settle(&store, scan.id()).unwrap();
+
+        // B's partition row is gone, and legacy owner A's vault copy is intact.
+        assert_eq!(
+            crate::user_partitions::resolve_credential_for_user_owner_aware(&store, other_id, key)
+                .unwrap(),
+            None,
+            "cancelled non-owner import must clear B's partition row"
+        );
+        assert_eq!(
+            store.get(key).ok().as_deref(),
+            Some(shared_secret),
+            "cancelling B's import must not delete legacy owner A's shared vault key"
+        );
+        assert_eq!(
+            crate::user_partitions::resolve_credential_for_user_owner_aware(&store, owner_id, key)
+                .unwrap()
+                .map(|v| v.to_string()),
+            Some(shared_secret.to_string())
+        );
+
+        crate::credential_store::CredentialStore::clear_cache();
+        match prev_xdg {
+            Some(v) => std::env::set_var("XDG_CONFIG_HOME", v),
+            None => std::env::remove_var("XDG_CONFIG_HOME"),
+        }
+        match prev_pass {
+            Some(v) => std::env::set_var("AEROFTP_USER_PASSPHRASE", v),
+            None => std::env::remove_var("AEROFTP_USER_PASSPHRASE"),
+        }
+    }
+
+    /// A vault and partition database of its own, unlocked, with the first
+    /// account (the legacy owner) and a second admin, so either can be
+    /// deleted. Restores the environment when dropped.
+    struct DeletedScanAccountFixture {
+        store: crate::credential_store::CredentialStore,
+        owner: i64,
+        other: i64,
+        prev_xdg: Option<std::ffi::OsString>,
+        prev_pass: Option<std::ffi::OsString>,
+        _dir: tempfile::TempDir,
+    }
+
+    impl DeletedScanAccountFixture {
+        fn new(master: &str) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let prev_xdg = std::env::var_os("XDG_CONFIG_HOME");
+            let prev_pass = std::env::var_os("AEROFTP_USER_PASSPHRASE");
+            std::env::set_var("XDG_CONFIG_HOME", dir.path());
+            std::env::remove_var("AEROFTP_USER_PASSPHRASE");
+            crate::credential_store::CredentialStore::clear_cache();
+            crate::credential_store::CredentialStore::bootstrap_master_password(master).unwrap();
+            crate::credential_store::CredentialStore::unlock_with_master(master, None).unwrap();
+            let store = crate::credential_store::CredentialStore::from_cache().unwrap();
+            crate::user_partitions::init_or_migrate_cli(&store).unwrap();
+            let owner = crate::user_partitions::cli_get_active_user(&store)
+                .unwrap()
+                .expect("owner")
+                .id;
+            let other = crate::user_partitions::cli_create_user(&store, "bob", None, None, None)
+                .unwrap()
+                .id;
+            crate::user_partitions::open_or_init_cli()
+                .unwrap()
+                .execute(
+                    "UPDATE users SET is_admin = 1 WHERE id = ?1",
+                    rusqlite::params![other],
+                )
+                .unwrap();
+            Self {
+                store,
+                owner,
+                other,
+                prev_xdg,
+                prev_pass,
+                _dir: dir,
+            }
+        }
+    }
+
+    impl Drop for DeletedScanAccountFixture {
+        fn drop(&mut self) {
+            crate::credential_store::CredentialStore::clear_cache();
+            match self.prev_xdg.take() {
+                Some(v) => std::env::set_var("XDG_CONFIG_HOME", v),
+                None => std::env::remove_var("XDG_CONFIG_HOME"),
+            }
+            match self.prev_pass.take() {
+                Some(v) => std::env::set_var("AEROFTP_USER_PASSPHRASE", v),
+                None => std::env::remove_var("AEROFTP_USER_PASSPHRASE"),
+            }
+        }
+    }
+
+    /// MAY-09 regression: the legacy owner's import scan writes its Filen key
+    /// to the shared vault; the owner's account is deleted before the scan
+    /// settles. The settle still knows the scan wrote as the legacy owner and
+    /// discards the vault copy, both from the record the scan made and, for a
+    /// ledger an older build wrote without it, from the legacy owner id the
+    /// database keeps after the account's row is gone.
+    #[test]
+    fn a_deleted_legacy_owners_import_scan_discards_its_shared_vault_write() {
+        let _env = crate::test_env::lock();
+        let _partition = crate::user_partitions::test_lock();
+        let fixture = DeletedScanAccountFixture::new("may09-owner-master");
+        let store = &fixture.store;
+        let scans: Vec<_> = ["srv_recorded", "srv_older_ledger"]
+            .into_iter()
+            .map(|profile| {
+                let key = format!("filen_api_key_{profile}");
+                let secret = format!("OWNER-KEY-{profile}");
+                let scan = bridge_import_scan::Scan::begin(
+                    store,
+                    Some(fixture.owner),
+                    vec![profile.to_string()],
+                )
+                .unwrap();
+                scan.record(&key, bridge_import_scan::Kind::Secret, &secret)
+                    .unwrap();
+                store_bridge_import_secret_for_user(store, Some(fixture.owner), &key, &secret)
+                    .unwrap();
+                assert_eq!(
+                    store.get(&key).ok().as_deref(),
+                    Some(secret.as_str()),
+                    "the legacy owner's private token reaches the shared vault"
+                );
+                (scan, key)
+            })
+            .collect();
+        // The second ledger as an older build wrote it: no owner record.
+        crate::user_partitions::open_or_init_cli()
+            .unwrap()
+            .execute(
+                "UPDATE global_state SET value = ?1 WHERE key = ?2",
+                rusqlite::params![
+                    serde_json::json!({ "user": fixture.owner }).to_string(),
+                    format!("bridge_import_scan_{}", scans[1].0.id()),
+                ],
+            )
+            .map(|changed| assert_eq!(changed, 1, "the older ledger's header is rewritten"))
+            .unwrap();
+
+        crate::user_partitions::cli_delete_user(store, fixture.owner).unwrap();
+        for (scan, key) in &scans {
+            bridge_import_scan::settle(store, scan.id()).unwrap();
+            assert!(
+                store.get(key).is_err(),
+                "the deleted legacy owner's cancelled write stays in the shared vault: {key}"
+            );
+        }
+    }
+
+    /// MAY-09 counterpart: a non-owner's import scan keeps its private Filen
+    /// key in its partition alone; that account is deleted before the scan
+    /// settles. The legacy owner's own shared vault copy, under the same key
+    /// and with the same value, is left alone.
+    #[test]
+    fn a_deleted_non_owners_import_scan_leaves_the_owners_vault_copy() {
+        let _env = crate::test_env::lock();
+        let _partition = crate::user_partitions::test_lock();
+        let fixture = DeletedScanAccountFixture::new("may09-other-master");
+        let store = &fixture.store;
+        let key = "filen_api_key_srv_shared";
+        let secret = "IDENTICAL-FILEN-KEY";
+        store.store(key, secret).unwrap();
+        let scan = bridge_import_scan::Scan::begin(
+            store,
+            Some(fixture.other),
+            vec!["srv_shared".to_string()],
+        )
+        .unwrap();
+        scan.record(key, bridge_import_scan::Kind::Secret, secret)
+            .unwrap();
+        store_bridge_import_secret_for_user(store, Some(fixture.other), key, secret).unwrap();
+
+        crate::user_partitions::cli_delete_user(store, fixture.other).unwrap();
+        bridge_import_scan::settle(store, scan.id()).unwrap();
+        assert_eq!(
+            store.get(key).ok().as_deref(),
+            Some(secret),
+            "a deleted non-owner's settle must not take the legacy owner's vault copy"
+        );
+        assert_eq!(
+            crate::user_partitions::resolve_credential_for_user_owner_aware(
+                store,
+                fixture.owner,
+                key
+            )
+            .unwrap()
+            .map(|v| v.to_string()),
+            Some(secret.to_string())
+        );
+    }
+
+    /// CodeRabbit r4931246057: a build before 4.2.9 wrote a non-owner's
+    /// imported Filen key to the shared vault as well as its partition, and
+    /// its ledger has no `legacy_owner` record. Settling such a ledger after
+    /// the upgrade still removes the cancelled import's shared vault copy,
+    /// with the account present and with it deleted. Red if the settle
+    /// applies the new partition-only rule to the older write.
+    #[test]
+    fn an_older_non_owner_ledger_discards_its_shared_filen_vault_write() {
+        let _env = crate::test_env::lock();
+        let _partition = crate::user_partitions::test_lock();
+        let fixture = DeletedScanAccountFixture::new("cr-older-ledger-master");
+        let store = &fixture.store;
+        let scans: Vec<_> = ["srv_older_present", "srv_older_deleted"]
+            .into_iter()
+            .map(|profile| {
+                let key = format!("filen_api_key_{profile}");
+                let secret = format!("BOB-OLDER-KEY-{profile}");
+                let scan = bridge_import_scan::Scan::begin(
+                    store,
+                    Some(fixture.other),
+                    vec![profile.to_string()],
+                )
+                .unwrap();
+                scan.record(&key, bridge_import_scan::Kind::Secret, &secret)
+                    .unwrap();
+                // The older build's write: the partition row and the shared
+                // vault key.
+                store_bridge_import_secret_for_user(store, Some(fixture.other), &key, &secret)
+                    .unwrap();
+                store.store(&key, &secret).unwrap();
+                crate::user_partitions::open_or_init_cli()
+                    .unwrap()
+                    .execute(
+                        "UPDATE global_state SET value = ?1 WHERE key = ?2",
+                        rusqlite::params![
+                            serde_json::json!({ "user": fixture.other }).to_string(),
+                            format!("bridge_import_scan_{}", scan.id()),
+                        ],
+                    )
+                    .map(|changed| assert_eq!(changed, 1, "the older ledger's header"))
+                    .unwrap();
+                (scan, key)
+            })
+            .collect();
+
+        // The account still exists.
+        bridge_import_scan::settle(store, scans[0].0.id()).unwrap();
+        assert!(
+            store.get(&scans[0].1).is_err(),
+            "the older non-owner write stays in the shared vault"
+        );
+        assert_eq!(
+            crate::user_partitions::resolve_credential_for_user_owner_aware(
+                store,
+                fixture.other,
+                &scans[0].1
+            )
+            .unwrap(),
+            None,
+            "the cancelled import's partition row is removed"
+        );
+
+        // The account was deleted since.
+        crate::user_partitions::cli_delete_user(store, fixture.other).unwrap();
+        bridge_import_scan::settle(store, scans[1].0.id()).unwrap();
+        assert!(
+            store.get(&scans[1].1).is_err(),
+            "the deleted non-owner's older write stays in the shared vault"
+        );
     }
 
     /// CodeRabbit r4668518983: an rclone export captured under account A

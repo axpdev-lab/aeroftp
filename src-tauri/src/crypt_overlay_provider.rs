@@ -82,8 +82,8 @@ use crate::aerocrypt::overlay::{self, OverlayConfig};
 use crate::aerocrypt::{names, KEY_SIZE};
 use crate::crypt_compare::{rclone_decrypted_size, OverlayUnlockParams};
 use crate::providers::{
-    ChecksumCapability, FileVersion, ProviderError, ProviderType, RemoteEntry, StorageProvider,
-    TrashEntry,
+    AbandonedUpload, ChecksumCapability, FileVersion, ProviderError, ProviderType, RemoteEntry,
+    StorageProvider, TrashEntry,
 };
 use crate::rclone_crypt::{self, FilenameEncryption, RcloneCryptKeys};
 
@@ -750,6 +750,38 @@ impl CryptOverlayProvider {
         };
         let (_, rows, decrypted_rows) = self.list_counting(&folder).await.ok()?;
         UndecryptedEntries::from_counts(rows, decrypted_rows)
+    }
+
+    /// The trash identities of `paths`, each mapped to its on-wire name as a
+    /// directory when `as_dir`, as a file otherwise.
+    async fn capture_identities_as(
+        &mut self,
+        paths: &[String],
+        as_dir: bool,
+    ) -> Vec<Result<Option<String>, ProviderError>> {
+        if let Err(error) = self.settle_scope_alias().await {
+            let mut out: Vec<_> = (1..paths.len()).map(|_| Err(same_kind(&error))).collect();
+            if !paths.is_empty() {
+                out.insert(0, Err(error));
+            }
+            return out;
+        }
+        let mapped = paths
+            .iter()
+            .map(|path| self.map(path, as_dir, AccessKind::Write))
+            .collect::<Result<Vec<_>, _>>();
+        match mapped {
+            Ok(paths) if as_dir => self.inner.capture_dir_trash_identities(&paths).await,
+            Ok(paths) => self.inner.capture_trash_identities(&paths).await,
+            Err(error) => paths
+                .iter()
+                .map(|_| {
+                    Err(ProviderError::Other(format!(
+                        "cannot map trash identity path: {error}"
+                    )))
+                })
+                .collect(),
+        }
     }
 
     /// Wrap `inner` with the unlocked `keys` bound to the plaintext `scope`
@@ -1853,8 +1885,39 @@ impl StorageProvider for CryptOverlayProvider {
     }
 
     async fn rmdir(&mut self, path: &str) -> Result<(), ProviderError> {
+        self.rmdir_with_identity(path, false, None).await
+    }
+
+    async fn rmdir_recursive(&mut self, path: &str) -> Result<(), ProviderError> {
+        self.rmdir_with_identity(path, true, None).await
+    }
+
+    /// The identity is the inner backend's, of the folder's on-wire name,
+    /// so it goes to the inner removal with that name: on a backend that
+    /// removes by id (Google Drive) the check and the removal take one id.
+    /// Without the content, it is checked once more before the folder is
+    /// judged. An rclone sentinel is deleted by its path, which no identity
+    /// binds to the folder checked, so a removal bound to an identity
+    /// leaves a folder that holds one in place instead (CodeRabbit on
+    /// #1745); the overlays AeroFTP writes carry none.
+    async fn rmdir_with_identity(
+        &mut self,
+        path: &str,
+        recursive: bool,
+        identity: Option<&str>,
+    ) -> Result<(), ProviderError> {
         self.settle_scope_alias().await?;
         let enc = self.map(path, true, AccessKind::Write)?;
+        if recursive {
+            return self.inner.rmdir_with_identity(&enc, true, identity).await;
+        }
+        if let Some(identity) = identity {
+            let now = self
+                .inner
+                .capture_dir_trash_identities(std::slice::from_ref(&enc))
+                .await;
+            crate::providers::still_the_captured_folder(now, path, identity)?;
+        }
         // Round 2 of the 4.2.1 review: the folder is judged through the
         // overlay first, so a file it holds refuses the removal. On the wire
         // it can still hold what the overlay hides: an rclone dirIV sentinel
@@ -1874,17 +1937,17 @@ impl StorageProvider for CryptOverlayProvider {
                     other.name
                 )));
             }
+            if let (Some(sentinel), Some(_)) = (raw.first(), identity) {
+                return Err(ProviderError::DirectoryNotEmpty(format!(
+                    "{path} holds the rclone sentinel {} on the remote, which a removal bound to the folder's identity cannot delete by that identity",
+                    sentinel.name
+                )));
+            }
             for entry in raw {
                 self.inner.delete(&entry.path).await?;
             }
         }
-        self.inner.rmdir(&enc).await
-    }
-
-    async fn rmdir_recursive(&mut self, path: &str) -> Result<(), ProviderError> {
-        self.settle_scope_alias().await?;
-        let enc = self.map(path, true, AccessKind::Write)?;
-        self.inner.rmdir_recursive(&enc).await
+        self.inner.rmdir_with_identity(&enc, false, identity).await
     }
 
     async fn rename(&mut self, from: &str, to: &str) -> Result<(), ProviderError> {
@@ -1951,32 +2014,22 @@ impl StorageProvider for CryptOverlayProvider {
         self.inner.purges_live_path()
     }
 
+    fn records_dir_identities(&self) -> bool {
+        self.inner.records_dir_identities()
+    }
+
     async fn capture_trash_identities(
         &mut self,
         paths: &[String],
     ) -> Vec<Result<Option<String>, ProviderError>> {
-        if let Err(error) = self.settle_scope_alias().await {
-            let mut out: Vec<_> = (1..paths.len()).map(|_| Err(same_kind(&error))).collect();
-            if !paths.is_empty() {
-                out.insert(0, Err(error));
-            }
-            return out;
-        }
-        let mapped = paths
-            .iter()
-            .map(|path| self.map(path, false, AccessKind::Write))
-            .collect::<Result<Vec<_>, _>>();
-        match mapped {
-            Ok(paths) => self.inner.capture_trash_identities(&paths).await,
-            Err(error) => paths
-                .iter()
-                .map(|_| {
-                    Err(ProviderError::Other(format!(
-                        "cannot map trash identity path: {error}"
-                    )))
-                })
-                .collect(),
-        }
+        self.capture_identities_as(paths, false).await
+    }
+
+    async fn capture_dir_trash_identities(
+        &mut self,
+        paths: &[String],
+    ) -> Vec<Result<Option<String>, ProviderError>> {
+        self.capture_identities_as(paths, true).await
     }
 
     async fn stat(&mut self, path: &str) -> Result<RemoteEntry, ProviderError> {
@@ -2079,6 +2132,21 @@ impl StorageProvider for CryptOverlayProvider {
         self.inner.delete_permanent(&enc_dir).await
     }
 
+    async fn delete_permanent_dir_with_identity(
+        &mut self,
+        path: &str,
+        identity: Option<&str>,
+    ) -> Result<bool, ProviderError> {
+        // The caller knows it is a directory: its on-wire form only, so a
+        // trashed file of the same name (`name.bin` under rclone `off` with a
+        // suffix) is never the one purged.
+        self.settle_scope_alias().await?;
+        let enc_dir = self.map(path, true, AccessKind::Write)?;
+        self.inner
+            .delete_permanent_dir_with_identity(&enc_dir, identity)
+            .await
+    }
+
     async fn delete_permanent(&mut self, path: &str) -> Result<bool, ProviderError> {
         self.settle_scope_alias().await?;
         // Under rclone `off`+suffix a folder is `name` on the wire and a file
@@ -2168,6 +2236,28 @@ impl StorageProvider for CryptOverlayProvider {
 
     fn supports_version_restore(&self) -> bool {
         self.inner.supports_version_restore()
+    }
+
+    async fn list_abandoned_uploads(
+        &mut self,
+        path: &str,
+    ) -> Result<Option<Vec<AbandonedUpload>>, ProviderError> {
+        self.settle_scope_alias().await?;
+        let enc = self.map(path, true, AccessKind::Read)?;
+        let Some(mut uploads) = self.inner.list_abandoned_uploads(&enc).await? else {
+            return Ok(None);
+        };
+        // An upload's name is the object it would have become: decoded like
+        // a listed file, only below the anchor.
+        for upload in &mut uploads {
+            let wire = self.unalias(&upload.path).into_owned();
+            upload.path = decode_scoped(&self.keys, &self.scope, &wire, false);
+        }
+        Ok(Some(uploads))
+    }
+
+    async fn cancel_abandoned_upload(&mut self, id: &str) -> Result<(), ProviderError> {
+        self.inner.cancel_abandoned_upload(id).await
     }
 
     async fn list_versions(&mut self, path: &str) -> Result<Vec<FileVersion>, ProviderError> {
@@ -2447,6 +2537,52 @@ pub async fn wrap_provider_with_overlay_if_bound(
     .await
 }
 
+/// [`wrap_provider_with_overlay_if_bound`] under the account a connection
+/// captured before it read the overlay's secrets (review on #1712): the
+/// overlay metadata the unlock reads and the public config it backfills
+/// belong to that account, never to the one active when the wrapper runs.
+/// `None` is a connection that began with no account: the legacy-only scope.
+pub async fn wrap_provider_with_overlay_for_account(
+    inner: Box<dyn StorageProvider>,
+    binding: Option<&OverlayUnlockParams>,
+    password: &str,
+    salt: &str,
+    keyfile_digest: Option<&[u8; 32]>,
+    account: Option<i64>,
+) -> Result<Box<dyn StorageProvider>, String> {
+    let Some(params) = binding else {
+        return Ok(inner);
+    };
+    let store = crate::credential_store::CredentialStore::from_cache();
+    let scope = overlay_auth_scope_for_account(store.as_ref(), params, account);
+    wrap_provider_with_overlay_in_scope(
+        inner,
+        binding,
+        password,
+        salt,
+        keyfile_digest,
+        scope.as_ref(),
+    )
+    .await
+}
+
+/// The scope [`wrap_provider_with_overlay_for_account`] unlocks in: the
+/// captured account's (the legacy-only scope for `None`), none for an
+/// unsaved overlay or with no keystore.
+fn overlay_auth_scope_for_account<'a>(
+    store: Option<&'a crate::credential_store::CredentialStore>,
+    params: &OverlayUnlockParams,
+    account: Option<i64>,
+) -> Option<crate::profile_auth::AuthScope<'a>> {
+    params.profile_id.as_deref().filter(|id| !id.is_empty())?;
+    store.map(|store| {
+        crate::profile_auth::AuthScope::for_captured(
+            store,
+            account.unwrap_or(crate::user_partitions::LEGACY_ONLY_ACCOUNT),
+        )
+    })
+}
+
 async fn wrap_provider_with_overlay_in_scope(
     mut inner: Box<dyn StorageProvider>,
     binding: Option<&OverlayUnlockParams>,
@@ -2653,10 +2789,34 @@ pub fn resolve_profile_keyfile_digest(
     )
 }
 
+/// [`resolve_profile_keyfile_digest`] for the account `user_id` (the one a
+/// connection was built under), whichever account is active now.
+pub(crate) fn resolve_profile_keyfile_digest_for(
+    store: &crate::credential_store::CredentialStore,
+    user_id: Option<i64>,
+    profile_id: &str,
+) -> Result<Option<[u8; 32]>, String> {
+    resolve_profile_keyfile_digest_in_scope(
+        &crate::profile_auth::AuthScope { store, user_id },
+        profile_id,
+    )
+}
+
 fn resolve_profile_keyfile_digest_in_scope(
     scope: &crate::profile_auth::AuthScope<'_>,
     profile_id: &str,
 ) -> Result<Option<[u8; 32]>, String> {
+    // A legacy (`None`) scope captured no account: once an account is
+    // active, a digest read from the shared vault under that scope does not
+    // belong to the connection that captured it, so refuse with
+    // ACCOUNT_CHANGED exactly as the checked legacy secret reads do
+    // (review on #1712, comment 4893376525). A captured account id keeps
+    // reading its own partition across a switch, as its password read does.
+    if scope.user_id.is_none()
+        && crate::user_partitions::cli_get_active_user(scope.store)?.is_some()
+    {
+        return Err(crate::user_partitions::ACCOUNT_CHANGED.to_string());
+    }
     let path = scope
         .read_profile(
             profile_id,
@@ -3109,7 +3269,9 @@ pub async fn wrap_connected_provider_for_profile(
 
 /// Keep every overlay secret bound to the account captured before connection.
 /// `None` is an explicit legacy scope, never a request to rediscover the user.
-pub(crate) async fn wrap_connected_provider_for_profile_in_scope(
+/// Public for the CLI agent pre-connect, which captures its account with the
+/// profile list (review on #1712).
+pub async fn wrap_connected_provider_for_profile_in_scope(
     inner: Box<dyn StorageProvider>,
     profile: &serde_json::Value,
     scope: &crate::profile_auth::AuthScope<'_>,
@@ -4533,6 +4695,189 @@ pub fn clear_overlay_in_place(slot: &mut Option<Box<dyn StorageProvider>>) -> bo
 
 #[cfg(test)]
 pub(crate) mod tests {
+    /// Review on #1712 (I4351): the wrapper of a pool connection unlocks in
+    /// the account its secrets were read from. With the second account
+    /// active, a headed vault opened for the first account backfills its
+    /// public config into the first account's partition only; the second
+    /// account's cache, which holds nothing for that id, stays as it was.
+    #[test]
+    fn an_overlay_backfill_stays_in_the_captured_account() {
+        if !crate::provider_commands::isolated_account_fixture::in_isolated_child(
+            "crypt_overlay_provider::tests::an_overlay_backfill_stays_in_the_captured_account",
+        ) {
+            return;
+        }
+        use crate::credential_store::CredentialStore;
+        let _env = crate::test_env::lock();
+        let _partition = crate::user_partitions::test_lock();
+        let dir = tempfile::TempDir::new().unwrap();
+        std::env::set_var("XDG_CONFIG_HOME", dir.path());
+        std::env::remove_var("AEROFTP_USER_PASSPHRASE");
+        CredentialStore::clear_cache();
+        CredentialStore::bootstrap_master_password("synthetic overlay scope master").unwrap();
+        CredentialStore::unlock_with_master("synthetic overlay scope master", None).unwrap();
+        let store = CredentialStore::from_cache().unwrap();
+        crate::user_partitions::init_or_migrate_cli(&store).unwrap();
+        let first = crate::user_partitions::cli_get_active_user(&store)
+            .unwrap()
+            .expect("the fixture account")
+            .id;
+        let second = crate::user_partitions::cli_create_user(&store, "Second", None, None, None)
+            .unwrap()
+            .id;
+        crate::user_partitions::cli_set_active_user(&store, second).unwrap();
+        let params = OverlayUnlockParams {
+            kind: "aerocrypt".into(),
+            remote_scope: "/".into(),
+            filename_encryption: "standard".into(),
+            directory_name_encryption: true,
+            off_suffix: None,
+            profile_id: Some("srv".into()),
+            local_config_json: None,
+            local_config_salt: None,
+            with_header: true,
+            use_default_salt: false,
+            password_form: None,
+            salt_form: None,
+        };
+        let config = overlay::init_config_v3(&[3u8; 32], &[5u8; KEY_SIZE]).unwrap();
+        let key = "aerocrypt_overlay_config_srv";
+        let scope = super::overlay_auth_scope_for_account(Some(&store), &params, Some(first))
+            .expect("a saved overlay has a scope");
+        assert_eq!(scope.user_id, Some(first));
+        super::backfill_headed_overlay_config(&params, &config, Some(&scope));
+        let read = |user: i64| {
+            crate::profile_auth::AuthScope::for_captured(&store, user)
+                .read_profile("srv", key)
+                .unwrap()
+        };
+        assert_eq!(read(first).as_deref(), Some(config.as_str()));
+        assert_eq!(
+            read(second),
+            None,
+            "the active account's cache is untouched"
+        );
+        // A connection that began with no account keeps the legacy scope.
+        let legacy = super::overlay_auth_scope_for_account(Some(&store), &params, None).unwrap();
+        assert_eq!(
+            legacy.user_id,
+            Some(crate::user_partitions::LEGACY_ONLY_ACCOUNT)
+        );
+        // An unsaved overlay has none.
+        let unsaved = OverlayUnlockParams {
+            profile_id: None,
+            ..params
+        };
+        assert!(
+            super::overlay_auth_scope_for_account(Some(&store), &unsaved, Some(first)).is_none()
+        );
+        CredentialStore::clear_cache();
+    }
+
+    /// Review on #1712 (I4351), through the wrapper the MCP pool calls
+    /// (`wrap_provider_with_overlay_for_account`, and the pool does call it
+    /// with the account its secrets were read from): with the migrated
+    /// account active, a headed unlock for a second account that writes its
+    /// marker back backfills the public config into the second account's
+    /// partition only, never the active one or the legacy store.
+    #[test]
+    fn the_pool_wrapper_backfills_into_the_captured_account() {
+        if !crate::provider_commands::isolated_account_fixture::in_isolated_child(
+            "crypt_overlay_provider::tests::the_pool_wrapper_backfills_into_the_captured_account",
+        ) {
+            return;
+        }
+        use crate::credential_store::CredentialStore;
+        use base64::Engine as _;
+        let _env = crate::test_env::lock();
+        let _partition = crate::user_partitions::test_lock();
+        let dir = tempfile::TempDir::new().unwrap();
+        std::env::set_var("XDG_CONFIG_HOME", dir.path());
+        std::env::remove_var("AEROFTP_USER_PASSPHRASE");
+        CredentialStore::clear_cache();
+        CredentialStore::bootstrap_master_password("synthetic overlay pool master").unwrap();
+        CredentialStore::unlock_with_master("synthetic overlay pool master", None).unwrap();
+        let store = CredentialStore::from_cache().unwrap();
+        crate::user_partitions::init_or_migrate_cli(&store).unwrap();
+        let first = crate::user_partitions::cli_get_active_user(&store)
+            .unwrap()
+            .expect("the fixture account")
+            .id;
+        let second = crate::user_partitions::cli_create_user(&store, "Second", None, None, None)
+            .unwrap()
+            .id;
+        // The migrated fixture account is active; the connection captured
+        // the second one, whose partition has no legacy fallback.
+        crate::user_partitions::cli_set_active_user(&store, first).unwrap();
+
+        let salt = overlay::random_salt_v3();
+        let tmp = OverlayConfig::v3_bootstrap(salt);
+        let master_key = overlay::derive_master_key(&tmp, "overlay-pass").unwrap();
+        let config_json = overlay::init_config_v3(&salt, &master_key).unwrap();
+        let binding = OverlayUnlockParams {
+            kind: "aerocrypt".to_string(),
+            remote_scope: "/Vault".to_string(),
+            filename_encryption: "standard".to_string(),
+            directory_name_encryption: true,
+            off_suffix: None,
+            profile_id: Some("srv".to_string()),
+            local_config_json: Some(config_json),
+            local_config_salt: Some(base64::engine::general_purpose::STANDARD.encode(salt)),
+            with_header: true,
+            use_default_salt: false,
+            password_form: None,
+            salt_form: None,
+        };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut wrapped = super::wrap_provider_with_overlay_for_account(
+                Box::new(MemProvider::new()),
+                Some(&binding),
+                "overlay-pass",
+                "",
+                None,
+                Some(second),
+            )
+            .await
+            .unwrap();
+            assert!(
+                concrete_provider_mut(&mut *wrapped)
+                    .exists("/Vault/.aerocrypt.tsv")
+                    .await
+                    .unwrap(),
+                "the headed unlock wrote its marker back"
+            );
+        });
+        let key = "aerocrypt_overlay_config_srv";
+        let read = |user: i64| {
+            crate::profile_auth::AuthScope::for_captured(&store, user)
+                .read_profile("srv", key)
+                .unwrap()
+        };
+        assert!(
+            read(second).is_some(),
+            "the captured account holds the config"
+        );
+        assert_eq!(read(first), None, "the active account's cache is untouched");
+        assert_eq!(
+            read(crate::user_partitions::LEGACY_ONLY_ACCOUNT),
+            None,
+            "the legacy store is untouched"
+        );
+        // The pool wraps with that function and the captured account.
+        let pool = include_str!("mcp/pool.rs");
+        let call = pool
+            .find("crate::crypt_overlay_provider::wrap_provider_with_overlay_for_account(")
+            .expect("the pool wraps through the account-bound wrapper");
+        let args = &pool[call..call + pool[call..].find(".await").unwrap()];
+        assert!(args.contains("saved_user,"), "{args}");
+        assert!(!pool.contains("wrap_provider_with_overlay_if_bound("));
+        CredentialStore::clear_cache();
+    }
+
     /// Deep-scan 36: a link at the plaintext's temporary name is not
     /// followed: its target keeps its content.
     #[cfg(unix)]
@@ -7045,6 +7390,54 @@ pub(crate) mod tests {
         );
     }
 
+    /// CodeRabbit on #1745: a sentinel goes by its path, which no identity
+    /// binds to the folder checked, so a removal bound to an identity leaves
+    /// a folder holding one in place, sentinel included; a plain removal
+    /// still takes the sentinel and the folder.
+    #[tokio::test]
+    async fn an_identity_bound_removal_never_deletes_a_sentinel_by_path() {
+        let keys = rclone_keys(FilenameEncryption::Standard, true, ".bin");
+        let enc_dir = keys.encode_name("sub", true).unwrap();
+        let wire_dir = format!("/AeroCryptTest/{enc_dir}");
+        let mut mem = MemProvider::new();
+        mem.seed_raw_dir("/AeroCryptTest");
+        mem.seed_raw_dir(&wire_dir);
+        mem.seed_raw_file(&format!("{wire_dir}/dirIV"), b"sentinel");
+        mem.removes_empty_dirs = true;
+        let mut provider = CryptOverlayProvider::new(Box::new(mem), keys, "/AeroCryptTest");
+
+        let refused = provider
+            .rmdir_with_identity("/AeroCryptTest/sub", false, Some("UID"))
+            .await;
+        assert!(
+            matches!(&refused, Err(ProviderError::DirectoryNotEmpty(m)) if m.contains("dirIV")),
+            "{refused:?}"
+        );
+        let listed = provider.inner.list(&wire_dir).await.unwrap();
+        assert!(
+            listed.iter().any(|entry| entry.name == "dirIV"),
+            "the sentinel stays with its folder: {listed:?}"
+        );
+        assert!(
+            provider.inner.exists(&wire_dir).await.unwrap(),
+            "the folder stays after the refusal"
+        );
+
+        provider
+            .rmdir("/AeroCryptTest/sub")
+            .await
+            .expect("plain removal");
+        let listed = provider.inner.list(&wire_dir).await.unwrap();
+        assert!(
+            !listed.iter().any(|entry| entry.name == "dirIV"),
+            "a plain removal takes the sentinel: {listed:?}"
+        );
+        assert!(
+            !provider.inner.exists(&wire_dir).await.unwrap(),
+            "a plain removal takes the folder"
+        );
+    }
+
     /// Strictly-below entries are decrypted; sentinels are hidden; plaintext at
     /// anchor level would pass but we test inside decrypt path.
     /// #979 review: an rclone folder holding its dirIV and a name the overlay
@@ -7374,6 +7767,10 @@ pub(crate) mod tests {
         /// `cd` moves the session, then never answers, as a server whose
         /// reply is lost after it changed folder.
         cd_hangs_after_moving: bool,
+        /// `rmdir` removes an empty folder and refuses one that holds
+        /// anything, as a real server does; unset, it answers `Ok` and
+        /// changes nothing.
+        removes_empty_dirs: bool,
     }
 
     impl MemProvider {
@@ -7402,6 +7799,7 @@ pub(crate) mod tests {
                 reports_as: None,
                 pwd_failures: 0,
                 cd_hangs_after_moving: false,
+                removes_empty_dirs: false,
             }
         }
         fn hidden(&self, path: &str) -> bool {
@@ -7702,7 +8100,28 @@ pub(crate) mod tests {
             self.files.lock().unwrap().remove(p);
             Ok(())
         }
-        async fn rmdir(&mut self, _p: &str) -> Result<(), ProviderError> {
+        async fn rmdir(&mut self, p: &str) -> Result<(), ProviderError> {
+            if !self.removes_empty_dirs {
+                return Ok(());
+            }
+            let dir = self.resolve(p);
+            let below = format!("{}/", dir.trim_end_matches('/'));
+            let holds = self
+                .files
+                .lock()
+                .unwrap()
+                .keys()
+                .any(|f| f.starts_with(&below))
+                || self
+                    .dirs
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|d| d.starts_with(&below));
+            if holds {
+                return Err(ProviderError::DirectoryNotEmpty(dir));
+            }
+            self.dirs.lock().unwrap().retain(|d| *d != dir);
             Ok(())
         }
         async fn rmdir_recursive(&mut self, _p: &str) -> Result<(), ProviderError> {
@@ -9341,6 +9760,8 @@ pub(crate) mod tests {
     #[derive(Default)]
     struct WireLog {
         seen: Mutex<Vec<String>>,
+        /// What `list_abandoned_uploads` answers, paths as on the wire.
+        abandoned: Vec<AbandonedUpload>,
         /// The folder a `cd` entered, as given (`/` before any); `cd_up`
         /// drops its last step as written and is logged as `<cdup>`.
         cwd: Option<String>,
@@ -9375,6 +9796,17 @@ pub(crate) mod tests {
     impl StorageProvider for WireLog {
         fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
             self
+        }
+        async fn list_abandoned_uploads(
+            &mut self,
+            path: &str,
+        ) -> Result<Option<Vec<AbandonedUpload>>, ProviderError> {
+            self.saw(&[path]);
+            Ok(Some(self.abandoned.clone()))
+        }
+        async fn cancel_abandoned_upload(&mut self, id: &str) -> Result<(), ProviderError> {
+            self.saw(&[id]);
+            Ok(())
         }
         fn provider_type(&self) -> ProviderType {
             ProviderType::S3
@@ -9614,6 +10046,51 @@ pub(crate) mod tests {
                 Some(&b"deep single"[..]),
                 "{label}"
             );
+        }
+    }
+
+    /// Abandoned uploads go through the overlay like a listing: the folder
+    /// is asked for by its wire name, the uploads below the anchor come back
+    /// as plaintext paths, one outside it as the provider wrote it, and a
+    /// cancel reaches the provider by the provider's own upload id, and a
+    /// plaintext folder outside the anchor is asked for as written.
+    #[tokio::test]
+    async fn abandoned_uploads_are_listed_and_cancelled_through_the_overlay() {
+        for (label, keys) in both_kinds() {
+            let mut p = CryptOverlayProvider::new(Box::new(WireLog::default()), keys, "/Vault");
+            let wire_dir = p.map("/Vault/docs", true, AccessKind::Read).unwrap();
+            let wire_file = p
+                .map("/Vault/docs/big.bin", false, AccessKind::Read)
+                .unwrap();
+            assert_ne!(wire_file, "/Vault/docs/big.bin", "{label}");
+            let log = p.inner.as_any_mut().downcast_mut::<WireLog>().unwrap();
+            log.abandoned = vec![
+                AbandonedUpload {
+                    id: "up-in".into(),
+                    path: wire_file.clone(),
+                    started_at_millis: Some(1),
+                },
+                AbandonedUpload {
+                    id: "up-out".into(),
+                    path: "/public/x.bin".into(),
+                    started_at_millis: None,
+                },
+            ];
+            let uploads = p
+                .list_abandoned_uploads("/Vault/docs")
+                .await
+                .unwrap()
+                .expect("the inner provider supports it");
+            let paths: Vec<&str> = uploads.iter().map(|u| u.path.as_str()).collect();
+            assert_eq!(paths, ["/Vault/docs/big.bin", "/public/x.bin"], "{label}");
+            assert_eq!(uploads[0].started_at_millis, Some(1), "{label}");
+            p.cancel_abandoned_upload("up-in").await.unwrap();
+            // A plaintext folder outside the anchor reaches the provider as
+            // written, so cleanup there is not skipped by the overlay.
+            p.list_abandoned_uploads("/public").await.unwrap();
+            let log = p.inner.as_any_mut().downcast_mut::<WireLog>().unwrap();
+            let seen = std::mem::take(&mut *log.seen.lock().unwrap());
+            assert_eq!(seen, [wire_dir.as_str(), "up-in", "/public"], "{label}");
         }
     }
 

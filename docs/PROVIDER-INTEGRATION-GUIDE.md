@@ -45,7 +45,7 @@
 
 ## 1. Architecture Overview
 
-AeroFTP uses a trait-based abstraction layer that decouples protocol-specific logic from the application. All storage backends implement the same `StorageProvider` trait, enabling uniform file operations across FTP, SFTP, WebDAV, S3, and the cloud APIs. The `ProviderType` enum also contains internal/local adapters, so its variant count is not a product-provider count. Use the generated [provider inventory](PROVIDER-INVENTORY.json) for the seven transport protocols and 26 native integrations; inspect `providers/types.rs` for the full enum.
+AeroFTP uses a trait-based abstraction layer that decouples protocol-specific logic from the application. All storage backends implement the same `StorageProvider` trait, enabling uniform file operations across FTP, SFTP, WebDAV, S3, and the cloud APIs. The `ProviderType` enum also contains internal/local adapters, so its variant count is not a product-provider count. Use the generated [provider inventory](PROVIDER-INVENTORY.json) for the eight transport protocols (FTP, FTPS, SFTP, SCP, WebDAV, S3, Azure Blob, OpenStack Swift) and 26 native integrations; inspect `providers/types.rs` for the full enum.
 
 ```
 ┌──────────────────────────────────────────────────────────────────────┐
@@ -1737,7 +1737,7 @@ mod tests {
 | Crate | Version | Purpose | Pin Note |
 |-------|---------|---------|----------|
 | `suppaftp` | **=12.2.1** | FTP/FTPS | **PINNED** (exact), and patched to a fork commit (v12.2.1 plus `buffered_reply_bytes()`); the exit condition and upstream status are in the `[patch.crates-io]` comment of `src-tauri/Cargo.toml` |
-| `russh` / `russh-sftp` | 0.64.1 / 2.4.0 | SSH/SFTP | Resolved versions in the v4.2.5 Cargo.lock |
+| `russh` / `russh-sftp` | 0.66.1 / 4.0.0 | SSH/SFTP | Resolved versions in the v4.2.9 Cargo.lock |
 | `quick-xml` | 0.42 | XML parsing (WebDAV, S3, Azure) | |
 | `oauth2` | 5 | OAuth2 PKCE flow | |
 | `hmac` / `sha1` / `sha2` | >=0.1 | HMAC signing (OAuth1, Azure, S3) | |

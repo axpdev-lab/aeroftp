@@ -16,7 +16,7 @@ use super::tools::{Surfaces, ToolCtx};
 use crate::ai_stream::StreamChunk;
 use crate::mcp::notifier::McpNotifier;
 use crate::mcp::pool::ConnectionPool;
-use crate::providers::{ProviderType, RemoteEntry};
+use crate::providers::{AbandonedUpload, ProviderType, RemoteEntry};
 
 pub struct McpEventSink {
     pub notifier: Option<McpNotifier>,
@@ -48,7 +48,7 @@ impl CredentialProvider for McpCredentialProvider {
         let profiles = crate::mcp::load_safe_profiles()?;
         Ok(profiles
             .into_iter()
-            .filter_map(|p| ServerProfile::from_profile_json(&p))
+            .filter_map(|p| ServerProfile::from_safe_record(&p))
             .collect())
     }
 
@@ -395,6 +395,19 @@ impl RemoteBackend for McpRemoteBackend {
             })
         })
         .await
+    }
+    async fn list_abandoned_uploads(
+        &self,
+        path: &str,
+    ) -> Result<Option<Vec<AbandonedUpload>>, String> {
+        let path = path.to_string();
+        self.with_provider(move |p| Box::pin(async move { p.list_abandoned_uploads(&path).await }))
+            .await
+    }
+    async fn cancel_abandoned_upload(&self, id: &str) -> Result<(), String> {
+        let id = id.to_string();
+        self.with_provider(move |p| Box::pin(async move { p.cancel_abandoned_upload(&id).await }))
+            .await
     }
     async fn listing_is_authoritative(&self) -> bool {
         self.with_provider(|p| Box::pin(async move { Ok(p.listing_is_authoritative()) }))

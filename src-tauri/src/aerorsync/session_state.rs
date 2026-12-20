@@ -78,16 +78,32 @@ pub struct SessionTables {
     xattr_index: HashMap<u64, Vec<u32>>,
 }
 
-/// Number of real `PartialEq` comparisons done while interning.
-/// Test-only: the hash-index test asserts it stays under `2 * n` on `n`
-/// distinct internings, which a linear scan cannot.
 #[cfg(test)]
-pub(crate) static EQUALITY_CHECKS: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
+thread_local! {
+    /// Number of real `PartialEq` comparisons done while interning, on
+    /// this thread. Test-only: the hash-index tests assert it stays under
+    /// `2 * n` on `n` distinct internings, which a linear scan cannot.
+    /// Thread-local because the test harness runs tests in parallel
+    /// threads: a process-wide counter let one test's reset land between
+    /// another test's loop and its read.
+    static EQUALITY_CHECKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 
 #[cfg(test)]
 fn note_equality_check() {
-    EQUALITY_CHECKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    EQUALITY_CHECKS.with(|c| c.set(c.get() + 1));
+}
+
+/// This thread's comparison count since its last reset.
+#[cfg(test)]
+fn equality_checks() -> u64 {
+    EQUALITY_CHECKS.with(std::cell::Cell::get)
+}
+
+/// Reset this thread's comparison count.
+#[cfg(test)]
+fn reset_equality_checks() {
+    EQUALITY_CHECKS.with(|c| c.set(0));
 }
 
 #[cfg(not(test))]
@@ -478,7 +494,6 @@ impl std::error::Error for SessionTableError {}
 mod tests {
     use super::*;
     use crate::aerorsync::real_wire::{AclNamedEntry, AclPrincipal};
-    use std::sync::atomic::Ordering;
 
     fn acl_with(id: u32) -> RsyncAcl {
         RsyncAcl {
@@ -553,7 +568,7 @@ mod tests {
     /// distinct internings; a linear scan needs about n^2/2 and goes red.
     #[test]
     fn intern_acl_stays_under_two_comparisons_per_entry_on_50k_distinct() {
-        EQUALITY_CHECKS.store(0, Ordering::Relaxed);
+        reset_equality_checks();
         let mut tables = SessionTables::new();
         let n = MAX_SESSION_ACLS as u32;
         for i in 0..n {
@@ -569,7 +584,7 @@ mod tests {
             tables.intern_acl(AclTable::Access, acl_with(0)).unwrap(),
             AclWireEntry::Reference(0)
         );
-        let checks = EQUALITY_CHECKS.load(Ordering::Relaxed);
+        let checks = equality_checks();
         assert!(
             checks < 2 * n as u64,
             "linear scan would need ~n^2/2 comparisons, got {checks} for n={n}"
@@ -579,7 +594,7 @@ mod tests {
     /// Same bound for the xattr sets.
     #[test]
     fn intern_xattrs_stays_under_two_comparisons_per_entry_on_50k_distinct() {
-        EQUALITY_CHECKS.store(0, Ordering::Relaxed);
+        reset_equality_checks();
         let mut tables = SessionTables::new();
         let n = MAX_SESSION_XATTR_SETS as u32;
         for i in 0..n {
@@ -592,13 +607,15 @@ mod tests {
             tables.intern_xattrs(xattr_set_with(0)).unwrap(),
             XattrWireEntry::Reference(0)
         );
-        let checks = EQUALITY_CHECKS.load(Ordering::Relaxed);
+        let checks = equality_checks();
         assert!(checks < 2 * n as u64, "got {checks} for n={n}");
     }
 
     /// A forced hash collision must still compare the real values: two
     /// different ACLs under one hash stay two distinct entries and each
-    /// interns to its own (first-equal) index.
+    /// interns to its own (first-equal) index. The unequal entry sits
+    /// FIRST in the bucket the lookup of `a` reads, so a lookup that took
+    /// the first candidate without comparing it would answer 1.
     #[test]
     fn hash_collision_still_compares_real_values() {
         let mut tables = SessionTables::new();
@@ -607,13 +624,14 @@ mod tests {
         assert_ne!(a, b);
         tables.intern_acl(AclTable::Access, a.clone()).unwrap();
         tables.intern_acl(AclTable::Access, b.clone()).unwrap();
-        // force b into a's bucket, as a real collision would
+        // force b into a's bucket ahead of a, as a real collision would
         let ha = hash_acl(&a);
-        tables.acl_access_index.entry(ha).or_default().push(1);
+        tables.acl_access_index.entry(ha).or_default().insert(0, 1);
+        assert_eq!(tables.acl_access_index[&ha], vec![1, 0]);
         assert_eq!(
             tables.intern_acl(AclTable::Access, a.clone()).unwrap(),
             AclWireEntry::Reference(0),
-            "first equal in the bucket wins"
+            "the unequal first candidate is rejected, the equal one wins"
         );
         assert_eq!(
             tables.intern_acl(AclTable::Access, b).unwrap(),
@@ -621,6 +639,32 @@ mod tests {
             "the colliding entry is distinct"
         );
         assert_eq!(tables.acl_access.len(), 2);
+    }
+
+    /// CodeRabbit on #1648 (review 6422015136): the comparison count is
+    /// per thread, so a test running in parallel cannot reset or add to
+    /// the count another test is measuring.
+    #[test]
+    fn the_comparison_count_is_isolated_per_thread() {
+        reset_equality_checks();
+        note_equality_check();
+        let other = std::thread::spawn(|| {
+            reset_equality_checks();
+            for _ in 0..1000 {
+                note_equality_check();
+            }
+            let seen = equality_checks();
+            reset_equality_checks();
+            seen
+        })
+        .join()
+        .unwrap();
+        assert_eq!(other, 1000, "the other thread counts its own checks");
+        assert_eq!(
+            equality_checks(),
+            1,
+            "another thread's checks and reset do not reach this count"
+        );
     }
 
     /// First-equal semantics across the two ACL spaces: the same body in

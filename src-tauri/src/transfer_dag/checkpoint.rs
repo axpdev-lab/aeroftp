@@ -17,7 +17,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-pub const CHECKPOINT_SCHEMA_VERSION: u32 = 3;
+pub const CHECKPOINT_SCHEMA_VERSION: u32 = 4;
 pub const DEFAULT_CHECKPOINT_TTL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 /// Upper bound on stored checkpoint records. The TTL scavenger only prunes a
@@ -53,6 +53,11 @@ pub struct CheckpointSourceIdentity {
     pub local_path: String,
     pub size: u64,
     pub modified_unix_nanos: Option<u128>,
+    /// Device and inode, or volume and file index. Absent on a record
+    /// written before this field. A later file at the same path with the
+    /// same size and modification time still has a different id.
+    #[serde(default)]
+    pub file_id: Option<(u64, u64)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -109,6 +114,100 @@ pub struct ObservedSource {
     pub exists: bool,
     pub size: u64,
     pub modified_unix_nanos: Option<u128>,
+    pub file_id: Option<(u64, u64)>,
+}
+
+/// How many lock files a checkpoint store uses at most (see `lock_key`).
+const CHECKPOINT_LOCK_STRIPES: u64 = 64;
+
+/// The stripe of `transfer_key`: FNV-1a, so every build and every process
+/// maps a key to the same file.
+fn checkpoint_lock_stripe(transfer_key: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in transfer_key.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash % CHECKPOINT_LOCK_STRIPES
+}
+
+/// Identity of the file at `path` (`meta`): Unix `(dev, ino)` or Windows
+/// `(dwVolumeSerialNumber, nFileIndex)` via `GetFileInformationByHandle`.
+pub fn local_file_id(path: &std::path::Path, meta: &std::fs::Metadata) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        let _ = path;
+        use std::os::unix::fs::MetadataExt;
+        Some((meta.dev(), meta.ino()))
+    }
+    #[cfg(windows)]
+    {
+        let _ = meta;
+        let file = fs::File::open(path).ok()?;
+        windows_handle_file_id(&file)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (path, meta);
+        None
+    }
+}
+
+/// Identity of a file this process already holds open, read from the handle
+/// itself and never from its path. A part reader checks it right after its
+/// open, so the bytes it reads provably come from the file the upload
+/// observed: a pathname swapped to another file and back between two parts
+/// leaves the same identity at both ends, and only a check on every open
+/// handle sees the file that was read in between.
+pub async fn open_file_id(file: &tokio::fs::File) -> std::io::Result<Option<(u64, u64)>> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = file.metadata().await?;
+        Ok(Some((meta.dev(), meta.ino())))
+    }
+    #[cfg(windows)]
+    {
+        Ok(windows_handle_file_id(file))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = file;
+        Ok(None)
+    }
+}
+
+/// [`open_file_id`] for a blocking caller holding a `std::fs::File`.
+pub fn held_file_id(file: &fs::File) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = file.metadata().ok()?;
+        Some((meta.dev(), meta.ino()))
+    }
+    #[cfg(windows)]
+    {
+        windows_handle_file_id(file)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = file;
+        None
+    }
+}
+
+#[cfg(windows)]
+fn windows_handle_file_id(file: &impl std::os::windows::io::AsRawHandle) -> Option<(u64, u64)> {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+    };
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: `file` is an open handle valid for this call, and `info`
+    // is a valid mutable BY_HANDLE_FILE_INFORMATION pointer.
+    unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info).ok()? };
+    let index = ((info.nFileIndexHigh as u64) << 32) | (info.nFileIndexLow as u64);
+    Some((u64::from(info.dwVolumeSerialNumber), index))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -124,6 +223,14 @@ pub struct MultipartCheckpoint {
     pub attempts: u32,
     pub status: CheckpointStatus,
     pub updated_unix_secs: u64,
+    /// Set before finish is sent and left set when the answer is unknown.
+    /// A later open must not restore this session: the finish may already
+    /// have stored the file, so sending it again or cancelling it can both
+    /// be wrong. Schema 3 records omit the field and stay resumable. A
+    /// record that sets it is schema 4, which a schema 3 reader refuses
+    /// instead of ignoring the field and restoring the session.
+    #[serde(default)]
+    pub finish_started: bool,
 }
 
 impl MultipartCheckpoint {
@@ -144,6 +251,7 @@ impl MultipartCheckpoint {
             attempts: 0,
             status: CheckpointStatus::Prepared,
             updated_unix_secs: now_secs(),
+            finish_started: false,
         }
     }
 
@@ -241,6 +349,17 @@ impl MultipartCheckpoint {
                 return Err("source modification time changed during transfer".to_string());
             }
         }
+        match (self.source.file_id, observed.file_id) {
+            (Some(recorded), Some(seen)) if recorded != seen => {
+                return Err("source file was replaced during transfer".to_string());
+            }
+            (Some(_), None) => {
+                return Err(
+                    "source file identity could not be verified during transfer".to_string()
+                );
+            }
+            _ => {}
+        }
         Ok(())
     }
 
@@ -295,11 +414,45 @@ impl TransferCheckpointStore {
         })
     }
 
+    /// The directory this store reads and writes. Tests key a finish probe
+    /// by it so one run cannot consume another's hook.
+    #[cfg(test)]
+    pub(crate) fn directory(&self) -> &Path {
+        &self.dir
+    }
+
     pub fn default_store() -> Result<Self, String> {
         let root = crate::portable::aeroftp_data_root().ok_or_else(|| {
             "cannot determine AeroFTP data root for transfer checkpoint".to_string()
         })?;
         Self::new(root.join("transfer-checkpoints"))
+    }
+
+    /// Serialize read-modify-write of one record across processes.
+    ///
+    /// The lock is one of `CHECKPOINT_LOCK_STRIPES` fixed files chosen by the
+    /// key, not a file per key. A file per key was never removed (unlinking a
+    /// lock file another process may hold or be about to open breaks the
+    /// exclusion), so the directory grew by one entry per transfer forever
+    /// while the cap bounded only the records. A fixed set bounds it and needs
+    /// no cleanup. Two keys on one stripe only wait for each other; that is
+    /// safe because no caller holds a lock while taking another: every
+    /// holder takes one, does file I/O, and drops it in the same function.
+    fn lock_key(&self, transfer_key: &str) -> Result<fs::File, String> {
+        let lock_path = self.dir.join(format!(
+            "stripe-{:02}.lock",
+            checkpoint_lock_stripe(transfer_key)
+        ));
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .map_err(|e| format!("open checkpoint lock {}: {e}", lock_path.display()))?;
+        file.lock()
+            .map_err(|e| format!("lock checkpoint {}: {e}", lock_path.display()))?;
+        Ok(file)
     }
 
     pub fn open_or_create(
@@ -309,6 +462,9 @@ impl TransferCheckpointStore {
         layout: CheckpointLayout,
     ) -> Result<CheckpointOpen, String> {
         let fresh = MultipartCheckpoint::fresh(source, destination, layout);
+        // Serialize read-modify-write across processes so a stale opener cannot
+        // overwrite a concurrent `mark_finish_started` on the same session.
+        let _key_lock = self.lock_key(&fresh.transfer_key)?;
         let path = self.path_for(&fresh.transfer_key);
         // A record this build cannot read is not a resumable record, and this is
         // the third reader that has to say so: propagating the error here failed
@@ -342,13 +498,19 @@ impl TransferCheckpointStore {
                 resumed: false,
             });
         };
-        if !same_identity(&loaded, &fresh) || loaded.status.is_terminal() {
+        // A finish that was already sent is not a resumable session. The old
+        // record is replaced and its provider session is left alone: aborting
+        // it could remove a file the finish already stored.
+        if !same_identity(&loaded, &fresh) || loaded.status.is_terminal() || loaded.finish_started {
             self.enforce_cap(&fresh.transfer_key)?;
             self.persist(&fresh)?;
             return Ok(CheckpointOpen {
                 checkpoint: fresh,
                 resumed: false,
             });
+        }
+        if loaded.source.file_id.is_none() {
+            loaded.source.file_id = fresh.source.file_id;
         }
         loaded.attempts = loaded.attempts.saturating_add(1);
         loaded.transition(CheckpointStatus::Transferring)?;
@@ -364,6 +526,7 @@ impl TransferCheckpointStore {
         checkpoint: &mut MultipartCheckpoint,
         upload_id: String,
     ) -> Result<(), String> {
+        let _key_lock = self.lock_key(&checkpoint.transfer_key)?;
         if checkpoint.upload_id.is_some()
             && checkpoint.upload_id.as_deref() != Some(upload_id.as_str())
         {
@@ -380,6 +543,7 @@ impl TransferCheckpointStore {
         checkpoint: &mut MultipartCheckpoint,
         receipt: CheckpointPartReceipt,
     ) -> Result<(), String> {
+        let _key_lock = self.lock_key(&checkpoint.transfer_key)?;
         if receipt.part_number == 0 || receipt.part_number > checkpoint.layout.total_parts {
             return Err(format!(
                 "checkpoint receipt {} is outside layout",
@@ -407,6 +571,37 @@ impl TransferCheckpointStore {
     pub fn mark_failed(&self, checkpoint: &mut MultipartCheckpoint) -> Result<(), String> {
         checkpoint.transition(CheckpointStatus::Failed)?;
         self.persist(checkpoint)
+    }
+
+    /// Remember that finish has been sent, before the request is awaited.
+    /// A crash or a Stop during the wait leaves the flag set, so the next
+    /// open starts a new session instead of sending finish again.
+    /// The live record changes only after the journal write succeeds, so a
+    /// failed write does not look like a finish that was already sent.
+    pub fn mark_finish_started(&self, checkpoint: &mut MultipartCheckpoint) -> Result<(), String> {
+        let _key_lock = self.lock_key(&checkpoint.transfer_key)?;
+        let mut updated = checkpoint.clone();
+        updated.finish_started = true;
+        updated.updated_unix_secs = now_secs();
+        self.persist(&updated)?;
+        *checkpoint = updated;
+        Ok(())
+    }
+
+    /// Finish answered with a definite refusal, so the session was not stored
+    /// and a later open may resume it. The live flag changes only after the
+    /// journal write succeeds, so a failed clear leaves it set.
+    pub fn clear_finish_started(&self, checkpoint: &mut MultipartCheckpoint) -> Result<(), String> {
+        let _key_lock = self.lock_key(&checkpoint.transfer_key)?;
+        if !checkpoint.finish_started {
+            return Ok(());
+        }
+        let mut updated = checkpoint.clone();
+        updated.finish_started = false;
+        updated.updated_unix_secs = now_secs();
+        self.persist_unchecked(&updated)?;
+        *checkpoint = updated;
+        Ok(())
     }
 
     /// Record the durable `Verified` fact after the caller's truthful
@@ -473,7 +668,10 @@ impl TransferCheckpointStore {
             // is all this function is asked about.
             match self.load_path(&entry.path()) {
                 Ok(Some(record)) => {
+                    // A finish already sent must not be aborted by the
+                    // scavenger: the session may have stored the file.
                     if !record.status.is_terminal()
+                        && !record.finish_started
                         && now.saturating_sub(record.updated_unix_secs) >= self.ttl.as_secs()
                     {
                         stale.push(record);
@@ -757,7 +955,27 @@ impl TransferCheckpointStore {
         Ok(Some(record))
     }
 
+    // Callers that serialize cross-process updates already hold `lock_key()`.
+    // Never call `lock_key()` inside `persist` or `persist_unchecked` because
+    // `flock` is non-reentrant across distinct file descriptors in one process.
     fn persist(&self, checkpoint: &MultipartCheckpoint) -> Result<(), String> {
+        // Refuse to erase a persisted `finish_started = true` for the same
+        // upload session via a stale non-clearing write.
+        if !checkpoint.finish_started && checkpoint.upload_id.is_some() {
+            let path = self.path_for(&checkpoint.transfer_key);
+            if let Ok(Some(on_disk)) = self.load_path(&path) {
+                if on_disk.finish_started && on_disk.upload_id == checkpoint.upload_id {
+                    return Err(
+                        "refused to overwrite a sent-finish marker for the same session"
+                            .to_string(),
+                    );
+                }
+            }
+        }
+        self.persist_unchecked(checkpoint)
+    }
+
+    fn persist_unchecked(&self, checkpoint: &MultipartCheckpoint) -> Result<(), String> {
         let data = serde_json::to_vec_pretty(checkpoint)
             .map_err(|e| format!("cannot serialize transfer checkpoint: {e}"))?;
         atomic_replace(&self.path_for(&checkpoint.transfer_key), &data)
@@ -765,10 +983,27 @@ impl TransferCheckpointStore {
 }
 
 fn same_identity(a: &MultipartCheckpoint, b: &MultipartCheckpoint) -> bool {
+    let file_id_compatible = match (a.source.file_id, b.source.file_id) {
+        (Some(left), Some(right)) => left == right,
+        _ => true,
+    };
     a.transfer_key == b.transfer_key
-        && a.source == b.source
+        && a.source.local_path == b.source.local_path
+        && a.source.size == b.source.size
+        && a.source.modified_unix_nanos == b.source.modified_unix_nanos
+        && file_id_compatible
         && a.destination == b.destination
         && a.layout == b.layout
+}
+
+/// Pre-upgrade source key projection: keeps `transfer_key` stable for schema 3
+/// checkpoints written before `file_id` existed. Identity mismatches between
+/// known `file_id`s are still rejected by `same_identity` and `verify_against_source`.
+#[derive(Serialize)]
+struct KeySourceIdentity<'a> {
+    local_path: &'a str,
+    size: u64,
+    modified_unix_nanos: Option<u128>,
 }
 
 fn transfer_key(
@@ -776,7 +1011,12 @@ fn transfer_key(
     destination: &CheckpointDestinationIdentity,
     layout: &CheckpointLayout,
 ) -> String {
-    let encoded = serde_json::to_vec(&(source, destination, layout))
+    let key_source = KeySourceIdentity {
+        local_path: &source.local_path,
+        size: source.size,
+        modified_unix_nanos: source.modified_unix_nanos,
+    };
+    let encoded = serde_json::to_vec(&(key_source, destination, layout))
         .expect("checkpoint identity is serializable");
     blake3::hash(&encoded).to_hex().to_string()
 }
@@ -791,6 +1031,14 @@ fn now_secs() -> u64 {
 fn migrate(record: &mut MultipartCheckpoint) -> Result<(), String> {
     match record.schema_version {
         CHECKPOINT_SCHEMA_VERSION => Ok(()),
+        3 => {
+            // v3 has no finish marker. A missing field already deserialized
+            // as false, so the session stays resumable. A record that says
+            // finish was sent is schema 4: a schema 3 reader refuses that
+            // version instead of ignoring the field and sending finish again.
+            record.schema_version = CHECKPOINT_SCHEMA_VERSION;
+            Ok(())
+        }
         2 => {
             // v2 introduced PayloadComplete/Committed but had NO durable verify
             // step: provider-complete alone advanced a record to Committed. v3
@@ -863,6 +1111,7 @@ mod tests {
             local_path: "/tmp/source.bin".into(),
             size: 10,
             modified_unix_nanos: Some(7),
+            file_id: None,
         }
     }
     fn destination() -> CheckpointDestinationIdentity {
@@ -1025,6 +1274,7 @@ mod tests {
             exists: true,
             size: 10,
             modified_unix_nanos: Some(7),
+            file_id: None,
         };
         assert!(record.verify_against_source(&matching).is_ok());
 
@@ -1032,20 +1282,42 @@ mod tests {
             exists: true,
             size: 11,
             modified_unix_nanos: Some(7),
+            file_id: None,
         };
         assert!(record.verify_against_source(&grew).is_err());
         let vanished = ObservedSource {
             exists: false,
             size: 10,
             modified_unix_nanos: Some(7),
+            file_id: None,
         };
         assert!(record.verify_against_source(&vanished).is_err());
         let retouched = ObservedSource {
             exists: true,
             size: 10,
             modified_unix_nanos: Some(9),
+            file_id: None,
+        };
+        let replaced = ObservedSource {
+            exists: true,
+            size: 10,
+            modified_unix_nanos: Some(7),
+            file_id: Some((1, 2)),
         };
         assert!(record.verify_against_source(&retouched).is_err());
+        let mut identified = record.clone();
+        identified.source.file_id = Some((1, 1));
+        assert!(identified.verify_against_source(&replaced).is_err());
+        let unverified_id = ObservedSource {
+            exists: true,
+            size: 10,
+            modified_unix_nanos: Some(7),
+            file_id: None,
+        };
+        assert!(
+            identified.verify_against_source(&unverified_id).is_err(),
+            "missing observed file_id must fail closed when recorded file_id is present"
+        );
 
         // The record is still only PayloadComplete, so commit remains blocked.
         assert_eq!(record.status, CheckpointStatus::PayloadComplete);
@@ -1159,6 +1431,106 @@ mod tests {
         );
     }
 
+    /// Schema 3 is the last reader that has no finish marker. It loads 1, 2
+    /// and 3, and refuses anything later. Schema 4 is that refusal: a
+    /// downgrade must not ignore `finish_started` and send finish again.
+    fn schema_3_reader_loads(version: u32) -> bool {
+        matches!(version, 1..=3)
+    }
+
+    #[test]
+    fn a_schema_3_record_stays_resumable_and_a_sent_finish_is_schema_4() {
+        let temp = TempDir::new().unwrap();
+        let store = TransferCheckpointStore::new(temp.path()).unwrap();
+        // Write a genuine pre-upgrade schema 3 record: key computed without
+        // `file_id`, and no `file_id` or `finish_started` fields on disk.
+        let mut identified_source = source();
+        identified_source.file_id = Some((7, 42));
+        let mut record = store
+            .open_or_create(source(), destination(), layout())
+            .unwrap()
+            .checkpoint;
+        store.begin(&mut record, "session-1".into()).unwrap();
+        let path = store.path_for(&record.transfer_key);
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        value["schema_version"] = serde_json::json!(3);
+        value.as_object_mut().unwrap().remove("finish_started");
+        value["source"].as_object_mut().unwrap().remove("file_id");
+        fs::write(&path, serde_json::to_vec_pretty(&value).unwrap()).unwrap();
+
+        // Reopening after upgrade with a live `file_id` must find and resume
+        // the pre-upgrade schema 3 record and backfill its `file_id`.
+        let reopened = store
+            .open_or_create(identified_source.clone(), destination(), layout())
+            .unwrap();
+        assert!(reopened.resumed, "a schema 3 session is still resumable");
+        assert!(!reopened.checkpoint.finish_started);
+        assert_eq!(reopened.checkpoint.upload_id.as_deref(), Some("session-1"));
+        assert_eq!(reopened.checkpoint.source.file_id, Some((7, 42)));
+        assert_eq!(
+            reopened.checkpoint.schema_version,
+            CHECKPOINT_SCHEMA_VERSION
+        );
+
+        // Once pinned to `(7, 42)`, a different file at the same path/size/mtime
+        // must be rejected and start a fresh checkpoint.
+        let mut replaced_source = source();
+        replaced_source.file_id = Some((7, 99));
+        let fresh_after_replace = store
+            .open_or_create(replaced_source, destination(), layout())
+            .unwrap();
+        assert!(
+            !fresh_after_replace.resumed,
+            "a mismatched file_id must start a fresh checkpoint"
+        );
+        assert!(fresh_after_replace.checkpoint.upload_id.is_none());
+
+        let mut marked = reopened.checkpoint;
+        store.mark_finish_started(&mut marked).unwrap();
+        let on_disk: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(on_disk["schema_version"], 4);
+        assert_eq!(on_disk["finish_started"], true);
+        assert!(
+            !schema_3_reader_loads(4),
+            "the schema 3 reader must refuse a finish that may already be stored"
+        );
+        assert!(schema_3_reader_loads(3));
+    }
+
+    #[test]
+    fn stale_open_cannot_erase_a_sent_finish_marker() {
+        let temp = TempDir::new().unwrap();
+        let store = TransferCheckpointStore::new(temp.path()).unwrap();
+        let mut session_a = store
+            .open_or_create(source(), destination(), layout())
+            .unwrap()
+            .checkpoint;
+        store.begin(&mut session_a, "session-race".into()).unwrap();
+
+        // Simulate a stale copy captured before process A sets `finish_started`.
+        let stale_b = session_a.clone();
+        store.mark_finish_started(&mut session_a).unwrap();
+
+        // A stale write for the same session must be refused rather than
+        // clearing `finish_started`.
+        let err = store
+            .persist(&stale_b)
+            .expect_err("stale write must not erase finish_started");
+        assert!(err.contains("sent-finish marker"), "{err}");
+
+        // A subsequent `open_or_create` must still see `finish_started == true`
+        // and refuse to resume the old session.
+        let reopened = store
+            .open_or_create(source(), destination(), layout())
+            .unwrap();
+        assert!(
+            !reopened.resumed,
+            "a session with finish_started must never become resumable again"
+        );
+        assert!(reopened.checkpoint.upload_id.is_none());
+    }
+
     #[test]
     fn mismatched_identity_starts_fresh_and_never_reuses_receipts() {
         let temp = TempDir::new().unwrap();
@@ -1212,6 +1584,84 @@ mod tests {
         assert_eq!(store.stale_nonterminal().unwrap().len(), 1);
         store.remove(&record.transfer_key).unwrap();
         assert!(store.stale_nonterminal().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_finish_that_was_started_is_not_resumed() {
+        let temp = TempDir::new().unwrap();
+        let store = TransferCheckpointStore::with_ttl(temp.path(), Duration::from_secs(1)).unwrap();
+        let mut record = store
+            .open_or_create(source(), destination(), layout())
+            .unwrap()
+            .checkpoint;
+        store.begin(&mut record, "session-1".into()).unwrap();
+        store.mark_finish_started(&mut record).unwrap();
+        assert!(record.finish_started);
+        record.updated_unix_secs = now_secs().saturating_sub(5);
+        store.persist(&record).unwrap();
+        assert!(
+            store.stale_nonterminal().unwrap().is_empty(),
+            "a finish already sent must not be aborted as stale"
+        );
+        let reopened = store
+            .open_or_create(source(), destination(), layout())
+            .unwrap();
+        assert!(!reopened.resumed, "the old session must not be restored");
+        assert!(reopened.checkpoint.upload_id.is_none());
+    }
+
+    #[cfg(unix)]
+    fn set_mode(path: &std::path::Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(path).unwrap().permissions();
+        perms.set_mode(mode);
+        fs::set_permissions(path, perms).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_read_only_journal_reports_a_failed_checkpoint_delete() {
+        let temp = TempDir::new().unwrap();
+        let store = TransferCheckpointStore::new(temp.path()).unwrap();
+        let mut record = store
+            .open_or_create(source(), destination(), layout())
+            .unwrap()
+            .checkpoint;
+        store.begin(&mut record, "session-1".into()).unwrap();
+        store.mark_finish_started(&mut record).unwrap();
+        set_mode(temp.path(), 0o555);
+        let removed = store.remove(&record.transfer_key);
+        set_mode(temp.path(), 0o755);
+        assert!(
+            removed.is_err(),
+            "a read-only journal must report the delete: {removed:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_finish_marker_leaves_the_resumable_checkpoint() {
+        let temp = TempDir::new().unwrap();
+        let store = TransferCheckpointStore::new(temp.path()).unwrap();
+        let mut record = store
+            .open_or_create(source(), destination(), layout())
+            .unwrap()
+            .checkpoint;
+        store.begin(&mut record, "session-1".into()).unwrap();
+        set_mode(temp.path(), 0o555);
+        let marked = store.mark_finish_started(&mut record);
+        set_mode(temp.path(), 0o755);
+        assert!(marked.is_err(), "the journal write must fail: {marked:?}");
+        assert!(
+            !record.finish_started,
+            "a failed write must not mark the live record"
+        );
+        let reopened = store
+            .open_or_create(source(), destination(), layout())
+            .unwrap();
+        assert!(reopened.resumed, "the session must still be resumable");
+        assert_eq!(reopened.checkpoint.upload_id.as_deref(), Some("session-1"));
+        assert!(!reopened.checkpoint.finish_started);
     }
 
     fn present_keys(dir: &Path) -> std::collections::HashSet<String> {
@@ -1556,8 +2006,62 @@ mod tests {
         store
             .open_or_create(source(), dest, layout())
             .expect("eviction must succeed on a writable store");
-        let count = fs::read_dir(temp.path()).unwrap().count();
+        // The cap bounds records, so count records: the stripe `.lock` files
+        // beside them are not checkpoints and every store scan already skips
+        // them by extension.
+        let count = fs::read_dir(temp.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.path().extension().and_then(|v| v.to_str()) == Some("json"))
+            .count();
         assert!(count <= 2, "the cap must hold: {count} records");
+    }
+
+    /// Locks do not grow with the transfers: however many records come and
+    /// go, the store keeps at most `CHECKPOINT_LOCK_STRIPES` lock files.
+    #[test]
+    fn lock_files_stay_bounded_however_many_transfers_run() {
+        let temp = TempDir::new().unwrap();
+        let store = TransferCheckpointStore::with_limits(
+            temp.path(),
+            std::time::Duration::from_secs(3600),
+            4,
+        )
+        .unwrap();
+        for i in 0..300 {
+            let dest = CheckpointDestinationIdentity {
+                remote_path: format!("/f{i}.bin"),
+                ..destination()
+            };
+            let mut rec = store
+                .open_or_create(source(), dest, layout())
+                .unwrap()
+                .checkpoint;
+            // Aged, so the cap may evict it for the next one.
+            rec.updated_unix_secs = now_secs()
+                .saturating_sub(DEFAULT_CHECKPOINT_EVICT_GRACE.as_secs().saturating_add(1));
+            store.persist(&rec).unwrap();
+        }
+        let locks = fs::read_dir(temp.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.path().extension().and_then(|v| v.to_str()) == Some("lock"))
+            .count();
+        assert!(
+            locks as u64 <= CHECKPOINT_LOCK_STRIPES,
+            "{locks} lock files for 300 transfers"
+        );
+    }
+
+    /// The stripe of a key is stable across processes and builds.
+    #[test]
+    fn a_key_always_maps_to_the_same_stripe() {
+        assert_eq!(
+            checkpoint_lock_stripe(""),
+            0xcbf2_9ce4_8422_2325 % CHECKPOINT_LOCK_STRIPES
+        );
+        assert_eq!(checkpoint_lock_stripe("abc"), checkpoint_lock_stripe("abc"));
+        assert!(checkpoint_lock_stripe("any key") < CHECKPOINT_LOCK_STRIPES);
     }
 
     /// `endpoints()` is what makes the escape usable: `forget_endpoint` matches

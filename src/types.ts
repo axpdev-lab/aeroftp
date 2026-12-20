@@ -569,6 +569,11 @@ export interface ConnectionParams {
   displayName?: string; // Custom name for tab display
   providerId?: string; // Registry provider ID for logo display
   savedServerId?: string; // ServerProfile.id when connecting from a saved server (used by Cross-Profile Transfer)
+  /** The saved profile's start folder (`initialPath` as written) in the read that decided the
+   *  connect, kept by the session so a reconnect onto another folder still names it (review on #1712, D5).
+   *  An empty string records the root. A missing snapshot lets older callers fall back to the opened path. */
+  profileStart?: string | null;
+  useSavedCredential?: boolean; // the password is the saved profile's (savedServerId) and stays in Rust: provider_connect reads it from the vault, so `password` is empty here and nothing keeps it in the page
 }
 
 export interface DownloadParams {
@@ -601,7 +606,8 @@ export interface OpenRequest {
   path: string;
   /** The folder AeroFile shows: the parent of a file, a folder itself. */
   folder: string;
-  /** The entry to select in `folder`; empty for a folder. */
+  /** The entry to select in `folder`; empty for a folder. A remote link
+   *  enters it instead when the listing shows a folder (#1534). */
   name: string;
   isDir: boolean;
   protocol?: ProviderType;
@@ -617,6 +623,12 @@ export interface OpenRequest {
   options?: ProviderOptions;
   /** A sign-in provider: `server` names the saved profile or account. */
   signIn?: boolean;
+  /** Where the request came from: an OS-registered protocol handler
+   *  (`--url-handler URL`), the CLI (`aeroftp <url>`), or the in-app
+   *  Connect to URL dialog. Only `urlHandler` is untrusted: the app confirms
+   *  it before any network, focus, navigation or secret lookup. Absent for
+   *  requests from older backends: treated as trusted like the CLI. */
+  origin?: 'urlHandler' | 'commandLine' | 'connectDialog';
 }
 
 // Transfer progress event from backend
@@ -750,6 +762,7 @@ export interface ServerProfile {
   options?: ProviderOptions; // Provider-specific options (S3 bucket, etc.)
   persistModeCredentials?: boolean; // #215: remember each protocol mode's credentials across restarts (server_modes_<id>)
   aeroCryptOverlay?: AeroCryptOverlayBinding; // P3: encrypted-overlay binding (transparent dual-panel). Spec: master plan §3.3
+  jianguoyunDavFolder?: 'present' | 'absent'; // Derived answer of the Jianguoyun `/dav` probe: the account has a real top-level `dav` folder ("present") or not ("absent"); absent key = unknown
   hasStoredAeroCryptPassword?: boolean; // true if the overlay password is stored in the vault under aerocrypt_overlay_pw_<id>
   hasStoredAeroCryptSalt?: boolean; // rclone-crypt only (P3.3b): true if the overlay salt/password2 is stored in the vault under aerocrypt_overlay_salt_<id>
   hasStoredAeroCryptKeyfilePath?: boolean; // AeroCrypt Tier 1: true if a keyfile path is stored in the vault under aerocrypt_overlay_keyfile_path_<id> (the path is a pointer, not a secret)
@@ -987,6 +1000,12 @@ export interface FtpSession {
   // and a locked tab would render the in-scope toggle in every folder instead
   // of the 'Overlays Path' button. Cleared only on disconnect / switch-away.
   cryptOverlayScope?: string | null;
+  // The start folder this tab's saved-profile connect opened and the endpoint
+  // it opened it on, captured when the tab was made: the used-storage scan of
+  // this profile reads it while the tab is active. Two tabs of one profile
+  // can open different folders, so the capture belongs to the tab, not to the
+  // profile; a later change of the saved `dav` answer does not move it.
+  scanCapture?: import('./utils/legacyStartFolder').ScanCapture | null;
 }
 
 // State for managing multiple tabs

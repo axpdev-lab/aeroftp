@@ -161,6 +161,7 @@ describe('the start folder the Plan offers to the CLI', () => {
     it.each([
         ['a plain profile', [{ id: 'A', host: 'https://dav.jianguoyun.com/dav' }], 'https://elsewhere.example', undefined],
         ['a bound profile', [{ id: 'A', host: 'https://dav.jianguoyun.com/dav', aeroCryptOverlay: { enabled: true, kind: 'rclone-crypt' } }], 'https://elsewhere.example', '/dav/'],
+        ['a present real dav profile', [{ id: 'A', host: 'https://dav.jianguoyun.com/dav', jianguoyunDavFolder: 'present' }], 'https://elsewhere.example', '/dav/'],
         ['a profile on a server URL without /dav', [{ id: 'A', host: 'https://dav.jianguoyun.com' }], 'https://dav.jianguoyun.com/dav', '/dav/'],
         ['a profile missing from the list, on the live server', [], 'https://dav.jianguoyun.com/dav', undefined],
     ] as const)('offers %s the folder the CLI opens', (_label, profiles, server, expected) => {

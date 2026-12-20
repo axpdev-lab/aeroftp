@@ -1,12 +1,15 @@
-//! B1 oracles: multi-entry file lists decoded and re-encoded against the
-//! B0 wire captures (`capture/artifacts_real/frozen/b0c0/`).
+//! B1 oracles: multi-entry file lists decoded, and re-encoded, against the
+//! versioned wire captures of B0 (`capture/artifacts_real/frozen/b0c0/`)
+//! and of the B1 addendum (`capture/artifacts_real/frozen/b1/`, `b1-*`).
 //!
 //! The captures are versioned, so a missing one fails the test instead of
-//! skipping it. The reference for every expected value below is the byte
-//! listing in `12-multi-entry-wire-evidence.md`, produced by
-//! `capture/decode_rsync_wire.py` from the same files; the source of truth
-//! is the capture itself, which is why every oracle ends in a byte-exact
-//! re-encode of the list it decoded.
+//! skipping it. For a test that reads a capture, the reference for its
+//! expected values is the byte listing `capture/decode_rsync_wire.py`
+//! prints for that capture, and the source of truth is the capture itself:
+//! where such a test re-encodes what it decoded, it compares the result
+//! with the capture byte for byte. The other tests (limits, ceilings,
+//! refusals, encoder preconditions) build their input in code: they have
+//! no listing, and what they expect is the property each one names.
 
 // SPDX-License-Identifier: MPL-2.0 OR GPL-3.0-or-later
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
@@ -18,14 +21,16 @@ use std::path::PathBuf;
 
 use crate::aerorsync::real_wire::{
     decode_delta_stream, decode_file_list_entry, decode_id_list, decode_ndx, decode_varint,
-    encode_file_list_entry, encode_file_list_terminator, encode_id_list, encode_varint,
-    encode_varlong, is_directory_mode, is_regular_mode, reassemble_msg_data, AclNamedEntry,
-    AclPrincipal, AclWireEntry, FileListAcls, FileListCodecState, FileListDecodeOptions,
-    FileListDecodeOutcome, FileListEntry, FileListStreamDecoder, IdNameList, MuxPoll,
-    MuxStreamReader, NdxState, Rdev, RealWireError, RsyncAcl, XattrPair, XattrWireEntry,
-    MAXPATHLEN, MAX_ACL_NAMED_ENTRIES, MAX_ACL_NAME_LEN, MAX_FILE_LIST_ENTRY_BYTES, MAX_FULL_DATUM,
-    MAX_XATTR_NAME_LEN, MAX_XATTR_PAIRS, NDX_FLIST_EOF, NDX_FLIST_OFFSET, XMIT_EXTENDED_FLAGS,
-    XMIT_GROUP_NAME_FOLLOWS, XMIT_LONG_NAME, XMIT_MOD_NSEC, XMIT_SAME_GID, XMIT_SAME_MODE,
+    encode_file_list_entry, encode_file_list_terminator, encode_file_list_terminator_with_io_error,
+    encode_id_list, encode_varint, encode_varlong, incomplete_entry_needs, is_directory_mode,
+    is_incomplete_entry, is_regular_mode, reassemble_msg_data, take_parse_work,
+    try_encode_file_list_entry, AclNamedEntry, AclPrincipal, AclWireEntry, FileListAcls,
+    FileListCodecState, FileListDecodeOptions, FileListDecodeOutcome, FileListEntry,
+    FileListStreamDecoder, IdNameList, MuxPoll, MuxStreamReader, NdxState, Rdev, RealWireError,
+    RsyncAcl, XattrPair, XattrWireEntry, CF_SAFE_FLIST, MAXPATHLEN, MAX_ACL_NAMED_ENTRIES,
+    MAX_ACL_NAME_LEN, MAX_FILE_LIST_ENTRY_BYTES, MAX_FULL_DATUM, MAX_XATTR_NAME_LEN,
+    MAX_XATTR_PAIRS, NDX_FLIST_EOF, NDX_FLIST_OFFSET, XMIT_EXTENDED_FLAGS, XMIT_GROUP_NAME_FOLLOWS,
+    XMIT_HLINKED, XMIT_HLINK_FIRST, XMIT_LONG_NAME, XMIT_MOD_NSEC, XMIT_SAME_GID, XMIT_SAME_MODE,
     XMIT_SAME_NAME, XMIT_SAME_RDEV_MAJOR, XMIT_SAME_TIME, XMIT_SAME_UID, XMIT_TOP_DIR,
     XMIT_USER_NAME_FOLLOWS,
 };
@@ -152,6 +157,8 @@ fn options(full: bool, checksum: bool) -> FileListDecodeOptions {
         preserve_links: true,
         preserve_devices: full,
         preserve_specials: full,
+        safe_file_list: true,
+        require_utf8_names: false,
     }
 }
 
@@ -179,6 +186,8 @@ fn options_from_capture(run: &str) -> (FileListDecodeOptions, bool) {
         preserve_links: has('l'),
         preserve_devices: has('D'),
         preserve_specials: has('D'),
+        safe_file_list: server_compat(run).0 & i64::from(CF_SAFE_FLIST) != 0,
+        require_utf8_names: false,
     };
     (options, caps.contains('i'))
 }
@@ -341,7 +350,10 @@ fn assert_lists_reencode(app: &[u8], lists: &[DecodedList], opts: &FileListDecod
         for entry in &list.entries {
             bytes.extend_from_slice(&encode_file_list_entry(entry, opts, &mut state));
         }
-        bytes.extend_from_slice(&encode_file_list_terminator(opts, list.io_error));
+        bytes.extend_from_slice(
+            &encode_file_list_terminator_with_io_error(opts, list.io_error)
+                .expect("a captured session that ends a list with an I/O error negotiated it"),
+        );
         let original = &app[list.start..list.end];
         let divergence = bytes.iter().zip(original).position(|(a, b)| a != b);
         assert!(
@@ -380,7 +392,7 @@ fn assert_entry(
 }
 
 // ---------------------------------------------------------------------------
-// Point 1: directory with two files, incremental recursion (§2)
+// Point 1: directory with two files, incremental recursion
 // ---------------------------------------------------------------------------
 
 /// The same session in both directions and with `-c`: a top directory in
@@ -454,7 +466,7 @@ fn b1_point1_checksum_rides_on_regular_files_only() {
 }
 
 // ---------------------------------------------------------------------------
-// Point 2: three-level tree without incremental recursion, id lists (§3, §8)
+// Point 2: three-level tree without incremental recursion, id lists
 // ---------------------------------------------------------------------------
 
 const P2_WIRE_ORDER: [(&str, u32, i64); 9] = [
@@ -484,7 +496,10 @@ fn check_point2(run: &str, owner: &str) {
     }
     assert_lists_reencode(&app, std::slice::from_ref(&list), &opts);
 
-    assert_eq!(list.end, 0x73, "{run}: the id lists start where §8 says");
+    assert_eq!(
+        list.end, 0x73,
+        "{run}: the id lists start where the capture puts them"
+    );
     let expected = IdNameList {
         names: vec![(1002, owner.to_string())],
         id0_name: Some("root".to_string()),
@@ -495,12 +510,12 @@ fn check_point2(run: &str, owner: &str) {
     let (gids, gid_len) = decode_id_list(&app[gid_at..], true).expect("gid list");
     assert_eq!(gids, expected, "{run}: gid list");
     assert_eq!(
-        encode_id_list(&uids, true),
+        encode_id_list(&uids, true).expect("uid list encodes"),
         app[list.end..gid_at],
         "{run}: uid list re-encodes"
     );
     assert_eq!(
-        encode_id_list(&gids, true),
+        encode_id_list(&gids, true).expect("gid list encodes"),
         app[gid_at..gid_at + gid_len],
         "{run}: gid list re-encodes"
     );
@@ -517,7 +532,7 @@ fn b1_point2_upload_noinc_single_list_and_id_lists() {
 }
 
 // ---------------------------------------------------------------------------
-// Point 7: uid/gid follow the flag string, never the bits (§8)
+// Point 7: uid/gid follow the flag string, never the bits
 // ---------------------------------------------------------------------------
 
 /// Full profile (`-og`) and product profile (`-ltp`) of the same tree. In
@@ -578,7 +593,7 @@ fn b1_point7_download_ids_follow_the_flag_string_not_the_bits() {
 }
 
 // ---------------------------------------------------------------------------
-// Points 4 and 5: directories under `-A` carry a second (default) ACL (§5, §6)
+// Points 4 and 5: directories under `-A` carry a second (default) ACL
 // ---------------------------------------------------------------------------
 
 /// Which ACL a decoded entry carries: `None` for "no default slot", else
@@ -890,7 +905,7 @@ fn b1_constructed_entries_round_trip_in_both_flag_encodings() {
 /// A directory never carries the `-c` checksum; handing one to the
 /// encoder would silently drop it, so it panics instead.
 #[test]
-#[should_panic(expected = "carries a checksum that rsync never puts on the wire")]
+#[should_panic(expected = "carries a checksum the session does not put on the wire")]
 fn b1_encoder_refuses_a_checksum_on_a_directory() {
     let entry = FileListEntry {
         checksum: vec![0; 16],
@@ -904,7 +919,7 @@ fn b1_encoder_refuses_a_checksum_on_a_directory() {
 }
 
 // ---------------------------------------------------------------------------
-// Point 6: a hard-link follower is a typed refusal, not a misparse (§7)
+// Point 6: a hard-link follower is a typed refusal, not a misparse
 // ---------------------------------------------------------------------------
 
 /// Segment "h" of `p6-dl` sends `c` (group leader), `sub`, `b` (leader),
@@ -951,27 +966,91 @@ fn b1_point6_hardlink_follower_is_refused_by_name() {
     );
 }
 
+/// The encoding side of point 6. The entries of segment "h" up to `z`,
+/// two group leaders among them, re-encode byte for byte (leaders are full
+/// entries); a follower built from `z` panics before any byte is written,
+/// and the codec state is the one it had before the call.
+#[test]
+fn b1_point6_encoder_refuses_a_hardlink_follower_and_keeps_leaders() {
+    let app = sender_app_stream("p6-dl");
+    let opts = options(true, false);
+    let mut state = FileListCodecState::new();
+    let initial = decode_list(&app, 0, &opts, &mut state);
+    let mut ndx_state = NdxState::new();
+    let (_, consumed) = decode_ndx(&app[initial.end..], &mut ndx_state).unwrap();
+    let start = initial.end + consumed;
+    let start_state = state.clone();
+
+    let mut cursor = start;
+    let mut entries = Vec::new();
+    while let Ok((FileListDecodeOutcome::Entry(entry), n)) =
+        decode_file_list_entry(&app[cursor..], &opts, &mut state)
+    {
+        entries.push(entry);
+        cursor += n;
+    }
+    let leaders = entries
+        .iter()
+        .filter(|e| e.flags & XMIT_HLINK_FIRST != 0)
+        .count();
+    assert_eq!(leaders, 2, "segment \"h\" carries the two group leaders");
+
+    let mut enc_state = start_state;
+    let mut encoded = Vec::new();
+    for entry in &entries {
+        encoded.extend(encode_file_list_entry(entry, &opts, &mut enc_state));
+    }
+    assert_eq!(
+        encoded,
+        app[start..cursor],
+        "the leaders re-encode byte for byte"
+    );
+
+    let last = entries.last().expect("entries before the follower");
+    let follower = FileListEntry {
+        flags: (last.flags | XMIT_HLINKED) & !XMIT_HLINK_FIRST,
+        path: b"h/a".to_vec(),
+        ..last.clone()
+    };
+    let before = enc_state.clone();
+    let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        encode_file_list_entry(&follower, &opts, &mut enc_state)
+    }));
+    let message = refused.expect_err("a follower must not encode");
+    let message = message
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .unwrap_or_default();
+    assert!(message.contains("hard-link follower"), "{message}");
+    assert_eq!(
+        enc_state, before,
+        "a refused follower leaves the state untouched"
+    );
+}
+
 // ---------------------------------------------------------------------------
-// Point 8: 50,000 entries in one segment, decoded in streaming (§9)
+// Point 8: 50,000 entries in one segment, decoded in streaming
 // ---------------------------------------------------------------------------
 
 const P8_ENTRIES: usize = 50_000;
-/// End of the 50,000-entry segment in the sender stream (§9).
+/// End of the 50,000-entry segment in the sender stream.
 const P8_LIST_END: usize = 0x26dbff;
-/// Largest `MSG_DATA` payload of `p8-dl` (§9).
+/// Largest `MSG_DATA` payload of `p8-dl`.
 const P8_MAX_FRAME: usize = 65_532;
 
 /// Feed `p8-dl` through the multiplex reader in 4 KiB network reads, and
 /// the `MSG_DATA` payloads through the streaming decoder as they come out,
 /// keeping nothing but a count. The segment is 2.5 MB; the decoder never
-/// holds more than one frame plus one unfinished entry. The initial
+/// holds more than one frame plus one unfinished entry of bytes. The initial
 /// segment and the `NDX_FLIST_OFFSET` marker are consumed on the way, and
 /// the state they leave is what the big segment starts from.
 ///
-/// The bound is measured on the bytes the decoder physically holds
+/// The bound is measured on the length of the bytes the decoder holds
 /// (`retained`), right after each feed, not on the unconsumed ones: a
 /// decoder that consumed entries but never released their bytes would
-/// keep `buffered` small while holding the whole list.
+/// keep `buffered` small while holding the whole list. It is a bound on
+/// that length, which pins the compaction; the buffer's allocated capacity
+/// can be larger after a growth and is not what is asserted here.
 #[test]
 fn b1_point8_fifty_thousand_entries_stream_within_one_frame_of_memory() {
     #[derive(PartialEq)]
@@ -1209,7 +1288,7 @@ fn b1_io_error_rides_on_the_terminator_in_both_flag_encodings() {
         assert_eq!(failed[0].io_error, 1, "{run}");
         assert!(app[..failed[0].end].ends_with(terminator), "{run}");
         assert_eq!(
-            encode_file_list_terminator(&opts, 1),
+            encode_file_list_terminator_with_io_error(&opts, 1).expect("negotiated"),
             terminator,
             "{run}: the encoder writes the same terminator"
         );
@@ -1392,12 +1471,11 @@ fn b1_streaming_entry_count_ceiling_is_enforced() {
     );
 }
 
-/// The ceiling never refuses a legal entry: a directory with every field
-/// at the codec's own limits (longest path, two full ACLs of the longest
-/// names, the most xattrs with the longest names and the largest inline
-/// values) encodes under half of it, and streams through it intact.
-#[test]
-fn b1_streaming_largest_legal_entry_fits_the_ceiling() {
+/// A directory with every field at the codec's own limits: the longest
+/// path, two full ACLs of the longest names, the most xattrs with the
+/// longest names and the largest inline values. 768 ACL named entries and
+/// xattr records in all.
+fn largest_legal_entry() -> (FileListEntry, FileListDecodeOptions) {
     let named = |i: usize| AclNamedEntry {
         id: u32::MAX - i as u32,
         principal: AclPrincipal::User,
@@ -1444,6 +1522,16 @@ fn b1_streaming_largest_legal_entry_fits_the_ceiling() {
         preserve_xattrs: true,
         ..options(true, false)
     };
+    (entry, opts)
+}
+
+/// The ceiling never refuses a legal entry: a directory with every field
+/// at the codec's own limits (longest path, two full ACLs of the longest
+/// names, the most xattrs with the longest names and the largest inline
+/// values) encodes under half of it, and streams through it intact.
+#[test]
+fn b1_streaming_largest_legal_entry_fits_the_ceiling() {
+    let (entry, opts) = largest_legal_entry();
     let bytes = encode_file_list_entry(&entry, &opts, &mut FileListCodecState::new());
     assert!(
         bytes.len() * 2 < MAX_FILE_LIST_ENTRY_BYTES,
@@ -1466,10 +1554,12 @@ fn b1_streaming_largest_legal_entry_fits_the_ceiling() {
     assert_eq!(decoded, Some(FileListDecodeOutcome::Entry(entry)));
 }
 
-/// The per-entry ceiling bites on an entry that is still incomplete past
-/// it. Every field has its own bound, so no entry reaches the default
-/// ceiling; a caller-lowered one shows the mechanism on a legal entry with
-/// a 3,000-byte path, fed in small chunks.
+/// The per-entry ceiling bites on an entry that is still incomplete. Every
+/// field has its own bound, so no entry reaches the default ceiling; a
+/// caller-lowered one shows the mechanism on a legal entry with a
+/// 3,000-byte path. The declared name length is in its first 64 bytes, and
+/// it already shows the entry cannot fit: the refusal comes there, not
+/// after 1 KiB more of a name that could never be kept.
 #[test]
 fn b1_streaming_per_entry_byte_ceiling_is_enforced() {
     let entry = FileListEntry {
@@ -1480,24 +1570,16 @@ fn b1_streaming_per_entry_byte_ceiling_is_enforced() {
     let bytes = encode_file_list_entry(&entry, &opts, &mut FileListCodecState::new());
     let mut decoder =
         FileListStreamDecoder::new(opts, FileListCodecState::new(), 10).with_max_entry_bytes(1024);
-    let mut fed = 0;
-    for chunk in bytes.chunks(64) {
-        decoder.feed(chunk);
-        fed += chunk.len();
-        match decoder.next_outcome() {
-            Ok(None) => assert!(fed <= 1024, "waited past the ceiling ({fed} bytes)"),
-            Err(RealWireError::FileListEntryTooLarge { limit, buffered }) => {
-                assert_eq!(limit, 1024);
-                assert!(buffered > 1024);
-                return;
-            }
-            other => panic!("unexpected outcome {other:?}"),
+    decoder.feed(&bytes[..64]);
+    match decoder.next_outcome() {
+        Err(RealWireError::FileListEntryTooLarge { limit, buffered }) => {
+            assert_eq!((limit, buffered), (1024, 64), "refused at the first chunk");
         }
+        other => panic!(
+            "the first 64 bytes of a {}-byte entry under a 1024-byte ceiling: {other:?}",
+            bytes.len()
+        ),
     }
-    panic!(
-        "a {}-byte entry went through a 1024-byte ceiling",
-        bytes.len()
-    );
 }
 
 /// rsync's `recv_file_entry` exits on `l1 + l2 >= MAXPATHLEN` before it
@@ -1643,7 +1725,7 @@ fn b1_ids_at_or_above_2_pow_31_cross_the_wire_unsigned() {
         ],
         id0_name: None,
     };
-    let bytes = encode_id_list(&list, false);
+    let bytes = encode_id_list(&list, false).expect("list encodes");
     let mut expected = encode_varint(i32::MIN);
     expected.extend_from_slice(&[3, b'b', b'i', b'g']);
     expected.extend_from_slice(&encode_varint(-1));
@@ -1668,58 +1750,82 @@ fn b1_ids_at_or_above_2_pow_31_cross_the_wire_unsigned() {
     assert_eq!(dec, enc);
 }
 
-/// CodeRabbit CLI on #1645: an entry with `-o` and no uid sends 0, and 0 is
-/// what the next entry inherits; the encoder used to keep the uid before it,
-/// so a later XMIT_SAME_UID entry carrying that uid passed its check while
-/// the peer inherited 0. Both ends now hold the same state after every
-/// entry. Same for the gid.
+/// CodeRabbit CLI on #1645: an entry with `-o` and no uid used to send 0
+/// while the encoder kept the uid before it, so the two ends inherited
+/// different ids. Independent review of #1646: a missing uid or gid now goes
+/// out as nothing at all, never as 0 (root): the entry is refused before a
+/// byte is written, both ends keep the state they had, and a later
+/// XMIT_SAME_UID / XMIT_SAME_GID entry inherits the id the peer saw last.
 #[test]
-fn b1_an_explicit_missing_id_is_the_one_inherited_next() {
+fn b1_an_explicit_missing_id_is_refused_and_the_previous_one_is_inherited() {
     let opts = options(true, false);
-    let entries = [
-        FileListEntry {
-            path: b"a".to_vec(),
-            uid: Some(1000),
-            gid: Some(1000),
-            ..regular_entry(FILE_MODE, MTIME, XMIT_EXTENDED_FLAGS)
-        },
-        FileListEntry {
-            path: b"b".to_vec(),
-            ..regular_entry(FILE_MODE, MTIME, XMIT_SAME_MODE | XMIT_SAME_TIME)
-        },
-        FileListEntry {
-            path: b"c".to_vec(),
-            ..regular_entry(
-                FILE_MODE,
-                MTIME,
-                XMIT_SAME_MODE | XMIT_SAME_TIME | XMIT_SAME_UID | XMIT_SAME_GID,
-            )
-        },
-    ];
+    let first = FileListEntry {
+        path: b"a".to_vec(),
+        uid: Some(1000),
+        gid: Some(1000),
+        ..regular_entry(FILE_MODE, MTIME, XMIT_EXTENDED_FLAGS)
+    };
     let mut enc = FileListCodecState::new();
     let mut dec = FileListCodecState::new();
+    let mut wire = encode_file_list_entry(&first, &opts, &mut enc);
+    let (_, consumed) = decode_file_list_entry(&wire, &opts, &mut dec).unwrap();
+    assert_eq!(consumed, wire.len());
+    assert_eq!(
+        dec, enc,
+        "both ends hold the same state after the first entry"
+    );
+    let mut dec = FileListCodecState::new();
+    for (id, missing) in [
+        (
+            "uid",
+            FileListEntry {
+                path: b"b".to_vec(),
+                gid: Some(1000),
+                ..regular_entry(FILE_MODE, MTIME, XMIT_SAME_MODE | XMIT_SAME_TIME)
+            },
+        ),
+        (
+            "gid",
+            FileListEntry {
+                path: b"b".to_vec(),
+                uid: Some(1000),
+                ..regular_entry(FILE_MODE, MTIME, XMIT_SAME_MODE | XMIT_SAME_TIME)
+            },
+        ),
+    ] {
+        let before = enc.clone();
+        match try_encode_file_list_entry(&missing, &opts, &mut enc) {
+            Err(RealWireError::FileListEntryRejected { reason }) => assert!(
+                reason.contains(&format!("carries no {id},")),
+                "{id}: {reason}"
+            ),
+            other => panic!("{id}: expected a refusal, got {other:?}"),
+        }
+        assert_eq!(enc, before, "{id}: state moved on a refused entry");
+    }
+    let same = FileListEntry {
+        path: b"c".to_vec(),
+        ..regular_entry(
+            FILE_MODE,
+            MTIME,
+            XMIT_SAME_MODE | XMIT_SAME_TIME | XMIT_SAME_UID | XMIT_SAME_GID,
+        )
+    };
+    wire.extend(encode_file_list_entry(&same, &opts, &mut enc));
     let mut inherited = Vec::new();
-    for entry in &entries {
-        let bytes = encode_file_list_entry(entry, &opts, &mut enc);
-        let (outcome, _) = decode_file_list_entry(&bytes, &opts, &mut dec).unwrap();
+    let mut at = 0;
+    while at < wire.len() {
+        let (outcome, consumed) = decode_file_list_entry(&wire[at..], &opts, &mut dec).unwrap();
+        at += consumed;
         let FileListDecodeOutcome::Entry(decoded) = outcome else {
             panic!("an entry");
         };
         inherited.push((decoded.uid, decoded.gid));
-        assert_eq!(
-            dec,
-            enc,
-            "{:?}: both ends hold the same state",
-            entry.path_lossy()
-        );
     }
+    assert_eq!(dec, enc, "both ends hold the same state");
     assert_eq!(
         inherited,
-        vec![
-            (Some(1000), Some(1000)),
-            (Some(0), Some(0)),
-            (Some(0), Some(0))
-        ]
+        vec![(Some(1000), Some(1000)), (Some(1000), Some(1000))]
     );
 }
 
@@ -1758,7 +1864,7 @@ fn b1_an_entry_over_the_count_limit_is_not_consumed() {
 
     let mut decoder = FileListStreamDecoder::new(opts, FileListCodecState::new(), 1);
     decoder.feed(&first_bytes);
-    decoder.feed(&encode_file_list_terminator(&opts, 0));
+    decoder.feed(&encode_file_list_terminator(&opts));
     assert!(matches!(
         decoder.next_outcome(),
         Ok(Some(FileListDecodeOutcome::Entry(_)))
@@ -1771,8 +1877,10 @@ fn b1_an_entry_over_the_count_limit_is_not_consumed() {
 
 /// CodeRabbit CLI on #1645: the per-entry byte ceiling applied only to an
 /// entry still incomplete, so the same oversized entry passed when it
-/// arrived in one chunk. It is refused however the stream is split, and a
-/// chunk holding several entries within the ceiling is accepted.
+/// arrived in one chunk. It is refused however the stream is split, the
+/// refusal leaves the codec state and every byte fed where they were (the
+/// complete entry and the incomplete one alike), and a chunk holding
+/// several entries within the ceiling is accepted.
 #[test]
 fn b1_the_entry_byte_ceiling_does_not_depend_on_the_chunking() {
     let opts = options(false, false);
@@ -1785,8 +1893,10 @@ fn b1_the_entry_byte_ceiling_does_not_depend_on_the_chunking() {
         let mut decoder = FileListStreamDecoder::new(opts, FileListCodecState::new(), usize::MAX)
             .with_max_entry_bytes(1024);
         let mut refused = None;
+        let mut fed = 0;
         for piece in bytes.chunks(chunk) {
             decoder.feed(piece);
+            fed += piece.len();
             match decoder.next_outcome() {
                 Ok(None) => continue,
                 Ok(Some(outcome)) => panic!("chunk {chunk}: accepted {outcome:?}"),
@@ -1804,6 +1914,13 @@ fn b1_the_entry_byte_ceiling_does_not_depend_on_the_chunking() {
             "chunk {chunk}: {refused:?}"
         );
         assert_eq!(decoder.entries_decoded(), 0, "chunk {chunk}");
+        let (state, rest) = decoder.into_parts();
+        assert_eq!(
+            state,
+            FileListCodecState::new(),
+            "chunk {chunk}: state moved"
+        );
+        assert_eq!(rest, bytes[..fed], "chunk {chunk}: fed bytes not kept");
     }
 
     let mut enc = FileListCodecState::new();
@@ -1824,6 +1941,175 @@ fn b1_the_entry_byte_ceiling_does_not_depend_on_the_chunking() {
             decoder.next_outcome(),
             Ok(Some(FileListDecodeOutcome::Entry(_)))
         ));
+    }
+}
+
+/// CodeRabbit on #1645: with a ceiling below the length of an end-of-list
+/// marker, the same marker carrying an I/O error was accepted whole and
+/// refused when split, because a partial marker was measured against the
+/// entry ceiling. Both flag encodings now give the end of the list however
+/// the marker arrives.
+#[test]
+fn b1_a_split_end_of_list_marker_passes_any_entry_ceiling() {
+    for varint in [true, false] {
+        let mut opts = options(false, false);
+        opts.xfer_flags_as_varint = varint;
+        let marker = encode_file_list_terminator_with_io_error(&opts, 300).expect("safe list");
+        assert!(marker.len() > 2, "varint {varint}: {marker:02x?}");
+        for chunk in [marker.len(), 1] {
+            let mut decoder = FileListStreamDecoder::new(opts, FileListCodecState::new(), 1)
+                .with_max_entry_bytes(2);
+            let mut outcome = None;
+            for piece in marker.chunks(chunk) {
+                decoder.feed(piece);
+                outcome = decoder
+                    .next_outcome()
+                    .unwrap_or_else(|e| panic!("varint {varint}, chunk {chunk}: {e}"));
+            }
+            assert_eq!(
+                outcome,
+                Some(FileListDecodeOutcome::EndOfList { io_error: 300 }),
+                "varint {varint}, chunk {chunk}"
+            );
+        }
+    }
+}
+
+/// CodeRabbit on #1645: every poll on an incomplete entry parsed it again
+/// from its first byte, so feeding an entry one byte at a time cost work
+/// quadratic in its size. An attempt that stops short now records the
+/// bytes the entry needs at least, and the next attempt waits for them:
+/// three entries with 3,000-byte names, fed one byte at a time, take a few
+/// attempts per field instead of one per byte, and decode exactly as when
+/// fed whole.
+#[test]
+fn b1_a_stream_fed_byte_by_byte_does_not_reparse_every_byte() {
+    let opts = options(false, false);
+    let mut enc = FileListCodecState::new();
+    let mut bytes = Vec::new();
+    for name in ["a", "b", "c"] {
+        let entry = FileListEntry {
+            path: name.repeat(3000).into_bytes(),
+            ..regular_entry(FILE_MODE, MTIME, XMIT_EXTENDED_FLAGS)
+        };
+        bytes.extend_from_slice(&encode_file_list_entry(&entry, &opts, &mut enc));
+    }
+    bytes.extend_from_slice(&encode_file_list_terminator(&opts));
+
+    let run = |chunk: usize| {
+        let mut decoder = FileListStreamDecoder::new(opts, FileListCodecState::new(), usize::MAX);
+        let mut outcomes = Vec::new();
+        for piece in bytes.chunks(chunk) {
+            decoder.feed(piece);
+            while let Some(outcome) = decoder.next_outcome().expect("decode") {
+                outcomes.push(outcome);
+            }
+        }
+        (outcomes, decoder.decode_attempts())
+    };
+    let (whole, whole_attempts) = run(bytes.len());
+    let (bytewise, bytewise_attempts) = run(1);
+    assert_eq!(bytewise, whole);
+    assert_eq!(whole_attempts, 4, "three entries and the marker");
+    assert!(
+        bytewise_attempts <= 4 * 16,
+        "{bytewise_attempts} attempts for {} bytes fed one at a time",
+        bytes.len()
+    );
+}
+
+/// CodeRabbit on #1645, after the resume bound above: an attempt still
+/// parsed the entry from its first byte, so an entry with many ACL named
+/// entries and xattr records, fed in small pieces, was parsed again from
+/// its first record at every record boundary, quadratic in the number of
+/// records. The head and every decoded record are now kept across
+/// attempts. The largest legal entry, 768 records, is fed whole, in 4 KiB
+/// chunks, in 7-byte chunks and one byte at a time: it decodes the same,
+/// its head is parsed a fixed number of times whatever the records, and
+/// each attempt starts at most one record that it does not finish, counted
+/// where the parsing starts rather than from the decoder's own
+/// bookkeeping. This entry's head has 13 fields, and an attempt can stop
+/// twice in one (the first byte of a varint, then its rest), so the head
+/// is parsed at most 2 x 13 times short, once whole, and once more when the
+/// poll after the entry starts on an empty buffer: 28. One byte at a time
+/// it is parsed 21 times.
+#[test]
+fn b1_records_decoded_by_an_attempt_are_not_parsed_again() {
+    let (entry, opts) = largest_legal_entry();
+    let bytes = encode_file_list_entry(&entry, &opts, &mut FileListCodecState::new());
+    let records = 2 * MAX_ACL_NAMED_ENTRIES + MAX_XATTR_PAIRS;
+    for chunk in [bytes.len(), 4096, 7, 1] {
+        let mut decoder = FileListStreamDecoder::new(opts, FileListCodecState::new(), 1);
+        let mut decoded = None;
+        take_parse_work();
+        for piece in bytes.chunks(chunk) {
+            decoder.feed(piece);
+            while let Some(outcome) = decoder.next_outcome().expect("a legal entry") {
+                decoded = Some(outcome);
+            }
+        }
+        let (heads, parsed) = take_parse_work();
+        let attempts = decoder.decode_attempts();
+        assert_eq!(
+            decoded,
+            Some(FileListDecodeOutcome::Entry(entry.clone())),
+            "chunk {chunk}"
+        );
+        assert!(
+            heads <= 2 * 13 + 2,
+            "chunk {chunk}: the head was parsed {heads} times in {attempts} attempts"
+        );
+        assert!(
+            parsed <= records + attempts,
+            "chunk {chunk}: {parsed} record parses for {records} records in {attempts} attempts"
+        );
+    }
+}
+
+/// The wait above is safe only if the bound it waits for never passes the
+/// end of the entry: a decoder that waited past it would sit on a complete
+/// entry while the peer waits for an answer. For every entry and marker of
+/// every decodable capture (the first 300 of each 50,000-entry list), every
+/// proper prefix stops short with a bound above the prefix and at most the
+/// entry's own length.
+#[test]
+fn b1_the_resume_bound_never_passes_the_end_of_a_real_entry() {
+    for run in DECODABLE {
+        let full = sender_app_stream(run);
+        let app = &full[file_list_start(run, &full)..];
+        let (opts, inc) = options_from_capture(run);
+        let lists = decode_session(app, &opts, inc);
+        let mut state = FileListCodecState::new();
+        for list in &lists {
+            let mut cursor = list.start;
+            for index in 0.. {
+                let (outcome, n) =
+                    decode_file_list_entry(&app[cursor..], &opts, &mut state.clone())
+                        .unwrap_or_else(|e| panic!("{run} at {cursor:#x}: {e}"));
+                if index < 300 || !run.starts_with("p8") {
+                    for k in 0..n {
+                        let err = decode_file_list_entry(
+                            &app[cursor..cursor + k],
+                            &opts,
+                            &mut state.clone(),
+                        )
+                        .expect_err("a proper prefix is incomplete");
+                        assert!(is_incomplete_entry(&err), "{run} at {cursor:#x}+{k}: {err}");
+                        let needs = incomplete_entry_needs(&err, k);
+                        assert!(
+                            k < needs && needs <= n,
+                            "{run} at {cursor:#x}: prefix {k} of {n} says {needs} ({err})"
+                        );
+                    }
+                }
+                decode_file_list_entry(&app[cursor..], &opts, &mut state).expect("decoded above");
+                cursor += n;
+                if matches!(outcome, FileListDecodeOutcome::EndOfList { .. }) {
+                    break;
+                }
+            }
+            assert_eq!(cursor, list.end, "{run}");
+        }
     }
 }
 
@@ -1862,7 +2148,11 @@ fn b1_encoder_refuses_an_rdev_without_devices() {
 #[test]
 #[should_panic(expected = "negotiated -D but carries no device number")]
 fn b1_encoder_refuses_a_device_without_rdev_under_devices() {
-    let entry = regular_entry(0o020_666, MTIME, XMIT_EXTENDED_FLAGS);
+    let entry = FileListEntry {
+        uid: Some(1000),
+        gid: Some(1000),
+        ..regular_entry(0o020_666, MTIME, XMIT_EXTENDED_FLAGS)
+    };
     encode_file_list_entry(
         &entry,
         &options(true, false),
@@ -1875,6 +2165,8 @@ fn b1_encoder_refuses_a_device_without_rdev_under_devices() {
 fn b1_encoder_refuses_a_same_rdev_major_flag_that_lies() {
     let entry = FileListEntry {
         rdev: Some(Rdev { major: 1, minor: 3 }),
+        uid: Some(1000),
+        gid: Some(1000),
         ..regular_entry(0o020_666, MTIME, XMIT_SAME_RDEV_MAJOR)
     };
     encode_file_list_entry(
@@ -2122,11 +2414,98 @@ fn b2_session_tables_reencode_every_capture_byte_for_byte() {
                 }
                 bytes.extend_from_slice(&encode_file_list_entry(&rebuilt, &opts, &mut state));
             }
-            bytes.extend_from_slice(&encode_file_list_terminator(&opts, list.io_error));
+            bytes.extend_from_slice(
+                &encode_file_list_terminator_with_io_error(&opts, list.io_error)
+                    .expect("a captured end marker is valid for its own session"),
+            );
             assert_eq!(
                 bytes,
                 app[list.start..list.end],
                 "{run}: list {i} rebuilt from resolved metadata must re-encode byte for byte"
+            );
+        }
+    }
+}
+
+/// CodeRabbit on a5a42577e: an incomplete entry whose fields read so far
+/// show it needs more than the per-entry ceiling is refused at once,
+/// instead of asking the caller for bytes that could not make it fit. A
+/// regular entry of `len` bytes: its first `len - 1` bytes are refused
+/// under a ceiling of `len - 1` (the entry needs at least one more byte)
+/// and leave the decoder as it was, while under a ceiling of `len` they
+/// wait and the last byte completes the entry.
+#[test]
+fn b1_an_entry_that_cannot_fit_the_ceiling_is_refused_before_it_completes() {
+    let opts = options(false, false);
+    let entry = regular_entry(FILE_MODE, MTIME, XMIT_EXTENDED_FLAGS);
+    let bytes = encode_file_list_entry(&entry, &opts, &mut FileListCodecState::new());
+    let len = bytes.len();
+    let prefix = &bytes[..len - 1];
+
+    let mut tight = FileListStreamDecoder::new(opts, FileListCodecState::new(), 1)
+        .with_max_entry_bytes(len - 1);
+    tight.feed(prefix);
+    match tight.next_outcome() {
+        Err(RealWireError::FileListEntryTooLarge { limit, buffered }) => {
+            assert_eq!((limit, buffered), (len - 1, len - 1));
+        }
+        other => panic!(
+            "a {len}-byte entry waited under a {}-byte ceiling: {other:?}",
+            len - 1
+        ),
+    }
+    let (state, rest) = tight.into_parts();
+    assert_eq!(state, FileListCodecState::new(), "state moved");
+    assert_eq!(rest, prefix, "fed bytes not kept");
+
+    let mut exact =
+        FileListStreamDecoder::new(opts, FileListCodecState::new(), 1).with_max_entry_bytes(len);
+    exact.feed(prefix);
+    assert_eq!(exact.next_outcome(), Ok(None));
+    exact.feed(&bytes[len - 1..]);
+    assert_eq!(
+        exact.next_outcome(),
+        Ok(Some(FileListDecodeOutcome::Entry(entry)))
+    );
+}
+
+/// The early refusal reads a lower bound on the entry's length from the
+/// fields seen so far, and a bound that overshot would refuse a legal
+/// entry. An entry exactly as long as the ceiling decodes when fed in
+/// chunks of 1, 7 and 4096 bytes and whole: a small regular file, and the
+/// largest legal entry ([`largest_legal_entry`]). One byte at a time
+/// reaches every buffered length, so a bound that overshot at any of them
+/// fails here.
+#[test]
+fn b1_an_entry_exactly_at_the_ceiling_decodes_in_selected_chunk_sizes() {
+    let (large, large_opts) = largest_legal_entry();
+    let cases = [
+        (
+            regular_entry(FILE_MODE, MTIME, XMIT_EXTENDED_FLAGS),
+            options(false, false),
+        ),
+        (large, large_opts),
+    ];
+    for (entry, opts) in cases {
+        let bytes = encode_file_list_entry(&entry, &opts, &mut FileListCodecState::new());
+        for chunk in [1, 7, 4096, bytes.len()] {
+            let mut decoder = FileListStreamDecoder::new(opts, FileListCodecState::new(), 1)
+                .with_max_entry_bytes(bytes.len());
+            let mut decoded = None;
+            for piece in bytes.chunks(chunk) {
+                decoder.feed(piece);
+                let outcome = decoder
+                    .next_outcome()
+                    .unwrap_or_else(|e| panic!("{}-byte entry, chunk {chunk}: {e}", bytes.len()));
+                if outcome.is_some() {
+                    decoded = outcome;
+                }
+            }
+            assert_eq!(
+                decoded,
+                Some(FileListDecodeOutcome::Entry(entry.clone())),
+                "{}-byte entry, chunk {chunk}",
+                bytes.len()
             );
         }
     }
@@ -2688,10 +3067,11 @@ mod b3_1 {
                 other => panic!("unexpected ndx case {other:?}"),
             }
         };
-        // decoder (decode_rsync_wire.py su b0c0/p9big-dl-inc, estratto NAS
-        // 3112/3113): a 0x254c arriva ndx 2 (>= 0) dopo 18 segmenti extra
-        // (dir_ndx 0..=17); il marker dir 18 (-119) e' a 0x2550, DOPO il
-        // primo item. Quindi: initial + 18 extra = 19 segmenti, item 2.
+        // The decoder (decode_rsync_wire.py on b0c0/p9big-dl-inc, NAS
+        // 3112/3113): ndx 2 (>= 0) arrives at 0x254c after 18 extra
+        // segments (dir_ndx 0..=17); the marker of dir 18 (-119) is at
+        // 0x2550, AFTER the first item. So: the initial list plus 18 extra
+        // segments is 19 segments, and the first item is 2.
         println!("segment dir_ndx sequence: {dirs:?}");
         assert_eq!(dirs, (0..=17).collect::<Vec<i32>>());
         assert_eq!(
@@ -2702,11 +3082,11 @@ mod b3_1 {
         assert_eq!(
             first_item,
             Some(2),
-            "the first ndx >= 0 after the lookahead (decoder riga 0x254c)"
+            "the first ndx >= 0 after the lookahead (decoder line 0x254c)"
         );
-        // NAS 3113: il primo item e' proprio il buco del primo segmento
-        // extra (ndx_start 3, gap 2): il sender usa il buco come item
-        // ndx della directory del segmento.
+        // NAS 3113: the first item is exactly the gap of the first extra
+        // segment (ndx_start 3, gap 2): the sender uses the gap as the
+        // item ndx of the segment's directory.
         assert_eq!(segments[0].ndx_start, 3);
         assert_eq!(first_item, Some(segments[0].gap_ndx));
     }
@@ -2737,8 +3117,9 @@ mod b3_1 {
     }
 
     /// 5a. The session entry ceiling is a typed, final error (InvalidFrame,
-    /// never a retry): p8-dl carries 50.001 entries against the default
-    /// ceiling of 50.000, and the big segment trips it.
+    /// never a retry): p8-dl carries 50,001 entries (a small initial list
+    /// and one 50,000-entry segment), the test sets `max_entries` to 1,000,
+    /// and the big segment trips that ceiling.
     #[tokio::test]
     async fn b3_1_max_entries_trips_as_a_typed_error() {
         let mut d = driver_for_capture("p8-dl", 65_536).await;
@@ -2757,7 +3138,7 @@ mod b3_1 {
         let err = d
             .receive_tree_segment(ndx, &mut state, limits, &mut sink)
             .await
-            .expect_err("the 50.000-entry segment exceeds the explicit 1.000 ceiling");
+            .expect_err("the 50,000-entry segment exceeds the explicit 1,000 ceiling");
         assert_eq!(err.kind, AerorsyncErrorKind::InvalidFrame);
         assert!(
             err.detail.contains("session limit exceeded: 1000"),
@@ -2781,7 +3162,7 @@ mod b3_1 {
             .expect_err("the first capture entry is far above 8 bytes");
         assert_eq!(err.kind, AerorsyncErrorKind::InvalidFrame);
         assert!(
-            err.detail.contains("above the per-entry limit 8"),
+            err.detail.contains("cannot fit the per-entry limit 8"),
             "unexpected detail: {}",
             err.detail
         );
@@ -2803,10 +3184,10 @@ mod b3_1 {
         e2.xattrs = Some(XattrWireEntry::Reference(9));
         let mut codec = FileListCodecState::new();
         let mut payload = encode_file_list_entry(&e1, &o, &mut codec);
-        payload.extend_from_slice(&encode_file_list_terminator(&o, 0));
+        payload.extend_from_slice(&encode_file_list_terminator(&o));
         payload.extend_from_slice(&encode_ndx(NDX_FLIST_OFFSET, &mut NdxState::new()));
         payload.extend_from_slice(&encode_file_list_entry(&e2, &o, &mut codec));
-        payload.extend_from_slice(&encode_file_list_terminator(&o, 0));
+        payload.extend_from_slice(&encode_file_list_terminator(&o));
         let mut d = hand_driver(mux_frame(&payload), 0x80 | 1, true).await;
         let mut sink = CollectingSink::default();
         let limits = TreeListLimits::default();
@@ -2877,7 +3258,7 @@ mod b3_1 {
 }
 
 // ---------------------------------------------------------------------------
-// B3.1 (passo 4): session-wide references and the session entry ceiling
+// B3.1 (step 4): session-wide references and the session entry ceiling
 // ---------------------------------------------------------------------------
 
 mod b3_1_coverage {
@@ -2905,10 +3286,10 @@ mod b3_1_coverage {
         e2.xattrs = Some(XattrWireEntry::Reference(0));
         let mut codec = FileListCodecState::new();
         let mut payload = encode_file_list_entry(&e1, &o, &mut codec);
-        payload.extend_from_slice(&encode_file_list_terminator(&o, 0));
+        payload.extend_from_slice(&encode_file_list_terminator(&o));
         payload.extend_from_slice(&encode_ndx(NDX_FLIST_OFFSET, &mut NdxState::new()));
         payload.extend_from_slice(&encode_file_list_entry(&e2, &o, &mut codec));
-        payload.extend_from_slice(&encode_file_list_terminator(&o, 0));
+        payload.extend_from_slice(&encode_file_list_terminator(&o));
         let mut d = hand_driver(mux_frame(&payload), 0x80 | 1, true).await;
         let mut sink = CollectingSink::default();
         let limits = TreeListLimits::default();
@@ -2948,12 +3329,12 @@ mod b3_1_coverage {
         for name in ["a", "b"] {
             payload.extend_from_slice(&encode_file_list_entry(&sample_entry(name), &o, &mut codec));
         }
-        payload.extend_from_slice(&encode_file_list_terminator(&o, 0));
+        payload.extend_from_slice(&encode_file_list_terminator(&o));
         payload.extend_from_slice(&encode_ndx(NDX_FLIST_OFFSET, &mut NdxState::new()));
         for name in ["c", "d"] {
             payload.extend_from_slice(&encode_file_list_entry(&sample_entry(name), &o, &mut codec));
         }
-        payload.extend_from_slice(&encode_file_list_terminator(&o, 0));
+        payload.extend_from_slice(&encode_file_list_terminator(&o));
         let mut d = hand_driver(mux_frame(&payload), 0x80 | 1, false).await;
         let mut sink = CollectingSink::default();
         let limits = TreeListLimits {
@@ -2978,10 +3359,214 @@ mod b3_1_coverage {
             err.detail
         );
     }
+
+    /// A noinc stream: an initial list of one file, then a uid list of
+    /// `records` records (ids 1..=records, or id 1000 in every record when
+    /// `repeated`) and an empty gid list, re-muxed in frames of `chunk`
+    /// bytes, so records are cut by frame ends.
+    fn uid_list_stream(records: usize, repeated: bool, chunk: usize) -> Vec<u8> {
+        let (o, _) = options_from_capture("p9-dl-noinc");
+        let mut codec = FileListCodecState::new();
+        let mut payload = encode_file_list_entry(&sample_entry("a"), &o, &mut codec);
+        payload.extend_from_slice(&encode_file_list_terminator(&o));
+        let names = (1..=records as i64)
+            .map(|i| (if repeated { 1000 } else { i }, "u".to_string()))
+            .collect();
+        let uids = IdNameList {
+            names,
+            id0_name: None,
+        };
+        payload.extend_from_slice(&encode_id_list(&uids, false).expect("uid list encodes"));
+        payload.extend_from_slice(
+            &encode_id_list(&IdNameList::default(), false).expect("gid list encodes"),
+        );
+        payload.chunks(chunk).flat_map(mux_frame).collect()
+    }
+
+    /// CodeRabbit on #1648 (review 6422015136): the trailing uid and gid
+    /// lists were decoded again from their first byte at every frame, and
+    /// the name cap ran only once both were whole. Each record is now
+    /// consumed once, and the record budget (the session name cap,
+    /// `MAX_SESSION_ID_NAMES`) is enforced before the list grows, every
+    /// wire record counting, a repeated id included. A list at the budget,
+    /// cut into 4093-byte frames, decodes with each record decoded exactly
+    /// once.
+    #[tokio::test]
+    async fn a_fragmented_id_list_at_the_budget_decodes_each_record_once() {
+        use crate::aerorsync::real_wire::take_id_records_decoded;
+        use crate::aerorsync::session_state::MAX_SESSION_ID_NAMES;
+        for repeated in [false, true] {
+            let stream = uid_list_stream(MAX_SESSION_ID_NAMES, repeated, 4093);
+            let mut d = hand_driver(stream, 0x80, false).await;
+            let mut sink = CollectingSink::default();
+            take_id_records_decoded();
+            let start = d
+                .receive_initial_tree_list(TreeListLimits::default(), &mut sink)
+                .await
+                .unwrap_or_else(|e| panic!("repeated={repeated}: the list at the budget: {e}"));
+            assert_eq!(
+                take_id_records_decoded(),
+                MAX_SESSION_ID_NAMES as u64,
+                "repeated={repeated}: every record decoded once, never again at a later frame"
+            );
+            assert_eq!(start.uid_names.names.len(), MAX_SESSION_ID_NAMES);
+            let expected_name = if repeated {
+                1000
+            } else {
+                MAX_SESSION_ID_NAMES as i64
+            };
+            assert_eq!(start.state.tables.uid_name(expected_name), Some("u"));
+        }
+    }
+
+    /// The other side of the budget: one record more is refused as a
+    /// typed, final InvalidFrame before that record's name is read, with
+    /// distinct ids (where the session name cap used to fire only after
+    /// the whole list) and with one id repeated (which the name cap never
+    /// counted).
+    #[tokio::test]
+    async fn a_fragmented_id_list_over_the_budget_is_refused_before_it_grows() {
+        use crate::aerorsync::real_wire::take_id_records_decoded;
+        use crate::aerorsync::session_state::MAX_SESSION_ID_NAMES;
+        for repeated in [false, true] {
+            let stream = uid_list_stream(MAX_SESSION_ID_NAMES + 1, repeated, 4093);
+            let mut d = hand_driver(stream, 0x80, false).await;
+            let mut sink = CollectingSink::default();
+            take_id_records_decoded();
+            let err = d
+                .receive_initial_tree_list(TreeListLimits::default(), &mut sink)
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("repeated={repeated}: one record over the budget"));
+            assert_eq!(err.kind, AerorsyncErrorKind::InvalidFrame);
+            assert!(
+                err.detail
+                    .contains(&format!("more than {MAX_SESSION_ID_NAMES} records")),
+                "repeated={repeated}: unexpected detail: {}",
+                err.detail
+            );
+            assert_eq!(
+                take_id_records_decoded(),
+                MAX_SESSION_ID_NAMES as u64,
+                "repeated={repeated}: the record past the budget is not decoded"
+            );
+        }
+    }
+
+    /// An inc-recursion stream: an initial list of one directory `d`, then
+    /// one empty segment per `dir_ndx` in `dirs`, each marker followed by
+    /// its terminator only.
+    fn empty_segments_stream(dirs: &[i32]) -> Vec<u8> {
+        let (o, _) = options_from_capture("p9-dl-inc");
+        let mut codec = FileListCodecState::new();
+        let mut dir = sample_entry("d");
+        dir.mode = DIR_MODE;
+        let mut payload = encode_file_list_entry(&dir, &o, &mut codec);
+        payload.extend_from_slice(&encode_file_list_terminator(&o));
+        let mut ns = NdxState::new();
+        for &dir_ndx in dirs {
+            payload.extend_from_slice(&encode_ndx(NDX_FLIST_OFFSET - dir_ndx, &mut ns));
+            payload.extend_from_slice(&encode_file_list_terminator(&o));
+        }
+        payload
+    }
+
+    /// CodeRabbit on #1648 (review 6422015136): an empty segment carries
+    /// no entry, so the entry ceiling never saw a flood of empty segment
+    /// markers and every one was retained. The session counts segments:
+    /// with `max_segments` 4, four empty segments decode and the fifth is
+    /// a typed, final InvalidFrame.
+    #[tokio::test]
+    async fn empty_segments_past_the_segment_ceiling_are_refused() {
+        let dirs: Vec<i32> = (0..5).collect();
+        let mut d = hand_driver(mux_frame(&empty_segments_stream(&dirs)), 0x80 | 1, false).await;
+        let mut sink = CollectingSink::default();
+        let limits = TreeListLimits {
+            max_segments: 4,
+            ..Default::default()
+        };
+        let start = d
+            .receive_initial_tree_list(limits, &mut sink)
+            .await
+            .expect("the initial list decodes");
+        let mut state = start.state;
+        for k in 0..4 {
+            let ndx = read_next_ndx(&mut d, &mut state, &mut sink).await;
+            let seg = d
+                .receive_tree_segment(ndx, &mut state, limits, &mut sink)
+                .await
+                .unwrap_or_else(|e| panic!("empty segment {k} is within the ceiling: {e}"));
+            assert!(seg.entries.is_empty());
+        }
+        let ndx = read_next_ndx(&mut d, &mut state, &mut sink).await;
+        let err = d
+            .receive_tree_segment(ndx, &mut state, limits, &mut sink)
+            .await
+            .expect_err("the fifth segment exceeds the ceiling of 4");
+        assert_eq!(err.kind, AerorsyncErrorKind::InvalidFrame);
+        assert!(
+            err.detail.contains("segment limit exceeded: 4"),
+            "unexpected detail: {}",
+            err.detail
+        );
+    }
+
+    /// The other half of the ceiling: a real empty directory is one empty
+    /// segment, and it decodes within the ceiling (here exactly at it).
+    #[tokio::test]
+    async fn an_empty_directory_segment_within_the_ceiling_decodes() {
+        let mut d = hand_driver(mux_frame(&empty_segments_stream(&[0])), 0x80 | 1, false).await;
+        let mut sink = CollectingSink::default();
+        let limits = TreeListLimits {
+            max_segments: 1,
+            ..Default::default()
+        };
+        let start = d
+            .receive_initial_tree_list(limits, &mut sink)
+            .await
+            .expect("the initial list decodes");
+        let mut state = start.state;
+        let ndx = read_next_ndx(&mut d, &mut state, &mut sink).await;
+        let seg = d
+            .receive_tree_segment(ndx, &mut state, limits, &mut sink)
+            .await
+            .expect("one empty directory is within a ceiling of one segment");
+        assert_eq!(seg.dir_ndx, Some(0));
+        assert!(seg.entries.is_empty());
+    }
+
+    /// The sender lists each directory once: a second marker for the same
+    /// `dir_ndx` is refused, however high the ceiling.
+    #[tokio::test]
+    async fn a_directory_segment_announced_twice_is_refused() {
+        let mut d = hand_driver(mux_frame(&empty_segments_stream(&[0, 0])), 0x80 | 1, false).await;
+        let mut sink = CollectingSink::default();
+        let limits = TreeListLimits::default();
+        let start = d
+            .receive_initial_tree_list(limits, &mut sink)
+            .await
+            .expect("the initial list decodes");
+        let mut state = start.state;
+        let ndx = read_next_ndx(&mut d, &mut state, &mut sink).await;
+        d.receive_tree_segment(ndx, &mut state, limits, &mut sink)
+            .await
+            .expect("the first segment for directory 0 decodes");
+        let ndx = read_next_ndx(&mut d, &mut state, &mut sink).await;
+        let err = d
+            .receive_tree_segment(ndx, &mut state, limits, &mut sink)
+            .await
+            .expect_err("a second segment for directory 0");
+        assert_eq!(err.kind, AerorsyncErrorKind::InvalidFrame);
+        assert!(
+            err.detail.contains("directory 0 announced twice"),
+            "unexpected detail: {}",
+            err.detail
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
-// B3.2 reactive replay (verdetto NAS 3179): the mock releases the capture's
+// B3.2 reactive replay (NAS 3179 verdict): the mock releases the capture's
 // sender events only when the generator's own outbound earns them.
 // ---------------------------------------------------------------------------
 
@@ -3072,6 +3657,12 @@ mod b3_2_reactive {
         /// request for ndx and before the next event: what another local
         /// process does while the receiver waits for the sender.
         Act(i32, LocalAct),
+        /// The sender's answer to the redo of ndx: released only after our
+        /// outbound carries the second request for it.
+        RedoAnswer(i32, Vec<u8>),
+        /// A change to the local tree run once our outbound carries the
+        /// second request for ndx (its redo).
+        RedoAct(i32, LocalAct),
     }
 
     /// The client's (generator's) app stream from `capture_in.bin`.
@@ -3138,19 +3729,24 @@ mod b3_2_reactive {
 
     /// The client's filter list leads the generator's app stream (one int32
     /// length per rule, closed by a zero length); the request stream starts
-    /// right after it.
+    /// right after it. A stream that does not start with a well-formed list
+    /// has none: nothing is skipped, so a missing list shows as a filter
+    /// list that differs from the capture's, not as a panic here.
     fn skip_client_filter_list(app: &[u8]) -> &[u8] {
         let mut pos = 0usize;
         loop {
-            if pos + 4 > app.len() {
-                return &app[pos..];
-            }
-            let len = i32::from_le_bytes(app[pos..pos + 4].try_into().unwrap());
+            let Some(head) = app.get(pos..pos + 4) else {
+                return app;
+            };
+            let len = i32::from_le_bytes(head.try_into().unwrap());
             pos += 4;
             if len == 0 {
                 return &app[pos..];
             }
-            pos += len as usize;
+            match usize::try_from(len).ok().and_then(|n| pos.checked_add(n)) {
+                Some(next) if next <= app.len() => pos = next,
+                _ => return app,
+            }
         }
     }
 
@@ -3161,6 +3757,8 @@ mod b3_2_reactive {
         ndx: i32,
         iflags: u16,
         sum_count: Option<i32>,
+        /// The sum_head's s2length (strong-sum bytes per block).
+        s2length: Option<i32>,
     }
 
     /// One event of our own outbound app stream.
@@ -3199,11 +3797,13 @@ mod b3_2_reactive {
                 }
             }
             let mut sum_count = None;
+            let mut s2length = None;
             if iflags & 0x8000 != 0 {
                 match decode_sum_head(&app[pos..]) {
                     Ok((head, c3)) => {
                         pos += c3 + (head.count as usize) * (4 + head.checksum_length as usize);
                         sum_count = Some(head.count);
+                        s2length = Some(head.checksum_length);
                     }
                     Err(_) => break,
                 }
@@ -3212,6 +3812,7 @@ mod b3_2_reactive {
                 ndx,
                 iflags,
                 sum_count,
+                s2length,
             }));
         }
         events
@@ -3252,7 +3853,29 @@ mod b3_2_reactive {
                 Err(_) => break, // truncated trailing frame: ignore it
             }
         }
-        parse_events_seq(&app)
+        // The filter list leads our app stream as it leads the capture's:
+        // the requests start after it.
+        parse_events_seq(skip_client_filter_list(&app))
+    }
+
+    /// The filter list that leads an app stream, its closing zero length
+    /// included: what [`skip_client_filter_list`] skips.
+    fn client_filter_list(app: &[u8]) -> &[u8] {
+        &app[..app.len() - skip_client_filter_list(app).len()]
+    }
+
+    /// Our outbound's app stream (the payload of its complete data frames).
+    fn outbound_app_stream(raw: &[u8]) -> Vec<u8> {
+        let Some(at) = app_stream_offset(raw) else {
+            return Vec::new();
+        };
+        let mut app = Vec::new();
+        for frame in MuxDemuxer::new(&raw[at..]).map_while(Result::ok) {
+            if frame.0.tag == MuxTag::Data {
+                app.extend_from_slice(frame.1);
+            }
+        }
+        app
     }
 
     /// Split the sender's app stream into replay events, guided by the
@@ -3267,6 +3890,14 @@ mod b3_2_reactive {
         echo_total: usize,
         lists: Vec<(i32, usize)>,
         entries: Vec<Vec<FileListEntry>>,
+        /// The sender's whole-file checksum trailer of every transferred
+        /// file, in answer order: the source's own xxh128, computed by the
+        /// real rsync, so an independent reference for what was served.
+        trailers: Vec<Vec<u8>>,
+        /// No-`-z` captures: the literal bytes of every transferred file
+        /// whose delta is literals only (no basis on the receiver), which
+        /// is that file's content as the sender read it.
+        literal_contents: Vec<Vec<u8>>,
     }
 
     fn parse_sender_events(run: &str) -> ParsedSender {
@@ -3278,6 +3909,8 @@ mod b3_2_reactive {
         let (gen_requests, _, _) = parse_generator_requests(&gen_app);
         let mut unanswered: Vec<i32> = gen_requests.clone();
         let mut events: Vec<ReplayEvent> = Vec::new();
+        let mut trailers: Vec<Vec<u8>> = Vec::new();
+        let mut literal_contents: Vec<Vec<u8>> = Vec::new();
         let mut ndx_state = NdxState::default();
         let mut codec = FileListCodecState::new();
         // Initial list (and the id lists of a non-incremental session).
@@ -3353,6 +3986,8 @@ mod b3_2_reactive {
                     echo_total,
                     lists,
                     entries: all_entries,
+                    trailers,
+                    literal_contents,
                 };
             }
             let Ok((ndx, c)) = decode_ndx(&app[pos..], &mut ndx_state) else {
@@ -3404,6 +4039,8 @@ mod b3_2_reactive {
                         end += cdel;
                     } else {
                         // no-`-z` captures use int32 LE tokens: 0 end, >0 literal, <0 match
+                        let mut literals = Vec::new();
+                        let mut literal_only = true;
                         loop {
                             assert!(end + 4 <= app.len(), "raw token truncated");
                             let tag = i32::from_le_bytes(app[end..end + 4].try_into().unwrap());
@@ -3412,11 +4049,18 @@ mod b3_2_reactive {
                                 break;
                             }
                             if tag > 0 {
+                                literals.extend_from_slice(&app[end..end + tag as usize]);
                                 end += tag as usize;
+                            } else {
+                                literal_only = false;
                             }
                         }
                         end += 16; // whole-file checksum (xxh128)
+                        if literal_only {
+                            literal_contents.push(literals);
+                        }
                     }
+                    trailers.push(app[end - 16..end].to_vec());
                 }
                 events.push(ReplayEvent::ItemAnswer(ndx, app[pos..end].to_vec()));
                 pos = end;
@@ -3467,6 +4111,8 @@ mod b3_2_reactive {
             echo_total,
             lists,
             entries: all_entries,
+            trailers,
+            literal_contents,
         }
     }
 
@@ -3690,7 +4336,34 @@ mod b3_2_reactive {
                     wait_for(&outbound, run, |req, _| req.contains(&n)).await;
                     (act.0)();
                 }
+                ReplayEvent::RedoAnswer(n, bytes) => {
+                    wait_for_requests(&outbound, n, 2).await;
+                    let _ = tx.send(mux_frame_pub(&bytes)).await;
+                }
+                ReplayEvent::RedoAct(n, act) => {
+                    wait_for_requests(&outbound, n, 2).await;
+                    (act.0)();
+                }
             }
+        }
+    }
+
+    /// Our outbound's requests for `ndx`, in order.
+    fn requests_for(outbound: &SharedOutbound, ndx: i32) -> Vec<GenRequest> {
+        let raw = outbound.lock().unwrap().clone();
+        parse_outbound_events(&raw)
+            .into_iter()
+            .filter_map(|e| match e {
+                OutEvent::Req(r) if r.ndx == ndx => Some(r),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Wait until our outbound carries at least `k` requests for `ndx`.
+    async fn wait_for_requests(outbound: &SharedOutbound, ndx: i32, k: usize) {
+        while requests_for(outbound, ndx).len() < k {
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
     }
 
@@ -4002,6 +4675,8 @@ mod b3_2_reactive {
                 ReplayEvent::FinalDone(_) => "FinalDone".to_string(),
                 ReplayEvent::Oob(b) => format!("Oob({})", b.len()),
                 ReplayEvent::Act(n, _) => format!("Act({n})"),
+                ReplayEvent::RedoAnswer(n, b) => format!("RedoItem({n},{})", b.len()),
+                ReplayEvent::RedoAct(n, _) => format!("RedoAct({n})"),
             })
             .collect()
     }
@@ -4026,11 +4701,50 @@ mod b3_2_reactive {
         }
     }
 
+    /// The regular files of the source tree each replayed capture was
+    /// made from, path to content, as `b0c0_wire_campaign.py` builds them
+    /// (`tree_p9`, `tree_p9big`, `tree_p10`, lines 143-170). Written out
+    /// by hand so the replay checks paths against a record that does not
+    /// depend on the list order the driver computes.
+    fn campaign_source_tree(run: &str) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+        let files: Vec<(String, Vec<u8>)> = match run {
+            "p9-dl-inc" | "p9-dl-noinc" | "p9z-dl-inc" => vec![
+                ("r/top.txt".into(), b"top\n".to_vec()),
+                ("r/d1/f1".into(), b"1\n".to_vec()),
+                ("r/d1/f2".into(), b"2\n".to_vec()),
+                ("r/d2/f3".into(), b"3\n".to_vec()),
+                ("r/d2/sub/f4".into(), b"4\n".to_vec()),
+            ],
+            "p9big-dl-inc" => (0..40)
+                .flat_map(|d| (0..60).map(move |f| (format!("w/d{d:02}/f{f:02}"), b"x".to_vec())))
+                .collect(),
+            "p10-dl" => vec![
+                ("xm/d1/f1".into(), b"f1f1f1f1".to_vec()),
+                ("xm/d1/f2".into(), b"f2f2f2f2".to_vec()),
+                ("xm/d2/f3".into(), b"three\n".to_vec()),
+                ("xm/d2/f4".into(), b"four\n".to_vec()),
+            ],
+            other => panic!("{other}: no recorded source tree for this capture"),
+        };
+        files
+            .into_iter()
+            .map(|(path, content)| (path.split('/').collect::<PathBuf>(), content))
+            .collect()
+    }
+
     async fn replay_run(run: &'static str) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
         let parsed = parse_sender_events(run);
         let echo_total = parsed.echo_total;
         let lists = parsed.lists;
         let events = parsed.events;
+        let mut trailers = parsed.trailers;
+        let mut literal_contents = parsed.literal_contents;
+        let regular_entries = parsed
+            .entries
+            .iter()
+            .flatten()
+            .filter(|e| crate::aerorsync::real_wire::is_regular_mode(e.mode))
+            .count();
         let gen_app_raw = generator_app_stream(run);
         let gen_app = skip_client_filter_list(&gen_app_raw);
         let (gen_reqs, gen_dones) = parse_requests_seq(gen_app);
@@ -4069,8 +4783,6 @@ mod b3_2_reactive {
         let dl_opts = TreeDownloadOptions {
             preserve_xattrs: opts.preserve_xattrs,
             preserve_acls: opts.preserve_acls,
-            preserve_uid: opts.preserve_uid,
-            preserve_gid: opts.preserve_gid,
             ..Default::default()
         };
         let mut sink = CollectingSink::default();
@@ -4092,6 +4804,13 @@ mod b3_2_reactive {
         // NAS 3282: structural checks, NOT the byte offset (the real
         // generator's DONE position depends on receiver speed, Q8).
         let raw = outbound.lock().unwrap().clone();
+        // The filter list the real generator sent leads our stream too:
+        // without it a real sender never sends the file list (lane 3).
+        assert_eq!(
+            client_filter_list(&outbound_app_stream(&raw)),
+            client_filter_list(&gen_app_raw),
+            "{run}: our filter list must be the capture's"
+        );
         let events_out = parse_outbound_events(&raw);
         let our_reqs: Vec<GenRequest> = events_out
             .iter()
@@ -4114,12 +4833,73 @@ mod b3_2_reactive {
         // (b) total NDX_DONE = S+5, and the placement rules.
         assert_eq!(our_dones, gen_dones, "total NDX_DONE must be S+5");
         check_done_placement(&events_out, &lists);
-        // p10-dl point (d): the xattrs on disk.
-        if run == "p10-dl" {
+        // p10-dl point (d): the xattrs on disk. Only a Unix receiver
+        // writes them: elsewhere xattr_fs applies none and reads none.
+        if run == "p10-dl" && cfg!(unix) {
             check_p10_xattrs(dest.path());
         }
         let mut served = std::collections::BTreeMap::new();
         collect_files(dest.path(), PathBuf::new(), &mut served);
+        // Independent review of B3a: what was served, checked against the
+        // capture itself. Every entry committed; one local file per
+        // regular entry of the list; the served contents hash to the
+        // trailers the real sender computed from the source, and on a
+        // no-`-z` capture they equal its literal bytes.
+        for (ndx, result) in &outcome.results {
+            assert!(
+                matches!(
+                    result,
+                    crate::aerorsync::tree_driver::EntryResult::Committed
+                ),
+                "{run}: entry {ndx} was not committed: {result:?}"
+            );
+        }
+        assert_eq!(
+            served.len(),
+            regular_entries,
+            "{run}: one served file per regular entry of the list"
+        );
+        assert_eq!(
+            trailers.len(),
+            regular_entries,
+            "{run}: the capture transfers every regular entry"
+        );
+        // CodeRabbit on #1648 (review 6422015136): sorted multisets let two
+        // verified payloads published at each other's paths pass. The
+        // served tree is compared path by path with the source tree the
+        // campaign built, recorded here by hand from the campaign script,
+        // never derived with the comparator under test.
+        let expected = campaign_source_tree(run);
+        assert_eq!(
+            served, expected,
+            "{run}: every served path must hold that path's source content"
+        );
+        // The recorded tree is the capture's own: the real sender's
+        // trailers are the hashes of the recorded contents, and on a
+        // no-`-z` capture its literal bytes are those contents.
+        let mut expected_hashes: Vec<Vec<u8>> = expected
+            .values()
+            .map(|content| {
+                crate::aerorsync::native_driver::xxh128_wire_bytes(xxhash_rust::xxh3::xxh3_128(
+                    content,
+                ))
+            })
+            .collect();
+        expected_hashes.sort();
+        trailers.sort();
+        assert_eq!(
+            expected_hashes, trailers,
+            "{run}: the recorded source tree must hash to the sender's trailers"
+        );
+        if !capture_compressed(run) {
+            let mut expected_contents: Vec<Vec<u8>> = expected.values().cloned().collect();
+            expected_contents.sort();
+            literal_contents.sort();
+            assert_eq!(
+                expected_contents, literal_contents,
+                "{run}: the recorded source tree must equal the capture's literal bytes"
+            );
+        }
         served
     }
 
@@ -4176,17 +4956,31 @@ mod b3_2_reactive {
         }
 
         fn list_bytes(entries: &[FileListEntry]) -> Vec<u8> {
+            list_bytes_with(entries, false)
+        }
+
+        /// [`list_bytes`] with the xattr field in every entry when
+        /// `xattrs`, as a session that negotiated `-X` sends it.
+        fn list_bytes_with(entries: &[FileListEntry], xattrs: bool) -> Vec<u8> {
+            list_bytes_meta(entries, xattrs, false)
+        }
+
+        /// [`list_bytes_with`] with the ACL fields too when `acls`, as a
+        /// session that negotiated `-A` sends them.
+        fn list_bytes_meta(entries: &[FileListEntry], xattrs: bool, acls: bool) -> Vec<u8> {
             // options(true, true) is the Capture profile's build_flist_options
             // (native_driver.rs:2551-2574 under remote_command.rs:95-104):
             // uid/gid/links/devices on, acls/xattrs off, varint flags (the
             // preamble sets CF_VARINT_FLIST_FLAGS), xxh128 csum_len 16.
-            let opts = options(true, true);
+            let mut opts = options(true, true);
+            opts.preserve_xattrs = xattrs;
+            opts.preserve_acls = acls;
             let mut codec = FileListCodecState::new();
             let mut out = Vec::new();
             for e in entries {
                 out.extend_from_slice(&encode_file_list_entry(e, &opts, &mut codec));
             }
-            out.extend_from_slice(&encode_file_list_terminator(&opts, 0));
+            out.extend_from_slice(&encode_file_list_terminator(&opts));
             out
         }
 
@@ -4194,17 +4988,35 @@ mod b3_2_reactive {
         /// (tree_driver.rs:483-511 reads both under the Capture flags;
         /// id0_names is false, the preamble sets no CF_ID0_NAMES).
         fn noinc_list_bytes(entries: &[FileListEntry]) -> Vec<u8> {
-            let mut out = list_bytes(entries);
-            out.extend_from_slice(&encode_id_list(&IdNameList::default(), false));
-            out.extend_from_slice(&encode_id_list(&IdNameList::default(), false));
+            noinc_list_bytes_with(entries, false)
+        }
+
+        /// [`noinc_list_bytes`] for a session that negotiated `-X`.
+        fn noinc_list_bytes_with(entries: &[FileListEntry], xattrs: bool) -> Vec<u8> {
+            noinc_list_bytes_meta(entries, xattrs, false)
+        }
+
+        /// [`noinc_list_bytes`] for a session that negotiated `-X` and `-A`
+        /// as given.
+        fn noinc_list_bytes_meta(entries: &[FileListEntry], xattrs: bool, acls: bool) -> Vec<u8> {
+            let mut out = list_bytes_meta(entries, xattrs, acls);
+            out.extend_from_slice(
+                &encode_id_list(&IdNameList::default(), false).expect("empty list encodes"),
+            );
+            out.extend_from_slice(
+                &encode_id_list(&IdNameList::default(), false).expect("empty list encodes"),
+            );
             out
         }
 
         /// Just the two trailing id lists, for a fixture that splits them
         /// into their own MSG_DATA frame.
         fn id_lists_bytes() -> Vec<u8> {
-            let mut out = encode_id_list(&IdNameList::default(), false);
-            out.extend_from_slice(&encode_id_list(&IdNameList::default(), false));
+            let mut out =
+                encode_id_list(&IdNameList::default(), false).expect("empty list encodes");
+            out.extend_from_slice(
+                &encode_id_list(&IdNameList::default(), false).expect("empty list encodes"),
+            );
             out
         }
 
@@ -4268,16 +5080,28 @@ mod b3_2_reactive {
                 .to_vec();
             }
             let block = crate::aerorsync::delta_engine::compute_block_size(len as u64);
+            signed_head_with(
+                len,
+                crate::aerorsync::tree_driver::tree_s2length(len as u64, block as u64),
+            )
+        }
+
+        /// [`signed_head`] for a basis of `len > 0` bytes signed with
+        /// `s2length`-byte strong sums (a redo signs with full sums).
+        fn signed_head_with(len: usize, s2length: i32) -> Vec<u8> {
+            use crate::aerorsync::real_wire::{encode_sum_head, SumHead};
+            let block = crate::aerorsync::delta_engine::compute_block_size(len as u64);
             encode_sum_head(&SumHead {
                 count: len.div_ceil(block) as i32,
                 block_length: block as i32,
-                checksum_length: crate::aerorsync::native_driver::A2_2_DOWNLOAD_S2LENGTH,
+                checksum_length: s2length,
                 remainder_length: (len % block) as i32,
             })
             .to_vec()
         }
 
-        fn preamble(inc: bool) -> Vec<u8> {
+        /// The sender's preamble, offering `compression`.
+        fn preamble_with(inc: bool, compression: &str) -> Vec<u8> {
             // CF_VARINT_FLIST_FLAGS and CF_INC_RECURSE are both i64 here;
             // the preamble field is i32.
             let mut compat = CF_VARINT_FLIST_FLAGS;
@@ -4288,7 +5112,7 @@ mod b3_2_reactive {
                 protocol_version: 31,
                 compat_flags: compat as i32,
                 checksum_algos: "xxh128".to_string(),
-                compression_algos: "none".to_string(),
+                compression_algos: compression.to_string(),
                 checksum_seed: 0,
                 consumed: 0,
             })
@@ -4311,6 +5135,7 @@ mod b3_2_reactive {
             outcome: Result<TreeDownloadOutcome, AerorsyncError>,
             sink: CollectingSink,
             dest: tempfile::TempDir,
+            outbound: SharedOutbound,
         }
 
         async fn run_session(inc: bool, events: Vec<ReplayEvent>, echo_total: usize) -> Session {
@@ -4324,29 +5149,72 @@ mod b3_2_reactive {
             echo_total: usize,
             dest: tempfile::TempDir,
         ) -> Session {
+            let root = dest.path().to_path_buf();
+            run_session_at(inc, events, echo_total, dest, &root, "none").await
+        }
+
+        /// [`run_session_in`] downloading into `root` (inside `dest`, or
+        /// `dest` itself) with `compression` negotiated.
+        async fn run_session_at(
+            inc: bool,
+            events: Vec<ReplayEvent>,
+            echo_total: usize,
+            dest: tempfile::TempDir,
+            root: &std::path::Path,
+            compression: &str,
+        ) -> Session {
+            let meta = SessionMeta::default();
+            run_session_meta(inc, events, echo_total, dest, root, compression, meta).await
+        }
+
+        /// What a session negotiated beyond the Capture defaults, and the
+        /// receiver's own download options.
+        #[derive(Default)]
+        struct SessionMeta {
+            /// `-X` on the session: the list carries xattr fields and the
+            /// sender may answer with an out-of-band datum section.
+            negotiated_xattrs: bool,
+            /// `-A` on the session: the list carries ACL fields.
+            negotiated_acls: bool,
+            opts: TreeDownloadOptions,
+        }
+
+        /// [`run_session_at`] with `meta` negotiated and applied.
+        async fn run_session_meta(
+            inc: bool,
+            events: Vec<ReplayEvent>,
+            echo_total: usize,
+            dest: tempfile::TempDir,
+            root: &std::path::Path,
+            compression: &str,
+            meta: SessionMeta,
+        ) -> Session {
             let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
             let outbound: SharedOutbound = Arc::new(Mutex::new(Vec::new()));
             let feeder_outbound = outbound.clone();
-            let pre = preamble(inc);
+            let pre = preamble_with(inc, compression);
             tokio::spawn(async move {
                 run_feeder(tx, pre, events, echo_total, feeder_outbound, "t3").await;
             });
             let transport = ReactiveTransport {
                 rx: Arc::new(Mutex::new(Some(rx))),
-                outbound,
+                outbound: outbound.clone(),
             };
             let mut d = AerorsyncDriver::new(transport, CancelHandle::inert());
             d.open_raw_stream_internal(&RemoteCommandSpec::capture_download("/remote/target"))
                 .await
                 .unwrap();
-            d.perform_preamble_exchange(31, "xxh128", "none")
+            d.perform_preamble_exchange(31, "xxh128", compression)
                 .await
                 .unwrap();
-            let dl_opts = TreeDownloadOptions::default();
+            d.effective_metadata.preserve_xattrs = meta.negotiated_xattrs;
+            d.negotiated_xattrs = meta.negotiated_xattrs;
+            d.effective_metadata.preserve_acls = meta.negotiated_acls;
+            let dl_opts = meta.opts;
             let mut sink = CollectingSink::default();
             let res = tokio::time::timeout(
                 STALL,
-                d.drive_download_tree(dest.path(), dl_opts, &CurrentDeltaSyncBridge, &mut sink),
+                d.drive_download_tree(root, dl_opts, &CurrentDeltaSyncBridge, &mut sink),
             )
             .await
             .expect("tree download stalled past the bounded timeout");
@@ -4354,6 +5222,7 @@ mod b3_2_reactive {
                 outcome: res,
                 sink,
                 dest,
+                outbound,
             }
         }
 
@@ -4388,6 +5257,787 @@ mod b3_2_reactive {
                 .find(|(n, _)| *n == ndx)
                 .unwrap_or_else(|| panic!("row for ndx {ndx}"))
                 .1
+        }
+
+        /// CodeRabbit on #1648 (review 6422015136, tree_driver.rs:1962):
+        /// with `-X` negotiated and xattrs not kept locally the datum
+        /// section is skipped record by record, and after a whole record
+        /// the loop asked for a new frame even when the terminator and the
+        /// file's answer were already buffered: the session waited for a
+        /// frame the sender never owed. One frame carrying everything, and
+        /// a record split across two frames, both land the file.
+        #[tokio::test]
+        async fn a_skipped_xattr_section_is_parsed_from_what_is_buffered() {
+            use crate::aerorsync::native_driver::ITEM_REPORT_XATTR;
+            use crate::aerorsync::real_wire::{encode_varint, XattrPair, XattrWireEntry};
+            let content = b"the file after the section".to_vec();
+            // Longer than the inline limit: the list carries its digest and
+            // the value rides in the section, as rsync sends it.
+            let value = vec![b'v'; 100];
+            for split in [false, true] {
+                let mut ns = NdxState::default();
+                let mut entry = file_entry("x.bin", &content);
+                entry.xattrs = Some(XattrWireEntry::Literal(vec![XattrPair::inline(
+                    "user.big",
+                    value.clone(),
+                )]));
+                let mut events = vec![ReplayEvent::List(noinc_list_bytes_with(&[entry], true))];
+                let mut answer = echo(0, TRANSFER_IFLAGS | ITEM_REPORT_XATTR, &mut ns);
+                answer.extend_from_slice(&encode_varint(1));
+                answer.extend_from_slice(&encode_varint(value.len() as i32));
+                let cut = answer.len() + value.len() / 2;
+                answer.extend_from_slice(&value);
+                answer.extend_from_slice(&encode_varint(0));
+                answer.extend_from_slice(&signed_head(0));
+                answer.extend_from_slice(&(content.len() as i32).to_le_bytes());
+                answer.extend_from_slice(&content);
+                answer.extend_from_slice(&0i32.to_le_bytes());
+                answer.extend_from_slice(&xxh128_wire_bytes(xxh3_128(&content)));
+                if split {
+                    events.push(ReplayEvent::ItemAnswer(0, answer[..cut].to_vec()));
+                    events.push(ReplayEvent::ItemAnswer(0, answer[cut..].to_vec()));
+                } else {
+                    events.push(ReplayEvent::ItemAnswer(0, answer));
+                }
+                events.extend(closing_events(content.len() as i64, false, &mut ns));
+                let dest = tempfile::tempdir().unwrap();
+                let root = dest.path().to_path_buf();
+                let meta = SessionMeta {
+                    negotiated_xattrs: true,
+                    ..Default::default()
+                };
+                let s = run_session_meta(false, events, 3, dest, &root, "none", meta).await;
+                let outcome = s.outcome.expect("the session reads past the section");
+                assert_eq!(row(&outcome, 0), EntryResult::Committed, "split={split}");
+                assert_eq!(
+                    std::fs::read(s.dest.path().join("x.bin")).unwrap(),
+                    content,
+                    "split={split}"
+                );
+            }
+        }
+
+        /// Paths of `entries` with the ndx a noinc walk gives them: the
+        /// list sorted with rsync's `f_name_cmp`.
+        fn noinc_ndx(entries: &[FileListEntry]) -> std::collections::HashMap<Vec<u8>, i32> {
+            use crate::aerorsync::tree_driver::f_name_cmp;
+            let is_dir = |e: &FileListEntry| e.mode & 0o170000 == 0o040000;
+            let mut sorted: Vec<&FileListEntry> = entries.iter().collect();
+            sorted.sort_by(|a, b| f_name_cmp(&a.path, is_dir(a), &b.path, is_dir(b)));
+            sorted
+                .iter()
+                .enumerate()
+                .map(|(i, e)| (e.path.clone(), i as i32))
+                .collect()
+        }
+
+        /// `e` with its own `mtime`, sent in full: `XMIT_SAME_TIME` would
+        /// claim the previous entry's time. Unix only, like its tests.
+        #[cfg(unix)]
+        fn timed(mut e: FileListEntry, mtime: i64) -> FileListEntry {
+            e.mtime = mtime;
+            e.flags &= !XMIT_SAME_TIME;
+            e
+        }
+
+        fn symlink_entry(path: &str, target: &str) -> FileListEntry {
+            let mut e = file_entry(path, b"");
+            e.mode = 0o120777;
+            e.checksum = Vec::new();
+            e.size = target.len() as i64;
+            e.symlink_target = Some(target.as_bytes().to_vec());
+            e
+        }
+
+        /// The events of a noinc walk over `entries`: every directory is
+        /// echoed, every regular file `answered` says is requested gets its
+        /// answer with the bytes `content` gives it, then the close.
+        fn noinc_walk_events(
+            entries: &[FileListEntry],
+            answered: impl Fn(&str) -> bool,
+            content: impl Fn(&str) -> Vec<u8>,
+        ) -> Vec<ReplayEvent> {
+            let ndx = noinc_ndx(entries);
+            let mut order: Vec<&FileListEntry> = entries.iter().collect();
+            order.sort_by_key(|e| ndx[&e.path]);
+            let mut ns = NdxState::default();
+            let mut events = vec![ReplayEvent::List(noinc_list_bytes(entries))];
+            let mut total = 0i64;
+            for e in order {
+                let path = std::str::from_utf8(&e.path).unwrap();
+                let n = ndx[&e.path];
+                match e.mode & 0o170000 {
+                    0o040000 => events.push(ReplayEvent::ItemAnswer(
+                        n,
+                        echo(n, DIR_ITEM_IFLAGS, &mut ns),
+                    )),
+                    0o100000 => {
+                        total += e.size;
+                        if answered(path) {
+                            events.push(ReplayEvent::ItemAnswer(
+                                n,
+                                file_answer(n, &content(path), &mut ns),
+                            ));
+                        }
+                    }
+                    _ => total += e.size,
+                }
+            }
+            events.extend(closing_events(total, false, &mut ns));
+            events
+        }
+
+        /// CodeRabbit on #1648 (review 6422015136, architecture): the tree
+        /// writer took `<name>.aerotmp` and reused a file already there as a
+        /// stale temporary. In a tree the peer names every file, so that
+        /// name can be an entry this download already landed (past 244
+        /// bytes the name is cut and hashed, and the cut one can sort
+        /// first) or a file of the user's: it was emptied and renamed over
+        /// the target, and the earlier row still said Committed. The
+        /// temporary is now one the writer creates, and every file stays.
+        #[tokio::test]
+        async fn a_tree_temporary_never_claims_an_existing_file() {
+            use crate::aerorsync::streaming_writer::temp_sibling;
+            // 245 bytes: the old temporary of this name is cut and hashed.
+            let target = format!("{}{}", "a".repeat(211), "\u{e9}".repeat(17));
+            let old_temp = temp_sibling(std::path::Path::new(&target), ".aerotmp")
+                .to_str()
+                .expect("utf-8")
+                .to_string();
+            let files: Vec<(String, Vec<u8>)> = vec![
+                (
+                    old_temp.clone(),
+                    b"an entry named like the old temporary".to_vec(),
+                ),
+                (target.clone(), b"the entry that temporary was for".to_vec()),
+                ("user.bin".to_string(), b"downloaded".to_vec()),
+            ];
+            let entries: Vec<FileListEntry> = files.iter().map(|(p, c)| file_entry(p, c)).collect();
+            let ndx = noinc_ndx(&entries);
+            assert!(
+                ndx[old_temp.as_bytes()] < ndx[target.as_bytes()],
+                "the cut name is served first"
+            );
+            let dest = tempfile::tempdir().unwrap();
+            std::fs::write(dest.path().join("user.bin.aerotmp"), b"the user's own file").unwrap();
+            let by_name = files.clone();
+            let events = noinc_walk_events(
+                &entries,
+                |_| true,
+                move |p| by_name.iter().find(|(n, _)| n == p).unwrap().1.clone(),
+            );
+            let s = run_session_in(false, events, 3, dest).await;
+            let outcome = s.outcome.expect("the session completes");
+            for (name, content) in &files {
+                assert_eq!(row(&outcome, ndx[name.as_bytes()]), EntryResult::Committed);
+                assert_eq!(
+                    std::fs::read(s.dest.path().join(name)).unwrap(),
+                    *content,
+                    "{name} keeps the bytes it was sent"
+                );
+            }
+            assert_eq!(
+                std::fs::read(s.dest.path().join("user.bin.aerotmp")).unwrap(),
+                b"the user's own file"
+            );
+            let mut left: Vec<String> = std::fs::read_dir(s.dest.path())
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect();
+            left.sort();
+            let mut expected: Vec<String> = files.iter().map(|(n, _)| n.clone()).collect();
+            expected.push("user.bin.aerotmp".to_string());
+            expected.sort();
+            assert_eq!(left, expected, "no temporary is left behind");
+        }
+
+        /// Round 11 internal review: a child's parent is held through a
+        /// handle, which must not need a right that writing by path did not.
+        /// A directory that can be written and searched but not listed
+        /// (0333, as a drop directory) still takes its child, as before. Where
+        /// the system has a search-only open (`O_PATH` on Linux, `O_SEARCH`
+        /// on Apple systems and FreeBSD), which is where the handle needs no
+        /// read right.
+        #[cfg(any(target_os = "linux", target_vendor = "apple", target_os = "freebsd"))]
+        #[tokio::test]
+        async fn a_directory_that_cannot_be_listed_still_takes_its_child() {
+            use std::os::unix::fs::PermissionsExt;
+            let content = b"dropped".to_vec();
+            let entries = vec![file_entry("drop/a.bin", &content)];
+            let ndx = noinc_ndx(&entries)[b"drop/a.bin".as_slice()];
+            let dest = tempfile::tempdir().unwrap();
+            let drop_dir = dest.path().join("drop");
+            std::fs::create_dir(&drop_dir).unwrap();
+            std::fs::set_permissions(&drop_dir, std::fs::Permissions::from_mode(0o333)).unwrap();
+            let sent = content.clone();
+            let events = noinc_walk_events(&entries, |_| true, move |_| sent.clone());
+            let s = run_session_in(false, events, 3, dest).await;
+            let drop_dir = s.dest.path().join("drop");
+            std::fs::set_permissions(&drop_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let outcome = s.outcome.expect("the session completes");
+            assert_eq!(row(&outcome, ndx), EntryResult::Committed);
+            assert_eq!(std::fs::read(drop_dir.join("a.bin")).unwrap(), content);
+            assert_eq!(
+                std::fs::read_dir(&drop_dir).unwrap().count(),
+                1,
+                "no temporary left"
+            );
+        }
+
+        /// CodeRabbit on #1648 (review 6422015136, architecture): with
+        /// metadata loss allowed, the writer's warnings were dropped
+        /// (`Ok(_) => Committed`), while the single-file transport returns
+        /// them. A file whose ACL the destination cannot take lands, and
+        /// the loss is in the outcome.
+        #[cfg(target_os = "linux")]
+        #[tokio::test]
+        async fn a_file_metadata_loss_the_options_allow_is_returned() {
+            use crate::aerorsync::real_wire::{AclWireEntry, FileListAcls, RsyncAcl};
+            let content = b"a file with an ACL".to_vec();
+            let mut entry = file_entry("a.bin", &content);
+            entry.acls = Some(FileListAcls {
+                access: AclWireEntry::Literal(RsyncAcl::empty()),
+                default: None,
+            });
+            let mut ns = NdxState::default();
+            let mut events = vec![ReplayEvent::List(noinc_list_bytes_meta(
+                &[entry],
+                false,
+                true,
+            ))];
+            events.push(ReplayEvent::ItemAnswer(
+                0,
+                file_answer(0, &content, &mut ns),
+            ));
+            events.extend(closing_events(content.len() as i64, false, &mut ns));
+            let dest = tempfile::tempdir().unwrap();
+            let root = dest.path().to_path_buf();
+            let meta = SessionMeta {
+                negotiated_acls: true,
+                opts: TreeDownloadOptions {
+                    preserve_acls: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            crate::aerorsync::acl_fs::set_forced_enotsup(true);
+            let s = run_session_meta(false, events, 3, dest, &root, "none", meta).await;
+            crate::aerorsync::acl_fs::set_forced_enotsup(false);
+            let outcome = s.outcome.expect("the session completes");
+            assert_eq!(row(&outcome, 0), EntryResult::Committed);
+            assert_eq!(std::fs::read(s.dest.path().join("a.bin")).unwrap(), content);
+            assert!(
+                outcome.warnings.iter().any(|w| w.contains("ENOTSUP")),
+                "the loss is reported: {:?}",
+                outcome.warnings
+            );
+        }
+
+        /// A destination that carries POSIX ACLs and user xattrs, or `None`
+        /// (with the reason printed) on a filesystem that does not.
+        #[cfg(target_os = "linux")]
+        fn acl_capable_dest() -> Option<tempfile::TempDir> {
+            use posix_acl::{PosixACL, Qualifier, ACL_READ};
+            use std::os::unix::fs::MetadataExt;
+            let dest = tempfile::tempdir().unwrap();
+            let uid = std::fs::metadata(dest.path()).unwrap().uid();
+            let probe = dest.path().join("probe");
+            std::fs::create_dir(&probe).unwrap();
+            let mut acl = PosixACL::new(0o755);
+            acl.set(Qualifier::User(uid), ACL_READ);
+            let capable = acl.write_acl(&probe).is_ok()
+                && PosixACL::new(0o755).write_default_acl(&probe).is_ok()
+                && crate::aerorsync::xattr_fs::fs_supports_xattrs(dest.path());
+            std::fs::remove_dir(&probe).unwrap();
+            if !capable {
+                eprintln!(
+                    "SKIP: {} carries no POSIX ACLs or user xattrs",
+                    dest.path().display()
+                );
+                return None;
+            }
+            Some(dest)
+        }
+
+        /// Directory `d` (mode 0755, mtime 1,000,000) with an access ACL
+        /// naming `uid`, a default ACL, and a user xattr `value`; a value
+        /// past the inline limit rides out of band.
+        #[cfg(target_os = "linux")]
+        fn dir_with_metadata(uid: u32, value: &[u8]) -> FileListEntry {
+            use crate::aerorsync::real_wire::{
+                AclNamedEntry, AclPrincipal, AclWireEntry, FileListAcls, RsyncAcl, XattrPair,
+                XattrWireEntry,
+            };
+            let mut d = timed(dir_entry("d"), 1_000_000);
+            // The group bits are the mask, as a sender's stat reports them
+            // for a file with an extended ACL.
+            d.mode = 0o040755;
+            d.acls = Some(FileListAcls {
+                // Stripped, as a sender sends an access ACL: the object
+                // entries come back from the mode.
+                access: AclWireEntry::Literal(RsyncAcl {
+                    user_obj: None,
+                    group_obj: None,
+                    mask_obj: Some(5),
+                    other_obj: None,
+                    names: vec![AclNamedEntry {
+                        id: uid,
+                        principal: AclPrincipal::User,
+                        access: 5,
+                        name: None,
+                    }],
+                }),
+                default: Some(AclWireEntry::Literal(RsyncAcl {
+                    user_obj: Some(7),
+                    group_obj: Some(5),
+                    mask_obj: None,
+                    other_obj: Some(0),
+                    names: Vec::new(),
+                })),
+            });
+            d.xattrs = Some(XattrWireEntry::Literal(vec![XattrPair::inline(
+                "user.tag",
+                value.to_vec(),
+            )]));
+            d
+        }
+
+        #[cfg(target_os = "linux")]
+        async fn run_dir_metadata(
+            dest: tempfile::TempDir,
+            entry: FileListEntry,
+            opts: TreeDownloadOptions,
+        ) -> Session {
+            let mut ns = NdxState::default();
+            let mut events = vec![ReplayEvent::List(noinc_list_bytes_meta(
+                &[entry],
+                true,
+                true,
+            ))];
+            events.push(ReplayEvent::ItemAnswer(
+                0,
+                echo(0, DIR_ITEM_IFLAGS, &mut ns),
+            ));
+            events.extend(closing_events(0, false, &mut ns));
+            let root = dest.path().to_path_buf();
+            let meta = SessionMeta {
+                negotiated_xattrs: true,
+                negotiated_acls: true,
+                opts,
+            };
+            run_session_meta(false, events, 3, dest, &root, "none", meta).await
+        }
+
+        /// CodeRabbit on #1648 (review 6422015136, tree_driver.rs:1839-1846
+        /// and the architecture note): a directory's resolved ACLs and
+        /// xattrs never reached it, and its row said Committed even with
+        /// `fail_on_metadata_loss`. They are applied in the final pass,
+        /// once the session has completed (review 6422950006), xattrs
+        /// before ACLs as in rsync's `set_file_attrs`, and checked on the
+        /// filesystem; with preservation off only the mode and the time
+        /// are applied, as before.
+        #[cfg(target_os = "linux")]
+        #[tokio::test]
+        async fn a_directory_gets_the_acls_and_xattrs_it_asks_for() {
+            use posix_acl::{PosixACL, Qualifier, ACL_EXECUTE, ACL_READ, ACL_WRITE};
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            for preserve in [true, false] {
+                let Some(dest) = acl_capable_dest() else {
+                    return;
+                };
+                let uid = std::fs::metadata(dest.path()).unwrap().uid();
+                let opts = TreeDownloadOptions {
+                    preserve_acls: preserve,
+                    preserve_xattrs: preserve,
+                    fail_on_metadata_loss: true,
+                    ..Default::default()
+                };
+                let s = run_dir_metadata(dest, dir_with_metadata(uid, b"tag"), opts).await;
+                let outcome = s.outcome.expect("the session completes");
+                let dir = s.dest.path().join("d");
+                assert_eq!(
+                    row(&outcome, 0),
+                    EntryResult::Committed,
+                    "preserve={preserve}"
+                );
+                assert!(outcome.warnings.is_empty(), "{:?}", outcome.warnings);
+                let named = PosixACL::read_acl(&dir).unwrap().get(Qualifier::User(uid));
+                let default = PosixACL::read_default_acl(&dir).unwrap();
+                let xattrs = crate::aerorsync::xattr_fs::read_user_xattrs(&dir).unwrap_or_default();
+                let tagged = xattrs
+                    .iter()
+                    .any(|p| p.name == "user.tag" && p.datum.bytes() == Some(b"tag".as_slice()));
+                if preserve {
+                    assert_eq!(named, Some(ACL_READ | ACL_EXECUTE), "the access ACL");
+                    assert_eq!(
+                        default.get(Qualifier::UserObj),
+                        Some(ACL_READ | ACL_WRITE | ACL_EXECUTE),
+                        "the default ACL"
+                    );
+                    assert_eq!(default.get(Qualifier::Other), Some(0), "the default ACL");
+                    assert!(tagged, "the xattr: {xattrs:?}");
+                } else {
+                    assert_eq!(named, None);
+                    assert!(default.entries().is_empty());
+                    assert!(!tagged);
+                }
+                let md = std::fs::metadata(&dir).unwrap();
+                assert_eq!(
+                    md.permissions().mode() & 0o777,
+                    0o755,
+                    "preserve={preserve}"
+                );
+                assert_eq!(md.mtime(), 1_000_000, "preserve={preserve}");
+            }
+        }
+
+        /// CodeRabbit on #1648 (review 6422015136, tree_driver.rs:1839-1846):
+        /// directory metadata the destination cannot take, or that never
+        /// arrives (an xattr value sent out of band, which a tree download
+        /// does not request for a directory), fails the row with
+        /// `fail_on_metadata_loss` and is a warning without it. Either way
+        /// the directory is there with its mode and time.
+        #[cfg(target_os = "linux")]
+        #[tokio::test]
+        async fn directory_metadata_loss_follows_the_strict_option() {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            // ENOTSUP from the ACL writes; a 100-byte xattr rides out of band.
+            for (case, forced, value) in [
+                ("acl", true, b"tag".to_vec()),
+                ("oob xattr", false, vec![b'v'; 100]),
+            ] {
+                for strict in [true, false] {
+                    let dest = tempfile::tempdir().unwrap();
+                    let opts = TreeDownloadOptions {
+                        preserve_acls: forced,
+                        preserve_xattrs: !forced,
+                        fail_on_metadata_loss: strict,
+                        ..Default::default()
+                    };
+                    crate::aerorsync::acl_fs::set_forced_enotsup(forced);
+                    let s = run_dir_metadata(dest, dir_with_metadata(0, &value), opts).await;
+                    crate::aerorsync::acl_fs::set_forced_enotsup(false);
+                    let outcome = s.outcome.expect("the session completes");
+                    let want = if strict {
+                        EntryResult::Failed(EntryFailure::MetadataNotApplied)
+                    } else {
+                        EntryResult::Committed
+                    };
+                    assert_eq!(row(&outcome, 0), want, "{case} strict={strict}");
+                    let needle = if forced { "ENOTSUP" } else { "out of band" };
+                    assert_eq!(
+                        outcome.warnings.iter().any(|w| w.contains(needle)),
+                        !strict,
+                        "{case} strict={strict}: {:?}",
+                        outcome.warnings
+                    );
+                    let md = std::fs::metadata(s.dest.path().join("d")).unwrap();
+                    assert_eq!(md.permissions().mode() & 0o777, 0o755, "{case}");
+                    assert_eq!(md.mtime(), 1_000_000, "{case}");
+                }
+            }
+        }
+
+        /// CodeRabbit on #1648 (review 6422015136, tree_driver.rs:1104-1118):
+        /// a directory replaced at its path while the walk went on got the
+        /// downloaded mode and time on the replacement, and its row said
+        /// Committed. The deferred pass applies them through a handle on
+        /// the directory this download prepared, only if the path still
+        /// names it; otherwise the row is `DirectoryReplaced` and the
+        /// replacement, a directory or a link, is left as it is.
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn a_directory_replaced_before_its_deferred_pass_is_left_alone() {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            let x = b"inside the prepared directory".to_vec();
+            let z = b"after the replacement".to_vec();
+            for replacement in ["directory", "symlink"] {
+                let dest = tempfile::tempdir().unwrap();
+                let root = dest.path().to_path_buf();
+                let mut d = timed(dir_entry("d"), 1_000_000);
+                d.mode = 0o040500;
+                // `e/z` is served after `d/x` (files sort before the
+                // directories of their level, `f_name_cmp`).
+                let entries = [
+                    d,
+                    timed(file_entry("d/x", &x), 0),
+                    timed(dir_entry("e"), 0),
+                    timed(file_entry("e/z", &z), 0),
+                ];
+                let ndx = noinc_ndx(&entries);
+                let at_ndx = |p: &str| ndx[p.as_bytes()];
+                assert_eq!(
+                    [at_ndx("d"), at_ndx("d/x"), at_ndx("e"), at_ndx("e/z")],
+                    [0, 1, 2, 3]
+                );
+                let mut ns = NdxState::default();
+                let mut events = vec![ReplayEvent::List(noinc_list_bytes(&entries))];
+                events.push(ReplayEvent::ItemAnswer(
+                    0,
+                    echo(0, DIR_ITEM_IFLAGS, &mut ns),
+                ));
+                events.push(ReplayEvent::ItemAnswer(1, file_answer(1, &x, &mut ns)));
+                events.push(ReplayEvent::ItemAnswer(
+                    2,
+                    echo(2, DIR_ITEM_IFLAGS, &mut ns),
+                ));
+                let (at, moved, other) = (root.join("d"), root.join("d.moved"), root.join("other"));
+                events.push(ReplayEvent::Act(
+                    3,
+                    LocalAct(Box::new(move || {
+                        std::fs::rename(&at, &moved).unwrap();
+                        if replacement == "directory" {
+                            std::fs::create_dir(&at).unwrap();
+                        } else {
+                            std::fs::create_dir(&other).unwrap();
+                            std::os::unix::fs::symlink(&other, &at).unwrap();
+                        }
+                    })),
+                ));
+                events.push(ReplayEvent::ItemAnswer(3, file_answer(3, &z, &mut ns)));
+                events.extend(closing_events((x.len() + z.len()) as i64, false, &mut ns));
+                let s = run_session_at(false, events, 3, dest, &root, "none").await;
+                let outcome = s.outcome.expect("the session completes");
+                assert_eq!(
+                    row(&outcome, 0),
+                    EntryResult::Failed(EntryFailure::DirectoryReplaced),
+                    "{replacement}"
+                );
+                for n in 1..=3 {
+                    assert_eq!(row(&outcome, n), EntryResult::Committed, "{replacement}");
+                }
+                let now = if replacement == "directory" {
+                    root.join("d")
+                } else {
+                    root.join("other")
+                };
+                for (what, path) in [
+                    ("what is there now", now),
+                    ("the moved one", root.join("d.moved")),
+                ] {
+                    let md = std::fs::metadata(&path).unwrap();
+                    assert_ne!(
+                        md.permissions().mode() & 0o777,
+                        0o500,
+                        "{replacement}: {what}"
+                    );
+                    assert_ne!(md.mtime(), 1_000_000, "{replacement}: {what}");
+                }
+                assert_eq!(std::fs::read(root.join("d.moved/x")).unwrap(), x);
+            }
+        }
+
+        /// CodeRabbit on #1648 (review 6422015136, tree_driver.rs:1833-1837):
+        /// an existing read-only directory is widened so its children can
+        /// be written, and a walk that failed before the deferred pass left
+        /// it widened. It gets its own mode back.
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn a_failed_walk_gives_a_widened_directory_its_mode_back() {
+            use std::os::unix::fs::PermissionsExt;
+            let dest = tempfile::tempdir().unwrap();
+            let dir = dest.path().join("ro");
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+            let mut ro = dir_entry("ro");
+            ro.mode = 0o040555;
+            let mut ns = NdxState::default();
+            let mut events = vec![ReplayEvent::List(noinc_list_bytes(&[
+                ro,
+                file_entry("ro/a.bin", b"never lands"),
+            ]))];
+            events.push(ReplayEvent::ItemAnswer(
+                0,
+                echo(0, DIR_ITEM_IFLAGS, &mut ns),
+            ));
+            // The answer names another file than the one requested.
+            events.push(ReplayEvent::ItemAnswer(
+                1,
+                echo(0, TRANSFER_IFLAGS, &mut ns),
+            ));
+            let s = run_session_in(false, events, 3, dest).await;
+            assert!(s.outcome.is_err(), "the walk fails on the wrong answer");
+            let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o7777;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(mode, 0o555, "the directory has its own mode back");
+        }
+
+        /// The alias walk: directories `D` and `d` with files under both,
+        /// two files and (with `symlinks`) two links whose names differ in
+        /// case. On a destination that folds case the second name of each
+        /// pair names the first one's object: it fails `Alias` before
+        /// anything of it is requested or written, everything under `d`
+        /// fails with it, and the first keeps its bytes. On one that does
+        /// not fold, every entry lands.
+        async fn alias_scenario(dest: tempfile::TempDir, folds: bool, symlinks: bool) {
+            let mut entries = vec![dir_entry("D"), dir_entry("d")];
+            for path in ["D/x", "Report.txt", "d/x", "d/y", "report.txt"] {
+                entries.push(file_entry(path, path.as_bytes()));
+            }
+            if symlinks {
+                entries.push(symlink_entry("L", "D"));
+                entries.push(symlink_entry("l", "D"));
+            }
+            let ndx = noinc_ndx(&entries);
+            let first = |path: &str| -> Option<&'static str> {
+                if !folds {
+                    return None;
+                }
+                match path {
+                    "d" | "d/x" | "d/y" => Some("D"),
+                    "report.txt" => Some("Report.txt"),
+                    "l" => Some("L"),
+                    _ => None,
+                }
+            };
+            let events =
+                noinc_walk_events(&entries, |p| first(p).is_none(), |p| p.as_bytes().to_vec());
+            let root = dest.path().to_path_buf();
+            let s = run_session_at(false, events, 3, dest, &root, "none").await;
+            let outcome = s.outcome.expect("the session completes");
+            for e in &entries {
+                let path = std::str::from_utf8(&e.path).unwrap();
+                let want = match first(path) {
+                    Some(of) => EntryResult::Failed(EntryFailure::Alias {
+                        of: ndx[of.as_bytes()],
+                    }),
+                    None => EntryResult::Committed,
+                };
+                assert_eq!(row(&outcome, ndx[&e.path]), want, "{path} folds={folds}");
+            }
+            for path in ["D/x", "Report.txt"] {
+                assert_eq!(std::fs::read(root.join(path)).unwrap(), path.as_bytes());
+            }
+            let names = |dir: &std::path::Path| {
+                let mut v: Vec<String> = std::fs::read_dir(dir)
+                    .unwrap()
+                    .map(|e| e.unwrap().file_name().into_string().unwrap())
+                    .collect();
+                v.sort();
+                v
+            };
+            if folds {
+                assert_eq!(names(&root.join("D")), ["x"], "nothing of d landed in D");
+            } else {
+                for path in ["d/x", "d/y", "report.txt"] {
+                    assert_eq!(std::fs::read(root.join(path)).unwrap(), path.as_bytes());
+                }
+            }
+            let _ = s;
+        }
+
+        /// CodeRabbit on #1648 (review 6422015136, tree_driver.rs:1499-1505):
+        /// on a case-insensitive destination `Report.txt` and `report.txt`
+        /// name one local file, and the second download replaced the first
+        /// while both rows said Committed. The destination's own answer
+        /// decides: on this host's temporary folder (case-insensitive on
+        /// the Windows and macOS runners, case-sensitive on Linux) the
+        /// second name fails `Alias`, or both land.
+        #[tokio::test]
+        async fn two_remote_names_for_one_local_object_land_once() {
+            let dest = tempfile::tempdir().unwrap();
+            std::fs::write(dest.path().join("Probe"), b"").unwrap();
+            let folds = dest.path().join("probe").exists();
+            std::fs::remove_file(dest.path().join("Probe")).unwrap();
+            alias_scenario(dest, folds, cfg!(unix)).await;
+        }
+
+        /// [`two_remote_names_for_one_local_object_land_once`] on a
+        /// destination that folds case on Linux too: a casefolded tmpfs in
+        /// a user namespace, where the kernel allows one (it runs this test
+        /// again in there); elsewhere it says why it is skipped. The run in
+        /// there is bounded (`timeout`, exit 124), so a child that hangs
+        /// fails this test with its output instead of hanging the suite.
+        #[cfg(target_os = "linux")]
+        #[tokio::test]
+        async fn aliases_are_refused_on_a_casefolded_destination() {
+            const ENV: &str = "AERORSYNC_CASEFOLD_DIR";
+            if let Some(dir) = std::env::var_os(ENV) {
+                let dest = tempfile::tempdir_in(&dir).unwrap();
+                std::fs::write(dest.path().join("Probe"), b"").unwrap();
+                assert!(
+                    dest.path().join("probe").exists(),
+                    "the destination folds case"
+                );
+                std::fs::remove_file(dest.path().join("Probe")).unwrap();
+                alias_scenario(dest, true, true).await;
+                return;
+            }
+            let name = format!(
+                "{}::aliases_are_refused_on_a_casefolded_destination",
+                module_path!().split_once("::").map_or("", |(_, rest)| rest)
+            );
+            let mnt = tempfile::tempdir().unwrap();
+            let script = r#"mount -t tmpfs -o casefold tmpfs "$1" && mkdir "$1/cf" && chattr +F "$1/cf" || exit 77
+AERORSYNC_CASEFOLD_DIR="$1/cf" exec timeout -k 5 120 "$2" --exact "$3" --nocapture --test-threads=1"#;
+            let run = std::process::Command::new("unshare")
+                .args(["-rm", "sh", "-c", script, "sh"])
+                .arg(mnt.path())
+                .arg(std::env::current_exe().unwrap())
+                .arg(&name)
+                .output();
+            let out = match run {
+                Ok(out) => out,
+                Err(e) => {
+                    eprintln!("SKIP: unshare is not available here: {e}");
+                    return;
+                }
+            };
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            if out.status.code() == Some(77) || text.starts_with("unshare:") {
+                eprintln!("SKIP: no casefolded tmpfs in a user namespace here: {text}");
+                return;
+            }
+            assert!(out.status.success(), "{text}");
+            assert!(text.contains("1 passed"), "the scenario ran: {text}");
+        }
+
+        /// Independent review of round 8 (x3): a failed identity read was
+        /// taken for a name nothing is at, so on a destination that folds
+        /// case `report.txt` could land on `Report.txt` unchecked when the
+        /// read after the first commit, or the check of the second name,
+        /// failed. Either failure now stops the walk before the second
+        /// name is opened, and the first file keeps its bytes.
+        #[tokio::test]
+        async fn a_failed_identity_read_stops_the_walk_before_the_next_entry() {
+            // Report.txt answers its check (one read), then fails its record;
+            // report.txt fails its own check.
+            for (faulty, after) in [("Report.txt", 1usize), ("report.txt", 0)] {
+                let dest = tempfile::tempdir().unwrap();
+                let root = dest.path().to_path_buf();
+                crate::aerorsync::tree_driver::fail_identity_reads_of(&root.join(faulty), after);
+                let entries: Vec<_> = ["Report.txt", "report.txt"]
+                    .into_iter()
+                    .map(|p| file_entry(p, p.as_bytes()))
+                    .collect();
+                let ndx = noinc_ndx(&entries);
+                assert_eq!(
+                    (ndx[b"Report.txt".as_slice()], ndx[b"report.txt".as_slice()]),
+                    (0, 1)
+                );
+                let events =
+                    noinc_walk_events(&entries, |p| p == "Report.txt", |p| p.as_bytes().to_vec());
+                let s = run_session_at(false, events, 3, dest, &root, "none").await;
+                let err = s.outcome.expect_err("the walk stops");
+                assert!(
+                    format!("{err:?}").contains("injected identity read failure"),
+                    "{faulty}: {err:?}"
+                );
+                assert_eq!(
+                    std::fs::read(root.join("Report.txt")).unwrap(),
+                    b"Report.txt",
+                    "{faulty}"
+                );
+                let names: Vec<_> = std::fs::read_dir(&root)
+                    .unwrap()
+                    .map(|e| e.unwrap().file_name().into_string().unwrap())
+                    .collect();
+                assert_eq!(names, ["Report.txt"], "{faulty}: nothing else was opened");
+            }
         }
 
         /// CodeRabbit CLI on #1648: when the last NDX_DONE echo and the
@@ -4448,6 +6098,1037 @@ mod b3_2_reactive {
             assert_eq!(std::fs::read(s.dest.path().join("a.bin")).unwrap(), b"old");
         }
 
+        /// Independent review of B3a: a read-only directory used to get its
+        /// mode as soon as it was created, so its own children could not be
+        /// written. It is created with the owner's rwx bits, its child
+        /// lands, and its real mode is applied at the end.
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn a_read_only_directory_still_receives_its_children() {
+            use std::os::unix::fs::PermissionsExt;
+            let content = b"inside a read-only directory".to_vec();
+            let mut ro = dir_entry("ro");
+            ro.mode = 0o040555;
+            let mut ns = NdxState::default();
+            let mut events = vec![ReplayEvent::List(noinc_list_bytes(&[
+                ro,
+                file_entry("ro/a.bin", &content),
+            ]))];
+            events.push(ReplayEvent::ItemAnswer(
+                0,
+                echo(0, DIR_ITEM_IFLAGS, &mut ns),
+            ));
+            events.push(ReplayEvent::ItemAnswer(
+                1,
+                file_answer(1, &content, &mut ns),
+            ));
+            events.extend(closing_events(content.len() as i64, false, &mut ns));
+            let s = run_session(false, events, 3).await;
+            let outcome = s.outcome.expect("the session completes");
+            let dir = s.dest.path().join("ro");
+            assert_eq!(row(&outcome, 0), EntryResult::Committed);
+            assert_eq!(row(&outcome, 1), EntryResult::Committed);
+            assert_eq!(std::fs::read(dir.join("a.bin")).unwrap(), content);
+            assert_eq!(
+                std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+                0o555
+            );
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        /// Independent review of B3a: the walk checks every symlink target
+        /// before creating the link. A target that climbs after a name
+        /// (the chained class of CVE-2024-12088) fails that entry and no
+        /// link is made; a safe one lands next to it.
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn an_unsafe_symlink_target_fails_its_entry_only() {
+            let link = |path: &str, target: &str| {
+                let mut e = file_entry(path, b"");
+                e.mode = 0o120777;
+                e.checksum = Vec::new();
+                e.size = target.len() as i64;
+                e.symlink_target = Some(target.as_bytes().to_vec());
+                e
+            };
+            let bad = "up/../../outside";
+            let good = "target";
+            let mut ns = NdxState::default();
+            let mut events = vec![ReplayEvent::List(noinc_list_bytes(&[
+                link("a", bad),
+                link("b", good),
+            ]))];
+            events.extend(closing_events(
+                (bad.len() + good.len()) as i64,
+                false,
+                &mut ns,
+            ));
+            let s = run_session(false, events, 3).await;
+            let outcome = s.outcome.expect("the session goes on past the entry");
+            assert_eq!(
+                row(&outcome, 0),
+                EntryResult::Failed(EntryFailure::UnsafeSymlink)
+            );
+            assert_eq!(row(&outcome, 1), EntryResult::Committed);
+            assert!(std::fs::symlink_metadata(s.dest.path().join("a")).is_err());
+            assert_eq!(
+                std::fs::read_link(s.dest.path().join("b")).unwrap(),
+                std::path::Path::new(good)
+            );
+        }
+
+        /// Independent review of B3a: the delta was held whole and decoded
+        /// again from its start on every frame. What it builds is now
+        /// counted as it is decoded, and a sender whose file grew after the
+        /// list (rsync sends the size it reads now, `sender.c` `map_file`)
+        /// fails that entry only, as rsync's own receiver would go on: the
+        /// stream is read to its end and the next file still lands.
+        #[tokio::test]
+        async fn a_file_grown_on_the_sender_fails_only_its_entry() {
+            let announced = b"four".to_vec();
+            let sent = b"four and far more than four".to_vec();
+            let other = b"the next file".to_vec();
+            let mut ns = NdxState::default();
+            let mut events = vec![ReplayEvent::List(noinc_list_bytes(&[
+                file_entry("a.bin", &announced),
+                file_entry("b.bin", &other),
+            ]))];
+            events.push(ReplayEvent::ItemAnswer(0, file_answer(0, &sent, &mut ns)));
+            events.push(ReplayEvent::ItemAnswer(1, file_answer(1, &other, &mut ns)));
+            events.extend(closing_events(
+                (announced.len() + other.len()) as i64,
+                false,
+                &mut ns,
+            ));
+            let s = run_session(false, events, 3).await;
+            let outcome = s.outcome.expect("the session goes on past the entry");
+            assert_eq!(
+                row(&outcome, 0),
+                EntryResult::Failed(EntryFailure::SizeMismatch {
+                    announced: announced.len() as i64,
+                    received: sent.len() as u64,
+                })
+            );
+            assert_eq!(row(&outcome, 1), EntryResult::Committed);
+            assert!(!s.dest.path().join("a.bin").exists());
+            assert_eq!(std::fs::read(s.dest.path().join("b.bin")).unwrap(), other);
+        }
+
+        /// Independent review of B3a: `NDX_DEL_STATS` was taken for the end
+        /// of the list, so its five counters were then read as indexes. A
+        /// sender only echoes the receiver's own, which this receiver
+        /// never sends: the session stops.
+        #[tokio::test]
+        async fn an_unsolicited_del_stats_stops_the_session() {
+            let content = b"one file".to_vec();
+            let mut ns = NdxState::default();
+            let mut del_stats = encode_ndx(crate::aerorsync::real_wire::NDX_DEL_STATS, &mut ns);
+            for _ in 0..5 {
+                del_stats.extend_from_slice(&crate::aerorsync::real_wire::encode_varint(0));
+            }
+            let events = vec![
+                ReplayEvent::List(noinc_list_bytes(&[file_entry("a.bin", &content)])),
+                ReplayEvent::Marker(del_stats),
+            ];
+            let s = run_session(false, events, 0).await;
+            let err = s.outcome.expect_err("the session must stop");
+            assert!(
+                err.to_string()
+                    .contains("NDX_DEL_STATS echoed to a receiver that sent none"),
+                "{err}"
+            );
+        }
+
+        /// Independent review of B3a: a second download where the remote
+        /// turned a symlink into a directory with children. The local link
+        /// used to fail its row and stop the session at the first child;
+        /// it is replaced (never followed, so its target is untouched) and
+        /// the child lands in the new directory.
+        #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+        #[tokio::test]
+        async fn a_local_symlink_where_the_list_has_a_directory_is_replaced() {
+            let content = b"child of the new directory".to_vec();
+            let dest = tempfile::tempdir().unwrap();
+            let elsewhere = tempfile::tempdir().unwrap();
+            std::os::unix::fs::symlink(elsewhere.path(), dest.path().join("d")).unwrap();
+            let mut ns = NdxState::default();
+            let mut events = vec![ReplayEvent::List(noinc_list_bytes(&[
+                dir_entry("d"),
+                file_entry("d/a.bin", &content),
+            ]))];
+            events.push(ReplayEvent::ItemAnswer(
+                0,
+                echo(0, DIR_ITEM_IFLAGS, &mut ns),
+            ));
+            events.push(ReplayEvent::ItemAnswer(
+                1,
+                file_answer(1, &content, &mut ns),
+            ));
+            events.extend(closing_events(content.len() as i64, false, &mut ns));
+            let s = run_session_in(false, events, 3, dest).await;
+            let outcome = s.outcome.expect("the session completes");
+            let d = s.dest.path().join("d");
+            assert_eq!(row(&outcome, 0), EntryResult::Committed);
+            assert_eq!(row(&outcome, 1), EntryResult::Committed);
+            assert!(std::fs::symlink_metadata(&d).unwrap().is_dir());
+            assert_eq!(std::fs::read(d.join("a.bin")).unwrap(), content);
+            assert_eq!(std::fs::read_dir(elsewhere.path()).unwrap().count(), 0);
+        }
+
+        /// CodeRabbit on #1648 (review 6427317053, architecture): a local
+        /// link where the list has a directory was removed before the mkdir
+        /// that replaces it, so a failed mkdir lost the link. It is moved
+        /// into a directory made for it, under a name `mkdir` takes only if
+        /// free, so nothing already there is overwritten (a file holds the
+        /// first candidate name here). When the mkdir fails it is put back
+        /// by a rename that never replaces what took the name; when that
+        /// is not possible (the name taken, or the move refused)
+        /// it stays parked and a warning names it. Either way the entry
+        /// fails and its child is never requested. Onda's review of round
+        /// 11 (o2): the move into that directory replaced a `link` made in
+        /// it meanwhile. The move refuses to replace: here a `link` is put
+        /// in the second candidate right after it is made, and is left
+        /// there, with the link parked under the third. Where the system
+        /// has a rename that refuses to replace (Linux, Android, Apple).
+        #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+        #[tokio::test]
+        async fn a_link_a_directory_cannot_replace_is_kept() {
+            use crate::aerorsync::tree_driver::{
+                on_prepare, PrepareStage, FAIL_LINK_MKDIR, FAIL_LINK_RESTORE,
+            };
+            let first = format!(".aerorsync-aside-{}-0", std::process::id());
+            let filled = format!(".aerorsync-aside-{}-1", std::process::id());
+            let used = format!(".aerorsync-aside-{}-2", std::process::id());
+            for case in ["free", "taken", "not restored"] {
+                let content = b"child of the new directory".to_vec();
+                let dest = tempfile::tempdir().unwrap();
+                let elsewhere = tempfile::tempdir().unwrap();
+                std::fs::write(dest.path().join(&first), b"sentinel").unwrap();
+                let d = dest.path().join("d");
+                std::os::unix::fs::symlink(elsewhere.path(), &d).unwrap();
+                let at = d.clone();
+                let in_the_aside = dest.path().join(&filled).join("link");
+                let mut made = 0;
+                on_prepare(&d, move |stage| {
+                    if stage == PrepareStage::AsideMade {
+                        made += 1;
+                        if made == 1 {
+                            std::fs::write(&in_the_aside, b"made in the aside").unwrap();
+                        }
+                    }
+                    if stage == PrepareStage::LinkAside {
+                        match case {
+                            // Something else takes the name: the mkdir fails.
+                            "taken" => std::fs::write(&at, b"in the way").unwrap(),
+                            "free" => FAIL_LINK_MKDIR.with(|f| f.set(true)),
+                            _ => {
+                                FAIL_LINK_MKDIR.with(|f| f.set(true));
+                                FAIL_LINK_RESTORE.with(|f| f.set(true));
+                            }
+                        }
+                    }
+                });
+                let mut ns = NdxState::default();
+                let mut events = vec![ReplayEvent::List(noinc_list_bytes(&[
+                    dir_entry("d"),
+                    file_entry("d/a.bin", &content),
+                ]))];
+                events.push(ReplayEvent::ItemAnswer(
+                    0,
+                    echo(0, DIR_ITEM_IFLAGS, &mut ns),
+                ));
+                events.extend(closing_events(content.len() as i64, false, &mut ns));
+                let s = run_session_in(false, events, 3, dest).await;
+                let outcome = s.outcome.expect("the session completes");
+                assert_eq!(
+                    row(&outcome, 0),
+                    EntryResult::Failed(EntryFailure::LocalIo),
+                    "{case}"
+                );
+                assert_eq!(
+                    row(&outcome, 1),
+                    EntryResult::Failed(EntryFailure::LocalIo),
+                    "{case}"
+                );
+                assert!(
+                    requests_for(&s.outbound, 1).is_empty(),
+                    "{case}: never requested"
+                );
+                assert_eq!(std::fs::read_dir(elsewhere.path()).unwrap().count(), 0);
+                assert_eq!(
+                    std::fs::read(s.dest.path().join(&first)).unwrap(),
+                    b"sentinel",
+                    "{case}: the first candidate name is left as it is"
+                );
+                assert_eq!(
+                    std::fs::read(s.dest.path().join(&filled).join("link")).unwrap(),
+                    b"made in the aside",
+                    "{case}: what was put in the aside meanwhile is never replaced"
+                );
+                let parked = s.dest.path().join(&used).join("link");
+                if case == "free" {
+                    assert_eq!(std::fs::read_link(&d).unwrap(), elsewhere.path());
+                    let mut want = vec![
+                        std::ffi::OsString::from(&first),
+                        std::ffi::OsString::from(&filled),
+                        "d".into(),
+                    ];
+                    want.sort();
+                    assert_eq!(names_in(s.dest.path()), want, "nothing parked is left");
+                    assert!(outcome.warnings.is_empty(), "{:?}", outcome.warnings);
+                    continue;
+                }
+                if case == "taken" {
+                    assert_eq!(std::fs::read(&d).unwrap(), b"in the way", "left as it is");
+                } else {
+                    assert!(std::fs::symlink_metadata(&d).is_err(), "not put back");
+                }
+                assert_eq!(
+                    std::fs::read_link(&parked).unwrap(),
+                    elsewhere.path(),
+                    "{case}"
+                );
+                assert_eq!(outcome.warnings.len(), 1, "{case}: {:?}", outcome.warnings);
+                assert!(
+                    outcome.warnings[0].contains(&used),
+                    "{case}: {:?}",
+                    outcome.warnings
+                );
+            }
+        }
+
+        /// Onda's review of round 11 (o2b): the link was read as a symlink
+        /// before it was moved aside, so an object that took its name in
+        /// between was moved instead, and removed with the parked link once
+        /// the directory replaced it. What is moved is checked against the
+        /// link that was read (a symlink, same device and inode), and is
+        /// put back by a rename that never replaces when it is not; when
+        /// that cannot be done it is kept and a warning names it. The check
+        /// is repeated before the cleanup: a parked link that changed after
+        /// the move is kept, not removed. Here a regular file takes the
+        /// link's place right before the move ("put back", "not put back"),
+        /// or the parked link's place right before the mkdir ("changed
+        /// while parked"); its content is never lost.
+        #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+        #[tokio::test]
+        async fn an_object_that_takes_the_links_place_is_never_removed() {
+            use crate::aerorsync::tree_driver::{on_prepare, PrepareStage, FAIL_LINK_RESTORE};
+            let aside = format!(".aerorsync-aside-{}-0", std::process::id());
+            for case in ["put back", "not put back", "changed while parked"] {
+                let content = b"child of the new directory".to_vec();
+                let dest = tempfile::tempdir().unwrap();
+                let elsewhere = tempfile::tempdir().unwrap();
+                let d = dest.path().join("d");
+                std::os::unix::fs::symlink(elsewhere.path(), &d).unwrap();
+                let at = d.clone();
+                let parked_at = dest.path().join(&aside).join("link");
+                on_prepare(&d, move |stage| match (case, stage) {
+                    ("put back" | "not put back", PrepareStage::AsideMade) => {
+                        std::fs::remove_file(&at).unwrap();
+                        std::fs::write(&at, b"sentinel").unwrap();
+                        if case == "not put back" {
+                            FAIL_LINK_RESTORE.with(|f| f.set(true));
+                        }
+                    }
+                    ("changed while parked", PrepareStage::LinkAside) => {
+                        std::fs::remove_file(&parked_at).unwrap();
+                        std::fs::write(&parked_at, b"sentinel").unwrap();
+                    }
+                    _ => {}
+                });
+                let committed = case == "changed while parked";
+                let mut ns = NdxState::default();
+                let mut events = vec![ReplayEvent::List(noinc_list_bytes(&[
+                    dir_entry("d"),
+                    file_entry("d/a.bin", &content),
+                ]))];
+                events.push(ReplayEvent::ItemAnswer(
+                    0,
+                    echo(0, DIR_ITEM_IFLAGS, &mut ns),
+                ));
+                if committed {
+                    events.push(ReplayEvent::ItemAnswer(
+                        1,
+                        file_answer(1, &content, &mut ns),
+                    ));
+                }
+                events.extend(closing_events(content.len() as i64, false, &mut ns));
+                let s = run_session_in(false, events, 3, dest).await;
+                let outcome = s.outcome.expect("the session completes");
+                let d = s.dest.path().join("d");
+                let parked = s.dest.path().join(&aside).join("link");
+                assert_eq!(std::fs::read_dir(elsewhere.path()).unwrap().count(), 0);
+                if committed {
+                    assert_eq!(row(&outcome, 0), EntryResult::Committed, "{case}");
+                    assert_eq!(row(&outcome, 1), EntryResult::Committed, "{case}");
+                    assert_eq!(std::fs::read(d.join("a.bin")).unwrap(), content);
+                } else {
+                    for i in 0..2 {
+                        assert_eq!(
+                            row(&outcome, i),
+                            EntryResult::Failed(EntryFailure::LocalIo),
+                            "{case}: row {i}"
+                        );
+                    }
+                    assert!(
+                        requests_for(&s.outbound, 1).is_empty(),
+                        "{case}: never requested"
+                    );
+                }
+                if case == "put back" {
+                    assert_eq!(std::fs::read(&d).unwrap(), b"sentinel", "put back");
+                    assert_eq!(names_in(s.dest.path()), vec![std::ffi::OsString::from("d")]);
+                    assert!(outcome.warnings.is_empty(), "{:?}", outcome.warnings);
+                    continue;
+                }
+                if case == "not put back" {
+                    assert!(std::fs::symlink_metadata(&d).is_err(), "not put back");
+                }
+                assert_eq!(std::fs::read(&parked).unwrap(), b"sentinel", "{case}: kept");
+                assert_eq!(outcome.warnings.len(), 1, "{case}: {:?}", outcome.warnings);
+                assert!(
+                    outcome.warnings[0].contains(&aside),
+                    "{case}: {:?}",
+                    outcome.warnings
+                );
+            }
+        }
+
+        /// CodeRabbit on #1648 (review 6429761720, inline 4992595851): what
+        /// takes `link`'s place between the last check and the removal was
+        /// removed with it. No system removes a name only if it still names
+        /// a given object, so the name is kept to this user: the aside
+        /// directory is made 0700 and a parked link is removed only from a
+        /// directory owned by this user with no group or other bits, checked
+        /// on the held handle right before the removal (the new hook sits
+        /// between that check and the removal). One opened to others meanwhile
+        /// keeps the link, and a warning names it. Internal review of that
+        /// fix: an aside that cannot be closed to others (a file system with
+        /// fixed modes, simulated by a chmod right after its mkdir) leaves
+        /// the link and says why; and the hook between the check and the
+        /// removal shows the stated limit: what this same user puts at
+        /// `link` there is removed, as the user could remove it anyway.
+        #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+        #[tokio::test]
+        async fn a_parked_link_is_removed_only_where_only_its_owner_writes() {
+            use crate::aerorsync::tree_driver::{
+                on_prepare, PrepareStage, FAIL_PARKED_DIR_REMOVE, FAIL_PARKED_LINK_REMOVE,
+            };
+            use std::os::unix::fs::PermissionsExt;
+            let aside = format!(".aerorsync-aside-{}-0", std::process::id());
+            for case in [
+                "owner only",
+                "opened to others",
+                "exposed when made",
+                "same user after the check",
+                "link removal fails",
+                "parking directory removal fails",
+            ] {
+                let content = b"child of the new directory".to_vec();
+                let dest = tempfile::tempdir().unwrap();
+                let elsewhere = tempfile::tempdir().unwrap();
+                let d = dest.path().join("d");
+                std::os::unix::fs::symlink(elsewhere.path(), &d).unwrap();
+                let held = dest.path().join(&aside);
+                let checked = std::sync::Arc::new(std::sync::Mutex::new(None));
+                let seen = std::sync::Arc::clone(&checked);
+                on_prepare(&d, move |stage| match stage {
+                    PrepareStage::LinkAside if case == "opened to others" => {
+                        std::fs::set_permissions(&held, std::fs::Permissions::from_mode(0o755))
+                            .unwrap();
+                    }
+                    PrepareStage::AsideMkdir if case == "exposed when made" => {
+                        std::fs::set_permissions(&held, std::fs::Permissions::from_mode(0o755))
+                            .unwrap();
+                    }
+                    PrepareStage::ParkedChecked => {
+                        let md = std::fs::metadata(&held).unwrap();
+                        *seen.lock().unwrap() = Some(md.permissions().mode() & 0o777);
+                        match case {
+                            "link removal fails" => FAIL_PARKED_LINK_REMOVE.with(|f| f.set(true)),
+                            "parking directory removal fails" => {
+                                FAIL_PARKED_DIR_REMOVE.with(|f| f.set(true))
+                            }
+                            _ => {}
+                        }
+                        if case == "same user after the check" {
+                            let sentinel = held.join("sentinel");
+                            std::fs::write(&sentinel, b"put there after the check").unwrap();
+                            std::fs::rename(&sentinel, held.join("link")).unwrap();
+                        }
+                    }
+                    _ => {}
+                });
+                let mut ns = NdxState::default();
+                let mut events = vec![ReplayEvent::List(noinc_list_bytes(&[
+                    dir_entry("d"),
+                    file_entry("d/a.bin", &content),
+                ]))];
+                events.push(ReplayEvent::ItemAnswer(
+                    0,
+                    echo(0, DIR_ITEM_IFLAGS, &mut ns),
+                ));
+                // An entry whose parent failed is never requested.
+                if case != "exposed when made" {
+                    events.push(ReplayEvent::ItemAnswer(
+                        1,
+                        file_answer(1, &content, &mut ns),
+                    ));
+                }
+                events.extend(closing_events(content.len() as i64, false, &mut ns));
+                let s = run_session_in(false, events, 3, dest).await;
+                let outcome = s.outcome.expect("the session completes");
+                let d = s.dest.path().join("d");
+                if case == "exposed when made" {
+                    assert_eq!(
+                        row(&outcome, 0),
+                        EntryResult::Failed(EntryFailure::LocalIo),
+                        "{case}"
+                    );
+                    assert_eq!(std::fs::read_link(&d).unwrap(), elsewhere.path(), "{case}");
+                    assert_eq!(names_in(s.dest.path()), vec![std::ffi::OsString::from("d")]);
+                    assert_eq!(std::fs::read_dir(elsewhere.path()).unwrap().count(), 0);
+                    assert_eq!(outcome.warnings.len(), 1, "{:?}", outcome.warnings);
+                    assert!(
+                        outcome.warnings[0].contains("not closed to other users"),
+                        "{:?}",
+                        outcome.warnings
+                    );
+                    continue;
+                }
+                assert_eq!(row(&outcome, 0), EntryResult::Committed, "{case}");
+                assert_eq!(row(&outcome, 1), EntryResult::Committed, "{case}");
+                assert_eq!(std::fs::read(d.join("a.bin")).unwrap(), content, "{case}");
+                assert_eq!(std::fs::read_dir(elsewhere.path()).unwrap().count(), 0);
+                let parked = s.dest.path().join(&aside).join("link");
+                if case == "owner only" || case == "same user after the check" {
+                    assert_eq!(*checked.lock().unwrap(), Some(0o700), "checked at 0700");
+                    assert_eq!(names_in(s.dest.path()), vec![std::ffi::OsString::from("d")]);
+                    assert!(outcome.warnings.is_empty(), "{:?}", outcome.warnings);
+                    continue;
+                }
+                // Ally L2 on #1648: a removal that fails after the checks
+                // was taken for a clean one and its warning dropped.
+                if case == "link removal fails" {
+                    assert_eq!(*checked.lock().unwrap(), Some(0o700), "{case}");
+                    assert_eq!(std::fs::read_link(&parked).unwrap(), elsewhere.path());
+                    assert_eq!(outcome.warnings.len(), 1, "{:?}", outcome.warnings);
+                    assert!(
+                        outcome.warnings[0].contains("the link could not be removed")
+                            && outcome.warnings[0].contains(&aside),
+                        "{:?}",
+                        outcome.warnings
+                    );
+                    continue;
+                }
+                if case == "parking directory removal fails" {
+                    assert_eq!(*checked.lock().unwrap(), Some(0o700), "{case}");
+                    let held = s.dest.path().join(&aside);
+                    assert!(held.is_dir(), "{case}: the parking directory is left");
+                    assert_eq!(std::fs::read_dir(&held).unwrap().count(), 0, "{case}");
+                    assert_eq!(outcome.warnings.len(), 1, "{:?}", outcome.warnings);
+                    assert!(
+                        outcome.warnings[0].contains("the link was removed")
+                            && outcome.warnings[0].contains(&aside),
+                        "{:?}",
+                        outcome.warnings
+                    );
+                    continue;
+                }
+                assert_eq!(*checked.lock().unwrap(), None, "{case}: never removed");
+                assert_eq!(std::fs::read_link(&parked).unwrap(), elsewhere.path());
+                assert_eq!(outcome.warnings.len(), 1, "{:?}", outcome.warnings);
+                assert!(
+                    outcome.warnings[0].contains(&aside),
+                    "{:?}",
+                    outcome.warnings
+                );
+            }
+        }
+
+        /// Onda's review of round 12 (A3): a widening that loses the setgid
+        /// bit although it was predicted kept failed its entry but kept its
+        /// identity, so the walk still requested and wrote the children,
+        /// which took another group. Driven through the session: the child
+        /// is never requested nor written, and the directory is back to its
+        /// own mode (without the bit, which this user cannot give back).
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn a_directory_that_lost_its_setgid_gets_no_children() {
+            use crate::aerorsync::tree_driver::{
+                on_prepare, PrepareStage, CLEARS_SETGID, PREDICTS_SETGID_KEPT,
+            };
+            use std::os::unix::fs::PermissionsExt;
+            let mode =
+                |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o7777;
+            let content = b"would take another group".to_vec();
+            let dest = tempfile::tempdir().unwrap();
+            let d = dest.path().join("d");
+            std::fs::create_dir(&d).unwrap();
+            std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o2555)).unwrap();
+            if mode(&d) != 0o2555 {
+                eprintln!("SKIP: {} does not keep a setgid bit", dest.path().display());
+                return;
+            }
+            on_prepare(&d, |stage| {
+                if stage == PrepareStage::BeforeOpen {
+                    CLEARS_SETGID.with(|c| c.set(true));
+                    PREDICTS_SETGID_KEPT.with(|c| c.set(true));
+                }
+            });
+            let mut ns = NdxState::default();
+            let mut events = vec![ReplayEvent::List(noinc_list_bytes(&[
+                dir_entry("d"),
+                file_entry("d/a.bin", &content),
+            ]))];
+            events.push(ReplayEvent::ItemAnswer(
+                0,
+                echo(0, DIR_ITEM_IFLAGS, &mut ns),
+            ));
+            events.extend(closing_events(content.len() as i64, false, &mut ns));
+            let s = run_session_in(false, events, 3, dest).await;
+            let outcome = s.outcome.expect("the session completes");
+            let d = s.dest.path().join("d");
+            assert_eq!(row(&outcome, 0), EntryResult::Failed(EntryFailure::LocalIo));
+            assert_eq!(row(&outcome, 1), EntryResult::Failed(EntryFailure::LocalIo));
+            assert!(requests_for(&s.outbound, 1).is_empty(), "never requested");
+            assert!(names_in(&d).is_empty(), "nothing written into it");
+            assert_eq!(mode(&d), 0o0555, "its widening undone");
+            assert!(
+                outcome
+                    .warnings
+                    .iter()
+                    .any(|w| w.contains("took its setgid bit away")),
+                "{:?}",
+                outcome.warnings
+            );
+        }
+
+        /// Onda's review of round 12 (A4): a widening that could not be read
+        /// back kept its identity and left its undo to the walk's guard, so
+        /// its children were still written, and a parent finalized at 0600
+        /// kept the guard from reaching it at the end. Driven through the
+        /// session: the child is never requested, and the directory has its
+        /// own mode back although its parent ends without a search bit.
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn a_widening_that_cannot_be_read_back_gets_no_children() {
+            use crate::aerorsync::tree_driver::{on_prepare, PrepareStage, FAIL_WIDEN_READBACK};
+            use std::os::unix::fs::PermissionsExt;
+            let set = |p: &std::path::Path, m: u32| {
+                std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap()
+            };
+            let content = b"under an unread widening".to_vec();
+            let dest = tempfile::tempdir().unwrap();
+            let p = dest.path().join("p");
+            let c = p.join("c");
+            std::fs::create_dir_all(&c).unwrap();
+            set(&p, 0o600);
+            let refused = std::fs::read_dir(&c).is_err();
+            set(&p, 0o755);
+            if !refused {
+                eprintln!(
+                    "SKIP: a parent without its search bit does not stop the open here (root)"
+                );
+                return;
+            }
+            set(&c, 0o555);
+            on_prepare(&c, |stage| {
+                if stage == PrepareStage::BeforeOpen {
+                    FAIL_WIDEN_READBACK.with(|f| f.set(true));
+                }
+            });
+            let mut parent = dir_entry("p");
+            parent.mode = 0o040600;
+            let mut ns = NdxState::default();
+            let mut events = vec![ReplayEvent::List(noinc_list_bytes(&[
+                parent,
+                dir_entry("p/c"),
+                file_entry("p/c/a.bin", &content),
+            ]))];
+            events.push(ReplayEvent::ItemAnswer(
+                0,
+                echo(0, DIR_ITEM_IFLAGS, &mut ns),
+            ));
+            events.push(ReplayEvent::ItemAnswer(
+                1,
+                echo(1, DIR_ITEM_IFLAGS, &mut ns),
+            ));
+            events.extend(closing_events(content.len() as i64, false, &mut ns));
+            let s = run_session_in(false, events, 3, dest).await;
+            let outcome = s.outcome.expect("the session completes");
+            let (p, c) = (s.dest.path().join("p"), s.dest.path().join("p/c"));
+            assert_eq!(row(&outcome, 1), EntryResult::Failed(EntryFailure::LocalIo));
+            assert_eq!(row(&outcome, 2), EntryResult::Failed(EntryFailure::LocalIo));
+            assert!(requests_for(&s.outbound, 2).is_empty(), "never requested");
+            let parent_mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o7777;
+            set(&p, 0o755);
+            assert_eq!(parent_mode, 0o600, "the parent's final mode");
+            assert_eq!(
+                std::fs::metadata(&c).unwrap().permissions().mode() & 0o7777,
+                0o555,
+                "its widening undone before the parent was set"
+            );
+            assert!(names_in(&c).is_empty(), "nothing written into it");
+        }
+
+        /// Onda's review of round 11 (I1/A3): the parent check covered
+        /// files and symlinks, but a child directory was still made by
+        /// path, so a parent replaced after its preparation received the
+        /// child directory, which then took its own children as the
+        /// directory its entry prepared. A child directory is made through
+        /// its verified parent too: with `d` replaced before `d/sub` is
+        /// prepared, `d/sub` and `d/sub/a.bin` fail `DirectoryReplaced`,
+        /// and neither the replacement nor the moved directory gets
+        /// anything.
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn a_child_directory_is_never_made_in_a_replaced_parent() {
+            use crate::aerorsync::tree_driver::{on_prepare, PrepareStage};
+            let content = b"two levels down".to_vec();
+            let entries = [
+                dir_entry("d"),
+                dir_entry("d/sub"),
+                file_entry("d/sub/a.bin", &content),
+            ];
+            let ndx = noinc_ndx(&entries);
+            let at_ndx = |p: &str| ndx[p.as_bytes()];
+            assert_eq!(
+                [at_ndx("d"), at_ndx("d/sub"), at_ndx("d/sub/a.bin")],
+                [0, 1, 2]
+            );
+            let dest = tempfile::tempdir().unwrap();
+            let d = dest.path().join("d");
+            let moved = dest.path().join("moved");
+            let (at, to) = (d.clone(), moved.clone());
+            on_prepare(&d, move |stage| {
+                if stage == PrepareStage::AfterWiden {
+                    std::fs::rename(&at, &to).unwrap();
+                    std::fs::create_dir(&at).unwrap();
+                }
+            });
+            let mut ns = NdxState::default();
+            let mut events = vec![ReplayEvent::List(noinc_list_bytes(&entries))];
+            events.push(ReplayEvent::ItemAnswer(
+                0,
+                echo(0, DIR_ITEM_IFLAGS, &mut ns),
+            ));
+            events.push(ReplayEvent::ItemAnswer(
+                1,
+                echo(1, DIR_ITEM_IFLAGS, &mut ns),
+            ));
+            events.extend(closing_events(content.len() as i64, false, &mut ns));
+            let s = run_session_in(false, events, 3, dest).await;
+            let outcome = s.outcome.expect("the session completes");
+            assert_eq!(
+                row(&outcome, 1),
+                EntryResult::Failed(EntryFailure::DirectoryReplaced)
+            );
+            assert_eq!(
+                row(&outcome, 2),
+                EntryResult::Failed(EntryFailure::DirectoryReplaced)
+            );
+            assert!(requests_for(&s.outbound, 2).is_empty(), "never requested");
+            assert!(names_in(&d).is_empty(), "the replacement gets nothing");
+            assert!(names_in(&moved).is_empty(), "nor does the moved directory");
+        }
+
+        /// CodeRabbit on #1648 (review 6427317053, inline 4990678989): a
+        /// child was published by path, so a directory put at its parent's
+        /// path while the sender answered received it over a file of its
+        /// own. The parent is checked again right before the publish: the
+        /// replacement and its file are left as they are, the prepared
+        /// directory (moved) keeps no temporary, and with the parent
+        /// unchanged the child lands as before.
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn a_parent_replaced_while_its_child_is_answered_gets_nothing() {
+            for replace in [false, true] {
+                let content = b"child of the prepared directory".to_vec();
+                let dest = tempfile::tempdir().unwrap();
+                let d = dest.path().join("d");
+                let moved = dest.path().join("moved");
+                let mut ns = NdxState::default();
+                let mut events = vec![ReplayEvent::List(noinc_list_bytes(&[
+                    dir_entry("d"),
+                    file_entry("d/a.bin", &content),
+                ]))];
+                events.push(ReplayEvent::ItemAnswer(
+                    0,
+                    echo(0, DIR_ITEM_IFLAGS, &mut ns),
+                ));
+                if replace {
+                    let (at, to) = (d.clone(), moved.clone());
+                    events.push(ReplayEvent::Act(
+                        1,
+                        LocalAct(Box::new(move || {
+                            std::fs::rename(&at, &to).unwrap();
+                            std::fs::create_dir(&at).unwrap();
+                            std::fs::write(at.join("a.bin"), b"pre-existing").unwrap();
+                        })),
+                    ));
+                }
+                events.push(ReplayEvent::ItemAnswer(
+                    1,
+                    file_answer(1, &content, &mut ns),
+                ));
+                events.extend(closing_events(content.len() as i64, false, &mut ns));
+                let s = run_session_in(false, events, 3, dest).await;
+                let outcome = s.outcome.expect("the session completes");
+                if replace {
+                    assert_eq!(
+                        row(&outcome, 1),
+                        EntryResult::Failed(EntryFailure::DirectoryReplaced)
+                    );
+                    assert_eq!(std::fs::read(d.join("a.bin")).unwrap(), b"pre-existing");
+                    assert_eq!(names_in(&d), ["a.bin"]);
+                    assert!(names_in(&moved).is_empty(), "no temporary left");
+                } else {
+                    assert_eq!(row(&outcome, 0), EntryResult::Committed);
+                    assert_eq!(row(&outcome, 1), EntryResult::Committed);
+                    assert_eq!(std::fs::read(d.join("a.bin")).unwrap(), content);
+                    assert_eq!(names_in(&d), ["a.bin"]);
+                }
+            }
+        }
+
+        /// CodeRabbit on #1648 (review 6427317053, inline 4990678989 and the
+        /// basis architecture finding): a directory put at the parent's
+        /// path after the parent entry was prepared had its file signed as
+        /// the basis, its blocks described to the peer. The child of a
+        /// replaced parent fails before it is requested: nothing of the
+        /// replacement is read or changed.
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn a_child_of_a_replaced_parent_is_never_requested() {
+            use crate::aerorsync::tree_driver::{on_prepare, PrepareStage};
+            let content = b"child of the prepared directory".to_vec();
+            let dest = tempfile::tempdir().unwrap();
+            let d = dest.path().join("d");
+            let (at, to) = (d.clone(), dest.path().join("moved"));
+            on_prepare(&d, move |stage| {
+                if stage == PrepareStage::AfterWiden {
+                    std::fs::rename(&at, &to).unwrap();
+                    std::fs::create_dir(&at).unwrap();
+                    std::fs::write(at.join("a.bin"), b"foreign basis").unwrap();
+                }
+            });
+            let mut ns = NdxState::default();
+            let mut events = vec![ReplayEvent::List(noinc_list_bytes(&[
+                dir_entry("d"),
+                file_entry("d/a.bin", &content),
+            ]))];
+            events.push(ReplayEvent::ItemAnswer(
+                0,
+                echo(0, DIR_ITEM_IFLAGS, &mut ns),
+            ));
+            events.extend(closing_events(content.len() as i64, false, &mut ns));
+            let s = run_session_in(false, events, 3, dest).await;
+            let outcome = s.outcome.expect("the session completes");
+            assert_eq!(
+                row(&outcome, 1),
+                EntryResult::Failed(EntryFailure::DirectoryReplaced)
+            );
+            assert!(requests_for(&s.outbound, 1).is_empty(), "never requested");
+            assert_eq!(std::fs::read(d.join("a.bin")).unwrap(), b"foreign basis");
+            assert_eq!(names_in(&d), ["a.bin"]);
+        }
+
+        /// Independent review of B3a: the copy tokens were range-checked
+        /// against the block count the sender echoed, not the one the
+        /// request signed. The sender echoes the head it was sent
+        /// (`sender.c` `write_sum_head`): an echo naming other blocks
+        /// stops the session.
+        #[tokio::test]
+        async fn a_sum_head_echo_with_other_blocks_stops_the_session() {
+            let basis = b"BASIS-CONTENT-0123456789".to_vec();
+            let content = b"new content".to_vec();
+            let dest = tempfile::tempdir().unwrap();
+            std::fs::write(dest.path().join("a.bin"), &basis).unwrap();
+            let mut ns = NdxState::default();
+            let mut events = vec![ReplayEvent::List(noinc_list_bytes(&[file_entry(
+                "a.bin", &content,
+            )]))];
+            // echo of a head with no blocks, while the request signed some
+            events.push(ReplayEvent::ItemAnswer(
+                0,
+                file_answer_over(0, 0, &content, &mut ns),
+            ));
+            events.extend(closing_events(content.len() as i64, false, &mut ns));
+            let s = run_session_in(false, events, 3, dest).await;
+            let err = s.outcome.expect_err("the session must stop");
+            assert!(
+                err.to_string().contains("sum_head echo has 0 blocks"),
+                "{err}"
+            );
+            assert_eq!(std::fs::read(s.dest.path().join("a.bin")).unwrap(), basis);
+        }
+
+        /// Independent review of B3a: on Windows the trailing-dot rule
+        /// refused `.` itself, so a list sent from `src/` failed its root
+        /// and every child. The root entry commits on every platform.
+        #[tokio::test]
+        async fn a_dot_root_entry_commits() {
+            let content = b"under the root".to_vec();
+            let mut ns = NdxState::default();
+            let mut events = vec![ReplayEvent::List(noinc_list_bytes(&[
+                dir_entry("."),
+                file_entry("a.bin", &content),
+            ]))];
+            events.push(ReplayEvent::ItemAnswer(
+                0,
+                echo(0, DIR_ITEM_IFLAGS, &mut ns),
+            ));
+            events.push(ReplayEvent::ItemAnswer(
+                1,
+                file_answer(1, &content, &mut ns),
+            ));
+            events.extend(closing_events(content.len() as i64, false, &mut ns));
+            let s = run_session(false, events, 3).await;
+            let outcome = s.outcome.expect("the session completes");
+            assert_eq!(row(&outcome, 0), EntryResult::Committed);
+            assert_eq!(row(&outcome, 1), EntryResult::Committed);
+            assert_eq!(std::fs::read(s.dest.path().join("a.bin")).unwrap(), content);
+        }
+
+        /// Independent review of B3a: `.` maps to the download root, and a
+        /// root that is the user's symlink to a directory was replaced by
+        /// an empty directory (the symlink rule for entries inside the
+        /// tree). The root is followed, as rsync's chdir does: the link
+        /// stays and the files land where it points.
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn a_download_root_that_is_a_symlink_is_followed() {
+            let content = b"into the linked root".to_vec();
+            let outer = tempfile::tempdir().unwrap();
+            let real = outer.path().join("real");
+            let link = outer.path().join("link");
+            std::fs::create_dir(&real).unwrap();
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            let mut ns = NdxState::default();
+            let mut events = vec![ReplayEvent::List(noinc_list_bytes(&[
+                dir_entry("."),
+                file_entry("a.bin", &content),
+            ]))];
+            events.push(ReplayEvent::ItemAnswer(
+                0,
+                echo(0, DIR_ITEM_IFLAGS, &mut ns),
+            ));
+            events.push(ReplayEvent::ItemAnswer(
+                1,
+                file_answer(1, &content, &mut ns),
+            ));
+            events.extend(closing_events(content.len() as i64, false, &mut ns));
+            let s = run_session_at(false, events, 3, outer, &link, "none").await;
+            let outcome = s.outcome.expect("the session completes");
+            assert_eq!(row(&outcome, 0), EntryResult::Committed);
+            assert_eq!(row(&outcome, 1), EntryResult::Committed);
+            assert!(std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink());
+            assert_eq!(std::fs::read(real.join("a.bin")).unwrap(), content);
+        }
+
+        /// Independent review of B3a: copies were held as ops and rebuilt
+        /// in memory before the size check, so tokens naming a block over
+        /// and over grew the receiver far past the announced size. The
+        /// output now goes to disk as it is decoded and past the announced
+        /// size is only counted: the entry fails alone, its old file stays,
+        /// and the next file lands. CodeRabbit on #1648 (review
+        /// 6422015136): a copy that takes the file past its announced size
+        /// is not read or hashed either, so 50 copy tokens of a 100-byte
+        /// block read the basis only while the file still fits: never for
+        /// 5 announced bytes, once for 150, twice for 200 (the second copy
+        /// ends exactly at the announced size).
+        #[tokio::test]
+        async fn copies_past_the_announced_size_fail_only_their_entry() {
+            use crate::aerorsync::tree_driver::take_tree_basis_reads;
+            let basis = vec![b'B'; 100];
+            for (announced_len, expected_reads) in [(5usize, 0u64), (150, 1), (200, 2)] {
+                let announced = vec![b'a'; announced_len];
+                let other = b"the next file".to_vec();
+                let dest = tempfile::tempdir().unwrap();
+                std::fs::write(dest.path().join("a.bin"), &basis).unwrap();
+                let mut ns = NdxState::default();
+                let mut events = vec![ReplayEvent::List(noinc_list_bytes(&[
+                    file_entry("a.bin", &announced),
+                    file_entry("b.bin", &other),
+                ]))];
+                let mut answer = echo(0, TRANSFER_IFLAGS, &mut ns);
+                answer.extend_from_slice(&signed_head(basis.len()));
+                for _ in 0..50 {
+                    answer.extend_from_slice(&(-1i32).to_le_bytes());
+                }
+                answer.extend_from_slice(&0i32.to_le_bytes());
+                answer.extend_from_slice(&xxh128_wire_bytes(xxh3_128(&announced)));
+                events.push(ReplayEvent::ItemAnswer(0, answer));
+                events.push(ReplayEvent::ItemAnswer(1, file_answer(1, &other, &mut ns)));
+                events.extend(closing_events(
+                    (announced.len() + other.len()) as i64,
+                    false,
+                    &mut ns,
+                ));
+                take_tree_basis_reads();
+                let s = run_session_in(false, events, 3, dest).await;
+                let reads = take_tree_basis_reads();
+                let outcome = s.outcome.expect("the session goes on past the entry");
+                assert_eq!(
+                    row(&outcome, 0),
+                    EntryResult::Failed(EntryFailure::SizeMismatch {
+                        announced: announced.len() as i64,
+                        received: 50 * basis.len() as u64,
+                    }),
+                    "announced {announced_len}"
+                );
+                assert_eq!(
+                    reads, expected_reads,
+                    "basis blocks read for {announced_len} announced bytes: a copy past the \
+                     announced size must be counted, never read"
+                );
+                assert_eq!(row(&outcome, 1), EntryResult::Committed);
+                assert_eq!(std::fs::read(s.dest.path().join("a.bin")).unwrap(), basis);
+                assert_eq!(std::fs::read(s.dest.path().join("b.bin")).unwrap(), other);
+            }
+        }
+
+        /// Independent review of B3a: no tree test used deflate, so the
+        /// deflate grammar and decoder were never exercised on the tree
+        /// path. A `zlibx` session downloads a file whose whole content is
+        /// one deflated run.
+        #[tokio::test]
+        async fn a_deflated_file_lands_whole() {
+            use crate::aerorsync::real_wire::{
+                compress_deflate_literal_stream, encode_delta_op, DeltaOp, DeltaStreamState,
+            };
+            let content = b"a deflated literal run that ends with the file".repeat(8);
+            let mut ns = NdxState::default();
+            let mut events = vec![ReplayEvent::List(noinc_list_bytes(&[file_entry(
+                "z.bin", &content,
+            )]))];
+            let mut answer = echo(0, TRANSFER_IFLAGS, &mut ns);
+            answer.extend_from_slice(&signed_head(0));
+            let mut state = DeltaStreamState::new();
+            for payload in compress_deflate_literal_stream(&[&content]).unwrap() {
+                answer.extend_from_slice(&encode_delta_op(
+                    &DeltaOp::Literal {
+                        compressed_payload: payload,
+                    },
+                    &mut state,
+                ));
+            }
+            answer.push(0x00);
+            answer.extend_from_slice(&xxh128_wire_bytes(xxh3_128(&content)));
+            events.push(ReplayEvent::ItemAnswer(0, answer));
+            events.extend(closing_events(content.len() as i64, false, &mut ns));
+            let dest = tempfile::tempdir().unwrap();
+            let root = dest.path().to_path_buf();
+            let s = run_session_at(false, events, 3, dest, &root, "zlibx").await;
+            let outcome = s.outcome.expect("the session completes");
+            assert_eq!(row(&outcome, 0), EntryResult::Committed);
+            assert_eq!(std::fs::read(s.dest.path().join("z.bin")).unwrap(), content);
+        }
+
         /// CodeRabbit CLI on #1648: a directory entry over a regular file of
         /// the same name took AlreadyExists for success, set the
         /// directory's mode and date on the file and reported Committed.
@@ -4501,64 +7182,277 @@ mod b3_2_reactive {
             }
         }
 
-        /// CodeRabbit CLI on #1648: the delta was applied to the local file
-        /// as it was when the sender answered, read again, at a block size
-        /// computed again. A file replaced while the request was out (here
-        /// emptied) made the sender's copy tokens point past it and the
-        /// error closed the whole session after other files were published.
-        /// The delta now applies to the basis the request was signed from,
-        /// and the other file of the session lands as well.
-        #[tokio::test]
-        async fn a_basis_changed_while_the_request_is_out_fails_nothing_else() {
+        /// The local basis of `b.bin` in the basis tests, and the file the
+        /// sender holds: the basis plus a tail.
+        const BASIS_B: &[u8] = b"BASIS-CONTENT-0123456789";
+        const TAIL_B: &[u8] = b"+tail";
+
+        fn content_b() -> Vec<u8> {
+            [BASIS_B, TAIL_B].concat()
+        }
+
+        /// The sender's answer for `b.bin` (ndx 1) over a basis whose
+        /// sum_head is `head`: block 0 matched (token -1), the tail as a
+        /// literal, the end token, then `trailer` as the whole-file sum.
+        fn copy_answer(head: Vec<u8>, trailer: &[u8], ns: &mut NdxState) -> Vec<u8> {
+            let mut out = echo(1, TRANSFER_IFLAGS, ns);
+            out.extend_from_slice(&head);
+            out.extend_from_slice(&(-1i32).to_le_bytes());
+            out.extend_from_slice(&(TAIL_B.len() as i32).to_le_bytes());
+            out.extend_from_slice(TAIL_B);
+            out.extend_from_slice(&0i32.to_le_bytes());
+            out.extend_from_slice(trailer);
+            out
+        }
+
+        /// The sender's answer for `b.bin` (ndx 1) sending the whole file as
+        /// a literal over a basis whose sum_head is `head`.
+        fn literal_answer(head: Vec<u8>, ns: &mut NdxState) -> Vec<u8> {
+            let content = content_b();
+            let mut out = echo(1, TRANSFER_IFLAGS, ns);
+            out.extend_from_slice(&head);
+            out.extend_from_slice(&(content.len() as i32).to_le_bytes());
+            out.extend_from_slice(&content);
+            out.extend_from_slice(&0i32.to_le_bytes());
+            out.extend_from_slice(&xxh128_wire_bytes(xxh3_128(&content)));
+            out
+        }
+
+        fn good_trailer() -> Vec<u8> {
+            xxh128_wire_bytes(xxh3_128(&content_b())).to_vec()
+        }
+
+        fn bad_trailer() -> Vec<u8> {
+            xxh128_wire_bytes(xxh3_128(b"not the file")).to_vec()
+        }
+
+        /// A session where `a.bin` is new and `b.bin` is rebuilt over its
+        /// local basis [`BASIS_B`]; `events_b` gives the events for b (after
+        /// a's answer, before the closing). Returns the session and b's path.
+        async fn basis_session(
+            events_b: impl FnOnce(&std::path::Path, &mut NdxState) -> Vec<ReplayEvent>,
+        ) -> (Session, std::path::PathBuf) {
             let content_a = b"first file of the session".to_vec();
-            let basis = b"BASIS-CONTENT-0123456789".to_vec();
-            let tail = b"+tail".to_vec();
-            let mut content_b = basis.clone();
-            content_b.extend_from_slice(&tail);
             let dest = tempfile::tempdir().unwrap();
             let local_b = dest.path().join("b.bin");
-            std::fs::write(&local_b, &basis).unwrap();
+            std::fs::write(&local_b, BASIS_B).unwrap();
             let mut ns = NdxState::default();
             let mut events = vec![ReplayEvent::List(noinc_list_bytes(&[
                 file_entry("a.bin", &content_a),
-                file_entry("b.bin", &content_b),
+                file_entry("b.bin", &content_b()),
             ]))];
             events.push(ReplayEvent::ItemAnswer(
                 0,
                 file_answer(0, &content_a, &mut ns),
             ));
-            let emptied = local_b.clone();
-            events.push(ReplayEvent::Act(
-                1,
-                LocalAct(Box::new(move || std::fs::write(&emptied, b"").unwrap())),
-            ));
-            // The answer for b: echo, the echo of the sum_head signed from
-            // the basis, then raw tokens: a match of block 0 (token -1), the
-            // tail as a literal, the end token, and the whole-file trailer.
-            let mut answer_b = echo(1, TRANSFER_IFLAGS, &mut ns);
-            answer_b.extend_from_slice(&signed_head(basis.len()));
-            answer_b.extend_from_slice(&(-1i32).to_le_bytes());
-            answer_b.extend_from_slice(&(tail.len() as i32).to_le_bytes());
-            answer_b.extend_from_slice(&tail);
-            answer_b.extend_from_slice(&0i32.to_le_bytes());
-            answer_b.extend_from_slice(&xxh128_wire_bytes(xxh3_128(&content_b)));
-            events.push(ReplayEvent::ItemAnswer(1, answer_b));
+            events.extend(events_b(&local_b, &mut ns));
             events.extend(closing_events(
-                (content_a.len() + content_b.len()) as i64,
+                (content_a.len() + content_b().len()) as i64,
                 false,
                 &mut ns,
             ));
             let s = run_session_in(false, events, 3, dest).await;
-            let outcome = s
-                .outcome
-                .expect("one changed basis does not end the session");
-            assert_eq!(row(&outcome, 0), EntryResult::Committed);
-            assert_eq!(row(&outcome, 1), EntryResult::Committed);
             assert_eq!(
                 std::fs::read(s.dest.path().join("a.bin")).unwrap(),
-                content_a
+                content_a,
+                "the other file of the session lands"
             );
-            assert_eq!(std::fs::read(&local_b).unwrap(), content_b);
+            (s, local_b)
+        }
+
+        fn names_in(dir: &std::path::Path) -> Vec<std::ffi::OsString> {
+            let mut names: Vec<_> = std::fs::read_dir(dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect();
+            names.sort();
+            names
+        }
+
+        fn s2lengths(s: &Session, ndx: i32) -> Vec<Option<i32>> {
+            requests_for(&s.outbound, ndx)
+                .iter()
+                .map(|r| r.s2length)
+                .collect()
+        }
+
+        /// CodeRabbit CLI on #1648: the delta was applied to the local file
+        /// as it was when the sender answered, read again, at a block size
+        /// computed again. A file replaced while the request was out (here
+        /// by an empty one) made the sender's copy tokens point past it and
+        /// the error closed the whole session after other files were
+        /// published. The delta now applies to the basis the request was
+        /// signed from, held open, and both files land without a redo. Unix
+        /// only: Windows may refuse to replace a file that another handle
+        /// holds open, which is the replacement failing, not the download.
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn a_basis_replaced_while_the_request_is_out_fails_nothing_else() {
+            let (s, local_b) = basis_session(|path, ns| {
+                let path = path.to_path_buf();
+                vec![
+                    ReplayEvent::Act(
+                        1,
+                        LocalAct(Box::new(move || {
+                            let other = path.with_file_name("replacement");
+                            std::fs::write(&other, b"").unwrap();
+                            std::fs::rename(&other, &path).unwrap();
+                        })),
+                    ),
+                    ReplayEvent::ItemAnswer(
+                        1,
+                        copy_answer(signed_head(BASIS_B.len()), &good_trailer(), ns),
+                    ),
+                ]
+            })
+            .await;
+            let outcome = s
+                .outcome
+                .as_ref()
+                .expect("one replaced basis does not end the session");
+            assert_eq!(row(outcome, 0), EntryResult::Committed);
+            assert_eq!(row(outcome, 1), EntryResult::Committed);
+            assert_eq!(std::fs::read(&local_b).unwrap(), content_b());
+            assert_eq!(names_in(s.dest.path()), ["a.bin", "b.bin"]);
+            assert_eq!(s2lengths(&s, 1).len(), 1, "no redo");
+        }
+
+        /// Independent review of B3a: a basis changed in place while the
+        /// request is out (emptied, or rewritten at the same length) gives
+        /// back blocks that were not signed. The entry is requested again at
+        /// once, signed from the file as it now is with full-length sums, as
+        /// rsync's redo does, and lands; nothing else is left beside it.
+        #[tokio::test]
+        async fn a_basis_changed_in_place_is_redone() {
+            for rewrite in [b"".to_vec(), b"basis-content-0123456789".to_vec()] {
+                let redo_head = if rewrite.is_empty() {
+                    signed_head(0)
+                } else {
+                    signed_head_with(rewrite.len(), 16)
+                };
+                let redo_s2 = if rewrite.is_empty() { 0 } else { 16 };
+                let (s, local_b) = basis_session(move |path, ns| {
+                    let path = path.to_path_buf();
+                    vec![
+                        ReplayEvent::Act(
+                            1,
+                            LocalAct(Box::new(move || std::fs::write(&path, &rewrite).unwrap())),
+                        ),
+                        ReplayEvent::ItemAnswer(
+                            1,
+                            copy_answer(signed_head(BASIS_B.len()), &good_trailer(), ns),
+                        ),
+                        ReplayEvent::RedoAnswer(1, literal_answer(redo_head, ns)),
+                    ]
+                })
+                .await;
+                let outcome = s
+                    .outcome
+                    .as_ref()
+                    .expect("one changed basis does not end the session");
+                assert_eq!(row(outcome, 0), EntryResult::Committed);
+                assert_eq!(row(outcome, 1), EntryResult::Committed);
+                assert_eq!(std::fs::read(&local_b).unwrap(), content_b());
+                assert_eq!(names_in(s.dest.path()), ["a.bin", "b.bin"]);
+                assert_eq!(s2lengths(&s, 1), [Some(2), Some(redo_s2)]);
+            }
+        }
+
+        /// Independent review of B3a: a basis changed in place again while
+        /// its redo is out fails that entry alone (`BasisChanged`), once:
+        /// the local file stays as it was left and the walk goes on.
+        #[tokio::test]
+        async fn a_basis_changed_again_during_its_redo_fails_only_its_entry() {
+            let first = b"basis-content-0123456789".to_vec();
+            let second = b"BASIS-content-0123456789".to_vec();
+            let left = second.clone();
+            let (s, local_b) = basis_session(move |path, ns| {
+                let (p1, p2) = (path.to_path_buf(), path.to_path_buf());
+                vec![
+                    ReplayEvent::Act(
+                        1,
+                        LocalAct(Box::new(move || std::fs::write(&p1, &first).unwrap())),
+                    ),
+                    ReplayEvent::ItemAnswer(
+                        1,
+                        copy_answer(signed_head(BASIS_B.len()), &good_trailer(), ns),
+                    ),
+                    ReplayEvent::RedoAct(
+                        1,
+                        LocalAct(Box::new(move || std::fs::write(&p2, &second).unwrap())),
+                    ),
+                    ReplayEvent::RedoAnswer(
+                        1,
+                        copy_answer(signed_head_with(BASIS_B.len(), 16), &good_trailer(), ns),
+                    ),
+                ]
+            })
+            .await;
+            let outcome = s
+                .outcome
+                .as_ref()
+                .expect("one changed basis does not end the session");
+            assert_eq!(row(outcome, 0), EntryResult::Committed);
+            assert_eq!(
+                row(outcome, 1),
+                EntryResult::Failed(EntryFailure::BasisChanged)
+            );
+            assert_eq!(std::fs::read(&local_b).unwrap(), left);
+            assert_eq!(names_in(s.dest.path()), ["a.bin", "b.bin"]);
+            assert_eq!(s2lengths(&s, 1), [Some(2), Some(16)], "one redo only");
+        }
+
+        /// Independent review of B3a: a file that fails its whole-file
+        /// checksum (a false block match on short sums, as rsync expects)
+        /// is redone with full-length sums over the same basis and lands.
+        #[tokio::test]
+        async fn a_checksum_failure_is_redone_with_full_sums() {
+            let (s, local_b) = basis_session(|_, ns| {
+                vec![
+                    ReplayEvent::ItemAnswer(
+                        1,
+                        copy_answer(signed_head(BASIS_B.len()), &bad_trailer(), ns),
+                    ),
+                    ReplayEvent::RedoAnswer(
+                        1,
+                        copy_answer(signed_head_with(BASIS_B.len(), 16), &good_trailer(), ns),
+                    ),
+                ]
+            })
+            .await;
+            let outcome = s.outcome.as_ref().expect("the session completes");
+            assert_eq!(row(outcome, 1), EntryResult::Committed);
+            assert_eq!(std::fs::read(&local_b).unwrap(), content_b());
+            assert_eq!(names_in(s.dest.path()), ["a.bin", "b.bin"]);
+            assert_eq!(s2lengths(&s, 1), [Some(2), Some(16)]);
+        }
+
+        /// Independent review of B3a: a second checksum failure, on the
+        /// redo, is final: that entry fails, its basis stays, the walk goes
+        /// on.
+        #[tokio::test]
+        async fn a_checksum_failure_on_the_redo_is_final() {
+            let (s, local_b) = basis_session(|_, ns| {
+                vec![
+                    ReplayEvent::ItemAnswer(
+                        1,
+                        copy_answer(signed_head(BASIS_B.len()), &bad_trailer(), ns),
+                    ),
+                    ReplayEvent::RedoAnswer(
+                        1,
+                        copy_answer(signed_head_with(BASIS_B.len(), 16), &bad_trailer(), ns),
+                    ),
+                ]
+            })
+            .await;
+            let outcome = s.outcome.as_ref().expect("the session completes");
+            assert_eq!(
+                row(outcome, 1),
+                EntryResult::Failed(EntryFailure::WholeFileChecksumMismatch)
+            );
+            assert_eq!(std::fs::read(&local_b).unwrap(), BASIS_B);
+            assert_eq!(names_in(s.dest.path()), ["a.bin", "b.bin"]);
+            assert_eq!(s2lengths(&s, 1), [Some(2), Some(16)], "one redo only");
         }
 
         #[tokio::test]
@@ -4842,4 +7736,187 @@ mod b3_2_reactive {
             );
         }
     }
+}
+
+/// CodeRabbit on a5a42577e: with `require_utf8_names` (the product's
+/// options) a path or a symlink target that is not UTF-8 is refused as
+/// soon as the field is complete, before the rest of the entry arrives.
+/// The same bytes with the option off are only an incomplete entry, and a
+/// valid name cut at the same place waits for the rest, then decodes.
+#[test]
+fn b1_a_required_utf8_name_is_refused_at_the_field() {
+    let mut lax = options(false, false);
+    lax.preserve_xattrs = true;
+    let mut strict = lax;
+    strict.require_utf8_names = true;
+    let regular = |path: &[u8]| FileListEntry {
+        path: path.to_vec(),
+        xattrs: Some(XattrWireEntry::Literal(Vec::new())),
+        ..regular_entry(FILE_MODE, MTIME, XMIT_EXTENDED_FLAGS)
+    };
+    let symlink = |target: &[u8]| FileListEntry {
+        path: b"link".to_vec(),
+        mode: 0o120_777,
+        symlink_target: Some(target.to_vec()),
+        xattrs: Some(XattrWireEntry::Literal(Vec::new())),
+        ..regular_entry(FILE_MODE, MTIME, XMIT_EXTENDED_FLAGS)
+    };
+    let cases = [
+        ("path", regular(b"caf\xe9"), regular(b"cafe")),
+        ("symlink target", symlink(b"t\xff"), symlink(b"tg")),
+    ];
+    for (field, bad, good) in cases {
+        for (entry, is_bad) in [(bad, true), (good, false)] {
+            let name = entry
+                .symlink_target
+                .clone()
+                .unwrap_or_else(|| entry.path.clone());
+            let bytes = encode_file_list_entry(&entry, &lax, &mut FileListCodecState::new());
+            let cut = bytes
+                .windows(name.len())
+                .rposition(|w| w == name.as_slice())
+                .expect("the name is on the wire")
+                + name.len();
+            assert!(cut < bytes.len(), "{field}: a field follows the name");
+            let head = &bytes[..cut];
+            let required = decode_file_list_entry(head, &strict, &mut FileListCodecState::new());
+            if is_bad {
+                assert!(
+                    matches!(required, Err(RealWireError::NonUtf8Name { .. })),
+                    "{field}: {required:?}"
+                );
+                let bytes_only = decode_file_list_entry(head, &lax, &mut FileListCodecState::new());
+                assert!(
+                    matches!(&bytes_only, Err(e) if is_incomplete_entry(e)),
+                    "{field} without the option: {bytes_only:?}"
+                );
+            } else {
+                assert!(
+                    matches!(&required, Err(e) if is_incomplete_entry(e)),
+                    "{field}: {required:?}"
+                );
+                let (outcome, consumed) =
+                    decode_file_list_entry(&bytes, &strict, &mut FileListCodecState::new())
+                        .expect("a valid name decodes");
+                assert_eq!(consumed, bytes.len(), "{field}");
+                match outcome {
+                    FileListDecodeOutcome::Entry(e) => {
+                        assert_eq!(e.symlink_target.unwrap_or(e.path), name, "{field}")
+                    }
+                    other => panic!("{field}: {other:?}"),
+                }
+            }
+        }
+    }
+}
+
+/// CodeRabbit on a5a42577e and 8d80d4001: rsync's receiver exits on the
+/// classic extended marker (`XMIT_EXTENDED_FLAGS | XMIT_IO_ERROR_ENDLIST`)
+/// unless the session has a safe file list, which it sets from
+/// CF_SAFE_FLIST or from protocol 31 on (`use_safe_inc_flist` in
+/// `compat.c`). CodeRabbit on #1646 (7f65fda77): with varint flags the
+/// receiver reads the error after the zero flags in any session
+/// (`flist.c::recv_file_list`), so only the classic marker needs it. The
+/// encoder refuses the error only with classic flags at protocol 30 without
+/// the bit; every other case round-trips. A list without an error ends the
+/// same way in every case.
+#[test]
+fn b1_an_io_error_end_marker_needs_a_safe_file_list() {
+    for protocol in [30, 31] {
+        for varint in [true, false] {
+            for bit in [true, false] {
+                let mut opts = options(false, false);
+                opts.protocol = protocol;
+                opts.xfer_flags_as_varint = varint;
+                opts.safe_file_list = bit;
+                let case = format!("protocol {protocol}, varint {varint}, CF_SAFE_FLIST {bit}");
+                assert_eq!(
+                    encode_file_list_terminator_with_io_error(&opts, 0),
+                    Ok(encode_file_list_terminator(&opts)),
+                    "{case}"
+                );
+                let with_error = encode_file_list_terminator_with_io_error(&opts, 23);
+                if varint || bit || protocol >= 31 {
+                    let marker = with_error
+                        .unwrap_or_else(|e| panic!("{case}: a safe list carries the error: {e}"));
+                    let decoded =
+                        decode_file_list_entry(&marker, &opts, &mut FileListCodecState::new());
+                    assert_eq!(
+                        decoded,
+                        Ok((
+                            FileListDecodeOutcome::EndOfList { io_error: 23 },
+                            marker.len()
+                        )),
+                        "{case}"
+                    );
+                } else {
+                    assert_eq!(
+                        with_error,
+                        Err(RealWireError::FileListIoErrorUnsupported { io_error: 23 }),
+                        "{case}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// CodeRabbit on 8d80d4001: `read_varint` reads `80 00` as zero just as it
+/// reads `00`, so with varint flags `80 00 00` ends a list. The check that
+/// refuses an entry which cannot fit the ceiling must see every prefix of
+/// such a marker as a possible end, or the same bytes end the list when fed
+/// whole and are refused when `80` arrives alone. Each zero width ends the
+/// list fed whole and fed in every chunk size under a one-byte ceiling,
+/// the canonical `00 00` included; a first byte with a value bit set is
+/// not a marker and is still refused at once.
+#[test]
+fn b1_an_end_marker_ends_the_list_whole_or_split() {
+    let opts = options(false, false);
+    assert!(opts.xfer_flags_as_varint);
+    let markers: [&[u8]; 5] = [
+        &[0x00, 0x00],
+        &[0x80, 0x00, 0x00],
+        &[0xC0, 0x00, 0x00, 0x00],
+        &[0xE0, 0x00, 0x00, 0x00, 0x00],
+        &[0xF7, 0x00, 0x00, 0x00, 0x00, 0x00],
+    ];
+    for marker in markers {
+        assert_eq!(
+            decode_file_list_entry(marker, &opts, &mut FileListCodecState::new()),
+            Ok((
+                FileListDecodeOutcome::EndOfList { io_error: 0 },
+                marker.len()
+            )),
+            "marker {marker:02x?} whole"
+        );
+        for chunk in 1..=marker.len() {
+            let mut decoder = FileListStreamDecoder::new(opts, FileListCodecState::new(), 1)
+                .with_max_entry_bytes(1);
+            let mut end = None;
+            for piece in marker.chunks(chunk) {
+                decoder.feed(piece);
+                let outcome = decoder
+                    .next_outcome()
+                    .unwrap_or_else(|e| panic!("marker {marker:02x?}, chunk {chunk}: {e}"));
+                if outcome.is_some() {
+                    end = outcome;
+                }
+            }
+            assert_eq!(
+                end,
+                Some(FileListDecodeOutcome::EndOfList { io_error: 0 }),
+                "marker {marker:02x?}, chunk {chunk}"
+            );
+        }
+    }
+    let mut decoder =
+        FileListStreamDecoder::new(opts, FileListCodecState::new(), 1).with_max_entry_bytes(1);
+    decoder.feed(&[0x81]);
+    assert_eq!(
+        decoder.next_outcome(),
+        Err(RealWireError::FileListEntryTooLarge {
+            limit: 1,
+            buffered: 1
+        })
+    );
 }

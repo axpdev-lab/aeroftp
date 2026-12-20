@@ -111,6 +111,29 @@ export function isEscapeClaimed(): boolean {
   return escapeStack.length > 0;
 }
 
+/** Puts `token` on top of the stack of open modals that answer Escape (the
+ *  guarded modals here, the dialogs of useEscapeClose); returns its removal. */
+export function joinEscapeStack(token: symbol): () => void {
+  escapeStack.push(token);
+  return () => {
+    const index = escapeStack.indexOf(token);
+    if (index !== -1) escapeStack.splice(index, 1);
+  };
+}
+
+/** The modal on top of the Escape stack, if any. */
+export function topOfEscapeStack(): symbol | undefined {
+  return escapeStack[escapeStack.length - 1];
+}
+
+/** Calls `visit` with each open Escape-modal token, topmost first, until it
+ *  returns true. */
+export function walkEscapeStackTopDown(visit: (token: symbol) => boolean): void {
+  for (let i = escapeStack.length - 1; i >= 0; i -= 1) {
+    if (visit(escapeStack[i])) return;
+  }
+}
+
 export function useGuardedClose({ guard, onClose, onAbort, backdrop = 'idle', escape = false, escapeSuspended = false }: UseGuardedCloseOptions): GuardedClose {
   const [confirmKind, setConfirmKind] = useState<GuardKind | null>(null);
   const tokenRef = useRef<symbol | null>(null);

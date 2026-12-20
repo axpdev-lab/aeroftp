@@ -369,7 +369,8 @@
             "fieldExpectsEmail": "To pole oczekuje adresu e-mail Twojego konta",
             "fieldNotEmail": "Wpisz tutaj nazwę użytkownika, nie adres e-mail",
             "fieldAwsAccessKeyId": "AWS access key ID zaczyna się od AKIA lub ASIA i ma 20 znaków",
-            "fieldR2AccountId": "ID konta Cloudflare ma 32 znaki szesnastkowe"
+            "fieldR2AccountId": "ID konta Cloudflare ma 32 znaki szesnastkowe",
+            "launchFolderUnavailable": "Nie udało się otworzyć folderu linku {folder}, więc zamiast niego wyświetlany jest {shown}."
         },
         "connectUrl": {
             "title": "Połącz z URL",
@@ -6763,6 +6764,16 @@
             "signInNeedsProfileTitle": "{provider} wymaga zapisanego logowania",
             "signInNeedsProfile": "{provider} loguje się przez własną autoryzację w przeglądarce, której link nie może przenieść. Dodaj i autoryzuj konto w Moje serwery, a następnie otwórz {scheme}://<nazwa profilu>/folder/.",
             "signInNameTheProfile": "Zapisano kilka kont {provider}. Podaj, które otworzyć: {scheme}://<nazwa profilu>/folder/."
+        },
+        "urlHandlers": {
+            "title": "Linki protokołu",
+            "confirm": "Inna aplikacja chce otworzyć ten link",
+            "insecure": "To połączenie może być nieszyfrowane",
+            "enabled": "Akceptuj linki",
+            "saved": "Użyj zapisanych danych logowania",
+            "makeDefault": "Ustaw jako domyślną",
+            "enableFirst": "Najpierw włącz „Akceptuj linki”, aby ustawić AeroFTP jako domyślną aplikację",
+            "regionConflict": "Host znajduje się w regionie {hostRegion}, ale link żąda regionu {region}"
         }
     }
 }

@@ -184,6 +184,7 @@ fn error_with_note(error: ProviderError, note: &str) -> ProviderError {
             ProviderError::PermissionDenied(format!("{m}; {note}"))
         }
         ProviderError::FileTooLarge(m) => ProviderError::FileTooLarge(format!("{m}; {note}")),
+        ProviderError::QuotaExceeded(m) => ProviderError::QuotaExceeded(format!("{m}; {note}")),
         ProviderError::AlreadyExists(m) => ProviderError::AlreadyExists(format!("{m}; {note}")),
         ProviderError::DirectoryNotEmpty(m) => {
             ProviderError::DirectoryNotEmpty(format!("{m}; {note}"))
@@ -204,7 +205,14 @@ fn error_with_note(error: ProviderError, note: &str) -> ProviderError {
         ProviderError::IoError(e) => {
             ProviderError::IoError(std::io::Error::new(e.kind(), format!("{e}; {note}")))
         }
-        other => other,
+        other @ (ProviderError::TargetChanged
+        | ProviderError::NotConnected
+        | ProviderError::Cancelled
+        | ProviderError::Timeout
+        | ProviderError::RestrictedChar { .. }) => {
+            tracing::warn!(target: "pcloud", error = %other, "{note}");
+            other
+        }
     }
 }
 
@@ -852,7 +860,8 @@ impl PCloudProvider {
 
     /// Remove the staging folder after a failure that certainly left it in
     /// place, folding a failed cleanup into the error: the operation's own
-    /// message stays first and the note says what may remain.
+    /// message stays first and the note says what may remain, without
+    /// reflecting provider-supplied cleanup text that may contain credentials.
     async fn remove_staging_or_note(
         &self,
         staging_id: u64,
@@ -864,11 +873,9 @@ impl PCloudProvider {
             .await
         {
             Ok(()) => error,
-            Err(cleanup_error) => error_with_note(
+            Err(_) => error_with_note(
                 error,
-                &format!(
-                    "removing the partial copy at '{staging_path}' failed too ({cleanup_error}), it may remain"
-                ),
+                &format!("removing the partial copy at '{staging_path}' failed too, it may remain"),
             ),
         }
     }
@@ -4735,5 +4742,106 @@ mod tests {
         );
         assert_eq!(requests.load(Ordering::SeqCst), 0);
         assert!(!out.exists());
+    }
+
+    #[test]
+    fn error_with_note_keeps_quota_exceeded_variant_and_appends_note() {
+        let note = "cleanup could not remove staging folder";
+        let annotated =
+            super::error_with_note(ProviderError::QuotaExceeded("account full".into()), note);
+        assert!(
+            matches!(&annotated, ProviderError::QuotaExceeded(m) if m.contains(note)),
+            "QuotaExceeded must keep its variant and carry the note: {annotated:?}"
+        );
+    }
+
+    #[test]
+    fn error_with_note_logs_note_and_preserves_timeout_variant() {
+        struct CaptureWriter(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for CaptureWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = buf.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(move || CaptureWriter(sink.clone()))
+            .finish();
+        let note = "cleanup could not remove staging folder";
+        let annotated = tracing::subscriber::with_default(subscriber, || {
+            super::error_with_note(ProviderError::Timeout, note)
+        });
+        assert!(
+            matches!(annotated, ProviderError::Timeout),
+            "Timeout variant must be preserved: {annotated:?}"
+        );
+        let logged = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+        assert!(
+            logged.contains(note),
+            "non-message variant note must be logged: {logged:?}"
+        );
+        assert!(
+            logged.contains("Timeout"),
+            "logged warning must name the error: {logged:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cleanup_warning_excludes_provider_reflected_credentials() {
+        struct CaptureWriter(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for CaptureWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let (provider, _calls) = provider_on_pcloud_tree_full(
+            &["/src"],
+            r#"{"result":0}"#,
+            None,
+            &[(
+                "/deletefolderrecursive",
+                200,
+                r#"{"result":5000,"error":"delete failed for https://eapi.pcloud.com/deletefolderrecursive?access_token=SYNTHETIC-PCLOUD-TOKEN-42"}"#,
+            )],
+        )
+        .await;
+        let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = buf.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(move || CaptureWriter(sink.clone()))
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let outcome = provider
+            .remove_staging_or_note(4, "/staging/.aeroftp-test", ProviderError::Timeout)
+            .await;
+        assert!(matches!(outcome, ProviderError::Timeout), "{outcome:?}");
+        let logged = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+        assert!(
+            logged.contains("removing the partial copy at '/staging/.aeroftp-test' failed too"),
+            "cleanup warning must retain the staging path: {logged:?}"
+        );
+        assert!(
+            !logged.contains("SYNTHETIC-PCLOUD-TOKEN-42"),
+            "provider-reflected token reached the warning: {logged:?}"
+        );
+        assert!(
+            !logged.contains("delete failed"),
+            "provider-supplied cleanup text must stay out of the warning: {logged:?}"
+        );
     }
 }

@@ -369,7 +369,8 @@
             "fieldExpectsEmail": "Aquest camp espera l'adreça de correu del teu compte",
             "fieldNotEmail": "Usa aquí el teu nom d'usuari, no el correu",
             "fieldAwsAccessKeyId": "Un access key ID d'AWS comença per AKIA o ASIA i té 20 caràcters",
-            "fieldR2AccountId": "L'ID de compte de Cloudflare té 32 caràcters hexadecimals"
+            "fieldR2AccountId": "L'ID de compte de Cloudflare té 32 caràcters hexadecimals",
+            "launchFolderUnavailable": "No s'ha pogut obrir la carpeta de l'enllaç {folder}, per això es mostra {shown}."
         },
         "connectUrl": {
             "title": "Connecta't a una URL",
@@ -6782,6 +6783,16 @@
             "signInNeedsProfileTitle": "{provider} necessita el seu inici de sessió desat",
             "signInNeedsProfile": "{provider} inicia la sessió mitjançant la seva pròpia autorització al navegador, cosa que un enllaç no pot transportar. Afegiu i autoritzeu el compte a Els meus servidors i després obriu {scheme}://<nom del perfil>/carpeta/.",
             "signInNameTheProfile": "Hi ha diversos comptes de {provider} desats. Indiqueu quin voleu obrir: {scheme}://<nom del perfil>/carpeta/."
+        },
+        "urlHandlers": {
+            "title": "Enllaços de protocol",
+            "confirm": "Una altra aplicació vol obrir aquest enllaç",
+            "insecure": "Aquesta connexió pot no estar xifrada",
+            "enabled": "Accepta enllaços",
+            "saved": "Utilitza credencials desades",
+            "makeDefault": "Fes-lo predeterminat",
+            "enableFirst": "Activa primer «Accepta enllaços» per fer d'AeroFTP l'aplicació predeterminada",
+            "regionConflict": "L'amfitrió és a la regió {hostRegion}, però l'enllaç demana la regió {region}"
         }
     }
 }

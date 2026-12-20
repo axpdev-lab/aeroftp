@@ -243,6 +243,36 @@ fn dropbox_retry_marker_tail(
     ))
 }
 
+/// Whether a `files/permanently_delete` refusal says that the Dropbox app the
+/// profile signs in with lacks the `files.permanent_delete` permission (#368).
+/// Dropbox answers it as plain text ("Your app (ID: ...) is not permitted to
+/// access this endpoint because it does not have the required scope ..."), not
+/// as the `missing_scope` JSON of a token issued without that scope, and it
+/// says nothing about the account's plan, so neither does the reason below.
+/// Only that plain-text structure counts: the text opens with the endpoint's
+/// own name and states the scope in one sentence, so a JSON answer, or a
+/// text that only quotes both phrases somewhere, stays the error it was.
+fn permanent_delete_scope_refused(status: u16, body: &str) -> bool {
+    status == 400
+        && body
+            .trim_start()
+            .starts_with("Error in call to API function \"files/permanently_delete\":")
+        && body.contains(
+            "is not permitted to access this endpoint because it does not have the required scope 'files.permanent_delete'",
+        )
+}
+
+/// The reason given when [`permanent_delete_scope_refused`] holds: the item
+/// stays in the Dropbox trash, and what can change that.
+const PERMANENT_DELETE_SCOPE_REFUSED: &str = "Dropbox refused to delete it permanently \
+     because the Dropbox app this profile signs in with does not have the \
+     files.permanent_delete permission. If you manage that app, check on its \
+     Permissions tab in the Dropbox App Console whether the permission can be \
+     enabled, then reconnect the profile; otherwise ask whoever manages the app. \
+     Until then the item stays in the Dropbox trash: it can be deleted from \
+     Deleted files on dropbox.com if the account allows permanent deletion, \
+     otherwise ask the team admin";
+
 /// #397: retries of one throttled trash request (a revision probe, or the
 /// restore call) before its throttle error is returned as it came.
 const TRASH_THROTTLE_RETRIES: u32 = 2;
@@ -1333,7 +1363,7 @@ impl DropboxProvider {
             "path": full_path
         });
 
-        let url = format!("{}/files/permanently_delete", API_BASE);
+        let url = format!("{}/files/permanently_delete", self.rpc_api_base());
 
         let response = self
             .client
@@ -1354,6 +1384,11 @@ impl DropboxProvider {
                 .map(String::from);
             let text = response.text().await.unwrap_or_default();
             let sanitized = sanitize_api_error(&text);
+            if permanent_delete_scope_refused(status.as_u16(), &text) {
+                return Err(ProviderError::NotSupported(
+                    PERMANENT_DELETE_SCOPE_REFUSED.to_string(),
+                ));
+            }
             // Surface the missing-scope case explicitly: tokens issued before
             // we added `files.permanent_delete` to the OAuth scope set will
             // fail here. The user has to disconnect and reconnect once to
@@ -3292,6 +3327,70 @@ mod tests {
         assert!(commit_arg("/a.txt", None).get("client_modified").is_none());
     }
 
+    /// `delete_permanent` against a local stand-in for `files/permanently_delete`.
+    async fn permanent_delete_answer(
+        status: u16,
+        body: &'static str,
+    ) -> Result<bool, ProviderError> {
+        use axum::response::IntoResponse;
+        // Only `files/permanently_delete` answers, and only for the folder
+        // asked for: a call to `files/delete_v2` (a soft delete) gets 404 and
+        // another target a 409, so neither can pass for the answer below.
+        let app = axum::Router::new().route(
+            "/files/permanently_delete",
+            axum::routing::post(move |request: axum::Json<serde_json::Value>| async move {
+                if request.0["path"] != "/aeroftp-bench" {
+                    return (axum::http::StatusCode::CONFLICT, "wrong target").into_response();
+                }
+                (axum::http::StatusCode::from_u16(status).unwrap(), body).into_response()
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut provider = fixture_connected();
+        provider.content_base_override = Some(format!("http://{addr}"));
+        let outcome = provider.delete_permanent("/aeroftp-bench").await;
+        server.abort();
+        outcome
+    }
+
+    /// #368: the plain-text refusal of the app's permission is a reason the
+    /// trash keeps the item (a benchmark prints it as a note), still an error
+    /// for any explicit delete; the token's `missing_scope` keeps its
+    /// reconnect hint, and any other 400 stays the error it was.
+    #[tokio::test]
+    async fn permanent_delete_refused_by_the_app_permission_is_not_supported() {
+        let refused = permanent_delete_answer(
+            400,
+            "Error in call to API function \"files/permanently_delete\": Your app (ID: 1234567) is not permitted to access this endpoint because it does not have the required scope 'files.permanent_delete'. The owner of the app can enable the scope for the app using the Permissions tab on the App Console.",
+        )
+        .await;
+        match refused {
+            Err(ProviderError::NotSupported(why)) => {
+                assert!(why.contains("Permissions tab"), "{why}");
+                assert!(!why.contains("1234567"), "{why}");
+                assert!(!why.to_lowercase().contains("empty"), "{why}");
+            }
+            other => panic!("expected NotSupported, got {other:?}"),
+        }
+        let token = permanent_delete_answer(
+            400,
+            r#"{"error_summary":"missing_scope/","error":{".tag":"missing_scope","required_scope":"files.permanent_delete"}}"#,
+        )
+        .await;
+        assert!(
+            matches!(&token, Err(ProviderError::Other(m)) if m.contains("reconnect")),
+            "{token:?}"
+        );
+        let other = permanent_delete_answer(400, "Error in call to API function: bad path").await;
+        assert!(
+            matches!(&other, Err(ProviderError::Other(m)) if m.contains("Permanent delete failed 400")),
+            "{other:?}"
+        );
+        assert!(matches!(permanent_delete_answer(200, "{}").await, Ok(true)));
+    }
+
     #[tokio::test]
     async fn probe_contract_dropbox_root_uses_a_supported_probe() {
         use axum::response::IntoResponse;
@@ -3457,6 +3556,38 @@ mod tests {
             r#"{"error":{".tag":"path/conflict"}}"#
         ));
         assert!(!dropbox_is_rate_limited(200, "any"));
+    }
+
+    #[test]
+    fn permanent_delete_scope_refusal_is_recognised_from_the_plain_text_400() {
+        // The body Dropbox sent in #368, with a synthetic app id.
+        let body = "Error in call to API function \"files/permanently_delete\": Your app (ID: 1234567) is not permitted to access this endpoint because it does not have the required scope 'files.permanent_delete'. The owner of the app can enable the scope for the app using the Permissions tab on the App Console.";
+        assert!(permanent_delete_scope_refused(400, body));
+        // Another status, or another endpoint's scope, stays a real error.
+        assert!(!permanent_delete_scope_refused(401, body));
+        assert!(!permanent_delete_scope_refused(
+            400,
+            "Your app is not permitted to access this endpoint because it does not have the required scope 'sharing.write'."
+        ));
+        // The token-level `missing_scope` JSON keeps its reconnect hint.
+        assert!(!permanent_delete_scope_refused(
+            400,
+            r#"{"error_summary":"missing_scope/..","error":{".tag":"missing_scope","required_scope":"files.permanent_delete"}}"#
+        ));
+        // A JSON answer that only quotes both phrases is not the refusal.
+        assert!(!permanent_delete_scope_refused(
+            400,
+            r#"{"error_summary":"other/","user_message":"is not permitted to access this endpoint because it does not have the required scope 'files.permanent_delete'"}"#
+        ));
+        // Neither is a text of another endpoint that quotes the scope.
+        assert!(!permanent_delete_scope_refused(
+            400,
+            "Error in call to API function \"files/delete_v2\": Your app is not permitted to access this endpoint because it does not have the required scope 'files.permanent_delete'."
+        ));
+        assert!(!PERMANENT_DELETE_SCOPE_REFUSED.contains("1234567"));
+        // A team admin can disable permanent deletion on dropbox.com too.
+        assert!(PERMANENT_DELETE_SCOPE_REFUSED
+            .contains("if the account allows permanent deletion, otherwise ask the team admin"));
     }
 
     #[test]

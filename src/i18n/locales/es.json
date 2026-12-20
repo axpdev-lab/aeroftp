@@ -369,7 +369,8 @@
             "fieldExpectsEmail": "Este campo espera el correo electrónico de tu cuenta",
             "fieldNotEmail": "Usa aquí tu nombre de usuario, no tu correo",
             "fieldAwsAccessKeyId": "Un access key ID de AWS empieza por AKIA o ASIA y tiene 20 caracteres",
-            "fieldR2AccountId": "El ID de cuenta de Cloudflare tiene 32 caracteres hexadecimales"
+            "fieldR2AccountId": "El ID de cuenta de Cloudflare tiene 32 caracteres hexadecimales",
+            "launchFolderUnavailable": "No se pudo abrir la carpeta del enlace {folder}, por lo que se muestra {shown}."
         },
         "connectUrl": {
             "title": "Conectar a URL",
@@ -6763,6 +6764,16 @@
             "signInNeedsProfileTitle": "{provider} necesita su inicio de sesión guardado",
             "signInNeedsProfile": "{provider} inicia sesión mediante su propia autorización en el navegador, que un enlace no puede transportar. Añade y autoriza la cuenta en Mis servidores y luego abre {scheme}://<nombre del perfil>/carpeta/.",
             "signInNameTheProfile": "Hay varias cuentas de {provider} guardadas. Indica cuál abrir: {scheme}://<nombre del perfil>/carpeta/."
+        },
+        "urlHandlers": {
+            "title": "Enlaces de protocolo",
+            "confirm": "Otra aplicación quiere abrir este enlace",
+            "insecure": "Esta conexión puede no estar cifrada",
+            "enabled": "Aceptar enlaces",
+            "saved": "Usar credenciales guardadas",
+            "makeDefault": "Establecer como predeterminado",
+            "enableFirst": "Activa primero «Aceptar enlaces» para establecer AeroFTP como predeterminado",
+            "regionConflict": "El host está en la región {hostRegion}, pero el enlace solicita la región {region}"
         }
     }
 }

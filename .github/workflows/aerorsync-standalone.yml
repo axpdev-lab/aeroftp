@@ -137,6 +137,15 @@ jobs:
           fi
           echo "manifest riproducibile: $first"
 
+      # The emitter deletes the `#![cfg(feature = "aerorsync")]` gate from the
+      # module sources; where that gate sat between two blank lines the
+      # emitted file once carried a doubled blank line and only failed here,
+      # because no lane checked fmt on the emitted crate. Guard it right after
+      # the emission so the regression cannot come back.
+      - name: The emitted crate is rustfmt-clean
+        working-directory: target/aerorsync-standalone
+        run: cargo fmt --all -- --check
+
       - name: The module compiles alone
         working-directory: target/aerorsync-standalone
         run: cargo check --all-targets
@@ -213,7 +222,7 @@ jobs:
             exit 1
           fi
 
-      # The 34 `#[cfg(ci_lane3)]` regions of the module are compiled by none of
+      # The `#[cfg(ci_lane3)]` regions of the module are compiled by none of
       # the steps above: that cfg is turned on only by the application's lane 3,
       # and the emitted manifest DECLARES it in its check-cfg, so here the
       # regions are elided without even a warning. A review put a real call to
@@ -226,8 +235,9 @@ jobs:
       # stay without the cfg, because those tests talk to a real rsync in
       # Docker that this lane does not have. Last, because changing rustflags
       # invalidates every unit and the steps above must not pay for it twice.
-      # Linux is enough: 29 of the 34 gates are `all(ci_lane3, unix)` and the
-      # other 5 carry no OS gate at all.
+      # Linux is enough: every gate is either `all(ci_lane3, unix)` or
+      # `ci_lane3` alone, with no OS gate; `grep -rhE '^\s*#\[cfg\((all\(ci_lane3,
+      # unix\)|ci_lane3)\)\]' src-tauri/src/aerorsync | sort | uniq -c` counts them.
       - name: The ci_lane3-gated regions compile alone too
         if: runner.os == 'Linux'
         working-directory: target/aerorsync-standalone

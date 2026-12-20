@@ -194,7 +194,7 @@ Read `cryptOverlay` before writing to a path: on a bound profile the CLI decrypt
 | `sync --size-only` | `aeroftp-cli sync --profile NAME ./local/ /remote/ --size-only` | Skip on size alone (alias `--skip-matching`); cannot be combined with `--checksum` |
 | `sync --files-from` | `aeroftp-cli sync --profile NAME ./local/ /remote/ --files-from list.txt` | Transfer only listed files |
 | `sync --fast-list` | `aeroftp-cli sync --profile NAME ./local/ /remote/ --fast-list` | S3 recursive listing (fewer API calls) |
-| `cleanup` | `aeroftp-cli cleanup --profile NAME /path/ [--force]` | Find/delete orphaned .aerotmp files |
+| `cleanup` | `aeroftp-cli cleanup --profile NAME /path/ [--force] [--unfinished-min-age AGE]` | Find/delete orphaned .aerotmp files; on B2 also lists/cancels unfinished large-file uploads at least `--unfinished-min-age` old (default 24h) |
 | `dedupe` | `aeroftp-cli dedupe --profile NAME /path/ --mode list` | Find duplicate files |
 | `transfer` | `aeroftp-cli transfer "SRC" "DST" /src /dst --recursive` | Cross-profile transfer between saved servers |
 | `transfer-doctor` | `aeroftp-cli transfer-doctor "SRC" "DST" /src /dst --json` | Preflight plan and risk summary |
@@ -264,7 +264,7 @@ aeroftp-cli ls --profile "Server" / --json 2>/dev/null | jq '.entries[].name'
 | 2 | Not found | Check path spelling |
 | 3 | Permission denied | Report to user |
 | 4 | Transfer failed or partial | Read the JSON `status` and errors before retrying: a partial run can also mean a scan did not read the whole tree |
-| 5 | Invalid usage | Fix command syntax (an invalid `--exclude` pattern or `--multi-thread-cutoff` value is one). Also a file over the provider's per-file size limit: do not retry the same file |
+| 5 | Invalid usage | Fix command syntax (an invalid `--exclude` pattern or `--multi-thread-cutoff` value is one). A global filter that cannot be read or parsed (`--min-age`, `--max-age`, `--min-size`, `--max-size`, `--include-from`, `--exclude-from`) ends any command with 5 before it connects. Also a file over the provider's per-file size limit: do not retry the same file |
 | 6 | Auth failed | Ask user to re-authorize |
 | 7 | Not supported | Use alternative approach |
 | 8 | Timeout or transfer-budget stop; inspect command outcome | Check configured limits. A SITE reply timeout can leave a mutation applied: verify before retrying. Sync `over_budget` counts skipped files; an exact-budget stop can omit it |

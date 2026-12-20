@@ -1,7 +1,7 @@
 {
   "name": "aeroftp",
   "private": true,
-  "version": "4.2.8",
+  "version": "4.2.9",
   "description": "AeroFTP - Fast, Beautiful, Reliable FTP Client",
   "type": "module",
   "scripts": {
@@ -11,8 +11,9 @@
     "preview": "vite preview",
     "tauri": "tauri",
     "test": "cd src-tauri && cargo test",
-    "test:unit": "vitest run && node --test scripts/gui-controller-dev.test.mjs",
+    "test:unit": "vitest run && node --test scripts/gui-controller-dev.test.mjs scripts/layout-proof/cdp-client.test.mjs scripts/check-windows-exe-manifest.test.mjs",
     "test:gui-driver": "node --test scripts/gui-controller-dev.test.mjs",
+    "proof:url-confirm-layout": "node scripts/layout-proof/external-url-confirm.mjs",
     "test:unit:watch": "vitest",
     "smoke": "node scripts/smoke.mjs",
     "typecheck": "tsc --noEmit",
@@ -56,7 +57,7 @@
     "react": "^18.2.0",
     "react-dom": "^18.2.0",
     "react-markdown": "^10.1.0",
-    "react-virtuoso": "^4.18.22",
+    "react-virtuoso": "^4.18.26",
     "remark-gfm": "^4.0.1"
   },
   "devDependencies": {
@@ -68,13 +69,13 @@
     "@vitejs/plugin-react": "^6.2.1",
     "autoprefixer": "^10.7.1",
     "cross-env": "^10.1.0",
-    "jsdom": "31.0.1",
+    "jsdom": "31.2.0",
     "patch-package": "^8.0.1",
     "postcss": "^8.5.34",
     "tailwindcss": "^3.4.1",
     "tsx": "4.23.15",
     "typescript": "^7.0.2",
-    "vite": "^8.4.0",
+    "vite": "^8.4.2",
     "vitest": "^5.1.2",
     "yaml": "^2.9.0"
   },

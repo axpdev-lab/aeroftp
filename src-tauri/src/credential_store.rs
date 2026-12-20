@@ -74,6 +74,12 @@ fn vault_cache_held() -> bool {
 }
 static VAULT_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// The refusal a store bound to a session ([`CredentialStore::reopen`]) reports
+/// once that session ended: the deferred write it was made for no longer runs,
+/// and neither does anything that write's caller does first.
+pub(crate) const DEFERRED_WRITE_REFUSED: &str =
+    "the vault was locked or reopened; the deferred write is refused";
+
 // Serializes vault writes between the threads of one process. Writes between
 // processes (GUI, CLI, MCP) are serialized by `vault.db.lock`; both are held
 // together by a `VaultWriteGuard`.
@@ -1334,6 +1340,21 @@ enum LegacyKeyMigration {
 pub struct CredentialStore {
     vault_path: PathBuf,
     vault_key: [u8; 32],
+    /// The vault generation a [`Self::reopen`] captured:
+    /// [`Self::store_entry`] refuses the write once the vault was locked or
+    /// reopened since then, so a deferred write cannot outlive the
+    /// authorization it was made under (review on #1712). `None` for the
+    /// cache handle itself and for `from_verified_key` scoped stores,
+    /// which name no generation.
+    vault_generation: Option<u64>,
+    /// The vault generation the cache held when [`Self::from_cache`] took
+    /// this handle, read under the cache lock: the session the handle
+    /// belongs to. [`Self::reopen`] binds to it, never to the generation of
+    /// the moment it is called, so a lock and unlock with the same key
+    /// between the two cannot lend the new session to a write the old one
+    /// authorized (review on #1712, M14). `None` for `from_verified_key`
+    /// scoped stores, which no session cached.
+    origin_generation: Option<u64>,
 }
 
 /// Read-only health snapshot of the credential vault, produced by
@@ -1982,7 +2003,90 @@ impl CredentialStore {
         Some(Self {
             vault_path: path.clone(),
             vault_key: *key,
+            vault_generation: None,
+            // Every move of the generation happens under the cache lock
+            // held here, so this is the generation of the key just copied.
+            origin_generation: Some(Self::cache_generation()),
         })
+    }
+
+    /// A second handle on the same open vault, for a write that runs on
+    /// another thread (the Jianguoyun `dav` answer's record): its own key
+    /// copy, wiped when it drops, bound to the vault generation of the
+    /// session this handle came from (the one [`Self::from_cache`] read, or
+    /// the one an earlier reopen bound), so a vault locked before the
+    /// deferred write commits refuses it, even when it was unlocked again
+    /// with the same key meanwhile. A scoped store that names no session
+    /// binds to the generation of now.
+    pub(crate) fn reopen(&self) -> Self {
+        let generation = self
+            .vault_generation
+            .or(self.origin_generation)
+            .unwrap_or_else(Self::cache_generation);
+        Self {
+            vault_path: self.vault_path.clone(),
+            vault_key: self.vault_key,
+            vault_generation: Some(generation),
+            origin_generation: Some(generation),
+        }
+    }
+
+    /// For a store [`Self::reopen`]ed for a deferred write: VAULT_CACHE,
+    /// locked, once the generation the store is bound to is checked to be
+    /// still the cache's, on the same vault; the caller keeps it through its
+    /// commit, so a lock or a reopen of the vault cannot land mid-commit.
+    /// `None` (nothing to hold) for a store bound to no generation.
+    /// VAULT_CACHE is the innermost lock: take it last.
+    fn authorized_cache(&self) -> Result<Option<VaultCacheLock>, CredentialError> {
+        let Some(captured) = self.vault_generation else {
+            return Ok(None);
+        };
+        let cache = lock_vault_cache().map_err(|_| {
+            CredentialError::Encryption("the vault state could not be checked".to_string())
+        })?;
+        if !Self::bound_session_is_open(captured, &self.vault_path, &cache) {
+            return Err(CredentialError::Encryption(
+                DEFERRED_WRITE_REFUSED.to_string(),
+            ));
+        }
+        Ok(Some(cache))
+    }
+
+    /// The one test every deferred write uses: a store bound to `captured` may
+    /// act only while `cache` still holds the same vault at the same
+    /// generation.
+    fn bound_session_is_open(
+        captured: u64,
+        vault_path: &Path,
+        cache: &Option<(std::path::PathBuf, [u8; 32])>,
+    ) -> bool {
+        Self::cache_generation() == captured
+            && cache.as_ref().is_some_and(|(path, _)| path == vault_path)
+    }
+
+    /// Whether this store was [`Self::reopen`]ed for a deferred write and is
+    /// bound to the vault session it was made in. Such a store runs no
+    /// migration pass (`user_partitions::init_or_migrate_cli`): a pass reads
+    /// and writes in many steps, and the session can end between any two of
+    /// them (review on #1712).
+    pub(crate) fn is_bound_to_session(&self) -> bool {
+        self.vault_generation.is_some()
+    }
+
+    /// Run `commit` while this store's authorization holds
+    /// ([`Self::authorized_cache`]): a deferred write that does not go
+    /// through [`Self::store_entry`] (an account's profile list, committed
+    /// to SQLite) is refused once the vault was locked or reopened since the
+    /// store was bound, and the vault cannot lock mid-commit (review on
+    /// #1712, M06 and M15). Take it after every other lock of the write
+    /// (the profile list lock, the SQLite transaction), so a vault lock
+    /// never waits for a write still queued on them.
+    pub(crate) fn while_authorized<T>(
+        &self,
+        commit: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        let _cache = self.authorized_cache().map_err(|e| e.to_string())?;
+        commit()
     }
 
     pub(crate) fn cache_generation() -> u64 {
@@ -2125,6 +2229,8 @@ impl CredentialStore {
         Self {
             vault_path: vault_path.to_path_buf(),
             vault_key: *vault_key,
+            vault_generation: None,
+            origin_generation: None,
         }
     }
 
@@ -2679,6 +2785,7 @@ impl CredentialStore {
     ) -> Result<bool, CredentialError> {
         Self::reject_reserved_account(account)?;
         let guard = VaultWriteGuard::acquire(Self::lock_dir(&self.vault_path)?)?;
+        let _cache = self.authorized_cache()?;
         let mut vault = Self::read_vault(&self.vault_path)?;
         Self::ensure_vault_opens_with(&vault, &self.vault_key)?;
         let Some(entry) = vault.entries.get(account) else {
@@ -2714,6 +2821,7 @@ impl CredentialStore {
     ) -> Result<Option<Zeroizing<String>>, CredentialError> {
         Self::reject_reserved_account(account)?;
         let guard = VaultWriteGuard::acquire(Self::lock_dir(&self.vault_path)?)?;
+        let _cache = self.authorized_cache()?;
         let mut vault = Self::read_vault(&self.vault_path)?;
         Self::ensure_vault_opens_with(&vault, &self.vault_key)?;
         let previous = match vault.entries.get(account) {
@@ -2749,6 +2857,7 @@ impl CredentialStore {
     ) -> Result<bool, CredentialError> {
         Self::reject_reserved_account(account)?;
         let guard = VaultWriteGuard::acquire(Self::lock_dir(&self.vault_path)?)?;
+        let _cache = self.authorized_cache()?;
         let mut vault = Self::read_vault(&self.vault_path)?;
         Self::ensure_vault_opens_with(&vault, &self.vault_key)?;
         let Some(entry) = vault.entries.get(account) else {
@@ -2799,6 +2908,7 @@ impl CredentialStore {
     ) -> Result<bool, CredentialError> {
         Self::reject_reserved_account(account)?;
         let guard = VaultWriteGuard::acquire(Self::lock_dir(&self.vault_path)?)?;
+        let _cache = self.authorized_cache()?;
         let mut vault = Self::read_vault(&self.vault_path)?;
         Self::ensure_vault_opens_with(&vault, &self.vault_key)?;
         if vault.entries.contains_key(account) {
@@ -2825,6 +2935,7 @@ impl CredentialStore {
         Self::reject_reserved_account(source)?;
         Self::reject_reserved_account(destination)?;
         let guard = VaultWriteGuard::acquire(Self::lock_dir(&self.vault_path)?)?;
+        let _cache = self.authorized_cache()?;
         let mut vault = Self::read_vault(&self.vault_path)?;
         Self::ensure_vault_opens_with(&vault, &self.vault_key)?;
         if vault.entries.contains_key(destination) {
@@ -2878,6 +2989,7 @@ impl CredentialStore {
             }
         }
         let guard = VaultWriteGuard::acquire(Self::lock_dir(&self.vault_path)?)?;
+        let _cache = self.authorized_cache()?;
         let mut vault = Self::read_vault(&self.vault_path)?;
         Self::ensure_vault_opens_with(&vault, &self.vault_key)?;
         for (account, secret) in updates {
@@ -2910,6 +3022,12 @@ impl CredentialStore {
         }
         // Read under the lock, so a write of another process is never lost.
         let guard = VaultWriteGuard::acquire(Self::lock_dir(&self.vault_path)?)?;
+        // A store `reopen`ed for a deferred write is bound to the vault
+        // generation it captured: VAULT_CACHE is the innermost lock and is
+        // held from the check through the write, so a lock or a reopen of
+        // the vault cannot move the generation mid-commit and the stale key
+        // never writes (review on #1712).
+        let _cache = self.authorized_cache()?;
         let mut vault = Self::read_vault(&self.vault_path)?;
         Self::ensure_vault_opens_with(&vault, &self.vault_key)?;
         let nonce = crate::crypto::random_bytes(12);
@@ -2968,6 +3086,7 @@ impl CredentialStore {
     pub fn delete(&self, account: &str) -> Result<(), CredentialError> {
         Self::reject_reserved_account(account)?;
         let guard = VaultWriteGuard::acquire(Self::lock_dir(&self.vault_path)?)?;
+        let _cache = self.authorized_cache()?;
         let mut vault = Self::read_vault(&self.vault_path)?;
         Self::ensure_vault_opens_with(&vault, &self.vault_key)?;
         // Deleting a name with nothing stored under it succeeds as before, but
@@ -2985,9 +3104,7 @@ impl CredentialStore {
 
     /// Flip one ciphertext byte of `account`'s entry, so reading it fails
     /// with an `Encryption` error while every other entry still reads.
-    // Used by profile_auth_tests.rs, which builds on Linux alone, and the
-    // profile purge tests, built there too.
-    #[cfg(all(test, target_os = "linux"))]
+    #[cfg(test)]
     pub(crate) fn corrupt_entry_for_test(&self, account: &str) {
         let guard = VaultWriteGuard::acquire(Self::lock_dir(&self.vault_path).unwrap()).unwrap();
         let mut vault = Self::read_vault(&self.vault_path).unwrap();
@@ -5034,5 +5151,161 @@ mod vault_lock_tests {
         let source = include_str!("credential_store.rs");
         let code = &source[..source.find("#[cfg(test)]\nmod tests").unwrap()];
         assert!(!code.contains("with_extension(\"tmp\")"));
+    }
+
+    /// M06 and M15 for the eager pass (review on #1712): `cli_update_server_
+    /// profiles_for_user` runs `init_or_migrate_cli` before its authorized
+    /// commit, and that runs the eager credential migration. A store reopened
+    /// for the write is bound to a session that can end between any two steps
+    /// of that pass, so it runs no pass: after a lock nothing is copied or
+    /// deleted and the write is refused; with the session open the write
+    /// commits and the pass waits for an unbound store, which runs it.
+    #[test]
+    fn a_deferred_profile_write_migrates_nothing_after_the_vault_locks() {
+        if !crate::provider_commands::isolated_account_fixture::in_isolated_child(
+            "credential_store::vault_lock_tests::a_deferred_profile_write_migrates_nothing_after_the_vault_locks",
+        ) {
+            return;
+        }
+        use crate::user_partitions as users;
+        let _env = crate::test_env::lock();
+        let _guard = users::test_lock();
+        const MASTER: &str = "synthetic eager migration lock fixture";
+        const TOKEN_KEY: &str = "jottacloud_refresh_srv_tok";
+        CredentialStore::clear_cache();
+        CredentialStore::bootstrap_master_password(MASTER).unwrap();
+        CredentialStore::unlock_with_master(MASTER, None).unwrap();
+        let store = CredentialStore::from_cache().unwrap();
+        users::init_or_migrate_cli(&store).unwrap();
+        // A device-wrapped account of its own, holding one profile whose
+        // legacy token lives in the vault only, as before the migration.
+        let other = users::cli_create_user(&store, "other", None, None, None)
+            .unwrap()
+            .id;
+        users::cli_update_server_profiles_for_user(&store, other, |list| {
+            list.push(serde_json::json!({
+                "id": "srv_tok", "name": "tok", "providerId": "jottacloud",
+                "protocol": "jottacloud",
+            }));
+            true
+        })
+        .unwrap();
+        store.store(TOKEN_KEY, "legacy-token").unwrap();
+        // Back to the eager-pending state: the boot pass already marked the
+        // account, and the finding is about the run before that.
+        users::open_or_init_cli()
+            .unwrap()
+            .execute(
+                "DELETE FROM global_state WHERE key = ?1 OR key = ?2",
+                rusqlite::params![
+                    format!("creds_migrated_{other}"),
+                    format!("private_tokens_aligned_{other}")
+                ],
+            )
+            .unwrap();
+
+        let deferred_write = |bound: &CredentialStore| {
+            users::cli_update_server_profiles_for_user(bound, other, |list| {
+                list.push(serde_json::json!({
+                    "id": "added", "name": "added", "protocol": "sftp",
+                }));
+                true
+            })
+        };
+        let rows = || {
+            users::open_or_init_cli()
+                .unwrap()
+                .query_row(
+                    "SELECT COUNT(*) FROM user_credentials
+                     WHERE user_id = ?1 AND credential_id = ?2",
+                    rusqlite::params![other, TOKEN_KEY],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap()
+        };
+        let migrated = || {
+            users::open_or_init_cli()
+                .unwrap()
+                .query_row(
+                    "SELECT COUNT(*) FROM global_state WHERE key = ?1",
+                    rusqlite::params![format!("creds_migrated_{other}")],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap()
+        };
+
+        // The write holds a handle reopened for another thread; the vault
+        // locks and opens again with the same key before that thread runs it.
+        let bound = store.reopen();
+        CredentialStore::clear_cache();
+        CredentialStore::unlock_with_master(MASTER, None).unwrap();
+        let refused =
+            deferred_write(&bound).expect_err("the write committed after the vault locked");
+        assert!(refused.contains("deferred write is refused"), "{refused}");
+        assert_eq!(rows(), 0, "the eager pass copied no credential row");
+        assert_eq!(migrated(), 0, "the eager pass left the account pending");
+        assert_eq!(
+            &*store.get_secret(TOKEN_KEY).unwrap(),
+            "legacy-token",
+            "the eager pass deleted no legacy secret"
+        );
+
+        // The same write while its session is still open commits, and still
+        // leaves the pass alone: a bound store runs no migration pass at all,
+        // so no lock between two of its steps can land mid-pass.
+        let live = CredentialStore::from_cache().unwrap().reopen();
+        deferred_write(&live).expect("the write commits while its session is open");
+        assert_eq!(rows(), 0, "a bound store copied no credential row");
+        assert_eq!(migrated(), 0, "a bound store left the account pending");
+        assert_eq!(&*store.get_secret(TOKEN_KEY).unwrap(), "legacy-token");
+
+        // A bound store changes no schema either (review on #1712): an older
+        // database (a copy put back between the queueing and the write) is
+        // refused and stays at its version, and a missing database is refused
+        // and stays missing, where an upgrade or a first initialization
+        // would have written it after the vault could have locked.
+        let path = users::cli_db_path().unwrap();
+        let schema = |path: &std::path::Path| {
+            rusqlite::Connection::open(path)
+                .unwrap()
+                .query_row(
+                    "SELECT value FROM global_state WHERE key = 'schema_version'",
+                    [],
+                    |row| row.get::<_, String>(0),
+                )
+                .unwrap()
+        };
+        let current = schema(&path);
+        let set_schema = |version: &str| {
+            rusqlite::Connection::open(&path)
+                .unwrap()
+                .execute(
+                    "UPDATE global_state SET value = ?1 WHERE key = 'schema_version'",
+                    rusqlite::params![version],
+                )
+                .unwrap();
+        };
+        set_schema("4");
+        let refused = deferred_write(&live).expect_err("a bound store upgraded an older schema");
+        assert!(refused.contains("schema"), "{refused}");
+        assert_eq!(schema(&path), "4", "the older database was not upgraded");
+        set_schema(&current);
+        let aside = path.with_extension("aside");
+        std::fs::rename(&path, &aside).unwrap();
+        let refused = deferred_write(&live).expect_err("a bound store created the database");
+        assert!(refused.contains("without creating it"), "{refused}");
+        assert!(!path.exists(), "the missing database stays missing");
+        std::fs::rename(&aside, &path).unwrap();
+
+        // Control: the next open of an unbound store runs the eager pass,
+        // copies the row and lets the vault go of the legacy secret.
+        let unbound = CredentialStore::from_cache().unwrap();
+        users::cli_list_users(&unbound).unwrap();
+        assert_eq!(rows(), 1, "the eager pass copied the credential row");
+        assert_eq!(migrated(), 1, "the eager pass marked the account");
+        assert!(
+            store.get_secret(TOKEN_KEY).is_err(),
+            "the vault let go of the legacy secret"
+        );
     }
 }

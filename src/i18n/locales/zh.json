@@ -369,7 +369,8 @@
             "fieldExpectsEmail": "此字段需要您账户的电子邮件地址",
             "fieldNotEmail": "请在此输入用户名，而不是电子邮件地址",
             "fieldAwsAccessKeyId": "AWS access key ID 以 AKIA 或 ASIA 开头，共 20 个字符",
-            "fieldR2AccountId": "Cloudflare 账户 ID 为 32 个十六进制字符"
+            "fieldR2AccountId": "Cloudflare 账户 ID 为 32 个十六进制字符",
+            "launchFolderUnavailable": "无法打开链接的文件夹 {folder}，因此改为显示 {shown}。"
         },
         "connectUrl": {
             "title": "连接到 URL",
@@ -6763,6 +6764,16 @@
             "signInNeedsProfileTitle": "{provider} 需要已保存的登录信息",
             "signInNeedsProfile": "{provider} 通过其自带的浏览器授权登录,链接无法携带该授权。请在“我的服务器”中添加并授权该账户,然后打开 {scheme}://<配置文件名称>/文件夹/。",
             "signInNameTheProfile": "已保存多个 {provider} 账户。请指定要打开的账户:{scheme}://<配置文件名称>/文件夹/。"
+        },
+        "urlHandlers": {
+            "title": "协议链接",
+            "confirm": "其他应用想要打开此链接",
+            "insecure": "此连接可能未加密",
+            "enabled": "接受链接",
+            "saved": "使用已保存的凭据",
+            "makeDefault": "设为默认",
+            "enableFirst": "请先开启“接受链接”，才能将 AeroFTP 设为默认",
+            "regionConflict": "主机位于区域 {hostRegion},但链接请求的是区域 {region}"
         }
     }
 }

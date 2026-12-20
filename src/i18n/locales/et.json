@@ -369,7 +369,8 @@
             "fieldExpectsEmail": "See väli eeldab Teie konto e-posti aadressi",
             "fieldNotEmail": "Kasutage siin oma kasutajanime, mitte e-posti aadressi",
             "fieldAwsAccessKeyId": "AWS access key ID algab AKIA või ASIA ja on 20 tähemärki pikk",
-            "fieldR2AccountId": "Cloudflare'i konto ID on 32 kuueteistkümnendmärki"
+            "fieldR2AccountId": "Cloudflare'i konto ID on 32 kuueteistkümnendmärki",
+            "launchFolderUnavailable": "Lingi kausta {folder} ei õnnestunud avada, seega kuvatakse selle asemel {shown}."
         },
         "connectUrl": {
             "title": "Ühenda URL-iga",
@@ -6763,6 +6764,16 @@
             "signInNeedsProfileTitle": "{provider} vajab salvestatud sisselogimist",
             "signInNeedsProfile": "{provider} logib sisse oma brauseriautoriseerimisega, mida link edastada ei saa. Lisa ja autoriseeri konto jaotises Minu serverid ning ava seejärel {scheme}://<profiili nimi>/kaust/.",
             "signInNameTheProfile": "Salvestatud on mitu {provider} kontot. Nimeta see, mida avada: {scheme}://<profiili nimi>/kaust/."
+        },
+        "urlHandlers": {
+            "title": "Protokollingid",
+            "confirm": "Teine rakendus soovib seda linki avada",
+            "insecure": "See ühendus võib olla krüptimata",
+            "enabled": "Lingid vastu võtta",
+            "saved": "Kasuta salvestatud sisselogimisandmeid",
+            "makeDefault": "Määra vaikimisi",
+            "enableFirst": "Lülitage esmalt sisse „Lingid vastu võtta“, et määrata AeroFTP vaikimisi rakenduseks",
+            "regionConflict": "Host asub regioonis {hostRegion}, kuid link nõuab regiooni {region}"
         }
     }
 }

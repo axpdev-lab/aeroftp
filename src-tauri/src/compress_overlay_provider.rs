@@ -507,6 +507,17 @@ impl StorageProvider for CompressOverlayProvider {
         self.inner.rmdir_recursive(path).await
     }
 
+    async fn rmdir_with_identity(
+        &mut self,
+        path: &str,
+        recursive: bool,
+        identity: Option<&str>,
+    ) -> Result<(), ProviderError> {
+        self.inner
+            .rmdir_with_identity(path, recursive, identity)
+            .await
+    }
+
     async fn rename(&mut self, from: &str, to: &str) -> Result<(), ProviderError> {
         self.inner.rename(from, to).await
     }
@@ -566,6 +577,10 @@ impl StorageProvider for CompressOverlayProvider {
         self.inner.purges_live_path()
     }
 
+    fn records_dir_identities(&self) -> bool {
+        self.inner.records_dir_identities()
+    }
+
     async fn capture_trash_identities(
         &mut self,
         paths: &[String],
@@ -580,6 +595,23 @@ impl StorageProvider for CompressOverlayProvider {
     ) -> Result<bool, ProviderError> {
         self.inner
             .delete_permanent_with_identity(path, identity)
+            .await
+    }
+
+    async fn capture_dir_trash_identities(
+        &mut self,
+        paths: &[String],
+    ) -> Vec<Result<Option<String>, ProviderError>> {
+        self.inner.capture_dir_trash_identities(paths).await
+    }
+
+    async fn delete_permanent_dir_with_identity(
+        &mut self,
+        path: &str,
+        identity: Option<&str>,
+    ) -> Result<bool, ProviderError> {
+        self.inner
+            .delete_permanent_dir_with_identity(path, identity)
             .await
     }
 
@@ -1071,11 +1103,27 @@ mod tests {
         async fn delete(&mut self, _path: &str) -> Result<(), ProviderError> {
             Ok(())
         }
-        async fn rmdir(&mut self, _path: &str) -> Result<(), ProviderError> {
+        async fn rmdir(&mut self, path: &str) -> Result<(), ProviderError> {
+            self.purged.lock().unwrap().push(format!("rmdir:{path}"));
             Ok(())
         }
-        async fn rmdir_recursive(&mut self, _path: &str) -> Result<(), ProviderError> {
+        async fn rmdir_recursive(&mut self, path: &str) -> Result<(), ProviderError> {
+            self.purged
+                .lock()
+                .unwrap()
+                .push(format!("rmdir_recursive:{path}"));
             Ok(())
+        }
+        async fn rmdir_with_identity(
+            &mut self,
+            path: &str,
+            recursive: bool,
+            identity: Option<&str>,
+        ) -> Result<(), ProviderError> {
+            self.purged.lock().unwrap().push(format!(
+                "rmdir_with_identity:{path}:{recursive}:{identity:?}"
+            ));
+            Err(ProviderError::Other("refused by the inner provider".into()))
         }
         async fn rename(&mut self, _from: &str, _to: &str) -> Result<(), ProviderError> {
             Ok(())
@@ -1107,6 +1155,37 @@ mod tests {
         }
         async fn server_info(&mut self) -> Result<String, ProviderError> {
             Ok("recording".into())
+        }
+    }
+
+    /// CodeRabbit CLI on #1745: the identity-checked removal reaches the
+    /// inner provider with its three arguments, and the inner answer comes
+    /// back as is; the plain removals are never called in its place.
+    #[tokio::test]
+    async fn an_identity_checked_removal_is_forwarded_to_the_inner_provider() {
+        for recursive in [false, true] {
+            let purged = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let inner = RecordingProvider {
+                content: Vec::new(),
+                download_targets: std::sync::Mutex::new(Vec::new()),
+                trash_note: None,
+                purge_live: false,
+                purged: purged.clone(),
+            };
+            let mut provider = CompressOverlayProvider::new(Box::new(inner), 3);
+            let outcome = provider
+                .rmdir_with_identity("/data/run", recursive, Some("ID-1"))
+                .await;
+            assert!(
+                matches!(&outcome, Err(ProviderError::Other(m)) if m == "refused by the inner provider"),
+                "{outcome:?}"
+            );
+            assert_eq!(
+                *purged.lock().unwrap(),
+                vec![format!(
+                    "rmdir_with_identity:/data/run:{recursive}:Some(\"ID-1\")"
+                )]
+            );
         }
     }
 

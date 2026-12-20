@@ -135,7 +135,6 @@ extern "C" {
     ) -> u32;
     fn LIBMTP_new_file_t() -> *mut LibmtpFile;
     fn LIBMTP_destroy_file_t(file: *mut LibmtpFile);
-    fn LIBMTP_FreeMemory(ptr: *mut c_void);
     fn LIBMTP_Clear_Errorstack(device: *mut LibmtpMtpDevice);
     fn LIBMTP_Get_Errorstack(device: *mut LibmtpMtpDevice) -> *mut LibmtpError;
 }
@@ -172,10 +171,15 @@ fn cstr_opt(p: *const c_char) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+/// Frees a string a `LIBMTP_Get_*` function returned. libmtp allocates it
+/// with malloc and documents that the caller frees it. `LIBMTP_FreeMemory`
+/// is only a wrapper around `free`, and it exists only from libmtp 1.1.21:
+/// calling it fails to link against 1.1.19 (Ubuntu 22.04) and 1.1.20
+/// (Debian 12).
 fn free_c_string(p: *mut c_char) {
     if !p.is_null() {
-        // SAFETY: p is checked non-null and, by this helper's callers, points to libmtp-owned memory returned by a LIBMTP_Get_* string function.
-        unsafe { LIBMTP_FreeMemory(p as *mut c_void) };
+        // SAFETY: p is checked non-null and, by this helper's callers, is a string a LIBMTP_Get_* function allocated with malloc and handed over to be freed once; on Linux libmtp and this process share the system C allocator, so free is the matching deallocator.
+        unsafe { libc::free(p as *mut c_void) };
     }
 }
 
@@ -577,6 +581,24 @@ fn process_exe_basename_matches(pid: i32, names: &[&str]) -> bool {
     names.contains(&base)
 }
 
+/// Request one SIGTERM through `send` per USB node holder `fuser` printed on
+/// stdout (space-separated pids). A token is skipped when it is not a pid, is
+/// ours (after a failed open libmtp may still hold a partial claim on the
+/// node), or does not name one single process.
+fn request_fuser_holder_sigterms(stdout: &str, self_pid: u32, mut send: impl FnMut(libc::pid_t)) {
+    for tok in stdout.split_whitespace() {
+        let Ok(pid) = tok.parse::<u32>() else {
+            continue;
+        };
+        if pid == self_pid {
+            continue;
+        }
+        if let Some(raw_pid) = crate::util::pid::single_process_pid(pid) {
+            send(raw_pid);
+        }
+    }
+}
+
 /// Best-effort: SIGTERM other processes still holding the USB device node.
 ///
 /// Never kill our own PID: after a failed open, libmtp may still hold a partial
@@ -591,25 +613,18 @@ fn force_release_usb_node(bus: u32, devnum: u8) {
     };
     // fuser prints space-separated PIDs on stdout (and may write noise on stderr).
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let self_pid = std::process::id();
-    for tok in stdout.split_whitespace() {
-        let Ok(pid) = tok.parse::<u32>() else {
-            continue;
-        };
-        if pid == 0 || pid == self_pid {
-            continue;
-        }
-        // SAFETY: pid is a nonzero non-self pid parsed from fuser output and sig is the fixed SIGTERM constant; kill takes no pointers and a dead pid just returns ESRCH.
+    request_fuser_holder_sigterms(&stdout, std::process::id(), |raw_pid| {
+        // SAFETY: request_fuser_holder_sigterms passes only a non-self pid in 1..=pid_t::MAX parsed from fuser output and sig is the fixed SIGTERM constant; kill takes no pointers and a dead pid just returns ESRCH.
         unsafe {
-            libc::kill(pid as i32, libc::SIGTERM);
+            libc::kill(raw_pid, libc::SIGTERM);
         }
         tracing::info!(
             target: "mtp",
-            pid,
+            pid = raw_pid,
             %node,
             "released system MTP claim: SIGTERM USB node holder"
         );
-    }
+    });
 }
 
 /// True if any process other than self holds `/dev/bus/usb/BBB/DDD`.
@@ -1463,9 +1478,7 @@ impl MtpBackend for LinuxLibmtpBackend {
 
             let result = if rc != 0 {
                 let msg = device_error_message(guard.device);
-                if msg.to_ascii_lowercase().contains("full")
-                    || rc as i32 == LIBMTP_ERROR_STORAGE_FULL
-                {
+                if msg.to_ascii_lowercase().contains("full") || rc == LIBMTP_ERROR_STORAGE_FULL {
                     Err(ProviderError::TransferFailed(format!(
                         "MTP upload failed (storage full?): {msg}"
                     )))
@@ -1617,6 +1630,49 @@ fn with_mutable_c_name<R>(name: CString, call: impl FnOnce(*mut c_char) -> R) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The pids `request_fuser_holder_sigterms` asks to signal for `stdout`,
+    /// recorded instead of sent.
+    fn fuser_sigterm_requests(stdout: &str, self_pid: u32) -> Vec<libc::pid_t> {
+        let mut sent = Vec::new();
+        request_fuser_holder_sigterms(stdout, self_pid, |raw_pid| sent.push(raw_pid));
+        sent
+    }
+
+    #[test]
+    fn fuser_holders_get_sigterm_except_self_zero_and_wrapping_pids() {
+        let self_pid = 4242;
+        assert_eq!(
+            fuser_sigterm_requests(" 1234  77\n", self_pid),
+            vec![1234, 77]
+        );
+        assert_eq!(
+            fuser_sigterm_requests(&libc::pid_t::MAX.to_string(), self_pid),
+            vec![libc::pid_t::MAX]
+        );
+        assert!(
+            fuser_sigterm_requests("4242", self_pid).is_empty(),
+            "never our own pid"
+        );
+        assert!(
+            fuser_sigterm_requests("0", self_pid).is_empty(),
+            "0 is our own group"
+        );
+        assert!(
+            fuser_sigterm_requests(&(libc::pid_t::MAX as u32 + 1).to_string(), self_pid).is_empty(),
+            "pid_t::MAX + 1 would wrap to a negative group id"
+        );
+        assert!(
+            fuser_sigterm_requests(&u32::MAX.to_string(), self_pid).is_empty(),
+            "u32::MAX would wrap to -1, every signalable process"
+        );
+        assert!(fuser_sigterm_requests("1234m abc", self_pid).is_empty());
+        assert_eq!(
+            fuser_sigterm_requests("0 4242 4294967295 1234 2147483648 77", self_pid),
+            vec![1234, 77],
+            "mixed output keeps only the single foreign processes, in order"
+        );
+    }
 
     #[test]
     fn an_upload_file_owns_a_c_heap_copy_of_its_name() {
