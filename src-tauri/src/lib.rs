@@ -9933,53 +9933,531 @@ fn is_cross_device_rename_error(err: &std::io::Error) -> bool {
 
 /// Copy `from` to `to`, then remove `from`. Used when rename hits EXDEV.
 /// Same-FS rename remains preferred (atomic); this path is for FUSE↔ext4 etc.
+///
+/// Three steps, each finished before the next starts. The whole source is
+/// first copied into a private folder beside `to`, on the destination's
+/// volume ([`MovePreparation`]): until it is complete nothing at `to` has
+/// changed, a link there included, and a copy that fails, or meets a
+/// download stage, removes only that folder. The copy is then published at
+/// `to` by renames on that volume ([`publish_moved`]): with `NoReplace` it
+/// never replaces anything another writer put at `to` meanwhile, and is
+/// refused where the volume cannot promise that; with `Replace` a folder is
+/// merged into one already there, whose other entries stay. Last, the source
+/// is removed, each entry only while it is the one the copy read
+/// ([`SourceTaker`]). Two volumes have no common commit: a failure while
+/// publishing leaves `to` partly merged (what it already replaced is not
+/// restored) and the source whole.
 async fn copy_then_delete_local(
     from: &std::path::Path,
     to: &std::path::Path,
+    publish: LocalPublish,
 ) -> Result<(), String> {
-    // What stands at the destination is replaced as rename replaces it: a
-    // link there is removed as itself, never written through to the file it
-    // names (deep-scan 39, 40).
-    if std::fs::symlink_metadata(to).is_ok_and(|meta| meta.file_type().is_symlink()) {
-        remove_local_file_or_link(to)
-            .await
-            .map_err(|e| format!("Failed to replace the link at the destination: {}", e))?;
+    // A move refuses a folder that holds a download stage, before anything
+    // changes at either end. A stage made after this walk stops the copy
+    // into the private folder, still before anything changes at `to`.
+    if local_delete_walks_into(from) {
+        if let Some(stage) = find_download_stage(from, 0).await? {
+            return Err(format!(
+                "Cannot move a directory containing a download stage: {}",
+                stage.display()
+            ));
+        }
+    }
+    if to.starts_with(from) {
+        return Err(format!("Cannot move {} into itself", from.display()));
     }
     let source = std::fs::symlink_metadata(from)
         .map_err(|e| format!("Failed to read the source of a cross-device move: {}", e))?;
-    // A link is moved as rename moves it: the same link at the destination,
-    // never a copy of what it points to.
+    if publish == LocalPublish::NoReplace && local_entry_present(to) {
+        return Err(format!("{DEST_EXISTS_MARKER}: {}", to.display()));
+    }
+    let prepared = MovePreparation::beside(to)?;
+    let staged = prepared.entry();
+    let mut copied = MovedSources::default();
     if source.file_type().is_symlink() {
+        // A link is moved as rename moves it: the same link at the
+        // destination, never a copy of what it points to.
         let target = tokio::fs::read_link(from)
             .await
             .map_err(|e| format!("Failed to read the link for a cross-device move: {}", e))?;
-        if std::fs::symlink_metadata(to).is_ok_and(|meta| meta.is_file()) {
-            tokio::fs::remove_file(to)
-                .await
-                .map_err(|e| format!("Failed to replace the destination: {}", e))?;
-        }
-        recreate_link(&source, &target, to).await?;
-        remove_local_file_or_link(from)
-            .await
-            .map_err(|e| format!("Failed to remove source after cross-device move: {}", e))?;
-        return Ok(());
-    }
-    if local_delete_walks_into(from) {
-        // The links inside the folder move with it, as rename moves them: the
-        // copy recreates each, and the source is removed only after.
-        copy_dir_recursive(from, to, 0, NestedLinks::Recreate).await?;
-        tokio::fs::remove_dir_all(from)
-            .await
-            .map_err(|e| format!("Failed to remove source after cross-device move: {}", e))?;
+        recreate_link(&source, &target, &staged).await?;
+        copied
+            .entries
+            .insert(from.to_path_buf(), SourceStamp::of(&source));
+    } else if source.is_dir() {
+        // The links inside the folder move with it, as rename moves them.
+        copied = copy_dir_for_move(from, &staged).await?;
     } else {
-        tokio::fs::copy(from, to)
+        tokio::fs::copy(from, &staged)
             .await
             .map_err(|e| format!("Failed to copy for cross-device move: {}", e))?;
-        tokio::fs::remove_file(from)
+        copied
+            .entries
+            .insert(from.to_path_buf(), SourceStamp::of(&source));
+    }
+    #[cfg(test)]
+    move_hook::at("before the publication", &staged);
+    publish_moved(&staged, to, publish).await?;
+    drop(prepared);
+
+    let mut taker = SourceTaker::beside(from);
+    let removal = if source.is_dir() {
+        remove_moved_source(from, to, &copied, &mut taker, 0).await
+    } else {
+        match copied.entries.get(from) {
+            Some(stamp) => taker.take(from, stamp).await,
+            None => Ok(false),
+        }
+    };
+    let (kept_aside, untaken) = (std::mem::take(&mut taker.kept), taker.untaken);
+    drop(taker);
+    // The copy is published whatever happens below: each note says what of
+    // the source is still there, and why.
+    let mut notes = Vec::new();
+    match removal {
+        Err(e) => notes.push(format!("removing the source failed: {e}")),
+        Ok(false) => notes.push(
+            "part of the source was kept: a download stage, or an entry that appeared, changed, or could not be set aside to be removed safely, is still in it"
+                .to_string(),
+        ),
+        Ok(true) => {}
+    }
+    if untaken > 0 {
+        notes.push(format!(
+            "{untaken} source entries could not be set aside on their volume, and were kept rather than removed by name"
+        ));
+    }
+    if !kept_aside.is_empty() {
+        notes.push(format!(
+            "what was set aside during the move, and could not go back or be removed, is kept at {}",
+            kept_aside
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    if notes.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "Copied to {}, but {}",
+        to.display(),
+        notes.join("; ")
+    ))
+}
+
+/// The private folder a cross-device move copies its source into, beside
+/// the destination and on its volume, so that publishing is a rename there.
+/// Its name is a reserved one ([`crate::providers::atomic_write::is_download_staging_dir_name`]):
+/// watchers and scans never take it, or what it holds, for content. Removed
+/// with what is left in it when dropped.
+struct MovePreparation {
+    dir: tempfile::TempDir,
+    name: std::ffi::OsString,
+}
+
+impl MovePreparation {
+    const DIR_PREFIX: &'static str = ".aeroftp-move-";
+
+    fn beside(to: &std::path::Path) -> Result<Self, String> {
+        let name = to
+            .file_name()
+            .ok_or_else(|| format!("Cannot move to {}: no file name", to.display()))?
+            .to_os_string();
+        let parent = match to.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent,
+            _ => std::path::Path::new("."),
+        };
+        let mut builder = tempfile::Builder::new();
+        builder.prefix(Self::DIR_PREFIX);
+        // Private from its creation (0700), as a download stage is.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(std::fs::Permissions::from_mode(0o700));
+        }
+        let dir = builder
+            .tempdir_in(parent)
+            .map_err(|e| format!("Failed to prepare the move to {}: {}", to.display(), e))?;
+        // The ACL entries a macOS folder inherits are evaluated before its
+        // mode: they are removed while the folder is empty, as for a stage.
+        #[cfg(target_os = "macos")]
+        std::fs::File::open(dir.path())
+            .and_then(|folder| crate::macos_acl::clear(&folder))
+            .map_err(|e| {
+                format!(
+                    "Failed to prepare the move to {}: the folder could not be kept private: {}",
+                    to.display(),
+                    e
+                )
+            })?;
+        Ok(Self { dir, name })
+    }
+
+    /// Where the copy of the source goes.
+    fn entry(&self) -> PathBuf {
+        self.dir.path().join(&self.name)
+    }
+}
+
+/// Publishes the copy `staged` of a cross-device move at `to`, by renames
+/// on `to`'s volume. Nothing at `to`: the copy takes the name with the
+/// rename that refuses an existing one, and with `NoReplace` an entry that
+/// appeared there meanwhile stays (`DEST_EXISTS`), as does any entry where
+/// the volume has no such rename (refused, nothing changed). With `Replace`
+/// a file or a link replaces what is at `to`, a link there as itself; a
+/// folder is merged into a folder there ([`merge_moved`]), after a check of
+/// the whole tree, so a file meeting a folder (or the reverse) is refused
+/// before anything changes.
+async fn publish_moved(
+    staged: &std::path::Path,
+    to: &std::path::Path,
+    publish: LocalPublish,
+) -> Result<(), String> {
+    let staged_dir = local_delete_walks_into(staged);
+    for _ in 0..2 {
+        let dest = match std::fs::symlink_metadata(to) {
+            Ok(dest) => Some(dest),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(format!("Failed to read the destination: {}", e)),
+        };
+        let Some(dest) = dest else {
+            match rename_no_replace(staged, to) {
+                Ok(()) => return Ok(()),
+                // Taken meanwhile: kept with `NoReplace`, looked at again
+                // with `Replace`.
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if publish == LocalPublish::NoReplace {
+                        return Err(format!("{DEST_EXISTS_MARKER}: {}", to.display()));
+                    }
+                    continue;
+                }
+                Err(e) if is_no_replace_unavailable(&e) => {
+                    if publish == LocalPublish::NoReplace {
+                        return Err(format!(
+                            "{NO_REPLACE_UNAVAILABLE_MARKER}: {}: this volume can only add an entry by replacing what is at its name, so a move that must not overwrite is refused there",
+                            to.display()
+                        ));
+                    }
+                    return tokio::fs::rename(staged, to)
+                        .await
+                        .map_err(|e| format!("Failed to publish the move: {}", e));
+                }
+                Err(e) => return Err(format!("Failed to publish the move: {}", e)),
+            }
+        };
+        if publish == LocalPublish::NoReplace {
+            return Err(format!("{DEST_EXISTS_MARKER}: {}", to.display()));
+        }
+        if dest.file_type().is_symlink() {
+            // A link at the destination is replaced as itself, never
+            // written through.
+            if staged_dir {
+                remove_local_file_or_link(to)
+                    .await
+                    .map_err(|e| format!("Failed to replace the link at the destination: {}", e))?;
+                continue;
+            }
+        } else if dest.is_dir() != staged_dir {
+            return Err(format!(
+                "Cannot move a {} over the {} at {}",
+                if staged_dir { "folder" } else { "file" },
+                if dest.is_dir() { "folder" } else { "file" },
+                to.display()
+            ));
+        } else if staged_dir {
+            check_merge(staged, to, 0)?;
+            return merge_moved(staged, to, 0).await;
+        }
+        return tokio::fs::rename(staged, to)
             .await
-            .map_err(|e| format!("Failed to remove source after cross-device move: {}", e))?;
+            .map_err(|e| format!("Failed to publish the move: {}", e));
+    }
+    Err(format!(
+        "The destination {} kept changing during the move",
+        to.display()
+    ))
+}
+
+/// Whether the copy `staged` can be merged into the folder `dest` without
+/// meeting a file where it has a folder, a folder where it has a file, or a
+/// link inside `dest`, which a merge never goes through. Read before any
+/// change, so such a move is refused with `dest` as it was.
+fn check_merge(staged: &std::path::Path, dest: &std::path::Path, depth: u32) -> Result<(), String> {
+    if depth > 50 {
+        return Err("Directory nesting too deep (max 50 levels)".to_string());
+    }
+    let entries =
+        std::fs::read_dir(staged).map_err(|e| format!("Failed to read directory: {}", e))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("Failed to read entry: {}", e))?;
+        let ours = entry.path();
+        let theirs = dest.join(entry.file_name());
+        let theirs_meta = match std::fs::symlink_metadata(&theirs) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("Failed to read the destination: {}", e)),
+        };
+        refuse_link_destination(&theirs)?;
+        let ours_dir = local_delete_walks_into(&ours);
+        if ours_dir != theirs_meta.is_dir() {
+            return Err(format!(
+                "Cannot move a {} over the {} at {}",
+                if ours_dir { "folder" } else { "file" },
+                if theirs_meta.is_dir() {
+                    "folder"
+                } else {
+                    "file"
+                },
+                theirs.display()
+            ));
+        }
+        if ours_dir {
+            check_merge(&ours, &theirs, depth + 1)?;
+        }
     }
     Ok(())
+}
+
+/// Moves every entry of the copy `staged` into the folder `dest`, which
+/// [`check_merge`] read: a new name with the rename that refuses an existing
+/// one, a file or a link over the file of the same name, a folder into the
+/// folder of the same name. The entries of `dest` the copy does not name
+/// stay.
+async fn merge_moved(
+    staged: &std::path::Path,
+    dest: &std::path::Path,
+    depth: u32,
+) -> Result<(), String> {
+    if depth > 50 {
+        return Err("Directory nesting too deep (max 50 levels)".to_string());
+    }
+    let mut entries = tokio::fs::read_dir(staged)
+        .await
+        .map_err(|e| format!("Failed to read directory: {}", e))?;
+    while let Some(entry) = entries
+        .next_entry()
+        .await
+        .map_err(|e| format!("Failed to read entry: {}", e))?
+    {
+        let ours = entry.path();
+        let theirs = dest.join(entry.file_name());
+        let ours_dir = local_delete_walks_into(&ours);
+        match std::fs::symlink_metadata(&theirs) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                match rename_no_replace(&ours, &theirs) {
+                    Ok(()) => continue,
+                    Err(e) if is_no_replace_unavailable(&e) => {
+                        tokio::fs::rename(&ours, &theirs)
+                            .await
+                            .map_err(|e| format!("Failed to publish the move: {}", e))?;
+                        continue;
+                    }
+                    Err(e) => {
+                        return Err(format!(
+                            "Failed to publish the move at {}: {}",
+                            theirs.display(),
+                            e
+                        ))
+                    }
+                }
+            }
+            Err(e) => return Err(format!("Failed to read the destination: {}", e)),
+            Ok(meta) if meta.is_dir() && ours_dir => {
+                Box::pin(merge_moved(&ours, &theirs, depth + 1)).await?;
+            }
+            Ok(meta) if !meta.is_dir() && !ours_dir && !meta.file_type().is_symlink() => {
+                tokio::fs::rename(&ours, &theirs)
+                    .await
+                    .map_err(|e| format!("Failed to publish the move: {}", e))?;
+            }
+            Ok(_) => {
+                return Err(format!(
+                    "{} changed during the move, and the move stopped there",
+                    theirs.display()
+                ))
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Removes the source entries of a cross-device move. An entry is taken
+/// first: renamed, as whatever is at its name at that instant, into a
+/// private folder beside the source, on its volume, where nothing else can
+/// name it. What was taken is then compared with what the copy read: the
+/// same entry is removed there; another one (a download published over the
+/// name, a write since) goes back to its name with the rename that refuses
+/// an existing one, and, if the name was taken again meanwhile, stays in
+/// the private folder, which is then kept and named to the user. An entry
+/// that cannot be taken (the folder cannot be made, or the volume refuses
+/// the rename: another device mounted inside the source, a FUSE mount
+/// without renames across folders) is kept, never removed by name: the move
+/// then reports a copy with its source kept.
+///
+/// The private folder is never removed recursively: only with `remove_dir`
+/// once it is empty, when the taker is dropped, so an error later in the
+/// removal, or a cancelled move, keeps what it holds.
+struct SourceTaker {
+    parent: PathBuf,
+    area: Option<PathBuf>,
+    unavailable: bool,
+    next: u64,
+    kept: Vec<PathBuf>,
+    untaken: usize,
+}
+
+impl SourceTaker {
+    fn beside(source: &std::path::Path) -> Self {
+        let parent = match source.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+            _ => PathBuf::from("."),
+        };
+        Self {
+            parent,
+            area: None,
+            unavailable: false,
+            next: 0,
+            kept: Vec::new(),
+            untaken: 0,
+        }
+    }
+
+    /// A new name in the private folder, made on first use; `None` where it
+    /// cannot be made.
+    fn aside(&mut self) -> Option<PathBuf> {
+        #[cfg(test)]
+        if move_hook::denied("the area") {
+            self.unavailable = true;
+        }
+        if self.unavailable {
+            return None;
+        }
+        if self.area.is_none() {
+            let mut builder = tempfile::Builder::new();
+            builder.prefix(MovePreparation::DIR_PREFIX);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                builder.permissions(std::fs::Permissions::from_mode(0o700));
+            }
+            match builder.tempdir_in(&self.parent) {
+                // Kept from the start: removed only once empty (`Drop`).
+                Ok(area) => self.area = Some(area.keep()),
+                Err(_) => {
+                    self.unavailable = true;
+                    return None;
+                }
+            }
+        }
+        let area = self.area.as_ref()?;
+        self.next += 1;
+        Some(area.join(self.next.to_string()))
+    }
+
+    /// Removes the source entry `path` if it is the one `stamp` describes:
+    /// `Ok(true)` when it is gone, `Ok(false)` when it was kept.
+    async fn take(&mut self, path: &std::path::Path, stamp: &SourceStamp) -> Result<bool, String> {
+        #[cfg(test)]
+        move_hook::at("before the take", path);
+        let Some(aside) = self.aside() else {
+            self.untaken += 1;
+            return Ok(false);
+        };
+        #[cfg(test)]
+        let taken = if move_hook::denied("the take") {
+            Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+        } else {
+            std::fs::rename(path, &aside)
+        };
+        #[cfg(not(test))]
+        let taken = std::fs::rename(path, &aside);
+        match taken {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+            Err(_) => {
+                self.untaken += 1;
+                return Ok(false);
+            }
+        }
+        #[cfg(test)]
+        move_hook::at("after the take", path);
+        let same =
+            std::fs::symlink_metadata(&aside).is_ok_and(|taken| SourceStamp::of(&taken) == *stamp);
+        if !same {
+            if rename_no_replace(&aside, path).is_err() {
+                self.kept.push(aside);
+            }
+            return Ok(false);
+        }
+        #[cfg(test)]
+        let removed = if move_hook::denied("the removal") {
+            Err(std::io::Error::other("refused by the test"))
+        } else {
+            remove_local_file_or_link(&aside).await
+        };
+        #[cfg(not(test))]
+        let removed = remove_local_file_or_link(&aside).await;
+        removed.map_err(|e| {
+            self.kept.push(aside.clone());
+            format!("Failed to remove source after cross-device move: {}", e)
+        })?;
+        Ok(true)
+    }
+}
+
+impl Drop for SourceTaker {
+    fn drop(&mut self) {
+        if let Some(area) = &self.area {
+            let _ = std::fs::remove_dir(area);
+        }
+    }
+}
+
+/// The seams of a cross-device move, where a test puts what comes in a
+/// window (after a file of the copy, before the publication, around the
+/// take of a source entry), with the path at hand, and the steps it makes
+/// fail. Only the Unix tests set them (`local_link_tests`).
+#[cfg(test)]
+mod move_hook {
+    use std::cell::RefCell;
+    use std::collections::{HashMap, HashSet};
+    use std::path::Path;
+
+    type Hooks = HashMap<&'static str, Box<dyn FnOnce(&Path)>>;
+
+    thread_local! {
+        static HOOKS: RefCell<Hooks> = RefCell::new(HashMap::new());
+        static DENIED: RefCell<HashSet<&'static str>> = RefCell::new(HashSet::new());
+    }
+
+    /// Runs `hook` once, on this thread, at the next `point`.
+    #[cfg(unix)]
+    pub(super) fn set(point: &'static str, hook: impl FnOnce(&Path) + 'static) {
+        HOOKS.with(|hooks| hooks.borrow_mut().insert(point, Box::new(hook)));
+    }
+
+    pub(super) fn at(point: &'static str, path: &Path) {
+        if let Some(hook) = HOOKS.with(|hooks| hooks.borrow_mut().remove(point)) {
+            hook(path);
+        }
+    }
+
+    /// Makes the step `step` fail on this thread until [`allow_all`].
+    #[cfg(unix)]
+    pub(super) fn deny(step: &'static str) {
+        DENIED.with(|denied| denied.borrow_mut().insert(step));
+    }
+
+    pub(super) fn denied(step: &'static str) -> bool {
+        DENIED.with(|denied| denied.borrow().contains(step))
+    }
+
+    #[cfg(unix)]
+    pub(super) fn allow_all() {
+        DENIED.with(|denied| denied.borrow_mut().clear());
+    }
 }
 
 /// Rename or move a local file or folder; its file tags (and those of
@@ -10038,14 +10516,37 @@ async fn rename_local_file_admitted(
         return Err(format!("{DEST_EXISTS_MARKER}: {to}"));
     }
 
-    match tokio::fs::rename(&from, &to).await {
+    // The check above leaves a window: without overwrite the rename itself
+    // refuses an entry that appeared at `to` since. A volume with no such
+    // rename keeps the check alone, as before.
+    let renamed = if overwrite == Some(false) {
+        match move_no_replace(std::path::Path::new(&from), std::path::Path::new(&to)) {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Err(format!("{DEST_EXISTS_MARKER}: {to}"));
+            }
+            Err(e) if is_move_source_kept(&e) => {
+                return Err(format!(
+                    "Failed to rename: {to} was made, but {from} could not be removed and is kept"
+                ));
+            }
+            Err(e) if is_no_replace_unavailable(&e) => tokio::fs::rename(&from, &to).await,
+            other => other,
+        }
+    } else {
+        tokio::fs::rename(&from, &to).await
+    };
+    match renamed {
         Ok(()) => Ok(()),
         // FUSE MTP (gvfs) ↔ disk, bind mounts, etc.: rename is EXDEV.
         // Live case: phone path under /run/user/.../gvfs/mtp:host=... → $HOME.
         Err(e) if is_cross_device_rename_error(&e) => {
-            copy_then_delete_local(std::path::Path::new(&from), std::path::Path::new(&to))
-                .await
-                .map_err(|msg| format!("Failed to rename (cross-device fallback): {}", msg))?;
+            copy_then_delete_local(
+                std::path::Path::new(&from),
+                std::path::Path::new(&to),
+                LocalPublish::for_overwrite(overwrite),
+            )
+            .await
+            .map_err(|msg| format!("Failed to rename (cross-device fallback): {}", msg))?;
             Ok(())
         }
         Err(e) => Err(format!("Failed to rename: {}", e)),
@@ -10123,6 +10624,7 @@ async fn copy_local_file_admitted(
                     NestedLinks::Skip,
                     Some(&cancel),
                     publish,
+                    None,
                 ))
                 .map_err(crate::sync::IpcError::from)
         } else {
@@ -10890,12 +11392,59 @@ pub(crate) fn rename_no_replace(
     temp: &std::path::Path,
     to: &std::path::Path,
 ) -> std::io::Result<()> {
+    rename_no_replace_keeping(temp, to, false)
+}
+
+/// [`rename_no_replace`] for a move the user asked for: where it takes the
+/// hard link, a source whose name cannot then be removed is an error
+/// ([`is_move_source_kept`]), with the file at both names, never a move
+/// reported done. For a copy's temporary that is only a leftover name.
+#[cfg(not(windows))]
+pub(crate) fn move_no_replace(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    rename_no_replace_keeping(from, to, true)
+}
+
+#[cfg(windows)]
+pub(crate) fn move_no_replace(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    rename_no_replace(from, to)
+}
+
+/// What [`move_no_replace`] returns when the file reached `to` but its
+/// source name stayed.
+#[derive(Debug)]
+#[cfg_attr(windows, allow(dead_code))]
+struct MoveSourceKept;
+
+impl std::fmt::Display for MoveSourceKept {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the file reached its new name, but its old name could not be removed")
+    }
+}
+
+impl std::error::Error for MoveSourceKept {}
+
+pub(crate) fn is_move_source_kept(error: &std::io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|inner| inner.is::<MoveSourceKept>())
+}
+
+#[cfg(not(windows))]
+fn rename_no_replace_keeping(
+    temp: &std::path::Path,
+    to: &std::path::Path,
+    source_kept_is_an_error: bool,
+) -> std::io::Result<()> {
     #[cfg(test)]
     let unsupported = NEITHER_NO_REPLACE_NOR_LINK.with(std::cell::Cell::get);
     #[cfg(not(test))]
     let unsupported = false;
+    #[cfg(test)]
+    let native = !unsupported && !ONLY_HARD_LINKS.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    let native = !unsupported;
     #[cfg(target_os = "linux")]
-    if !unsupported {
+    if native {
         use std::os::unix::ffi::OsStrExt;
         let source = std::ffi::CString::new(temp.as_os_str().as_bytes())?;
         let target = std::ffi::CString::new(to.as_os_str().as_bytes())?;
@@ -10918,7 +11467,7 @@ pub(crate) fn rename_no_replace(
         }
     }
     #[cfg(target_os = "macos")]
-    if !unsupported {
+    if native {
         use std::os::unix::ffi::OsStrExt;
         let source = std::ffi::CString::new(temp.as_os_str().as_bytes())?;
         let target = std::ffi::CString::new(to.as_os_str().as_bytes())?;
@@ -10940,7 +11489,18 @@ pub(crate) fn rename_no_replace(
     };
     match linked {
         Ok(()) => {
-            if std::fs::remove_file(temp).is_err() {
+            #[cfg(test)]
+            let unlinked = if UNLINK_AFTER_LINK_FAILS.with(std::cell::Cell::get) {
+                Err(std::io::Error::from_raw_os_error(libc::EACCES))
+            } else {
+                std::fs::remove_file(temp)
+            };
+            #[cfg(not(test))]
+            let unlinked = std::fs::remove_file(temp);
+            if unlinked.is_err() {
+                if source_kept_is_an_error {
+                    return Err(std::io::Error::other(MoveSourceKept));
+                }
                 warn!("Copy published, but its temporary name could not be removed");
             }
             Ok(())
@@ -10999,6 +11559,11 @@ thread_local! {
     /// The filesystem under the test has neither a no-replace rename nor
     /// hard links.
     pub(crate) static NEITHER_NO_REPLACE_NOR_LINK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The filesystem under the test has hard links but no native no-replace
+    /// rename.
+    static ONLY_HARD_LINKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The removal of the old name after the hard link fails.
+    static UNLINK_AFTER_LINK_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Run once where a publication finds neither atomic step, the moment
     /// another writer can reach the name.
     static WHERE_NEITHER_STEP_EXISTS: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
@@ -12571,6 +13136,7 @@ mod native_local_copy_tests {
             NestedLinks::Skip,
             Some(&AtomicBool::new(false)),
             LocalPublish::NoReplace,
+            None,
         )
         .await;
         let error = copied.expect_err("the folder is there");
@@ -12598,6 +13164,7 @@ mod native_local_copy_tests {
             NestedLinks::Skip,
             Some(&AtomicBool::new(false)),
             LocalPublish::NoReplace,
+            None,
         )
         .await;
         NEITHER_NO_REPLACE_NOR_LINK.with(|unsupported| unsupported.set(false));
@@ -12659,13 +13226,147 @@ async fn recreate_link(
     made.map_err(|e| format!("Failed to recreate the link for a cross-device move: {}", e))
 }
 
-async fn copy_dir_recursive(
+/// What the copy of a cross-device folder move read at its source, before
+/// copying it: the folders it made at the destination, and a stamp of each
+/// file and link. The removal of the source takes only what is still as the
+/// copy read it.
+#[derive(Default)]
+struct MovedSources {
+    dirs: HashSet<PathBuf>,
+    entries: HashMap<PathBuf, SourceStamp>,
+}
+
+/// The identity of a source entry as the copy read it. A file replaced
+/// since (a download publishes by renaming a new file over the name), or
+/// written to, differs in one of these: on Unix its device and inode, and
+/// everywhere its length or its modification or creation time. A platform
+/// that does not report a time leaves it out of the comparison.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SourceStamp {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    created: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    file: (u64, u64),
+}
+
+impl SourceStamp {
+    fn of(meta: &std::fs::Metadata) -> Self {
+        Self {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            created: meta.created().ok(),
+            #[cfg(unix)]
+            file: {
+                use std::os::unix::fs::MetadataExt;
+                (meta.dev(), meta.ino())
+            },
+        }
+    }
+}
+
+impl MovedSources {
+    /// Whether the entry at `path`, now `meta`, is the one the copy read.
+    fn still_copied(&self, path: &std::path::Path, meta: &std::fs::Metadata) -> bool {
+        self.entries
+            .get(path)
+            .is_some_and(|stamp| *stamp == SourceStamp::of(meta))
+    }
+}
+
+/// [`copy_dir_recursive_cancellable`] for a move: links are recreated, and
+/// the copy returns what it read at the source for [`remove_moved_source`].
+async fn copy_dir_for_move(
     src: &std::path::Path,
     dst: &std::path::Path,
+) -> Result<MovedSources, String> {
+    let mut copied = MovedSources::default();
+    copy_dir_recursive_cancellable(
+        src,
+        dst,
+        0,
+        NestedLinks::Recreate,
+        None,
+        LocalPublish::Replace,
+        Some(&mut copied),
+    )
+    .await?;
+    Ok(copied)
+}
+
+/// Removes the source of a cross-device folder move once its copy is at
+/// `dst`. Only an entry the copy read (`copied`) and put at the destination
+/// is removed, and only while it is still the entry the copy read; a folder
+/// only if the copy made it, and once it is empty (`remove_dir`, never a
+/// recursive delete). So nothing that appeared or changed after the copy
+/// went by is lost with the source: a download stage made in a folder
+/// already copied, a file a download published over a copied one, a new
+/// file or folder, a new file whose name was already at a destination the
+/// copy merged into. A stage met here is left alone with what it holds.
+/// `Ok(false)` when something was kept, and with it the folders above it.
+async fn remove_moved_source(
+    src: &std::path::Path,
+    dst: &std::path::Path,
+    copied_sources: &MovedSources,
+    taker: &mut SourceTaker,
     depth: u32,
-    links: NestedLinks,
-) -> Result<(), String> {
-    copy_dir_recursive_cancellable(src, dst, depth, links, None, LocalPublish::Replace).await
+) -> Result<bool, String> {
+    if depth > 50 {
+        return Err("Directory nesting too deep (max 50 levels)".to_string());
+    }
+    let mut whole = true;
+    let mut entries = tokio::fs::read_dir(src)
+        .await
+        .map_err(|e| format!("Failed to read directory: {}", e))?;
+    while let Some(entry) = entries
+        .next_entry()
+        .await
+        .map_err(|e| format!("Failed to read entry: {}", e))?
+    {
+        let path = entry.path();
+        let copied = dst.join(entry.file_name());
+        let metadata = tokio::fs::symlink_metadata(&path)
+            .await
+            .map_err(|e| format!("Failed to read metadata: {}", e))?;
+        if metadata.is_dir() {
+            if crate::providers::atomic_write::is_download_staging_name(&entry.file_name()) {
+                whole = false;
+                continue;
+            }
+            if !copied_sources.dirs.contains(&path) {
+                whole = false;
+                continue;
+            }
+            whole &= Box::pin(remove_moved_source(
+                &path,
+                &copied,
+                copied_sources,
+                taker,
+                depth + 1,
+            ))
+            .await?;
+        } else if let Some(stamp) = copied_sources
+            .entries
+            .get(&path)
+            .filter(|_| copied_sources.still_copied(&path, &metadata))
+            .filter(|_| std::fs::symlink_metadata(&copied).is_ok())
+        {
+            whole &= taker.take(&path, stamp).await?;
+        } else {
+            whole = false;
+        }
+    }
+    if !whole {
+        return Ok(false);
+    }
+    match tokio::fs::remove_dir(src).await {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty => Ok(false),
+        Err(e) => Err(format!(
+            "Failed to remove source after cross-device move: {}",
+            e
+        )),
+    }
 }
 
 /// The first download stage folder below `dir`, without following links.
@@ -12701,9 +13402,10 @@ async fn find_download_stage(
     Ok(None)
 }
 
-/// [`copy_dir_recursive`] that observes `cancel` between entries and copies
-/// each file with [`copy_file_cancellable`] (run on the blocking pool by its
-/// caller, `copy_local_file`).
+/// Copies the folder `src` to `dst`. With `cancel`, observes it between
+/// entries and copies each file with [`copy_file_cancellable`] (run on the
+/// blocking pool by its caller, `copy_local_file`). With `record`, notes what
+/// it read at the source for a move ([`copy_dir_for_move`]).
 async fn copy_dir_recursive_cancellable(
     src: &std::path::Path,
     dst: &std::path::Path,
@@ -12711,22 +13413,14 @@ async fn copy_dir_recursive_cancellable(
     links: NestedLinks,
     cancel: Option<&AtomicBool>,
     publish: LocalPublish,
+    mut record: Option<&mut MovedSources>,
 ) -> Result<(), String> {
     if depth > 50 {
         return Err("Directory nesting too deep (max 50 levels)".to_string());
     }
-    // A move refuses a folder that holds a download stage. It must refuse
-    // before it writes anything: found halfway, the files copied so far
-    // would already have replaced the destination's. The check in the loop
-    // below still catches a stage made after this walk.
-    if depth == 0 && links == NestedLinks::Recreate {
-        if let Some(stage) = find_download_stage(src, 0).await? {
-            return Err(format!(
-                "Cannot move a directory containing a download stage: {}",
-                stage.display()
-            ));
-        }
-    }
+    // A move refused a folder holding a download stage before calling this
+    // (`copy_then_delete_local`); the check in the loop below catches a
+    // stage made since.
     refuse_link_destination(dst)?;
     match publish {
         LocalPublish::Replace => tokio::fs::create_dir_all(dst)
@@ -12778,6 +13472,11 @@ async fn copy_dir_recursive_cancellable(
                     .await
                     .map_err(|e| format!("Failed to read link: {}", e))?;
                 recreate_link(&metadata, &target, &dst_path).await?;
+                if let Some(record) = record.as_deref_mut() {
+                    record
+                        .entries
+                        .insert(src_path.clone(), SourceStamp::of(&metadata));
+                }
             }
             continue;
         }
@@ -12791,6 +13490,9 @@ async fn copy_dir_recursive_cancellable(
                 }
                 continue;
             }
+            if let Some(record) = record.as_deref_mut() {
+                record.dirs.insert(src_path.clone());
+            }
             Box::pin(copy_dir_recursive_cancellable(
                 &src_path,
                 &dst_path,
@@ -12798,6 +13500,7 @@ async fn copy_dir_recursive_cancellable(
                 links,
                 cancel,
                 publish,
+                record.as_deref_mut(),
             ))
             .await?;
         } else if let Some(cancel) = cancel {
@@ -12817,6 +13520,13 @@ async fn copy_dir_recursive_cancellable(
                 .await
                 .map_err(|e| format!("Failed to copy file: {}", e))?;
         }
+        // The stamp is the one read before the copy: a change during the
+        // copy makes the source differ from it, and the source is kept.
+        if let Some(record) = record.as_deref_mut().filter(|_| !metadata.is_dir()) {
+            #[cfg(test)]
+            move_hook::at("after a copied file", &src_path);
+            record.entries.insert(src_path, SourceStamp::of(&metadata));
+        }
     }
     Ok(())
 }
@@ -12825,9 +13535,417 @@ async fn copy_dir_recursive_cancellable(
 #[cfg(all(test, unix))]
 mod local_link_tests {
     use super::{
-        copy_dir_recursive, copy_local_file_with, copy_then_delete_local, local_delete_walks_into,
-        remove_local_file_or_link,
+        copy_dir_recursive_cancellable, copy_local_file_with, copy_then_delete_local,
+        local_delete_walks_into, remove_local_file_or_link, remove_moved_source,
     };
+
+    /// CodeRabbit on #1666 (review 6431368305): a cross-device move onto a
+    /// link, of a folder that holds a download stage, is refused before the
+    /// link is removed. The link and what it names stay as they were.
+    #[tokio::test]
+    async fn a_move_refused_for_a_stage_keeps_the_link_at_the_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        let stage = source.join(".aeroftp-fallback-dl-active");
+        std::fs::create_dir_all(&stage).unwrap();
+        std::fs::write(stage.join("partial"), b"pending").unwrap();
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        std::fs::write(elsewhere.join("kept.txt"), b"kept").unwrap();
+        let link = dir.path().join("moved");
+        std::os::unix::fs::symlink(&elsewhere, &link).unwrap();
+
+        let refused = copy_then_delete_local(&source, &link, crate::LocalPublish::Replace).await;
+        assert!(
+            refused
+                .as_ref()
+                .is_err_and(|e| e.contains("download stage")),
+            "{refused:?}"
+        );
+        assert!(std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(std::fs::read_link(&link).unwrap(), elsewhere);
+        assert_eq!(std::fs::read(elsewhere.join("kept.txt")).unwrap(), b"kept");
+        assert_eq!(std::fs::read(stage.join("partial")).unwrap(), b"pending");
+    }
+
+    /// CodeRabbit on #1666 (review 6431368305): the source of a move is
+    /// removed only as far as its copy went. A download stage made in a
+    /// folder the copy had already passed, a file that appeared there, a file
+    /// a download published over a copied one (same length and times, a new
+    /// file under the name), a new file whose name the destination already
+    /// held, and a new empty folder all stay with the source; what was
+    /// copied goes. A source copied whole goes whole.
+    #[tokio::test]
+    async fn the_source_of_a_move_keeps_what_appeared_after_its_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        let moved = dir.path().join("moved");
+        std::fs::create_dir_all(source.join("sub")).unwrap();
+        std::fs::write(source.join("sub/a.txt"), b"a").unwrap();
+        std::fs::write(source.join("top.txt"), b"top").unwrap();
+        std::fs::write(source.join("published.txt"), b"old").unwrap();
+        std::fs::create_dir_all(&moved).unwrap();
+        std::fs::write(moved.join("theirs.txt"), b"theirs").unwrap();
+        let copied = super::copy_dir_for_move(&source, &moved).await.unwrap();
+        let stage = source.join("sub/.aeroftp-fallback-dl-late");
+        std::fs::create_dir(&stage).unwrap();
+        std::fs::write(stage.join("partial"), b"pending").unwrap();
+        std::fs::write(source.join("new.txt"), b"new").unwrap();
+        std::fs::write(source.join("theirs.txt"), b"ours").unwrap();
+        std::fs::create_dir(source.join("empty")).unwrap();
+        // A download publishes by renaming a new file over the name, with
+        // the length and the times of the one the copy read.
+        let before = std::fs::metadata(source.join("published.txt")).unwrap();
+        let fresh = dir.path().join("fresh.tmp");
+        std::fs::write(&fresh, b"new").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&fresh)
+            .unwrap()
+            .set_modified(before.modified().unwrap())
+            .unwrap();
+        std::fs::rename(&fresh, source.join("published.txt")).unwrap();
+
+        assert!(!remove_moved_source(
+            &source,
+            &moved,
+            &copied,
+            &mut super::SourceTaker::beside(&source),
+            0,
+        )
+        .await
+        .unwrap());
+        assert_eq!(std::fs::read(stage.join("partial")).unwrap(), b"pending");
+        assert_eq!(std::fs::read(source.join("new.txt")).unwrap(), b"new");
+        assert_eq!(
+            std::fs::read(source.join("published.txt")).unwrap(),
+            b"new",
+            "the published file is kept, its copy is the old one"
+        );
+        assert_eq!(std::fs::read(source.join("theirs.txt")).unwrap(), b"ours");
+        assert_eq!(std::fs::read(moved.join("theirs.txt")).unwrap(), b"theirs");
+        assert!(
+            source.join("empty").is_dir(),
+            "a folder the copy never made"
+        );
+        assert!(!source.join("sub/a.txt").exists(), "what was copied goes");
+        assert!(!source.join("top.txt").exists(), "what was copied goes");
+        assert_eq!(std::fs::read(moved.join("sub/a.txt")).unwrap(), b"a");
+        assert_eq!(std::fs::read(moved.join("published.txt")).unwrap(), b"old");
+
+        let whole = dir.path().join("whole");
+        let copy = dir.path().join("copy");
+        std::fs::create_dir_all(whole.join("d")).unwrap();
+        std::fs::write(whole.join("d/f.txt"), b"f").unwrap();
+        let copied = super::copy_dir_for_move(&whole, &copy).await.unwrap();
+        assert!(remove_moved_source(
+            &whole,
+            &copy,
+            &copied,
+            &mut super::SourceTaker::beside(&whole),
+            0,
+        )
+        .await
+        .unwrap());
+        assert!(!whole.exists());
+    }
+
+    /// A download publishing over `path`: a new file renamed over the name,
+    /// with the length and time of the one there when they match `bytes`.
+    fn publish_over(path: &std::path::Path, bytes: &[u8]) {
+        let before = std::fs::metadata(path).ok();
+        let fresh = path.with_extension("fresh");
+        std::fs::write(&fresh, bytes).unwrap();
+        if let Some(before) = before {
+            std::fs::File::options()
+                .write(true)
+                .open(&fresh)
+                .unwrap()
+                .set_modified(before.modified().unwrap())
+                .unwrap();
+        }
+        std::fs::rename(&fresh, path).unwrap();
+    }
+
+    /// Ends the step failures a test asked for, however the test ends.
+    struct AllowAll;
+    impl Drop for AllowAll {
+        fn drop(&mut self) {
+            super::move_hook::allow_all();
+        }
+    }
+
+    /// No private folder of a move is left beside `dir`'s entries.
+    fn no_move_leftover(dir: &std::path::Path) {
+        let left: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .filter(|name| name.to_string_lossy().starts_with(".aeroftp-move-"))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+    }
+
+    /// Review of #1666 (F15a): a stage made in the source after the first
+    /// file of the copy, before the next. The copy goes into a private
+    /// folder beside the destination, so it stops before anything changes
+    /// there: a link at the destination stays a link to what it named, a
+    /// folder it merges into keeps its old bytes and gains nothing, the
+    /// source is whole, and the private folder is gone. Without the stage,
+    /// the same move merges and keeps the destination's other files.
+    #[tokio::test]
+    async fn a_move_stopped_by_a_late_stage_leaves_both_ends_as_they_were() {
+        for (onto_link, with_stage) in [(true, true), (false, true), (false, false)] {
+            let label = format!("onto_link {onto_link}, with_stage {with_stage}");
+            let dir = tempfile::tempdir().unwrap();
+            let source = dir.path().join("source");
+            for sub in ["one", "two"] {
+                std::fs::create_dir_all(source.join(sub)).unwrap();
+            }
+            std::fs::write(source.join("one/x.txt"), b"new").unwrap();
+            std::fs::write(source.join("two/y.txt"), b"new").unwrap();
+            let elsewhere = dir.path().join("elsewhere");
+            std::fs::create_dir(&elsewhere).unwrap();
+            std::fs::write(elsewhere.join("kept.txt"), b"kept").unwrap();
+            let moved = dir.path().join("moved");
+            if onto_link {
+                std::os::unix::fs::symlink(&elsewhere, &moved).unwrap();
+            } else {
+                std::fs::create_dir_all(moved.join("one")).unwrap();
+                std::fs::write(moved.join("one/x.txt"), b"old").unwrap();
+                std::fs::write(moved.join("theirs.txt"), b"theirs").unwrap();
+            }
+            if with_stage {
+                let source = source.clone();
+                super::move_hook::set("after a copied file", move |_| {
+                    for sub in ["one", "two"] {
+                        std::fs::create_dir(source.join(sub).join(".aeroftp-fallback-dl-late"))
+                            .unwrap();
+                    }
+                });
+            }
+            let result =
+                copy_then_delete_local(&source, &moved, crate::LocalPublish::Replace).await;
+            no_move_leftover(dir.path());
+            if !with_stage {
+                result.unwrap();
+                assert!(!source.exists(), "{label}");
+                assert_eq!(std::fs::read(moved.join("one/x.txt")).unwrap(), b"new");
+                assert_eq!(std::fs::read(moved.join("two/y.txt")).unwrap(), b"new");
+                assert_eq!(std::fs::read(moved.join("theirs.txt")).unwrap(), b"theirs");
+                continue;
+            }
+            assert!(
+                result.as_ref().is_err_and(|e| e.contains("download stage")),
+                "{label}: {result:?}"
+            );
+            if onto_link {
+                assert_eq!(std::fs::read_link(&moved).unwrap(), elsewhere, "{label}");
+                let names: Vec<_> = std::fs::read_dir(&elsewhere).unwrap().collect();
+                assert_eq!(names.len(), 1, "{label}: nothing written through");
+            } else {
+                assert_eq!(std::fs::read(moved.join("one/x.txt")).unwrap(), b"old");
+                assert_eq!(std::fs::read(moved.join("theirs.txt")).unwrap(), b"theirs");
+                assert!(!moved.join("two").exists(), "{label}");
+            }
+            assert_eq!(std::fs::read(elsewhere.join("kept.txt")).unwrap(), b"kept");
+            assert_eq!(std::fs::read(source.join("one/x.txt")).unwrap(), b"new");
+            assert_eq!(std::fs::read(source.join("two/y.txt")).unwrap(), b"new");
+        }
+    }
+
+    /// Review of #1666: a move without overwrite checked that nothing was at
+    /// the destination, then a cross-device move replaced what appeared
+    /// there after the check. The prepared copy now takes the name only with
+    /// the rename that refuses an existing one: a file or a folder that
+    /// appeared before the publication stays as it is, and the source too.
+    #[tokio::test]
+    async fn a_move_without_overwrite_keeps_what_appeared_at_the_destination() {
+        for folder in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let source = dir.path().join("source");
+            if folder {
+                std::fs::create_dir(&source).unwrap();
+                std::fs::write(source.join("a.txt"), b"ours").unwrap();
+            } else {
+                std::fs::write(&source, b"ours").unwrap();
+            }
+            let moved = dir.path().join("moved");
+            {
+                let moved = moved.clone();
+                super::move_hook::set("before the publication", move |_| {
+                    if folder {
+                        std::fs::create_dir(&moved).unwrap();
+                        std::fs::write(moved.join("sentinel"), b"theirs").unwrap();
+                    } else {
+                        std::fs::write(&moved, b"theirs").unwrap();
+                    }
+                });
+            }
+            let refused =
+                copy_then_delete_local(&source, &moved, crate::LocalPublish::NoReplace).await;
+            assert!(
+                refused
+                    .as_ref()
+                    .is_err_and(|e| e.starts_with(super::DEST_EXISTS_MARKER)),
+                "folder {folder}: {refused:?}"
+            );
+            if folder {
+                assert_eq!(std::fs::read(moved.join("sentinel")).unwrap(), b"theirs");
+                assert!(!moved.join("a.txt").exists());
+                assert_eq!(std::fs::read(source.join("a.txt")).unwrap(), b"ours");
+            } else {
+                assert_eq!(std::fs::read(&moved).unwrap(), b"theirs");
+                assert_eq!(std::fs::read(&source).unwrap(), b"ours");
+            }
+            no_move_leftover(dir.path());
+        }
+    }
+
+    /// Review of #1666 (F15b): the source is removed only as the copy read
+    /// it, also when it is replaced between the last look and the removal.
+    /// A file published over the name before the take (same length and
+    /// time, a new file) is taken, found to differ, and goes back with its
+    /// new bytes; one published after the take is a new entry the removal
+    /// never sees. When the name is taken again while the replaced file is
+    /// out, that file stays in the private folder, and the error names it.
+    #[tokio::test]
+    async fn the_source_of_a_move_is_removed_only_as_the_copy_read_it() {
+        for (before_take, after_take) in [(true, false), (false, true), (true, true)] {
+            for folder in [false, true] {
+                let label = format!("before {before_take}, after {after_take}, folder {folder}");
+                let dir = tempfile::tempdir().unwrap();
+                let source = dir.path().join("source");
+                let file = if folder {
+                    std::fs::create_dir(&source).unwrap();
+                    source.join("f.txt")
+                } else {
+                    source.clone()
+                };
+                std::fs::write(&file, b"old").unwrap();
+                let moved = dir.path().join("moved");
+                if before_take {
+                    let file = file.clone();
+                    super::move_hook::set("before the take", move |_| publish_over(&file, b"new"));
+                }
+                if after_take {
+                    let file = file.clone();
+                    super::move_hook::set("after the take", move |_| {
+                        std::fs::write(&file, b"later").unwrap()
+                    });
+                }
+                let result =
+                    copy_then_delete_local(&source, &moved, crate::LocalPublish::Replace).await;
+                let copy = if folder {
+                    moved.join("f.txt")
+                } else {
+                    moved.clone()
+                };
+                assert_eq!(std::fs::read(&copy).unwrap(), b"old", "{label}");
+                match (before_take, after_take) {
+                    (true, false) => {
+                        assert!(result.is_err(), "{label}: {result:?}");
+                        assert_eq!(std::fs::read(&file).unwrap(), b"new", "{label}");
+                        no_move_leftover(dir.path());
+                    }
+                    (false, true) => {
+                        assert_eq!(std::fs::read(&file).unwrap(), b"later", "{label}");
+                        assert_eq!(result.is_err(), folder, "{label}: {result:?}");
+                        no_move_leftover(dir.path());
+                    }
+                    _ => {
+                        let error = result.unwrap_err();
+                        assert!(error.contains("is kept at"), "{label}: {error}");
+                        assert_eq!(std::fs::read(&file).unwrap(), b"later", "{label}");
+                        let kept = error.rsplit("is kept at ").next().unwrap();
+                        assert_eq!(std::fs::read(kept).unwrap(), b"new", "{label}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Review of #1666 (F15b): a source entry that cannot be set aside on
+    /// its volume (the private folder cannot be made there, or the rename
+    /// into it is refused) is kept, never removed by name after a last look,
+    /// where a file published in between was lost. The move reports a copy
+    /// with its source kept.
+    #[tokio::test]
+    async fn a_source_that_cannot_be_set_aside_is_kept() {
+        let _allow = AllowAll;
+        for step in ["the area", "the take"] {
+            for folder in [false, true] {
+                let label = format!("{step}, folder {folder}");
+                super::move_hook::deny(step);
+                let dir = tempfile::tempdir().unwrap();
+                let source = dir.path().join("source");
+                let file = if folder {
+                    std::fs::create_dir(&source).unwrap();
+                    source.join("f.txt")
+                } else {
+                    source.clone()
+                };
+                std::fs::write(&file, b"old").unwrap();
+                let moved = dir.path().join("moved");
+                let result =
+                    copy_then_delete_local(&source, &moved, crate::LocalPublish::Replace).await;
+                super::move_hook::allow_all();
+                let error = result.unwrap_err();
+                assert!(error.starts_with("Copied to"), "{label}: {error}");
+                assert!(
+                    error.contains("kept rather than removed by name"),
+                    "{label}: {error}"
+                );
+                assert_eq!(std::fs::read(&file).unwrap(), b"old", "{label}");
+                let copy = if folder {
+                    moved.join("f.txt")
+                } else {
+                    moved.clone()
+                };
+                assert_eq!(std::fs::read(&copy).unwrap(), b"old", "{label}");
+                no_move_leftover(dir.path());
+            }
+        }
+    }
+
+    /// Review of #1666 (F15b): an entry that changed and lost its name stays
+    /// in the private folder beside the source. A later entry whose removal
+    /// fails used to end the removal with `?`, and the folder was removed
+    /// recursively with the entry kept in it. The folder is now kept from its
+    /// creation and removed only once empty: after the error the kept entry
+    /// is still there, and the error names it.
+    #[tokio::test]
+    async fn an_entry_set_aside_survives_a_later_error() {
+        let _allow = AllowAll;
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::write(source.join("a.txt"), b"old").unwrap();
+        std::fs::write(source.join("b.txt"), b"old").unwrap();
+        let moved = dir.path().join("moved");
+        super::move_hook::set("before the take", |path| publish_over(path, b"new"));
+        {
+            super::move_hook::set("after the take", |path| {
+                std::fs::write(path, b"later").unwrap()
+            });
+        }
+        super::move_hook::deny("the removal");
+        let result = copy_then_delete_local(&source, &moved, crate::LocalPublish::Replace).await;
+        super::move_hook::allow_all();
+        let error = result.unwrap_err();
+        assert!(error.contains("removing the source failed"), "{error}");
+        let kept = error.rsplit("is kept at ").next().unwrap();
+        let kept: Vec<&str> = kept.split(", ").collect();
+        let bytes: Vec<Vec<u8>> = kept
+            .iter()
+            .map(|path| std::fs::read(path).unwrap())
+            .collect();
+        assert!(bytes.contains(&b"new".to_vec()), "{error}: {bytes:?}");
+        assert_eq!(std::fs::read(moved.join("a.txt")).unwrap(), b"old");
+        assert_eq!(std::fs::read(moved.join("b.txt")).unwrap(), b"old");
+    }
 
     #[tokio::test]
     async fn folder_copy_skips_stage_and_cross_device_move_keeps_source() {
@@ -12838,17 +13956,29 @@ mod local_link_tests {
         std::fs::write(stage.join("partial"), b"pending").unwrap();
         std::fs::write(source.join(".aeroftp-fallback-dl-notes"), b"published").unwrap();
         let copied = dir.path().join("copied");
-        copy_dir_recursive(&source, &copied, 0, super::NestedLinks::Skip)
-            .await
-            .unwrap();
+        copy_dir_recursive_cancellable(
+            &source,
+            &copied,
+            0,
+            super::NestedLinks::Skip,
+            None,
+            super::LocalPublish::Replace,
+            None,
+        )
+        .await
+        .unwrap();
         assert!(!copied.join(".aeroftp-fallback-dl-active").exists());
         assert_eq!(
             std::fs::read(copied.join(".aeroftp-fallback-dl-notes")).unwrap(),
             b"published"
         );
-        assert!(copy_then_delete_local(&source, &dir.path().join("moved"))
-            .await
-            .is_err());
+        assert!(copy_then_delete_local(
+            &source,
+            &dir.path().join("moved"),
+            crate::LocalPublish::Replace
+        )
+        .await
+        .is_err());
         assert_eq!(std::fs::read(stage.join("partial")).unwrap(), b"pending");
         assert!(source.join(".aeroftp-fallback-dl-notes").is_file());
     }
@@ -12871,7 +14001,8 @@ mod local_link_tests {
             std::fs::create_dir_all(moved.join(with_file)).unwrap();
             std::fs::write(moved.join(with_file).join("report.txt"), b"old").unwrap();
 
-            let refused = copy_then_delete_local(&source, &moved).await;
+            let refused =
+                copy_then_delete_local(&source, &moved, crate::LocalPublish::Replace).await;
             assert!(
                 refused
                     .as_ref()
@@ -12912,13 +14043,23 @@ mod local_link_tests {
         std::os::unix::fs::symlink(&elsewhere, from.join("dir_link")).unwrap();
 
         let copied = dir.path().join("copied");
-        copy_dir_recursive(&from, &copied, 0, super::NestedLinks::Skip)
-            .await
-            .unwrap();
+        copy_dir_recursive_cancellable(
+            &from,
+            &copied,
+            0,
+            super::NestedLinks::Skip,
+            None,
+            super::LocalPublish::Replace,
+            None,
+        )
+        .await
+        .unwrap();
         assert!(std::fs::symlink_metadata(copied.join("sub/file_link")).is_err());
 
         let to = dir.path().join("to");
-        copy_then_delete_local(&from, &to).await.unwrap();
+        copy_then_delete_local(&from, &to, crate::LocalPublish::Replace)
+            .await
+            .unwrap();
         assert!(std::fs::symlink_metadata(&from).is_err());
         assert_eq!(std::fs::read(to.join("plain.txt")).unwrap(), b"plain");
         assert_eq!(
@@ -12943,7 +14084,9 @@ mod local_link_tests {
         let file_link = dir.path().join("file_link");
         std::os::unix::fs::symlink(&target, &file_link).unwrap();
         let moved = dir.path().join("moved_file_link");
-        copy_then_delete_local(&file_link, &moved).await.unwrap();
+        copy_then_delete_local(&file_link, &moved, crate::LocalPublish::Replace)
+            .await
+            .unwrap();
         assert!(std::fs::symlink_metadata(&file_link).is_err());
         assert!(std::fs::symlink_metadata(&moved)
             .unwrap()
@@ -12955,7 +14098,9 @@ mod local_link_tests {
         let dir_link = dir.path().join("dir_link");
         std::os::unix::fs::symlink(&folder, &dir_link).unwrap();
         let moved_dir = dir.path().join("moved_dir_link");
-        copy_then_delete_local(&dir_link, &moved_dir).await.unwrap();
+        copy_then_delete_local(&dir_link, &moved_dir, crate::LocalPublish::Replace)
+            .await
+            .unwrap();
         assert_eq!(std::fs::read_link(&moved_dir).unwrap(), folder);
         assert!(folder.is_dir());
 
@@ -12965,7 +14110,9 @@ mod local_link_tests {
         std::os::unix::fs::symlink(&outside, &dest).unwrap();
         let src = dir.path().join("src.txt");
         std::fs::write(&src, b"moved").unwrap();
-        copy_then_delete_local(&src, &dest).await.unwrap();
+        copy_then_delete_local(&src, &dest, crate::LocalPublish::Replace)
+            .await
+            .unwrap();
         assert_eq!(std::fs::read(&outside).unwrap(), b"outside");
         assert!(!std::fs::symlink_metadata(&dest)
             .unwrap()
@@ -13032,17 +14179,31 @@ mod local_link_tests {
         let dst = dir.path().join("dst");
         std::fs::create_dir(&dst).unwrap();
         std::os::unix::fs::symlink(outside.join("a.txt"), dst.join("a.txt")).unwrap();
-        assert!(copy_dir_recursive(&src, &dst, 0, super::NestedLinks::Skip)
-            .await
-            .is_err());
+        assert!(copy_dir_recursive_cancellable(
+            &src,
+            &dst,
+            0,
+            super::NestedLinks::Skip,
+            None,
+            super::LocalPublish::Replace,
+            None
+        )
+        .await
+        .is_err());
         assert!(!outside.join("a.txt").exists(), "nothing written outside");
         let dst_link = dir.path().join("dst_link");
         std::os::unix::fs::symlink(&outside, &dst_link).unwrap();
-        assert!(
-            copy_dir_recursive(&src, &dst_link, 0, super::NestedLinks::Skip)
-                .await
-                .is_err()
-        );
+        assert!(copy_dir_recursive_cancellable(
+            &src,
+            &dst_link,
+            0,
+            super::NestedLinks::Skip,
+            None,
+            super::LocalPublish::Replace,
+            None
+        )
+        .await
+        .is_err());
         assert!(!outside.join("a.txt").exists());
     }
 }
@@ -13086,7 +14247,9 @@ mod rename_local_exdev_tests {
         let to = dst_root.path().join("photo.jpg");
         std::fs::write(&from, b"mtp-payload").expect("write src");
 
-        copy_then_delete_local(&from, &to).await.expect("move");
+        copy_then_delete_local(&from, &to, crate::LocalPublish::Replace)
+            .await
+            .expect("move");
 
         assert!(!from.exists(), "source must be gone after move");
         assert_eq!(std::fs::read(&to).expect("read dest"), b"mtp-payload");
@@ -13103,13 +14266,56 @@ mod rename_local_exdev_tests {
         std::fs::write(from_dir.join("b.jpg"), b"b").expect("write b");
         let to_dir = dst_root.path().join("DCIM");
 
-        copy_then_delete_local(&from_dir, &to_dir)
+        copy_then_delete_local(&from_dir, &to_dir, crate::LocalPublish::Replace)
             .await
             .expect("move dir");
 
         assert!(!from_dir.exists());
         assert_eq!(std::fs::read(to_dir.join("Camera/a.jpg")).unwrap(), b"a");
         assert_eq!(std::fs::read(to_dir.join("b.jpg")).unwrap(), b"b");
+    }
+
+    /// Review of #1666: a rename without overwrite on a volume with hard
+    /// links but no native no-replace rename links the file to its new name
+    /// and removes the old one. When that removal failed, the helper, made
+    /// for a copy's temporary, still said done: the move was reported, and
+    /// the file tags followed it, with the source still there. It is now an
+    /// error that says the source is kept; with the removal working, the
+    /// move is done.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn a_rename_whose_old_name_stays_is_not_reported_done() {
+        struct Restore;
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                super::ONLY_HARD_LINKS.with(|flag| flag.set(false));
+                super::UNLINK_AFTER_LINK_FAILS.with(|flag| flag.set(false));
+            }
+        }
+        let _restore = Restore;
+        super::ONLY_HARD_LINKS.with(|flag| flag.set(true));
+        for unlink_fails in [true, false] {
+            super::UNLINK_AFTER_LINK_FAILS.with(|flag| flag.set(unlink_fails));
+            let dir = tempfile::tempdir().unwrap();
+            let from = dir.path().join("old.txt");
+            let to = dir.path().join("new.txt");
+            std::fs::write(&from, b"ok").unwrap();
+            let result = rename_local_file_inner(
+                &from.to_string_lossy(),
+                &to.to_string_lossy(),
+                Some(false),
+            )
+            .await;
+            assert_eq!(std::fs::read(&to).unwrap(), b"ok");
+            if unlink_fails {
+                let error = result.unwrap_err();
+                assert!(error.contains("is kept"), "{error}");
+                assert!(from.exists(), "the source is still there");
+            } else {
+                result.unwrap();
+                assert!(!from.exists());
+            }
+        }
     }
 
     #[tokio::test]

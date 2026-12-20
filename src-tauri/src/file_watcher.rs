@@ -257,15 +257,62 @@ struct BatchChanges {
     overflow: bool,
 }
 
+/// The download stage folders one watcher has seen as folders, kept from
+/// batch to batch: what an untyped removal of a reserved name is about once
+/// the folder is gone, also when the stage lived longer than one debounce
+/// window. A stage is learned from a folder event, from the disk while it
+/// exists, and from any event under it (a name with children is a folder).
+/// It is forgotten at its removal, and at any sign that the name no longer
+/// is that folder: the folder renamed away, something renamed onto the name,
+/// a file event at it, or the disk showing something else there. A rescan,
+/// or more stages than
+/// [`KNOWN_STAGES_CAP`] (removals the watcher missed), forgets them all:
+/// an untyped removal then asks for a rescan again, as with none known.
+#[derive(Debug, Default)]
+struct KnownStages(HashSet<PathBuf>);
+
+/// More stages than a sync folder holds at once (one per running download).
+const KNOWN_STAGES_CAP: usize = 4096;
+
+impl KnownStages {
+    fn learn(&mut self, path: &Path) {
+        if self.0.len() >= KNOWN_STAGES_CAP {
+            self.0.clear();
+        }
+        self.0.insert(path.to_path_buf());
+    }
+
+    fn contains(&self, path: &Path) -> bool {
+        self.0.contains(path)
+    }
+
+    fn forget(&mut self, path: &Path) {
+        self.0.remove(path);
+    }
+}
+
 /// Collect the changes of a debounced batch. A rename is kept as a pair only
 /// when neither side is a path the quick filter drops (an editor's `x.tmp`
 /// renamed over `x` is a write of `x`, not a rename of a synced file). A
 /// rescan event carries no path: it says the kernel dropped events, which the
-/// batch reports as `overflow` instead of losing.
-fn collect_changes<'a>(events: impl IntoIterator<Item = &'a notify::Event>) -> BatchChanges {
+/// batch reports as `overflow` instead of losing. `known` is the watcher's
+/// [`KnownStages`], updated with what this batch says.
+fn collect_changes<'a>(
+    events: impl IntoIterator<Item = &'a notify::Event>,
+    known: &mut KnownStages,
+) -> BatchChanges {
     let mut seen = HashSet::new();
     let mut changes = BatchChanges::default();
-
+    let events: Vec<&notify::Event> = events.into_iter().collect();
+    if events.iter().any(|event| event.need_rescan()) {
+        known.0.clear();
+    }
+    let is_reserved = |path: &Path| {
+        path.file_name()
+            .is_some_and(crate::providers::atomic_write::is_download_staging_name)
+    };
+    // In the batch's order: what an event says of a name holds for the
+    // events after it, never for the ones before.
     for event in events {
         if event.need_rescan() {
             changes.overflow = true;
@@ -277,9 +324,59 @@ fn collect_changes<'a>(events: impl IntoIterator<Item = &'a notify::Event>) -> B
                 changes.renames.push((from.clone(), to.clone()));
             }
         }
-        for path in &event.paths {
-            if is_download_stage_event(&event.kind, path) {
-                continue;
+        for (index, path) in event.paths.iter().enumerate() {
+            // A reserved name with an event under it is a folder.
+            for parent in path
+                .ancestors()
+                .skip(1)
+                .filter(|parent| is_reserved(parent))
+            {
+                known.learn(parent);
+            }
+            let (renamed_away, renamed_onto) = match event.kind {
+                EventKind::Modify(ModifyKind::Name(RenameMode::From)) => (true, false),
+                EventKind::Modify(ModifyKind::Name(RenameMode::To)) => (false, true),
+                EventKind::Modify(ModifyKind::Name(RenameMode::Both)) => (index == 0, index == 1),
+                _ => (false, false),
+            };
+            let file_event = matches!(
+                event.kind,
+                EventKind::Create(CreateKind::File)
+                    | EventKind::Remove(RemoveKind::File)
+                    | EventKind::Modify(ModifyKind::Data(_))
+            );
+            // Whatever is at the name now is not the folder known there.
+            if renamed_onto || file_event {
+                known.forget(path);
+            }
+            if matches!(
+                event.kind,
+                EventKind::Create(CreateKind::Folder) | EventKind::Remove(RemoveKind::Folder)
+            ) && is_reserved(path)
+            {
+                known.learn(path);
+            }
+            let stage = download_stage_event(&event.kind, path, known);
+            // The folder left the name: this event is still about it, the
+            // next ones at the name are not.
+            if renamed_away {
+                known.forget(path);
+            }
+            match stage {
+                StageEvent::Stage => {
+                    if matches!(event.kind, EventKind::Remove(_)) {
+                        known.forget(path);
+                    }
+                    continue;
+                }
+                // Neither the event nor the disk says what was there: a
+                // deleted file of the reserved prefix must not vanish, and
+                // a rescan finds out.
+                StageEvent::Unknown => {
+                    changes.overflow = true;
+                    continue;
+                }
+                StageEvent::Other => {}
             }
             if !should_exclude_path(path) && seen.insert(path.clone()) {
                 changes.paths.push(path.clone());
@@ -290,6 +387,17 @@ fn collect_changes<'a>(events: impl IntoIterator<Item = &'a notify::Event>) -> B
     changes
 }
 
+/// What an event says of a download stage folder ([`download_stage_event`]).
+#[derive(Debug, PartialEq)]
+enum StageEvent {
+    /// About the stage folder itself: dropped.
+    Stage,
+    /// About something else: reported.
+    Other,
+    /// About a reserved name that may have been a stage or a file.
+    Unknown,
+}
+
 /// Whether an event is about a download stage folder itself (what it holds
 /// is already dropped through its parent). [`should_exclude_path`] can only
 /// tell a stage from a file of the same name while the folder exists, and a
@@ -297,21 +405,34 @@ fn collect_changes<'a>(events: impl IntoIterator<Item = &'a notify::Event>) -> B
 /// events arrive after it is gone. The event kind says it when the backend
 /// knows (inotify and FSEvents report folders as such): a folder is a stage,
 /// a file with the reserved prefix is reported. A backend that does not say
-/// (`Any`, as on Windows) falls back to the path, and a name with the
-/// reserved prefix that no longer exists is taken for a stage.
-fn is_download_stage_event(kind: &EventKind, path: &Path) -> bool {
+/// (`Any`, as on Windows) falls back to the path while it exists, then to
+/// `known`, the stages the watcher has seen as folders. A reserved name with
+/// none of these is `Unknown`: it may have been a file.
+fn download_stage_event(kind: &EventKind, path: &Path, known: &mut KnownStages) -> StageEvent {
     if !path
         .file_name()
         .is_some_and(crate::providers::atomic_write::is_download_staging_name)
     {
-        return false;
+        return StageEvent::Other;
     }
     match kind {
-        EventKind::Create(CreateKind::Folder) | EventKind::Remove(RemoveKind::Folder) => true,
-        EventKind::Create(CreateKind::File) | EventKind::Remove(RemoveKind::File) => false,
+        EventKind::Create(CreateKind::Folder) | EventKind::Remove(RemoveKind::Folder) => {
+            StageEvent::Stage
+        }
+        EventKind::Create(CreateKind::File) | EventKind::Remove(RemoveKind::File) => {
+            StageEvent::Other
+        }
         _ => match path.symlink_metadata() {
-            Ok(meta) => meta.is_dir(),
-            Err(_) => true,
+            Ok(meta) if meta.is_dir() => {
+                known.learn(path);
+                StageEvent::Stage
+            }
+            Ok(_) => {
+                known.forget(path);
+                StageEvent::Other
+            }
+            Err(_) if known.contains(path) => StageEvent::Stage,
+            Err(_) => StageEvent::Unknown,
         },
     }
 }
@@ -504,6 +625,7 @@ impl FileWatcher {
 
         let lost_events = self.lost_events.clone();
         let debounce_timeout = self.debounce_timeout;
+        let mut known_stages = KnownStages::default();
         let mut debouncer = new_debouncer_opt::<_, RecommendedWatcher, RecommendedCache>(
             debouncer_config(debounce_timeout),
             move |result: DebounceEventResult| {
@@ -513,7 +635,7 @@ impl FileWatcher {
                             paths,
                             renames,
                             overflow,
-                        } = collect_changes(events.iter().map(|e| &e.event));
+                        } = collect_changes(events.iter().map(|e| &e.event), &mut known_stages);
                         if paths.is_empty() && !overflow {
                             return;
                         }
@@ -573,6 +695,7 @@ impl FileWatcher {
 
         let lost_events = self.lost_events.clone();
         let config = Config::default().with_poll_interval(POLL_INTERVAL);
+        let mut known_stages = KnownStages::default();
 
         let mut watcher = PollWatcher::new(
             move |result: Result<notify::Event, notify::Error>| match result {
@@ -581,7 +704,7 @@ impl FileWatcher {
                         paths,
                         renames,
                         overflow,
-                    } = collect_changes(std::iter::once(&event));
+                    } = collect_changes(std::iter::once(&event), &mut known_stages);
 
                     if paths.is_empty() && !overflow {
                         return;
@@ -844,7 +967,7 @@ mod tests {
             ),
             event(EventKind::Modify(ModifyKind::Any), &["/sync/b.txt"]),
         ];
-        let changes = collect_changes(events.iter());
+        let changes = collect_changes(events.iter(), &mut KnownStages::default());
         assert_eq!(
             changes.renames,
             vec![(PathBuf::from("/sync/a.txt"), PathBuf::from("/sync/b.txt"))]
@@ -864,7 +987,7 @@ mod tests {
             EventKind::Modify(ModifyKind::Name(RenameMode::Both)),
             &["/sync/x.tmp", "/sync/x"],
         )];
-        let changes = collect_changes(events.iter());
+        let changes = collect_changes(events.iter(), &mut KnownStages::default());
         assert!(changes.renames.is_empty());
         assert_eq!(changes.paths, vec![PathBuf::from("/sync/x")]);
     }
@@ -886,7 +1009,7 @@ mod tests {
                 ],
             ),
         ];
-        let changes = collect_changes(events.iter());
+        let changes = collect_changes(events.iter(), &mut KnownStages::default());
         assert!(changes.renames.is_empty());
         assert_eq!(changes.paths, vec![PathBuf::from("/sync/report.txt")]);
     }
@@ -908,7 +1031,7 @@ mod tests {
                 &["/sync/no-such-dir/.aeroftp-proton-dl-notes.txt"],
             ),
         ];
-        let changes = collect_changes(events.iter());
+        let changes = collect_changes(events.iter(), &mut KnownStages::default());
         assert_eq!(
             changes.paths,
             vec![PathBuf::from(
@@ -917,13 +1040,167 @@ mod tests {
         );
     }
 
+    /// CodeRabbit on #1666 (review 6431368305): a backend that does not say
+    /// what was removed (`Remove(Any)`) left a deleted regular file of the
+    /// reserved prefix dropped as a stage, and no change was reported. With
+    /// nothing in the batch saying it was a folder, the batch asks for a
+    /// rescan instead; a stage the batch saw as a folder is still dropped.
+    #[test]
+    fn an_untyped_removal_of_a_reserved_name_asks_for_a_rescan() {
+        let file = "/sync/no-such-dir/.aeroftp-fallback-dl-notes.txt";
+        let changes = collect_changes(
+            std::iter::once(&event(EventKind::Remove(RemoveKind::Any), &[file])),
+            &mut KnownStages::default(),
+        );
+        assert!(changes.overflow, "the deletion is not lost");
+        assert!(changes.paths.is_empty());
+
+        let stage = "/sync/no-such-dir/.aeroftp-fallback-dl-Ab12";
+        let events = [
+            event(EventKind::Create(CreateKind::Folder), &[stage]),
+            event(EventKind::Remove(RemoveKind::Any), &[stage]),
+        ];
+        let changes = collect_changes(events.iter(), &mut KnownStages::default());
+        assert!(!changes.overflow);
+        assert!(changes.paths.is_empty());
+    }
+
+    /// A stage that outlives a debounce window: the batch that removes it
+    /// does not see it as a folder, and a backend that does not type the
+    /// removal (`Remove(Any)`) used to make every such download ask for a
+    /// full rescan. The watcher keeps what earlier batches showed: a stage
+    /// seen on disk, or with an event under it, is still a stage when an
+    /// untyped removal comes later, and is forgotten then. A rescan forgets
+    /// them all, and an untyped removal of an unknown reserved name still
+    /// asks for one.
+    #[test]
+    fn a_stage_seen_in_an_earlier_batch_is_still_a_stage_at_its_removal() {
+        let root = tempfile::tempdir().unwrap();
+        let stage = root.path().join(".aeroftp-fallback-dl-Ab12");
+        std::fs::create_dir(&stage).unwrap();
+        let stage_str = stage.to_str().unwrap();
+        let mut known = KnownStages::default();
+        let first = collect_changes(
+            std::iter::once(&event(EventKind::Create(CreateKind::Any), &[stage_str])),
+            &mut known,
+        );
+        assert!(!first.overflow && first.paths.is_empty());
+        std::fs::remove_dir(&stage).unwrap();
+        let removal = event(EventKind::Remove(RemoveKind::Any), &[stage_str]);
+        let later = collect_changes(std::iter::once(&removal), &mut known);
+        assert!(!later.overflow, "a known stage asks for no rescan");
+        assert!(later.paths.is_empty());
+        let again = collect_changes(std::iter::once(&removal), &mut known);
+        assert!(again.overflow, "the removal forgot it");
+
+        let inner = "/sync/no-such-dir/.aeroftp-fallback-dl-Cd34/part.bin";
+        let gone = "/sync/no-such-dir/.aeroftp-fallback-dl-Cd34";
+        let mut known = KnownStages::default();
+        let writes = collect_changes(
+            std::iter::once(&event(EventKind::Modify(ModifyKind::Any), &[inner])),
+            &mut known,
+        );
+        assert!(!writes.overflow && writes.paths.is_empty());
+        let later = collect_changes(
+            std::iter::once(&event(EventKind::Remove(RemoveKind::Any), &[gone])),
+            &mut known,
+        );
+        assert!(!later.overflow, "a name with an event under it is a folder");
+
+        let mut known = KnownStages::default();
+        collect_changes(
+            std::iter::once(&event(EventKind::Modify(ModifyKind::Any), &[inner])),
+            &mut known,
+        );
+        let rescan = notify::Event::new(EventKind::Other).set_flag(notify::event::Flag::Rescan);
+        collect_changes(std::iter::once(&rescan), &mut known);
+        let after_rescan = collect_changes(
+            std::iter::once(&event(EventKind::Remove(RemoveKind::Any), &[gone])),
+            &mut known,
+        );
+        assert!(after_rescan.overflow, "a rescan forgets the stages");
+    }
+
+    /// Review of #1666: a known stage renamed away, then a regular file
+    /// created at the same reserved name and removed in a later batch. The
+    /// memory of the old folder was kept, the file's untyped removal read as
+    /// the stage's, and the deletion was dropped with no rescan. The rename
+    /// away, a file event at the name and a file seen there each forget it,
+    /// in the batch's order, so the removal is reported or asks for a rescan.
+    #[test]
+    fn a_stage_forgotten_when_its_name_stops_being_that_folder() {
+        let root = tempfile::tempdir().unwrap();
+        let stage = root.path().join(".aeroftp-fallback-dl-Ab12");
+        let stage_str = stage.to_str().unwrap();
+        let elsewhere = root.path().join("moved");
+        let learned = |known: &mut KnownStages| {
+            std::fs::create_dir(&stage).unwrap();
+            collect_changes(
+                std::iter::once(&event(EventKind::Create(CreateKind::Any), &[stage_str])),
+                known,
+            );
+            assert!(known.contains(&stage));
+        };
+        let removal = event(EventKind::Remove(RemoveKind::Any), &[stage_str]);
+
+        // Renamed away, then a file created and removed: three batches.
+        let mut known = KnownStages::default();
+        learned(&mut known);
+        std::fs::rename(&stage, &elsewhere).unwrap();
+        let away = collect_changes(
+            std::iter::once(&event(
+                EventKind::Modify(ModifyKind::Name(RenameMode::Both)),
+                &[stage_str, elsewhere.to_str().unwrap()],
+            )),
+            &mut known,
+        );
+        assert!(!away.overflow, "the rename is still about the stage");
+        std::fs::write(&stage, b"a file").unwrap();
+        let created = collect_changes(
+            std::iter::once(&event(EventKind::Create(CreateKind::Any), &[stage_str])),
+            &mut known,
+        );
+        assert_eq!(created.paths, vec![stage.clone()]);
+        std::fs::remove_file(&stage).unwrap();
+        let removed = collect_changes(std::iter::once(&removal), &mut known);
+        assert!(removed.overflow, "the file's removal is not lost");
+        std::fs::remove_dir(&elsewhere).unwrap();
+
+        // Only a rename-from event, then the file's typed create.
+        let mut known = KnownStages::default();
+        learned(&mut known);
+        std::fs::remove_dir(&stage).unwrap();
+        collect_changes(
+            std::iter::once(&event(
+                EventKind::Modify(ModifyKind::Name(RenameMode::From)),
+                &[stage_str],
+            )),
+            &mut known,
+        );
+        let removed = collect_changes(std::iter::once(&removal), &mut known);
+        assert!(removed.overflow, "renamed away, then removed: a rescan");
+
+        // A file event at the name earlier in the batch of the removal: the
+        // removal after it is the file's.
+        let mut known = KnownStages::default();
+        learned(&mut known);
+        std::fs::remove_dir(&stage).unwrap();
+        let events = [
+            event(EventKind::Create(CreateKind::File), &[stage_str]),
+            event(EventKind::Remove(RemoveKind::Any), &[stage_str]),
+        ];
+        let changes = collect_changes(events.iter(), &mut known);
+        assert!(changes.overflow, "the file's removal is not lost");
+        assert_eq!(changes.paths, vec![stage.clone()]);
+    }
+
     /// The kernel's overflow arrives as a rescan event with no path. It used
     /// to be dropped with the other empty batches; it is the one batch that
     /// says events were lost.
     #[test]
     fn a_rescan_event_is_reported_as_an_overflow() {
         let rescan = notify::Event::new(EventKind::Other).set_flag(notify::event::Flag::Rescan);
-        let changes = collect_changes(std::iter::once(&rescan));
+        let changes = collect_changes(std::iter::once(&rescan), &mut KnownStages::default());
         assert!(changes.overflow);
         assert!(changes.paths.is_empty());
     }

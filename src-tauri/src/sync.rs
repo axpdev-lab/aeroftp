@@ -2991,15 +2991,21 @@ fn stage_write_path(
 /// Bind the owed metadata to the staged download in a fresh native session,
 /// then publish it over the local file. A soft loss is logged; a refusal
 /// fails the file and keeps the old local file, as the native commit would
-/// have.
-async fn commit_sync_stage(
+/// have. A bind whose fresh session was refused its pinned login fails as the
+/// delta hard rejection it is, so the run stops there as it does for any
+/// refused delta login (`delta_login_refusal` in `transfer_dag_sync`): no
+/// later transfer, rename or delete runs on a server that refused the login.
+pub(crate) async fn commit_sync_stage(
     stage: crate::delta_sync_rsync::ClassicFallbackStage,
     remote_path: &str,
 ) -> Result<(), String> {
-    let warnings = stage
-        .commit(remote_path)
-        .await
-        .map_err(|e| operation_failure("download", &e))?;
+    let warnings = stage.commit(remote_path).await.map_err(|e| {
+        if crate::rsync_over_ssh::is_login_refusal(&e) {
+            format!("delta hard rejection: {e}")
+        } else {
+            operation_failure("download", &e)
+        }
+    })?;
     for warning in warnings {
         tracing::warn!("sync.delta: {warning} (remote={remote_path})");
     }

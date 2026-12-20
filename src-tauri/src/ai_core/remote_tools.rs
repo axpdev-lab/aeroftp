@@ -3490,6 +3490,30 @@ fn scan_local_files(
     (files, completeness, protected_skipped.get())
 }
 
+/// Drops the remote files at or below a local download stage folder. The
+/// local scan leaves a stage out with what it holds, so these have no
+/// counterpart there and would read as missing locally, in `reconcile` and
+/// in the counts of `sync_doctor`, which sync does not do. A remote file or
+/// folder of a stage-like name with no local stage folder is compared.
+fn drop_remote_under_local_stages(local_root: &std::path::Path, remote: &mut ScannedRemoteFiles) {
+    let mut is_stage: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
+    remote.retain(|rel, _| {
+        let mut prefix_ends = rel
+            .match_indices('/')
+            .map(|(end, _)| end)
+            .chain(std::iter::once(rel.len()));
+        !prefix_ends.any(|end| {
+            let prefix = &rel[..end];
+            let name = prefix.rsplit('/').next().unwrap_or(prefix);
+            crate::providers::atomic_write::is_download_staging_dir_name(name)
+                && *is_stage.entry(prefix.to_string()).or_insert_with(|| {
+                    std::fs::symlink_metadata(local_root.join(prefix))
+                        .is_ok_and(|meta| meta.is_dir())
+                })
+        })
+    });
+}
+
 /// The files under `remote_dir` a sync would read, each path once, and
 /// whether the walk read all of it. Only folders strictly under `remote_dir`
 /// are listed, each once ([`walk_admits`]). A folder the walk could not list
@@ -4036,7 +4060,7 @@ async fn sync_doctor(ctx: &dyn ToolCtx, args: &Value) -> Result<Value, ToolError
 
     let backend = ctx.remote_backend(&server).await.map_err(backend_error)?;
     let remote_root_ok = backend.list(&remote_dir).await.is_ok();
-    let (remote_map, remote_scan) = if remote_root_ok {
+    let (mut remote_map, remote_scan) = if remote_root_ok {
         scan_remote_files(
             ctx,
             backend.as_ref(),
@@ -4051,6 +4075,7 @@ async fn sync_doctor(ctx: &dyn ToolCtx, args: &Value) -> Result<Value, ToolError
             crate::sync_core::ScanCompleteness::default(),
         )
     };
+    drop_remote_under_local_stages(local_path, &mut remote_map);
     let remote_files = remote_map.len();
     let remote_bytes = remote_map
         .values()
@@ -4593,7 +4618,7 @@ async fn reconcile(ctx: &dyn ToolCtx, args: &Value) -> Result<Value, ToolError> 
     // never seen reads as missing on that side.
     let (local_map, local_scan, local_protected) = scan_local_files(local_path, &exclude_matchers);
     let backend = ctx.remote_backend(&server).await.map_err(backend_error)?;
-    let (remote_map, remote_scan) = scan_remote_files(
+    let (mut remote_map, remote_scan) = scan_remote_files(
         ctx,
         backend.as_ref(),
         &remote_dir,
@@ -4601,6 +4626,7 @@ async fn reconcile(ctx: &dyn ToolCtx, args: &Value) -> Result<Value, ToolError> 
         "reconcile",
     )
     .await?;
+    drop_remote_under_local_stages(local_path, &mut remote_map);
 
     // Compare.
     let mut matches_g: Vec<Value> = Vec::new();
@@ -4802,6 +4828,49 @@ mod tests {
             initial_path: None,
             provider_id: None,
         }
+    }
+
+    /// CodeRabbit on #1666 (review 6431368305): the remote files of a local
+    /// download stage's place, the file of the stage's own name and the
+    /// files below it, leave the comparison as their local counterparts do,
+    /// so `reconcile` and `sync_doctor` do not report them missing locally.
+    /// A stage-like name with no local stage folder, and an ordinary file
+    /// with the reserved prefix, stay.
+    #[test]
+    fn remote_files_at_a_local_stage_folder_leave_the_comparison() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("d/.aeroftp-fallback-dl-a")).unwrap();
+        std::fs::write(dir.path().join(".aeroftp-fallback-dl-notes.txt"), b"n").unwrap();
+        let mut remote: ScannedRemoteFiles = [
+            "d/.aeroftp-fallback-dl-a",
+            "d/.aeroftp-fallback-dl-a/partial",
+            "d/.aeroftp-fallback-dl-a/deep/x",
+            ".aeroftp-fallback-dl-notes.txt",
+            "e/.aeroftp-fallback-dl-b/y",
+            "d/kept.txt",
+        ]
+        .into_iter()
+        .map(|rel| {
+            (
+                rel.to_string(),
+                ScannedRemoteFile {
+                    size: 1,
+                    path: format!("/r/{rel}"),
+                },
+            )
+        })
+        .collect();
+        drop_remote_under_local_stages(dir.path(), &mut remote);
+        let mut left: Vec<&str> = remote.keys().map(String::as_str).collect();
+        left.sort_unstable();
+        assert_eq!(
+            left,
+            [
+                ".aeroftp-fallback-dl-notes.txt",
+                "d/kept.txt",
+                "e/.aeroftp-fallback-dl-b/y"
+            ]
+        );
     }
 
     #[cfg(unix)]

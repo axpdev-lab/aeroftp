@@ -459,7 +459,12 @@ impl ClassicFallbackStage {
             bound = bind => bound,
         };
         let warnings = match bound {
-            Ok(warnings) => warnings,
+            // A soft loss's warnings can quote what the peer printed: the
+            // same redaction as the refusals below.
+            Ok(warnings) => warnings
+                .iter()
+                .map(|warning| sanitize_rsync_message(warning))
+                .collect(),
             Err(RsyncError::HardRejection(msg))
                 if !crate::rsync_over_ssh::is_transient_native_envelope(&msg) =>
             {
@@ -1408,6 +1413,8 @@ mod tests {
         /// The file whose bytes the bind records, to show what was published
         /// at that moment.
         watch: Option<std::path::PathBuf>,
+        /// The warning a bind that succeeds reports (`bound` when unset).
+        warns: Option<&'static str>,
         seen: std::sync::Mutex<Vec<BindCall>>,
     }
 
@@ -1443,7 +1450,7 @@ mod tests {
             if let Some(bytes) = self.writes {
                 std::fs::write(staged, bytes).map_err(RsyncError::Io)?;
             }
-            Ok(vec!["bound".to_string()])
+            Ok(vec![self.warns.unwrap_or("bound").to_string()])
         }
     }
 
@@ -1454,8 +1461,33 @@ mod tests {
             refuse: None,
             writes: None,
             watch: None,
+            warns: None,
             seen: std::sync::Mutex::new(Vec::new()),
         }
+    }
+
+    /// CodeRabbit on #1666 (review 6431368305): a bind that succeeds can
+    /// still warn, and a warning can quote what the peer printed. It is
+    /// redacted as the refusals are before it reaches a log: a bearer token
+    /// the peer echoes is not returned.
+    #[tokio::test]
+    async fn the_warnings_of_a_bind_that_succeeds_are_redacted() {
+        let token = "abcdefghijklmnopqrstuvwxyz0123456789";
+        let warning: &'static str =
+            Box::leak(format!("peer said: Authorization: Bearer {token}").into_boxed_str());
+        let owed: Arc<dyn crate::delta_transport::ClassicFallbackMetadata> = Arc::new(Owed {
+            warns: Some(warning),
+            ..owed_record(true, false)
+        });
+        let (_dir, target, stage) = staged_over_old(&owed, b"new").await;
+        let warnings = stage
+            .commit("/remote/file.bin")
+            .await
+            .expect("a bind that succeeds publishes");
+        assert_eq!(std::fs::read(&target).unwrap(), b"new");
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(!warnings[0].contains(token), "{warnings:?}");
+        assert!(warnings[0].contains("[REDACTED]"), "{warnings:?}");
     }
 
     fn owed(
@@ -1552,6 +1584,16 @@ mod tests {
             .await
             .expect("a stage");
         let staged_part = crate::util::temp_name::sibling(stage.path(), ".aerotmp");
+        // Where the claims take no lock, nothing reserves the part's name:
+        // it is not handed in, stays at the target, and the stage starts
+        // from zero.
+        if !crate::providers::atomic_write::claims_lock_in(dir.path()) {
+            assert!(!staged_part.exists(), "nothing handed in");
+            drop(stage);
+            assert_eq!(std::fs::read(&part).unwrap(), b"first half");
+            assert_eq!(std::fs::read(&record).unwrap(), b"record");
+            return;
+        }
         assert_eq!(std::fs::read(&staged_part).unwrap(), b"first half");
         assert!(!part.exists() && !record.exists());
         std::fs::write(&staged_part, b"first half, more").unwrap();

@@ -62,12 +62,55 @@ pub const CURRENT_PROTOCOL_VERSION: u32 = 31;
 /// the tests it names.
 #[cfg(all(test, ci_lane3))]
 pub(crate) fn lane3_skip(message: std::fmt::Arguments<'_>) {
-    let required = std::env::var("AERORSYNC_LANE3_REQUIRED")
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false);
+    let setting = std::env::var("AERORSYNC_LANE3_REQUIRED").ok();
+    lane3_skip_with(lane3_required(setting.as_deref()), message);
+}
+
+/// Whether the `AERORSYNC_LANE3_REQUIRED` setting asks every lane-3 test
+/// to run: `1`, or `true` in any case. Unset, or anything else, does not.
+#[cfg(test)]
+fn lane3_required(setting: Option<&str>) -> bool {
+    setting.is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+}
+
+/// [`lane3_skip`] once the setting is read: a panic when the skip is
+/// required, the message on stderr otherwise. Kept apart from the
+/// environment so its tests set no variable another test could read.
+#[cfg(test)]
+fn lane3_skip_with(required: bool, message: std::fmt::Arguments<'_>) {
     assert!(
         !required,
         "AERORSYNC_LANE3_REQUIRED is set and a lane-3 test could not run: {message}"
     );
     eprintln!("{message}");
+}
+
+/// CodeRabbit on #1666 (review 6431368305): a required lane-3 skip panics,
+/// an optional one returns. The decision is tested on the setting's value,
+/// not through the process environment, which parallel tests share.
+#[cfg(test)]
+mod lane3_skip_tests {
+    use super::{lane3_required, lane3_skip_with};
+
+    #[test]
+    fn the_setting_requires_a_run_for_1_and_true_in_any_case() {
+        assert!(lane3_required(Some("1")));
+        assert!(lane3_required(Some("true")));
+        assert!(lane3_required(Some("TrUe")));
+        assert!(!lane3_required(None));
+        assert!(!lane3_required(Some("0")));
+        assert!(!lane3_required(Some("")));
+        assert!(!lane3_required(Some("yes")));
+    }
+
+    #[test]
+    fn an_optional_skip_returns() {
+        lane3_skip_with(lane3_required(None), format_args!("harness down"));
+    }
+
+    #[test]
+    #[should_panic(expected = "a lane-3 test could not run: harness down")]
+    fn a_required_skip_panics() {
+        lane3_skip_with(lane3_required(Some("TRUE")), format_args!("harness down"));
+    }
 }

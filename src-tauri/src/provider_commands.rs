@@ -5949,6 +5949,84 @@ pub async fn provider_download_file<R: tauri::Runtime>(
     )
 }
 
+/// What the remote path of a GUI delta download resolves to
+/// ([`resolve_delta_remote_path`]).
+#[derive(Debug, PartialEq)]
+enum DeltaRemotePath {
+    /// The absolute path the SFTP server resolved: the native session and
+    /// the classic download both read it.
+    Absolute(String),
+    /// Not resolved: the download stays classic, on the path as given.
+    /// `note` is the line logged for it.
+    Classic { note: String },
+    /// A Stop came while the server was resolving it.
+    Cancelled,
+}
+
+/// The absolute path of `remote_path` as the SFTP server resolves it, raced
+/// against `cancel`, the live session token: a Stop pressed while REALPATH
+/// waits ends the download at once, instead of holding the provider until
+/// the request times out. The note of a path that does not resolve names
+/// the file only: the error can quote the server's own text, and a line
+/// break in that text would forge log lines (CWE-117).
+async fn resolve_delta_remote_path(
+    provider: &mut dyn crate::providers::StorageProvider,
+    filename: &str,
+    remote_path: &str,
+    cancel: &CancellationToken,
+) -> DeltaRemotePath {
+    let resolved = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return DeltaRemotePath::Cancelled,
+        resolved = provider.server_absolute_path(remote_path) => resolved,
+    };
+    match resolved {
+        Ok(absolute) => DeltaRemotePath::Absolute(absolute),
+        Err(_) => DeltaRemotePath::Classic {
+            note: format!(
+                "{filename}: native delta skipped, the relative remote path could not be resolved"
+            ),
+        },
+    }
+}
+
+/// Clears the provider cancel flag for a new download (issue #332), unless
+/// the live session token says a Stop has already been pressed for it: a
+/// download whose stage was still opening keeps that Stop.
+fn arm_download_cancel_flag(flag: &AtomicBool, stop_token: &CancellationToken) {
+    if !stop_token.is_cancelled() {
+        flag.store(false, Ordering::Relaxed);
+    }
+}
+
+/// Polls `work` until it ends or a Stop comes: the transfer's `flag`, or
+/// `stop_token`, the live session token, which a Stop pressed before the
+/// download started has already cancelled. `None` on a Stop; `work` is then
+/// dropped, which tears its transfer down (issue #332). A Stop already
+/// pressed ends it before `work` is first polled, so no transfer starts.
+async fn until_download_stopped<T>(
+    work: impl std::future::Future<Output = T>,
+    flag: &AtomicBool,
+    stop_token: &CancellationToken,
+) -> Option<T> {
+    if stop_token.is_cancelled() || flag.load(Ordering::Relaxed) {
+        return None;
+    }
+    tokio::pin!(work);
+    loop {
+        tokio::select! {
+            biased;
+            result = &mut work => return Some(result),
+            () = stop_token.cancelled() => return None,
+            () = tokio::time::sleep(Duration::from_millis(200)) => {
+                if flag.load(Ordering::Relaxed) {
+                    return None;
+                }
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn download_file_for_ipc<R: tauri::Runtime>(
     app: AppHandle<R>,
@@ -6101,15 +6179,36 @@ async fn download_file_for_ipc<R: tauri::Runtime>(
         && !remote_path.starts_with('/')
         && provider.provider_type() == crate::providers::ProviderType::Sftp
     {
-        match provider.server_absolute_path(&remote_path).await {
-            Ok(absolute) => absolute,
-            Err(error) => {
-                warn!(
-                    "{}: native delta skipped, the relative remote path could not be resolved: {}",
-                    filename, error
-                );
+        // A Stop pressed while the server resolves the path ends the
+        // download there, without the classic fallback.
+        let cancel_token = state.current_cancel_token().await;
+        match resolve_delta_remote_path(provider.as_mut(), &filename, &remote_path, &cancel_token)
+            .await
+        {
+            DeltaRemotePath::Absolute(absolute) => absolute,
+            DeltaRemotePath::Classic { note } => {
+                warn!("{note}");
                 delta_allowed = false;
                 remote_path
+            }
+            DeltaRemotePath::Cancelled => {
+                crate::provider_commands::emit_runner_error_event(
+                    "provider_download_file",
+                    &app,
+                    crate::TransferEvent {
+                        event_type: "error".to_string(),
+                        transfer_id: transfer_id.clone(),
+                        filename: filename.clone(),
+                        direction: "download".to_string(),
+                        message: None,
+                        progress: None,
+                        path: None,
+                        delta_stats: None,
+                        fallback_reason: None,
+                    },
+                    &crate::sync::IpcError::Cancelled,
+                );
+                return Err(crate::sync::IpcError::Cancelled);
             }
         }
     } else {
@@ -6478,9 +6577,11 @@ async fn download_file_for_ipc<R: tauri::Runtime>(
     // connection and returns promptly instead of running the transfer to
     // completion. The steady-state (no-cancel) path is unchanged apart from a
     // 200ms wakeup. The leftover `.aerotmp` is reclaimed by `cleanup`.
-    state
-        .cancel_flag
-        .store(false, std::sync::atomic::Ordering::Relaxed);
+    // A staged download does not take the graph route, and a Stop may have
+    // come while its stage opened: the live session token, which the Stop
+    // cancelled, keeps it, and the flag is not cleared under it.
+    let stop_token = state.current_cancel_token().await;
+    arm_download_cancel_flag(&state.cancel_flag, &stop_token);
     let dl_cancel = state.cancel_flag.clone();
     if source_refused {
         provider.expect_moved_source();
@@ -6509,28 +6610,27 @@ async fn download_file_for_ipc<R: tauri::Runtime>(
                     .await
             }
         };
-        tokio::pin!(work);
-        loop {
-            tokio::select! {
-                biased;
-                r = &mut work => break r,
-                _ = tokio::time::sleep(std::time::Duration::from_millis(200)) => {
-                    if dl_cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                        crate::provider_commands::emit_runner_error_event("provider_download_file", &app, crate::TransferEvent {
-                                event_type: "error".to_string(),
-                                transfer_id: transfer_id.clone(),
-                                filename: filename.clone(),
-                                direction: "download".to_string(),
-                                message: None,
-                                progress: None,
-                                path: None,
-                                delta_stats: None,
-                                fallback_reason: None,
-                            }, &crate::sync::IpcError::Cancelled);
-                        // Break so MTP (and others) can drop a partial local file.
-                        break Err(crate::providers::types::ProviderError::Cancelled);
-                    }
-                }
+        match until_download_stopped(work, &dl_cancel, &stop_token).await {
+            Some(result) => result,
+            None => {
+                crate::provider_commands::emit_runner_error_event(
+                    "provider_download_file",
+                    &app,
+                    crate::TransferEvent {
+                        event_type: "error".to_string(),
+                        transfer_id: transfer_id.clone(),
+                        filename: filename.clone(),
+                        direction: "download".to_string(),
+                        message: None,
+                        progress: None,
+                        path: None,
+                        delta_stats: None,
+                        fallback_reason: None,
+                    },
+                    &crate::sync::IpcError::Cancelled,
+                );
+                // So MTP (and others) can drop a partial local file.
+                Err(crate::providers::types::ProviderError::Cancelled)
             }
         }
     };
@@ -20829,6 +20929,42 @@ mod tests {
         );
     }
 
+    /// CodeRabbit on #1666 (review 6431368305): Compare drops the remote rows
+    /// at and under a local download stage folder, which the local walk never
+    /// lists, so a remote file of the stage's name is not offered as remote
+    /// only (a Mirror would delete it). A stage-named remote file with no
+    /// local stage folder of that name stays comparable, and so does an
+    /// ordinary file next to the stage.
+    #[test]
+    fn compare_leaves_out_the_remote_rows_at_a_local_stage_folder() {
+        let local_root = tempfile::tempdir().expect("tempdir");
+        let stage = ".aeroftp-fallback-dl-x";
+        std::fs::create_dir(local_root.path().join(stage)).expect("the local stage");
+        let mut local = HashMap::new();
+        let mut remote = HashMap::from([
+            (stage.to_string(), compare_row(stage, false)),
+            (format!("{stage}/part"), compare_row("part", false)),
+            (
+                ".aeroftp-fallback-dl-y".to_string(),
+                compare_row(".aeroftp-fallback-dl-y", false),
+            ),
+            ("keep.txt".to_string(), compare_row("keep.txt", false)),
+        ]);
+        bound_compare_rows(
+            local_root.path().to_str().unwrap(),
+            &mut local,
+            &mut remote,
+            crate::sync_core::ScanBoundaries::default(),
+        );
+        let mut left: Vec<_> = remote.keys().cloned().collect();
+        left.sort();
+        assert_eq!(
+            left,
+            vec![".aeroftp-fallback-dl-y", "keep.txt"],
+            "only the rows at the local stage leave the comparison"
+        );
+    }
+
     fn compare_row(rel: &str, is_dir: bool) -> crate::sync::FileInfo {
         crate::sync::FileInfo {
             name: rel.rsplit('/').next().unwrap_or(rel).to_string(),
@@ -26073,6 +26209,110 @@ mod tests {
         }
     }
 
+    /// CodeRabbit on #1666 (review 6431368305): a Stop pressed while the
+    /// server resolves the remote path of a GUI delta download ends it at
+    /// once. REALPATH never answers here, so only the Stop can end the call;
+    /// the timeout is a ceiling, not a speed check.
+    #[tokio::test]
+    async fn a_stop_ends_a_remote_path_resolution_that_waits() {
+        let mut provider = StallProvider::default();
+        let cancel = CancellationToken::new();
+        let stop = {
+            let cancel = cancel.clone();
+            async move {
+                tokio::task::yield_now().await;
+                cancel.cancel();
+            }
+        };
+        let (resolved, ()) = tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::join!(
+                super::resolve_delta_remote_path(&mut provider, "f.bin", "f.bin", &cancel),
+                stop
+            )
+        })
+        .await
+        .expect("the Stop ends the resolution");
+        assert_eq!(resolved, super::DeltaRemotePath::Cancelled);
+    }
+
+    /// CodeRabbit on #1666 (review 6431368305, CWE-117): a path the server
+    /// cannot resolve leaves the download classic, and the line logged for
+    /// it names the file, never the server's text, which can carry a line
+    /// break that forges a log entry.
+    #[tokio::test]
+    async fn an_unresolved_remote_path_logs_no_server_text() {
+        let mut provider = StallProvider {
+            realpath: Some(|| {
+                Err(ProviderError::InvalidPath(
+                    "canonicalize failed: no such file\nINFO forged entry".to_string(),
+                ))
+            }),
+            ..StallProvider::default()
+        };
+        let cancel = CancellationToken::new();
+        let resolved =
+            super::resolve_delta_remote_path(&mut provider, "f.bin", "f.bin", &cancel).await;
+        let super::DeltaRemotePath::Classic { note } = resolved else {
+            panic!("an unresolved path stays classic: {resolved:?}");
+        };
+        assert!(note.starts_with("f.bin: "), "{note}");
+        assert!(!note.contains("forged"), "{note}");
+        assert!(!note.contains("canonicalize"), "{note}");
+        assert!(!note.contains('\n'), "{note}");
+
+        provider.realpath = Some(|| Ok("/home/user/f.bin".to_string()));
+        assert_eq!(
+            super::resolve_delta_remote_path(&mut provider, "f.bin", "f.bin", &cancel).await,
+            super::DeltaRemotePath::Absolute("/home/user/f.bin".to_string())
+        );
+    }
+
+    /// CodeRabbit on #1666 (review 6431368305): a staged download does not
+    /// take the graph route, and a Stop pressed while its stage opened has
+    /// already cancelled the live session token. The flag is not cleared
+    /// under it, and the download ends on the token even with the flag
+    /// clear. The download never ends on its own here, and one that would
+    /// end at once is not started.
+    #[tokio::test]
+    async fn a_stop_pressed_while_the_stage_opened_ends_the_download() {
+        let flag = AtomicBool::new(true);
+        let stopped = CancellationToken::new();
+        stopped.cancel();
+        super::arm_download_cancel_flag(&flag, &stopped);
+        assert!(flag.load(Ordering::Relaxed), "the Stop is not cleared");
+        flag.store(false, Ordering::Relaxed);
+        let ended = tokio::time::timeout(
+            Duration::from_secs(30),
+            super::until_download_stopped(std::future::pending::<()>(), &flag, &stopped),
+        )
+        .await
+        .expect("the token ends the download");
+        assert_eq!(ended, None);
+        let started = AtomicBool::new(false);
+        let quick = async {
+            started.store(true, Ordering::Relaxed);
+            7
+        };
+        assert_eq!(
+            super::until_download_stopped(quick, &flag, &stopped).await,
+            None,
+            "a download that would end at once still ends on the Stop"
+        );
+        assert!(
+            !started.load(Ordering::Relaxed),
+            "no transfer starts after a Stop already pressed"
+        );
+
+        let fresh = CancellationToken::new();
+        flag.store(true, Ordering::Relaxed);
+        super::arm_download_cancel_flag(&flag, &fresh);
+        assert!(!flag.load(Ordering::Relaxed), "a stale flag is cleared");
+        assert_eq!(
+            super::until_download_stopped(async { 7 }, &flag, &fresh).await,
+            Some(7)
+        );
+    }
+
     /// Provider for the storage-read tests. `list` answers from `dirs` after
     /// the path's delay in `list_delay`; a path missing from `dirs` never
     /// answers. `storage_info` reports 42 bytes used after `quota_delay`, and
@@ -26083,6 +26323,8 @@ mod tests {
         list_delay: HashMap<String, Duration>,
         quota_delay: Option<Duration>,
         failing: std::collections::HashSet<String>,
+        /// What `server_absolute_path` answers; it never answers when unset.
+        realpath: Option<fn() -> Result<String, ProviderError>>,
     }
 
     #[async_trait::async_trait]
@@ -26128,6 +26370,12 @@ mod tests {
                 free: 0,
                 versioning_bytes: None,
             })
+        }
+        async fn server_absolute_path(&mut self, _path: &str) -> Result<String, ProviderError> {
+            match self.realpath {
+                Some(answer) => answer(),
+                None => std::future::pending().await,
+            }
         }
         async fn pwd(&mut self) -> Result<String, ProviderError> {
             Ok("/".to_string())

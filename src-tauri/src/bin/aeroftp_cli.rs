@@ -10846,6 +10846,26 @@ fn session_transfer_add(bytes: u64) -> u64 {
     SESSION_TRANSFERRED_BYTES.fetch_add(bytes, Ordering::Relaxed) + bytes
 }
 
+/// Counts `now` bytes for a file the session counted at `counted`, as when a
+/// staged download's bind replaced the file with one of another size.
+#[cfg(feature = "aerorsync")]
+fn session_transfer_recount(counted: u64, now: u64) {
+    recount_on(&SESSION_TRANSFERRED_BYTES, counted, now);
+}
+
+/// [`session_transfer_recount`] on `counter`: it moves by the difference,
+/// never below zero.
+#[cfg(feature = "aerorsync")]
+fn recount_on(counter: &AtomicU64, counted: u64, now: u64) {
+    if now >= counted {
+        counter.fetch_add(now - counted, Ordering::Relaxed);
+    } else {
+        let _ = counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+            Some(v.saturating_sub(counted - now))
+        });
+    }
+}
+
 /// Truncate a batch file list to the remaining `--max-transfer` session
 /// budget, returning `(kept, skipped)`. File-granular, mirroring the
 /// legacy per-file `session_transfer_exceeded` check: a file is started
@@ -11765,6 +11785,7 @@ async fn cli_run_single_file_dag(
 }
 
 /// Why a single-file transfer on a held connection did not complete.
+#[derive(Debug)]
 struct TransferOnError {
     message: String,
     /// The session is gone or cannot be trusted: the provider says the peer
@@ -11780,18 +11801,40 @@ struct TransferOnError {
     retry_safe: bool,
     /// See [`WorkerJobDone::untouched`].
     untouched: bool,
+    /// See [`TransferOnError::bind_failed`].
+    #[cfg(feature = "aerorsync")]
+    login_refused: bool,
 }
 
 impl TransferOnError {
     /// A failure of the file itself, decided locally (a stage that could not
-    /// open, metadata the file refused): the connection stays usable.
-    #[cfg(feature = "aerorsync")]
+    /// open, metadata the file refused, a Ctrl-C): the connection stays
+    /// usable.
     fn about_the_file(message: String) -> Self {
         Self {
             message,
             session_lost: false,
             retry_safe: false,
             untouched: false,
+            #[cfg(feature = "aerorsync")]
+            login_refused: false,
+        }
+    }
+
+    /// A staged download's bind that did not publish (see
+    /// [`download_staged_on`]). The worker's own session is untouched, so it
+    /// is about the file, unless the bind's fresh native session was refused
+    /// its pinned login ([`rsync_over_ssh::is_login_refusal`]): that says the
+    /// server no longer accepts this login, so the sync stops (see
+    /// [`staged_sync_download_job`]).
+    ///
+    /// [`rsync_over_ssh::is_login_refusal`]: ftp_client_gui_lib::rsync_over_ssh::is_login_refusal
+    #[cfg(feature = "aerorsync")]
+    fn bind_failed(message: String) -> Self {
+        let login_refused = ftp_client_gui_lib::rsync_over_ssh::is_login_refusal(&message);
+        Self {
+            login_refused,
+            ..Self::about_the_file(message)
         }
     }
 
@@ -11801,6 +11844,8 @@ impl TransferOnError {
             session_lost: false,
             retry_safe: true,
             untouched: false,
+            #[cfg(feature = "aerorsync")]
+            login_refused: false,
         }
     }
 
@@ -11827,6 +11872,8 @@ impl TransferOnError {
             session_lost,
             retry_safe: true,
             untouched: false,
+            #[cfg(feature = "aerorsync")]
+            login_refused: false,
         }
     }
 }
@@ -11863,8 +11910,32 @@ fn connection_lost_reading(
     ) || !provider.is_connected()
 }
 
+/// Polls `work` until it ends or Ctrl-C raises `cancelled`, checked as the
+/// shared executor's bridge checks it. `None` on Ctrl-C: `work` is dropped,
+/// which ends the transfer it was running.
+async fn until_ctrl_c<T>(
+    work: impl std::future::Future<Output = T>,
+    cancelled: &AtomicBool,
+) -> Option<T> {
+    tokio::pin!(work);
+    loop {
+        tokio::select! {
+            biased;
+            result = &mut work => return Some(result),
+            () = tokio::time::sleep(std::time::Duration::from_millis(150)) => {
+                if cancelled.load(Ordering::Relaxed) {
+                    return None;
+                }
+            }
+        }
+    }
+}
+
 /// One download on a connection the caller holds: it neither opens nor
-/// closes it (see [`run_on_worker_connections`]).
+/// closes it (see [`run_on_worker_connections`]). With `cancelled`, Ctrl-C
+/// ends the transfer in flight, as the shared executor does: it settles as a
+/// failed attempt (its progress taken back, an in-place leftover removed)
+/// and ends in the worker loop's `cancelled`.
 #[allow(clippy::too_many_arguments)]
 async fn download_transfer_on(
     provider: &mut dyn StorageProvider,
@@ -11875,6 +11946,7 @@ async fn download_transfer_on(
     aggregate: Option<Arc<AtomicU64>>,
     overall_pb: Option<ProgressBar>,
     max_transfer_limit: Option<u64>,
+    cancelled: Option<&AtomicBool>,
 ) -> Result<Option<(u64, String)>, TransferOnError> {
     // --max-transfer: skip if session limit already exceeded
     if session_transfer_exceeded(max_transfer_limit) {
@@ -11891,8 +11963,15 @@ async fn download_transfer_on(
         None => (None, None),
     };
     let before = local_file_state(&local_path);
-    let result =
-        download_with_resume(provider, &remote_path, &local_path, None, cli, progress_cb).await;
+    let transfer =
+        download_with_resume(provider, &remote_path, &local_path, None, cli, progress_cb);
+    let (result, stopped) = match cancelled {
+        Some(cancelled) => match until_ctrl_c(transfer, cancelled).await {
+            Some(result) => (result, false),
+            None => (Err(ProviderError::Cancelled), true),
+        },
+        None => (transfer.await, false),
+    };
     if let (Err(_), Some(attempt)) = (&result, &attempt) {
         attempt.take_back();
     }
@@ -11919,6 +11998,9 @@ async fn download_transfer_on(
         // change, not the downloaded state.
         landed = sync_local_state(&local_path);
     }
+    if stopped {
+        return Err(TransferOnError::about_the_file("cancelled".to_string()));
+    }
 
     result
         .map(|()| landed)
@@ -11934,6 +12016,9 @@ async fn download_transfer_on(
 /// loss. A Stop raised in `cancelled` (Ctrl-C) while the bind runs abandons
 /// the bind and the stage, keeps the old local file, and ends in the same
 /// `cancelled` error the worker loop reports for a job it never started.
+/// A login refusal another job's bind noted in `refusal` while this job read
+/// the file ends it before its own bind, the same way: no further login on
+/// the server that refused it.
 #[cfg(feature = "aerorsync")]
 #[allow(clippy::too_many_arguments)]
 async fn download_staged_on(
@@ -11947,6 +12032,7 @@ async fn download_staged_on(
     overall_pb: Option<ProgressBar>,
     max_transfer_limit: Option<u64>,
     cancelled: &AtomicBool,
+    refusal: Option<&BindRefusal>,
 ) -> Result<(Option<(u64, String)>, Vec<String>), TransferOnError> {
     let stage = ftp_client_gui_lib::delta_sync_rsync::ClassicFallbackStage::open_owed(
         owed,
@@ -11959,19 +12045,123 @@ async fn download_staged_on(
     download_transfer_on(
         provider,
         remote_path.clone(),
-        staged,
+        staged.clone(),
         remote_modified,
         cli,
         aggregate,
         overall_pb,
         max_transfer_limit,
+        Some(cancelled),
     )
     .await?;
+    // What the classic download counted for --max-transfer: the bind may
+    // replace the stage by a fresh read of another size.
+    let counted = std::fs::metadata(&staged).map(|m| m.len()).unwrap_or(0);
+    if let Some(refused) = refusal.and_then(BindRefusal::current) {
+        return Err(TransferOnError::about_the_file(format!(
+            "refused: {refused}"
+        )));
+    }
     let warnings = stage
         .commit_until(&remote_path, || cancelled.load(Ordering::Relaxed))
         .await
-        .map_err(TransferOnError::about_the_file)?;
+        .map_err(TransferOnError::bind_failed)?;
+    let committed = std::fs::metadata(&local_path)
+        .map(|m| m.len())
+        .unwrap_or(counted);
+    session_transfer_recount(counted, committed);
     Ok((sync_local_state(&local_path), warnings))
+}
+
+/// The first login refusal a staged download's bind met in one sync leg,
+/// shared by the leg's workers (see [`staged_sync_download_job`]).
+#[cfg(feature = "aerorsync")]
+#[derive(Clone, Default)]
+struct BindRefusal(Arc<std::sync::Mutex<Option<String>>>);
+
+#[cfg(feature = "aerorsync")]
+impl BindRefusal {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<String>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn current(&self) -> Option<String> {
+        self.lock().clone()
+    }
+
+    fn note(&self, refusal: &str) {
+        self.lock().get_or_insert_with(|| refusal.to_string());
+    }
+
+    fn take(&self) -> Option<String> {
+        self.lock().take()
+    }
+}
+
+/// One job of a sync's staged downloads (see [`download_staged_on`]) on a
+/// worker of [`run_on_worker_connections`]. A bind refused its pinned login
+/// is noted in `refusal`, and every job taken after it ends refused without
+/// a transfer: no later file asks the server again for the login it refused
+/// or publishes past the refusal. [`cmd_sync`] then ends the run before its
+/// renames and deletes (`login_refused`).
+#[cfg(feature = "aerorsync")]
+#[allow(clippy::too_many_arguments)]
+async fn staged_sync_download_job(
+    conn: Result<Box<dyn StorageProvider>, String>,
+    path: String,
+    local_path: String,
+    remote_path: String,
+    owed: std::sync::Arc<dyn ftp_client_gui_lib::delta_transport::ClassicFallbackMetadata>,
+    remote_modified: Option<String>,
+    cli: &Cli,
+    aggregate: Option<Arc<AtomicU64>>,
+    overall_pb: Option<ProgressBar>,
+    cancelled: &AtomicBool,
+    refusal: &BindRefusal,
+) -> WorkerJobDone<(String, (Option<(u64, String)>, Vec<String>))> {
+    if let Some(refused) = refusal.current() {
+        return WorkerJobDone::without_transfer(
+            conn.ok(),
+            format!("download {path}: refused: {refused}"),
+        );
+    }
+    if cancelled.load(Ordering::Relaxed) {
+        return WorkerJobDone::without_transfer(conn.ok(), format!("download {}: cancelled", path));
+    }
+    let mut conn = match conn {
+        Ok(conn) => conn,
+        Err(err) => {
+            return WorkerJobDone::without_transfer(None, format!("download {}: {}", path, err))
+        }
+    };
+    let outcome = download_staged_on(
+        &mut *conn,
+        &owed,
+        remote_path,
+        local_path,
+        remote_modified,
+        cli,
+        aggregate,
+        overall_pb,
+        resolve_max_transfer(cli),
+        cancelled,
+        Some(refusal),
+    )
+    .await;
+    if let Err(err) = &outcome {
+        if err.login_refused {
+            refusal.note(&err.message);
+        }
+    }
+    let display_path = path.clone();
+    WorkerJobDone::from_transfer(
+        conn,
+        outcome,
+        |published| (path, published),
+        |err| format!("download {}: {}", display_path, err),
+    )
 }
 
 /// One upload on a connection the caller holds: it neither opens nor closes
@@ -11979,6 +12169,10 @@ async fn download_staged_on(
 /// remote parent first; a caller that created every parent before its
 /// workers started passes false, since workers creating the same folder at
 /// once make two of it on Google Drive, which allows two folders of one name.
+/// With `cancelled`, Ctrl-C ends the upload in flight, as it ends a download
+/// ([`download_transfer_on`]): its progress is taken back, the remote file
+/// is noted as possibly left incomplete, as after a failed upload, and the
+/// job ends in the worker loop's `cancelled`.
 #[allow(clippy::too_many_arguments)]
 async fn upload_transfer_on(
     provider: &mut dyn StorageProvider,
@@ -11990,6 +12184,7 @@ async fn upload_transfer_on(
     aggregate: Option<Arc<AtomicU64>>,
     overall_pb: Option<ProgressBar>,
     max_transfer_limit: Option<u64>,
+    cancelled: Option<&AtomicBool>,
 ) -> Result<(), TransferOnError> {
     // --max-transfer: skip if session limit already exceeded
     if session_transfer_exceeded(max_transfer_limit) {
@@ -12006,6 +12201,8 @@ async fn upload_transfer_on(
             session_lost: false,
             retry_safe: false,
             untouched: false,
+            #[cfg(feature = "aerorsync")]
+            login_refused: false,
         });
     }
     // --immutable / --no-clobber: never overwrite a remote file.
@@ -12026,6 +12223,8 @@ async fn upload_transfer_on(
                         session_lost: false,
                         retry_safe: true,
                         untouched: false,
+                        #[cfg(feature = "aerorsync")]
+                        login_refused: false,
                     });
                 }
                 let flag = if cli.immutable {
@@ -12096,13 +12295,29 @@ async fn upload_transfer_on(
         }
         None => (None, None),
     };
-    let result = if native_guard {
-        provider
-            .upload_if_absent(&local_path, &remote_path, progress_cb)
-            .await
-    } else {
-        upload_with_resume(provider, &local_path, &remote_path, cli, progress_cb).await
+    let transfer = async {
+        if native_guard {
+            provider
+                .upload_if_absent(&local_path, &remote_path, progress_cb)
+                .await
+        } else {
+            upload_with_resume(provider, &local_path, &remote_path, cli, progress_cb).await
+        }
     };
+    let (result, stopped) = match cancelled {
+        Some(cancelled) => match until_ctrl_c(transfer, cancelled).await {
+            Some(result) => (result, false),
+            None => (Err(ProviderError::Cancelled), true),
+        },
+        None => (transfer.await, false),
+    };
+    if stopped {
+        if let Some(attempt) = attempt {
+            attempt.take_back();
+        }
+        put_run_note_incomplete(&remote_path);
+        return Err(TransferOnError::about_the_file("cancelled".to_string()));
+    }
     if native_guard && matches!(result, Err(ProviderError::AlreadyExists(_))) {
         if let Some(attempt) = attempt {
             attempt.take_back();
@@ -12386,6 +12601,42 @@ where
     F: Fn(Result<Box<dyn StorageProvider>, String>, J) -> Fut,
     Fut: std::future::Future<Output = WorkerJobDone<R>>,
 {
+    run_on_worker_connections_until(
+        seed,
+        workers,
+        jobs,
+        cancelled,
+        max_transfer,
+        || None,
+        connect,
+        run,
+    )
+    .await
+}
+
+/// [`run_on_worker_connections`] that also ends on `stop`: once it says why,
+/// as `cancelled` does, no job takes a connection, held or dialled, and each
+/// job left gets the reason instead. A sync's staged downloads end so on a
+/// bind refused its login: no further login on the server that refused it.
+#[allow(clippy::too_many_arguments)]
+async fn run_on_worker_connections_until<J, R, S, C, CFut, F, Fut>(
+    seed: Option<Box<dyn StorageProvider>>,
+    workers: usize,
+    jobs: Vec<J>,
+    cancelled: &AtomicBool,
+    max_transfer: Option<u64>,
+    stop: S,
+    connect: C,
+    run: F,
+) -> Vec<Result<R, String>>
+where
+    J: Clone,
+    S: Fn() -> Option<String>,
+    C: Fn() -> CFut,
+    CFut: std::future::Future<Output = Result<Box<dyn StorageProvider>, String>>,
+    F: Fn(Result<Box<dyn StorageProvider>, String>, J) -> Fut,
+    Fut: std::future::Future<Output = WorkerJobDone<R>>,
+{
     use std::sync::Mutex as StdMutex;
 
     fn lock<T>(mutex: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -12453,16 +12704,18 @@ where
                     current.proven = false;
                 }
             }
-            // Decided before any dial.
+            // Decided before any dial, and before a held connection is used.
             let skip = if cancelled.load(Ordering::Relaxed) {
-                Some("cancelled")
+                Some("cancelled".to_string())
+            } else if let Some(reason) = stop() {
+                Some(reason)
             } else if held.is_none() && session_transfer_exceeded(max_transfer) {
-                Some("max-transfer limit reached")
+                Some("max-transfer limit reached".to_string())
             } else {
                 None
             };
             if let Some(reason) = skip {
-                let done = run(Err(reason.to_string()), job).await;
+                let done = run(Err(reason), job).await;
                 if let Some(conn) = done.conn {
                     close_worker_connection(conn).await;
                 }
@@ -40594,6 +40847,7 @@ async fn cmd_get_recursive(
                                 Some(aggregate),
                                 overall_pb,
                                 resolve_max_transfer(cli),
+                                Some(&*cancelled),
                             )
                             .await;
                             WorkerJobDone::from_transfer(conn, outcome, |_| size, |err| err)
@@ -40902,6 +41156,7 @@ async fn cmd_get_glob(
                             Some(aggregate),
                             overall_pb,
                             resolve_max_transfer(cli),
+                            Some(&*cancelled),
                         )
                         .await;
                         WorkerJobDone::from_transfer(conn, outcome, |_| remote_path, |err| err)
@@ -41864,6 +42119,7 @@ async fn cmd_put_recursive(
                         Some(aggregate),
                         overall_pb,
                         resolve_max_transfer(cli),
+                        Some(&*cancelled),
                     )
                     .await;
                     WorkerJobDone::from_transfer(conn, outcome, |_| size, |err| err)
@@ -61533,6 +61789,26 @@ mod sync_delta_login_order_tests {
         ] {
             assert!(download_stop < at(later), "{later}");
         }
+        // Greptile on #1666: the staged downloads' binds open native logins
+        // of their own after both legs, so a refusal there has its own stop,
+        // after those downloads and before every later step that writes.
+        let staged_leg = at("let bind_refusal = BindRefusal::default();");
+        let raised_by_bind = after(staged_leg, "login_refused = Some(refusal);");
+        let staged_stop = after(raised_by_bind, stop);
+        let returns = body[staged_stop..]
+            .find("return refused_login_stats(")
+            .unwrap();
+        let block_ends = body[staged_stop..].find('}').unwrap();
+        assert!(returns < block_ends, "the stop after the binds returns");
+        for later in [
+            "// Execute renames (--track-renames)",
+            "for path in &to_delete_remote {",
+            "for path in &to_delete_local {",
+            "for dir in &orphan_dirs {",
+            "// Save bisync snapshot after successful sync",
+        ] {
+            assert!(staged_stop < at(later), "after the binds: {later}");
+        }
     }
 
     #[test]
@@ -63224,6 +63500,7 @@ async fn cmd_sync(
                             Some(aggregate),
                             overall_pb,
                             resolve_max_transfer(cli),
+                            Some(&*cancelled),
                         )
                         .await;
                         let display_path = path.clone();
@@ -63320,6 +63597,7 @@ async fn cmd_sync(
                     None,
                     None,
                     resolve_max_transfer(cli),
+                    Some(&*cancelled),
                 )
                 .await;
                 let display_path = orig_path.clone();
@@ -63754,6 +64032,7 @@ async fn cmd_sync(
                         Some(aggregate),
                         overall_pb,
                         resolve_max_transfer(cli),
+                        Some(&*cancelled),
                     )
                     .await;
                     let display_path = path.clone();
@@ -63788,57 +64067,43 @@ async fn cmd_sync(
     // and enters the sync baseline.
     #[cfg(feature = "aerorsync")]
     if !owed_download_jobs.is_empty() {
-        let staged_results = run_on_worker_connections(
+        let bind_refusal = BindRefusal::default();
+        let staged_results = run_on_worker_connections_until(
             None,
             effective_parallel_workers(cli),
             owed_download_jobs,
             &cancelled,
             resolve_max_transfer(cli),
+            || {
+                bind_refusal
+                    .current()
+                    .map(|refused| format!("refused: {refused}"))
+            },
             || connect_transfer_worker_on_base(url, cli, format, &initial_path),
             |conn, (path, local_path, remote_path, owed)| {
                 let cancelled = cancelled.clone();
                 let aggregate = aggregate.clone();
                 let overall_pb = overall_pb.clone();
+                let bind_refusal = bind_refusal.clone();
                 let remote_modified = remote_map
                     .get(path.as_str())
                     .and_then(|(_, modified)| *modified)
                     .map(|modified| modified.to_string());
                 async move {
-                    if cancelled.load(Ordering::Relaxed) {
-                        return WorkerJobDone::without_transfer(
-                            conn.ok(),
-                            format!("download {}: cancelled", path),
-                        );
-                    }
-                    let mut conn = match conn {
-                        Ok(conn) => conn,
-                        Err(err) => {
-                            return WorkerJobDone::without_transfer(
-                                None,
-                                format!("download {}: {}", path, err),
-                            )
-                        }
-                    };
-                    let outcome = download_staged_on(
-                        &mut *conn,
-                        &owed,
-                        remote_path,
+                    staged_sync_download_job(
+                        conn,
+                        path,
                         local_path,
+                        remote_path,
+                        owed,
                         remote_modified,
                         cli,
                         Some(aggregate),
                         overall_pb,
-                        resolve_max_transfer(cli),
                         &cancelled,
+                        &bind_refusal,
                     )
-                    .await;
-                    let display_path = path.clone();
-                    WorkerJobDone::from_transfer(
-                        conn,
-                        outcome,
-                        |published| (path, published),
-                        |err| format!("download {}: {}", display_path, err),
-                    )
+                    .await
                 }
             },
         )
@@ -63859,10 +64124,30 @@ async fn cmd_sync(
                 Err(err) => errors.push(err),
             }
         }
+        // Greptile on #1666: a bind refused its pinned login ends the run
+        // here, as a refused delta login does: no rename, delete,
+        // empty-folder cleanup or bisync snapshot follows.
+        if let Some(refusal) = bind_refusal.take() {
+            login_refused = Some(refusal);
+        }
     }
 
     if let Some(pb) = overall_pb {
         pb.finish_and_clear();
+    }
+
+    #[cfg(feature = "aerorsync")]
+    if let Some(refusal) = login_refused.take() {
+        return refused_login_stats(
+            provider.as_mut(),
+            format,
+            quiet,
+            &refusal,
+            uploaded,
+            downloaded,
+            &errors,
+        )
+        .await;
     }
 
     // Execute renames (--track-renames)
@@ -73169,6 +73454,7 @@ async fn cmd_put_glob(
                         Some(aggregate),
                         overall_pb,
                         resolve_max_transfer(cli),
+                        Some(&*cancelled),
                     )
                     .await;
                     WorkerJobDone::from_transfer(conn, outcome, |_| local_path, |err| err)
@@ -108683,6 +108969,7 @@ mod tests {
                     None,
                     None,
                     None,
+                    None,
                 )
                 .await;
                 i32::from(result.is_err())
@@ -109866,6 +110153,10 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
         /// Raised when a transfer starts, as Ctrl-C raises it: the batch is
         /// stopped while its first file is in flight.
         cancel_on_transfer: Option<Arc<AtomicBool>>,
+        /// A download, once its first chunk has arrived, never ends.
+        hang_download: bool,
+        /// An upload, once half of it has gone out, never ends.
+        hang_upload: bool,
     }
 
     /// A provider without a transfer pool (SFTP type, no `clone_for_transfer`),
@@ -110055,6 +110346,9 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
                 progress(1, 2);
             }
             self.record(remote_path)?;
+            if self.state.lock().unwrap().hang_download {
+                return std::future::pending().await;
+            }
             let bytes = self
                 .state
                 .lock()
@@ -110088,6 +110382,9 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
                     st.files.insert(remote_path.to_string(), half);
                 }
                 return Err(err);
+            }
+            if self.state.lock().unwrap().hang_upload {
+                return std::future::pending().await;
             }
             self.state
                 .lock()
@@ -110640,6 +110937,7 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
                 None,
                 None,
                 None,
+                None,
             )
             .await
             .unwrap_or_else(|err| panic!("{answer:?} must not block the upload: {}", err.message));
@@ -110666,6 +110964,7 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
             &cli,
             false,
             true,
+            None,
             None,
             None,
             None,
@@ -110699,6 +110998,7 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
             &cli,
             false,
             true,
+            None,
             None,
             None,
             None,
@@ -110747,6 +111047,7 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
             Some(aggregate.clone()),
             None,
             None,
+            None,
         )
         .await;
         assert!(up.is_err());
@@ -110759,6 +111060,7 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
             None,
             &cli,
             Some(aggregate.clone()),
+            None,
             None,
             None,
         )
@@ -110789,6 +111091,7 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
             None,
             None,
             None,
+            None,
         )
         .await;
         assert!(!up.expect_err("the file error").session_lost, "upload");
@@ -110798,6 +111101,7 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
             dir.path().join("out.txt").to_string_lossy().into_owned(),
             None,
             &cli,
+            None,
             None,
             None,
             None,
@@ -110866,6 +111170,7 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
             None,
             None,
             &cancelled,
+            None,
         );
         let stop = async {
             entered.notified().await;
@@ -110888,6 +111193,406 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
             [std::ffi::OsString::from("down.bin")],
             "the stage is gone"
         );
+    }
+
+    /// What a staged download's bind does in the tests below: it records
+    /// that it ran, and may write the fresh read over the staged file.
+    #[cfg(feature = "aerorsync")]
+    #[derive(Debug, Default)]
+    struct RecordedBind {
+        ran: AtomicBool,
+        writes: Option<&'static [u8]>,
+    }
+
+    #[cfg(feature = "aerorsync")]
+    #[async_trait::async_trait]
+    impl ftp_client_gui_lib::delta_transport::ClassicFallbackMetadata for RecordedBind {
+        fn kept(&self) -> &'static str {
+            "extended attributes"
+        }
+        fn can_bind(&self) -> bool {
+            true
+        }
+        fn fail_on_metadata_loss(&self) -> bool {
+            true
+        }
+        async fn bind(
+            &self,
+            _remote_path: &str,
+            staged: &Path,
+        ) -> Result<Vec<String>, ftp_client_gui_lib::rsync_over_ssh::RsyncError> {
+            self.ran.store(true, Ordering::Relaxed);
+            if let Some(bytes) = self.writes {
+                std::fs::write(staged, bytes)
+                    .map_err(ftp_client_gui_lib::rsync_over_ssh::RsyncError::Io)?;
+            }
+            Ok(Vec::new())
+        }
+    }
+
+    /// Ctrl-C on a worker while an upload is in flight ends that upload, as
+    /// it ends a download: it used to run the file to its end. The job fails
+    /// with the worker loop's `cancelled`, the progress it added is taken
+    /// back, the session is kept, nothing reaches the remote, and the path is
+    /// noted as possibly left incomplete, as after a failed upload. The
+    /// upload never ends on its own; the timeout is a ceiling.
+    #[tokio::test(flavor = "current_thread")]
+    async fn ctrl_c_during_an_upload_on_a_worker_ends_it() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let local = dir.path().join("up.bin");
+        std::fs::write(&local, vec![7u8; 10]).unwrap();
+        let state = WorkerFake::state();
+        state.lock().unwrap().hang_upload = true;
+        let cli = test_cli();
+        let mut conn = WorkerFake::held(&state);
+        let aggregate = Arc::new(AtomicU64::new(0));
+        let cancelled = AtomicBool::new(false);
+        let run = Arc::new(PutRun::default());
+        let (outcome, ()) = PUT_RUN
+            .scope(run.clone(), async {
+                let job = upload_transfer_on(
+                    conn.as_mut(),
+                    local.to_string_lossy().into_owned(),
+                    "/root/up.bin".to_string(),
+                    &cli,
+                    false,
+                    false,
+                    Some(aggregate.clone()),
+                    None,
+                    None,
+                    Some(&cancelled),
+                );
+                let stop = async {
+                    // Half of the file has been counted: the upload is in flight.
+                    while aggregate.load(Ordering::Relaxed) == 0 {
+                        tokio::task::yield_now().await;
+                    }
+                    cancelled.store(true, Ordering::Relaxed);
+                };
+                tokio::time::timeout(Duration::from_secs(30), async { tokio::join!(job, stop) })
+                    .await
+                    .expect("Ctrl-C ends the job while the upload still waits")
+            })
+            .await;
+        let err = outcome.expect_err("a stopped upload is not a success");
+        assert_eq!(err.message, "cancelled");
+        assert!(!err.session_lost, "Ctrl-C keeps the session");
+        assert_eq!(
+            aggregate.load(Ordering::Relaxed),
+            0,
+            "the progress is taken back"
+        );
+        assert!(!state.lock().unwrap().files.contains_key("/root/up.bin"));
+        assert!(
+            run.left_incomplete.lock().unwrap().contains("/root/up.bin"),
+            "the path is noted as possibly left incomplete"
+        );
+    }
+
+    /// CodeRabbit on #1666 (review 6431368305): Ctrl-C while the classic
+    /// read of a staged sync download waits ends the read, not only the
+    /// bind after it. The job fails with the worker loop's `cancelled`, the
+    /// progress the attempt added is taken back, nothing is bound, the old
+    /// local file stays, the stage is gone and the session is kept. The read
+    /// never ends on its own, so only Ctrl-C can end the job; the timeout is
+    /// a ceiling, not a speed check.
+    #[cfg(feature = "aerorsync")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn ctrl_c_during_the_classic_read_of_a_staged_download_ends_it() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let local = dir.path().join("down.bin");
+        std::fs::write(&local, b"old").unwrap();
+        let state = WorkerFake::state();
+        {
+            let mut st = state.lock().unwrap();
+            st.files.insert("/root/down.bin".to_string(), vec![1u8; 10]);
+            st.hang_download = true;
+        }
+        let cli = test_cli();
+        let mut conn = WorkerFake::held(&state);
+        let bind = Arc::new(RecordedBind::default());
+        let owed: Arc<dyn ftp_client_gui_lib::delta_transport::ClassicFallbackMetadata> =
+            bind.clone();
+        let aggregate = Arc::new(AtomicU64::new(0));
+        let cancelled = AtomicBool::new(false);
+        let job = download_staged_on(
+            conn.as_mut(),
+            &owed,
+            "/root/down.bin".to_string(),
+            local.to_string_lossy().into_owned(),
+            None,
+            &cli,
+            Some(aggregate.clone()),
+            None,
+            None,
+            &cancelled,
+            None,
+        );
+        let stop = async {
+            // The first chunk has been counted: the read is in flight.
+            while aggregate.load(Ordering::Relaxed) == 0 {
+                tokio::task::yield_now().await;
+            }
+            cancelled.store(true, Ordering::Relaxed);
+        };
+        let (outcome, ()) =
+            tokio::time::timeout(Duration::from_secs(30), async { tokio::join!(job, stop) })
+                .await
+                .expect("Ctrl-C ends the job while the read still waits");
+        let err = outcome.expect_err("a stopped read publishes nothing");
+        assert_eq!(err.message, "cancelled");
+        assert!(!err.session_lost, "Ctrl-C keeps the session");
+        assert_eq!(
+            aggregate.load(Ordering::Relaxed),
+            0,
+            "the progress is taken back"
+        );
+        assert!(!bind.ran.load(Ordering::Relaxed), "nothing was bound");
+        assert_eq!(std::fs::read(&local).unwrap(), b"old");
+        let left: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(
+            left,
+            [std::ffi::OsString::from("down.bin")],
+            "the stage is gone"
+        );
+    }
+
+    /// CodeRabbit on #1666 (review 6431368305): the session counter takes a
+    /// file at its new size when a staged download's bind replaced it, in
+    /// either direction, and never wraps below zero.
+    #[cfg(feature = "aerorsync")]
+    #[test]
+    fn a_recount_moves_the_session_counter_to_the_new_size() {
+        // On a counter of its own: downloads in tests that do not take the
+        // session lock add to the global one while this runs.
+        let counter = AtomicU64::new(10);
+        recount_on(&counter, 10, 100);
+        assert_eq!(counter.load(Ordering::Relaxed), 100);
+        recount_on(&counter, 100, 40);
+        assert_eq!(counter.load(Ordering::Relaxed), 40);
+        recount_on(&counter, 90, 0);
+        assert_eq!(counter.load(Ordering::Relaxed), 0);
+        recount_on(&counter, 7, 7);
+        assert_eq!(counter.load(Ordering::Relaxed), 0);
+    }
+
+    /// CodeRabbit on #1666 (review 6431368305): a 10-byte classic download
+    /// whose bind publishes 100 bytes counts the 100 for --max-transfer, so
+    /// a 50-byte budget refuses the next file. Downloads in tests that do
+    /// not take the lock may add bytes meanwhile, never remove them, so the
+    /// count is checked from below.
+    #[cfg(feature = "aerorsync")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_bind_that_grows_the_file_counts_against_the_budget() {
+        let _session = SESSION_TRANSFER_TEST_LOCK.lock().await;
+        SESSION_TRANSFERRED_BYTES.store(0, Ordering::Relaxed);
+        let dir = tempfile::tempdir().expect("temp dir");
+        let local = dir.path().join("down.bin");
+        let state = WorkerFake::state();
+        state
+            .lock()
+            .unwrap()
+            .files
+            .insert("/root/down.bin".to_string(), vec![1u8; 10]);
+        let cli = test_cli();
+        let mut conn = WorkerFake::held(&state);
+        let owed: Arc<dyn ftp_client_gui_lib::delta_transport::ClassicFallbackMetadata> =
+            Arc::new(RecordedBind {
+                writes: Some(&[2u8; 100]),
+                ..RecordedBind::default()
+            });
+        let cancelled = AtomicBool::new(false);
+        download_staged_on(
+            conn.as_mut(),
+            &owed,
+            "/root/down.bin".to_string(),
+            local.to_string_lossy().into_owned(),
+            None,
+            &cli,
+            None,
+            None,
+            Some(50),
+            &cancelled,
+            None,
+        )
+        .await
+        .expect("the staged download publishes");
+        assert_eq!(std::fs::metadata(&local).unwrap().len(), 100);
+        let counted = SESSION_TRANSFERRED_BYTES.load(Ordering::Relaxed);
+        assert!(counted >= 100, "the committed size is counted: {counted}");
+        let next = download_staged_on(
+            conn.as_mut(),
+            &owed,
+            "/root/down.bin".to_string(),
+            dir.path().join("next.bin").to_string_lossy().into_owned(),
+            None,
+            &cli,
+            None,
+            None,
+            Some(50),
+            &cancelled,
+            None,
+        )
+        .await
+        .expect_err("the budget is spent");
+        assert_eq!(next.message, "max-transfer limit reached");
+        SESSION_TRANSFERRED_BYTES.store(0, Ordering::Relaxed);
+    }
+
+    /// Greptile on #1666: a staged sync download whose classic read lands
+    /// but whose bind is refused its pinned login keeps the refusal's type,
+    /// and the leg stops there. The job fails with the refusal and marks it,
+    /// the old local file stays, and the job taken after it ends refused
+    /// with no transfer and no bind: it never asks the server again for the
+    /// login it refused. A job already reading its file when the refusal is
+    /// noted stops before its own bind, and keeps its old file. `cmd_sync`
+    /// then ends the run before its renames and deletes
+    /// (`a_delta_login_refused_mid_run_ends_the_cli_sync_after_its_leg`).
+    #[cfg(feature = "aerorsync")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_bind_refused_its_login_stops_the_staged_downloads_of_a_sync() {
+        #[derive(Debug, Default)]
+        struct RefusingBind {
+            ran: AtomicBool,
+        }
+        #[async_trait::async_trait]
+        impl ftp_client_gui_lib::delta_transport::ClassicFallbackMetadata for RefusingBind {
+            fn kept(&self) -> &'static str {
+                "extended attributes"
+            }
+            fn can_bind(&self) -> bool {
+                true
+            }
+            fn fail_on_metadata_loss(&self) -> bool {
+                true
+            }
+            async fn bind(
+                &self,
+                _remote_path: &str,
+                _staged: &Path,
+            ) -> Result<Vec<String>, ftp_client_gui_lib::rsync_over_ssh::RsyncError> {
+                self.ran.store(true, Ordering::Relaxed);
+                Err(
+                    ftp_client_gui_lib::rsync_over_ssh::RsyncError::HardRejection(
+                        "native hard rejection (PinnedLoginRefused): the server refused the key"
+                            .to_string(),
+                    ),
+                )
+            }
+        }
+        let _session = SESSION_TRANSFER_TEST_LOCK.lock().await;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let first = dir.path().join("first.bin");
+        std::fs::write(&first, b"old").unwrap();
+        let state = WorkerFake::state();
+        {
+            let mut fake = state.lock().unwrap();
+            fake.files
+                .insert("/root/first.bin".to_string(), vec![1u8; 10]);
+            fake.files
+                .insert("/root/second.bin".to_string(), vec![2u8; 10]);
+            fake.files
+                .insert("/root/third.bin".to_string(), vec![3u8; 10]);
+        }
+        let cli = test_cli();
+        let refusing = Arc::new(RefusingBind::default());
+        let refusing_owed: Arc<dyn ftp_client_gui_lib::delta_transport::ClassicFallbackMetadata> =
+            refusing.clone();
+        let refusal = BindRefusal::default();
+        let cancelled = AtomicBool::new(false);
+        let done = staged_sync_download_job(
+            Ok(WorkerFake::held(&state)),
+            "first.bin".to_string(),
+            first.to_string_lossy().into_owned(),
+            "/root/first.bin".to_string(),
+            refusing_owed,
+            None,
+            &cli,
+            None,
+            None,
+            &cancelled,
+            &refusal,
+        )
+        .await;
+        let failure = done.result.expect_err("a refused bind publishes nothing");
+        assert!(failure.contains("PinnedLoginRefused"), "{failure}");
+        assert!(
+            refusing.ran.load(Ordering::Relaxed),
+            "the classic read landed"
+        );
+        assert_eq!(std::fs::read(&first).unwrap(), b"old", "the old file stays");
+        let noted = refusal.current().expect("the leg notes the refusal");
+        assert!(noted.contains("PinnedLoginRefused"), "{noted}");
+        let served = state.lock().unwrap().served.len();
+
+        let next_bind = Arc::new(RecordedBind::default());
+        let next_owed: Arc<dyn ftp_client_gui_lib::delta_transport::ClassicFallbackMetadata> =
+            next_bind.clone();
+        let second = dir.path().join("second.bin");
+        let next = staged_sync_download_job(
+            Ok(WorkerFake::held(&state)),
+            "second.bin".to_string(),
+            second.to_string_lossy().into_owned(),
+            "/root/second.bin".to_string(),
+            next_owed,
+            None,
+            &cli,
+            None,
+            None,
+            &cancelled,
+            &refusal,
+        )
+        .await;
+        let skipped = next.result.expect_err("the next job is refused");
+        assert!(
+            skipped.starts_with("download second.bin: refused: "),
+            "{skipped}"
+        );
+        assert!(next.conn.is_some(), "the job gives its connection back");
+        assert_eq!(
+            state.lock().unwrap().served.len(),
+            served,
+            "no transfer ran"
+        );
+        assert!(!next_bind.ran.load(Ordering::Relaxed), "no bind ran");
+        assert!(!second.exists(), "nothing was written");
+
+        // A job in flight: its classic read runs, then the refusal another
+        // worker noted meanwhile stops it before its bind.
+        let late_bind = Arc::new(RecordedBind::default());
+        let late_owed: Arc<dyn ftp_client_gui_lib::delta_transport::ClassicFallbackMetadata> =
+            late_bind.clone();
+        let third = dir.path().join("third.bin");
+        std::fs::write(&third, b"old").unwrap();
+        let mut conn = WorkerFake::held(&state);
+        let late = download_staged_on(
+            &mut *conn,
+            &late_owed,
+            "/root/third.bin".to_string(),
+            third.to_string_lossy().into_owned(),
+            None,
+            &cli,
+            None,
+            None,
+            None,
+            &cancelled,
+            Some(&refusal),
+        )
+        .await
+        .expect_err("the refusal stops the job before its bind");
+        assert!(late.message.starts_with("refused: "), "{}", late.message);
+        assert!(!late.session_lost, "the connection stays usable");
+        assert_eq!(
+            state.lock().unwrap().served.len(),
+            served + 1,
+            "the classic read ran"
+        );
+        assert!(!late_bind.ran.load(Ordering::Relaxed), "no bind ran");
+        assert_eq!(std::fs::read(&third).unwrap(), b"old", "the old file stays");
+        SESSION_TRANSFERRED_BYTES.store(0, Ordering::Relaxed);
     }
 
     /// The `--immutable` size check compares only a size it can trust: not
@@ -112877,6 +113582,63 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
             }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// A sync's staged downloads end on a bind refused its login before any
+    /// job takes a connection again. With one worker and more jobs than a
+    /// connection serves, the jobs after the refusal used to run their check
+    /// on the held connection and, past `WORKER_CONNECTION_MAX_JOBS`, the
+    /// worker dialled a new one: one more login on the server that refused
+    /// it. The queue reads the refusal first: one dial in all, and every job
+    /// after the refused one ends refused, with no connection.
+    #[cfg(feature = "aerorsync")]
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_refused_bind_ends_the_staged_queue_before_any_dial() {
+        let state = WorkerFake::state();
+        let refusal = BindRefusal::default();
+        let total = WORKER_CONNECTION_MAX_JOBS as usize + 1;
+        let ran_with_a_connection = std::cell::Cell::new(0usize);
+        let results = run_on_worker_connections_until(
+            None,
+            1,
+            job_paths(total),
+            &AtomicBool::new(false),
+            None,
+            || {
+                refusal
+                    .current()
+                    .map(|refused| format!("refused: {refused}"))
+            },
+            WorkerFake::dial(&state),
+            |conn, path| {
+                let refusal = refusal.clone();
+                let ran = &ran_with_a_connection;
+                async move {
+                    let conn = match conn {
+                        Ok(conn) => conn,
+                        Err(err) => return WorkerJobDone::without_transfer(None, err),
+                    };
+                    ran.set(ran.get() + 1);
+                    refusal.note("native hard rejection (PinnedLoginRefused): refused");
+                    WorkerJobDone::from_transfer(
+                        conn,
+                        Err::<(), _>(TransferOnError::about_the_file(format!(
+                            "{path}: PinnedLoginRefused"
+                        ))),
+                        |()| path,
+                        |err| err,
+                    )
+                }
+            },
+        )
+        .await;
+        assert_eq!(state.lock().unwrap().dial_attempts, 1, "one login in all");
+        assert_eq!(ran_with_a_connection.get(), 1, "only the first job ran");
+        let refused = results
+            .iter()
+            .filter(|r| r.as_ref().err().is_some_and(|e| e.starts_with("refused: ")))
+            .count();
+        assert_eq!(refused, total - 1, "{results:?}");
     }
 
     /// A worker's strikes count the failures since its last job that kept its
