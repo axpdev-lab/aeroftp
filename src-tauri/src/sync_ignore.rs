@@ -70,9 +70,19 @@ impl AeroIgnore {
     /// Load and parse `.aeroignore` from the given sync root directory.
     /// Returns `None` if the file doesn't exist or is empty.
     pub fn load(sync_root: &Path) -> Option<Self> {
+        Self::load_with_raw(sync_root).0
+    }
+
+    /// Load and parse `.aeroignore` from the given sync root directory, also
+    /// returning the exact raw text that was read so packaged badge updates can
+    /// reuse the exact rules observed during planning and scanning.
+    pub fn load_with_raw(sync_root: &Path) -> (Option<Self>, Option<String>) {
         let path = sync_root.join(".aeroignore");
-        let content = std::fs::read_to_string(&path).ok()?;
-        Self::parse(&content)
+        let Ok(content) = std::fs::read_to_string(&path) else {
+            return (None, None);
+        };
+        let parsed = Self::parse(&content);
+        (parsed, Some(content))
     }
 
     /// Parse .aeroignore content from a string.

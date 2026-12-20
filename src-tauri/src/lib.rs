@@ -25212,23 +25212,21 @@ async fn background_sync_worker(app: Option<AppHandle>) {
                 // connect can move away from the pre-cycle `pair_key`.
                 let mut cycle_keys: Vec<String> = Vec::with_capacity(runs.len());
 
-                // Capture the exact exclusion snapshot that governs this cycle
-                // before any scan starts, so mid-cycle edits to excluded_folders,
-                // exclude_patterns, or .aeroignore cannot mark un-synced entries
-                // IN_SYNC when the cycle finishes.
-                let pre_cycle_scope = if visible && crate::windows_packaging::is_packaged() {
+                // Capture the exact exclusion snapshot that governs this cycle;
+                // each run's actual `.aeroignore` contents read during planning,
+                // scanning, and comparison are appended from its PairCycleReport
+                // so no post-planning disk-reread window can drop an exclusion.
+                let mut pre_cycle_scope = if visible && crate::windows_packaging::is_packaged() {
                     let scope_cfg = runs
                         .iter()
                         .find(|(cfg, _)| cfg.local_folder == config.local_folder)
                         .map(|(cfg, _)| cfg)
                         .unwrap_or(&config);
-                    let aeroignore_text =
-                        std::fs::read_to_string(scope_cfg.local_folder.join(".aeroignore")).ok();
                     Some(
                         crate::cloud_filter_packaged_policy::PackagedSyncScopeSnapshot {
                             excluded_folders: scope_cfg.excluded_folders.clone(),
                             exclude_patterns: scope_cfg.exclude_patterns.clone(),
-                            aeroignore_text,
+                            aeroignore_snapshots: Vec::new(),
                         },
                     )
                 } else {
@@ -25367,6 +25365,15 @@ async fn background_sync_worker(app: Option<AppHandle>) {
                         Some(Ok(report)) => {
                             if let Some(traits) = report.traits {
                                 ledger().learn(&report.placed_key, traits);
+                            }
+                            if cfg.local_folder == config.local_folder {
+                                if let Some(scope) = pre_cycle_scope.as_mut() {
+                                    for raw in report.aeroignore_snapshots {
+                                        if !scope.aeroignore_snapshots.iter().any(|s| s == &raw) {
+                                            scope.aeroignore_snapshots.push(raw);
+                                        }
+                                    }
+                                }
                             }
                             let r = report.result;
                             agg.uploaded += r.uploaded;

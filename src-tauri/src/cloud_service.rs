@@ -317,14 +317,18 @@ impl UpdatePolicy {
 /// by it the paths it syncs, so the two read the same rules.
 struct ScanScope {
     aeroignore: Option<crate::sync_ignore::AeroIgnore>,
+    aeroignore_raw: Option<String>,
     excludes: crate::sync_exclude::ExcludeMatcher,
     excluded_folders: Vec<String>,
 }
 
 impl ScanScope {
     fn new(config: &CloudConfig) -> Result<Self, String> {
+        let (aeroignore, aeroignore_raw) =
+            crate::sync_ignore::AeroIgnore::load_with_raw(&config.local_folder);
         Ok(Self {
-            aeroignore: crate::sync_ignore::AeroIgnore::load(&config.local_folder),
+            aeroignore,
+            aeroignore_raw,
             // An invalid configured exclude fails the cycle, as it fails the scan.
             excludes: crate::sync::compile_excludes(
                 &crate::cloud_filter_packaged_policy::effective_exclude_patterns(
@@ -478,6 +482,9 @@ pub struct CloudService {
     send_quiet_window: std::time::Duration,
     /// See `SEND_QUIET_BOUND`, a field for the same reason.
     send_quiet_bound: std::time::Duration,
+    /// Exact raw `.aeroignore` texts read during planning, scanning, and
+    /// comparison for this cycle, forwarded to packaged Explorer badge updates.
+    cycle_aeroignore_raws: Arc<std::sync::Mutex<Vec<String>>>,
 }
 
 /// What a transfer left, for the baseline: the time it left on the local file
@@ -591,7 +598,32 @@ impl CloudService {
             left_unsettled: Arc::default(),
             send_quiet_window: SEND_QUIET_WINDOW,
             send_quiet_bound: SEND_QUIET_BOUND,
+            cycle_aeroignore_raws: Arc::default(),
         }
+    }
+
+    pub(crate) fn record_aeroignore_raw(&self, raw: Option<String>) {
+        let Some(text) = raw else {
+            return;
+        };
+        if text.is_empty() {
+            return;
+        }
+        let mut raws = self
+            .cycle_aeroignore_raws
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !raws.iter().any(|existing| existing == &text) {
+            raws.push(text);
+        }
+    }
+
+    pub(crate) fn take_cycle_aeroignore_raws(&self) -> Vec<String> {
+        let mut raws = self
+            .cycle_aeroignore_raws
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        std::mem::take(&mut *raws)
     }
 
     /// Note the time a transfer left on the local file, read now: the
@@ -2811,6 +2843,10 @@ impl CloudService {
         // file as different and re-sync it every cycle. Such a provider is
         // compared on timestamp + the AEAD tag. rclone-crypt / AeroCrypt v3 and
         // every non-crypt provider report exact sizes and keep the size check.
+        let (plan_aeroignore, plan_aeroignore_raw) =
+            crate::sync_ignore::AeroIgnore::load_with_raw(&config.local_folder);
+        self.record_aeroignore_raw(plan_aeroignore_raw);
+
         let options = CompareOptions {
             compare_timestamp: true,
             compare_size: provider.reports_exact_size(),
@@ -2821,8 +2857,7 @@ impl CloudService {
             ),
             direction: config.sync_direction,
             // The scans read `.aeroignore`; the compare reads the same rule.
-            aeroignore: crate::sync_ignore::AeroIgnore::load(&config.local_folder)
-                .map(std::sync::Arc::new),
+            aeroignore: plan_aeroignore.map(std::sync::Arc::new),
             modify_window: crate::sync_core::mtime::ModifyWindow::against_provider(
                 None, &*provider,
             ),
@@ -3505,7 +3540,8 @@ impl CloudService {
         }
 
         // Load .aeroignore from sync root (if present)
-        let aeroignore = crate::sync_ignore::AeroIgnore::load(base_path);
+        let (aeroignore, aeroignore_raw) = crate::sync_ignore::AeroIgnore::load_with_raw(base_path);
+        self.record_aeroignore_raw(aeroignore_raw);
         // An invalid configured exclude fails the cycle instead of being dropped.
         let excludes = crate::sync::compile_excludes(
             &crate::cloud_filter_packaged_policy::effective_exclude_patterns(
@@ -3691,7 +3727,9 @@ impl CloudService {
         let mut boundaries = crate::sync_core::ScanBoundaries::default();
         let base_path = &config.remote_folder;
         // Load .aeroignore from local sync root (applies to remote paths too)
-        let aeroignore = crate::sync_ignore::AeroIgnore::load(&config.local_folder);
+        let (aeroignore, aeroignore_raw) =
+            crate::sync_ignore::AeroIgnore::load_with_raw(&config.local_folder);
+        self.record_aeroignore_raw(aeroignore_raw);
         let excludes = crate::sync::compile_excludes(
             &crate::cloud_filter_packaged_policy::effective_exclude_patterns(
                 &config.exclude_patterns,
@@ -5521,6 +5559,10 @@ pub struct PairCycleReport {
     /// during connect, so it can differ from the key the caller computed
     /// before the cycle.
     pub placed_key: String,
+    /// Exact raw `.aeroignore` contents observed during planning, scanning, and
+    /// comparison for this cycle so packaged Explorer badge updates apply the
+    /// same exclusion rules without a disk-reread race window.
+    pub aeroignore_snapshots: Vec<String>,
 }
 
 /// A pair's background cycle that failed. A failure after the connection
@@ -5600,6 +5642,7 @@ pub async fn run_pair_full_cycle(
             traits: Some(traits),
             failed_paths: Vec::new(),
             placed_key,
+            aeroignore_snapshots: svc.take_cycle_aeroignore_raws(),
         }),
         Err(message) => Err(PairCycleError {
             message,

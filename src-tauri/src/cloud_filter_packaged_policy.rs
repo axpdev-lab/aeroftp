@@ -555,15 +555,15 @@ pub fn should_revert_entry_on_restore(is_placeholder: bool) -> bool {
     is_placeholder
 }
 
-/// Snapshot of the exclusion scope that governed a sync cycle, captured before
-/// the cycle scans disk so mid-cycle edits to `excluded_folders`,
-/// `exclude_patterns`, or `.aeroignore` cannot cause un-synced entries to be
-/// marked `IN_SYNC`.
+/// Snapshot of the exclusion scope that governed a sync cycle, carrying the
+/// cycle's `excluded_folders`, `exclude_patterns`, and every raw `.aeroignore`
+/// text actually read during planning, scanning, and comparison so mid-cycle
+/// edits can never cause un-synced entries to be marked `IN_SYNC`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PackagedSyncScopeSnapshot {
     pub excluded_folders: Vec<String>,
     pub exclude_patterns: Vec<String>,
-    pub aeroignore_text: Option<String>,
+    pub aeroignore_snapshots: Vec<String>,
 }
 
 /// Combine pre-cycle and post-cycle sync dispositions conservatively: an entry
@@ -585,6 +585,18 @@ pub fn combine_packaged_tree_sync_dispositions(
             PackagedTreeSyncDisposition::Include
         }
     }
+}
+
+/// Conservatively combine an arbitrary sequence of sync dispositions (for
+/// example across every `.aeroignore` snapshot observed during incremental
+/// planning, execution, full scan, and current disk state).
+pub fn combine_packaged_tree_sync_dispositions_iter(
+    dispositions: impl IntoIterator<Item = PackagedTreeSyncDisposition>,
+) -> PackagedTreeSyncDisposition {
+    dispositions.into_iter().fold(
+        PackagedTreeSyncDisposition::Include,
+        combine_packaged_tree_sync_dispositions,
+    )
 }
 
 /// Disposition of a relative path inside the sync root when applying Explorer

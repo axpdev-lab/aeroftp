@@ -113,6 +113,8 @@ pub struct IncrementalPlan {
     work: BTreeMap<String, Option<FileInfo>>,
     /// The baseline, with the planned renames applied.
     index: SyncIndex,
+    /// Exact raw `.aeroignore` text read when planning this incremental pass.
+    plan_aeroignore_raw: Option<String>,
 }
 
 /// Invalidate prepared work on rule, profile or root changes; scan time is only bookkeeping.
@@ -589,6 +591,7 @@ fn plan(
             renames,
             work,
             index,
+            plan_aeroignore_raw: scope.aeroignore_raw,
         }),
         full_scan_wanted,
     })
@@ -1122,6 +1125,9 @@ impl CloudService {
         Self::bound_local_scan_paths(&local_str, &mut locals, &mut remotes);
 
         // The options the full plan compares with (`build_sync_plan_with_provider`).
+        let (exec_aeroignore, exec_aeroignore_raw) =
+            AeroIgnore::load_with_raw(&config.local_folder);
+        self.record_aeroignore_raw(exec_aeroignore_raw);
         let options = CompareOptions {
             compare_timestamp: true,
             compare_size: provider.reports_exact_size(),
@@ -1131,7 +1137,7 @@ impl CloudService {
                 crate::windows_packaging::is_packaged(),
             ),
             direction: config.sync_direction,
-            aeroignore: AeroIgnore::load(&config.local_folder).map(std::sync::Arc::new),
+            aeroignore: exec_aeroignore.map(std::sync::Arc::new),
             modify_window: crate::sync_core::mtime::ModifyWindow::against_provider(
                 None, &*provider,
             ),
@@ -1429,6 +1435,7 @@ pub async fn run_pair_incremental_cycle(
         svc.set_app_handle(handle);
     }
     svc.init(config).await;
+    svc.record_aeroignore_raw(plan.plan_aeroignore_raw.clone());
     let work_limit = full_scan_allowed.then_some(REMOTE_WORK_LIMIT);
     let outcome = svc
         .perform_incremental_sync_with_provider(&mut *provider, plan, work_limit)
@@ -1440,6 +1447,7 @@ pub async fn run_pair_incremental_cycle(
             traits: Some(traits),
             failed_paths,
             placed_key: placed_key.clone(),
+            aeroignore_snapshots: svc.take_cycle_aeroignore_raws(),
         }),
         Ok(IncrementalRun::TooLarge(partial)) => svc
             .perform_full_sync_with_provider(&mut *provider)
@@ -1453,6 +1461,7 @@ pub async fn run_pair_incremental_cycle(
                     traits: Some(traits),
                     failed_paths: Vec::new(),
                     placed_key: placed_key.clone(),
+                    aeroignore_snapshots: svc.take_cycle_aeroignore_raws(),
                 }
             }),
         Err(e) => Err(e),

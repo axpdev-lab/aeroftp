@@ -20,13 +20,14 @@
 
 use ftp_client_gui_lib::cloud_filter_packaged_policy::{
     build_desktop_ini, classify_packaged_root, combine_packaged_tree_sync_dispositions,
-    convert_hr_disposition, convert_placeholder_flags, dehydrate_refusal_ntstatus,
-    effective_exclude_patterns, evaluate_packaged_tree_sync_disposition, is_aeroftp_icon_resource,
-    is_in_excluded_folders, is_our_desktop_ini, is_our_desktop_ini_bytes,
-    is_packaged_sync_root_id_ours, packaged_context_matches, packaged_profile_hash,
-    packaged_sync_root_id, packaged_sync_root_policies, pin_reset_hr_is_benign,
-    placeholder_identity_bytes, provider_status_indicates_crash, revert_hr_disposition,
-    root_icon_resource, should_disconnect_after_late_packaged_registration,
+    combine_packaged_tree_sync_dispositions_iter, convert_hr_disposition,
+    convert_placeholder_flags, dehydrate_refusal_ntstatus, effective_exclude_patterns,
+    evaluate_packaged_tree_sync_disposition, is_aeroftp_icon_resource, is_in_excluded_folders,
+    is_our_desktop_ini, is_our_desktop_ini_bytes, is_packaged_sync_root_id_ours,
+    packaged_context_matches, packaged_profile_hash, packaged_sync_root_id,
+    packaged_sync_root_policies, pin_reset_hr_is_benign, placeholder_identity_bytes,
+    provider_status_indicates_crash, revert_hr_disposition, root_icon_resource,
+    should_disconnect_after_late_packaged_registration,
     should_disconnect_connection_for_stale_epoch, should_disconnect_connection_for_stop,
     should_proceed_with_packaged_registration, should_revert_entry_on_restore,
     should_skip_tree_entry, startup_recovery_action, startup_recovery_action_with_config_health,
@@ -1136,4 +1137,64 @@ fn stop_disconnect_protects_newer_worker_connections() {
     assert!(should_disconnect_connection_for_stop(None, 6, 6, false));
     assert!(!should_disconnect_connection_for_stop(None, 6, 6, true));
     assert!(!should_disconnect_connection_for_stop(None, 6, 7, false));
+}
+
+/// P1 Round 4 regression: combining dispositions across multiple `.aeroignore`
+/// snapshots (incremental planning snapshot + execution snapshot + post-cycle
+/// disk snapshot) must keep a file excluded whenever ANY snapshot skipped it,
+/// even if the user removed the `.aeroignore` rule right after planning.
+#[test]
+fn combine_dispositions_iter_preserves_planning_aeroignore_exclusion() {
+    use PackagedTreeSyncDisposition::{Include, Skip, WalkOnly};
+
+    // Incremental planning saw `secret.txt` excluded; user removed the rule
+    // before execution and before badge update -> planning snapshot says Skip,
+    // execution and post-cycle disk say Include -> combined MUST be Skip.
+    let plan_secret = evaluate_packaged_tree_sync_disposition(
+        "secret.txt",
+        false,
+        &[],
+        &[],
+        Some("secret.txt\n"),
+    )
+    .unwrap();
+    let exec_secret =
+        evaluate_packaged_tree_sync_disposition("secret.txt", false, &[], &[], Some("")).unwrap();
+    let disk_secret =
+        evaluate_packaged_tree_sync_disposition("secret.txt", false, &[], &[], None).unwrap();
+    assert_eq!(plan_secret, Skip);
+    assert_eq!(exec_secret, Include);
+    assert_eq!(disk_secret, Include);
+    assert_eq!(
+        combine_packaged_tree_sync_dispositions_iter([plan_secret, exec_secret, disk_secret]),
+        Skip
+    );
+
+    // Meanwhile `report.txt` was included in all three snapshots -> Include.
+    let plan_report = evaluate_packaged_tree_sync_disposition(
+        "report.txt",
+        false,
+        &[],
+        &[],
+        Some("secret.txt\n"),
+    )
+    .unwrap();
+    let exec_report =
+        evaluate_packaged_tree_sync_disposition("report.txt", false, &[], &[], Some("")).unwrap();
+    let disk_report =
+        evaluate_packaged_tree_sync_disposition("report.txt", false, &[], &[], None).unwrap();
+    assert_eq!(
+        combine_packaged_tree_sync_dispositions_iter([plan_report, exec_report, disk_report]),
+        Include
+    );
+
+    // WalkOnly combined with Include stays WalkOnly; any Skip dominates WalkOnly.
+    assert_eq!(
+        combine_packaged_tree_sync_dispositions_iter([Include, WalkOnly, Include]),
+        WalkOnly
+    );
+    assert_eq!(
+        combine_packaged_tree_sync_dispositions_iter([WalkOnly, Skip, Include]),
+        Skip
+    );
 }

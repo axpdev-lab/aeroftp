@@ -61,7 +61,7 @@ use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::Win32::UI::Shell::{SHChangeNotify, SHCNE_UPDATEITEM, SHCNF_PATHW};
 
 use crate::cloud_filter_packaged_policy::{
-    build_desktop_ini, classify_packaged_root, combine_packaged_tree_sync_dispositions,
+    build_desktop_ini, classify_packaged_root, combine_packaged_tree_sync_dispositions_iter,
     convert_hr_disposition, convert_placeholder_flags, dehydrate_refusal_ntstatus,
     effective_exclude_patterns, is_our_desktop_ini, is_our_desktop_ini_bytes,
     packaged_profile_hash, packaged_sync_root_id, packaged_sync_root_policies,
@@ -122,13 +122,13 @@ impl SyncTreeFilter {
         })
     }
 
-    fn from_snapshot(snapshot: &PackagedSyncScopeSnapshot) -> Result<Self, String> {
+    fn from_snapshot_with_aeroignore(
+        snapshot: &PackagedSyncScopeSnapshot,
+        aeroignore_text: Option<&str>,
+    ) -> Result<Self, String> {
         let patterns = effective_exclude_patterns(&snapshot.exclude_patterns, true);
         let excludes = crate::sync::compile_excludes(&patterns)?;
-        let aeroignore = snapshot
-            .aeroignore_text
-            .as_deref()
-            .and_then(crate::sync_ignore::AeroIgnore::parse);
+        let aeroignore = aeroignore_text.and_then(crate::sync_ignore::AeroIgnore::parse);
         Ok(Self {
             excluded_folders: snapshot.excluded_folders.clone(),
             excludes,
@@ -150,33 +150,41 @@ impl SyncTreeFilter {
     }
 }
 
-/// Combines the pre-cycle snapshot (when provided) with the current disk config
-/// so removing or adding an exclusion mid-cycle can never mark un-synced files
-/// `IN_SYNC`.
+/// Combines every exclusion snapshot recorded during planning, scanning, and
+/// comparison for the cycle with the current disk config so adding or removing
+/// exclusions at any point before or during the cycle can never mark un-synced
+/// entries `IN_SYNC`.
 struct CombinedSyncTreeFilter {
-    pre: Option<SyncTreeFilter>,
-    post: SyncTreeFilter,
+    filters: Vec<SyncTreeFilter>,
 }
 
 impl CombinedSyncTreeFilter {
     fn load(root: &Path, pre_snapshot: Option<&PackagedSyncScopeSnapshot>) -> Result<Self, String> {
-        let post = SyncTreeFilter::load(root)?;
-        let pre = match pre_snapshot {
-            Some(snapshot) => Some(SyncTreeFilter::from_snapshot(snapshot)?),
-            None => None,
-        };
-        Ok(Self { pre, post })
+        let mut filters = Vec::new();
+        if let Some(snapshot) = pre_snapshot {
+            if snapshot.aeroignore_snapshots.is_empty() {
+                filters.push(SyncTreeFilter::from_snapshot_with_aeroignore(
+                    snapshot, None,
+                )?);
+            } else {
+                for raw in &snapshot.aeroignore_snapshots {
+                    filters.push(SyncTreeFilter::from_snapshot_with_aeroignore(
+                        snapshot,
+                        Some(raw.as_str()),
+                    )?);
+                }
+            }
+        }
+        filters.push(SyncTreeFilter::load(root)?);
+        Ok(Self { filters })
     }
 
     fn disposition(&self, root: &Path, path: &Path, is_dir: bool) -> PackagedTreeSyncDisposition {
-        let post_disp = self.post.disposition(root, path, is_dir);
-        match &self.pre {
-            Some(pre) => combine_packaged_tree_sync_dispositions(
-                pre.disposition(root, path, is_dir),
-                post_disp,
-            ),
-            None => post_disp,
-        }
+        combine_packaged_tree_sync_dispositions_iter(
+            self.filters
+                .iter()
+                .map(|filter| filter.disposition(root, path, is_dir)),
+        )
     }
 }
 
