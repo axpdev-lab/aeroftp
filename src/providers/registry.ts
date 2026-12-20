@@ -1085,6 +1085,10 @@ export const PROVIDERS: ProviderConfig[] = [
                 label: 'Profile label',
                 type: 'text',
                 helpText: 'Any name to tell this account apart in lists, for example its email. Never the API key',
+                // A live warning, not a block: a value shaped like a Telnyx API key
+                // (`KEY` and a long run of letters and digits) in the label would be
+                // shown in lists. The shape is the documented example, not a contract.
+                pattern: '^(?!KEY[0-9A-Za-z_-]{16,}$)',
             },
             {
                 ...COMMON_FIELDS.secretAccessKey,

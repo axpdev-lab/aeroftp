@@ -18,6 +18,13 @@ const field = (partial: Partial<ProviderField>): ProviderField => ({
 });
 
 describe('fieldPatternIssue', () => {
+    it('warns when a Telnyx API key is typed as the profile label', () => {
+        const label = PROVIDERS.find(p => p.id === 'telnyx')?.fields?.find(f => f.key === 'username');
+        expect(fieldPatternIssue(label, 'KEY019AB3C4D5E6F708192A3B4C5D6E7F80')).toBe(DEFAULT_PATTERN_MESSAGE_KEY);
+        expect(fieldPatternIssue(label, 'me@example.com')).toBeNull();
+        expect(fieldPatternIssue(label, 'Keystone backups')).toBeNull();
+    });
+
     it('returns null for a field without a pattern', () => {
         expect(fieldPatternIssue(field({}), 'anything')).toBeNull();
         expect(fieldPatternIssue(undefined, 'anything')).toBeNull();
