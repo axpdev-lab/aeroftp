@@ -54,6 +54,18 @@ export function deriveProviderId(server: SearchableServer): string | undefined {
         // Murena Workspace is Nextcloud on murena.io: matched before the
         // generic Nextcloud rule, on the same domain boundary.
         if (davHost === 'murena.io' || davHost.endsWith('.murena.io')) return 'murena';
+        // GMX and mail.com run their cloud storage on fixed hosts: matched on
+        // a domain boundary before the substring rules below, so a bare
+        // 'mail.com' substring cannot catch gmail.com or hotmail.com.
+        if (davHost === 'gmx.com' || davHost.endsWith('.gmx.com')) return 'gmx-webdav';
+        if (davHost === 'mail.com' || davHost.endsWith('.mail.com')) return 'mailcom-webdav';
+        // Dosya serves S3 and WebDAV on one host: only its /webdav path names
+        // the WebDAV preset. The path is in `host`, which `davHost` drops.
+        if (davHost === 'api.dosya.dev') {
+            const rest = host.replace(/^[a-z][a-z0-9+.-]*:\/\//i, '');
+            const davPath = rest.slice(rest.split(/[/?#]/)[0].length).toLowerCase();
+            if (davPath === '/webdav' || /^\/webdav[/?#]/.test(davPath)) return 'dosya-webdav';
+        }
         if (host.includes('nextcloud') || host.includes('cloud.')) return 'nextcloud';
         if (host.includes('seafile')) return 'seafile';
         if (host.includes('jianguoyun')) return 'jianguoyun';

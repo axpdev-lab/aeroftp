@@ -229,6 +229,43 @@ pub(crate) fn is_hosted_nextcloud_preset(provider_id: &str) -> bool {
         .any(|(_, id)| *id == provider_id)
 }
 
+/// The plain (non-Nextcloud) WebDAV preset a URL belongs to, on a domain
+/// boundary. rclone names them all `vendor = other`, which names no preset,
+/// so an import reads the preset back from the url: without it a mailru-cloud
+/// profile came back as `custom-webdav` and its drive counted twice next to
+/// the original. The scheme is optional and read in any case, and the host
+/// must equal the preset's domain or end with `.` + it, never a substring, so
+/// a lookalike (`gmail.com`, `storage-file-us.mail.com.evil.net`) names
+/// nothing. Dosya serves S3 and WebDAV on one host, so its preset is named
+/// only when the path starts with `/webdav` (`/s3` is the S3 endpoint).
+pub(crate) fn map_webdav_provider_from_url(url: &str) -> Option<&'static str> {
+    let parts = split_endpoint(url.trim())?;
+    let host = parts
+        .host_port
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    let on_domain = |domain: &str| host == domain || host.ends_with(&format!(".{domain}"));
+    // Same domain boundaries as `deriveProviderId` in serverListFilter.ts:
+    // the two mappers must name the same preset for the same url.
+    if on_domain("mail.ru") {
+        return Some("mailru-cloud");
+    }
+    if on_domain("gmx.com") {
+        return Some("gmx-webdav");
+    }
+    if on_domain("mail.com") {
+        return Some("mailcom-webdav");
+    }
+    let path = parts.path.to_ascii_lowercase();
+    if host == "api.dosya.dev" && (path == "/webdav" || path.starts_with("/webdav/")) {
+        return Some("dosya-webdav");
+    }
+    None
+}
+
 // ============ URL / host helpers ============
 
 /// The parts of an endpoint an importer may keep: scheme, `host[:port]` and
@@ -2440,6 +2477,96 @@ mod tests {
                 "coritan",
                 "{endpoint}"
             );
+        }
+    }
+
+    #[test]
+    fn s3_provider_from_endpoint_b1_presets_keep_a_domain_boundary() {
+        // The six S3 presets of bundle B-1: a scheme, upper case, a path and
+        // a bucket subdomain do not hide the host, and a lookalike domain
+        // names nothing.
+        for (endpoint, preset) in [
+            ("https://api.dosya.dev/s3", "dosya"),
+            ("HTTPS://API.DOSYA.DEV/S3", "dosya"),
+            ("https://bucket.api.dosya.dev/s3", "dosya"),
+            ("https://s3.eu-central-1.strg.net", "strg"),
+            ("https://S3.US-EAST-1.STRG.NET", "strg"),
+            ("https://bucket.s3.eu-central-1.strg.net", "strg"),
+            ("https://us-central-1.telnyxcloudstorage.com", "telnyx"),
+            ("https://EU-CENTRAL-1.TELNYXCLOUDSTORAGE.COM", "telnyx"),
+            (
+                "https://bucket.us-central-1.telnyxcloudstorage.com",
+                "telnyx",
+            ),
+            ("https://storage.edge.network", "edge-storage"),
+            ("https://u3.altare.global", "altare-u3"),
+            ("https://s3.fr-par.scw.cloud", "scaleway"),
+            ("s3.nl-ams.scw.cloud/bucket", "scaleway"),
+        ] {
+            assert_eq!(
+                map_s3_provider_from_endpoint(endpoint),
+                preset,
+                "{endpoint}"
+            );
+        }
+        // A lookalike is no preset at all: not this one, and not another.
+        for endpoint in [
+            "https://api.dosya.dev.example",
+            "https://notstrg.net",
+            "https://telnyxcloudstorage.com.evil.net/x",
+            "https://u3.altare.global.example",
+            "https://storage.edge.network.example",
+        ] {
+            assert_eq!(
+                map_s3_provider_from_endpoint(endpoint),
+                "custom-s3",
+                "{endpoint}"
+            );
+        }
+    }
+
+    #[test]
+    fn webdav_provider_from_url_names_the_plain_presets_on_a_domain_boundary() {
+        // Positives: scheme optional and in any case, a port and a path do
+        // not hide the host, and each preset answers on its whole domain, as
+        // `deriveProviderId` in serverListFilter.ts does.
+        for (url, preset) in [
+            ("https://webdav.cloud.mail.ru", "mailru-cloud"),
+            ("https://webdav.cloud.mail.ru/", "mailru-cloud"),
+            ("webdav.cloud.mail.ru", "mailru-cloud"),
+            ("HTTPS://WEBDAV.CLOUD.MAIL.RU", "mailru-cloud"),
+            ("https://cloud.mail.ru", "mailru-cloud"),
+            ("https://user@webdav.cloud.mail.ru/dav", "mailru-cloud"),
+            ("https://storage-file-eu.gmx.com", "gmx-webdav"),
+            ("https://storage-file-eu.gmx.com:443/", "gmx-webdav"),
+            ("https://storage-file-us.mail.com", "mailcom-webdav"),
+            ("https://webdav.mail.com/dav/", "mailcom-webdav"),
+            ("https://webdav.mail.ru/", "mailru-cloud"),
+            ("https://webdav.gmx.com", "gmx-webdav"),
+            ("https://api.dosya.dev/WebDAV/ws_123/", "dosya-webdav"),
+            ("https://api.dosya.dev/webdav/", "dosya-webdav"),
+            ("https://api.dosya.dev/webdav", "dosya-webdav"),
+            ("api.dosya.dev/webdav/", "dosya-webdav"),
+        ] {
+            assert_eq!(map_webdav_provider_from_url(url), Some(preset), "{url}");
+        }
+        // Lookalikes and non-matches: a substring never names a preset, the
+        // Dosya host without its /webdav path is the S3 side, and a
+        // backslash in the authority is refused like every other mapper.
+        for url in [
+            "https://gmail.com",
+            "https://hotmail.com",
+            "https://storage-file-us.mail.com.evil.net",
+            "https://evilmail.com",
+            "https://gmail.ru",
+            "https://notgmx.com",
+            "https://webdav.cloud.mail.ru.example",
+            "https://api.dosya.dev/s3",
+            "https://api.dosya.dev/webdavfoo",
+            "https://api.dosya.dev",
+            "https://evil.example\\@webdav.cloud.mail.ru/",
+        ] {
+            assert_eq!(map_webdav_provider_from_url(url), None, "{url}");
         }
     }
 

@@ -283,6 +283,11 @@ pub fn is_webdav_preset(provider_id: Option<&str>) -> bool {
                 // the user name, so the port a profile writes never splits it.
                 | "felicloud"
                 | "tabdigital"
+                // Plain WebDAV presets on one fixed server (Dosya, GMX,
+                // Mail.com): same account-per-user-name shape.
+                | "dosya-webdav"
+                | "gmx-webdav"
+                | "mailcom-webdav"
         )
     )
 }
@@ -311,6 +316,12 @@ pub fn is_s3_preset(provider_id: Option<&str>) -> bool {
                 | "fastly"
                 | "neon-s3"
                 | "coritan"
+                | "dosya"
+                | "strg"
+                | "telnyx"
+                | "edge-storage"
+                | "altare-u3"
+                | "scaleway"
         )
     )
 }
@@ -371,7 +382,7 @@ const NATIVE_API_PROTOCOLS: &[&str] = &[
 /// an OAuth provider. Single source of truth for the "is this the REST API
 /// mode?" question, mirroring the frontend's `isNativeApiProtocol`. The CLI
 /// connection banner uses it to print a consistent `REST API` transport token
-/// instead of the raw provider name — e.g. Koofr-over-API reads
+/// instead of the raw provider name, e.g. Koofr-over-API reads
 /// `(REST API -> …)` to match Koofr-over-WebDAV's `(WEBDAV -> …)` (Ehud #277).
 pub fn is_native_api_protocol(proto: &str) -> bool {
     NATIVE_API_PROTOCOLS.contains(&proto)
@@ -393,7 +404,7 @@ pub fn is_native_api_protocol(proto: &str) -> bool {
 /// identity for cross-user Copy/Move is `relocate_identity_surface` plus the
 /// credential fingerprint in `user_partitions` (EF-19 Baton-1 / F4). The
 /// cross-user soft-warning path also filters empty-key S3 *before* tagging
-/// (F5, EF-19(a)) — see `cross_user_dedup_matches`.
+/// (F5, EF-19(a)), see `cross_user_dedup_matches`.
 /// Provider ids older profiles of a hosted Nextcloud preset carry, with the
 /// preset they name. Mirrors the TS `LEGACY_HOSTED_NEXTCLOUD_IDS`.
 const LEGACY_HOSTED_NEXTCLOUD_IDS: &[(&str, &str)] = &[
@@ -1099,6 +1110,9 @@ mod tests {
             "puter-webdav",
             "lifetimecloud",
             "murena",
+            "dosya-webdav",
+            "gmx-webdav",
+            "mailcom-webdav",
         ] {
             assert!(
                 is_webdav_preset(Some(preset)),
@@ -1131,6 +1145,12 @@ mod tests {
             "fastly",
             "neon-s3",
             "coritan",
+            "dosya",
+            "strg",
+            "telnyx",
+            "edge-storage",
+            "altare-u3",
+            "scaleway",
         ] {
             assert!(is_s3_preset(Some(preset)), "{preset} must be an S3 preset");
         }

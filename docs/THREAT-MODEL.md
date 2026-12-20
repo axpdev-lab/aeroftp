@@ -114,7 +114,7 @@ working.
 | OAuth access/refresh tokens | Critical | In-memory SecretString, vault.db |
 | SSH private keys | Critical | vault.db (encrypted PEM) |
 | Local files | High | User filesystem |
-| Remote files | High | 64 providers in `docs/PROVIDER-INVENTORY.json` on this revision |
+| Remote files | High | 72 providers in `docs/PROVIDER-INVENTORY.json` on this revision |
 | Agent memory | Medium | SQLite (agent_memory.db) |
 | Chat history | Medium | SQLite (chat_history.db) |
 | TOTP secrets | Critical | vault.db |

@@ -4,14 +4,14 @@
   "counts": {
     "transport_protocols": 8,
     "native_integrations": 26,
-    "presets": 54,
-    "presets_over_transport": 50,
-    "connection_forms": 59,
+    "presets": 63,
+    "presets_over_transport": 59,
+    "connection_forms": 68,
     "connection_forms_generic": 2,
     "connection_forms_named_without_defaults": 3,
-    "providers": 64,
-    "connection_methods": 78,
-    "catalog_services": 87
+    "providers": 72,
+    "connection_methods": 87,
+    "catalog_services": 96
   },
   "transport_protocols": [
     "ftp",
@@ -68,11 +68,14 @@
     ],
     "s3": [
       "alibaba-oss",
+      "altare-u3",
       "amazon-s3",
       "backblaze",
       "cloudflare-r2",
       "coritan",
       "digitalocean-spaces",
+      "dosya",
+      "edge-storage",
       "fastly",
       "filebase",
       "filelu-s3",
@@ -86,7 +89,10 @@
       "oracle-cloud",
       "quotaless-s3",
       "s3drive",
+      "scaleway",
       "storj",
+      "strg",
+      "telnyx",
       "tencent-cos",
       "tigris",
       "wasabi",
@@ -98,14 +104,17 @@
     "webdav": [
       "4shared-webdav",
       "cloudme",
+      "dosya-webdav",
       "drivehq",
       "felicloud",
       "filelu-webdav",
       "filen-desktop-webdav",
+      "gmx-webdav",
       "infinicloud",
       "jianguoyun",
       "koofr",
       "lifetimecloud",
+      "mailcom-webdav",
       "mailru-cloud",
       "megacmd-webdav",
       "murena",
@@ -130,8 +139,8 @@
   ],
   "catalog_categories": {
     "protocols": 8,
-    "object-storage": 27,
-    "webdav": 22,
+    "object-storage": 33,
+    "webdav": 25,
     "cloud-storage": 21,
     "media-services": 5,
     "developer": 3
@@ -146,6 +155,12 @@
     },
     {
       "id": "alibaba-oss",
+      "protocols": [
+        "s3"
+      ]
+    },
+    {
+      "id": "altare",
       "protocols": [
         "s3"
       ]
@@ -212,6 +227,13 @@
       ]
     },
     {
+      "id": "dosya",
+      "protocols": [
+        "s3",
+        "webdav"
+      ]
+    },
+    {
       "id": "drime",
       "protocols": [
         "drime"
@@ -227,6 +249,12 @@
       "id": "dropbox",
       "protocols": [
         "dropbox"
+      ]
+    },
+    {
+      "id": "edge-storage",
+      "protocols": [
+        "s3"
       ]
     },
     {
@@ -274,6 +302,12 @@
       "id": "gitlab",
       "protocols": [
         "gitlab"
+      ]
+    },
+    {
+      "id": "gmx",
+      "protocols": [
+        "webdav"
       ]
     },
     {
@@ -357,6 +391,12 @@
     },
     {
       "id": "lifetimecloud",
+      "protocols": [
+        "webdav"
+      ]
+    },
+    {
+      "id": "mailcom",
       "protocols": [
         "webdav"
       ]
@@ -457,6 +497,12 @@
       ]
     },
     {
+      "id": "scaleway",
+      "protocols": [
+        "s3"
+      ]
+    },
+    {
       "id": "seafile",
       "protocols": [
         "webdav"
@@ -475,6 +521,12 @@
       ]
     },
     {
+      "id": "strg",
+      "protocols": [
+        "s3"
+      ]
+    },
+    {
       "id": "swift",
       "protocols": [
         "swift"
@@ -484,6 +536,12 @@
       "id": "tabdigital",
       "protocols": [
         "webdav"
+      ]
+    },
+    {
+      "id": "telnyx",
+      "protocols": [
+        "s3"
       ]
     },
     {
