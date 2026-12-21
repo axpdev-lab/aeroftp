@@ -1541,17 +1541,37 @@ impl DosyaProvider {
         }
     }
 
-    /// Purge every trash root, one by one: the API has no bulk purge.
+    /// Purge every trash root, one by one: the API has no bulk purge. The
+    /// purge of a folder takes with it what was trashed from inside it, which
+    /// the list showed as roots of their own: such an item answers "not
+    /// found", and the trash is listed again at the end to be sure it is gone.
     pub async fn empty_trash(&mut self) -> Result<u64, ProviderError> {
         let items = self.list_trash().await?;
-        let mut purged = 0;
+        let mut missing: Option<ProviderError> = None;
+        let mut missing_ids = HashSet::new();
         for item in &items {
             let id = item.metadata.get("id").map(String::as_str).unwrap_or("");
             let is_folder = item.metadata.get("kind").map(String::as_str) == Some("folder");
-            self.purge_trashed(id, is_folder, Some(&item.name)).await?;
-            purged += 1;
+            match self.purge_trashed(id, is_folder, Some(&item.name)).await {
+                Ok(()) => {}
+                Err(e @ ProviderError::NotFound(_)) => {
+                    missing_ids.insert(id);
+                    missing.get_or_insert(e);
+                }
+                Err(e) => return Err(e),
+            }
         }
-        Ok(purged)
+        if let Some(e) = missing {
+            let left = self.list_trash().await?;
+            if left.iter().any(|i| {
+                i.metadata
+                    .get("id")
+                    .is_some_and(|id| missing_ids.contains(id.as_str()))
+            }) {
+                return Err(e);
+            }
+        }
+        Ok(items.len() as u64)
     }
 
     /// Purge what `path` names: the live item there, else its trash root.
@@ -5007,6 +5027,23 @@ mod tests {
         assert_eq!(provider.empty_trash().await.unwrap(), 1);
         assert_eq!(state.lock().unwrap().files.len(), 1);
         assert!(log_of(&state).contains(&format!("PUT /api/files/{id}")));
+    }
+
+    /// The purge of a folder takes what was trashed from inside it before:
+    /// the rest of the trash is emptied all the same.
+    #[tokio::test]
+    async fn emptying_the_trash_goes_on_after_a_folder_took_its_items() {
+        let (state, mut provider) = connected().await;
+        let docs = add_folder(&state, "docs", None);
+        add_file(&state, "inner.txt", Some(&docs), b"i");
+        add_file(&state, "other.txt", None, b"o");
+        provider.delete("/docs/inner.txt").await.unwrap();
+        provider.rmdir_recursive("/docs").await.unwrap();
+        provider.delete("/other.txt").await.unwrap();
+        assert_eq!(provider.list_trash().await.unwrap().len(), 3);
+        assert_eq!(provider.empty_trash().await.unwrap(), 3);
+        let fs = state.lock().unwrap();
+        assert!(fs.files.is_empty() && fs.folders.is_empty());
     }
 
     /// Dosya answers 404 for a trashed file and for one that is gone: only a

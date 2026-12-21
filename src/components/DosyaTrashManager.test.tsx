@@ -85,6 +85,31 @@ describe('the Dosya trash manager', () => {
         expect(sent('dosya_permanently_delete_trash')).toEqual([]);
     });
 
+    // Purging a folder takes what was trashed from inside it before, so those
+    // items go first: a file, then the folder trashed earlier.
+    it('purges what a folder held before the folder', async () => {
+        const folder = (id: string, deleted_at: string) =>
+            ({ ...entry(id), name: id, path: `/${id}`, is_dir: true, metadata: { id, kind: 'folder', deleted_at } });
+        const trash = [
+            folder('fld_outer', '2026-12-21T19:16:04Z'),
+            folder('fld_inner', '2026-12-21T19:15:59Z'),
+            entry('file_1'),
+        ];
+        tauri.invoke.mockImplementation((cmd: string) =>
+            Promise.resolve(cmd === 'dosya_list_trash' ? trash : undefined));
+        act(() => root.render(<DosyaTrashManager onClose={() => {}} />));
+        await flush();
+        click(rows()[0]);
+        for (const row of rows().slice(1)) {
+            act(() => { row.dispatchEvent(new MouseEvent('click', { bubbles: true, ctrlKey: true })); });
+        }
+        click(button('contextMenu.permanentDelete'));
+        await flush();
+        click([...host.querySelectorAll('[role="dialog"] button')].pop()!);
+        await flush();
+        expect(sent('dosya_permanently_delete_trash').map(args => args.id)).toEqual(['file_1', 'fld_inner', 'fld_outer']);
+    });
+
     it('restores only the selected one of two trashed items sharing a path', async () => {
         await selectSecondRow();
         expect(button('contextMenu.restoreFromTrash').textContent).toContain('(1)');

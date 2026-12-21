@@ -29,6 +29,15 @@ const trashKey = (item: RemoteFile, index: number) => {
   return id ? `${isFolder ? 'folder' : 'file'}:${id}` : `missing:${index}`;
 };
 
+/** The order to purge in: files first, then what was trashed first. The purge
+ *  of a folder takes what was trashed from inside it before, and a command for
+ *  such an item sent after that finds nothing. */
+const purgeOrder = (a: RemoteFile, b: RemoteFile) => {
+  const kind = Number(trashTarget(a).isFolder) - Number(trashTarget(b).isFolder);
+  const [first, second] = [a.metadata?.deleted_at ?? '', b.metadata?.deleted_at ?? ''];
+  return kind || (first < second ? -1 : first > second ? 1 : 0);
+};
+
 interface DosyaTrashManagerProps {
   onClose: () => void;
   onRefreshFiles?: () => void;
@@ -133,7 +142,7 @@ export function DosyaTrashManager({ onClose, onRefreshFiles }: DosyaTrashManager
     setActionLoading('delete');
     setError(null);
     try {
-      for (const item of sel) {
+      for (const item of [...sel].sort(purgeOrder)) {
         await invoke('dosya_permanently_delete_trash', trashTarget(item));
       }
       humanLog.updateEntry(logId, { status: 'success', message: t('activity.trash_delete_success', { provider: 'Dosya', count: selectedCount }) });
