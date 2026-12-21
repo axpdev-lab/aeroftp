@@ -280,6 +280,34 @@ describe.each(CONFIRM_CASES)('the $name confirmation', ({ Component, selectAll, 
     });
 
     /**
+     * Gral G7: aria-modal alone left the keyboard on the manager behind the
+     * confirmation, where Space on a row or on Select all changed what the
+     * yes acted on. Focus starts on Cancel, Tab stays inside, and focus goes
+     * back to the opener when the confirmation closes.
+     */
+    it('holds the keyboard while open and gives it back after', async () => {
+        act(() => root.render(<Component onClose={vi.fn()} />));
+        await flush();
+        if (selectAll) act(() => { button(selectAll)!.click(); });
+        const opener = button(opens)!;
+        opener.focus();
+        act(() => { opener.click(); });
+        await flush();
+        const open = dialogs();
+        const confirmation = open[open.length - 1];
+        expect(document.activeElement?.textContent?.trim()).toBe('common.cancel');
+        const tab = (shiftKey: boolean) => act(() => {
+            document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', shiftKey, bubbles: true, cancelable: true }));
+        });
+        for (const shift of [false, false, false, true, true]) {
+            tab(shift);
+            expect(confirmation.contains(document.activeElement)).toBe(true);
+        }
+        escape();
+        expect(document.activeElement).toBe(opener);
+    });
+
+    /**
      * Discussion #1527: with a delete or empty confirmation open over a trash
      * manager, one ESC closed the whole manager. ESC now dismisses the
      * innermost surface: the confirmation first, the manager on the next press.
