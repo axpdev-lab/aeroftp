@@ -1146,6 +1146,7 @@ impl StorageProvider for PCloudProvider {
     }
 
     async fn connect(&mut self) -> Result<(), ProviderError> {
+        self.connected = false;
         self.account_id = None;
         self.account_email = None;
         let url = format!("{}/userinfo", self.api_base());
