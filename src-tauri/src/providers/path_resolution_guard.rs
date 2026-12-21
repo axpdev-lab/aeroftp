@@ -261,7 +261,7 @@ fn onedrive_takes_the_current_folder_as_a_parent_only_where_allowed() {
             "patch_into_place",
             "stat",
             "create_share_link",
-            "server_side_copy",
+            "server_side_copy_observed",
             // Joins a relative file path to the current folder for the
             // downloads, the uploads and the upload sessions.
             "absolute_path",
@@ -272,7 +272,7 @@ fn onedrive_takes_the_current_folder_as_a_parent_only_where_allowed() {
         "onedrive.rs",
         source,
         "current_path",
-        &["list", "pwd", "cd", "mkdir", "server_side_copy"],
+        &["list", "pwd", "cd", "mkdir", "server_side_copy_observed"],
     );
     assert_confined(
         "onedrive.rs",
@@ -957,6 +957,7 @@ const SERVER_URL_SITES: &[(&str, &str, &str)] = &[
     ("mega_native.rs", "download_url", "a MEGA storage URL, fetched without credentials (the content is encrypted)"),
     ("mega_native.rs", "upload_url", "a MEGA storage URL, sent without credentials (the content is encrypted)"),
     ("onedrive.rs", "\"Location\"", "a pre-authenticated download URL, fetched without the bearer token"),
+    ("onedrive.rs", "header::LOCATION", "the copy monitor's redirect: only checked to name the copied drive item, never fetched"),
     ("onedrive.rs", "@odata.nextLink", "followed with the bearer token: next_page_on_api_origin keeps it on Graph"),
     ("onedrive.rs", "download_url", "@microsoft.graph.downloadUrl is pre-authenticated, fetched without the bearer token"),
     ("onedrive.rs", "nextlink", "the serde rename of @odata.nextLink, followed only through next_page_on_api_origin"),

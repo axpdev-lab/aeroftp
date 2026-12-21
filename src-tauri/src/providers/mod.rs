@@ -9440,6 +9440,10 @@ mod http_timeout_class_tests {
     /// why. A best-effort cleanup or discovery logs and gives up; a probe
     /// falls back to the path that reports its own failure.
     const ARM_OUTSIDE: &[(&str, &str)] = &[
+        // A failed read of a copy monitor, a timeout included, is one of the
+        // unreadable reads the wait allows; the wait's own end says whether
+        // the copy finished, not the request's error.
+        ("onedrive.rs", "wait_for_copy_monitor"),
         // Logs and moves on; the upload it follows has already succeeded.
         ("onedrive.rs", "purge_old_versions"),
         // Optional discovery: the listing goes on without team folders.
