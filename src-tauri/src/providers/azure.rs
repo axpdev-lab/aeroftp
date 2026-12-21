@@ -753,8 +753,14 @@ impl AzureProvider {
 
         if copy_status == "pending" {
             debug!("Azure copy is async (pending), polling for completion");
-            let copy_id = copy_id_of(&resp);
-            self.poll_copy_status(&dest_url, copy_id.as_deref()).await?;
+            // A pending copy is confirmed only by its own id: an answer
+            // without one leaves nothing to tell this copy from another write.
+            let copy_id = copy_id_of(&resp).ok_or_else(|| {
+                ProviderError::Other(
+                    "The copy could not be confirmed: the service accepted it as pending without naming its copy id".to_string(),
+                )
+            })?;
+            self.poll_copy_status(&dest_url, &copy_id).await?;
         } else if copy_status == "failed" {
             let desc = resp
                 .headers()
@@ -1399,8 +1405,14 @@ impl AzureProvider {
                 .and_then(|v| v.to_str().ok())
                 .is_some_and(|status| status.eq_ignore_ascii_case("pending"));
             if pending {
-                let copy_id = copy_id_of(&resp);
-                self.poll_copy_status(&dest_url, copy_id.as_deref()).await?;
+                // A pending copy is confirmed only by its own id: an answer
+                // without one leaves nothing to tell this copy from another write.
+                let copy_id = copy_id_of(&resp).ok_or_else(|| {
+                    ProviderError::Other(
+                        "The copy could not be confirmed: the service accepted it as pending without naming its copy id".to_string(),
+                    )
+                })?;
+                self.poll_copy_status(&dest_url, &copy_id).await?;
             }
             Ok(())
         } else {
@@ -1576,11 +1588,7 @@ impl AzureProvider {
     /// be that copy, so a blob another writer put there in between, or one
     /// that carries no copy status at all, does not confirm it.
     /// Azure Copy Blob can be async for large blobs: must confirm completion before deleting source.
-    async fn poll_copy_status(
-        &self,
-        dest_url: &str,
-        copy_id: Option<&str>,
-    ) -> Result<(), ProviderError> {
+    async fn poll_copy_status(&self, dest_url: &str, copy_id: &str) -> Result<(), ProviderError> {
         let start = std::time::Instant::now();
         let timeout = std::time::Duration::from_secs(COPY_POLL_TIMEOUT_SECS);
 
@@ -1614,14 +1622,12 @@ impl AzureProvider {
                 )));
             }
 
-            if let Some(expected) = copy_id {
-                let seen = copy_id_of(&resp);
-                let status_named = resp.headers().contains_key("x-ms-copy-status");
-                if seen.as_deref() != Some(expected) || !status_named {
-                    return Err(ProviderError::Other(
-                        "The copy could not be confirmed: the destination blob is no longer the copy that was started (another write replaced it)".to_string(),
-                    ));
-                }
+            let seen = copy_id_of(&resp);
+            let status_named = resp.headers().contains_key("x-ms-copy-status");
+            if seen.as_deref() != Some(copy_id) || !status_named {
+                return Err(ProviderError::Other(
+                    "The copy could not be confirmed: the destination blob is no longer the copy that was started (another write replaced it)".to_string(),
+                ));
             }
             let copy_status = resp
                 .headers()
@@ -3801,15 +3807,24 @@ mod tests {
     /// still carries its copy id; another writer's blob does not confirm it.
     #[tokio::test]
     async fn a_pending_copy_is_confirmed_only_by_its_own_copy_id() {
-        for (seen, confirmed) in [("C1", true), ("C2", false)] {
+        // The started copy's id (None: the service named none), the id the
+        // destination then shows, and whether the copy is confirmed.
+        for (started, seen, confirmed) in [
+            (Some("C1"), "C1", true),
+            (Some("C1"), "C2", false),
+            (None, "C1", false),
+        ] {
             let app = axum::Router::new().fallback(axum::routing::any(
                 move |req: axum::extract::Request| async move {
                     let builder = axum::response::Response::builder();
                     match req.method().as_str() {
-                        "PUT" => builder
-                            .status(202)
-                            .header("x-ms-copy-status", "pending")
-                            .header("x-ms-copy-id", "C1"),
+                        "PUT" => {
+                            let builder = builder.status(202).header("x-ms-copy-status", "pending");
+                            match started {
+                                Some(id) => builder.header("x-ms-copy-id", id),
+                                None => builder,
+                            }
+                        }
                         _ => builder
                             .status(200)
                             .header("x-ms-copy-status", "success")
@@ -3827,7 +3842,11 @@ mod tests {
             let mut provider = AzureProvider::new(config);
             provider.connected = true;
             let outcome = provider.copy_blob("/a.txt", "/b.txt").await;
-            assert_eq!(outcome.is_ok(), confirmed, "{seen}: {outcome:?}");
+            assert_eq!(
+                outcome.is_ok(),
+                confirmed,
+                "{started:?} {seen}: {outcome:?}"
+            );
         }
     }
 
