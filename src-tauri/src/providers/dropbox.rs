@@ -1535,6 +1535,10 @@ impl StorageProvider for DropboxProvider {
     }
 
     async fn connect(&mut self) -> Result<(), ProviderError> {
+        self.connected = false;
+        self.account_id = None;
+        self.root_namespace_id = None;
+        self.account_email = None;
         if !self.is_authenticated() {
             return Err(ProviderError::AuthenticationFailed(
                 "Not authenticated. Call start_auth() first.".to_string(),
@@ -1562,8 +1566,6 @@ impl StorageProvider for DropboxProvider {
             )));
         }
 
-        self.account_id = None;
-        self.root_namespace_id = None;
         if let Ok(body) = response.json::<serde_json::Value>().await {
             self.apply_current_account_response(&body);
         }
@@ -3540,6 +3542,21 @@ mod tests {
             provider.sync_namespace_identity().as_deref(),
             Some(expected.as_str())
         );
+    }
+
+    #[tokio::test]
+    async fn dropbox_unauthenticated_reconnect_clears_identity() {
+        let mut provider = test_provider().with_profile_id("missing-dropbox-stable-identity");
+        connect_account_for_test(&mut provider, current_account("dbid:account-a", "root-a"));
+        assert!(!provider.is_authenticated());
+
+        assert!(provider.connect().await.is_err());
+        assert!(!provider.is_connected());
+        assert!(provider.account_id.is_none());
+        assert!(provider.root_namespace_id.is_none());
+        assert!(provider.account_email.is_none());
+        assert!(provider.sync_namespace_identity().is_none());
+        assert!(provider.resume_account().is_none());
     }
 
     #[test]
