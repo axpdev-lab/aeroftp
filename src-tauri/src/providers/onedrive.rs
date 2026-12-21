@@ -3635,7 +3635,11 @@ async fn wait_for_copy_monitor(
         .build()
         .map_err(|e| ProviderError::ConnectionFailed(e.to_string()))?;
     let mut failures = 0;
-    let mut last_seen: Option<String> = None;
+    // Progress is a status not seen before in this wait or a percentage
+    // above the highest seen: a job that only repeats itself, or reports
+    // progress that goes back and never converges, is not moving.
+    let mut seen_statuses: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut best_percentage = f64::NEG_INFINITY;
     let mut unchanged_since = std::time::Instant::now();
     loop {
         if observer.should_stop() {
@@ -3663,14 +3667,15 @@ async fn wait_for_copy_monitor(
             }
             Some(status) => {
                 failures = 0;
-                let seen = format!(
-                    "{status} {}",
-                    answer
-                        .as_ref()
-                        .map_or(serde_json::Value::Null, |a| a["percentageComplete"].clone())
-                );
-                if last_seen.as_deref() != Some(seen.as_str()) {
-                    last_seen = Some(seen);
+                let percentage = answer
+                    .as_ref()
+                    .and_then(|a| a["percentageComplete"].as_f64());
+                let new_status = seen_statuses.insert(status.to_string());
+                let new_high = percentage.is_some_and(|p| p > best_percentage);
+                if let Some(p) = percentage.filter(|_| new_high) {
+                    best_percentage = p;
+                }
+                if new_status || new_high {
                     unchanged_since = std::time::Instant::now();
                 } else if unchanged_since.elapsed() >= COPY_MONITOR_STALL {
                     return Err(ProviderError::Other(format!(
@@ -4076,6 +4081,32 @@ mod tests {
         let (mut p, reads, _) = copy_double(answers).await;
         p.server_side_copy("/a.txt", "/b.txt").await.unwrap();
         assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 41);
+    }
+
+    /// Quick closure note on F8: progress that keeps changing but never
+    /// rises past its best (a job restarting over and over) is not
+    /// progress, and ends the wait like a job stuck in one state.
+    #[tokio::test]
+    async fn a_copy_whose_progress_keeps_going_back_ends_the_wait() {
+        let answers: Vec<(u16, &'static str)> = (0..400)
+            .map(|n| {
+                (
+                    202,
+                    if n % 2 == 0 {
+                        r#"{"status":"inProgress","percentageComplete":40}"#
+                    } else {
+                        r#"{"status":"inProgress","percentageComplete":10}"#
+                    },
+                )
+            })
+            .collect();
+        let (mut p, _, _) = copy_double(answers).await;
+        let error = p
+            .server_side_copy("/a.txt", "/b.txt")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("Stopped waiting for the copy"), "{error}");
     }
 
     #[tokio::test]
