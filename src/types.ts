@@ -379,6 +379,23 @@ export const s3PresetOffersObjectTags = (providerId?: string | null): boolean =>
   return !preset || !S3_PRESETS_WITHOUT_OBJECT_TAGS.has(preset);
 };
 
+/**
+ * Telnyx's access key id is the account API key, and a SigV4 presigned URL
+ * carries it in `X-Amz-Credential`, so the backend refuses its share links.
+ * The menu hides the entry for the preset and for any profile whose endpoint
+ * is a Telnyx host (a Custom S3 profile carries no preset id): the same
+ * domain-boundary match as `s3_vendor_limits.rs`.
+ */
+const isTelnyxEndpoint = (server?: string | null): boolean => {
+  const raw = (server ?? '').trim().toLowerCase();
+  if (!raw) return false;
+  const host = raw.replace(/^[a-z][a-z0-9+.-]*:\/\//, '').split(/[/:?#]/)[0].replace(/\.$/, '');
+  return host === 'telnyxcloudstorage.com' || host.endsWith('.telnyxcloudstorage.com');
+};
+
+export const s3OffersShareLinks = (providerId?: string | null, server?: string | null): boolean =>
+  canonicalPresetId(providerId) !== 'telnyx' && !isTelnyxEndpoint(server);
+
 /** Fastly has no object versions, so it has no version-based trash view. */
 export const s3PresetOffersTrash = (providerId?: string | null): boolean =>
   canonicalPresetId(providerId) !== "fastly";
