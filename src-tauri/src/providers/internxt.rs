@@ -395,6 +395,7 @@ pub struct InternxtProvider {
     config: InternxtConfig,
     client: reqwest::Client,
     connected: bool,
+    account_id: Option<String>,
     /// JWT Bearer token for /drive/* endpoints (SecretString for memory zeroization)
     token: SecretString,
     /// Decrypted BIP39 mnemonic: never sent to frontend (SecretString for memory zeroization)
@@ -473,6 +474,7 @@ impl InternxtProvider {
             config,
             client,
             connected: false,
+            account_id: None,
             token: SecretString::from(String::new()),
             mnemonic: SecretString::from(String::new()),
             bucket: String::new(),
@@ -1434,6 +1436,7 @@ impl InternxtProvider {
         self.current_folder_id = self.root_folder_id.clone();
         self.basic_auth =
             Self::compute_basic_auth(&access_data.user.bridge_user, &access_data.user.user_id);
+        self.apply_access_user(&access_data.user);
 
         self.dir_cache_insert(
             "/".to_string(),
@@ -1474,6 +1477,17 @@ impl InternxtProvider {
     }
 }
 
+impl InternxtProvider {
+    fn apply_access_user(&mut self, user: &AccessUser) {
+        let stable_id = if user.uuid.trim().is_empty() {
+            &user.user_id
+        } else {
+            &user.uuid
+        };
+        self.account_id = (!stable_id.trim().is_empty()).then(|| stable_id.clone());
+    }
+}
+
 // ─── StorageProvider Implementation ────────────────────────────────────────
 
 #[async_trait]
@@ -1494,7 +1508,17 @@ impl StorageProvider for InternxtProvider {
         Some(self.config.email.clone())
     }
 
+    fn sync_namespace_identity(&self) -> Option<String> {
+        let account_id = self
+            .account_id
+            .as_deref()
+            .filter(|account_id| !account_id.trim().is_empty())?;
+        self.connected
+            .then(|| serde_json::json!(["internxt", account_id]).to_string())
+    }
+
     async fn connect(&mut self) -> Result<(), ProviderError> {
+        self.account_id = None;
         let email = self.config.email.clone();
         // INT-023: use expose_secret() inline, avoid storing password in a plain String
         // TODO: integrate `zeroize` crate for any unavoidable intermediate Strings
@@ -1670,6 +1694,7 @@ impl StorageProvider for InternxtProvider {
         self.current_folder_id = self.root_folder_id.clone();
         self.basic_auth =
             Self::compute_basic_auth(&access_data.user.bridge_user, &access_data.user.user_id);
+        self.apply_access_user(&access_data.user);
 
         // Cache root
         self.dir_cache_insert(
@@ -1715,6 +1740,7 @@ impl StorageProvider for InternxtProvider {
 
     async fn disconnect(&mut self) -> Result<(), ProviderError> {
         self.connected = false;
+        self.account_id = None;
         // SecretString: replace with empty, old value is zeroized on drop
         self.token = SecretString::from(String::new());
         self.mnemonic = SecretString::from(String::new());
@@ -4399,6 +4425,55 @@ mod tests {
             initial_path: None,
         };
         InternxtProvider::new(config)
+    }
+
+    fn connect_account_for_test(provider: &mut InternxtProvider, uuid: &str, user_id: &str) {
+        provider.connected = true;
+        let user: AccessUser = serde_json::from_value(serde_json::json!({
+            "uuid": uuid,
+            "userId": user_id
+        }))
+        .unwrap();
+        provider.apply_access_user(&user);
+    }
+
+    #[tokio::test]
+    async fn internxt_identity_prefers_uuid_and_never_uses_email() {
+        let mut provider = test_provider();
+        assert!(provider.sync_namespace_identity().is_none());
+
+        connect_account_for_test(&mut provider, "uuid-a", "user-a");
+        let stable = serde_json::json!(["internxt", "uuid-a"]).to_string();
+        assert_eq!(
+            provider.sync_namespace_identity().as_deref(),
+            Some(stable.as_str())
+        );
+        assert!(!stable.contains("alice@example.com"));
+
+        connect_account_for_test(&mut provider, "uuid-a", "user-a");
+        assert_eq!(
+            provider.sync_namespace_identity().as_deref(),
+            Some(stable.as_str())
+        );
+        connect_account_for_test(&mut provider, "uuid-b", "user-a");
+        assert_ne!(
+            provider.sync_namespace_identity().as_deref(),
+            Some(stable.as_str())
+        );
+
+        connect_account_for_test(&mut provider, "", "fallback-user");
+        assert_eq!(
+            provider.sync_namespace_identity().as_deref(),
+            Some(
+                serde_json::json!(["internxt", "fallback-user"])
+                    .to_string()
+                    .as_str()
+            )
+        );
+
+        provider.disconnect().await.unwrap();
+        assert!(provider.account_id.is_none());
+        assert!(provider.sync_namespace_identity().is_none());
     }
 
     #[test]
