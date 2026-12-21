@@ -672,7 +672,10 @@ pub enum PackagedRootExclusionResolution {
 
 /// Normalize a root path into a canonical key suitable for case-insensitive
 /// Windows root matching (stripping `\\?\` / `\\?\UNC\` prefixes, normalizing
-/// separators to `/`, trimming trailing slashes except drive roots).
+/// Normalize a path for case-insensitive packaged sync-root identity
+/// matching (stripping `\\?\` / `\\?\UNC\` prefixes, normalizing separators to
+/// `/`, dropping standalone `.` segments, collapsing redundant `/`, and
+/// trimming trailing slashes except drive or POSIX roots).
 pub fn canonical_packaged_root_key(path: &Path) -> String {
     let raw = path.to_string_lossy();
     let mut norm = raw.replace('\\', "/");
@@ -681,13 +684,41 @@ pub fn canonical_packaged_root_key(path: &Path) -> String {
     } else if let Some(rest) = norm.strip_prefix("//?/") {
         norm = rest.to_string();
     }
-    while norm.len() > 1 && norm.ends_with('/') {
-        if norm.len() == 3 && norm.as_bytes()[1] == b':' {
+    let (prefix, rest) = if let Some(after_unc) = norm.strip_prefix("//") {
+        ("//", after_unc)
+    } else if norm.len() >= 2
+        && norm.as_bytes()[0].is_ascii_alphabetic()
+        && norm.as_bytes()[1] == b':'
+    {
+        if norm.as_bytes().get(2) == Some(&b'/') {
+            (&norm[..3], &norm[3..])
+        } else {
+            (&norm[..2], &norm[2..])
+        }
+    } else if let Some(after_slash) = norm.strip_prefix('/') {
+        ("/", after_slash)
+    } else {
+        ("", norm.as_str())
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in rest.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        parts.push(seg);
+    }
+    let mut out = String::from(prefix);
+    out.push_str(&parts.join("/"));
+    while out.len() > 1 && out.ends_with('/') {
+        if out.len() == 3 && out.as_bytes()[1] == b':' {
             break;
         }
-        norm.pop();
+        if out == "//" {
+            break;
+        }
+        out.pop();
     }
-    norm.to_ascii_lowercase()
+    out.to_ascii_lowercase()
 }
 
 /// True when two paths refer to the same packaged sync root.
@@ -846,6 +877,51 @@ pub fn is_safe_verified_relative_path(rel_path: &str) -> bool {
         .any(|seg| seg.is_empty() || seg == "." || seg == "..")
 }
 
+/// Win32 `FILE_ATTRIBUTE_NORMAL` constant (`0x80`).
+///
+/// For `SetFileInformationByHandle(FileBasicInfo)`, passing `FileAttributes = 0`
+/// means "leave file attributes unchanged". Whenever clearing bits (such as
+/// `READONLY | HIDDEN | SYSTEM` without `ARCHIVE`) yields `0`, callers MUST
+/// substitute `WINDOWS_FILE_ATTRIBUTE_NORMAL` so Windows actually clears them.
+pub const WINDOWS_FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
+
+/// Normalize a computed Win32 `FILE_BASIC_INFO.FileAttributes` mask so an empty
+/// mask (`0`) becomes `FILE_ATTRIBUTE_NORMAL` (`0x80`) instead of a Win32 no-op.
+pub const fn normalize_windows_file_attributes(attrs: u32) -> u32 {
+    if attrs == 0 {
+        WINDOWS_FILE_ATTRIBUTE_NORMAL
+    } else {
+        attrs
+    }
+}
+
+/// Decision for a candidate packaged sync root at the target path during
+/// disable / root-move unregister.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PackagedUnregisterCandidateDecision {
+    /// Registration does not belong to AeroFTP for this user: ignore it.
+    IgnoreForeign,
+    /// Registration is ours and exact CFAPI root verification passed: unregister.
+    Unregister,
+    /// Registration is classified as AeroFTP's for this user, but exact CFAPI
+    /// root/context verification failed: refuse to unregister AND return an
+    /// error so Settings does NOT treat the old root as cleanly retired.
+    RefuseUnverifiedOurs,
+}
+
+pub fn decide_packaged_unregister_candidate(
+    ownership: PackagedRootOwnership,
+    exact_verified: bool,
+) -> PackagedUnregisterCandidateDecision {
+    match ownership {
+        PackagedRootOwnership::Ours if exact_verified => {
+            PackagedUnregisterCandidateDecision::Unregister
+        }
+        PackagedRootOwnership::Ours => PackagedUnregisterCandidateDecision::RefuseUnverifiedOurs,
+        _ => PackagedUnregisterCandidateDecision::IgnoreForeign,
+    }
+}
+
 /// True for AeroFTP's internal packaged download staging and transactional
 /// backup sibling artifacts (`.aeroftp_dl_*.aerotmp`, `.aeroftp_bak_*.aerotmp`),
 /// which scans, watchers, and Explorer placeholder passes must never treat as
@@ -922,6 +998,16 @@ pub trait TransactionalReplaceOps {
 
     fn destination_still_matches(&mut self, expected: &VerifiedLocalProof) -> bool;
 
+    /// Verify that a rolled-back backup now occupies `dest_path` with intact
+    /// original identity/content while the backup handle (if any) still guards
+    /// the file against external writers, accounting for the installer's own
+    /// renames updating NTFS USN.
+    fn verify_restored_backup(
+        &mut self,
+        backup: &Self::BackupToken,
+        expected: &VerifiedLocalProof,
+    ) -> bool;
+
     fn backup_location(&self, backup: &Self::BackupToken) -> String;
 
     fn discard_backup(&mut self, backup: Self::BackupToken);
@@ -965,9 +1051,13 @@ pub fn run_transactional_replace<O: TransactionalReplaceOps>(
         let backup_loc = ops.backup_location(&backup);
         return match ops.rollback_backup_to_destination(&mut backup) {
             Ok(()) => {
+                // Verify restoration BEFORE releasing the backup token so the
+                // exclusive backup handle still protects the file on Windows
+                // while accounting for our own rename USN changes.
+                let restored_ok = ops.verify_restored_backup(&backup, expected);
                 // Backup is restored at destination; release handle without deleting.
                 ops.preserve_backup(backup);
-                if ops.destination_still_matches(expected) {
+                if restored_ok {
                     Err(TransactionalReplaceError::RolledBackVerified {
                         message: format!(
                             "Download install failed ({promote_err}); original file restored intact"

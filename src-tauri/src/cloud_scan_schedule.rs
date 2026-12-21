@@ -175,18 +175,19 @@ impl ScanLedger {
             .unresolved_conflicts = true;
     }
 
-    /// Record the full reconciliation outcome of a full scan (both scheduled
-    /// full scans and incremental `TooLarge` fallbacks).
-    ///
-    /// - Always updates `last_full_scan` for scan spacing.
-    /// - Clears `pending`, `retry_after`, `awaiting_full_reconciliation`, and
-    ///   `unresolved_conflicts` ONLY when `fully_reconciled` is true (complete
-    ///   authoritative inventory, zero errors, zero conflicts, zero unresolved
-    ///   skips).
-    /// - When `needs_retry` is true (transient failure or incomplete listing),
-    ///   arms `pending` even on a previously empty ledger (when
-    ///   `arm_retry_if_absent` is true) and sets `retry_after` backoff.
-    /// - When `has_policy_or_non_auth_pending` is true, sets
+    /// Record the outcome of a full scan (both normal `PairRun::Full` and
+    /// `PairRun::Incremental` fallback that ran a full scan, Contract B):
+    /// - `started` records `last_full_scan` for scan spacing/floor enforcement.
+    /// - `completed` anchors `FAILED_SCAN_RETRY_BACKOFF` when a retry is armed,
+    ///   so a failed scan lasting longer than the backoff still waits the full
+    ///   backoff after completion.
+    /// - When `fully_reconciled` is true, clears `pending`, `retry_after`,
+    ///   `awaiting_full_reconciliation`, and `unresolved_conflicts`.
+    /// - When `needs_retry` is true (error, incomplete listing, failed paths,
+    ///   or deferred paths), arms `pending` if `arm_retry_if_absent` (packaged)
+    ///   and sets `retry_after = completed + FAILED_SCAN_RETRY_BACKOFF`.
+    /// - When `has_policy_or_non_auth_pending` is true (and `!needs_retry`),
+    ///   clears any continuous retry loop while retaining
     ///   `awaiting_full_reconciliation` without arming a continuous retry loop.
     /// - When `has_conflicts` is true, sets `unresolved_conflicts` without
     ///   arming a continuous retry loop.
@@ -194,7 +195,8 @@ impl ScanLedger {
     pub fn record_full_scan_reconciliation(
         &mut self,
         key: &str,
-        at: Instant,
+        started: Instant,
+        completed: Instant,
         fully_reconciled: bool,
         needs_retry: bool,
         arm_retry_if_absent: bool,
@@ -202,7 +204,7 @@ impl ScanLedger {
         has_conflicts: bool,
     ) {
         let state = self.pairs.entry(key.to_string()).or_default();
-        state.last_full_scan = Some(at);
+        state.last_full_scan = Some(started);
         if fully_reconciled {
             state.pending = None;
             state.retry_after = None;
@@ -221,7 +223,7 @@ impl ScanLedger {
                 state.pending = Some("incomplete or failed full scan".to_string());
             }
             if state.pending.is_some() {
-                state.retry_after = Some(at + FAILED_SCAN_RETRY_BACKOFF);
+                state.retry_after = Some(completed.max(started) + FAILED_SCAN_RETRY_BACKOFF);
             }
         } else {
             // Non-transient hold (e.g. policy skip, persistent conflict, or
@@ -1313,7 +1315,7 @@ mod tests {
         );
 
         // 3. Partial / incomplete full scan (not fully reconciled) keeps conflict!
-        ledger.record_full_scan_reconciliation("pair-a", t0, false, true, true, false, false);
+        ledger.record_full_scan_reconciliation("pair-a", t0, t0, false, true, true, false, false);
         assert!(ledger.has_unresolved_conflicts("pair-a"));
         assert!(ledger.has_pending_full_scan("pair-a"));
 
@@ -1329,6 +1331,7 @@ mod tests {
         // 5. Complete, clean, authoritative full scan clears conflict and pending -> Synced.
         ledger.record_full_scan_reconciliation(
             "pair-a-placed",
+            t0 + Duration::from_secs(60),
             t0 + Duration::from_secs(60),
             true,
             false,
@@ -1352,7 +1355,16 @@ mod tests {
 
         // 6. Empty ledger + first incomplete full scan arms retry debt (packaged).
         let mut fresh = ScanLedger::default();
-        fresh.record_full_scan_reconciliation("pair-fresh", t0, false, true, true, false, false);
+        fresh.record_full_scan_reconciliation(
+            "pair-fresh",
+            t0,
+            t0,
+            false,
+            true,
+            true,
+            false,
+            false,
+        );
         assert!(fresh.has_pending_full_scan("pair-fresh"));
         assert!(fresh.has_unreconciled_badge_state("pair-fresh"));
         assert!(!fresh.full_scan_allowed("pair-fresh", t0 + Duration::from_secs(5)));
@@ -1363,6 +1375,7 @@ mod tests {
         policy_ledger.record_full_scan_reconciliation(
             "pair-policy",
             t0,
+            t0,
             false,
             false,
             true,
@@ -1371,5 +1384,44 @@ mod tests {
         );
         assert!(!policy_ledger.has_pending_full_scan("pair-policy"));
         assert!(policy_ledger.has_unreconciled_badge_state("pair-policy"));
+    }
+
+    /// N5 regression: a failed scan whose duration exceeds `FAILED_SCAN_RETRY_BACKOFF`
+    /// MUST anchor its retry backoff to scan completion time (while keeping `started`
+    /// for provider floor spacing), so the worker does not immediately spin.
+    #[test]
+    fn failed_scan_longer_than_backoff_still_waits_full_backoff_after_completion() {
+        let mut ledger = ScanLedger::default();
+        let started = Instant::now();
+        let completed = started + FAILED_SCAN_RETRY_BACKOFF + Duration::from_secs(30);
+
+        ledger.record_full_scan_reconciliation(
+            "pair-slow",
+            started,
+            completed,
+            false,
+            true,
+            true,
+            false,
+            false,
+        );
+        assert!(ledger.has_pending_full_scan("pair-slow"));
+        // Immediately after completion (even though `completed - started > backoff`),
+        // retry MUST remain blocked until `completed + FAILED_SCAN_RETRY_BACKOFF`.
+        assert!(
+            !ledger.full_scan_allowed("pair-slow", completed),
+            "retry must not fire immediately when scan duration exceeded backoff"
+        );
+        assert!(
+            !ledger.full_scan_allowed(
+                "pair-slow",
+                completed + FAILED_SCAN_RETRY_BACKOFF - Duration::from_secs(1)
+            ),
+            "retry must still wait until full completion-anchored backoff elapses"
+        );
+        assert!(
+            ledger.full_scan_allowed("pair-slow", completed + FAILED_SCAN_RETRY_BACKOFF),
+            "retry becomes due once completion-anchored backoff elapses"
+        );
     }
 }

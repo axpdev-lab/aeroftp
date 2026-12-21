@@ -23300,17 +23300,29 @@ where
     let effective_old_root = stored.local_folder.clone();
     if let Err(restore_err) = restore_old_root(effective_old_root).await {
         // Old config is still intact on disk. Re-activate if worker was running
-        // so the user can retry cleanly or click Disable on the intact root.
+        // so the user can retry cleanly or click Disable on the intact root,
+        // surfacing any reload or reactivation error alongside `restore_err`.
+        let mut msg = format!(
+            "Previous Cloud Filter sync root restore failed; folder change not saved: {restore_err}"
+        );
         if was_running {
-            if let Ok(still_valid) = load_strict() {
-                if still_valid.enabled {
-                    let _ = recover_still_valid_root(still_valid, true).await;
+            match load_strict() {
+                Ok(still_valid) if still_valid.enabled => {
+                    if let Err(recover_err) = recover_still_valid_root(still_valid, true).await {
+                        msg.push_str(&format!(
+                            "; failed to reactivate previous sync root: {recover_err}"
+                        ));
+                    }
+                }
+                Ok(_) => {}
+                Err(reload_err) => {
+                    msg.push_str(&format!(
+                        "; failed to reload previous cloud config for recovery: {reload_err}"
+                    ));
                 }
             }
         }
-        return Err(format!(
-            "Previous Cloud Filter sync root restore failed; folder change not saved: {restore_err}"
-        ));
+        return Err(msg);
     }
 
     // Step 3: Commit the new config under the config file lock (which again
@@ -23365,9 +23377,10 @@ async fn save_cloud_config_cmd(
             load_strict: cloud_config::load_cloud_config_strict,
             stop_worker: move || async move {
                 let was_running = BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst);
-                if was_running {
-                    stop_background_sync(app_for_stop).await?;
-                }
+                // Always invoke stop_background_sync even when `was_running` is
+                // false so a draining worker handle retained after a prior
+                // timed-out stop is awaited before restoring the old root.
+                stop_background_sync(app_for_stop).await?;
                 Ok(was_running)
             },
             restore_old_root: |old_root: std::path::PathBuf| async move {
@@ -25159,6 +25172,7 @@ fn record_full_scan_report_in_ledger(
     ledger: &mut cloud_scan_schedule::ScanLedger,
     report: &cloud_service::PairCycleReport,
     started: std::time::Instant,
+    completed: std::time::Instant,
     packaged: bool,
 ) {
     let has_errors = !report.result.errors.is_empty();
@@ -25174,6 +25188,7 @@ fn record_full_scan_report_in_ledger(
     ledger.record_full_scan_reconciliation(
         &report.placed_key,
         started,
+        completed,
         fully_reconciled,
         needs_retry,
         packaged,
@@ -25400,7 +25415,10 @@ async fn background_sync_worker_for_epoch(app: Option<AppHandle>, worker_epoch: 
                 let mut root_prep_errors = false;
                 let mut root_prep_pending = false;
                 for (cfg, job) in jobs {
-                    let is_primary_root = cfg.local_folder == config.local_folder;
+                    let is_primary_root = crate::cloud_filter_packaged_policy::packaged_paths_equal(
+                        &cfg.local_folder,
+                        &config.local_folder,
+                    );
                     let key = pair_key(&cfg);
                     let run = match job {
                         PairJob::FullScan => PairRun::Full,
@@ -25605,6 +25623,7 @@ async fn background_sync_worker_for_epoch(app: Option<AppHandle>, worker_epoch: 
                             )
                             .await;
                             // Unified full-scan reconciliation contract (Contract B).
+                            let completed = tokio::time::Instant::now().into_std();
                             match &outcome {
                                 Ok(report) => {
                                     let mut guard = ledger();
@@ -25612,6 +25631,7 @@ async fn background_sync_worker_for_epoch(app: Option<AppHandle>, worker_epoch: 
                                         &mut guard,
                                         report,
                                         started,
+                                        completed,
                                         crate::windows_packaging::is_packaged(),
                                     );
                                 }
@@ -25619,6 +25639,7 @@ async fn background_sync_worker_for_epoch(app: Option<AppHandle>, worker_epoch: 
                                     ledger().record_full_scan_reconciliation(
                                         &e.placed_key,
                                         started,
+                                        completed,
                                         false,
                                         true,
                                         crate::windows_packaging::is_packaged(),
@@ -25663,11 +25684,13 @@ async fn background_sync_worker_for_epoch(app: Option<AppHandle>, worker_epoch: 
                                     }
                                     if report.ran_full_scan {
                                         {
+                                            let completed = tokio::time::Instant::now().into_std();
                                             let mut guard = ledger();
                                             record_full_scan_report_in_ledger(
                                                 &mut guard,
                                                 report,
                                                 started,
+                                                completed,
                                                 crate::windows_packaging::is_packaged(),
                                             );
                                         }
@@ -29280,6 +29303,101 @@ mod background_sync_quit_guard_tests {
         assert!(err2.contains("disk full during config write"), "{err2}");
         assert!(err2.contains("WinRT reactivate failed"), "{err2}");
 
+        // 2b. N11 regression: restore_old_root failure MUST append secondary
+        //     reload failure and secondary reactivation failure to restore_err.
+        let err_reload = execute_packaged_root_move_save(
+            make_cfg("/new/root"),
+            make_cfg("/old/root"),
+            true,
+            PackagedRootMoveOps {
+                load_strict: {
+                    let calls = Arc::new(AtomicUsize::new(0));
+                    move || {
+                        if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                            Ok(make_cfg("/old/root"))
+                        } else {
+                            Err("config file corrupted during reload".to_string())
+                        }
+                    }
+                },
+                stop_worker: || async { Ok(true) },
+                restore_old_root: |_old: PathBuf| async {
+                    Err("desktop.ini locked during restore".to_string())
+                },
+                commit_save: |cfg: CloudConfig, _read_as: CloudConfig| async { Ok(cfg) },
+                recover_still_valid_root: |_cfg: CloudConfig, _restart: bool| async { Ok(()) },
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err_reload.contains("desktop.ini locked during restore"),
+            "{err_reload}"
+        );
+        assert!(
+            err_reload.contains("config file corrupted during reload"),
+            "{err_reload}"
+        );
+
+        let err_reactivate = execute_packaged_root_move_save(
+            make_cfg("/new/root"),
+            make_cfg("/old/root"),
+            true,
+            PackagedRootMoveOps {
+                load_strict: || Ok(make_cfg("/old/root")),
+                stop_worker: || async { Ok(true) },
+                restore_old_root: |_old: PathBuf| async {
+                    Err("placeholder revert denied".to_string())
+                },
+                commit_save: |cfg: CloudConfig, _read_as: CloudConfig| async { Ok(cfg) },
+                recover_still_valid_root: |_cfg: CloudConfig, _restart: bool| async {
+                    Err("worker restart failed after restore error".to_string())
+                },
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err_reactivate.contains("placeholder revert denied"),
+            "{err_reactivate}"
+        );
+        assert!(
+            err_reactivate.contains("worker restart failed after restore error"),
+            "{err_reactivate}"
+        );
+
+        // 2c. N2 regression: when BACKGROUND_SYNC_RUNNING is false (e.g. after a
+        //     prior timed-out stop) but a draining worker handle is still held,
+        //     `stop_background_sync_worker_state_with_epoch` MUST still await it
+        //     and refuse restore with StillDraining instead of skipping stop.
+        {
+            let _serial = TEST_SERIALIZE.lock().await;
+            let (_tx, rx) = tokio::sync::oneshot::channel::<()>();
+            {
+                let mut guard = BACKGROUND_SYNC_HANDLE.lock().await;
+                guard.handle = Some(tokio::spawn(async move {
+                    let _ = rx.await;
+                }));
+                guard.drain_origin = Some(DrainOrigin::UserStop);
+            }
+            BACKGROUND_SYNC_RUNNING.store(false, Ordering::SeqCst);
+            let (state, _) =
+                stop_background_sync_worker_state_with_epoch(std::time::Duration::from_millis(30))
+                    .await;
+            assert_eq!(
+                state,
+                StopWorkerState::StillDraining,
+                "false running flag with unfinished worker handle must still drain/refuse"
+            );
+            // Clean up retained task handle so subsequent tests start clean.
+            let mut guard = BACKGROUND_SYNC_HANDLE.lock().await;
+            if let Some(handle) = guard.handle.take() {
+                handle.abort();
+                let _ = handle.await;
+            }
+            guard.drain_origin = None;
+        }
+
         // 3. Stale/obsolete `read_as` fails BEFORE stopping worker or touching filesystem.
         let stops3 = Arc::new(AtomicUsize::new(0));
         let restores3 = Arc::new(AtomicUsize::new(0));
@@ -29338,61 +29456,93 @@ mod background_sync_quit_guard_tests {
         assert!(entered.load(Ordering::SeqCst));
     }
 
-    /// Group 9 (Contract D) regression: packaged badge publication gate rejects
-    /// stale out-of-order `Synced` while a newer `Pending` is queued, allows
-    /// retrying a failed event, skips duplicates of completed events, and
-    /// invalidates pre-stop publications on Stop so a new worker keeps its state.
+    /// Group 9 (Contract D) + N7 regression: packaged badge publication gate
+    /// rejects stale out-of-order `Synced` while a newer `Pending` is queued,
+    /// allows retrying a failed event, skips duplicates of completed events,
+    /// and retains a monotonic stop-epoch barrier so a draining worker
+    /// publishing an old epoch immediately after Stop (before any new worker
+    /// publication) is rejected.
     #[test]
     fn packaged_badge_gate_enforces_sequence_epoch_and_stop_invalidation() {
         use crate::cloud_filter_packaged_policy::PackagedBadgeUpdateDecision;
 
         let root = format!("c:/test/packaged-gate-{}", uuid::Uuid::new_v4().simple());
+        let unseen_root = format!(
+            "c:/test/packaged-gate-unseen-{}",
+            uuid::Uuid::new_v4().simple()
+        );
+        let old_epoch = sync_badge::current_packaged_stop_epoch_barrier() + 10;
+        let stop_epoch = old_epoch + 1;
 
-        // Worker epoch 10 publishes seq=1 (Synced) then seq=2 (Pending) before
+        // Worker old_epoch publishes seq=1 (Synced) then seq=2 (Pending) before
         // seq=1 executes on the blocking pool.
-        let seq1 = sync_badge::record_packaged_badge_publication_seq(&root, Some(10));
-        let seq2 = sync_badge::record_packaged_badge_publication_seq(&root, Some(10));
+        let seq1 = sync_badge::record_packaged_badge_publication_seq(&root, Some(old_epoch));
+        let seq2 = sync_badge::record_packaged_badge_publication_seq(&root, Some(old_epoch));
         assert_eq!(seq1, 1);
         assert_eq!(seq2, 2);
 
         // seq=1 arrives first while last_applied == 0 -> MUST be suppressed!
         assert_eq!(
-            sync_badge::check_packaged_badge_gate(&root, seq1, Some(10), Some(10)),
+            sync_badge::check_packaged_badge_gate(&root, seq1, Some(old_epoch), Some(old_epoch)),
             PackagedBadgeUpdateDecision::SupersededByNewerPublication
         );
         // seq=2 applies; if it fails (not marked applied), retry still applies!
         assert_eq!(
-            sync_badge::check_packaged_badge_gate(&root, seq2, Some(10), Some(10)),
+            sync_badge::check_packaged_badge_gate(&root, seq2, Some(old_epoch), Some(old_epoch)),
             PackagedBadgeUpdateDecision::Apply
         );
         assert_eq!(
-            sync_badge::check_packaged_badge_gate(&root, seq2, Some(10), Some(10)),
+            sync_badge::check_packaged_badge_gate(&root, seq2, Some(old_epoch), Some(old_epoch)),
             PackagedBadgeUpdateDecision::Apply
         );
         // Once seq=2 succeeds, a duplicate replay is skipped.
-        sync_badge::mark_packaged_badge_applied(&root, seq2, Some(10));
+        sync_badge::mark_packaged_badge_applied(&root, seq2, Some(old_epoch));
         assert_eq!(
-            sync_badge::check_packaged_badge_gate(&root, seq2, Some(10), Some(10)),
+            sync_badge::check_packaged_badge_gate(&root, seq2, Some(old_epoch), Some(old_epoch)),
             PackagedBadgeUpdateDecision::AlreadyApplied
         );
 
-        // Stop advances epoch to 11 -> invalidates epoch 10 state.
-        sync_badge::invalidate_packaged_badge_state_for_stop(11);
+        // Stop advances epoch to stop_epoch -> invalidates old_epoch state AND
+        // retains the stop-epoch barrier.
+        sync_badge::invalidate_packaged_badge_state_for_stop(stop_epoch);
+        // N7: IMMEDIATELY after Stop (BEFORE any new worker publication), a
+        // draining worker publishing old_epoch MUST be rejected on BOTH a
+        // previously seen root and a root that had not published yet!
         assert_eq!(
-            sync_badge::check_packaged_badge_gate(&root, seq2, Some(10), Some(11)),
+            sync_badge::record_packaged_badge_publication_seq(&root, Some(old_epoch)),
+            0,
+            "draining worker must not recreate gate with pre-stop epoch"
+        );
+        assert_eq!(
+            sync_badge::record_packaged_badge_publication_seq(&unseen_root, Some(old_epoch)),
+            0,
+            "stop-epoch barrier must also block pre-stop epoch on first publication"
+        );
+        assert_eq!(
+            sync_badge::check_packaged_badge_gate(&root, seq2, Some(old_epoch), Some(old_epoch)),
+            PackagedBadgeUpdateDecision::StaleEpoch,
+            "pre-stop connection still holding old_epoch must be blocked before disconnect"
+        );
+        assert_eq!(
+            sync_badge::check_packaged_badge_gate(&root, seq2, Some(old_epoch), Some(stop_epoch)),
             PackagedBadgeUpdateDecision::StaleEpoch
         );
 
-        // New worker epoch 11 publishes fresh seq=1 -> old worker epoch 10
-        // trying to publish late gets seq=0 (ignored) and cannot overwrite epoch 11.
-        let new_seq1 = sync_badge::record_packaged_badge_publication_seq(&root, Some(11));
+        // New worker at stop_epoch publishes fresh seq=1 -> old worker trying
+        // to publish late still gets seq=0 and cannot overwrite stop_epoch.
+        let new_seq1 = sync_badge::record_packaged_badge_publication_seq(&root, Some(stop_epoch));
         assert_eq!(new_seq1, 1);
         assert_eq!(
-            sync_badge::record_packaged_badge_publication_seq(&root, Some(10)),
+            sync_badge::record_packaged_badge_publication_seq(&root, Some(old_epoch)),
             0
         );
         assert_eq!(
-            sync_badge::check_packaged_badge_gate(&root, new_seq1, Some(11), Some(11)),
+            sync_badge::check_packaged_badge_gate(
+                &root,
+                new_seq1,
+                Some(stop_epoch),
+                Some(stop_epoch)
+            ),
             PackagedBadgeUpdateDecision::Apply
         );
     }

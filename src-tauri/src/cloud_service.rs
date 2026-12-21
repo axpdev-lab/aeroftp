@@ -1002,6 +1002,14 @@ impl CloudService {
                         CloudService::capture_local_proof(self.dest_path) == Some(*expected)
                     }
 
+                    fn verify_restored_backup(
+                        &mut self,
+                        _backup: &Self::BackupToken,
+                        expected: &VerifiedLocalProof,
+                    ) -> bool {
+                        CloudService::capture_local_proof(self.dest_path) == Some(*expected)
+                    }
+
                     fn backup_location(&self, backup: &Self::BackupToken) -> String {
                         backup.display().to_string()
                     }
@@ -1094,8 +1102,8 @@ impl CloudService {
             if info.is_dir {
                 continue;
             }
-            if let Some(proof) = self.lookup_local_proof(local_rel) {
-                if Self::proof_matches_file_info(&proof, info) {
+            match self.lookup_local_proof(local_rel) {
+                Some(proof) if Self::proof_matches_file_info(&proof, info) => {
                     self.record_verified_entry(
                         crate::cloud_filter_packaged_policy::VerifiedLocalEntry {
                             relative_path: local_rel.clone(),
@@ -1104,6 +1112,47 @@ impl CloudService {
                         },
                     );
                 }
+                _ => {
+                    // File changed between metadata scan and proof capture:
+                    // omit certification AND flag reconciliation + retry so
+                    // the root cannot report IN_SYNC while an included file
+                    // remains uncertified.
+                    self.note_pending_reconciliation();
+                    self.note_retry_full_scan();
+                }
+            }
+        }
+    }
+
+    pub(crate) fn record_verified_identical_comparison(&self, comparison: &FileComparison) {
+        if !Self::should_collect_verified_proofs() {
+            return;
+        }
+        let local_rel = comparison
+            .local_relative_path
+            .as_deref()
+            .unwrap_or(&comparison.relative_path);
+        match self.lookup_local_proof(local_rel) {
+            Some(proof)
+                if comparison.is_dir
+                    || comparison
+                        .local_info
+                        .as_ref()
+                        .is_some_and(|info| Self::proof_matches_file_info(&proof, info)) =>
+            {
+                self.record_verified_entry(
+                    crate::cloud_filter_packaged_policy::VerifiedLocalEntry {
+                        relative_path: local_rel.to_string(),
+                        is_dir: comparison.is_dir,
+                        proof,
+                    },
+                );
+            }
+            _ => {
+                // Proof missing or mismatched for an identical directory/file:
+                // never silently omit without retaining reconciliation + retry state.
+                self.note_pending_reconciliation();
+                self.note_retry_full_scan();
             }
         }
     }
@@ -3827,27 +3876,7 @@ impl CloudService {
                             if comparison.status == SyncStatus::Identical
                                 && !comparison.name_match_blocked
                             {
-                                let local_rel = comparison
-                                    .local_relative_path
-                                    .as_deref()
-                                    .unwrap_or(&comparison.relative_path);
-                                if Self::should_collect_verified_proofs() {
-                                    if let Some(proof) = self.lookup_local_proof(local_rel) {
-                                        if comparison.is_dir
-                                            || comparison.local_info.as_ref().is_some_and(|info| {
-                                                Self::proof_matches_file_info(&proof, info)
-                                            })
-                                        {
-                                            self.record_verified_entry(
-                                                crate::cloud_filter_packaged_policy::VerifiedLocalEntry {
-                                                    relative_path: local_rel.to_string(),
-                                                    is_dir: comparison.is_dir,
-                                                    proof,
-                                                },
-                                            );
-                                        }
-                                    }
-                                }
+                                self.record_verified_identical_comparison(comparison);
                             } else if comparison.status != SyncStatus::Identical {
                                 // Policy-withheld or review-required skip: root cannot
                                 // be certified Synced, but do not spin in a retry loop.

@@ -46,15 +46,15 @@ use windows::Win32::Storage::CloudFilters::{
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FileAttributeTagInfo, FileBasicInfo, FileDispositionInfo, FileRenameInfo,
-    GetFileAttributesW, GetFileInformationByHandle, GetFileInformationByHandleEx, MoveFileExW,
-    ReadFile, SetEndOfFile, SetFileAttributesW, SetFileInformationByHandle, SetFilePointerEx,
-    WriteFile, BY_HANDLE_FILE_INFORMATION, CREATE_NEW, DELETE, FILE_ATTRIBUTE_DIRECTORY,
+    GetFileAttributesW, GetFileInformationByHandle, GetFileInformationByHandleEx, ReadFile,
+    SetEndOfFile, SetFileAttributesW, SetFileInformationByHandle, SetFilePointerEx, WriteFile,
+    BY_HANDLE_FILE_INFORMATION, CREATE_NEW, DELETE, FILE_ATTRIBUTE_DIRECTORY,
     FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT,
     FILE_ATTRIBUTE_SYSTEM, FILE_ATTRIBUTE_TAG_INFO, FILE_BASIC_INFO, FILE_BEGIN,
     FILE_DISPOSITION_INFO, FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_RENAME_INFO,
     FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA,
-    INVALID_FILE_ATTRIBUTES, MOVE_FILE_FLAGS, OPEN_EXISTING, SYNCHRONIZE,
+    INVALID_FILE_ATTRIBUTES, OPEN_EXISTING, SYNCHRONIZE,
 };
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 use windows::Win32::System::Ioctl::{
@@ -68,9 +68,10 @@ use windows::Win32::UI::Shell::{SHChangeNotify, SHCNE_UPDATEITEM, SHCNF_PATHW};
 use crate::cloud_filter_packaged_policy::{
     build_desktop_ini, canonical_packaged_root_key, classify_packaged_root,
     combine_packaged_tree_sync_dispositions_iter, convert_hr_disposition,
-    convert_placeholder_flags, dehydrate_refusal_ntstatus, desktop_ini_handle_metadata_is_safe,
-    effective_exclude_patterns, is_our_desktop_ini_bytes, is_safe_verified_relative_path,
-    load_packaged_root_exclusions_strict, packaged_profile_hash, packaged_sync_root_id,
+    convert_placeholder_flags, decide_packaged_unregister_candidate, dehydrate_refusal_ntstatus,
+    desktop_ini_handle_metadata_is_safe, effective_exclude_patterns, is_our_desktop_ini_bytes,
+    is_safe_verified_relative_path, load_packaged_root_exclusions_strict,
+    normalize_windows_file_attributes, packaged_profile_hash, packaged_sync_root_id,
     packaged_sync_root_policies, packaged_tree_path_disposition, packaged_tree_sync_disposition,
     pin_reset_hr_is_benign, placeholder_identity_bytes, provider_status_for_badge_state,
     provider_status_indicates_crash, revert_hr_disposition, root_icon_resource,
@@ -78,11 +79,11 @@ use crate::cloud_filter_packaged_policy::{
     should_disconnect_connection_for_stop, should_revert_entry_on_restore, should_skip_tree_entry,
     startup_recovery_action_with_config_health, ConvertDisposition, PackagedBadgeUpdateDecision,
     PackagedExclusionRuleSet, PackagedRootExclusionResolution, PackagedRootOwnership,
-    PackagedSyncScopeSnapshot, PackagedTreeSyncDisposition, RevertDisposition, RootBadgeOutcome,
-    StartupRecoveryAction, TransactionalReplaceError, TransactionalReplaceOps, VerifiedLocalEntry,
-    VerifiedLocalProof, MAX_DESKTOP_INI_INSPECT_BYTES, PACKAGED_DISPLAY_NAME,
-    PACKAGED_PROVIDER_VERSION, PACKAGED_SYNC_ROOT_CONTEXT, PROVIDER_STATUS_DISCONNECTED,
-    PROVIDER_STATUS_IDLE, PROVIDER_STATUS_TERMINATED,
+    PackagedSyncScopeSnapshot, PackagedTreeSyncDisposition, PackagedUnregisterCandidateDecision,
+    RevertDisposition, RootBadgeOutcome, StartupRecoveryAction, TransactionalReplaceError,
+    TransactionalReplaceOps, VerifiedLocalEntry, VerifiedLocalProof, MAX_DESKTOP_INI_INSPECT_BYTES,
+    PACKAGED_DISPLAY_NAME, PACKAGED_PROVIDER_VERSION, PACKAGED_SYNC_ROOT_CONTEXT,
+    PROVIDER_STATUS_DISCONNECTED, PROVIDER_STATUS_IDLE, PROVIDER_STATUS_TERMINATED,
 };
 use crate::cloud_filter_policy::{
     classify_root, parse_sync_root_identity, path_is_the_root_itself, DirIdentity, RootOwnership,
@@ -643,7 +644,8 @@ fn discard_backup_handle(handle: SafeHandle, backup_path: &Path) {
     if unsafe { GetFileInformationByHandle(handle.0, &mut info) }.is_ok()
         && (info.dwFileAttributes & FILE_ATTRIBUTE_READONLY.0) != 0
     {
-        let cleared = info.dwFileAttributes & !FILE_ATTRIBUTE_READONLY.0;
+        let cleared =
+            normalize_windows_file_attributes(info.dwFileAttributes & !FILE_ATTRIBUTE_READONLY.0);
         let basic = FILE_BASIC_INFO {
             CreationTime: 0,
             LastAccessTime: 0,
@@ -679,10 +681,95 @@ fn discard_backup_handle(handle: SafeHandle, backup_path: &Path) {
     }
 }
 
+/// Open `staging_path` with a write/delete-exclusive (`FILE_SHARE_READ` only)
+/// no-follow handle, optionally stamp `remote_mtime` on that same handle, and
+/// return `(handle, staged_proof)`. Keeping this handle open through
+/// `FileRenameInfo` promotion and post-promotion proof read prevents any
+/// concurrent metadata-preserving write before the installed USN is captured.
+fn open_and_prepare_staging_exclusive(
+    staging_path: &Path,
+    remote_mtime: Option<chrono::DateTime<chrono::Utc>>,
+) -> Result<(SafeHandle, VerifiedLocalProof), String> {
+    let h_src = path_hstring(staging_path)?;
+    // SAFETY: h_src is alive; FILE_SHARE_READ blocks concurrent writers and
+    // delete/rename swaps from preparation through promotion and verification.
+    let raw = unsafe {
+        CreateFileW(
+            &h_src,
+            FILE_READ_ATTRIBUTES.0 | FILE_WRITE_ATTRIBUTES.0 | DELETE.0 | SYNCHRONIZE.0,
+            FILE_SHARE_READ,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT,
+            None,
+        )
+    }
+    .map_err(|e| {
+        format!(
+            "Cannot lock staged download {}: {e}",
+            staging_path.display()
+        )
+    })?;
+    let handle = SafeHandle(raw);
+    if let Some(dt) = remote_mtime {
+        if let Some(ft) = datetime_to_filetime_i64(dt) {
+            let basic = FILE_BASIC_INFO {
+                CreationTime: 0,
+                LastAccessTime: 0,
+                LastWriteTime: ft,
+                ChangeTime: 0,
+                FileAttributes: 0,
+            };
+            // SAFETY: handle.0 has FILE_WRITE_ATTRIBUTES and basic matches FileBasicInfo.
+            let _ = unsafe {
+                SetFileInformationByHandle(
+                    handle.0,
+                    FileBasicInfo,
+                    &basic as *const _ as *const core::ffi::c_void,
+                    core::mem::size_of::<FILE_BASIC_INFO>() as u32,
+                )
+            };
+        }
+    }
+    let Some((staged_proof, is_dir, _)) = read_handle_proof(handle.0) else {
+        return Err("Failed to capture staged download proof on exclusive handle".to_string());
+    };
+    if is_dir || !staged_proof.has_authoritative_windows_proof() {
+        return Err(
+            "Staged download lacks authoritative NTFS USN proof; original destination preserved"
+                .to_string(),
+        );
+    }
+    Ok((handle, staged_proof))
+}
+
+fn verify_promoted_staging_handle(
+    staging_handle: SafeHandle,
+    staged_proof: &VerifiedLocalProof,
+) -> Result<VerifiedLocalProof, String> {
+    let Some((installed, is_dir, _)) = read_handle_proof(staging_handle.0) else {
+        return Err("Failed to verify installed download proof on protected handle".to_string());
+    };
+    drop(staging_handle);
+    // Promotion via FileRenameInfo legitimately advances the file's NTFS USN,
+    // while the exclusive FILE_SHARE_READ handle prevented any external writer
+    // from mutating bytes between preparation and this read.
+    if is_dir
+        || !installed.matches_identity_and_version(staged_proof)
+        || !installed.has_authoritative_windows_proof()
+    {
+        return Err(
+            "Download destination diverged after install; certification withheld".to_string(),
+        );
+    }
+    Ok(installed)
+}
+
 struct WindowsTransactionalReplace<'a> {
     staging_path: &'a Path,
     dest_path: &'a Path,
     remote_mtime: Option<chrono::DateTime<chrono::Utc>>,
+    staging_handle: Option<SafeHandle>,
 }
 
 struct WindowsBackupToken {
@@ -694,17 +781,9 @@ impl TransactionalReplaceOps for WindowsTransactionalReplace<'_> {
     type BackupToken = WindowsBackupToken;
 
     fn prepare_staging(&mut self) -> Result<VerifiedLocalProof, String> {
-        if let Some(mtime) = self.remote_mtime {
-            crate::preserve_remote_mtime_dt(self.staging_path, Some(mtime));
-        }
-        let staged_proof = capture_local_proof(self.staging_path)
-            .ok_or_else(|| "Failed to capture staged download proof".to_string())?;
-        if !staged_proof.has_authoritative_windows_proof() {
-            return Err(
-                "Staged download lacks authoritative NTFS USN proof; original destination preserved"
-                    .to_string(),
-            );
-        }
+        let (handle, staged_proof) =
+            open_and_prepare_staging_exclusive(self.staging_path, self.remote_mtime)?;
+        self.staging_handle = Some(handle);
         Ok(staged_proof)
     }
 
@@ -770,19 +849,13 @@ impl TransactionalReplaceOps for WindowsTransactionalReplace<'_> {
     }
 
     fn promote_staging_to_destination(&mut self) -> Result<(), String> {
-        let h_src = path_hstring(self.staging_path)?;
-        let h_dst = path_hstring(self.dest_path)?;
-        // SAFETY: h_src and h_dst are alive; MOVE_FILE_FLAGS(0) strictly refuses
-        // to overwrite if any concurrent file appeared at dest_path.
-        unsafe { MoveFileExW(&h_src, &h_dst, MOVE_FILE_FLAGS(0)) }.map_err(|e| {
-            if e.code() == ERROR_FILE_EXISTS.to_hresult()
-                || e.code() == windows::Win32::Foundation::ERROR_ALREADY_EXISTS.to_hresult()
-            {
-                "Destination became occupied concurrently before promotion".to_string()
-            } else {
-                format!("MoveFileExW promotion failed: {e}")
-            }
-        })
+        let Some(handle) = self.staging_handle.as_ref() else {
+            return Err("Staged download handle missing before promotion".to_string());
+        };
+        // Rename the STILL-OPEN exclusive handle so no writer can open dest_path
+        // for writing between promotion and installed-proof verification.
+        rename_handle_no_replace(handle.0, self.dest_path)
+            .map_err(|e| format!("FileRenameInfo promotion failed (ReplaceIfExists=FALSE): {e}"))
     }
 
     fn rollback_backup_to_destination(
@@ -796,16 +869,10 @@ impl TransactionalReplaceOps for WindowsTransactionalReplace<'_> {
         &mut self,
         staged_proof: &VerifiedLocalProof,
     ) -> Result<VerifiedLocalProof, String> {
-        let installed = capture_local_proof(self.dest_path)
-            .ok_or_else(|| "Failed to verify installed download proof".to_string())?;
-        if !installed.matches_identity_and_version(staged_proof)
-            || !installed.has_authoritative_windows_proof()
-        {
-            return Err(
-                "Download destination diverged after install; certification withheld".to_string(),
-            );
-        }
-        Ok(installed)
+        let Some(handle) = self.staging_handle.take() else {
+            return Err("Staged download handle missing after promotion".to_string());
+        };
+        verify_promoted_staging_handle(handle, staged_proof)
     }
 
     fn destination_still_matches(&mut self, expected: &VerifiedLocalProof) -> bool {
@@ -813,6 +880,37 @@ impl TransactionalReplaceOps for WindowsTransactionalReplace<'_> {
             expected.matches_identity_and_version(&current)
                 && expected.usn.is_some()
                 && current.usn == expected.usn
+        })
+    }
+
+    fn verify_restored_backup(
+        &mut self,
+        backup: &Self::BackupToken,
+        expected: &VerifiedLocalProof,
+    ) -> bool {
+        // `backup.handle` kept FILE_SHARE_READ (exclusive against all external
+        // writers/deletes) across both our backup rename and rollback rename.
+        // NTFS renames advance USN, so verify identity + size + mtime +
+        // authoritative post-rename USN on the protected handle AND confirm
+        // `dest_path` resolves to that exact handle identity and USN.
+        let Some((restored, is_dir, _)) = read_handle_proof(backup.handle.0) else {
+            return false;
+        };
+        if is_dir
+            || !expected.matches_identity_and_version(&restored)
+            || !restored.has_authoritative_windows_proof()
+        {
+            return false;
+        }
+        if let (Some(pre_usn), Some(post_usn)) = (expected.usn, restored.usn) {
+            if post_usn < pre_usn {
+                return false;
+            }
+        }
+        capture_local_proof(self.dest_path).is_some_and(|dest_proof| {
+            dest_proof.volume_serial == restored.volume_serial
+                && dest_proof.file_index == restored.file_index
+                && dest_proof.usn == restored.usn
         })
     }
 
@@ -829,6 +927,8 @@ impl TransactionalReplaceOps for WindowsTransactionalReplace<'_> {
     }
 
     fn cleanup_staging(&mut self) {
+        // Release the exclusive handle before removing the staging file.
+        self.staging_handle.take();
         let _ = std::fs::remove_file(self.staging_path);
     }
 }
@@ -836,14 +936,16 @@ impl TransactionalReplaceOps for WindowsTransactionalReplace<'_> {
 /// Install a staged download file onto `dest_path` transactionally while
 /// preserving any concurrently created or modified local file and NEVER writing
 /// destructively in place onto an existing original:
-/// - When `expected_pre` is `None`, moves with `MoveFileExW(..., MOVE_FILE_FLAGS(0))`
-///   (no `MOVEFILE_REPLACE_EXISTING`) so a concurrently created file is never overwritten.
-/// - When `expected_pre` is `Some(pre)`, locks `dest_path` with `FILE_SHARE_READ`
-///   only (no `FILE_WRITE_DATA`, no write/delete sharing), verifies identity,
-///   version, and non-zero USN match `pre`, moves that verified handle to a
-///   recoverable sibling backup via `FileRenameInfo` (`ReplaceIfExists = FALSE`),
-///   atomically promotes `staging_path` with `MOVE_FILE_FLAGS(0)`, rolls back the
-///   backup on any failure, and discards the backup only after promotion succeeds.
+/// - Both `expected_pre = None` and `expected_pre = Some(pre)` hold a
+///   write/delete-exclusive (`FILE_SHARE_READ` only) handle on `staging_path`
+///   from mtime-stamping through `FileRenameInfo` (`ReplaceIfExists = FALSE`)
+///   promotion and installed-proof USN capture, preventing any concurrent
+///   metadata-preserving edit between promotion and verification.
+/// - When `expected_pre` is `Some(pre)`, `dest_path` is locked exclusively with
+///   `FILE_SHARE_READ` (no `FILE_WRITE_DATA`), verified against `pre`, moved to
+///   a recoverable sibling backup via `FileRenameInfo`, rolled back and verified
+///   while the backup handle still guards it on any failure, and discarded only
+///   after post-install verification succeeds.
 pub(crate) fn install_staged_download_preserving_concurrent_changes(
     staging_path: &Path,
     dest_path: &Path,
@@ -859,36 +961,14 @@ pub(crate) fn install_staged_download_preserving_concurrent_changes(
     };
     match expected_pre {
         None => {
-            if let Some(mtime) = remote_mtime {
-                crate::preserve_remote_mtime_dt(staging_path, Some(mtime));
-            }
-            let Some(staged_proof) = capture_local_proof(staging_path) else {
+            let (staging_handle, staged_proof) =
+                open_and_prepare_staging_exclusive(staging_path, remote_mtime)
+                    .inspect_err(|_| cleanup(staging_path))
+                    .map_err(unrecovered)?;
+            if let Err(e) = rename_handle_no_replace(staging_handle.0, dest_path) {
+                drop(staging_handle);
                 cleanup(staging_path);
-                return Err(unrecovered(
-                    "Failed to capture staged download proof".to_string(),
-                ));
-            };
-            if !staged_proof.has_authoritative_windows_proof() {
-                cleanup(staging_path);
-                return Err(unrecovered(
-                    "Staged download lacks authoritative NTFS USN proof; install aborted"
-                        .to_string(),
-                ));
-            }
-            let h_src = path_hstring(staging_path)
-                .inspect_err(|_| cleanup(staging_path))
-                .map_err(unrecovered)?;
-            let h_dst = path_hstring(dest_path)
-                .inspect_err(|_| cleanup(staging_path))
-                .map_err(unrecovered)?;
-            // SAFETY: h_src and h_dst are alive; MOVE_FILE_FLAGS(0) refuses to
-            // overwrite any file that appeared concurrently at dest_path.
-            let moved = unsafe { MoveFileExW(&h_src, &h_dst, MOVE_FILE_FLAGS(0)) };
-            if let Err(e) = moved {
-                cleanup(staging_path);
-                if e.code() == ERROR_FILE_EXISTS.to_hresult()
-                    || e.code() == windows::Win32::Foundation::ERROR_ALREADY_EXISTS.to_hresult()
-                {
+                if dest_path.exists() {
                     return Err(unrecovered(
                         "Download destination was created concurrently; local file preserved"
                             .to_string(),
@@ -896,24 +976,14 @@ pub(crate) fn install_staged_download_preserving_concurrent_changes(
                 }
                 return Err(unrecovered(format!("Download install failed: {e}")));
             }
-            let installed = capture_local_proof(dest_path).ok_or_else(|| {
-                unrecovered("Failed to verify installed download proof".to_string())
-            })?;
-            if !installed.matches_identity_and_version(&staged_proof)
-                || !installed.has_authoritative_windows_proof()
-            {
-                return Err(unrecovered(
-                    "Download destination diverged after install; certification withheld"
-                        .to_string(),
-                ));
-            }
-            Ok(installed)
+            verify_promoted_staging_handle(staging_handle, &staged_proof).map_err(unrecovered)
         }
         Some(expected) => {
             let mut ops = WindowsTransactionalReplace {
                 staging_path,
                 dest_path,
                 remote_mtime,
+                staging_handle: None,
             };
             run_transactional_replace(&mut ops, expected)
         }
@@ -1786,7 +1856,7 @@ fn set_handle_file_attributes(handle: HANDLE, attrs: u32, path: &Path) -> Result
         LastAccessTime: 0,
         LastWriteTime: 0,
         ChangeTime: 0,
-        FileAttributes: attrs,
+        FileAttributes: normalize_windows_file_attributes(attrs),
     };
     // SAFETY: handle is open with FILE_WRITE_ATTRIBUTES and basic matches FileBasicInfo.
     unsafe {
@@ -2025,6 +2095,7 @@ fn ensure_root_attributes(root: &Path, icon_resource: &str) -> Result<(), String
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DesktopIniRemoval {
     RemovedOurs,
     Absent,
@@ -2541,21 +2612,28 @@ fn unregister_packaged_if_owned_inner(path: &Path) -> Result<bool, String> {
         if !paths_match(&root.path, path) {
             continue;
         }
-        if !matches!(
-            classify_packaged_root(Some(&root.id), &root.context, Some(&user_sid)),
-            PackagedRootOwnership::Ours
-        ) {
-            continue;
+        let ownership = classify_packaged_root(Some(&root.id), &root.context, Some(&user_sid));
+        let exact_verified = match ownership {
+            PackagedRootOwnership::Ours => verify_registered_root(&root, &user_sid)?,
+            _ => false,
+        };
+        match decide_packaged_unregister_candidate(ownership, exact_verified) {
+            PackagedUnregisterCandidateDecision::IgnoreForeign => continue,
+            PackagedUnregisterCandidateDecision::RefuseUnverifiedOurs => {
+                warn!(
+                    "Packaged root {:?} at {:?} failed exact-root verification: left untouched",
+                    root.id, root.path
+                );
+                return Err(format!(
+                    "Existing AeroFTP sync root {:?} at {:?} could not be verified for safe unregister",
+                    root.id, root.path
+                ));
+            }
+            PackagedUnregisterCandidateDecision::Unregister => {
+                restore_and_unregister_packaged_root_inner(&root.path, &root.id)?;
+                return Ok(true);
+            }
         }
-        if !verify_registered_root(&root, &user_sid)? {
-            warn!(
-                "Packaged root {:?} at {:?} failed exact-root verification: left untouched",
-                root.id, root.path
-            );
-            continue;
-        }
-        restore_and_unregister_packaged_root_inner(&root.path, &root.id)?;
-        return Ok(true);
     }
     Ok(false)
 }
@@ -2784,7 +2862,17 @@ pub fn update_packaged_directory_state_for_publication(
     let Some(tracked) = active_connection_for_path(dir) else {
         return Ok(PackagedBadgeCommitOutcome::SkippedStale);
     };
-    let canonical_root = canonical_packaged_root_key(&tracked.root_path);
+    let tracked_canonical_root = canonical_packaged_root_key(&tracked.root_path);
+    if !publication.canonical_root.is_empty()
+        && publication.canonical_root != tracked_canonical_root
+    {
+        return Ok(PackagedBadgeCommitOutcome::SkippedStale);
+    }
+    let canonical_root = if publication.canonical_root.is_empty() {
+        tracked_canonical_root
+    } else {
+        publication.canonical_root.clone()
+    };
     if !matches!(
         crate::sync_badge::check_packaged_badge_gate(
             &canonical_root,
@@ -3167,18 +3255,6 @@ pub fn disconnect_all_packaged_roots() -> Result<(), String> {
     }
 }
 
-/// Unregisters path only when both packaged ownership and exact root are verified.
-pub fn unregister_packaged_if_owned(path: &Path) -> Result<bool, String> {
-    let _ops = PACKAGED_OPS_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let _com = ComApartmentGuard::new()?;
-    if !StorageProviderSyncRootManager::IsSupported().unwrap_or(false) {
-        return Ok(false);
-    }
-    unregister_packaged_if_owned_inner(path)
-}
-
 /// Disables and restores a packaged root when it is verifiably ours.
 /// Even if the WinRT registration was already removed by a previous partial
 /// attempt, any leftover AeroFTP-owned `desktop.ini` is still cleaned up and
@@ -3420,5 +3496,182 @@ pub fn heal_and_check_crash_on_startup(
         Ok(())
     } else {
         Err(errors.join("; "))
+    }
+}
+
+#[cfg(test)]
+mod windows_tests {
+    use super::*;
+
+    /// N1 Windows regression: clearing `READONLY | HIDDEN | SYSTEM` when the
+    /// `ARCHIVE` bit is NOT set must normalize `0` to `FILE_ATTRIBUTE_NORMAL`
+    /// so `desktop.ini` cleanup and `discard_backup_handle` both succeed.
+    #[test]
+    fn desktop_ini_cleanup_and_backup_discard_clear_readonly_without_archive_bit() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe_path = std::env::current_exe().unwrap();
+        let icon = root_icon_resource(exe_path.to_str().unwrap()).unwrap();
+        let ini_content = build_desktop_ini(&icon).unwrap();
+        let ini_path = dir.path().join("desktop.ini");
+        std::fs::write(&ini_path, &ini_content).unwrap();
+        let h_ini = path_hstring(&ini_path).unwrap();
+        let ro_no_archive =
+            FILE_ATTRIBUTE_READONLY.0 | FILE_ATTRIBUTE_HIDDEN.0 | FILE_ATTRIBUTE_SYSTEM.0;
+        // SAFETY: h_ini is alive and points to our temp desktop.ini.
+        unsafe {
+            SetFileAttributesW(&h_ini, FILE_FLAGS_AND_ATTRIBUTES(ro_no_archive)).unwrap();
+        }
+        assert_eq!(
+            remove_our_desktop_ini(dir.path()).unwrap(),
+            DesktopIniRemoval::RemovedOurs
+        );
+        assert!(
+            !ini_path.exists(),
+            "desktop.ini without ARCHIVE bit must be deleted cleanly"
+        );
+
+        let bak_path = dir.path().join(".aeroftp_bak_ro.aerotmp");
+        std::fs::write(&bak_path, b"backup-bytes").unwrap();
+        let h_bak = path_hstring(&bak_path).unwrap();
+        // SAFETY: h_bak is alive and points to our temp backup file.
+        unsafe {
+            SetFileAttributesW(&h_bak, FILE_FLAGS_AND_ATTRIBUTES(FILE_ATTRIBUTE_READONLY.0))
+                .unwrap();
+        }
+        let raw = unsafe {
+            CreateFileW(
+                &h_bak,
+                FILE_READ_ATTRIBUTES.0 | FILE_WRITE_ATTRIBUTES.0 | DELETE.0 | SYNCHRONIZE.0,
+                FILE_SHARE_READ,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAG_OPEN_REPARSE_POINT,
+                None,
+            )
+            .unwrap()
+        };
+        discard_backup_handle(SafeHandle(raw), &bak_path);
+        assert!(
+            !bak_path.exists(),
+            "readonly backup without ARCHIVE bit must be deleted cleanly"
+        );
+    }
+
+    /// N3 Windows regression: holding the exclusive `FILE_SHARE_READ` staging
+    /// handle across `FileRenameInfo` promotion blocks any concurrent writer
+    /// (including a metadata-preserving edit) until installed-proof USN capture
+    /// completes.
+    #[test]
+    fn staged_promotion_blocks_concurrent_metadata_preserving_edit_until_verified() {
+        let dir = tempfile::tempdir().unwrap();
+        let staging = dir.path().join(".aeroftp_dl_lock.aerotmp");
+        let dest = dir.path().join("protected.bin");
+        std::fs::write(&staging, b"AAAA").unwrap();
+
+        let (handle, staged_proof) = open_and_prepare_staging_exclusive(&staging, None).unwrap();
+        rename_handle_no_replace(handle.0, &dest).unwrap();
+
+        // While `handle` is still open before verification, a concurrent writer
+        // attempting a same-size/same-mtime substitution MUST be blocked.
+        let write_attempt = std::fs::OpenOptions::new().write(true).open(&dest);
+        assert!(
+            write_attempt.is_err(),
+            "promoted file must reject concurrent writers before installed-proof capture"
+        );
+
+        let installed = verify_promoted_staging_handle(handle, &staged_proof).unwrap();
+        assert!(installed.has_authoritative_windows_proof());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"AAAA");
+    }
+
+    /// N4 Windows regression: promotion failure followed by clean rollback via
+    /// `FileRenameInfo` updates NTFS USN on both renames, yet `verify_restored_backup`
+    /// validates the protected backup handle and returns `RolledBackVerified`.
+    #[test]
+    fn windows_transactional_replace_clean_rollback_returns_rolled_back_verified() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("rollback.bin");
+        let staging = dir.path().join(".aeroftp_dl_rb.aerotmp");
+        std::fs::write(&dest, b"ORIGINAL-DATA").unwrap();
+        std::fs::write(&staging, b"NEW-REMOTE-DATA").unwrap();
+
+        let Some(expected) = capture_local_proof(&dest) else {
+            return;
+        };
+        if !expected.has_authoritative_windows_proof() {
+            // Runner volume without an active USN journal cannot test USN rollback.
+            return;
+        }
+
+        struct FailPromoteWrapper<'a> {
+            inner: WindowsTransactionalReplace<'a>,
+        }
+
+        impl TransactionalReplaceOps for FailPromoteWrapper<'_> {
+            type BackupToken = WindowsBackupToken;
+
+            fn prepare_staging(&mut self) -> Result<VerifiedLocalProof, String> {
+                self.inner.prepare_staging()
+            }
+            fn verify_and_backup_destination(
+                &mut self,
+                expected: &VerifiedLocalProof,
+            ) -> Result<Self::BackupToken, String> {
+                self.inner.verify_and_backup_destination(expected)
+            }
+            fn promote_staging_to_destination(&mut self) -> Result<(), String> {
+                Err("injected Windows promotion failure".to_string())
+            }
+            fn rollback_backup_to_destination(
+                &mut self,
+                backup: &mut Self::BackupToken,
+            ) -> Result<(), String> {
+                self.inner.rollback_backup_to_destination(backup)
+            }
+            fn verify_installed_destination(
+                &mut self,
+                staged_proof: &VerifiedLocalProof,
+            ) -> Result<VerifiedLocalProof, String> {
+                self.inner.verify_installed_destination(staged_proof)
+            }
+            fn destination_still_matches(&mut self, expected: &VerifiedLocalProof) -> bool {
+                self.inner.destination_still_matches(expected)
+            }
+            fn verify_restored_backup(
+                &mut self,
+                backup: &Self::BackupToken,
+                expected: &VerifiedLocalProof,
+            ) -> bool {
+                self.inner.verify_restored_backup(backup, expected)
+            }
+            fn backup_location(&self, backup: &Self::BackupToken) -> String {
+                self.inner.backup_location(backup)
+            }
+            fn discard_backup(&mut self, backup: Self::BackupToken) {
+                self.inner.discard_backup(backup);
+            }
+            fn preserve_backup(&mut self, backup: Self::BackupToken) {
+                self.inner.preserve_backup(backup);
+            }
+            fn cleanup_staging(&mut self) {
+                self.inner.cleanup_staging();
+            }
+        }
+
+        let mut ops = FailPromoteWrapper {
+            inner: WindowsTransactionalReplace {
+                staging_path: &staging,
+                dest_path: &dest,
+                remote_mtime: None,
+                staging_handle: None,
+            },
+        };
+        let err = run_transactional_replace(&mut ops, &expected).unwrap_err();
+        assert!(
+            matches!(err, TransactionalReplaceError::RolledBackVerified { .. }),
+            "clean NTFS rollback must return RolledBackVerified despite rename USN advance: {err:?}"
+        );
+        assert_eq!(std::fs::read(&dest).unwrap(), b"ORIGINAL-DATA");
+        assert!(!staging.exists());
     }
 }

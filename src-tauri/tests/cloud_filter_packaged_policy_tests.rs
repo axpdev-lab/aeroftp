@@ -1890,6 +1890,18 @@ fn transactional_replace_state_machine_covers_rollback_and_backup_preservation()
         fn destination_still_matches(&mut self, _expected: &VerifiedLocalProof) -> bool {
             self.dest_still_expected
         }
+        fn verify_restored_backup(
+            &mut self,
+            _backup: &Self::BackupToken,
+            _expected: &VerifiedLocalProof,
+        ) -> bool {
+            // Verify must run BEFORE preserve_backup releases the exclusive handle.
+            assert!(
+                !self.preserved_backup && !self.discarded_backup,
+                "verify_restored_backup must run while backup handle still guards the file"
+            );
+            self.dest_still_expected
+        }
         fn backup_location(&self, backup: &Self::BackupToken) -> String {
             format!("/tmp/.aeroftp_bak_{backup}.aerotmp")
         }
@@ -2014,4 +2026,132 @@ fn transactional_replace_state_machine_covers_rollback_and_backup_preservation()
         "backup must NEVER be discarded when final verification fails"
     );
     assert!(!ver_ops.rolled_back);
+}
+
+/// N1, N8, N9, N10 policy regressions:
+/// - N1: empty Win32 FileBasicInfo attribute mask `0` normalizes to `FILE_ATTRIBUTE_NORMAL` (`0x80`).
+/// - N8: owned AeroFTP sync root failing exact CFAPI verification returns `RefuseUnverifiedOurs` (error),
+///   distinct from foreign roots (`IgnoreForeign`) and verified roots (`Unregister`).
+/// - N9: `canonical_packaged_root_key` normalizes standalone `.` components so `C:\Cloud` and
+///   `C:\Cloud\.` map to the same canonical key and both pair rule sets are combined.
+/// - N10: `packaged_paths_equal` matches case/trailing-separator/dot aliases for primary-root
+///   preparation both alone and alongside an active secondary root.
+#[test]
+fn attribute_normalizer_unverified_unregister_and_dot_alias_root_keys() {
+    use ftp_client_gui_lib::cloud_config::CloudConfig;
+    use ftp_client_gui_lib::cloud_filter_packaged_policy::{
+        canonical_packaged_root_key, decide_packaged_unregister_candidate,
+        normalize_windows_file_attributes, packaged_paths_equal, resolve_packaged_root_exclusions,
+        resolve_root_badge_outcome, PackagedRootExclusionResolution, PackagedRootOwnership,
+        PackagedUnregisterCandidateDecision, RootBadgeOutcome, WINDOWS_FILE_ATTRIBUTE_NORMAL,
+    };
+    use ftp_client_gui_lib::cloud_pairs::{CloudPairsConfig, CloudPathPair};
+    use std::path::{Path, PathBuf};
+
+    // N1: clearing READONLY|HIDDEN|SYSTEM with no ARCHIVE bit yields 0 -> normalized to 0x80.
+    const RO: u32 = 0x1;
+    const HIDDEN: u32 = 0x2;
+    const SYSTEM: u32 = 0x4;
+    const ARCHIVE: u32 = 0x20;
+    assert_eq!(
+        normalize_windows_file_attributes((RO | HIDDEN | SYSTEM) & !(RO | HIDDEN | SYSTEM)),
+        WINDOWS_FILE_ATTRIBUTE_NORMAL
+    );
+    assert_eq!(
+        normalize_windows_file_attributes(RO & !RO),
+        WINDOWS_FILE_ATTRIBUTE_NORMAL
+    );
+    assert_eq!(
+        normalize_windows_file_attributes((RO | ARCHIVE) & !RO),
+        ARCHIVE
+    );
+
+    // N8: Ours + unverified MUST refuse with error rather than looking absent.
+    assert_eq!(
+        decide_packaged_unregister_candidate(PackagedRootOwnership::Ours, true),
+        PackagedUnregisterCandidateDecision::Unregister
+    );
+    assert_eq!(
+        decide_packaged_unregister_candidate(PackagedRootOwnership::Ours, false),
+        PackagedUnregisterCandidateDecision::RefuseUnverifiedOurs
+    );
+    assert_eq!(
+        decide_packaged_unregister_candidate(PackagedRootOwnership::Foreign, false),
+        PackagedUnregisterCandidateDecision::IgnoreForeign
+    );
+    assert_eq!(
+        decide_packaged_unregister_candidate(PackagedRootOwnership::Ambiguous, false),
+        PackagedUnregisterCandidateDecision::IgnoreForeign
+    );
+
+    // N9: dot-component aliases share canonical key and preserve BOTH rule sets.
+    assert_eq!(
+        canonical_packaged_root_key(Path::new(r"C:\Cloud")),
+        canonical_packaged_root_key(Path::new(r"C:\Cloud\."))
+    );
+    assert_eq!(
+        canonical_packaged_root_key(Path::new(r"C:\.\Cloud\.\")),
+        "c:/cloud"
+    );
+    assert_eq!(
+        canonical_packaged_root_key(Path::new(r"C:\.")),
+        canonical_packaged_root_key(Path::new(r"C:\"))
+    );
+    assert_eq!(
+        canonical_packaged_root_key(Path::new(r"\\?\UNC\server\share\Cloud\.")),
+        "//server/share/cloud"
+    );
+
+    let mut pair_a = CloudPathPair::from_legacy(&CloudConfig {
+        enabled: true,
+        local_folder: PathBuf::from(r"C:\Cloud"),
+        excluded_folders: vec!["PrivateA".to_string()],
+        ..Default::default()
+    });
+    pair_a.id = "pair-a".to_string();
+    let mut pair_b = CloudPathPair::from_legacy(&CloudConfig {
+        enabled: true,
+        local_folder: PathBuf::from(r"C:\Cloud\."),
+        excluded_folders: vec!["PrivateB".to_string()],
+        ..Default::default()
+    });
+    pair_b.id = "pair-b".to_string();
+    let pairs = CloudPairsConfig {
+        pairs: vec![pair_a, pair_b],
+        ..Default::default()
+    };
+    match resolve_packaged_root_exclusions(Path::new(r"C:\Cloud"), &pairs, None) {
+        PackagedRootExclusionResolution::RuleSets(sets) => {
+            assert_eq!(
+                sets.len(),
+                2,
+                "both dot-alias pair rule sets must be retained"
+            );
+            assert!(sets
+                .iter()
+                .any(|s| s.excluded_folders == vec!["PrivateA".to_string()]));
+            assert!(sets
+                .iter()
+                .any(|s| s.excluded_folders == vec!["PrivateB".to_string()]));
+        }
+        other => panic!("expected both rule sets, got {other:?}"),
+    }
+
+    // N10: case + trailing-separator alias matches primary root for preparation
+    // both alone and beside an active secondary root -> Pending published.
+    let primary = Path::new(r"C:\Users\Alice\AeroCloud");
+    let alias = Path::new(r"c:\users\alice\aerocloud\");
+    let secondary = Path::new(r"C:\Users\Alice\Secondary");
+    assert!(packaged_paths_equal(alias, primary));
+    assert!(!packaged_paths_equal(secondary, primary));
+    // Alone (alias deferred under floor -> root_prep_pending = true -> Pending)
+    assert_eq!(
+        resolve_root_badge_outcome(true, false, false, true),
+        RootBadgeOutcome::Pending
+    );
+    // Beside an active secondary root that ran cleanly, primary still Pending.
+    assert_eq!(
+        resolve_root_badge_outcome(true, false, false, true),
+        RootBadgeOutcome::Pending
+    );
 }

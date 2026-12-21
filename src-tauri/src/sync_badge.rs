@@ -88,26 +88,49 @@ pub enum PackagedBadgeCommitOutcome {
 #[derive(Debug, Default, Clone)]
 struct PackagedRootBadgeGateState {
     active_epoch: Option<u64>,
+    min_valid_epoch: u64,
     latest_published_seq: u64,
     last_applied_seq: u64,
 }
 
-static PACKAGED_BADGE_GATE: LazyLock<
-    std::sync::Mutex<HashMap<String, PackagedRootBadgeGateState>>,
-> = LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+#[derive(Debug, Default)]
+struct PackagedBadgeGateRegistry {
+    stop_epoch_barrier: u64,
+    roots: HashMap<String, PackagedRootBadgeGateState>,
+}
+
+static PACKAGED_BADGE_GATE: LazyLock<std::sync::Mutex<PackagedBadgeGateRegistry>> =
+    LazyLock::new(|| std::sync::Mutex::new(PackagedBadgeGateRegistry::default()));
+
+/// Current monotonic stop-epoch barrier (test helper so isolated unit tests
+/// choose epochs above any prior test's stop barrier).
+#[cfg(test)]
+pub(crate) fn current_packaged_stop_epoch_barrier() -> u64 {
+    PACKAGED_BADGE_GATE
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .stop_epoch_barrier
+}
 
 /// Register a newly published packaged badge event for `(canonical_root, epoch)`
 /// and return its monotonic sequence number (`0` if `epoch` is older than a
-/// newer active epoch already recorded for that root).
+/// newer active epoch or the monotonic stop-epoch barrier).
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
 pub(crate) fn record_packaged_badge_publication_seq(
     canonical_root: &str,
     epoch: Option<u64>,
 ) -> u64 {
-    let mut gates = PACKAGED_BADGE_GATE
+    let mut reg = PACKAGED_BADGE_GATE
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    let entry = gates.entry(canonical_root.to_string()).or_default();
+    let global_barrier = reg.stop_epoch_barrier;
+    if global_barrier > 0 && epoch.is_none_or(|ep| ep < global_barrier) {
+        return 0;
+    }
+    let entry = reg.roots.entry(canonical_root.to_string()).or_default();
+    if entry.min_valid_epoch > 0 && epoch.is_none_or(|ep| ep < entry.min_valid_epoch) {
+        return 0;
+    }
     match (entry.active_epoch, epoch) {
         (Some(cur), Some(new)) if new < cur => return 0,
         (cur, Some(new)) if cur != Some(new) => {
@@ -131,12 +154,24 @@ pub(crate) fn check_packaged_badge_gate(
     published_epoch: Option<u64>,
     active_connection_epoch: Option<u64>,
 ) -> crate::cloud_filter_packaged_policy::PackagedBadgeUpdateDecision {
-    let gates = PACKAGED_BADGE_GATE
+    let reg = PACKAGED_BADGE_GATE
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    let Some(entry) = gates.get(canonical_root) else {
+    if reg.stop_epoch_barrier > 0
+        && (published_epoch.is_none_or(|ep| ep < reg.stop_epoch_barrier)
+            || active_connection_epoch.is_none_or(|ep| ep < reg.stop_epoch_barrier))
+    {
+        return crate::cloud_filter_packaged_policy::PackagedBadgeUpdateDecision::StaleEpoch;
+    }
+    let Some(entry) = reg.roots.get(canonical_root) else {
         return crate::cloud_filter_packaged_policy::PackagedBadgeUpdateDecision::StaleEpoch;
     };
+    if entry.min_valid_epoch > 0
+        && (published_epoch.is_none_or(|ep| ep < entry.min_valid_epoch)
+            || active_connection_epoch.is_none_or(|ep| ep < entry.min_valid_epoch))
+    {
+        return crate::cloud_filter_packaged_policy::PackagedBadgeUpdateDecision::StaleEpoch;
+    }
     if entry.active_epoch != active_connection_epoch {
         return crate::cloud_filter_packaged_policy::PackagedBadgeUpdateDecision::StaleEpoch;
     }
@@ -157,10 +192,10 @@ pub(crate) fn mark_packaged_badge_applied(
     published_seq: u64,
     published_epoch: Option<u64>,
 ) {
-    let mut gates = PACKAGED_BADGE_GATE
+    let mut reg = PACKAGED_BADGE_GATE
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    if let Some(entry) = gates.get_mut(canonical_root) {
+    if let Some(entry) = reg.roots.get_mut(canonical_root) {
         if entry.active_epoch == published_epoch && published_seq > entry.last_applied_seq {
             entry.last_applied_seq = published_seq;
         }
@@ -168,8 +203,9 @@ pub(crate) fn mark_packaged_badge_applied(
 }
 
 /// Invalidate packaged badge publications and gate state belonging to stopped
-/// epochs (`epoch < stop_epoch` or untagged), so a restarted worker never
-/// replays stale pre-stop state.
+/// epochs (`epoch < stop_epoch` or untagged), retaining a monotonic stop-epoch
+/// barrier so a draining worker publishing an older epoch immediately after
+/// Stop (before disconnect or any new worker publication) is rejected.
 pub fn invalidate_packaged_badge_state_for_stop(stop_epoch: u64) {
     {
         let mut tracker = BADGE_TRACKER.write().unwrap_or_else(|p| p.into_inner());
@@ -177,10 +213,18 @@ pub fn invalidate_packaged_badge_state_for_stop(stop_epoch: u64) {
             .packaged_publications
             .retain(|_, pub_entry| pub_entry.epoch.is_some_and(|ep| ep >= stop_epoch));
     }
-    let mut gates = PACKAGED_BADGE_GATE
+    let mut reg = PACKAGED_BADGE_GATE
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    gates.retain(|_, entry| entry.active_epoch.is_some_and(|ep| ep >= stop_epoch));
+    reg.stop_epoch_barrier = reg.stop_epoch_barrier.max(stop_epoch);
+    for entry in reg.roots.values_mut() {
+        entry.min_valid_epoch = entry.min_valid_epoch.max(stop_epoch);
+        if entry.active_epoch.is_none_or(|ep| ep < stop_epoch) {
+            entry.active_epoch = None;
+            entry.latest_published_seq = 0;
+            entry.last_applied_seq = 0;
+        }
+    }
 }
 
 /// File sync state tracker with LRU eviction

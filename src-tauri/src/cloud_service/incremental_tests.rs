@@ -5388,3 +5388,168 @@ fn packaged_download_artifact_reservation_is_symmetric_and_leaves_unpackaged_int
         crate::sync::remove_sync_index(&local_pkg, &cfg_pkg.remote_folder);
     });
 }
+
+/// N6 regression: when an `Identical` file (via `record_verified_identical_files`)
+/// OR an `Identical` directory (via full-scan `SyncStatus::Identical` skip branch)
+/// lacks a matching local proof (e.g. edited between metadata collection and
+/// proof capture), the engine MUST omit certification AND set BOTH
+/// `has_pending_reconciliation = true` and `needs_retry_full_scan = true` on
+/// `PairCycleReport`.
+#[test]
+fn missing_or_mismatched_identical_proof_sets_pending_and_retry_flags() {
+    run_with_isolated_sync_index(|| async {
+        // Part A: identical file with stale/mismatched local proof.
+        let root = tempfile::tempdir().unwrap();
+        let config = pair(root.path());
+        let file_path = root.path().join("doc.txt");
+        std::fs::write(&file_path, b"v1").unwrap();
+        set_mtime(&file_path, SYNCED_AT);
+
+        let svc = CloudService::new();
+        svc.init(config.clone()).await;
+        // Record a proof whose size does NOT match the scanned FileInfo
+        // (simulating an edit between metadata scan and proof capture).
+        let stale_proof = crate::cloud_filter_packaged_policy::VerifiedLocalProof {
+            size: 999,
+            modified_nanos: Some(i128::from(SYNCED_AT) * 1_000_000_000),
+            volume_serial: Some(1),
+            file_index: Some(42),
+            usn: Some(10),
+        };
+        svc.record_local_proof("doc.txt", stale_proof);
+        let scanned_info = crate::sync::FileInfo {
+            name: "doc.txt".to_string(),
+            path: file_path.to_string_lossy().to_string(),
+            size: 2,
+            modified: DateTime::<Utc>::from_timestamp(SYNCED_AT, 0),
+            is_dir: false,
+            checksum: None,
+            checksum_alg: None,
+        };
+        svc.record_verified_identical_files(&[("doc.txt".to_string(), scanned_info.clone())]);
+
+        let report_mismatch = svc.build_full_cycle_report(
+            super::super::SyncOperationResult {
+                uploaded: 0,
+                downloaded: 0,
+                deleted: 0,
+                skipped: 0,
+                skipped_details: Vec::new(),
+                conflicts: 0,
+                errors: Vec::new(),
+                duration_secs: 0,
+                file_details: Vec::new(),
+            },
+            ProviderScanTraits::of(&MemRemote::new()),
+            "pair-mismatch".to_string(),
+        );
+        assert!(
+            report_mismatch.verified_entries.is_empty(),
+            "mismatched identical file must never enter verified_entries"
+        );
+        assert!(
+            report_mismatch.has_pending_reconciliation,
+            "mismatched identical-file proof must set has_pending_reconciliation"
+        );
+        assert!(
+            report_mismatch.needs_retry_full_scan,
+            "mismatched identical-file proof must set needs_retry_full_scan"
+        );
+
+        // Part B: identical file with completely MISSING proof (discarded by
+        // scan_local_folder because disk changed between metadata and proof).
+        svc.reset_cycle_verification_state();
+        svc.record_verified_identical_files(&[("doc.txt".to_string(), scanned_info)]);
+        let report_missing = svc.build_full_cycle_report(
+            super::super::SyncOperationResult {
+                uploaded: 0,
+                downloaded: 0,
+                deleted: 0,
+                skipped: 0,
+                skipped_details: Vec::new(),
+                conflicts: 0,
+                errors: Vec::new(),
+                duration_secs: 0,
+                file_details: Vec::new(),
+            },
+            ProviderScanTraits::of(&MemRemote::new()),
+            "pair-missing".to_string(),
+        );
+        assert!(report_missing.verified_entries.is_empty());
+        assert!(report_missing.has_pending_reconciliation);
+        assert!(report_missing.needs_retry_full_scan);
+
+        // Part C: full-sync identical directory branch with missing local proof
+        // (e.g. folder deleted/recreated between scan and proof check).
+        let dir_root = tempfile::tempdir().unwrap();
+        let dir_cfg = pair(dir_root.path());
+        std::fs::create_dir_all(dir_root.path().join("docs")).unwrap();
+        let mut remote = MemRemote::new();
+        remote.state().dirs.insert("/remote/docs".to_string());
+
+        let svc_dir = CloudService::new();
+        svc_dir.init(dir_cfg.clone()).await;
+        svc_dir.reset_cycle_verification_state();
+        let dir_comparison = crate::sync::FileComparison {
+            relative_path: "docs".to_string(),
+            local_relative_path: Some("docs".to_string()),
+            remote_relative_path: Some("docs".to_string()),
+            baseline_key: None,
+            is_dir: true,
+            status: crate::sync::SyncStatus::Identical,
+            local_info: Some(crate::sync::FileInfo {
+                name: "docs".to_string(),
+                path: dir_root.path().join("docs").to_string_lossy().to_string(),
+                size: 0,
+                modified: None,
+                is_dir: true,
+                checksum: None,
+                checksum_alg: None,
+            }),
+            remote_info: None,
+            name_match_blocked: false,
+            sync_reason: String::new(),
+            previously_synced: false,
+            recovery_fence_keys: Vec::new(),
+            recovery_fence_tokens: Vec::new(),
+        };
+        assert!(svc_dir.lookup_local_proof("docs").is_none());
+        svc_dir.record_verified_identical_comparison(&dir_comparison);
+        let report_dir_missing = svc_dir.build_full_cycle_report(
+            super::super::SyncOperationResult {
+                uploaded: 0,
+                downloaded: 0,
+                deleted: 0,
+                skipped: 0,
+                skipped_details: Vec::new(),
+                conflicts: 0,
+                errors: Vec::new(),
+                duration_secs: 0,
+                file_details: Vec::new(),
+            },
+            ProviderScanTraits::of(&remote),
+            "pair-dir-missing".to_string(),
+        );
+        assert!(
+            report_dir_missing.verified_entries.is_empty(),
+            "identical directory with missing proof must not enter verified_entries"
+        );
+        assert!(
+            report_dir_missing.has_pending_reconciliation,
+            "identical directory with missing proof must set has_pending_reconciliation"
+        );
+        assert!(
+            report_dir_missing.needs_retry_full_scan,
+            "identical directory with missing proof must set needs_retry_full_scan"
+        );
+        let res_ok = svc_dir
+            .perform_full_sync_with_provider(&mut remote)
+            .await
+            .unwrap();
+        assert!(res_ok.errors.is_empty(), "{:?}", res_ok.errors);
+        crate::sync::remove_sync_index(
+            &dir_cfg.local_folder.to_string_lossy(),
+            &dir_cfg.remote_folder,
+        );
+    });
+}
