@@ -238,11 +238,10 @@ impl Clone for AzureProvider {
 }
 
 /// A folder copy that failed at `name` after `copied` of its `total`
-/// objects (folder markers included). The first write answered with a
-/// refusal wrote nothing, and the refusal stands as it is (a service that
-/// cannot copy still lets the copy go on another way). Any other failure
-/// left the destination changed, or may have: a partial copy, never retried
-/// another way, whose message never asks to remove the destination
+/// objects (folder markers included). A first write (always a marker) that
+/// was refused for certain wrote nothing, and the refusal stands as it is.
+/// Any other failure left the destination changed, or may have: a partial
+/// copy, never retried another way, whose message never asks to remove the destination
 /// wholesale, which can hold objects another writer put there.
 fn partial_blob_copy(
     copied: usize,
@@ -260,6 +259,42 @@ fn partial_blob_copy(
     ProviderError::PartialCopy(format!(
         "Copied {copied} of {total} objects of {source} to {target} (folder markers included), then {name} failed: {error}. {source} is unchanged; {target} holds the objects copied so far and possibly objects written there by others, so check it before removing anything or copying again"
     ))
+}
+
+/// The error of a failed write of a folder copy, sent with `If-None-Match:
+/// *`. Only the codes of that condition say that someone else wrote `path`:
+/// 409 and 412 also answer an archived source, a lease or a pending copy.
+/// A status that does not prove the write was refused is a partial copy.
+fn conditional_write_error(
+    what: &str,
+    path: &str,
+    status: u16,
+    code: Option<&str>,
+    body: &str,
+) -> ProviderError {
+    if let Some("BlobAlreadyExists" | "ConditionNotMet" | "TargetConditionNotMet") = code {
+        return ProviderError::AlreadyExists(format!(
+            "{path} appeared at the destination while copying, written by someone else, and was left untouched"
+        ));
+    }
+    let message = format!(
+        "{what} failed ({status} {}): {}",
+        code.unwrap_or("without an error code"),
+        sanitize_api_error(body)
+    );
+    if super::server_copy_progress::write_was_refused(status) {
+        ProviderError::ServerError(message)
+    } else {
+        ProviderError::PartialCopy(message)
+    }
+}
+
+/// The `x-ms-error-code` of a failed answer.
+fn error_code_of(resp: &reqwest::Response) -> Option<String> {
+    resp.headers()
+        .get("x-ms-error-code")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string)
 }
 
 /// The `x-ms-copy-id` a Copy Blob answer or a blob HEAD names.
@@ -1378,8 +1413,6 @@ impl AzureProvider {
         Ok(())
     }
 
-    /// One Copy Blob from `from` to `to`, awaited when the service leaves
-    /// it pending.
     /// The zero-byte marker blob `path/` that keeps a folder. With
     /// `only_if_absent` it is written only where nothing is (`If-None-Match:
     /// *`): a marker another writer put there meanwhile is left untouched
@@ -1413,10 +1446,16 @@ impl AzureProvider {
             .await?;
 
         let status = resp.status();
-        if only_if_absent && (status.as_u16() == 409 || status.as_u16() == 412) {
-            return Err(ProviderError::AlreadyExists(format!(
-                "{path}/ appeared at the destination while copying, written by someone else, and was left untouched"
-            )));
+        if only_if_absent && !status.is_success() {
+            let code = error_code_of(&resp);
+            let body = resp.text().await.unwrap_or_default();
+            return Err(conditional_write_error(
+                "Writing the folder marker",
+                &format!("{path}/"),
+                status.as_u16(),
+                code.as_deref(),
+                &body,
+            ));
         }
         if status.is_success() || status.as_u16() == 409 {
             // 409 Conflict = already exists
@@ -1429,7 +1468,8 @@ impl AzureProvider {
         }
     }
 
-    /// Copy Blob `from` onto `to`. With `only_if_absent` the request carries
+    /// Copy Blob `from` onto `to`, awaited when the service leaves it
+    /// pending. With `only_if_absent` the request carries
     /// `If-None-Match: *`, so a blob another writer put at `to` meanwhile is
     /// never overwritten ([`ProviderError::AlreadyExists`]). Once the service
     /// accepted the copy, a failure to confirm it is a partial copy: the
@@ -1468,10 +1508,16 @@ impl AzureProvider {
             .await?;
 
         let status = resp.status();
-        if only_if_absent && (status.as_u16() == 409 || status.as_u16() == 412) {
-            return Err(ProviderError::AlreadyExists(format!(
-                "{to} appeared at the destination while copying, written by someone else, and was left untouched"
-            )));
+        if only_if_absent && !status.is_success() {
+            let code = error_code_of(&resp);
+            let body = resp.text().await.unwrap_or_default();
+            return Err(conditional_write_error(
+                "Copy Blob",
+                to,
+                status.as_u16(),
+                code.as_deref(),
+                &body,
+            ));
         }
         if status.is_success() || status.as_u16() == 202 {
             // 202 with `x-ms-copy-status: pending`: the copy is still running
@@ -3670,7 +3716,12 @@ mod tests {
                             let occupied = existing.contains(&path.as_str());
                             seen.lock().unwrap().push((path, source));
                             if only_if_absent && occupied {
-                                reply(412, String::new())
+                                let mut refused = reply(409, String::new());
+                                refused.headers_mut().insert(
+                                    "x-ms-error-code",
+                                    HeaderValue::from_static("BlobAlreadyExists"),
+                                );
+                                refused
                             } else if fails {
                                 reply(500, String::new())
                             } else {
@@ -3935,6 +3986,61 @@ mod tests {
             3,
             "marker, a.txt, refused b.txt"
         );
+    }
+
+    /// Review of #1752: a 409 or 412 is another writer's object only under
+    /// the condition's own codes; an archived source or a lease keeps its
+    /// cause, and a 5xx may have been applied, so it is a partial copy even
+    /// as the first write.
+    #[tokio::test]
+    async fn a_refused_conditional_write_names_its_real_cause() {
+        for (status, code, expected) in [
+            (409, "BlobAlreadyExists", "exists"),
+            (412, "ConditionNotMet", "exists"),
+            (412, "TargetConditionNotMet", "exists"),
+            (409, "BlobArchived", "refused"),
+            (412, "LeaseIdMissing", "refused"),
+            (501, "NotImplemented", "refused"),
+            (503, "ServerBusy", "partial"),
+        ] {
+            let app = axum::Router::new().fallback(axum::routing::any(move || async move {
+                axum::response::Response::builder()
+                    .status(status)
+                    .header("x-ms-error-code", code)
+                    .body(axum::body::Body::empty())
+                    .unwrap()
+            }));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move { axum::serve(listener, app).await.ok() });
+            let mut config = test_config();
+            config.endpoint = Some(format!("http://{addr}"));
+            let mut provider = AzureProvider::new(config);
+            provider.connected = true;
+            for error in [
+                provider.put_marker("/e", true).await.unwrap_err(),
+                provider
+                    .copy_blob("/d/a.txt", "/e/a.txt", true)
+                    .await
+                    .unwrap_err(),
+            ] {
+                let error = partial_blob_copy(0, 2, "d", "e", "d/a.txt", error);
+                let text = error.to_string();
+                let kind = match error {
+                    ProviderError::AlreadyExists(_) => "exists",
+                    ProviderError::ServerError(_) => "refused",
+                    ProviderError::PartialCopy(_) => "partial",
+                    _ => "other",
+                };
+                assert_eq!(kind, expected, "{status} {code}: {text}");
+                assert_eq!(
+                    text.contains("written by someone else"),
+                    expected == "exists",
+                    "{text}"
+                );
+                assert!(expected == "exists" || text.contains(code), "{text}");
+            }
+        }
     }
 
     /// CodeRabbit on #1752: a Stop after a marker is written reports that

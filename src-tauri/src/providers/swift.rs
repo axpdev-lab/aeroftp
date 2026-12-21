@@ -207,6 +207,11 @@ pub struct SwiftProvider {
     connected: bool,
 }
 
+/// The error of a server-side copy answered with a failure `status`.
+fn copy_status_error(status: StatusCode) -> ProviderError {
+    ProviderError::ServerError(format!("Server copy failed: HTTP {status}"))
+}
+
 impl SwiftProvider {
     /// Build the provider and its HTTP client, with the limits of [`crate::providers::http_limits`].
     /// Nothing is sent until the first request.
@@ -961,20 +966,12 @@ impl SwiftProvider {
         Ok(())
     }
 
-    /// Whether a folder is at `name`: Swift has no folders, only objects
-    /// named under `name/`. The directory marker `mkdir` writes (`name/`) is
-    /// looked at first, with a HEAD: an object reads back right after its
-    /// PUT, while the container listing is eventually consistent, and a
-    /// folder made a moment earlier was not in it yet (live on Blomp,
-    /// 2026-09-27: a rename took the name of a folder just created). Then
-    /// one listing of the prefix answers for a folder without a marker.
     /// One server-side copy: a PUT on `to` with `X-Copy-From` naming `from`.
     /// It replaces whatever `to` holds, and never carries `If-None-Match: *`:
     /// Swift evaluates a copy's conditional headers on the source, so every
     /// copy would answer 304 (see `copy_then_delete`).
-    /// A refusal the server answered (any other status) wrote nothing and is
-    /// a [`ProviderError::ServerError`] naming the status.
-    async fn copy_object(&mut self, from: &str, to: &str) -> Result<(), ProviderError> {
+    /// Answers the status, whatever it is: see [`copy_status_error`].
+    async fn copy_object(&mut self, from: &str, to: &str) -> Result<StatusCode, ProviderError> {
         let dest_url = self.object_url(to)?;
         let headers = vec![
             ("X-Copy-From".to_string(), self.object_reference(from)),
@@ -983,14 +980,7 @@ impl SwiftProvider {
         let resp = self
             .swift_request(Method::PUT, &dest_url, Some(vec![]), &headers)
             .await?;
-        if resp.status() == StatusCode::CREATED || resp.status().is_success() {
-            Ok(())
-        } else {
-            Err(ProviderError::ServerError(format!(
-                "Server copy failed: HTTP {}",
-                resp.status()
-            )))
-        }
+        Ok(resp.status())
     }
 
     /// `text` with this session's token and storage URL withheld. A remote
@@ -1192,8 +1182,15 @@ impl SwiftProvider {
             // is looked at right before its own copy, so an object another
             // writer put there during the walk is left untouched. Only a
             // write landing between this look and the PUT is not seen.
-            let (sent, outcome) = match self.object_exists(&target).await {
-                Ok(false) => (true, self.copy_object(name, &target).await),
+            let (may_be_written, outcome) = match self.object_exists(&target).await {
+                Ok(false) => match self.copy_object(name, &target).await {
+                    Ok(status) if status.is_success() => (true, Ok(())),
+                    Ok(status) => (
+                        !super::server_copy_progress::write_was_refused(status.as_u16()),
+                        Err(copy_status_error(status)),
+                    ),
+                    Err(error) => (true, Err(error)),
+                },
                 Ok(true) => (
                     false,
                     Err(ProviderError::AlreadyExists(format!(
@@ -1204,11 +1201,12 @@ impl SwiftProvider {
             };
             if let Err(error) = outcome {
                 // Nothing was written when the first object was never sent,
-                // or was answered with a refusal: the error stands as it is,
-                // so a server that cannot copy (HTTP 501) still lets the copy
-                // go on another way. Any other failure leaves the destination
-                // changed, or may have: never retried another way.
-                if copied == 0 && (!sent || matches!(error, ProviderError::ServerError(_))) {
+                // or was refused for certain: the error stands as it is, so a
+                // server that cannot copy (HTTP 501) still lets the copy go
+                // on another way. Any other failure (a 503, a lost answer)
+                // leaves the destination changed, or may have: never retried
+                // another way.
+                if copied == 0 && !may_be_written {
                     return Err(self.withhold_session_in(error));
                 }
                 return Err(ProviderError::PartialCopy(self.withhold_session(&format!(
@@ -1220,6 +1218,13 @@ impl SwiftProvider {
         Ok(())
     }
 
+    /// Whether a folder is at `name`: Swift has no folders, only objects
+    /// named under `name/`. The directory marker `mkdir` writes (`name/`) is
+    /// looked at first, with a HEAD: an object reads back right after its
+    /// PUT, while the container listing is eventually consistent, and a
+    /// folder made a moment earlier was not in it yet (live on Blomp,
+    /// 2026-09-27: a rename took the name of a folder just created). Then
+    /// one listing of the prefix answers for a folder without a marker.
     async fn is_a_folder(&mut self, name: &str) -> Result<bool, ProviderError> {
         let marker = self.object_url(&format!("{name}/"))?;
         let head = self.swift_request(Method::HEAD, &marker, None, &[]).await?;
@@ -2318,7 +2323,10 @@ impl StorageProvider for SwiftProvider {
         if observer.should_stop() {
             return Err(ProviderError::Cancelled);
         }
-        self.copy_object(&from_clean, &to_clean).await?;
+        let status = self.copy_object(&from_clean, &to_clean).await?;
+        if !status.is_success() {
+            return Err(copy_status_error(status));
+        }
         observer.object_done(&from_clean, None);
         Ok(())
     }
@@ -2511,7 +2519,14 @@ mod tests {
                     let from_absent = copy_from
                         .as_deref()
                         .is_some_and(|source| absent.contains(&source));
-                    // A source named NOCOPY is one this server cannot copy.
+                    // A source named NOCOPY is one this server cannot copy;
+                    // BUSY answers 503, DROP closes without an answer.
+                    let unavailable = copy_from
+                        .as_deref()
+                        .is_some_and(|source| source.contains("BUSY"));
+                    let drops = copy_from
+                        .as_deref()
+                        .is_some_and(|source| source.contains("DROP"));
                     let cannot_copy = copy_from
                         .as_deref()
                         .is_some_and(|source| source.contains("NOCOPY"));
@@ -2527,11 +2542,15 @@ mod tests {
                     seen.lock()
                         .unwrap()
                         .push((method.clone(), path.clone(), copy_from, body));
+                    if drops {
+                        panic!("the server took the copy and dropped its answer");
+                    }
                     let status = match method.as_str() {
                         "HEAD" if existing.contains(&path.as_str()) => 200,
                         "HEAD" => 404,
                         "PUT" if from_absent => 404,
                         "PUT" if cannot_copy => 501,
+                        "PUT" if unavailable => 503,
                         "PUT" if conditional_copy => 304,
                         "PUT" => 201,
                         "DELETE" => 204,
@@ -2951,6 +2970,23 @@ mod tests {
         assert!(!crate::copy_fallback::should_attempt_copy_fallback(&error));
     }
 
+    /// CodeRabbit on #1752: a first object answered with a 503, or not
+    /// answered at all, may have been written: `copied == 0` alone does not
+    /// open the fallback, and the message says to check the destination.
+    #[tokio::test]
+    async fn a_first_object_that_may_be_written_is_a_partial_copy() {
+        for name in ["d/BUSY.txt", "d/DROP.txt"] {
+            let listing = serde_json::json!([{ "name": name, "bytes": 1 }]);
+            let (mut p, _) = provider_on_storage(&["/v1/AUTH_a/my%20box/d/"], listing).await;
+            let error = p.server_side_copy("/d", "/e").await.unwrap_err();
+            assert!(
+                matches!(error, ProviderError::PartialCopy(ref m) if m.contains("Copied 0 of 1")),
+                "{name}: {error:?}"
+            );
+            assert!(!crate::copy_fallback::should_attempt_copy_fallback(&error));
+        }
+    }
+
     /// CodeRabbit on #1752: the emptiness check does not reserve the
     /// destination, so each target is looked at right before its copy: an
     /// object another writer put there meanwhile is left untouched, and the
@@ -2973,7 +3009,7 @@ mod tests {
         };
         assert!(message.contains("Copied 1 of 2"), "{message}");
         assert!(message.contains("left untouched"), "{message}");
-        assert!(!message.contains("remove /e"), "{message}");
+        assert!(!message.contains("remove e"), "{message}");
         let puts: Vec<String> = log
             .lock()
             .unwrap()

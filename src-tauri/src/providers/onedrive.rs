@@ -2765,6 +2765,10 @@ impl StorageProvider for OneDriveProvider {
 
         let url = format!("{}/copy", self.api_item(&from_id));
 
+        // Read first: it can refresh the token over the network, and a Stop
+        // pressed meanwhile must be seen below.
+        let auth = self.auth_header().await?;
+
         // A Stop raised while the copy waited (a job slot, the provider lock,
         // the lookups above) ends it before Graph is asked: nothing starts.
         if observer.should_stop() {
@@ -2774,7 +2778,7 @@ impl StorageProvider for OneDriveProvider {
         let response = self
             .client
             .post(&url)
-            .header(AUTHORIZATION, self.auth_header().await?)
+            .header(AUTHORIZATION, auth)
             .header(CONTENT_TYPE, "application/json")
             .body(body.to_string())
             .send()
@@ -3694,7 +3698,13 @@ async fn wait_for_copy_monitor(
                         .get(reqwest::header::LOCATION)
                         .and_then(|v| v.to_str().ok())
                         .map(str::to_string);
-                    let body = response.json::<serde_json::Value>().await.ok();
+                    // One that names the item is complete as it stands: its
+                    // body is not waited for.
+                    let body = if redirects_to_an_item(location.as_deref()) {
+                        None
+                    } else {
+                        response.json::<serde_json::Value>().await.ok()
+                    };
                     MonitorRead::Redirect(location, body)
                 }
                 Ok(response) if response.status().is_success() => {
@@ -4054,6 +4064,22 @@ mod tests {
                                         >(),
                                     ))
                                     .unwrap(),
+                                // The redirect to the item, then the same.
+                                ITEM_THEN_STALL => axum::response::Response::builder()
+                                    .status(303)
+                                    .header("Location", "/v1.0/me/drive/items/NEW")
+                                    .body(axum::body::Body::from_stream(
+                                        futures_util::stream::pending::<
+                                            Result<bytes::Bytes, std::io::Error>,
+                                        >(),
+                                    ))
+                                    .unwrap(),
+                                // A redirect with a body and no `Location`.
+                                NO_LOCATION => axum::response::Response::builder()
+                                    .status(303)
+                                    .header("Content-Type", "application/json")
+                                    .body(axum::body::Body::from(body))
+                                    .unwrap(),
                                 _ => {
                                     let status = axum::http::StatusCode::from_u16(status).unwrap();
                                     if status.is_redirection() && body.starts_with('{') {
@@ -4098,6 +4124,10 @@ mod tests {
     /// or sends headers and then stalls on its body.
     const STALL_HEADERS: u16 = 599;
     const STALL_BODY: u16 = 598;
+    /// A 303 to the new item whose body never ends, and a 303 without a
+    /// `Location`.
+    const ITEM_THEN_STALL: u16 = 597;
+    const NO_LOCATION: u16 = 596;
 
     /// CodeRabbit on #1752: a monitor read that stalls, on its headers or on
     /// its body, ends at its own bound and counts as unreadable; the wait
@@ -4173,13 +4203,44 @@ mod tests {
     }
 
     /// CodeRabbit on #1752: Graph can end a finished copy with a 303 whose
-    /// body says `completed`, wherever its `Location` points.
+    /// body says `completed`, wherever its `Location` points, or without one.
     #[tokio::test]
     async fn a_redirect_whose_body_says_completed_completes_the_copy() {
-        let (mut p, reads, _) = copy_double(vec![(303, r#"{"status":"completed"}"#)]).await;
+        for status in [303, NO_LOCATION] {
+            let (mut p, reads, _) = copy_double(vec![(status, r#"{"status":"completed"}"#)]).await;
+            p.server_side_copy("/a.txt", "/b.txt")
+                .await
+                .expect("a 303 whose body says completed");
+            assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 1);
+        }
+    }
+
+    /// CodeRabbit on #1752: a 303 whose body holds another status is not a
+    /// finished copy: a failed job fails with its reason.
+    #[tokio::test]
+    async fn a_redirect_whose_body_says_failed_fails_the_copy() {
+        for status in [303, NO_LOCATION] {
+            let (mut p, _, _) = copy_double(vec![(
+                status,
+                r#"{"status":"failed","error":{"message":"quota reached"}}"#,
+            )])
+            .await;
+            let outcome = p.server_side_copy("/a.txt", "/b.txt").await;
+            assert!(
+                matches!(outcome, Err(ProviderError::PartialCopy(ref m)) if m.contains("quota reached")),
+                "{outcome:?}"
+            );
+        }
+    }
+
+    /// Review of #1752: the redirect to the new item ends the wait at once,
+    /// without waiting for a body that never ends.
+    #[tokio::test]
+    async fn a_redirect_to_the_item_does_not_wait_for_its_body() {
+        let (mut p, reads, _) = copy_double(vec![(ITEM_THEN_STALL, "")]).await;
         p.server_side_copy("/a.txt", "/b.txt")
             .await
-            .expect("a 303 whose body says completed");
+            .expect("a 303 to the copied item");
         assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 

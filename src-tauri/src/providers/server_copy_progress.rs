@@ -47,6 +47,17 @@ pub trait ServerCopyObserver: Send + Sync {
     fn object_relayed(&self) {}
 }
 
+/// Whether an HTTP `status` that answered a write proves nothing was written.
+/// A 5xx can come after the write was applied (a proxy that timed out on it),
+/// and so can a 408; only 501 and 505 say the server cannot do the request.
+pub fn write_was_refused(status: u16) -> bool {
+    match status {
+        501 | 505 => true,
+        408 | 500..=599 => false,
+        _ => true,
+    }
+}
+
 /// The observer of a copy nobody watches: the CLI, MCP, the WebDAV bridge and
 /// the tests that do not look at progress.
 pub struct NoopServerCopyObserver;
@@ -97,6 +108,16 @@ pub fn stopped_copy_message(copied: u64, total: u64, from: &str, to: &str) -> St
 mod tests {
     use super::*;
     use crate::providers::ProviderError;
+
+    #[test]
+    fn only_a_definite_refusal_proves_nothing_was_written() {
+        for status in [304, 400, 403, 404, 409, 412, 429, 501, 505] {
+            assert!(write_was_refused(status), "{status}");
+        }
+        for status in [408, 500, 502, 503, 504, 507] {
+            assert!(!write_was_refused(status), "{status}");
+        }
+    }
 
     #[test]
     fn the_noop_observer_never_stops_a_copy() {

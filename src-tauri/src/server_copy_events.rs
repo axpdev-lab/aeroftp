@@ -161,6 +161,9 @@ impl ServerCopyEvents {
                         "Copied through this computer: the server did not copy it itself"
                             .to_string()
                     }
+                    CopyDecision::ServerSide if total > 0 && relayed > 0 && relayed >= copied => format!(
+                        "Copied {copied} of {total} objects through this computer: the server would not copy them itself"
+                    ),
                     CopyDecision::ServerSide if total > 0 && relayed > 0 => format!(
                         "Copied {copied} of {total} objects: {relayed} through this computer, because the server would not copy them itself, the others server-side"
                     ),
@@ -406,6 +409,18 @@ mod tests {
         let message = last.message.unwrap();
         assert!(message.contains("1 through this computer"), "{message}");
         assert!(message.contains("Copied 3 of 3 objects"), "{message}");
+        // When every object did, none is called server-side.
+        let (sink, events) = events_for(true);
+        events.planned(1, None);
+        events.object_relayed();
+        events.object_done("a", None);
+        events
+            .finished(Ok(CopyDecision::ServerSide))
+            .expect("a finished copy");
+        let last = sink.events.lock().unwrap().last().cloned().unwrap();
+        let message = last.message.unwrap();
+        assert!(message.contains("through this computer"), "{message}");
+        assert!(!message.contains("server-side"), "{message}");
     }
 
     /// CodeRabbit on #1752: a stop that ended only the wait for a job the

@@ -135,14 +135,16 @@ fn partial_folder_copy_message(
         format!(
             "copy of the folder {from} ({total} objects) to {to} failed on {failed_key} before \
              any copy was confirmed; {from} is unchanged, and {failed_key} may still have been \
-             written under {to}, in which case a retry is refused until it is removed: {cause}"
+             written under {to}, in which case a retry is refused; check {to} before removing \
+             anything or copying again: {cause}"
         )
     } else {
         format!(
             "copy of the folder {from} to {to} confirmed {copied} of {total} objects before \
              {failed_key} failed; {from} is unchanged, the {copied} confirmed copies stay under \
-             {to}, {failed_key} may also have been written there, and a retry is refused until \
-             {to} is removed: {cause}"
+             {to}, possibly beside objects others wrote there, {failed_key} may also have been \
+             written, and a retry is refused while {to} holds anything; check it before \
+             removing anything: {cause}"
         )
     }
 }
