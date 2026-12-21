@@ -438,6 +438,8 @@ jobs:
       # Run the policy fixtures natively once, on the arm64 macOS leg, with
       # the native local copy (fcopyfile: extended attributes, Stop) and the
       # logged command error, captured in an isolated child process (U4).
+      # Also the macOS-only access tests of the cross-device move (#1666),
+      # which no other job runs on macOS.
       - name: MCP and archive path policy regressions (macOS)
         if: matrix.target == 'macos' && matrix.arch == 'aarch64'
         working-directory: src-tauri
@@ -446,6 +448,9 @@ jobs:
           cargo test --locked --lib requested102
           cargo test --locked --lib native_local_copy
           cargo test --locked --lib the_logged_tracing_event_of_a_command_error_holds_no_server_text
+          cargo test --locked --lib a_holding_folder_inherits_no_access
+          cargo test --locked --lib a_moved_folder_takes_the_access_its_destination_hands_down
+          cargo test --locked --lib a_moved_file_keeps_the_access_of_the_bytes_it_holds
         env:
           CARGO_BUILD_JOBS: "1"
           CARGO_INCREMENTAL: "0"
