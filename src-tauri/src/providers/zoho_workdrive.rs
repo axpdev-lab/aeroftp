@@ -3995,21 +3995,21 @@ impl StorageProvider for ZohoWorkdriveProvider {
             .account_id
             .as_deref()
             .filter(|account_id| !account_id.trim().is_empty())?;
-        let team_id = self
+        if !self.connected {
+            return None;
+        }
+        if let Some(team_id) = self
             .team_id
             .as_deref()
-            .filter(|team_id| !team_id.trim().is_empty())?;
-        self.connected
-            .then(|| serde_json::json!(["zohoworkdrive", account_id, team_id]).to_string())
+            .filter(|team_id| !team_id.trim().is_empty())
+        {
+            Some(serde_json::json!(["zohoworkdrive", account_id, team_id]).to_string())
+        } else {
+            Some(serde_json::json!(["zohoworkdrive", "personal", account_id]).to_string())
+        }
     }
 
     async fn connect(&mut self) -> Result<(), ProviderError> {
-        if !self.is_authenticated() {
-            return Err(ProviderError::AuthenticationFailed(
-                "Not authenticated. Complete OAuth2 flow first.".to_string(),
-            ));
-        }
-
         // A connect that fails half way keeps nothing of an earlier one: a
         // root or team kept from before is not this connection's. The team
         // folders trashed since (the live listing no longer names them, only
@@ -4019,6 +4019,11 @@ impl StorageProvider for ZohoWorkdriveProvider {
         // known before also keep a discovery that both listings refuse
         // unread: the refusals do not make them an empty team.
         self.retire_connection();
+        if !self.is_authenticated() {
+            return Err(ProviderError::AuthenticationFailed(
+                "Not authenticated. Complete OAuth2 flow first.".to_string(),
+            ));
+        }
         // Discover team and privatespace
         if let Err(e) = self.discover_team().await {
             self.forget_connection();
@@ -9432,6 +9437,19 @@ mod tests {
             Some(stable.as_str())
         );
 
+        p.team_id = None;
+        let personal = serde_json::json!(["zohoworkdrive", "personal", "user-a"]).to_string();
+        assert_eq!(
+            p.sync_namespace_identity().as_deref(),
+            Some(personal.as_str())
+        );
+        assert_eq!(p.resume_account().as_deref(), Some(personal.as_str()));
+        p.account_id = Some("user-b".into());
+        assert_ne!(
+            p.sync_namespace_identity().as_deref(),
+            Some(personal.as_str())
+        );
+
         p.account_id = None;
         assert!(p.sync_namespace_identity().is_none());
         assert_eq!(p.resume_account().as_deref(), Some("renamed@example.test"));
@@ -9440,6 +9458,79 @@ mod tests {
         assert!(p.team_id.is_none());
         assert!(p.account_email.is_none());
         assert!(p.sync_namespace_identity().is_none());
+    }
+
+    #[tokio::test]
+    async fn zoho_personal_identity_uses_account_id_without_team() {
+        let mut identities = Vec::new();
+        for account_id in ["user-a", "user-b"] {
+            let account = account_id.to_string();
+            let (mut p, _requests, server) = listing_fixture(move |id, _query, nth| {
+                if id == "me" {
+                    return (
+                        200,
+                        vec![],
+                        serde_json::json!({
+                            "data": {
+                                "id": account.clone(),
+                                "attributes": {"email_id": "shared@example.test"}
+                            }
+                        })
+                        .to_string(),
+                    );
+                }
+                if id.is_empty() || (id == account.as_str() && nth == 0) {
+                    return (200, vec![], r#"{"data":[]}"#.to_string());
+                }
+                if id == account.as_str() && nth == 1 {
+                    return (
+                        200,
+                        vec![],
+                        r#"{"data":{"id":"PERSONAL_ROOT","attributes":{}}}"#.to_string(),
+                    );
+                }
+                (500, vec![], format!("unexpected {id} request {nth}"))
+            })
+            .await;
+            p.connect().await.unwrap();
+            server.abort();
+
+            let stable = serde_json::json!(["zohoworkdrive", "personal", account_id]).to_string();
+            assert_eq!(
+                p.sync_namespace_identity().as_deref(),
+                Some(stable.as_str())
+            );
+            assert_eq!(p.endpoint_identity().account, stable);
+            assert!(p.team_id.is_none());
+            p.account_email = Some("renamed@example.test".into());
+            assert_eq!(
+                p.sync_namespace_identity().as_deref(),
+                Some(stable.as_str())
+            );
+            identities.push(stable);
+        }
+        assert_ne!(identities[0], identities[1]);
+    }
+
+    #[tokio::test]
+    async fn zoho_unauthenticated_reconnect_clears_identity() {
+        let mut p = ZohoWorkdriveProvider::new(config("com"))
+            .with_profile_id("missing-zoho-stable-identity");
+        p.connected = true;
+        p.account_id = Some("user-a".into());
+        p.team_id = Some("team-a".into());
+        p.account_email = Some("shared@example.test".into());
+        p.team_user_id = Some("team-user".into());
+        assert!(!p.is_authenticated());
+
+        assert!(p.connect().await.is_err());
+        assert!(!p.is_connected());
+        assert!(p.account_id.is_none());
+        assert!(p.team_id.is_none());
+        assert!(p.team_user_id.is_none());
+        assert!(p.account_email.is_none());
+        assert!(p.sync_namespace_identity().is_none());
+        assert!(p.resume_account().is_none());
     }
 
     /// A team folder trashed since connect is scanned by the trash listing
