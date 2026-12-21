@@ -20,7 +20,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
-use crate::providers::server_copy_progress::stopped_copy_message;
+use crate::providers::server_copy_progress::{stopped_copy_message, stopped_waiting_message};
 use crate::providers::{ProviderError, ServerCopyObserver};
 use crate::transfer_dag_single_file::CopyDecision;
 use crate::transfer_event_sink::TransferEventSink;
@@ -79,6 +79,8 @@ pub struct ServerCopyEvents {
     stop: Arc<AtomicBool>,
     total: AtomicU64,
     copied: AtomicU64,
+    /// The provider stopped waiting for a job the server still runs.
+    job_continues: std::sync::atomic::AtomicBool,
 }
 
 impl ServerCopyEvents {
@@ -100,6 +102,7 @@ impl ServerCopyEvents {
             stop,
             total: AtomicU64::new(0),
             copied: AtomicU64::new(0),
+            job_continues: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -164,7 +167,11 @@ impl ServerCopyEvents {
                 Ok(())
             }
             Err(ProviderError::Cancelled) => {
-                let message = stopped_copy_message(copied, total, &self.from, &self.to);
+                let message = if self.job_continues.load(Ordering::SeqCst) {
+                    stopped_waiting_message(&self.from, &self.to)
+                } else {
+                    stopped_copy_message(copied, total, &self.from, &self.to)
+                };
                 self.sink.emit_transfer_event(self.event(
                     "cancelled",
                     Some(message.clone()),
@@ -207,6 +214,10 @@ impl ServerCopyObserver for ServerCopyEvents {
         self.total.store(0, Ordering::SeqCst);
         self.copied.store(0, Ordering::SeqCst);
         self.emit_progress();
+    }
+
+    fn server_job_continues(&self) {
+        self.job_continues.store(true, Ordering::SeqCst);
     }
 }
 
@@ -362,6 +373,26 @@ mod tests {
             Some(&("cancelled".to_string(), Some((1, 5, Some(5)))))
         );
         let last = sink.events.lock().unwrap().last().unwrap().clone();
+        assert_eq!(last.message.as_deref(), Some(message.as_str()));
+    }
+
+    /// CodeRabbit on #1752: a stop that ended only the wait for a job the
+    /// server accepted says the server may still complete it, and keeps the
+    /// stop wording the GUI classifies by; it never tells the user to remove
+    /// the destination as if the writes had stopped.
+    #[test]
+    fn a_stopped_wait_for_a_server_job_says_the_job_may_still_complete() {
+        let (sink, events) = events_for(true);
+        events.server_job_continues();
+        let message = events
+            .finished(Err(ProviderError::Cancelled))
+            .expect_err("a stop is not a success");
+        assert!(message.starts_with("Copy of "), "{message}");
+        assert!(message.contains(" stopped "), "{message}");
+        assert!(message.contains("may still complete it"), "{message}");
+        assert!(!message.contains("remove "), "{message}");
+        let last = sink.events.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(last.event_type, "cancelled");
         assert_eq!(last.message.as_deref(), Some(message.as_str()));
     }
 

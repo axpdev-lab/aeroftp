@@ -3611,6 +3611,29 @@ const COPY_MONITOR_POLL: std::time::Duration = if cfg!(test) {
 };
 /// Monitor reads in a row that may fail (network, 5xx) before the wait ends.
 const COPY_MONITOR_FAILURES: u32 = 5;
+/// The longest one monitor read may take, its body included. A read that
+/// stalls counts as an unreadable answer; it never holds the wait.
+const COPY_MONITOR_READ: std::time::Duration = if cfg!(test) {
+    std::time::Duration::from_millis(80)
+} else {
+    std::time::Duration::from_secs(30)
+};
+/// How often a Stop is looked for while a monitor read is pending.
+const COPY_MONITOR_STOP_CHECK: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// One read of the copy monitor.
+enum MonitorRead {
+    /// A redirect, with the `Location` it names.
+    Redirect(Option<String>),
+    /// A JSON answer, or `None` when it could not be read in time.
+    Answer(Option<serde_json::Value>),
+}
+
+/// Whether a monitor redirect is the documented one: to the copied item.
+fn redirects_to_an_item(location: Option<&str>) -> bool {
+    location.is_some_and(|l| l.contains("/items/"))
+}
+
 /// How long the monitor may answer the same thing (status and percentage)
 /// before the wait ends. A copy that moves keeps the wait open however long
 /// it runs; a job stuck in one state, or in a status Graph adds later, does
@@ -3625,7 +3648,9 @@ const COPY_MONITOR_STALL: std::time::Duration = if cfg!(test) {
 /// pre-authenticated and may be on another host, so no token is sent to
 /// it; it is read without following redirects, because a finished copy may
 /// answer with a redirect to the new item, which needs a token. A Stop ends
-/// the wait: the server may still finish the copy, which the error says.
+/// the wait, even during a read: the server may still finish the copy, which
+/// the observer is told so the end of the copy says it. Each read is bounded,
+/// its body included.
 async fn wait_for_copy_monitor(
     monitor: &str,
     observer: &dyn super::ServerCopyObserver,
@@ -3643,15 +3668,48 @@ async fn wait_for_copy_monitor(
     let mut unchanged_since = std::time::Instant::now();
     loop {
         if observer.should_stop() {
+            observer.server_job_continues();
             return Err(ProviderError::Cancelled);
         }
-        let read = client.get(monitor).send().await;
-        let answer = match read {
-            Ok(response) if response.status().is_redirection() => return Ok(()),
-            Ok(response) if response.status().is_success() => {
-                response.json::<serde_json::Value>().await.ok()
+        let attempt = async {
+            match client.get(monitor).send().await {
+                Ok(response) if response.status().is_redirection() => MonitorRead::Redirect(
+                    response
+                        .headers()
+                        .get(reqwest::header::LOCATION)
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_string),
+                ),
+                Ok(response) if response.status().is_success() => {
+                    MonitorRead::Answer(response.json::<serde_json::Value>().await.ok())
+                }
+                Ok(_) | Err(_) => MonitorRead::Answer(None),
             }
-            Ok(_) | Err(_) => None,
+        };
+        let stop_requested = async {
+            while !observer.should_stop() {
+                tokio::time::sleep(COPY_MONITOR_STOP_CHECK).await;
+            }
+        };
+        // A read that stalls on its headers or its body ends at its own
+        // bound, and a Stop is honoured while it is pending.
+        let read = tokio::select! {
+            () = stop_requested => {
+                observer.server_job_continues();
+                return Err(ProviderError::Cancelled);
+            }
+            read = tokio::time::timeout(COPY_MONITOR_READ, attempt) => {
+                read.unwrap_or(MonitorRead::Answer(None))
+            }
+        };
+        let answer = match read {
+            // Graph ends a finished copy with a redirect to the new item;
+            // any other redirect proves nothing and reads as unreadable.
+            MonitorRead::Redirect(location) if redirects_to_an_item(location.as_deref()) => {
+                return Ok(());
+            }
+            MonitorRead::Redirect(_) => None,
+            MonitorRead::Answer(answer) => answer,
         };
         match answer.as_ref().and_then(|a| a["status"].as_str()) {
             Some("completed") => return Ok(()),
@@ -3965,11 +4023,31 @@ mod tests {
                             }
                             let n = counted.fetch_add(1, Ordering::SeqCst);
                             let (status, body) = answers[n.min(answers.len() - 1)];
-                            let status = axum::http::StatusCode::from_u16(status).unwrap();
-                            if status.is_redirection() {
-                                (status, [("Location", "/v1.0/me/drive/items/NEW")]).into_response()
-                            } else {
-                                (status, body.to_string()).into_response()
+                            match status {
+                                // A read that never answers its headers.
+                                STALL_HEADERS => std::future::pending().await,
+                                // Headers, then a body that never ends.
+                                STALL_BODY => axum::response::Response::builder()
+                                    .status(200)
+                                    .body(axum::body::Body::from_stream(
+                                        futures_util::stream::pending::<
+                                            Result<bytes::Bytes, std::io::Error>,
+                                        >(),
+                                    ))
+                                    .unwrap(),
+                                _ => {
+                                    let status = axum::http::StatusCode::from_u16(status).unwrap();
+                                    if status.is_redirection() {
+                                        let location = if body.is_empty() {
+                                            "/v1.0/me/drive/items/NEW"
+                                        } else {
+                                            body
+                                        };
+                                        (status, [("Location", location)]).into_response()
+                                    } else {
+                                        (status, body.to_string()).into_response()
+                                    }
+                                }
                             }
                         }
                         _ => axum::http::StatusCode::NOT_FOUND.into_response(),
@@ -3985,6 +4063,103 @@ mod tests {
     }
 
     const IN_PROGRESS: (u16, &str) = (202, r#"{"status":"inProgress","percentageComplete":40.0}"#);
+    /// [`copy_double`] answers: a monitor read that stalls on its headers,
+    /// or sends headers and then stalls on its body.
+    const STALL_HEADERS: u16 = 599;
+    const STALL_BODY: u16 = 598;
+
+    /// CodeRabbit on #1752: a monitor read that stalls, on its headers or on
+    /// its body, ends at its own bound and counts as unreadable; the wait
+    /// ends after the unreadable reads it allows instead of hanging.
+    #[tokio::test]
+    async fn a_stalled_monitor_read_is_bounded_on_its_headers_and_its_body() {
+        for stall in [STALL_HEADERS, STALL_BODY] {
+            let (mut p, reads, _) = copy_double(vec![(stall, "")]).await;
+            let started = std::time::Instant::now();
+            let error = p
+                .server_side_copy("/a.txt", "/b.txt")
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("Could not learn whether the copy finished"),
+                "{stall}: {error}"
+            );
+            assert_eq!(
+                reads.load(std::sync::atomic::Ordering::SeqCst),
+                super::COPY_MONITOR_FAILURES as usize
+            );
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(5),
+                "{stall}"
+            );
+        }
+    }
+
+    /// CodeRabbit on #1752: a Stop is honoured while a monitor read is still
+    /// pending, and the copy then ends saying the server may still complete
+    /// it (the message the GUI shows), not that its writes stopped.
+    #[tokio::test]
+    async fn a_stop_during_a_stalled_read_ends_the_wait_and_says_the_job_may_complete() {
+        struct Quiet;
+        impl crate::transfer_event_sink::TransferEventSink for Quiet {
+            fn emit_transfer_event(&self, _: crate::TransferEvent) {}
+        }
+        let (mut p, reads, _) = copy_double(vec![(STALL_HEADERS, "")]).await;
+        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let events = crate::server_copy_events::ServerCopyEvents::new(
+            std::sync::Arc::new(Quiet),
+            "copy-1".to_string(),
+            "/a.txt",
+            "/b.txt",
+            std::sync::Arc::clone(&flag),
+        );
+        let raise = async {
+            while reads.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        };
+        let started = std::time::Instant::now();
+        let (outcome, ()) = tokio::join!(
+            p.server_side_copy_observed("/a.txt", "/b.txt", &events),
+            raise
+        );
+        assert!(
+            matches!(outcome, Err(ProviderError::Cancelled)),
+            "{outcome:?}"
+        );
+        assert!(
+            started.elapsed() < super::COPY_MONITOR_READ,
+            "the Stop waited for the read"
+        );
+        let message = events
+            .finished(Err(ProviderError::Cancelled))
+            .expect_err("a stop is not a success");
+        assert!(message.starts_with("Copy of /a.txt stopped"), "{message}");
+        assert!(message.contains("may still complete it"), "{message}");
+        assert!(!message.contains("remove "), "{message}");
+    }
+
+    /// CodeRabbit on #1752: only Graph's redirect to the copied item ends the
+    /// wait as complete; a redirect anywhere else reads as unreadable.
+    #[tokio::test]
+    async fn only_a_redirect_to_the_copied_item_completes_the_copy() {
+        let (mut p, _, _) = copy_double(vec![(303, "/somewhere/else")]).await;
+        let error = p
+            .server_side_copy("/a.txt", "/b.txt")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("Could not learn whether the copy finished"),
+            "{error}"
+        );
+        let (mut p, _, _) = copy_double(vec![(303, "")]).await;
+        p.server_side_copy("/a.txt", "/b.txt")
+            .await
+            .expect("redirect to the item");
+    }
 
     /// #1633 follow-up: a copy is done when its monitor says so, not at the
     /// 202; the monitor gets no token.

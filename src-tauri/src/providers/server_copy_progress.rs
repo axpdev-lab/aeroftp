@@ -35,6 +35,11 @@ pub trait ServerCopyObserver: Send + Sync {
     /// download and upload, or file by file) whose objects are not counted:
     /// what was planned and done so far no longer describes the copy.
     fn count_abandoned(&self) {}
+
+    /// The server accepted the copy as a job of its own, and the wait for it
+    /// is ending before the job did (a Stop): the job may still complete it,
+    /// so the end of the copy must not say the writes stopped.
+    fn server_job_continues(&self) {}
 }
 
 /// The observer of a copy nobody watches: the CLI, MCP, the WebDAV bridge and
@@ -55,6 +60,16 @@ impl ServerCopyObserver for NoopServerCopyObserver {
 /// source, and the objects already copied stay at the destination, which a
 /// new copy then finds occupied. `total` is 0 when the provider did not count
 /// the objects, and then neither number is stated.
+/// The end of a copy whose wait was stopped after the server accepted it as
+/// a job of its own: the job may still write `to`. Starts like every stop
+/// message, which is how the GUI tells a stop from a failure.
+pub fn stopped_waiting_message(from: &str, to: &str) -> String {
+    format!(
+        "Copy of {from} stopped being watched: the server had already accepted it and may still \
+         complete it at {to}. {from} is unchanged; check {to} before removing it or copying again"
+    )
+}
+
 pub fn stopped_copy_message(copied: u64, total: u64, from: &str, to: &str) -> String {
     if total == 0 {
         format!(

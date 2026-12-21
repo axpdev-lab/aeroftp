@@ -9847,6 +9847,36 @@ pub async fn provider_server_copy(
     transfer_id: Option<String>,
     expected_gui_target: Option<u64>,
 ) -> Result<(), String> {
+    run_server_copy(
+        &state,
+        Arc::new(AppHandleSink::new(app)),
+        from,
+        to,
+        transfer_id,
+        expected_gui_target,
+    )
+    .await
+}
+
+/// [`provider_server_copy`] with its event sink given, so a test can watch
+/// the copy without a webview.
+async fn run_server_copy(
+    state: &ProviderState,
+    sink: Arc<dyn TransferEventSink>,
+    from: String,
+    to: String,
+    transfer_id: Option<String>,
+    expected_gui_target: Option<u64>,
+) -> Result<(), String> {
+    // The copy's own Stop flag, registered before the first wait: a Stop
+    // pressed while the copy waits for its target or for the connection
+    // reaches it. A Stop left from an earlier transfer does not stop it, and
+    // starting it does not clear the shared flags another transfer on this
+    // connection may still be honouring.
+    let transfer_id =
+        transfer_id.unwrap_or_else(|| format!("server-copy-{}", uuid::Uuid::new_v4()));
+    let stop = ServerCopyStopRegistration::new(state, &transfer_id);
+
     let _target = state.pin_gui_target(expected_gui_target).await?;
     // Fail-closed: a raw server-side copy while the overlay is unwrapped would
     // land a cleartext-named object in the encrypted store (the content stays
@@ -9869,23 +9899,22 @@ pub async fn provider_server_copy(
     info!("Server copy: {} -> {}", from, to);
 
     let provider = Arc::clone(&state.provider);
-    let _op_guard = TransferOperationGuard::acquire(&state);
+    let _op_guard = TransferOperationGuard::acquire(state);
     drop(provider_lock);
 
-    // The copy's own Stop flag: a Stop left from an earlier transfer does not
-    // stop it, and starting it does not clear the shared flags another
-    // transfer on this connection may still be honouring.
-    let transfer_id =
-        transfer_id.unwrap_or_else(|| format!("server-copy-{}", uuid::Uuid::new_v4()));
-    let _stop = ServerCopyStopRegistration::new(&state, &transfer_id);
     let events = Arc::new(crate::server_copy_events::ServerCopyEvents::new(
-        Arc::new(AppHandleSink::new(app)),
+        sink,
         transfer_id,
         &from,
         &to,
-        Arc::clone(&_stop.flag),
+        Arc::clone(&stop.flag),
     ));
     events.started();
+    // Stopped while it waited: nothing reaches the provider, whatever kind
+    // of copy it would have made.
+    if stop.flag.load(Ordering::SeqCst) {
+        return events.finished(Err(ProviderError::Cancelled));
+    }
     let handle = crate::transfer_dag_single_file::CopyProviderHandle::optional(provider)
         .with_server_copy_observer(Arc::clone(&events) as _);
     let result = crate::transfer_dag_single_file::execute_copy_dag(
@@ -25791,6 +25820,47 @@ mod tests {
         drop(copy);
         state.request_batch_stop();
         assert!(again.flag.load(Ordering::SeqCst));
+    }
+
+    /// CodeRabbit on #1752: a Stop pressed while a server copy waits for the
+    /// connection reaches it. Nothing reaches the provider, and the copy
+    /// ends as stopped.
+    #[tokio::test]
+    async fn a_stop_while_a_server_copy_waits_for_the_connection_copies_nothing() {
+        let (wanderer, log) = Wanderer::in_folder(ProviderType::Sftp, "/work");
+        let state = ProviderState::new();
+        *state.provider.lock().await = Some(Box::new(wanderer));
+        struct Kinds(Arc<std::sync::Mutex<Vec<String>>>);
+        impl TransferEventSink for Kinds {
+            fn emit_transfer_event(&self, e: crate::TransferEvent) {
+                self.0.lock().unwrap().push(e.event_type);
+            }
+        }
+        let kinds = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let held = state.provider.lock().await;
+        let copy = run_server_copy(
+            &state,
+            Arc::new(Kinds(Arc::clone(&kinds))),
+            "/work/a.txt".to_string(),
+            "/work/b.txt".to_string(),
+            Some("copy-waiting".to_string()),
+            None,
+        );
+        let stop_then_release = async {
+            while state.server_copy_stops.lock().unwrap().is_empty() {
+                tokio::task::yield_now().await;
+            }
+            state.request_batch_stop();
+            drop(held);
+        };
+        let (outcome, ()) = tokio::join!(copy, stop_then_release);
+        let message = outcome.expect_err("a stopped copy is not a success");
+        assert!(
+            message.starts_with("Copy of /work/a.txt stopped"),
+            "{message}"
+        );
+        assert!(log.requests().is_empty(), "{:?}", log.requests());
+        assert_eq!(*kinds.lock().unwrap(), ["start", "cancelled"]);
     }
 
     /// The two Stop levels reach different flags. The soft one must leave

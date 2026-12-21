@@ -380,7 +380,8 @@ impl CopyProviderHandle {
     }
 }
 
-/// Forwards only [`ServerCopyObserver::should_stop`].
+/// Forwards only [`ServerCopyObserver::should_stop`] and the news that a
+/// stopped wait left a server job running.
 struct StopOnlyObserver(Arc<dyn ServerCopyObserver>);
 
 impl ServerCopyObserver for StopOnlyObserver {
@@ -390,6 +391,10 @@ impl ServerCopyObserver for StopOnlyObserver {
 
     fn should_stop(&self) -> bool {
         self.0.should_stop()
+    }
+
+    fn server_job_continues(&self) {
+        self.0.server_job_continues();
     }
 }
 
@@ -722,6 +727,7 @@ fn with_partial_copy_note(error: ProviderError, note: &str) -> ProviderError {
         E::ReadOnly(m) => E::ReadOnly(add(m)),
         E::Unknown(m) => E::Unknown(add(m)),
         E::Other(m) => E::Other(add(m)),
+        E::PartialCopy(m) => E::PartialCopy(add(m)),
         other @ (E::TargetChanged
         | E::NotConnected
         | E::Cancelled
