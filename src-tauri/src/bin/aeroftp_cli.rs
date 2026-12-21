@@ -2761,8 +2761,8 @@ enum Commands {
     },
     /// Server-side trash / recycle bin: list, restore, or permanently delete.
     ///
-    /// A `rm` against a provider with a recycle bin (Nextcloud, FileLu, and the
-    /// other trash-capable backends) moves the file to the server's trash, where
+    /// A `rm` against a provider with a recycle bin (Nextcloud, FileLu, Dosya
+    /// and the other trash-capable backends) moves the file to the server's trash, where
     /// it can still be restored; whether it still counts against the quota
     /// depends on the provider. These commands list, restore or permanently
     /// delete what is there, like the GUI trash managers.
@@ -56946,6 +56946,86 @@ fn as_filelu(
         .downcast_mut::<ftp_client_gui_lib::providers::filelu::FileLuProvider>()
 }
 
+/// [`as_webdav`] for the native Dosya provider, whose trash the GUI's Dosya
+/// trash manager reads too.
+fn as_dosya(
+    provider: &mut Box<dyn StorageProvider>,
+) -> Option<&mut ftp_client_gui_lib::providers::dosya::DosyaProvider> {
+    ftp_client_gui_lib::crypt_overlay_provider::concrete_provider_mut(&mut **provider)
+        .as_any_mut()
+        .downcast_mut::<ftp_client_gui_lib::providers::dosya::DosyaProvider>()
+}
+
+/// Whether the Dosya trash root `id` is a folder, read from the trash itself:
+/// the API routes files and folders apart, and `trash list` shows only the id.
+/// `None` when `id` is not in the trash (restored or purged since).
+async fn dosya_trash_kind(
+    dosya: &mut ftp_client_gui_lib::providers::dosya::DosyaProvider,
+    id: &str,
+) -> Result<Option<bool>, String> {
+    let items = dosya.list_trash().await.map_err(|e| e.to_string())?;
+    Ok(items
+        .iter()
+        .find(|i| i.metadata.get("id").map(String::as_str) == Some(id))
+        .map(|i| i.metadata.get("kind").map(String::as_str) == Some("folder")))
+}
+
+/// `trash list` on Dosya: prints each trash root (id, kind, size, name), or the
+/// rows as JSON. Returns the exit code: 0, or 5 when the trash cannot be read.
+async fn cmd_trash_list_dosya(
+    dosya: &mut ftp_client_gui_lib::providers::dosya::DosyaProvider,
+    format: OutputFormat,
+) -> i32 {
+    match dosya.list_trash().await {
+        Ok(items) => {
+            let total: u64 = items.iter().filter(|i| !i.is_dir).map(|i| i.size).sum();
+            if matches!(format, OutputFormat::Json) {
+                let rows: Vec<serde_json::Value> = items
+                    .iter()
+                    .map(|i| {
+                        serde_json::json!({
+                            "id": i.metadata.get("id"),
+                            "kind": i.metadata.get("kind"),
+                            "name": i.name,
+                            "size": if i.is_dir { None } else { Some(i.size) },
+                            "modified": i.modified,
+                        })
+                    })
+                    .collect();
+                println!(
+                    "{}",
+                    serde_json::json!({ "items": rows, "count": rows.len(), "total_bytes": total })
+                );
+            } else if items.is_empty() {
+                println!("Trash is empty");
+            } else {
+                for i in &items {
+                    // Provider strings reach the terminal: sanitized here only,
+                    // the JSON above keeps them as Dosya sent them.
+                    let size = if i.is_dir {
+                        "-".to_string()
+                    } else {
+                        format_size(i.size)
+                    };
+                    println!(
+                        "{:<38}  {:<6}  {:>10}  {}",
+                        sanitize_filename(i.metadata.get("id").map(String::as_str).unwrap_or("-")),
+                        if i.is_dir { "folder" } else { "file" },
+                        size,
+                        sanitize_filename(&i.name)
+                    );
+                }
+                println!("\n{} item(s), {} in files", items.len(), format_size(total));
+            }
+            0
+        }
+        Err(e) => {
+            print_error(format, &format!("trash list failed: {}", e), 5);
+            5
+        }
+    }
+}
+
 /// A FileLu trash row's deletion time: the UTC instant when FileLu gave one,
 /// else its age.
 fn filelu_deleted_label(entry: &ftp_client_gui_lib::providers::filelu::DeletedFileEntry) -> String {
@@ -57044,7 +57124,7 @@ async fn cmd_trash_empty_filelu(
 }
 
 const TRASH_UNSUPPORTED: &str =
-    "this backend has no server-side trash reachable from the CLI (Nextcloud WebDAV and FileLu only today)";
+    "this backend has no server-side trash reachable from the CLI (Nextcloud WebDAV, FileLu and Dosya; for an S3 bucket with versioning see `versions trash`)";
 
 /// These two are deliberately synchronous and touch no network: the checkpoint
 /// store is a local directory, and the whole point of the escape is that it
@@ -57133,8 +57213,8 @@ fn cmd_checkpoints_forget(
     }
 }
 
-/// `trash list`: connects and lists the server-side trash of FileLu or
-/// Nextcloud. Returns the exit code: 0, 4 for a backend without a trash the
+/// `trash list`: connects and lists the server-side trash of FileLu, Dosya
+/// or Nextcloud. Returns the exit code: 0, 4 for a backend without a trash the
 /// CLI reaches, 5 when the listing fails.
 async fn cmd_trash_list(url: &str, cli: &Cli, format: OutputFormat) -> i32 {
     let (mut provider, _p) = match create_and_connect(url, cli, format).await {
@@ -57143,6 +57223,9 @@ async fn cmd_trash_list(url: &str, cli: &Cli, format: OutputFormat) -> i32 {
     };
     if let Some(fl) = as_filelu(&mut provider) {
         return cmd_trash_list_filelu(fl, format).await;
+    }
+    if let Some(dosya) = as_dosya(&mut provider) {
+        return cmd_trash_list_dosya(dosya, format).await;
     }
     let Some(dav) = as_webdav(&mut provider) else {
         print_error(format, TRASH_UNSUPPORTED, 4);
@@ -57185,7 +57268,7 @@ async fn cmd_trash_list(url: &str, cli: &Cli, format: OutputFormat) -> i32 {
 }
 
 /// `trash empty`: refuses without `--force` (exit 2), then permanently deletes
-/// every item of the FileLu or Nextcloud trash. Returns the exit code: 0, 4 for
+/// every item of the FileLu, Dosya or Nextcloud trash. Returns the exit code: 0, 4 for
 /// a backend without a trash the CLI reaches, 5 when the trash is left not
 /// empty.
 async fn cmd_trash_empty(url: &str, force: bool, cli: &Cli, format: OutputFormat) -> i32 {
@@ -57203,6 +57286,28 @@ async fn cmd_trash_empty(url: &str, force: bool, cli: &Cli, format: OutputFormat
     };
     if let Some(fl) = as_filelu(&mut provider) {
         return cmd_trash_empty_filelu(fl, format).await;
+    }
+    if let Some(dosya) = as_dosya(&mut provider) {
+        // One purge per trash root (the API has none in bulk): a stop part
+        // way leaves the rest listed, so the message points there.
+        return match dosya.empty_trash().await {
+            Ok(n) => {
+                if matches!(format, OutputFormat::Json) {
+                    println!("{}", serde_json::json!({ "emptied": true, "items": n }));
+                } else {
+                    println!("Trash emptied: {} item(s)", n);
+                }
+                0
+            }
+            Err(e) => {
+                print_error(
+                    format,
+                    &format!("empty trash stopped: {e}; run `trash list` to see what is left"),
+                    5,
+                );
+                5
+            }
+        };
     }
     let Some(dav) = as_webdav(&mut provider) else {
         print_error(format, TRASH_UNSUPPORTED, 4);
@@ -57236,8 +57341,8 @@ async fn cmd_trash_empty(url: &str, force: bool, cli: &Cli, format: OutputFormat
     }
 }
 
-/// `trash restore`: puts the item `id` (a FileLu file code or a Nextcloud
-/// trash id, as `trash list` shows it) back where it was. Returns the exit
+/// `trash restore`: puts the item `id` (a FileLu file code, a Dosya id or a
+/// Nextcloud trash id, as `trash list` shows it) back where it was. Returns the exit
 /// code: 0, 4 for a backend without a trash the CLI reaches, 5 on failure.
 async fn cmd_trash_restore(id: &str, url: &str, cli: &Cli, format: OutputFormat) -> i32 {
     let (mut provider, _p) = match create_and_connect(url, cli, format).await {
@@ -57246,6 +57351,17 @@ async fn cmd_trash_restore(id: &str, url: &str, cli: &Cli, format: OutputFormat)
     };
     let restored = if let Some(fl) = as_filelu(&mut provider) {
         fl.restore_deleted_file(id).await.map_err(|e| e.to_string())
+    } else if let Some(dosya) = as_dosya(&mut provider) {
+        match dosya_trash_kind(dosya, id).await {
+            Ok(Some(is_folder)) => dosya
+                .restore_from_trash(id, is_folder)
+                .await
+                .map_err(|e| e.to_string()),
+            Ok(None) => Err(format!(
+                "'{id}' is not in the Dosya trash: run `trash list` for the ids"
+            )),
+            Err(e) => Err(e),
+        }
     } else if let Some(dav) = as_webdav(&mut provider) {
         dav.nextcloud_restore_trash(id)
             .await
@@ -57270,8 +57386,8 @@ async fn cmd_trash_restore(id: &str, url: &str, cli: &Cli, format: OutputFormat)
     }
 }
 
-/// `trash delete`: permanently deletes the item `id` (a FileLu file code or a
-/// Nextcloud trash id) from the trash. Returns the exit code: 0, 4 for a
+/// `trash delete`: permanently deletes the item `id` (a FileLu file code, a
+/// Dosya id or a Nextcloud trash id) from the trash. Returns the exit code: 0, 4 for a
 /// backend without a trash the CLI reaches, 5 on failure.
 async fn cmd_trash_delete(id: &str, url: &str, cli: &Cli, format: OutputFormat) -> i32 {
     let (mut provider, _p) = match create_and_connect(url, cli, format).await {
@@ -57282,6 +57398,17 @@ async fn cmd_trash_delete(id: &str, url: &str, cli: &Cli, format: OutputFormat) 
         fl.permanent_delete_file(id)
             .await
             .map_err(|e| e.to_string())
+    } else if let Some(dosya) = as_dosya(&mut provider) {
+        match dosya_trash_kind(dosya, id).await {
+            Ok(Some(is_folder)) => dosya
+                .permanently_delete_trash(id, is_folder)
+                .await
+                .map_err(|e| e.to_string()),
+            Ok(None) => Err(format!(
+                "'{id}' is not in the Dosya trash: run `trash list` for the ids"
+            )),
+            Err(e) => Err(e),
+        }
     } else if let Some(dav) = as_webdav(&mut provider) {
         dav.nextcloud_delete_trash_item(id)
             .await
