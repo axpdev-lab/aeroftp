@@ -1736,20 +1736,28 @@ impl CloudService {
         }
     }
 
-    /// Wrapper around `begin_sync_intents` for establishing the pre-rename
-    /// KeepBoth recovery fence so tests can inject a fence-creation failure
-    /// before any baseline is dropped (7AYfRC).
+    /// Wrapper around `begin_sync_intents_with_backup` for establishing the
+    /// pre-rename KeepBoth / download recovery fence so tests can inject a
+    /// fence-creation failure before any baseline is dropped (7AYfRC).
     fn begin_keepboth_fence(
         &self,
         local: &str,
         remote: &str,
         paths: &[String],
+        inherit_from_tokens: &[String],
+        backup_path: Option<&str>,
     ) -> Result<Vec<String>, String> {
         #[cfg(test)]
         if self.fail_keepboth_fence_begin {
             return Err("injected KeepBoth recovery fence creation failure".to_string());
         }
-        crate::sync::begin_sync_intents(local, remote, paths)
+        crate::sync::begin_sync_intents_with_backup(
+            local,
+            remote,
+            paths,
+            inherit_from_tokens,
+            backup_path,
+        )
     }
 
     /// Establish a durable active recovery fence BEFORE dropping the on-disk
@@ -1777,48 +1785,24 @@ impl CloudService {
         row: &FileComparison,
         backup_path: Option<&Path>,
     ) -> Result<(), String> {
-        // Capture any prior fence's persisted backup path(s) BEFORE replacing
-        // the active token in SQLite, so both this cycle's notifications AND
-        // any chained recovery after a second crash keep those references.
+        // Capture any prior fence's persisted backup path(s) into cycle context
+        // BEFORE replacing the active token in SQLite.
         self.capture_observed_recovery_backups(config, row);
-        let prior_backups: Vec<String> = self
-            .cycle_observed_recovery_backups
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(&row.relative_path)
-            .cloned()
-            .unwrap_or_default();
 
         let loaded = self.load_index_checked(config)?;
         let owned = Self::row_owned_keys(row);
         let local_str = config.local_folder.to_string_lossy().into_owned();
-        // Establish the active recovery fence FIRST, before any baseline drop
-        // or receipt revocation, so a fence-creation failure leaves the prior
-        // baseline intact (7AYfRC).
-        let fence_tokens = self.begin_keepboth_fence(&local_str, &config.remote_folder, &owned)?;
-        // Carry forward any still-existing prior backup paths onto the new
-        // fence tokens BEFORE saving/GC so a second crash never orphans them.
-        for prev_bp in &prior_backups {
-            if Path::new(prev_bp).exists() {
-                crate::sync::record_sync_intent_backup(
-                    &local_str,
-                    &config.remote_folder,
-                    &fence_tokens,
-                    prev_bp,
-                )?;
-            }
-        }
-        // Persist the exact sibling backup path bound to these fence tokens
-        // BEFORE any rename occurs so recovery after an interrupted replace
-        // maps this specific file exclusively to its own backup (R3-7).
-        if let Some(bp) = backup_path {
-            crate::sync::record_sync_intent_backup(
-                &local_str,
-                &config.remote_folder,
-                &fence_tokens,
-                &bp.to_string_lossy(),
-            )?;
-        }
+        let backup_str = backup_path.map(|p| p.to_string_lossy().into_owned());
+        // Atomically replace the active recovery fence, inherit any prior
+        // fence's backup mappings, and bind `backup_path` inside ONE SQLite
+        // IMMEDIATE transaction BEFORE any baseline drop or rename occurs.
+        let fence_tokens = self.begin_keepboth_fence(
+            &local_str,
+            &config.remote_folder,
+            &owned,
+            &row.recovery_fence_tokens,
+            backup_str.as_deref(),
+        )?;
         self.revoke_cloud_receipt(row);
         if let Some(mut index) = loaded {
             let mut removed_paths: Vec<String> = Vec::new();

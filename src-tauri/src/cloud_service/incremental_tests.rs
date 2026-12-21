@@ -6029,5 +6029,71 @@ fn post_promotion_crash_recovery_preserves_backup_notice_across_prefer_remote_pr
 
             crate::sync::remove_sync_index(&local_str, &cfg.remote_folder);
         }
+
+        // 4. Also verify the `Identical` settle path when a comparison carries
+        //    `recovery_fence_tokens` and its backup still exists on disk.
+        {
+            let root = tempfile::tempdir().unwrap();
+            let cfg = pair(root.path());
+            let target = root.path().join("same.txt");
+            let bak = root.path().join(".aeroftp_bak_identical.aerotmp");
+            let bak_str = bak.to_string_lossy().to_string();
+            let local_str = cfg.local_folder.to_string_lossy().to_string();
+            std::fs::write(&target, b"same-bytes").unwrap();
+            std::fs::write(&bak, b"prior-orig").unwrap();
+            set_mtime(&target, SYNCED_AT);
+
+            let tok = crate::sync::begin_sync_intents_with_backup(
+                &local_str,
+                &cfg.remote_folder,
+                &["same.txt".to_string()],
+                &[],
+                Some(&bak_str),
+            )
+            .unwrap();
+
+            let svc = CloudService::new();
+            svc.init(cfg.clone()).await;
+            let mut remote = MemRemote::new();
+            let cmp = crate::sync::FileComparison {
+                relative_path: "same.txt".to_string(),
+                local_relative_path: Some("same.txt".to_string()),
+                remote_relative_path: Some("same.txt".to_string()),
+                baseline_key: None,
+                is_dir: false,
+                status: crate::sync::SyncStatus::Identical,
+                local_info: Some(crate::sync::FileInfo {
+                    name: "same.txt".to_string(),
+                    path: target.to_string_lossy().to_string(),
+                    size: 10,
+                    modified: DateTime::<Utc>::from_timestamp(SYNCED_AT, 0),
+                    is_dir: false,
+                    checksum: None,
+                    checksum_alg: None,
+                }),
+                remote_info: None,
+                name_match_blocked: false,
+                sync_reason: String::new(),
+                previously_synced: false,
+                recovery_fence_keys: vec!["same.txt".to_string()],
+                recovery_fence_tokens: tok.clone(),
+            };
+            let action = svc
+                .process_comparison_with_provider(
+                    &mut remote,
+                    &cfg,
+                    &cmp,
+                    super::super::UpdatePolicy::default(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(action, crate::sync::SyncAction::Skip);
+            assert_eq!(
+                svc.take_preserved_backups(),
+                vec![("same.txt".to_string(), bak_str)],
+                "Identical settle with recovery_fence_tokens must emit preserved backup notice"
+            );
+            crate::sync::remove_sync_index(&local_str, &cfg.remote_folder);
+        }
     });
 }

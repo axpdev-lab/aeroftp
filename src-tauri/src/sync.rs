@@ -4149,7 +4149,7 @@ fn intent_connection() -> Result<rusqlite::Connection, String> {
 }
 
 fn intent_connection_in(path: &Path) -> Result<rusqlite::Connection, String> {
-    let conn = rusqlite::Connection::open(path).map_err(|e| e.to_string())?;
+    let mut conn = rusqlite::Connection::open(path).map_err(|e| e.to_string())?;
     conn.busy_timeout(std::time::Duration::from_secs(5))
         .map_err(|e| e.to_string())?;
     conn.execute_batch(
@@ -4169,7 +4169,50 @@ fn intent_connection_in(path: &Path) -> Result<rusqlite::Connection, String> {
         seq INTEGER NOT NULL, PRIMARY KEY(pair,path));",
     )
     .map_err(|e| e.to_string())?;
+    migrate_intent_backup_schema(&mut conn)?;
     Ok(conn)
+}
+
+/// Migrate legacy `intent_backup` tables whose primary key was `(token, pair)`
+/// (created by earlier local builds) to `(token, pair, backup_path)` inside an
+/// IMMEDIATE transaction, preserving every existing row so chained recoveries
+/// can attach multiple backup paths to one token without silent drops.
+fn migrate_intent_backup_schema(conn: &mut rusqlite::Connection) -> Result<(), String> {
+    let backup_path_is_pk: bool = {
+        let mut stmt = conn
+            .prepare("PRAGMA table_info(intent_backup)")
+            .map_err(|e| e.to_string())?;
+        let mut rows = stmt.query([]).map_err(|e| e.to_string())?;
+        let mut is_pk = false;
+        while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+            let name: String = row.get(1).map_err(|e| e.to_string())?;
+            let pk: i64 = row.get(5).map_err(|e| e.to_string())?;
+            if name == "backup_path" && pk > 0 {
+                is_pk = true;
+            }
+        }
+        is_pk
+    };
+    if backup_path_is_pk {
+        return Ok(());
+    }
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())?;
+    tx.execute_batch(
+        "CREATE TABLE intent_backup_migrated(
+            token TEXT NOT NULL,
+            pair TEXT NOT NULL,
+            backup_path TEXT NOT NULL,
+            PRIMARY KEY(token, pair, backup_path)
+        );
+        INSERT OR IGNORE INTO intent_backup_migrated(token, pair, backup_path)
+            SELECT token, pair, backup_path FROM intent_backup;
+        DROP TABLE intent_backup;
+        ALTER TABLE intent_backup_migrated RENAME TO intent_backup;",
+    )
+    .map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())
 }
 
 fn import_archive_intents(
@@ -4372,6 +4415,8 @@ fn begin_intents_checked_in(
     pair: &str,
     paths: &[String],
     expected_active: Option<&HashMap<String, String>>,
+    inherit_from_tokens: &[String],
+    new_backup_path: Option<&str>,
 ) -> Result<Vec<String>, String> {
     use rusqlite::OptionalExtension;
     let tx = conn
@@ -4412,8 +4457,45 @@ fn begin_intents_checked_in(
             }
         }
     }
+    // Collect any backup paths bound to explicit prior recovery tokens BEFORE
+    // mutating `intents` so replacement, inheritance, and new backup recording
+    // all commit atomically inside this single IMMEDIATE transaction.
+    let mut shared_inherited_backups: Vec<String> = Vec::new();
+    for old_tok in inherit_from_tokens {
+        let mut stmt = tx
+            .prepare("SELECT backup_path FROM intent_backup WHERE pair=?1 AND token=?2")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(rusqlite::params![pair, old_tok], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        for row in rows {
+            let bp = row.map_err(|e| e.to_string())?;
+            if !shared_inherited_backups.contains(&bp) {
+                shared_inherited_backups.push(bp);
+            }
+        }
+    }
     let mut token_by_exact: HashMap<String, String> = HashMap::with_capacity(order.len());
     for exact in order {
+        let mut inherited_backups = shared_inherited_backups.clone();
+        {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT b.backup_path FROM intents i
+                     JOIN intent_backup b ON b.pair = i.pair AND b.token = i.token
+                     WHERE i.pair=?1 AND i.path=?2 AND i.active=1",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(rusqlite::params![pair, exact], |r| r.get::<_, String>(0))
+                .map_err(|e| e.to_string())?;
+            for row in rows {
+                let bp = row.map_err(|e| e.to_string())?;
+                if !inherited_backups.contains(&bp) {
+                    inherited_backups.push(bp);
+                }
+            }
+        }
         let token = uuid::Uuid::new_v4().to_string();
         tx.execute(
             "INSERT INTO intents(pair,path,token,active) VALUES(?1,?2,?3,1)
@@ -4431,6 +4513,20 @@ fn begin_intents_checked_in(
             rusqlite::params![token, pair, exact],
         )
         .map_err(|e| e.to_string())?;
+        for prev_bp in &inherited_backups {
+            tx.execute(
+                "INSERT OR IGNORE INTO intent_backup(token,pair,backup_path) VALUES(?1,?2,?3)",
+                rusqlite::params![token, pair, prev_bp],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        if let Some(bp) = new_backup_path.filter(|s| !s.is_empty()) {
+            tx.execute(
+                "INSERT OR IGNORE INTO intent_backup(token,pair,backup_path) VALUES(?1,?2,?3)",
+                rusqlite::params![token, pair, bp],
+            )
+            .map_err(|e| e.to_string())?;
+        }
         token_by_exact.insert(exact, token);
     }
     tx.commit().map_err(|e| e.to_string())?;
@@ -4449,7 +4545,7 @@ fn begin_intents_in(
     pair: &str,
     paths: &[String],
 ) -> Result<Vec<String>, String> {
-    begin_intents_checked_in(conn, pair, paths, None)
+    begin_intents_checked_in(conn, pair, paths, None, &[], None)
 }
 
 pub fn begin_sync_intents(
@@ -4461,6 +4557,28 @@ pub fn begin_sync_intents(
         &mut intent_connection()?,
         &index_filename(local, remote),
         paths,
+    )
+}
+
+/// Atomically create/replace active recovery fence tokens, inherit any
+/// persisted `intent_backup` paths from replaced active fences (and
+/// `inherit_from_tokens`), and record `new_backup_path` inside ONE SQLite
+/// `IMMEDIATE` transaction so a crash can never leave a replacement token
+/// without its inherited or newly created backup references.
+pub fn begin_sync_intents_with_backup(
+    local: &str,
+    remote: &str,
+    paths: &[String],
+    inherit_from_tokens: &[String],
+    new_backup_path: Option<&str>,
+) -> Result<Vec<String>, String> {
+    begin_intents_checked_in(
+        &mut intent_connection()?,
+        &index_filename(local, remote),
+        paths,
+        None,
+        inherit_from_tokens,
+        new_backup_path,
     )
 }
 
@@ -4479,6 +4597,8 @@ pub fn begin_sync_intents_if_observed(
         &index_filename(local, remote),
         paths,
         Some(expected_active),
+        &[],
+        None,
     )
 }
 
@@ -18094,6 +18214,95 @@ mod sync_intent_tests {
         assert_eq!(
             alias_row.recovery_fence_tokens,
             vec!["legacy-nfc-tok".to_string()]
+        );
+    }
+
+    #[test]
+    fn intent_backup_legacy_schema_migrates_preserving_rows_and_inherits_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("intents.sqlite");
+
+        // 1. Seed a DB with the LEGACY 2-column primary key `PRIMARY KEY(token, pair)`
+        //    (as created by earlier local build 88f2f27b0) plus an active intent row.
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE intents(pair TEXT NOT NULL, path TEXT NOT NULL,
+                    token TEXT NOT NULL, active INTEGER NOT NULL, PRIMARY KEY(pair,path));
+                 CREATE TABLE intent_clock(id INTEGER PRIMARY KEY CHECK(id=0), seq INTEGER NOT NULL);
+                 CREATE TABLE intent_begun(token TEXT PRIMARY KEY, pair TEXT NOT NULL, seq INTEGER NOT NULL);
+                 CREATE TABLE intent_exact(token TEXT NOT NULL, pair TEXT NOT NULL,
+                    exact_path TEXT NOT NULL, PRIMARY KEY(token, exact_path));
+                 CREATE TABLE intent_backup(token TEXT NOT NULL, pair TEXT NOT NULL,
+                    backup_path TEXT NOT NULL, PRIMARY KEY(token, pair));
+                 CREATE TABLE intent_retired(pair TEXT NOT NULL, path TEXT NOT NULL,
+                    seq INTEGER NOT NULL, PRIMARY KEY(pair,path));
+                 INSERT INTO intents(pair, path, token, active)
+                    VALUES('pair-a', 'report.txt', 'tok-1', 1);
+                 INSERT INTO intent_backup(token, pair, backup_path)
+                    VALUES('tok-1', 'pair-a', '/cloud/.aeroftp_bak_1.aerotmp');",
+            )
+            .unwrap();
+        }
+
+        // 2. Opening via `intent_connection_in` migrates `intent_backup`
+        //    transactionally to `PRIMARY KEY(token, pair, backup_path)` while
+        //    preserving the existing row.
+        let mut conn = intent_connection_in(&db_path).unwrap();
+        conn.execute(
+            "INSERT OR IGNORE INTO intent_backup(token, pair, backup_path)
+             VALUES('tok-1', 'pair-a', '/cloud/.aeroftp_bak_2.aerotmp')",
+            [],
+        )
+        .unwrap();
+        let read_backups = |c: &rusqlite::Connection, tok: &str| -> Vec<String> {
+            let mut stmt = c
+                .prepare("SELECT backup_path FROM intent_backup WHERE pair='pair-a' AND token=?1 ORDER BY backup_path")
+                .unwrap();
+            stmt.query_map([tok], |r| r.get::<_, String>(0))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        };
+        assert_eq!(
+            read_backups(&conn, "tok-1"),
+            vec![
+                "/cloud/.aeroftp_bak_1.aerotmp".to_string(),
+                "/cloud/.aeroftp_bak_2.aerotmp".to_string(),
+            ],
+            "migrated schema must retain the pre-existing row AND accept a second backup on the same token"
+        );
+
+        // 3. Atomic token replacement + backup inheritance + new backup insert
+        //    in a single IMMEDIATE transaction via `begin_intents_checked_in`.
+        let new_tokens = begin_intents_checked_in(
+            &mut conn,
+            "pair-a",
+            &["report.txt".to_string()],
+            None,
+            &[],
+            Some("/cloud/.aeroftp_bak_3.aerotmp"),
+        )
+        .unwrap();
+        assert_eq!(new_tokens.len(), 1);
+        assert_ne!(new_tokens[0], "tok-1");
+        assert_eq!(
+            read_backups(&conn, &new_tokens[0]),
+            vec![
+                "/cloud/.aeroftp_bak_1.aerotmp".to_string(),
+                "/cloud/.aeroftp_bak_2.aerotmp".to_string(),
+                "/cloud/.aeroftp_bak_3.aerotmp".to_string(),
+            ],
+            "replacement token must atomically inherit all prior backups and record the new backup"
+        );
+
+        // 4. Re-opening is idempotent and preserves all migrated rows.
+        drop(conn);
+        let conn2 = intent_connection_in(&db_path).unwrap();
+        assert_eq!(
+            read_backups(&conn2, &new_tokens[0]).len(),
+            3,
+            "re-running migration check must be a no-op preserving all rows"
         );
     }
 }
