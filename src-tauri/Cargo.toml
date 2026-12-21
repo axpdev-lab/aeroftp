@@ -656,14 +656,15 @@ n0-mainline = { git = "https://github.com/axpdev-lab/n0-mainline", rev = "25ee35
 # above.
 #
 # UPSTREAM: feature request https://github.com/veeso/suppaftp/issues/206,
-# filed 2026-10-22, no maintainer reply as of 2026-12-21. No upstream API PR
-# has been opened. One is prepared, not pushed: the same method on the sync,
-# tokio and smol clients, with tests and `just check_code` passing, so its
-# rustdoc is more precise than the fork's tokio copy. Upstream's AI_POLICY.md
-# is binding: disclosure is mandatory and must go through their PR template,
-# and the contributor has to be a person who understands the change and
-# answers review in their own words. The issue text, PR draft and validation
-# evidence are under `docs/dev`, outside the public tree.
+# filed 2026-10-22, no maintainer reply as of 2026-12-21. Upstream API PR
+# https://github.com/veeso/suppaftp/pull/213, opened 2026-12-21 from branch
+# `feat/buffered-reply-bytes` of axpdev-lab/suppaftp: the same method on the
+# sync, tokio and smol clients, with tests and `just check_code` passing, so
+# its rustdoc is more precise than the fork's tokio copy. Upstream's
+# AI_POLICY.md is binding: disclosure is mandatory and goes through their PR
+# template, and the contributor has to be a person who understands the change
+# and answers review in their own words. The issue text, PR draft and
+# validation evidence are under `docs/dev`, outside the public tree.
 #
 # COST OF STAYING FORKED, stated because it is easy to forget once it builds:
 # `cargo audit` matches advisories by crate name and version against the
@@ -674,14 +675,14 @@ n0-mainline = { git = "https://github.com/axpdev-lab/n0-mainline", rev = "25ee35
 # nothing here will TELL us if that changes. That is a reason to file upstream
 # rather than to keep the fork comfortable.
 #
-# When an upstream API PR is opened, update the UPSTREAM note above: add the
-# PR's URL and the date it was opened next to issue 206, and drop "No upstream
-# API PR has been opened". That is the whole point of writing the state here:
+# When PR 213 is merged, closed or reshaped, update the UPSTREAM note above
+# with the outcome and its date, and when a release carries the method, follow
+# the EXIT CONDITION. That is the whole point of writing the state here:
 # "we will upstream it" is a sentence nobody can check six months later,
-# while "not opened as of a date" and a link are both things a reader can
-# verify in a second. A fork does not become permanent because the exit
-# condition is missing; it becomes permanent because the exit condition is
-# written in a form nobody can verify.
+# while "opened on a date" and a link are both things a reader can verify in
+# a second. A fork does not become permanent because the exit condition is
+# missing; it becomes permanent because the exit condition is written in a
+# form nobody can verify.
 suppaftp = { git = "https://github.com/axpdev-lab/suppaftp", rev = "69b103b57f1ef76ede1260707e735911783001bf" }
 
 # Argon2id at the audited cost (128 MiB, t=4) takes seconds per derivation in
