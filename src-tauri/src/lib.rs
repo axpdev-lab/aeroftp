@@ -9992,7 +9992,7 @@ async fn copy_then_delete_local(
         // The links inside the folder move with it, as rename moves them.
         copied = copy_dir_for_move(from, &staged).await?;
     } else {
-        tokio::fs::copy(from, &staged)
+        copy_file_for_move(from, &staged)
             .await
             .map_err(|e| format!("Failed to copy for cross-device move: {}", e))?;
         copied
@@ -14539,6 +14539,28 @@ impl MovedSources {
     }
 }
 
+/// Copies one file of a cross-device move to its prepared place `to`. On
+/// macOS with the native copy ([`copy_file_cancellable`]: `fcopyfile`, then
+/// the source's own access list taken from the descriptor its bytes came
+/// from), because std's copy clones on one APFS volume, and a clone made
+/// without `CLONE_ACL` holds none of the source's ACL entries (seen on CI,
+/// #1666); across volumes std falls back to `fcopyfile` with
+/// `COPYFILE_ALL`, which the native copy matches. Elsewhere std's copy, as
+/// before.
+async fn copy_file_for_move(from: &std::path::Path, to: &std::path::Path) -> Result<(), String> {
+    if cfg!(target_os = "macos") {
+        return copy_file_cancellable(from, to, &AtomicBool::new(false), LocalPublish::Replace)
+            .map_err(|e| match e {
+                crate::sync::IpcError::Other(text) => text,
+                other => format!("{other:?}"),
+            });
+    }
+    tokio::fs::copy(from, to)
+        .await
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
 /// [`copy_dir_recursive_cancellable`] for a move: links are recreated, and
 /// the copy returns what it read at the source for [`remove_moved_source`].
 async fn copy_dir_for_move(
@@ -14887,6 +14909,11 @@ async fn copy_dir_recursive_cancellable(
                 }
                 _ => format!("Failed to copy file: {}", src_path.display()),
             })?;
+        } else if record.is_some() {
+            refuse_link_destination(&dst_path)?;
+            copy_file_for_move(&src_path, &dst_path)
+                .await
+                .map_err(|e| format!("Failed to copy file: {}", e))?;
         } else {
             refuse_link_destination(&dst_path)?;
             tokio::fs::copy(&src_path, &dst_path)
