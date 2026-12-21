@@ -11,6 +11,8 @@ use serde::{Deserialize, Serialize};
 /// GitHub authenticated user
 #[derive(Debug, Deserialize)]
 pub struct GitHubUser {
+    #[serde(default)]
+    pub id: Option<u64>,
     pub login: String,
     pub email: Option<String>,
     pub name: Option<String>,
@@ -19,6 +21,8 @@ pub struct GitHubUser {
 /// GitHub repository metadata
 #[derive(Debug, Deserialize)]
 pub struct GitHubRepo {
+    #[serde(default)]
+    pub id: Option<u64>,
     pub full_name: String,
     pub private: bool,
     pub default_branch: String,

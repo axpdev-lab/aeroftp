@@ -245,6 +245,7 @@ pub struct GitHubProvider {
     /// `(branch, path) -> SHA`: used to supply the required `sha` on updates/deletes.
     sha_cache: HashMap<(String, String), String>,
     account_email: Option<String>,
+    account_id: Option<u64>,
     account_name: Option<String>,
     /// The authenticated login (`GitHubUser.login`, `aeroftp[bot]` for an
     /// installation token): unique per account, unlike the display name in
@@ -252,6 +253,7 @@ pub struct GitHubProvider {
     user_login: Option<String>,
     /// Repository size in bytes (converted from KB on connect).
     repo_size: Option<u64>,
+    repo_id: Option<u64>,
     repo_private: bool,
     is_bot_token: bool,
     default_branch: String,
@@ -333,9 +335,11 @@ impl GitHubProvider {
             write_mode: GitHubWriteMode::Unknown,
             sha_cache: HashMap::new(),
             account_email: None,
+            account_id: None,
             account_name: None,
             user_login: None,
             repo_size: None,
+            repo_id: None,
             repo_private: false,
             is_bot_token: false,
             default_branch: String::from("main"),
@@ -722,8 +726,15 @@ impl GitHubProvider {
         default_branch: &str,
     ) -> Self {
         let mut provider = Self::new(GitHubConfig::from_provider_config(config).unwrap()).unwrap();
+        let test_id = |value: &str| {
+            value.bytes().fold(0u64, |id, byte| {
+                id.wrapping_mul(31).wrapping_add(byte.into())
+            })
+        };
         provider.account_email = Some(account.to_string());
+        provider.account_id = Some(test_id(account));
         provider.user_login = Some(account.to_string());
+        provider.repo_id = Some(test_id(&config.host));
         provider.default_branch = default_branch.to_string();
         if provider.branch.is_empty() {
             provider.branch = provider.default_branch.clone();
@@ -1697,12 +1708,14 @@ impl StorageProvider for GitHubProvider {
     fn sync_namespace_identity(&self) -> Option<String> {
         let branch = self.content_branch();
         // Before connect the default branch is unknown: no identity.
-        (self.connected && !branch.is_empty()).then(|| {
-            serde_json::json!(["github", self.account_email, self.repo_slug(), branch]).to_string()
+        (self.connected && !branch.is_empty() && self.repo_id.is_some()).then(|| {
+            serde_json::json!(["github", self.account_id, self.repo_id, branch]).to_string()
         })
     }
 
     async fn connect(&mut self) -> Result<(), ProviderError> {
+        self.account_id = None;
+        self.repo_id = None;
         // 1. Validate token: try GET /user first (PAT/Device Flow),
         //    fallback to GET /app for installation tokens
         let user_login: String;
@@ -1713,6 +1726,9 @@ impl StorageProvider for GitHubProvider {
         {
             Ok(user) => {
                 user_login = user.login.clone();
+                self.account_id = Some(user.id.ok_or_else(|| {
+                    ProviderError::ParseError("GitHub /user response missing id".into())
+                })?);
                 self.user_login = Some(user.login.clone());
                 self.account_name = user.name.clone();
                 self.account_email = user.email.clone().or(Some(user.login.clone()));
@@ -1744,6 +1760,9 @@ impl StorageProvider for GitHubProvider {
             .await
             .map_err(ProviderError::from)?;
 
+        self.repo_id = Some(repo.id.ok_or_else(|| {
+            ProviderError::ParseError("GitHub repository response missing id".into())
+        })?);
         self.default_branch = repo.default_branch;
         self.repo_private = repo.private;
         self.repo_size = Some(repo.size * 1024); // KB → bytes
@@ -1823,6 +1842,8 @@ impl StorageProvider for GitHubProvider {
 
     async fn disconnect(&mut self) -> Result<(), ProviderError> {
         self.connected = false;
+        self.account_id = None;
+        self.repo_id = None;
         self.sha_cache.clear();
         Ok(())
     }
@@ -3019,14 +3040,14 @@ mod tests {
                             if path.ends_with("/user") {
                                 return reply(
                                     200,
-                                    serde_json::json!({"login": "alice", "email": null, "name": "Same Name"}),
+                                    serde_json::json!({"id": 123, "login": "alice", "email": null, "name": "Same Name"}),
                                 );
                             }
                             if path.ends_with("/repos/o/r") {
                                 return reply(
                                     200,
                                     serde_json::json!({
-                                        "full_name": "o/r", "private": false, "default_branch": "main",
+                                        "id": 456, "full_name": "o/r", "private": false, "default_branch": "main",
                                         "size": 1, "permissions": {"push": true, "pull": true, "admin": false}
                                     }),
                                 );
@@ -6278,6 +6299,166 @@ mod tests {
             initial_path: initial_path.map(|path| path.to_string()),
             extra,
         }
+    }
+
+    #[test]
+    fn github_identity_models_deserialize_stable_ids() {
+        let user: GitHubUser = serde_json::from_value(serde_json::json!({
+            "id": 123,
+            "login": "alice",
+            "email": "alice@example.test",
+            "name": "Alice"
+        }))
+        .unwrap();
+        assert_eq!(user.id, Some(123));
+        let repo: GitHubRepo = serde_json::from_value(serde_json::json!({
+            "id": 456,
+            "full_name": "o/r",
+            "private": false,
+            "default_branch": "main",
+            "size": 1
+        }))
+        .unwrap();
+        assert_eq!(repo.id, Some(456));
+    }
+
+    async fn connect_with_api_user(
+        user_status: u16,
+        user: serde_json::Value,
+        repo: serde_json::Value,
+    ) -> (
+        GitHubProvider,
+        Result<(), ProviderError>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use axum::response::IntoResponse;
+        let app = axum::Router::new().fallback(axum::routing::get(move |uri: axum::http::Uri| {
+            let (user, repo) = (user.clone(), repo.clone());
+            async move {
+                if uri.path().ends_with("/user") {
+                    return (
+                        axum::http::StatusCode::from_u16(user_status).unwrap(),
+                        axum::Json(user),
+                    )
+                        .into_response();
+                }
+                if uri.path().ends_with("/repos/o/r") {
+                    return axum::Json(repo).into_response();
+                }
+                (
+                    axum::http::StatusCode::NOT_FOUND,
+                    axum::Json(serde_json::json!({"message": "Not Found"})),
+                )
+                    .into_response()
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let config = provider_config("o/r", Some("main"), Some("/"));
+        let mut provider =
+            GitHubProvider::new(GitHubConfig::from_provider_config(&config).unwrap()).unwrap();
+        provider.client.api_origin_override = Some(origin);
+        let outcome = provider.connect().await;
+        (provider, outcome, server)
+    }
+
+    #[tokio::test]
+    async fn github_connect_requires_stable_ids_except_for_installation_tokens() {
+        let repo = || {
+            serde_json::json!({
+                "id": 456,
+                "full_name": "o/r",
+                "private": false,
+                "default_branch": "main",
+                "size": 1,
+                "permissions": {"push": false, "pull": true, "admin": false}
+            })
+        };
+        let user = || {
+            serde_json::json!({
+                "id": 123,
+                "login": "alice",
+                "email": "shared@example.test",
+                "name": "Alice"
+            })
+        };
+
+        let (provider, outcome, server) = connect_with_api_user(200, user(), repo()).await;
+        outcome.unwrap();
+        assert_eq!(
+            provider.sync_namespace_identity(),
+            Some(serde_json::json!(["github", 123, 456, "main"]).to_string())
+        );
+        server.abort();
+
+        let (provider, outcome, server) = connect_with_api_user(401, user(), repo()).await;
+        outcome.unwrap();
+        assert_eq!(
+            provider.sync_namespace_identity(),
+            Some(serde_json::json!(["github", null, 456, "main"]).to_string())
+        );
+        assert!(!provider
+            .sync_namespace_identity()
+            .unwrap()
+            .contains("aeroftp[bot]"));
+        server.abort();
+
+        let (provider, outcome, server) = connect_with_api_user(
+            200,
+            serde_json::json!({"login": "alice", "email": "shared@example.test"}),
+            repo(),
+        )
+        .await;
+        assert!(matches!(outcome, Err(ProviderError::ParseError(_))));
+        assert!(provider.sync_namespace_identity().is_none());
+        server.abort();
+
+        let mut without_repo_id = repo();
+        without_repo_id.as_object_mut().unwrap().remove("id");
+        let (provider, outcome, server) = connect_with_api_user(200, user(), without_repo_id).await;
+        assert!(matches!(outcome, Err(ProviderError::ParseError(_))));
+        assert!(provider.sync_namespace_identity().is_none());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn github_sync_identity_uses_stable_user_and_repo_ids_not_email() {
+        let config = provider_config("o/r", Some("main"), Some("/"));
+        let mut provider =
+            GitHubProvider::connected_for_test(&config, "shared@example.test", "main");
+        let initial = provider.sync_namespace_identity().unwrap();
+        assert!(!initial.contains("shared@example.test"));
+        assert_eq!(
+            GitHubProvider::connected_for_test(&config, "shared@example.test", "main")
+                .sync_namespace_identity()
+                .as_deref(),
+            Some(initial.as_str())
+        );
+
+        provider.account_email = Some("renamed@example.test".into());
+        assert_eq!(provider.sync_namespace_identity().unwrap(), initial);
+        provider.account_id = provider.account_id.map(|id| id + 1);
+        assert_ne!(provider.sync_namespace_identity().unwrap(), initial);
+
+        let mut installation = GitHubProvider::connected_for_test(
+            &config,
+            "aeroftp[bot]@users.noreply.github.com",
+            "main",
+        );
+        installation.account_id = None;
+        let installation_identity = installation.sync_namespace_identity().unwrap();
+        assert!(!installation_identity.contains("aeroftp[bot]"));
+        installation.account_email = Some("renamed@example.test".into());
+        assert_eq!(
+            installation.sync_namespace_identity().unwrap(),
+            installation_identity
+        );
+
+        installation.disconnect().await.unwrap();
+        assert!(installation.sync_namespace_identity().is_none());
+        assert!(installation.account_id.is_none());
+        assert!(installation.repo_id.is_none());
     }
 
     /// The Contents API creates a file only where there is none, so there is no
