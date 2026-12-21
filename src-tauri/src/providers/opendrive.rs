@@ -109,6 +109,8 @@ fn normalize_opendrive_api_host(host: &str) -> String {
 struct LoginResponse {
     #[serde(rename = "SessionID")]
     session_id: Option<String>,
+    #[serde(rename = "UserID")]
+    user_id: Option<u64>,
     #[serde(rename = "UserName")]
     user_name: Option<String>,
     #[serde(rename = "UserPlan")]
@@ -129,6 +131,8 @@ struct SessionInfoResponse {
 
 #[derive(Debug, Deserialize)]
 struct UserInfoResponse {
+    #[serde(rename = "UserID")]
+    user_id: Option<u64>,
     #[serde(rename = "UserName")]
     user_name: Option<String>,
     #[serde(rename = "UserPlan")]
@@ -529,6 +533,7 @@ pub struct OpenDriveProvider {
     session_id: String,
     current_path: String,
     account_name: Option<String>,
+    account_id: Option<u64>,
     user_plan: Option<String>,
     /// Tracks last successful API call for proactive session refresh
     last_activity: std::time::Instant,
@@ -563,6 +568,7 @@ impl OpenDriveProvider {
             session_id: String::new(),
             current_path: "/".to_string(),
             account_name: None,
+            account_id: None,
             user_plan: None,
             last_activity: std::time::Instant::now(),
         }
@@ -628,6 +634,7 @@ impl OpenDriveProvider {
             ProviderError::AuthenticationFailed("Missing SessionID on reauth".into())
         })?;
         self.account_name = response.user_name.or(self.account_name.take());
+        self.account_id = response.user_id.or(self.account_id);
         self.user_plan = response.user_plan.or(self.user_plan.take());
         self.last_activity = std::time::Instant::now();
         tracing::info!("[OpenDrive] Session refreshed successfully");
@@ -1822,7 +1829,14 @@ impl StorageProvider for OpenDriveProvider {
         self.account_name.clone()
     }
 
+    fn sync_namespace_identity(&self) -> Option<String> {
+        let account_id = self.account_id?;
+        self.connected
+            .then(|| serde_json::json!(["opendrive", account_id.to_string()]).to_string())
+    }
+
     async fn connect(&mut self) -> Result<(), ProviderError> {
+        self.account_id = None;
         let response: LoginResponse = self
             .post_form(
                 "session/login.json",
@@ -1839,6 +1853,7 @@ impl StorageProvider for OpenDriveProvider {
             .session_id
             .ok_or_else(|| ProviderError::AuthenticationFailed("Missing SessionID".into()))?;
         self.account_name = response.user_name;
+        self.account_id = response.user_id;
         self.user_plan = response.user_plan;
         self.connected = true;
         self.last_activity = std::time::Instant::now();
@@ -1864,6 +1879,8 @@ impl StorageProvider for OpenDriveProvider {
 
         self.connected = false;
         self.session_id.clear();
+        self.account_id = None;
+        self.account_name = None;
         Ok(())
     }
 
@@ -2358,6 +2375,9 @@ impl StorageProvider for OpenDriveProvider {
         }
 
         let info = self.user_info().await?;
+        if let Some(user_id) = info.user_id {
+            self.account_id = Some(user_id);
+        }
         if self.account_name.is_none() {
             self.account_name = info.user_name.clone();
         }
@@ -2729,6 +2749,47 @@ impl StorageProvider for OpenDriveProvider {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn opendrive_identity_uses_numeric_user_id_not_username() {
+        let mut provider = OpenDriveProvider::new(OpenDriveConfig {
+            host: "dev.opendrive.com".into(),
+            username: "shared@example.test".into(),
+            password: secrecy::SecretString::from("pass".to_string()),
+            initial_path: None,
+            default_privacy: None,
+        });
+        assert!(provider.sync_namespace_identity().is_none());
+
+        provider.connected = true;
+        provider.account_id = Some(101);
+        let stable = serde_json::json!(["opendrive", "101"]).to_string();
+        assert_eq!(
+            provider.sync_namespace_identity().as_deref(),
+            Some(stable.as_str())
+        );
+        assert!(!stable.contains("shared@example.test"));
+
+        provider.account_id = Some(202);
+        assert_ne!(
+            provider.sync_namespace_identity().as_deref(),
+            Some(stable.as_str())
+        );
+
+        let response: UserInfoResponse = serde_json::from_value(serde_json::json!({
+            "UserID": 202,
+            "UserName": "shared@example.test"
+        }))
+        .unwrap();
+        assert_eq!(response.user_id, Some(202));
+
+        provider.disconnect().await.unwrap();
+        assert!(provider.account_id.is_none());
+        assert!(provider.account_name.is_none());
+        assert!(provider.sync_namespace_identity().is_none());
+    }
+
     /// Deep-scan 67: a `.` or `..` that a backslash split out is refused,
     /// never resolved into a path outside the name's folder.
     #[test]
@@ -2826,8 +2887,6 @@ mod tests {
             "{outcome:?}"
         );
     }
-
-    use super::*;
 
     /// An OpenDrive API double for `rename("/src/f.txt", "/dst/f.txt")`:
     /// `/dst` is folder `D`, holding `f.txt` only when `occupied`; the
