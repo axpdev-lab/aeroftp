@@ -4167,12 +4167,14 @@ fn intent_connection_in(path: &Path) -> Result<rusqlite::Connection, String> {
         backup_path TEXT NOT NULL, PRIMARY KEY(token, pair, backup_path));
         CREATE TABLE IF NOT EXISTS recovery_backup_notices(pair TEXT NOT NULL,
         original_path TEXT NOT NULL, backup_path TEXT NOT NULL,
+        acked INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY(pair, original_path, backup_path));
         CREATE TABLE IF NOT EXISTS intent_retired(pair TEXT NOT NULL, path TEXT NOT NULL,
         seq INTEGER NOT NULL, PRIMARY KEY(pair,path));",
     )
     .map_err(|e| e.to_string())?;
     migrate_intent_backup_schema(&mut conn)?;
+    migrate_recovery_backup_notices_schema(&mut conn)?;
     Ok(conn)
 }
 
@@ -4213,6 +4215,38 @@ fn migrate_intent_backup_schema(conn: &mut rusqlite::Connection) -> Result<(), S
             SELECT token, pair, backup_path FROM intent_backup;
         DROP TABLE intent_backup;
         ALTER TABLE intent_backup_migrated RENAME TO intent_backup;",
+    )
+    .map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())
+}
+
+/// Migrate `recovery_backup_notices` tables created before the `acked` column
+/// existed so acknowledged notices remain persistently deduplicated across
+/// restarts and later token retirements.
+fn migrate_recovery_backup_notices_schema(conn: &mut rusqlite::Connection) -> Result<(), String> {
+    let has_acked: bool = {
+        let mut stmt = conn
+            .prepare("PRAGMA table_info(recovery_backup_notices)")
+            .map_err(|e| e.to_string())?;
+        let mut rows = stmt.query([]).map_err(|e| e.to_string())?;
+        let mut found = false;
+        while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+            let name: String = row.get(1).map_err(|e| e.to_string())?;
+            if name == "acked" {
+                found = true;
+            }
+        }
+        found
+    };
+    if has_acked {
+        return Ok(());
+    }
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())?;
+    tx.execute(
+        "ALTER TABLE recovery_backup_notices ADD COLUMN acked INTEGER NOT NULL DEFAULT 0",
+        [],
     )
     .map_err(|e| e.to_string())?;
     tx.commit().map_err(|e| e.to_string())
@@ -4648,13 +4682,27 @@ fn transfer_intent_backups_to_notices_in_tx(
             out
         }
         None => {
+            // During orphan GC, exclude any backup_path still owned by an
+            // active intent token of the same pair (inherited by a replacement
+            // token) so GC never surfaces a prematurely-ackable notice while
+            // the replacement token still owns that backup.
             let mut stmt = tx
                 .prepare(
                     "SELECT COALESCE(e.exact_path, ''), b.backup_path
                      FROM intent_backup b
                      LEFT JOIN intent_exact e ON e.pair = b.pair AND e.token = b.token
                      WHERE b.pair = ?1
-                       AND b.token NOT IN (SELECT token FROM intents WHERE pair = ?1)",
+                       AND b.token NOT IN (SELECT token FROM intents WHERE pair = ?1)
+                       AND NOT EXISTS (
+                           SELECT 1
+                           FROM intent_backup active_b
+                           INNER JOIN intents active_i
+                               ON active_i.pair = active_b.pair
+                              AND active_i.token = active_b.token
+                           WHERE active_b.pair = b.pair
+                             AND active_b.backup_path = b.backup_path
+                             AND active_i.active != 0
+                       )",
                 )
                 .map_err(|e| e.to_string())?;
             let mapped = stmt
@@ -4675,8 +4723,8 @@ fn transfer_intent_backups_to_notices_in_tx(
             continue;
         }
         tx.execute(
-            "INSERT OR IGNORE INTO recovery_backup_notices(pair, original_path, backup_path)
-             VALUES(?1, ?2, ?3)",
+            "INSERT OR IGNORE INTO recovery_backup_notices(pair, original_path, backup_path, acked)
+             VALUES(?1, ?2, ?3, 0)",
             rusqlite::params![pair, orig, bp],
         )
         .map_err(|e| e.to_string())?;
@@ -4748,8 +4796,8 @@ fn record_recovery_backup_notices_in(
             continue;
         }
         tx.execute(
-            "INSERT OR IGNORE INTO recovery_backup_notices(pair, original_path, backup_path)
-             VALUES(?1, ?2, ?3)",
+            "INSERT OR IGNORE INTO recovery_backup_notices(pair, original_path, backup_path, acked)
+             VALUES(?1, ?2, ?3, 0)",
             rusqlite::params![pair, orig, bp],
         )
         .map_err(|e| e.to_string())?;
@@ -4782,7 +4830,7 @@ fn list_pending_recovery_backup_notices_in(
             let mut stmt = conn
                 .prepare(
                     "SELECT original_path, backup_path FROM recovery_backup_notices
-                     WHERE pair=?1 ORDER BY original_path, backup_path",
+                     WHERE pair=?1 AND acked=0 ORDER BY original_path, backup_path",
                 )
                 .map_err(|e| e.to_string())?;
             let rows = stmt
@@ -4801,7 +4849,7 @@ fn list_pending_recovery_backup_notices_in(
             let mut stmt = conn
                 .prepare(
                     "SELECT DISTINCT original_path, backup_path FROM recovery_backup_notices
-                     ORDER BY original_path, backup_path",
+                     WHERE acked=0 ORDER BY original_path, backup_path",
                 )
                 .map_err(|e| e.to_string())?;
             let rows = stmt
@@ -4847,21 +4895,25 @@ fn ack_recovery_backup_notices_in(
     let tx = conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
-    let mut removed = 0usize;
+    let mut acked = 0usize;
     for (orig, bp) in notices {
         if bp.is_empty() {
             continue;
         }
-        removed += tx
+        // Mark acknowledged rather than deleting the row so later retirements
+        // or duplicate registrations of the same `(pair, original_path, backup_path)`
+        // remain persistently deduplicated across restarts (`INSERT OR IGNORE`).
+        acked += tx
             .execute(
-                "DELETE FROM recovery_backup_notices
-                 WHERE original_path=?1 AND backup_path=?2",
+                "UPDATE recovery_backup_notices
+                 SET acked=1
+                 WHERE original_path=?1 AND backup_path=?2 AND acked=0",
                 rusqlite::params![orig, bp],
             )
             .map_err(|e| e.to_string())?;
     }
     tx.commit().map_err(|e| e.to_string())?;
-    Ok(removed)
+    Ok(acked)
 }
 
 /// Delete recovery backup notices strictly after explicit UI acknowledgement.
@@ -18724,5 +18776,125 @@ mod sync_intent_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn recovery_notices_gc_skips_active_inherited_backup_and_deduplicates_after_ack_and_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("intents_gc_ack.sqlite");
+        let idx_path = dir.path().join("index_gc_ack.json");
+
+        // 1. Verify schema migration from pre-`acked` table preserves pending rows.
+        {
+            let raw = rusqlite::Connection::open(&db_path).unwrap();
+            raw.execute_batch(
+                "CREATE TABLE recovery_backup_notices(
+                    pair TEXT NOT NULL,
+                    original_path TEXT NOT NULL,
+                    backup_path TEXT NOT NULL,
+                    PRIMARY KEY(pair, original_path, backup_path)
+                );
+                INSERT INTO recovery_backup_notices(pair, original_path, backup_path)
+                VALUES('legacy-pair', 'legacy.txt', '/tmp/.aeroftp_bak_legacy.aerotmp');",
+            )
+            .unwrap();
+        }
+        let mut conn = intent_connection_in(&db_path).unwrap();
+        assert_eq!(
+            list_pending_recovery_backup_notices_in(&conn, Some("legacy-pair")).unwrap(),
+            vec![(
+                "legacy.txt".to_string(),
+                "/tmp/.aeroftp_bak_legacy.aerotmp".to_string()
+            )],
+            "migration to `acked` column must retain existing pending notices"
+        );
+
+        // 2. Full sequence: replacement (T1 -> T2 inheriting B1) -> GC -> ACK ->
+        //    retirement of T2 -> restart.
+        let bak_b1 = dir.path().join(".aeroftp_bak_b1.aerotmp");
+        let bak_b2 = dir.path().join(".aeroftp_bak_b2.aerotmp");
+        std::fs::write(&bak_b1, b"copy-v1").unwrap();
+        std::fs::write(&bak_b2, b"copy-v2").unwrap();
+        let b1_s = bak_b1.to_string_lossy().into_owned();
+        let b2_s = bak_b2.to_string_lossy().into_owned();
+
+        let index = SyncIndex::new(dir.path().to_string_lossy().into_owned(), "/remote".into());
+        let pair_key = index_filename(&index.local_path, &index.remote_path);
+
+        let t1 = begin_intents_checked_in(
+            &mut conn,
+            &pair_key,
+            &["report.txt".to_string()],
+            None,
+            &[],
+            Some(&b1_s),
+        )
+        .unwrap();
+        // Replace T1 with T2, atomically inheriting B1 and attaching B2.
+        let t2 = begin_intents_checked_in(
+            &mut conn,
+            &pair_key,
+            &["report.txt".to_string()],
+            None,
+            &t1,
+            Some(&b2_s),
+        )
+        .unwrap();
+        assert_ne!(t1[0], t2[0]);
+
+        // Unrelated clean save runs orphan GC on T1 while T2 is still active.
+        save_index_with_intents_in(&mut conn, &idx_path, &index, &[]).unwrap();
+        assert!(
+            list_pending_recovery_backup_notices_in(&conn, Some(&pair_key))
+                .unwrap()
+                .is_empty(),
+            "GC must NOT emit a notice for B1 while active replacement token T2 still owns B1"
+        );
+
+        // Even if the UI has already seen and ACKed B1 early (e.g. via live event),
+        // retiring T2 later and restarting MUST NOT re-emit B1.
+        record_recovery_backup_notices_in(
+            &mut conn,
+            &pair_key,
+            &[("report.txt".to_string(), b1_s.clone())],
+        )
+        .unwrap();
+        assert_eq!(
+            ack_recovery_backup_notices_in(&mut conn, &[("report.txt".to_string(), b1_s.clone())])
+                .unwrap(),
+            1
+        );
+
+        // Now retire T2 (which owns both B1 and B2): only un-acked B2 becomes pending.
+        retire_sync_intent_tokens_in(&mut conn, &pair_key, &t2).unwrap();
+        assert_eq!(
+            list_pending_recovery_backup_notices_in(&conn, Some(&pair_key)).unwrap(),
+            vec![("report.txt".to_string(), b2_s.clone())],
+            "retiring T2 must NOT re-insert already-ACKed B1, while surfacing un-acked B2"
+        );
+
+        // ACK B2, simulate restart, and re-record both -> zero duplicates.
+        assert_eq!(
+            ack_recovery_backup_notices_in(&mut conn, &[("report.txt".to_string(), b2_s.clone())])
+                .unwrap(),
+            1
+        );
+        drop(conn);
+        let mut conn_restarted = intent_connection_in(&db_path).unwrap();
+        record_recovery_backup_notices_in(
+            &mut conn_restarted,
+            &pair_key,
+            &[
+                ("report.txt".to_string(), b1_s),
+                ("report.txt".to_string(), b2_s),
+            ],
+        )
+        .unwrap();
+        assert!(
+            list_pending_recovery_backup_notices_in(&conn_restarted, Some(&pair_key))
+                .unwrap()
+                .is_empty(),
+            "post-ACK notices must stay deduplicated across restarts and re-registration"
+        );
     }
 }

@@ -496,6 +496,7 @@ impl CloudService {
             };
             let outcome = match result {
                 Ok(()) => {
+                    self.note_local_mutation();
                     let local_path = Path::new(&entry.local_path);
                     let remote_mtime = comparison.remote_info.as_ref().and_then(|r| r.modified);
                     if let Some(mtime) = remote_mtime {

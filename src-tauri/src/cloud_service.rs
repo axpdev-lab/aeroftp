@@ -577,6 +577,11 @@ pub struct CloudService {
     /// renames with zero rollback and zero post-sync index save.
     #[cfg(test)]
     simulate_crash_between_download_renames: bool,
+    /// Test-only switch that injects a post-promotion verification failure in
+    /// `install_staged_download_guarded_unix`, preserving the backup while
+    /// leaving the promoted destination on disk.
+    #[cfg(test)]
+    simulate_post_promote_verify_failure: bool,
 }
 
 /// What a transfer left, for the baseline: the time it left on the local file
@@ -703,6 +708,8 @@ impl CloudService {
             force_packaged_download_guard: false,
             #[cfg(test)]
             simulate_crash_between_download_renames: false,
+            #[cfg(test)]
+            simulate_post_promote_verify_failure: false,
         }
     }
 
@@ -1385,21 +1392,17 @@ impl CloudService {
             .unwrap_or(false)
     }
 
-    /// Finalize per-file completion side effects shared across single-file and
-    /// bulk transfers in both full scans and incremental passes:
-    /// - marks effective local mutations (`Download`, `KeepBoth`; `DeleteLocal`
-    ///   is recorded at the `remove_file` site),
-    /// - emits and durably records observed recovery backup notices for settled
-    ///   recoveries, explicitly excluding `UNSETTLED` uploads.
+    /// Finalize per-file recovery notice side effects shared across single-file
+    /// and bulk transfers in both full scans and incremental passes, explicitly
+    /// excluding `UNSETTLED` uploads. Local filesystem mutations are recorded
+    /// directly at each actual write/create/delete site rather than inferred
+    /// from the returned `SyncAction`.
     pub(super) fn finalize_completed_action(
         &self,
         config: &CloudConfig,
         comparison: &FileComparison,
         action: &SyncAction,
     ) {
-        if matches!(action, SyncAction::Download | SyncAction::KeepBoth) {
-            self.note_local_mutation();
-        }
         if self.is_path_unsettled(&comparison.relative_path) {
             return;
         }
@@ -5514,26 +5517,24 @@ impl CloudService {
                 let local_path = config.local_folder.join(local_rel);
 
                 if comparison.is_dir {
-                    // Create local directory
-                    match std::fs::create_dir_all(&local_path) {
-                        Ok(()) => {
-                            if Self::should_collect_verified_proofs() {
-                                if let Some(proof) = Self::capture_local_proof(&local_path) {
-                                    self.record_verified_entry(
-                                        crate::cloud_filter_packaged_policy::VerifiedLocalEntry {
-                                            relative_path: local_rel.to_string(),
-                                            is_dir: true,
-                                            proof,
-                                        },
-                                    );
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            tracing::warn!(
-                                "Failed to create directory {}: {}",
-                                local_path.display(),
-                                e
+                    // Create local directory; propagate failures so a failed
+                    // `create_dir_all` never reports success or records a
+                    // false local filesystem mutation.
+                    let existed = local_path.is_dir();
+                    std::fs::create_dir_all(&local_path).map_err(|e| {
+                        format!("Failed to create directory {}: {}", local_path.display(), e)
+                    })?;
+                    if !existed {
+                        self.note_local_mutation();
+                    }
+                    if Self::should_collect_verified_proofs() {
+                        if let Some(proof) = Self::capture_local_proof(&local_path) {
+                            self.record_verified_entry(
+                                crate::cloud_filter_packaged_policy::VerifiedLocalEntry {
+                                    relative_path: local_rel.to_string(),
+                                    is_dir: true,
+                                    proof,
+                                },
                             );
                         }
                     }
@@ -5642,6 +5643,19 @@ impl CloudService {
                                         Some(&mut crash_hook),
                                         None,
                                     )
+                                } else if self.simulate_post_promote_verify_failure {
+                                    let mut post_verify_hook = || -> Result<(), String> {
+                                        Err("SIMULATED_POST_PROMOTE_VERIFY_FAILURE".to_string())
+                                    };
+                                    Self::install_staged_download_guarded_unix(
+                                        &staging_path,
+                                        &local_path,
+                                        expected_pre,
+                                        remote_info.modified,
+                                        backup_path.as_deref(),
+                                        None,
+                                        Some(&mut post_verify_hook),
+                                    )
                                 } else {
                                     Self::install_staged_download_guarded(
                                         &staging_path,
@@ -5665,6 +5679,9 @@ impl CloudService {
                         };
                         match install_result {
                             Ok(installed_proof) => {
+                                // Transactional promotion succeeded and wrote the
+                                // destination on disk.
+                                self.note_local_mutation();
                                 if replacing_existing {
                                     // Record landing metadata BEFORE retiring the
                                     // pre-rename recovery fence, and retire it ONLY
@@ -5750,6 +5767,18 @@ impl CloudService {
                                 }
                             }
                             Err(err) => {
+                                if matches!(
+                                    &err,
+                                    crate::cloud_filter_packaged_policy::TransactionalReplaceError::Unrecovered {
+                                        backup_path: Some(_),
+                                        ..
+                                    }
+                                ) {
+                                    // Promotion succeeded (or backup moved) and
+                                    // post-install verification or rollback failed:
+                                    // the local filesystem was mutated.
+                                    self.note_local_mutation();
+                                }
                                 if replacing_existing {
                                     let root_still_captured = policy.root_identity.is_none()
                                         || LocalRootIdentity::read(&config.local_folder)
@@ -5789,6 +5818,7 @@ impl CloudService {
                             )
                             .await
                             .map_err(|e| format!("Download failed: {}", e))?;
+                        self.note_local_mutation();
                         if let Some(ref mtime) = remote_info.modified {
                             crate::preserve_remote_mtime_dt(&local_path, Some(*mtime));
                         }
@@ -5888,6 +5918,7 @@ impl CloudService {
                                 }
                                 match std::fs::rename(&staging_path, &local_path) {
                                     Ok(()) => {
+                                        self.note_local_mutation();
                                         let root_after_rename =
                                             LocalRootIdentity::read(&config.local_folder);
                                         if policy.root_identity.is_some()

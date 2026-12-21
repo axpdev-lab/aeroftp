@@ -6423,5 +6423,95 @@ fn round4_bulk_recovery_full_incremental_unsettled_sync_now_and_delete_local_mut
             );
             crate::sync::remove_sync_index(&local_str, &cfg.remote_folder);
         }
+
+        // --- Case 5: Failed dir create_dir_all propagates Err with wrote_local_files=false,
+        //             while post-promote verification failure (backup preserved) marks wrote_local_files=true ---
+        {
+            let root = tempfile::tempdir().unwrap();
+            let mut cfg = pair(root.path());
+            cfg.sync_direction = CompareDirection::Bidirectional;
+            let local_str = cfg.local_folder.to_string_lossy().into_owned();
+
+            // 5a. Regular file blocks directory creation at `blocked_dir`.
+            let blocker = root.path().join("blocked_dir");
+            std::fs::write(&blocker, b"file-blocks-mkdir").unwrap();
+            let svc_dir_err = CloudService::new();
+            svc_dir_err.init(cfg.clone()).await;
+            let mut remote = MemRemote::new();
+            let dir_cmp = crate::sync::FileComparison {
+                relative_path: "blocked_dir".to_string(),
+                local_relative_path: Some("blocked_dir".to_string()),
+                remote_relative_path: Some("blocked_dir".to_string()),
+                baseline_key: None,
+                is_dir: true,
+                status: crate::sync::SyncStatus::RemoteOnly,
+                local_info: None,
+                remote_info: Some(crate::sync::FileInfo {
+                    name: "blocked_dir".to_string(),
+                    path: "/remote/blocked_dir".to_string(),
+                    size: 0,
+                    modified: DateTime::<Utc>::from_timestamp(SYNCED_AT, 0),
+                    is_dir: true,
+                    checksum: None,
+                    checksum_alg: None,
+                }),
+                name_match_blocked: false,
+                sync_reason: String::new(),
+                previously_synced: false,
+                recovery_fence_keys: Vec::new(),
+                recovery_fence_tokens: Vec::new(),
+            };
+            let dir_res = svc_dir_err
+                .process_comparison_with_provider(
+                    &mut remote,
+                    &cfg,
+                    &dir_cmp,
+                    super::super::UpdatePolicy::default(),
+                )
+                .await;
+            assert!(
+                dir_res.is_err(),
+                "failed create_dir_all must propagate Err rather than returning Ok(Download)"
+            );
+            assert!(
+                !svc_dir_err.take_wrote_local_files(),
+                "failed create_dir_all must NOT set wrote_local_files=true"
+            );
+
+            // 5b. Packaged transactional download whose promotion succeeds but post-install
+            //     verification fails: preserves backup, returns Err, and sets wrote_local_files=true
+            //     because the promoted file mutated the local filesystem.
+            let doc_p = root.path().join("verify_fail.txt");
+            std::fs::write(&doc_p, b"old-local-copy").unwrap();
+            set_mtime(&doc_p, SYNCED_AT);
+            remote.put(
+                "/remote/verify_fail.txt",
+                b"new-remote-copy",
+                SYNCED_AT + 80,
+            );
+
+            let mut svc_post_fail = CloudService::new();
+            svc_post_fail.force_packaged_download_guard = true;
+            svc_post_fail.simulate_post_promote_verify_failure = true;
+            svc_post_fail.init(cfg.clone()).await;
+            let res_post_fail = svc_post_fail
+                .perform_full_sync_with_provider(&mut remote)
+                .await
+                .unwrap();
+            assert!(
+                !res_post_fail.errors.is_empty(),
+                "injected post-promote verification failure must report an error"
+            );
+            assert_eq!(
+                std::fs::read(&doc_p).unwrap(),
+                b"new-remote-copy",
+                "promoted destination bytes are on disk after post-promote verification failure"
+            );
+            assert!(
+                svc_post_fail.take_wrote_local_files(),
+                "successful promotion followed by verification failure MUST mark wrote_local_files=true"
+            );
+            crate::sync::remove_sync_index(&local_str, &cfg.remote_folder);
+        }
     });
 }

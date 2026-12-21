@@ -24748,8 +24748,11 @@ async fn ack_cloud_recovery_backup_notices(
 }
 
 /// Invalidate sibling enabled pairs sharing the same local sync root after a
-/// background cycle where at least one primary pair actually mutated local
-/// files (`Download`, `KeepBoth`, or `DeleteLocal`).
+/// packaged (MSIX) background cycle where at least one primary pair actually
+/// mutated local files (`Download`, `KeepBoth`, or `DeleteLocal`).
+///
+/// Unpackaged builds (`is_packaged == false`) return `false` without mutating
+/// the ledger so MSI/NSIS/portable scheduling stays untouched.
 ///
 /// Each element in `primary_runs` is `(placed_key, ran_full_scan, wrote_local_files)`.
 /// Only siblings that did NOT complete a full scan *after* the last local
@@ -24757,10 +24760,11 @@ async fn ack_cloud_recovery_backup_notices(
 /// runs its follow-up full scan and only uploads or deletes remotely
 /// (`wrote_local_files == false`), no re-invalidation occurs (no scan loops).
 fn reconcile_shared_root_local_mutations(
+    is_packaged: bool,
     ledger: &mut cloud_scan_schedule::ScanLedger,
     primary_runs: &[(String, bool, bool)],
 ) -> bool {
-    if primary_runs.len() <= 1 {
+    if !is_packaged || primary_runs.len() <= 1 {
         return false;
     }
     let Some(last_mutator_idx) = primary_runs
@@ -24784,15 +24788,20 @@ fn reconcile_shared_root_local_mutations(
     invalidated_any
 }
 
-/// Invalidate enabled sibling pairs sharing `local_folder` when manual
-/// `Sync Now` actually mutated local files (`Download`, `KeepBoth`, or
-/// `DeleteLocal`).
+/// Invalidate enabled sibling pairs sharing `local_folder` when packaged
+/// (MSIX) manual `Sync Now` actually mutated local files (`Download`,
+/// `KeepBoth`, or `DeleteLocal`). Unpackaged builds return `false` without
+/// mutating the ledger.
 fn invalidate_shared_root_siblings_for_manual_sync(
+    is_packaged: bool,
     ledger: &mut cloud_scan_schedule::ScanLedger,
     local_folder: &std::path::Path,
     mutator_key: &str,
     enabled_configs: &[cloud_config::CloudConfig],
 ) -> bool {
+    if !is_packaged {
+        return false;
+    }
     let mut invalidated_any = false;
     for other in enabled_configs {
         if !crate::cloud_filter_packaged_policy::packaged_paths_equal(
@@ -24865,18 +24874,19 @@ async fn trigger_cloud_sync(
                     .as_secs(),
                 Ordering::SeqCst,
             );
-            if outcome.wrote_local_files {
+            if outcome.wrote_local_files && crate::windows_packaging::is_packaged() {
                 let enabled_cfgs = enabled_cloud_configs();
                 let invalidated = {
                     let mut guard = cloud_scan_schedule::ledger();
                     invalidate_shared_root_siblings_for_manual_sync(
+                        true,
                         &mut guard,
                         &cfg.local_folder,
                         &outcome.scheduler_key,
                         &enabled_cfgs,
                     )
                 };
-                if invalidated && crate::windows_packaging::is_packaged() {
+                if invalidated {
                     let _ = sync_badge::update_directory_state_with_scope_for_epoch(
                         &cfg.local_folder,
                         sync_badge::SyncBadgeState::New,
@@ -26021,15 +26031,6 @@ async fn background_sync_worker_for_epoch(app: Option<AppHandle>, worker_epoch: 
                                 {
                                     root_has_pending_work = true;
                                 }
-                                {
-                                    let mut guard = ledger();
-                                    if reconcile_shared_root_local_mutations(
-                                        &mut guard,
-                                        &primary_run_summaries,
-                                    ) {
-                                        root_has_pending_work = true;
-                                    }
-                                }
                                 if let Some(scope) = pre_cycle_scope.as_mut() {
                                     for raw in report.aeroignore_snapshots {
                                         if !scope.aeroignore_snapshots.contains(&raw) {
@@ -26102,9 +26103,13 @@ async fn background_sync_worker_for_epoch(app: Option<AppHandle>, worker_epoch: 
                     })
                     .map(|(_, placed_key)| placed_key.clone())
                     .collect();
-                {
+                if crate::windows_packaging::is_packaged() {
                     let mut guard = ledger();
-                    if reconcile_shared_root_local_mutations(&mut guard, &primary_run_summaries) {
+                    if reconcile_shared_root_local_mutations(
+                        true,
+                        &mut guard,
+                        &primary_run_summaries,
+                    ) {
                         root_has_pending_work = true;
                     }
                 }
@@ -30318,6 +30323,7 @@ mod background_sync_quit_guard_tests {
 
         // 1. Pair A writes locally (Download or DeleteLocal) while Pair B is Idle.
         let invalidated = reconcile_shared_root_local_mutations(
+            true,
             &mut ledger,
             &[(k_a.clone(), true, true), (k_b.clone(), false, false)],
         );
@@ -30343,6 +30349,7 @@ mod background_sync_quit_guard_tests {
             false,
         );
         let loop_invalidated = reconcile_shared_root_local_mutations(
+            true,
             &mut ledger,
             &[(k_a.clone(), false, false), (k_b.clone(), true, false)],
         );
@@ -30361,6 +30368,7 @@ mod background_sync_quit_guard_tests {
         //    - Pair B ran Full BEFORE Pair A mutated -> Pair B must be invalidated.
         let mut l_prior = cloud_scan_schedule::ScanLedger::default();
         assert!(reconcile_shared_root_local_mutations(
+            true,
             &mut l_prior,
             &[(k_b.clone(), true, false), (k_a.clone(), true, true)],
         ));
@@ -30369,6 +30377,7 @@ mod background_sync_quit_guard_tests {
         //    - Pair B ran only Incremental (pre-mutation plan) AFTER Pair A mutated -> invalidated.
         let mut l_inc = cloud_scan_schedule::ScanLedger::default();
         assert!(reconcile_shared_root_local_mutations(
+            true,
             &mut l_inc,
             &[(k_a.clone(), true, true), (k_b.clone(), false, false)],
         ));
@@ -30377,6 +30386,7 @@ mod background_sync_quit_guard_tests {
         //    - Pair B ran Full AFTER Pair A mutated and did not write locally -> already reconciled.
         let mut l_post = cloud_scan_schedule::ScanLedger::default();
         assert!(!reconcile_shared_root_local_mutations(
+            true,
             &mut l_post,
             &[(k_a.clone(), true, true), (k_b.clone(), true, false)],
         ));
@@ -30387,6 +30397,7 @@ mod background_sync_quit_guard_tests {
         let mut l_manual = cloud_scan_schedule::ScanLedger::default();
         let all_enabled = vec![p_a.clone(), p_b.clone(), p_other.clone()];
         assert!(invalidate_shared_root_siblings_for_manual_sync(
+            true,
             &mut l_manual,
             &p_a.local_folder,
             &k_a,
@@ -30395,6 +30406,25 @@ mod background_sync_quit_guard_tests {
         assert!(l_manual.has_pending_full_scan(&k_b));
         assert!(!l_manual.has_pending_full_scan(&k_a));
         assert!(!l_manual.has_pending_full_scan(&k_other));
+
+        // 5. Unpackaged builds (MSI/NSIS/portable, `is_packaged == false`) must
+        //    NEVER mutate the ledger in either background cycles or manual Sync Now.
+        let mut l_unpackaged = cloud_scan_schedule::ScanLedger::default();
+        assert!(!reconcile_shared_root_local_mutations(
+            false,
+            &mut l_unpackaged,
+            &[(k_a.clone(), true, true), (k_b.clone(), false, false)],
+        ));
+        assert!(!invalidate_shared_root_siblings_for_manual_sync(
+            false,
+            &mut l_unpackaged,
+            &p_a.local_folder,
+            &k_a,
+            &all_enabled,
+        ));
+        assert!(!l_unpackaged.has_pending_full_scan(&k_a));
+        assert!(!l_unpackaged.has_pending_full_scan(&k_b));
+        assert!(!l_unpackaged.has_pending_full_scan(&k_other));
     }
 }
 
