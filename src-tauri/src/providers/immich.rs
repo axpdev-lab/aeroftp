@@ -223,6 +223,7 @@ pub struct ImmichProvider {
     /// Reverse album cache: album ID -> album name
     album_id_to_name: HashMap<String, String>,
     account_email: Option<String>,
+    account_id: Option<String>,
     server_version: Option<String>,
 }
 
@@ -261,6 +262,7 @@ impl ImmichProvider {
             album_cache: HashMap::new(),
             album_id_to_name: HashMap::new(),
             account_email: None,
+            account_id: None,
             server_version: None,
         }
     }
@@ -640,6 +642,13 @@ impl ImmichProvider {
     }
 }
 
+impl ImmichProvider {
+    fn apply_user(&mut self, user: &ImmichUser) {
+        self.account_id = user.id.clone();
+        self.account_email = user.email.clone();
+    }
+}
+
 #[async_trait]
 impl StorageProvider for ImmichProvider {
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
@@ -658,7 +667,18 @@ impl StorageProvider for ImmichProvider {
         self.account_email.clone()
     }
 
+    fn sync_namespace_identity(&self) -> Option<String> {
+        let account_id = self
+            .account_id
+            .as_deref()
+            .filter(|account_id| !account_id.trim().is_empty())?;
+        self.connected
+            .then(|| serde_json::json!(["immich", account_id]).to_string())
+    }
+
     async fn connect(&mut self) -> Result<(), ProviderError> {
+        self.account_id = None;
+        self.account_email = None;
         // 1. Ping
         let ping_url = self.api_url("/server/ping");
         let ping_resp = self
@@ -701,7 +721,7 @@ impl StorageProvider for ImmichProvider {
         if let Ok(resp) = self.client.get(&me_url).send().await {
             if resp.status().is_success() {
                 if let Ok(user) = resp.json::<ImmichUser>().await {
-                    self.account_email = user.email.clone();
+                    self.apply_user(&user);
                 }
             }
         }
@@ -732,6 +752,7 @@ impl StorageProvider for ImmichProvider {
         self.album_cache.clear();
         self.album_id_to_name.clear();
         self.account_email = None;
+        self.account_id = None;
         self.server_version = None;
         info!("Disconnected from Immich");
         Ok(())
@@ -1558,6 +1579,59 @@ impl StorageProvider for ImmichProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn connect_account_for_test(provider: &mut ImmichProvider, account_id: &str) {
+        provider.connected = true;
+        let user: ImmichUser = serde_json::from_value(serde_json::json!({
+            "id": account_id,
+            "email": "shared@example.test"
+        }))
+        .unwrap();
+        provider.apply_user(&user);
+    }
+
+    #[tokio::test]
+    async fn immich_identity_uses_user_id_not_email() {
+        let mut provider = ImmichProvider::new(ImmichConfig::new("https://immich.test", "key"));
+        assert!(provider.sync_namespace_identity().is_none());
+
+        connect_account_for_test(&mut provider, "user-a");
+        let stable = serde_json::json!(["immich", "user-a"]).to_string();
+        assert_eq!(
+            provider.sync_namespace_identity().as_deref(),
+            Some(stable.as_str())
+        );
+        assert!(!stable.contains("shared@example.test"));
+
+        connect_account_for_test(&mut provider, "user-a");
+        assert_eq!(
+            provider.sync_namespace_identity().as_deref(),
+            Some(stable.as_str())
+        );
+        provider.account_email = Some("renamed@example.test".to_string());
+        assert_eq!(
+            provider.sync_namespace_identity().as_deref(),
+            Some(stable.as_str())
+        );
+
+        connect_account_for_test(&mut provider, "user-b");
+        assert_ne!(
+            provider.sync_namespace_identity().as_deref(),
+            Some(stable.as_str())
+        );
+
+        let user: ImmichUser = serde_json::from_value(serde_json::json!({
+            "email": "fallback@example.test"
+        }))
+        .unwrap();
+        provider.apply_user(&user);
+        assert!(provider.sync_namespace_identity().is_none());
+
+        provider.disconnect().await.unwrap();
+        assert!(provider.account_id.is_none());
+        assert!(provider.account_email.is_none());
+        assert!(provider.sync_namespace_identity().is_none());
+    }
 
     /// An Immich 3.x server, in the two respects this file gets wrong.
     ///
