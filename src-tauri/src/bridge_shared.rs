@@ -3219,6 +3219,8 @@ mod tests {
         assert_eq!(label, telnyx_profile_label(" KEY123 "));
         assert_ne!(label, telnyx_profile_label("KEY124"));
         assert!(label.starts_with("telnyx-") && label.len() == "telnyx-".len() + 12);
+        // The frontend `telnyxProfileLabel` pins the same value (telnyxForm.test.ts).
+        assert_eq!(label, "telnyx-b80026d579eb");
         assert!(!label.contains("KEY123"));
         assert!(is_telnyx_profile_label(&label));
         assert!(!is_telnyx_profile_label("telnyx-KEY123"));

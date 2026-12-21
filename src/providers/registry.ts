@@ -223,6 +223,26 @@ const COMMON_FIELDS = {
 // Provider Definitions
 // ============================================================================
 
+/** Labels that only restate "access key" / "secret": the form keeps its translated generic ones. */
+const GENERIC_S3_CREDENTIAL_LABELS = new Set([
+    'access key', 'access key id', 'secret', 'secret key', 'secret access key',
+]);
+
+/**
+ * The label an S3 preset gives its own credential field, or `undefined` when it
+ * keeps the generic one. The form shows the vendor's term (Telnyx an API key,
+ * Backblaze a key ID and an application key) instead of
+ * "Access Key ID" / "Secret Access Key"; a preset that only restates the generic
+ * label ("Access key", "Secret", in any case) keeps the translated generic one.
+ */
+export const s3PresetCredentialLabel = (
+    provider: Pick<ProviderConfig, 'fields'> | null | undefined,
+    key: 'username' | 'password',
+): string | undefined => {
+    const label = provider?.fields?.find((field) => field.key === key)?.label?.trim();
+    return label && !GENERIC_S3_CREDENTIAL_LABELS.has(label.toLowerCase()) ? label : undefined;
+};
+
 export const PROVIDERS: ProviderConfig[] = [
     // =========================================================================
     // GENERIC / CUSTOM PROVIDERS (always available)
@@ -1078,22 +1098,14 @@ export const PROVIDERS: ProviderConfig[] = [
         stable: true,
         fields: [
             // Telnyx checks only the access key id, which is the account API key.
-            // The key is stored as the profile secret; `username` holds a label
-            // that lists, search and exports may show.
-            {
-                ...COMMON_FIELDS.accessKeyId,
-                label: 'Profile label',
-                type: 'text',
-                helpText: 'Any name to tell this account apart in lists, for example its email. Never the API key',
-                // A live warning, not a block: a value shaped like a Telnyx API key
-                // (`KEY` and a long run of letters and digits) in the label would be
-                // shown in lists. The shape is the documented example, not a contract.
-                pattern: '^(?!KEY[0-9A-Za-z_-]{16,}$)',
-            },
+            // The form asks only that key and stores it as the profile secret;
+            // `username` gets a non-secret label derived from it
+            // (`telnyxProfileLabel`), the same one an import writes.
             {
                 ...COMMON_FIELDS.secretAccessKey,
                 label: 'Telnyx API Key',
-                helpText: 'Mission Control Portal → Account → API Keys. It controls your whole Telnyx account: a key scoped to storage is safer. Kept as a secret, never shown in lists',
+                placeholder: 'KEY01...',
+                helpText: 'Mission Control Portal → Account Settings → API Keys. Paste the whole key, shown only once when it is created (the Key Identifier in the list is not the key). It controls your whole Telnyx account. Kept as a secret, never shown in lists',
             },
             { ...COMMON_FIELDS.bucket, helpText: 'A bucket answers only in its home region. The free tier covers the US regions only' },
             {

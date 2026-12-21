@@ -399,6 +399,22 @@ const isTelnyxEndpoint = (server?: string | null): boolean => {
 export const s3OffersShareLinks = (providerId?: string | null, server?: string | null): boolean =>
   canonicalPresetId(providerId) !== 'telnyx' && !isTelnyxEndpoint(server);
 
+/**
+ * The non-secret `username` of a Telnyx profile: `telnyx-` and the first 12
+ * hex characters of SHA-256 of the trimmed API key, the label the Rust
+ * `bridge_shared::telnyx_profile_label` gives an imported profile. The form
+ * asks only the key (the secret); lists, search and dedup read this label, so
+ * two profiles of one key are one account and the key is never shown.
+ * An empty key gives an empty label.
+ */
+export const telnyxProfileLabel = async (apiKey: string): Promise<string> => {
+  const key = apiKey.trim();
+  if (!key) return '';
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(key));
+  const hex = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
+  return `telnyx-${hex.slice(0, 12)}`;
+};
+
 /** Fastly has no object versions, so it has no version-based trash view. */
 export const s3PresetOffersTrash = (providerId?: string | null): boolean =>
   canonicalPresetId(providerId) !== "fastly";

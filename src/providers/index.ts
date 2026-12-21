@@ -33,4 +33,5 @@ export {
     endpointNeedsCleartextConsent,
     parseS3EndpointParams,
     R2_JURISDICTIONS,
+    s3PresetCredentialLabel,
 } from './registry';
