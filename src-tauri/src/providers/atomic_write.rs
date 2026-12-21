@@ -1665,8 +1665,8 @@ pub(crate) mod temp_claim {
     }
 
     /// Makes this thread's claims answer as on a filesystem whose locks are
-    /// not used, until set back.
-    #[cfg(test)]
+    /// not used, until set back. Only the Linux tests can tell the two apart.
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn set_cannot_tell(cannot: bool) {
         CANNOT_TELL.with(|cell| cell.set(cannot));
     }
