@@ -9,7 +9,8 @@ import { WebLinksAddon } from '@xterm/addon-web-links';
 import { Terminal as TerminalIcon, Play, Square, RotateCcw, Plus, X, Palette, ZoomIn, ZoomOut, ChevronDown, Globe } from 'lucide-react';
 import { invoke } from '@tauri-apps/api/core';
 import '@xterm/xterm/css/xterm.css';
-import { createTauriListener } from '../../hooks/useTauriListener';
+import { listen } from '@tauri-apps/api/event';
+import { guardedUnlisten } from '../../hooks/useTauriListener';
 import { onVaultReady, secureGetWithFallback, secureStoreAndClean } from '../../utils/secureStorage';
 
 // ============ Terminal Themes ============
@@ -805,22 +806,24 @@ export const SSHTerminal: React.FC<SSHTerminalProps> = ({
         return () => container?.removeEventListener('keydown', handler);
     }, [settings.fontSize, updateSettings]);
 
-    // Setup PTY listener for a tab
-    const setupListener = useCallback((tabId: string) => {
+    // Setup PTY listener for a tab. Resolves once the backend has registered
+    // the listeners: an event emitted before that is lost.
+    const setupListener = useCallback(async (tabId: string) => {
         // Clean previous
         disposeTabListeners(tabId);
 
         const sessionId = ptySessionIds.current.get(tabId);
         const eventName = sessionId ? `pty-output-${sessionId}` : 'pty-output';
 
-        const outputUnlisten = createTauriListener<string>(eventName, (event) => {
+        const output = listen<string>(eventName, (event) => {
             const xterm = xtermInstances.current.get(tabId);
             if (xterm) xterm.write(event.payload);
         });
+        const outputUnlisten = guardedUnlisten(output);
 
         // Listen for SSH shell close events
         if (sessionId?.startsWith('ssh-shell-')) {
-            const closeUnlisten = createTauriListener<string>(`ssh-shell-closed-${sessionId}`, () => {
+            const closed = listen<string>(`ssh-shell-closed-${sessionId}`, () => {
                 connectedTabs.current.delete(tabId);
                 ptySessionIds.current.delete(tabId);
                 setTabs(prev => prev.map(t => t.id === tabId ? { ...t, isConnected: false, isConnecting: false } : t));
@@ -830,12 +833,15 @@ export const SSHTerminal: React.FC<SSHTerminalProps> = ({
                     xterm.writeln('\x1b[33mSSH connection closed.\x1b[0m');
                 }
             });
+            const closeUnlisten = guardedUnlisten(closed);
             unlistenFns.current.set(tabId, () => {
                 outputUnlisten();
                 closeUnlisten();
             });
+            await Promise.all([output, closed]);
         } else {
             unlistenFns.current.set(tabId, outputUnlisten);
+            await output;
         }
     }, [disposeTabListeners]);
 
@@ -882,7 +888,7 @@ export const SSHTerminal: React.FC<SSHTerminalProps> = ({
                 ptySessionIds.current.set(tabId, sessionId);
             }
 
-            setupListener(tabId);
+            const listening = setupListener(tabId);
 
             connectedTabs.current.add(tabId);
             setTabs(prev => prev.map(t => t.id === tabId ? { ...t, isConnected: true, isConnecting: false } : t));
@@ -891,6 +897,14 @@ export const SSHTerminal: React.FC<SSHTerminalProps> = ({
             if (xterm) {
                 xterm.clear();
                 xterm.writeln('');
+            }
+
+            // The backend holds the shell's output back until the listeners
+            // are in place and the screen is cleared.
+            await listening;
+            if (tab.type === 'ssh' && sessionId) {
+                // Fails only when the session is already gone.
+                await invoke('ssh_shell_ready', { sessionId }).catch(() => {});
             }
 
             // Resize (local PTY only: SSH shell resize is a no-op currently)
