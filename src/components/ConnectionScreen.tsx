@@ -16,7 +16,7 @@ import { protonModeOf, runProtonModeSwitch, type ProtonSwitchPlan } from '../uti
 import { pickFile, pickSave } from '../utils/pickPath';
 import { gitlabInstanceOf, gitlabOptionsForServer, namesSelfHostedGitLab } from '../utils/gitlabWeb';
 import { FolderOpen, ChevronDown, Save, Copy, Cloud, Check, Settings, Clock, Folder, X, Lock, Eye, EyeOff, ExternalLink, Shield, ShieldCheck, KeyRound, Loader2, Image, Info, Pencil, Link2, ArrowRightLeft, RefreshCw, Usb } from 'lucide-react';
-import { ConnectionParams, ProviderType, ProviderOptions, DeviceFingerprint, isOAuthProvider, isAeroCloudProvider, isFourSharedProvider, isNativeApiProtocol, isSshProtocol, providerServesQuota, providerSupportsCryptOverlay, ServerProfile } from '../types';
+import { ConnectionParams, ProviderType, ProviderOptions, DeviceFingerprint, isOAuthProvider, isAeroCloudProvider, isFourSharedProvider, isNativeApiProtocol, isSshProtocol, providerServesQuota, providerSupportsCryptOverlay, ServerProfile, telnyxProfileLabel } from '../types';
 import type { CryptSecretForm } from '../types';
 import { cryptSecretForms, hydratedSecretForms, secretFormsHalfRecorded } from '../utils/cryptSecretForm';
 import { expandUsernameInPath, hasUnresolvedUsernameTemplate, USERNAME_TEMPLATE_UNRESOLVED } from '../utils/usernameTemplate';
@@ -57,7 +57,7 @@ import { OAuthConnect } from './OAuthConnect';
 import { AlertDialog } from './Dialogs';
 import { IconPickerDialog } from './IconPickerDialog';
 import { optionsAcrossSshSwitch, presetFitsProtocol, storedPresetForSave, SWITCHABLE_PROTOCOLS } from '../utils/protocolSwitch';
-import { getProviderById, resolveS3Endpoint, resolveProfileS3Location, presetDefaultS3Region, parseS3EndpointParams, ProviderConfig } from '../providers';
+import { getProviderById, resolveS3Endpoint, resolveProfileS3Location, presetDefaultS3Region, parseS3EndpointParams, s3PresetCredentialLabel, ProviderConfig } from '../providers';
 import { isBlompAuthUrl, swiftOptionsForAuthUrl } from './swiftAuthUrl';
 import { credentialShapePresetId } from './credentialShapePreset';
 import { getProviderDocsUrl, PROVIDER_DOCS_INDEX } from '../providers/docsLinks';
@@ -455,6 +455,26 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
     const credentialProvider = credentialPresetId ? getProviderById(credentialPresetId) : null;
     const usernameField = credentialProvider?.fields?.find(f => f.key === 'username');
     const passwordField = credentialProvider?.fields?.find(f => f.key === 'password');
+
+    // Telnyx asks only the API key: the form has no username field, and the
+    // profile's `username` is the label derived from the key, written as the
+    // key changes. The latest params are read again when the digest arrives,
+    // so an edit made meanwhile is kept and a key changed since is not labelled.
+    const telnyxKeyOnly = protocol === 's3' && credentialProvider?.id === 'telnyx';
+    const latestParamsRef = useRef(connectionParams);
+    useLayoutEffect(() => { latestParamsRef.current = connectionParams; }, [connectionParams]);
+    useEffect(() => {
+        if (!telnyxKeyOnly) return;
+        const key = connectionParams.password.trim();
+        let live = true;
+        void telnyxProfileLabel(key).then((label) => {
+            const latest = latestParamsRef.current;
+            if (!live || latest.password.trim() !== key || latest.username === label) return;
+            onConnectionParamsChange({ ...latest, username: label });
+        });
+        return () => { live = false; };
+        // eslint-disable-next-line react-hooks/exhaustive-deps -- relabel only when the key or the preset changes
+    }, [telnyxKeyOnly, connectionParams.password]);
     const usernamePatternIssue = fieldPatternIssue(usernameField, connectionParams.username);
     const passwordPatternIssue = fieldPatternIssue(passwordField, connectionParams.password);
     // A preset's own text names a control of this form by reference, resolved
@@ -2818,7 +2838,9 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
     // Dynamic username label based on protocol
     const getUsernameLabel = () => {
         if (protocol === 'peer') return t('aeroShare.dialog.aliasLabel');
-        if (protocol === 's3') return t('connection.accessKeyId');
+        // An S3 preset may name its own credential (Telnyx: a profile label, never
+        // the API key); only a preset without one reads the generic label.
+        if (protocol === 's3') return s3PresetCredentialLabel(credentialProvider, 'username') ?? t('connection.accessKeyId');
         if (protocol === 'azure') return t('connection.azureAccountName');
         if (protocol === 'github') return t('github.ownerRepo');
         if (protocol === 'gitlab') return t('gitlab.projectPath');
@@ -2889,7 +2911,7 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
 
     // Dynamic password label based on protocol
     const getPasswordLabel = () => {
-        if (protocol === 's3') return t('connection.secretAccessKey');
+        if (protocol === 's3') return s3PresetCredentialLabel(credentialProvider, 'password') ?? t('connection.secretAccessKey');
         if (protocol === 'azure') return t('connection.azureAccessKey');
         if (protocol === 'github') return t('github.personalAccessToken');
         if (protocol === 'gitlab') return t('gitlab.accessToken');
@@ -6400,6 +6422,7 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
                                                 </div>
                                             </div>
                                         )}
+                                        {!telnyxKeyOnly && (
                                         <div>
                                             {renderUsernameLabel()}
                                             <div className="relative">
@@ -6426,6 +6449,7 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
                                                 <p className="text-xs text-gray-500 mt-1">{presetText(usernameField.helpText)}</p>
                                             )}
                                         </div>
+                                        )}
                                         {/* Password: not applicable to an AeroShare friend (peer carries
                                             no password; the binding rides in options.peer*). */}
                                         {!isPeer && (
@@ -6437,7 +6461,7 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
                                                     value={connectionParams.password}
                                                     onChange={(e) => onConnectionParamsChange({ ...connectionParams, password: e.target.value })}
                                                     className={`w-full px-4 py-2.5 ${isFilenDesktopBridge ? 'pr-20' : 'pr-12'} bg-gray-50 dark:bg-gray-700 border rounded-lg text-sm ${filenBridgeCredentialIssue ? 'border-amber-500' : passwordPatternIssue ? 'border-amber-500' : 'border-gray-300 dark:border-gray-600'}`}
-                                                    placeholder={t('connection.passwordPlaceholder')}
+                                                    placeholder={protocol === 's3' && passwordField?.placeholder ? presetText(passwordField.placeholder) : t('connection.passwordPlaceholder')}
                                                     maxLength={isFilenDesktopBridge ? FILEN_BRIDGE_MAX_LENGTH : undefined}
                                                     aria-invalid={!!filenBridgeCredentialIssue || !!passwordPatternIssue}
                                                 />
