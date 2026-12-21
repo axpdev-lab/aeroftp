@@ -300,8 +300,22 @@ struct FileRow {
     content_hash: Option<String>,
     #[serde(default)]
     current_version: Option<u64>,
-    #[serde(default, deserialize_with = "de_flag")]
-    is_trash_root: bool,
+    /// Dosya sends this on trashed folders only: see [`FileRow::is_trash_item`].
+    #[serde(default)]
+    is_trash_root: Option<serde_json::Value>,
+}
+
+impl FileRow {
+    /// Whether a row of the top-level trash listing is an item of its own
+    /// there. File rows do not carry `is_trash_root`, so a missing flag
+    /// counts; only a stated `false` says the file went with its folder.
+    fn is_trash_item(&self) -> bool {
+        match &self.is_trash_root {
+            Some(serde_json::Value::Bool(root)) => *root,
+            Some(serde_json::Value::Number(root)) => root.as_i64() != Some(0),
+            _ => true,
+        }
+    }
 }
 
 /// What `GET /files/<id>` or `GET /folders/<id>` says of an item's place:
@@ -1395,7 +1409,7 @@ impl DosyaProvider {
             entry.metadata.insert("kind".into(), "folder".into());
             out.push(entry);
         }
-        for file in listing.files.iter().filter(|f| f.is_trash_root) {
+        for file in listing.files.iter().filter(|f| f.is_trash_item()) {
             let mut entry = Self::file_entry(file, format!("/{}", file.name));
             entry.metadata.insert("kind".into(), "file".into());
             out.push(entry);
@@ -1554,7 +1568,7 @@ impl DosyaProvider {
                 trash
                     .files
                     .iter()
-                    .filter(|f| f.id == id && f.name == name && f.is_trash_root)
+                    .filter(|f| f.id == id && f.name == name && f.is_trash_item())
                     .collect(),
                 trash
                     .folders
@@ -1575,7 +1589,9 @@ impl DosyaProvider {
                         .files
                         .iter()
                         .filter(|f| {
-                            f.name == name && f.is_trash_root && stated_parent(&f.folder_id) == here
+                            f.name == name
+                                && f.is_trash_item()
+                                && stated_parent(&f.folder_id) == here
                         })
                         .collect(),
                     trash
@@ -3469,8 +3485,7 @@ mod tests {
         fn file_json(f: &File) -> serde_json::Value {
             serde_json::json!({ "id": f.id, "name": f.name, "size_bytes": f.data.len(),
                 "folder_id": f.folder, "content_hash": f.hash, "current_version": f.version,
-                "updated_at": 1_700_000_100.0, "mime_type": "application/octet-stream",
-                "is_trash_root": f.deleted })
+                "updated_at": 1_700_000_100.0, "mime_type": "application/octet-stream" })
         }
         fn live_file(&self, id: &str) -> Option<usize> {
             self.files.iter().position(|f| f.id == id)
@@ -4951,6 +4966,25 @@ mod tests {
         assert_eq!(provider.empty_trash().await.unwrap(), 1);
         assert_eq!(state.lock().unwrap().files.len(), 1);
         assert!(log_of(&state).contains(&format!("PUT /api/files/{id}")));
+    }
+
+    #[test]
+    fn a_trashed_file_counts_unless_the_row_says_it_is_not_a_root() {
+        let row = |flag: Option<serde_json::Value>| {
+            let mut row = serde_json::json!({ "id": "file_1", "name": "a.txt" });
+            if let Some(flag) = flag {
+                row["is_trash_root"] = flag;
+            }
+            serde_json::from_value::<FileRow>(row)
+                .unwrap()
+                .is_trash_item()
+        };
+        assert!(row(None), "Dosya leaves the flag out of file rows");
+        assert!(row(Some(serde_json::json!(null))));
+        assert!(row(Some(serde_json::json!(true))));
+        assert!(row(Some(serde_json::json!(1))));
+        assert!(!row(Some(serde_json::json!(false))));
+        assert!(!row(Some(serde_json::json!(0))));
     }
 
     // ─── Rename, move, copy, mkdir ───
