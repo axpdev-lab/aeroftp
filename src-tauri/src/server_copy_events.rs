@@ -1,0 +1,333 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
+
+//! The `transfer_event`s of a server-side copy started from the GUI.
+//!
+//! `provider_server_copy` used to await the copy in silence, so a long S3
+//! folder copy gave no sign of life until its end (#1633). A
+//! [`ServerCopyEvents`] is the copy's [`ServerCopyObserver`]: it sends `start`
+//! before the copy, a `progress` for the plan and for each object the provider
+//! reports, and one terminal `complete`, `error` or `cancelled`, all with the
+//! direction [`SERVER_COPY_DIRECTION`]. A provider that copies in one opaque
+//! request reports no object, so between `start` and the end there is no
+//! `progress` at all, and the GUI shows a copy without a count.
+//!
+//! A `progress` of this direction always carries `total_files`, so
+//! `transferred` and `total` are object counts, never bytes.
+
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+
+use crate::providers::server_copy_progress::stopped_copy_message;
+use crate::providers::{ProviderError, ServerCopyObserver};
+use crate::transfer_event_sink::TransferEventSink;
+use crate::{TransferEvent, TransferProgress};
+
+/// The `direction` of every event of a server-side copy.
+pub const SERVER_COPY_DIRECTION: &str = "server-copy";
+
+/// The progress of a server-side copy that has confirmed `copied` of `total`
+/// objects. Speed and ETA stay 0: the bytes never cross this host, and a count
+/// of objects of unknown sizes gives no honest rate.
+pub fn server_copy_progress(
+    transfer_id: &str,
+    filename: &str,
+    path: &str,
+    copied: u64,
+    total: u64,
+) -> TransferProgress {
+    // No total yet reads as 0 %.
+    let percentage = copied
+        .min(total)
+        .saturating_mul(100)
+        .checked_div(total)
+        .unwrap_or(0) as u8;
+    TransferProgress {
+        transfer_id: transfer_id.to_string(),
+        filename: filename.to_string(),
+        transferred: copied,
+        total,
+        percentage,
+        speed_bps: 0,
+        eta_seconds: 0,
+        direction: SERVER_COPY_DIRECTION.to_string(),
+        total_files: Some(total),
+        path: Some(path.to_string()),
+    }
+}
+
+/// The name a copy is shown by: the last component of its source.
+fn leaf_name(path: &str) -> String {
+    let trimmed = path.trim_end_matches('/');
+    match trimmed.rsplit('/').next() {
+        Some(leaf) if !leaf.is_empty() => leaf.to_string(),
+        _ => path.to_string(),
+    }
+}
+
+/// One GUI server-side copy, from its `start` to its terminal event.
+pub struct ServerCopyEvents {
+    sink: Arc<dyn TransferEventSink>,
+    transfer_id: String,
+    filename: String,
+    from: String,
+    to: String,
+    /// The provider state's soft-stop flag, which the hard cancel raises too.
+    stop: Arc<AtomicBool>,
+    total: AtomicU64,
+    copied: AtomicU64,
+}
+
+impl ServerCopyEvents {
+    /// The events of the copy of `from` to `to`, keyed by `transfer_id`; the
+    /// copy stops between objects once `stop` is raised.
+    pub fn new(
+        sink: Arc<dyn TransferEventSink>,
+        transfer_id: String,
+        from: &str,
+        to: &str,
+        stop: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            sink,
+            transfer_id,
+            filename: leaf_name(from),
+            from: from.to_string(),
+            to: to.to_string(),
+            stop,
+            total: AtomicU64::new(0),
+            copied: AtomicU64::new(0),
+        }
+    }
+
+    fn event(
+        &self,
+        event_type: &str,
+        message: Option<String>,
+        progress: Option<TransferProgress>,
+    ) -> TransferEvent {
+        TransferEvent {
+            event_type: event_type.to_string(),
+            transfer_id: self.transfer_id.clone(),
+            filename: self.filename.clone(),
+            direction: SERVER_COPY_DIRECTION.to_string(),
+            message,
+            progress,
+            path: Some(self.from.clone()),
+            delta_stats: None,
+            fallback_reason: None,
+        }
+    }
+
+    fn emit_progress(&self) {
+        let progress = server_copy_progress(
+            &self.transfer_id,
+            &self.filename,
+            &self.from,
+            self.copied.load(Ordering::SeqCst),
+            self.total.load(Ordering::SeqCst),
+        );
+        self.sink
+            .emit_transfer_event(self.event("progress", None, Some(progress)));
+    }
+
+    /// Send `start`, before the copy reaches the provider.
+    pub fn started(&self) {
+        let message = format!("{} -> {}", self.from, self.to);
+        self.sink
+            .emit_transfer_event(self.event("start", Some(message), None));
+    }
+
+    /// Send the terminal event of `result` and return what the command
+    /// answers: a stop is reported with what it left behind.
+    pub fn finished(&self, result: Result<(), ProviderError>) -> Result<(), String> {
+        let copied = self.copied.load(Ordering::SeqCst);
+        let total = self.total.load(Ordering::SeqCst);
+        match result {
+            Ok(()) => {
+                let message = if total > 0 {
+                    format!("Copied {copied} of {total} objects server-side")
+                } else {
+                    "Copied server-side".to_string()
+                };
+                self.sink
+                    .emit_transfer_event(self.event("complete", Some(message), None));
+                Ok(())
+            }
+            Err(ProviderError::Cancelled) => {
+                let message = stopped_copy_message(copied, total, &self.from, &self.to);
+                self.sink.emit_transfer_event(self.event(
+                    "cancelled",
+                    Some(message.clone()),
+                    Some(server_copy_progress(
+                        &self.transfer_id,
+                        &self.filename,
+                        &self.from,
+                        copied,
+                        total,
+                    )),
+                ));
+                Err(message)
+            }
+            Err(error) => {
+                let message = format!("Failed to copy: {error}");
+                self.sink
+                    .emit_transfer_event(self.event("error", Some(message.clone()), None));
+                Err(message)
+            }
+        }
+    }
+}
+
+impl ServerCopyObserver for ServerCopyEvents {
+    fn planned(&self, objects: u64, _bytes: Option<u64>) {
+        self.total.fetch_add(objects, Ordering::SeqCst);
+        self.emit_progress();
+    }
+
+    fn object_done(&self, _key: &str, _bytes: Option<u64>) {
+        self.copied.fetch_add(1, Ordering::SeqCst);
+        self.emit_progress();
+    }
+
+    fn should_stop(&self) -> bool {
+        self.stop.load(Ordering::Relaxed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct RecordingSink {
+        events: Mutex<Vec<TransferEvent>>,
+    }
+
+    impl TransferEventSink for RecordingSink {
+        fn emit_transfer_event(&self, event: TransferEvent) {
+            self.events.lock().unwrap().push(event);
+        }
+    }
+
+    fn events_for(stop: bool) -> (Arc<RecordingSink>, ServerCopyEvents) {
+        let sink = Arc::new(RecordingSink::default());
+        let events = ServerCopyEvents::new(
+            Arc::clone(&sink) as Arc<dyn TransferEventSink>,
+            "copy-1".to_string(),
+            "/bucket/docs/",
+            "/bucket/dest/docs/",
+            Arc::new(AtomicBool::new(stop)),
+        );
+        (sink, events)
+    }
+
+    /// (event_type, transferred, total, total_files) of each recorded event.
+    fn shape(sink: &RecordingSink) -> Vec<(String, Option<(u64, u64, Option<u64>)>)> {
+        sink.events
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|event| {
+                assert_eq!(event.direction, SERVER_COPY_DIRECTION);
+                assert_eq!(event.transfer_id, "copy-1");
+                assert_eq!(event.filename, "docs");
+                (
+                    event.event_type.clone(),
+                    event
+                        .progress
+                        .as_ref()
+                        .map(|p| (p.transferred, p.total, p.total_files)),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_progress_counts_objects_and_says_so() {
+        let progress = server_copy_progress("id", "docs", "/docs", 1, 3);
+        assert_eq!(progress.direction, "server-copy");
+        assert_eq!(progress.total_files, Some(3));
+        assert_eq!((progress.transferred, progress.total), (1, 3));
+        assert_eq!(progress.percentage, 33);
+        assert_eq!((progress.speed_bps, progress.eta_seconds), (0, 0));
+        assert_eq!(server_copy_progress("id", "d", "/d", 0, 0).percentage, 0);
+        assert_eq!(server_copy_progress("id", "d", "/d", 4, 4).percentage, 100);
+    }
+
+    #[test]
+    fn a_counted_copy_reports_its_plan_each_object_and_its_end() {
+        let (sink, events) = events_for(false);
+        events.started();
+        events.planned(2, None);
+        events.object_done("docs/a", None);
+        events.object_done("docs/b", None);
+        assert_eq!(events.finished(Ok(())), Ok(()));
+        assert_eq!(
+            shape(&sink),
+            vec![
+                ("start".to_string(), None),
+                ("progress".to_string(), Some((0, 2, Some(2)))),
+                ("progress".to_string(), Some((1, 2, Some(2)))),
+                ("progress".to_string(), Some((2, 2, Some(2)))),
+                ("complete".to_string(), None),
+            ]
+        );
+        let last = sink.events.lock().unwrap().last().unwrap().clone();
+        assert_eq!(
+            last.message.as_deref(),
+            Some("Copied 2 of 2 objects server-side")
+        );
+    }
+
+    /// A provider that copies in one request reports nothing between start
+    /// and end: no progress with a made-up total.
+    #[test]
+    fn an_opaque_copy_sends_no_progress() {
+        let (sink, events) = events_for(false);
+        events.started();
+        assert_eq!(events.finished(Ok(())), Ok(()));
+        assert_eq!(
+            shape(&sink),
+            vec![("start".to_string(), None), ("complete".to_string(), None)]
+        );
+    }
+
+    #[test]
+    fn a_stop_is_reported_with_what_was_copied() {
+        let (sink, events) = events_for(true);
+        assert!(events.should_stop());
+        events.started();
+        events.planned(5, None);
+        events.object_done("docs/a", None);
+        let answer = events.finished(Err(ProviderError::Cancelled));
+        let message = answer.expect_err("a stop is not a success");
+        assert!(message.contains("after 1 of 5 objects"), "{message}");
+        assert!(message.contains("/bucket/docs/ is unchanged"), "{message}");
+        let recorded = shape(&sink);
+        assert_eq!(
+            recorded.last(),
+            Some(&("cancelled".to_string(), Some((1, 5, Some(5)))))
+        );
+        let last = sink.events.lock().unwrap().last().unwrap().clone();
+        assert_eq!(last.message.as_deref(), Some(message.as_str()));
+    }
+
+    #[test]
+    fn a_failure_is_an_error_event_with_the_cause() {
+        let (sink, events) = events_for(false);
+        events.started();
+        let answer = events.finished(Err(ProviderError::NotFound("/bucket/docs/".into())));
+        let message = answer.expect_err("a failure");
+        assert!(message.starts_with("Failed to copy: "), "{message}");
+        assert_eq!(shape(&sink).last(), Some(&("error".to_string(), None)));
+    }
+
+    #[test]
+    fn the_shown_name_is_the_source_leaf() {
+        assert_eq!(leaf_name("/a/b/docs/"), "docs");
+        assert_eq!(leaf_name("/a/file.txt"), "file.txt");
+        assert_eq!(leaf_name("/"), "/");
+    }
+}

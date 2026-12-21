@@ -28,9 +28,10 @@ use super::s3_delta::{DeltaOperation, S3DeltaCompleted, S3DeltaError, S3DeltaOut
 use super::s3_delta_baseline::{BaselineHasher, BaselineKey, BaselineStore};
 use super::sts;
 use super::{
-    FileVersion, MultipartHandle, ProviderError, ProviderTransferExecutorKind, ProviderType,
-    RemoteEntry, S3Config, ShareLinkCapabilities, ShareLinkOptions, ShareLinkResult,
-    StorageProvider, TrashEntry, UploadedPart,
+    FileVersion, MultipartHandle, NoopServerCopyObserver, ProviderError,
+    ProviderTransferExecutorKind, ProviderType, RemoteEntry, S3Config, ServerCopyObserver,
+    ShareLinkCapabilities, ShareLinkOptions, ShareLinkResult, StorageProvider, TrashEntry,
+    UploadedPart,
 };
 
 /// What an error may show of a key the server listed: a listed name can
@@ -3009,6 +3010,7 @@ impl S3Provider {
         from: &str,
         to: &str,
         slashless_marker: bool,
+        observer: &dyn ServerCopyObserver,
     ) -> Result<bool, ProviderError> {
         let from_trimmed = from.trim_matches('/');
         let to_trimmed = to.trim_matches('/');
@@ -3050,7 +3052,21 @@ impl S3Provider {
                 .map(|key| (key.clone(), format!("{to_prefix}{}", &key[prefix.len()..]))),
         );
         let total = copies.len();
+        // The listing names keys without sizes, and a HEAD per key only to
+        // count bytes would double the requests: the copy reports objects.
+        observer.planned(total as u64, None);
         for (copied, (key, target_key)) in copies.iter().enumerate() {
+            // Stop between keys: the key in flight is the server's, and the
+            // ones already copied stay under `to`, which the caller reports.
+            if observer.should_stop() {
+                let sent = self.sent_secrets();
+                info!(
+                    "Copy of folder {} to {} stopped after {copied} of {total} objects",
+                    shown_path(from, &sent),
+                    shown_path(to, &sent)
+                );
+                return Err(ProviderError::Cancelled);
+            }
             let source = format!("/{key}");
             let target = format!("/{target_key}");
             let step = match self
@@ -3096,6 +3112,7 @@ impl S3Provider {
                     },
                 );
             }
+            observer.object_done(key, None);
         }
         self.log_copied_folder(from, to, total);
         Ok(true)
@@ -8493,6 +8510,18 @@ impl StorageProvider for S3Provider {
     }
 
     async fn server_side_copy(&mut self, from: &str, to: &str) -> Result<(), ProviderError> {
+        self.server_side_copy_observed(from, to, &NoopServerCopyObserver)
+            .await
+    }
+
+    /// A folder reports its keys as it copies them and stops between two
+    /// keys; a file reports one object of its HEAD size.
+    async fn server_side_copy_observed(
+        &mut self,
+        from: &str,
+        to: &str,
+        observer: &dyn ServerCopyObserver,
+    ) -> Result<(), ProviderError> {
         if !self.connected {
             return Err(ProviderError::NotConnected);
         }
@@ -8506,7 +8535,10 @@ impl StorageProvider for S3Provider {
             // folder. One HEAD per folder copy, none per file.
             let from_trimmed = from.trim_matches('/');
             let slashless_marker = self.slashless_key_is_directory_marker(from_trimmed).await?;
-            if self.copy_folder_keys(from, to, slashless_marker).await? {
+            if self
+                .copy_folder_keys(from, to, slashless_marker, observer)
+                .await?
+            {
                 return Ok(());
             }
             if slashless_marker {
@@ -8534,13 +8566,19 @@ impl StorageProvider for S3Provider {
                         .as_deref()
                         .is_some_and(is_s3_directory_content_type) =>
             {
-                if self.copy_folder_keys(from, to, true).await? {
+                if self.copy_folder_keys(from, to, true, observer).await? {
                     Ok(())
                 } else {
                     self.copy_empty_folder_marker(from, to, meta).await
                 }
             }
-            Ok(meta) => self.copy_with_source_meta(from, to, false, meta).await,
+            Ok(meta) => {
+                let size = meta.size;
+                observer.planned(1, Some(size));
+                self.copy_with_source_meta(from, to, false, meta).await?;
+                observer.object_done(from.trim_start_matches('/'), Some(size));
+                Ok(())
+            }
             // No object has this key. A folder has none either: it is the
             // keys under `from/`, so the GUI's Copy of a folder ended here as
             // "Path not found" (#1633). Copy them, or keep the NotFound when
@@ -8548,7 +8586,7 @@ impl StorageProvider for S3Provider {
             // both exist; the object is what the key names, so it wins (the
             // GUI sends a folder with its trailing slash).
             Err(ProviderError::NotFound(missing)) => {
-                if self.copy_folder_keys(from, to, false).await? {
+                if self.copy_folder_keys(from, to, false, observer).await? {
                     Ok(())
                 } else {
                     Err(ProviderError::NotFound(missing))
@@ -8559,7 +8597,7 @@ impl StorageProvider for S3Provider {
             // keys under `from/` make it a folder, otherwise the HEAD error
             // stands.
             Err(error @ ProviderError::ServerError(_)) if self.is_filen_s3_endpoint() => {
-                if self.copy_folder_keys(from, to, false).await? {
+                if self.copy_folder_keys(from, to, false, observer).await? {
                     Ok(())
                 } else {
                     Err(error)
@@ -16243,7 +16281,7 @@ mod tests {
     async fn the_copy_dag_copies_an_s3_folder_server_side() {
         let (provider, bucket) = folder_bucket(SOURCE_FOLDER, &[]).await;
         let handle =
-            crate::transfer_dag_single_file::CopyProviderHandle::Required(std::sync::Arc::new(
+            crate::transfer_dag_single_file::CopyProviderHandle::required(std::sync::Arc::new(
                 tokio::sync::Mutex::new(Box::new(provider) as Box<dyn StorageProvider>),
             ));
         let outcome = crate::transfer_dag_single_file::execute_copy_dag(
@@ -16267,6 +16305,186 @@ mod tests {
             "{:?}",
             bucket.log()
         );
+    }
+
+    /// What a server copy told its observer: the plans, the objects done in
+    /// order, and a Stop raised once `stop_after` objects are done.
+    #[derive(Default)]
+    struct RecordingCopyObserver {
+        planned: std::sync::Mutex<Vec<(u64, Option<u64>)>>,
+        done: std::sync::Mutex<Vec<(String, Option<u64>)>>,
+        stop_after: Option<usize>,
+    }
+
+    impl RecordingCopyObserver {
+        fn stopping_after(objects: usize) -> Self {
+            Self {
+                stop_after: Some(objects),
+                ..Self::default()
+            }
+        }
+        fn planned(&self) -> Vec<(u64, Option<u64>)> {
+            self.planned.lock().unwrap().clone()
+        }
+        fn done_keys(&self) -> Vec<String> {
+            self.done
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(key, _)| key.clone())
+                .collect()
+        }
+    }
+
+    impl ServerCopyObserver for RecordingCopyObserver {
+        fn planned(&self, objects: u64, bytes: Option<u64>) {
+            self.planned.lock().unwrap().push((objects, bytes));
+        }
+        fn object_done(&self, key: &str, bytes: Option<u64>) {
+            self.done.lock().unwrap().push((key.to_string(), bytes));
+        }
+        fn should_stop(&self) -> bool {
+            self.stop_after
+                .is_some_and(|objects| self.done.lock().unwrap().len() >= objects)
+        }
+    }
+
+    /// #1633 follow-up: a folder copy announces its keys once, then reports
+    /// each one after the server confirmed it, in the order it copies them.
+    #[tokio::test]
+    async fn server_copy_of_a_folder_reports_its_plan_and_every_key() {
+        let (mut provider, bucket) = folder_bucket(SOURCE_FOLDER, &[]).await;
+        let observer = RecordingCopyObserver::default();
+        provider
+            .server_side_copy_observed("/docs", "/dest/docs", &observer)
+            .await
+            .expect("folder copy");
+        assert_eq!(observer.planned(), [(3, None)], "{:?}", bucket.log());
+        assert_eq!(
+            observer.done_keys(),
+            ["docs/", "docs/a.txt", "docs/sub/b.txt"],
+            "{:?}",
+            bucket.log()
+        );
+        assert_eq!(
+            bucket
+                .log()
+                .iter()
+                .filter(|r| r.starts_with("COPY"))
+                .count(),
+            3,
+            "{:?}",
+            bucket.log()
+        );
+    }
+
+    /// A Stop between keys copies exactly the keys before it, answers
+    /// Cancelled (not a capability refusal a fallback would retry), and
+    /// leaves the source whole.
+    #[tokio::test]
+    async fn a_stop_halts_a_folder_copy_between_keys_and_keeps_the_source() {
+        let (mut provider, bucket) = folder_bucket(SOURCE_FOLDER, &[]).await;
+        let observer = RecordingCopyObserver::stopping_after(2);
+        let err = provider
+            .server_side_copy_observed("/docs", "/dest/docs", &observer)
+            .await
+            .expect_err("stopped copy");
+        assert!(matches!(err, ProviderError::Cancelled), "{err:?}");
+        assert!(!crate::copy_fallback::should_attempt_copy_fallback(&err));
+        assert_eq!(observer.done_keys(), ["docs/", "docs/a.txt"]);
+        let keys = bucket.keys();
+        assert!(keys.contains(&"dest/docs/".to_string()), "{keys:?}");
+        assert!(keys.contains(&"dest/docs/a.txt".to_string()), "{keys:?}");
+        assert!(
+            !keys.contains(&"dest/docs/sub/b.txt".to_string()),
+            "{keys:?}"
+        );
+        for source in ["docs/", "docs/a.txt", "docs/sub/b.txt"] {
+            assert!(keys.contains(&source.to_string()), "{source}: {keys:?}");
+        }
+        let log = bucket.log();
+        assert_eq!(
+            log.iter().filter(|r| r.starts_with("COPY")).count(),
+            2,
+            "{log:?}"
+        );
+        assert!(!log.iter().any(|r| r.starts_with("DELETE")), "{log:?}");
+    }
+
+    /// A Stop raised before the copy began copies nothing.
+    #[tokio::test]
+    async fn a_stop_before_the_first_key_copies_nothing() {
+        let (mut provider, bucket) = folder_bucket(SOURCE_FOLDER, &[]).await;
+        let observer = RecordingCopyObserver::stopping_after(0);
+        let err = provider
+            .server_side_copy_observed("/docs/", "/dest/docs/", &observer)
+            .await
+            .expect_err("stopped copy");
+        assert!(matches!(err, ProviderError::Cancelled), "{err:?}");
+        assert_eq!(observer.planned(), [(3, None)]);
+        assert!(observer.done_keys().is_empty());
+        assert!(
+            !bucket.log().iter().any(|r| r.starts_with("COPY")),
+            "{:?}",
+            bucket.log()
+        );
+    }
+
+    /// A file is one object of its HEAD size.
+    #[tokio::test]
+    async fn server_copy_of_a_file_reports_one_object_of_its_size() {
+        let (mut provider, bucket) = folder_bucket(SOURCE_FOLDER, &[]).await;
+        let observer = RecordingCopyObserver::default();
+        provider
+            .server_side_copy_observed("/docs/a.txt", "/dest/a.txt", &observer)
+            .await
+            .expect("file copy");
+        assert_eq!(observer.planned(), [(1, Some(5))], "{:?}", bucket.log());
+        assert_eq!(
+            observer.done.lock().unwrap().clone(),
+            [("docs/a.txt".to_string(), Some(5))]
+        );
+    }
+
+    /// The GUI path: the observer installed on the copy DAG's handle reaches
+    /// the S3 folder copy, and a Stop through it ends the DAG as Cancelled
+    /// with no download-and-upload fallback.
+    #[tokio::test]
+    async fn the_copy_dag_reports_and_stops_an_s3_folder_copy() {
+        for stop_after in [None, Some(1)] {
+            let (provider, bucket) = folder_bucket(SOURCE_FOLDER, &[]).await;
+            let observer = std::sync::Arc::new(match stop_after {
+                Some(objects) => RecordingCopyObserver::stopping_after(objects),
+                None => RecordingCopyObserver::default(),
+            });
+            let handle =
+                crate::transfer_dag_single_file::CopyProviderHandle::required(std::sync::Arc::new(
+                    tokio::sync::Mutex::new(Box::new(provider) as Box<dyn StorageProvider>),
+                ))
+                .with_server_copy_observer(std::sync::Arc::clone(&observer) as _);
+            let outcome = crate::transfer_dag_single_file::execute_copy_dag(
+                handle,
+                "/docs".to_string(),
+                "/dest/docs".to_string(),
+                std::sync::Arc::new(crate::transfer_dag::NoopDagObserver),
+            )
+            .await;
+            assert_eq!(observer.planned(), [(3, None)], "{:?}", bucket.log());
+            let log = bucket.log();
+            assert!(!log.iter().any(|r| r.starts_with("GET docs")), "{log:?}");
+            match stop_after {
+                None => {
+                    outcome.expect("copy DAG");
+                    assert_eq!(observer.done_keys().len(), 3);
+                }
+                Some(objects) => {
+                    let err = outcome.expect_err("stopped copy DAG");
+                    assert!(matches!(err, ProviderError::Cancelled), "{err:?}");
+                    assert_eq!(observer.done_keys().len(), objects);
+                    assert!(bucket.get("dest/docs/sub/b.txt").is_none(), "{log:?}");
+                }
+            }
+        }
     }
 
     /// A copy (not a rename) through the fallback writes the destination

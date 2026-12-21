@@ -9790,11 +9790,18 @@ async fn provider_chmod_inner(
 /// The graph exposes either one native `ServerSideCopy` core or an explicit
 /// `DownloadFile` then `UploadFile` core. Recoverable native-copy rejection
 /// is observed at the node boundary before the fallback graph runs.
+///
+/// The copy reports to the GUI as `transfer_event`s of direction
+/// `server-copy`, keyed by `transfer_id` (one is made when the caller sends
+/// none): see [`crate::server_copy_events`]. A Stop or a cancel stops it
+/// between two objects, where the provider copies object by object.
 #[tauri::command]
 pub async fn provider_server_copy(
+    app: AppHandle,
     state: State<'_, ProviderState>,
     from: String,
     to: String,
+    transfer_id: Option<String>,
     expected_gui_target: Option<u64>,
 ) -> Result<(), String> {
     let _target = state.pin_gui_target(expected_gui_target).await?;
@@ -9822,26 +9829,38 @@ pub async fn provider_server_copy(
     let _op_guard = TransferOperationGuard::acquire(&state);
     drop(provider_lock);
 
-    match crate::transfer_dag_single_file::execute_copy_dag(
-        crate::transfer_dag_single_file::CopyProviderHandle::optional(provider),
+    // A Stop left from an earlier transfer must not stop this copy at its
+    // first object: every GUI transfer command starts from clear flags.
+    let _ = state.reset_cancel_state().await;
+    let transfer_id =
+        transfer_id.unwrap_or_else(|| format!("server-copy-{}", uuid::Uuid::new_v4()));
+    let events = Arc::new(crate::server_copy_events::ServerCopyEvents::new(
+        Arc::new(AppHandleSink::new(app)),
+        transfer_id,
+        &from,
+        &to,
+        state.batch_stop_flag.clone(),
+    ));
+    events.started();
+    let handle = crate::transfer_dag_single_file::CopyProviderHandle::optional(provider)
+        .with_server_copy_observer(Arc::clone(&events) as _);
+    let result = crate::transfer_dag_single_file::execute_copy_dag(
+        handle,
         from,
         to,
         Arc::new(crate::transfer_dag::NoopDagObserver),
     )
     .await
-    {
-        Ok(outcome) => {
-            info!(
-                decision = ?outcome.decision,
-                logical_bytes = outcome.metrics.logical_bytes,
-                wire_bytes = outcome.metrics.wire_bytes,
-                local_payload_bytes = outcome.metrics.local_payload_bytes,
-                "Copy DAG completed"
-            );
-            Ok(())
-        }
-        Err(e) => Err(format!("Failed to copy: {}", e)),
-    }
+    .map(|outcome| {
+        info!(
+            decision = ?outcome.decision,
+            logical_bytes = outcome.metrics.logical_bytes,
+            wire_bytes = outcome.metrics.wire_bytes,
+            local_payload_bytes = outcome.metrics.local_payload_bytes,
+            "Copy DAG completed"
+        );
+    });
+    events.finished(result)
 }
 
 /// Which digests this connection can produce for `path` without downloading

@@ -79,6 +79,7 @@ pub mod s3_delta_baseline;
 pub mod s3_delta_plan;
 pub mod scp;
 pub mod served_file;
+pub mod server_copy_progress;
 pub mod sftp;
 #[cfg(test)]
 mod share_link_capability_guard;
@@ -128,6 +129,7 @@ pub(crate) use proton_sign_in_hint;
 /// [`proton_sign_in_hint!`] for texts built at run time.
 pub const PROTON_SIGN_IN_HINT: &str = proton_sign_in_hint!();
 
+pub use server_copy_progress::{NoopServerCopyObserver, ServerCopyObserver};
 pub use types::*;
 // GAP-A01: retry infrastructure ready: integration into providers deferred to v2.5.0
 pub use azure::AzureProvider;
@@ -4269,6 +4271,24 @@ pub trait StorageProvider: Send + Sync {
     /// `TransferCapabilities::server_side_copy` slot.
     async fn server_side_copy(&mut self, from: &str, to: &str) -> Result<(), ProviderError> {
         self.server_copy(from, to).await
+    }
+
+    /// [`Self::server_side_copy`] that reports its progress to `observer`
+    /// and stops between objects when `observer` asks it to, with
+    /// [`ProviderError::Cancelled`].
+    ///
+    /// The default runs the copy as one opaque operation and reports nothing:
+    /// right for a provider whose copy is one server request (WebDAV `COPY`,
+    /// Dropbox `copy_v2`). A provider that copies a folder object by object in
+    /// our code overrides it (S3).
+    async fn server_side_copy_observed(
+        &mut self,
+        from: &str,
+        to: &str,
+        observer: &dyn ServerCopyObserver,
+    ) -> Result<(), ProviderError> {
+        let _ = observer;
+        self.server_side_copy(from, to).await
     }
 
     /// Check if provider supports share links

@@ -87,7 +87,8 @@ use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 use crate::providers::{
-    MultipartHandle, ProviderError, RemoteEntry, StorageProvider, UploadedPart,
+    MultipartHandle, NoopServerCopyObserver, ProviderError, RemoteEntry, ServerCopyObserver,
+    StorageProvider, UploadedPart,
 };
 use crate::transfer_dag::executor::{
     execute_dag_with_options, DagExecuteOptions, DagNodeRunner, NodeFuture, NodeOutcome,
@@ -316,110 +317,148 @@ fn observe_source(path: &str) -> crate::transfer_dag::ObservedSource {
 /// GUI commands keep the connected provider in an optional slot while CLI
 /// commands and the WebDAV bridge own a mandatory provider box. Both shapes
 /// route through the same runner without moving or duplicating the provider.
+///
+/// A handle also carries the [`ServerCopyObserver`] its native copies report
+/// to: the folder copy and the file graph's `ServerSideCopy` node both reach
+/// the provider through [`Self::server_side_copy`], so one observer sees the
+/// copy whichever path it takes. The constructors install the no-op one.
 #[derive(Clone)]
-pub enum CopyProviderHandle {
+pub struct CopyProviderHandle {
+    slot: CopyProviderSlot,
+    server_copy_observer: Arc<dyn ServerCopyObserver>,
+}
+
+#[derive(Clone)]
+enum CopyProviderSlot {
     Optional(SharedProvider),
     Required(Arc<Mutex<Box<dyn StorageProvider>>>),
 }
 
 impl CopyProviderHandle {
     pub fn optional(provider: SharedProvider) -> Self {
-        Self::Optional(provider)
+        Self {
+            slot: CopyProviderSlot::Optional(provider),
+            server_copy_observer: Arc::new(NoopServerCopyObserver),
+        }
     }
 
     pub fn required(provider: Arc<Mutex<Box<dyn StorageProvider>>>) -> Self {
-        Self::Required(provider)
+        Self {
+            slot: CopyProviderSlot::Required(provider),
+            server_copy_observer: Arc::new(NoopServerCopyObserver),
+        }
+    }
+
+    /// Report the native copies made through this handle to `observer`, and
+    /// stop them between objects when it asks to.
+    pub fn with_server_copy_observer(mut self, observer: Arc<dyn ServerCopyObserver>) -> Self {
+        self.server_copy_observer = observer;
+        self
+    }
+
+    /// Whether the copy's observer asks it to start no further object.
+    fn stop_requested(&self) -> bool {
+        self.server_copy_observer.should_stop()
     }
 
     async fn transfer_capabilities(&self) -> Result<TransferCapabilities, ProviderError> {
-        match self {
-            Self::Optional(provider) => provider
+        match &self.slot {
+            CopyProviderSlot::Optional(provider) => provider
                 .lock()
                 .await
                 .as_ref()
                 .map(|provider| provider.transfer_capabilities())
                 .ok_or(ProviderError::NotConnected),
-            Self::Required(provider) => Ok(provider.lock().await.transfer_capabilities()),
+            CopyProviderSlot::Required(provider) => {
+                Ok(provider.lock().await.transfer_capabilities())
+            }
         }
     }
 
     async fn source_size(&self, path: &str) -> Option<u64> {
-        match self {
-            Self::Optional(provider) => {
+        match &self.slot {
+            CopyProviderSlot::Optional(provider) => {
                 let mut guard = provider.lock().await;
                 let provider = guard.as_mut()?;
                 provider.size(path).await.ok()
             }
-            Self::Required(provider) => provider.lock().await.size(path).await.ok(),
+            CopyProviderSlot::Required(provider) => provider.lock().await.size(path).await.ok(),
         }
     }
 
     async fn endpoint_identity(
         &self,
     ) -> Result<crate::transfer_dag::EndpointIdentity, ProviderError> {
-        match self {
-            Self::Optional(provider) => provider
+        match &self.slot {
+            CopyProviderSlot::Optional(provider) => provider
                 .lock()
                 .await
                 .as_ref()
                 .map(|provider| provider.endpoint_identity())
                 .ok_or(ProviderError::NotConnected),
-            Self::Required(provider) => Ok(provider.lock().await.endpoint_identity()),
+            CopyProviderSlot::Required(provider) => Ok(provider.lock().await.endpoint_identity()),
         }
     }
 
     async fn server_side_copy(&self, from: &str, to: &str) -> Result<(), ProviderError> {
-        match self {
-            Self::Optional(provider) => {
+        let observer = self.server_copy_observer.as_ref();
+        match &self.slot {
+            CopyProviderSlot::Optional(provider) => {
                 let mut guard = provider.lock().await;
                 let provider = guard.as_mut().ok_or(ProviderError::NotConnected)?;
-                provider.server_side_copy(from, to).await
+                provider.server_side_copy_observed(from, to, observer).await
             }
-            Self::Required(provider) => provider.lock().await.server_side_copy(from, to).await,
+            CopyProviderSlot::Required(provider) => {
+                provider
+                    .lock()
+                    .await
+                    .server_side_copy_observed(from, to, observer)
+                    .await
+            }
         }
     }
 
     async fn stat(&self, path: &str) -> Result<RemoteEntry, ProviderError> {
-        match self {
-            Self::Optional(provider) => {
+        match &self.slot {
+            CopyProviderSlot::Optional(provider) => {
                 let mut guard = provider.lock().await;
                 let provider = guard.as_mut().ok_or(ProviderError::NotConnected)?;
                 provider.stat(path).await
             }
-            Self::Required(provider) => provider.lock().await.stat(path).await,
+            CopyProviderSlot::Required(provider) => provider.lock().await.stat(path).await,
         }
     }
 
     async fn list(&self, path: &str) -> Result<Vec<RemoteEntry>, ProviderError> {
-        match self {
-            Self::Optional(provider) => {
+        match &self.slot {
+            CopyProviderSlot::Optional(provider) => {
                 let mut guard = provider.lock().await;
                 let provider = guard.as_mut().ok_or(ProviderError::NotConnected)?;
                 provider.list(path).await
             }
-            Self::Required(provider) => provider.lock().await.list(path).await,
+            CopyProviderSlot::Required(provider) => provider.lock().await.list(path).await,
         }
     }
 
     async fn mkdir(&self, path: &str) -> Result<(), ProviderError> {
-        match self {
-            Self::Optional(provider) => {
+        match &self.slot {
+            CopyProviderSlot::Optional(provider) => {
                 let mut guard = provider.lock().await;
                 let provider = guard.as_mut().ok_or(ProviderError::NotConnected)?;
                 provider.mkdir(path).await
             }
-            Self::Required(provider) => provider.lock().await.mkdir(path).await,
+            CopyProviderSlot::Required(provider) => provider.lock().await.mkdir(path).await,
         }
     }
 
     async fn download(&self, remote: &str, local: &str) -> Result<(), ProviderError> {
-        match self {
-            Self::Optional(provider) => {
+        match &self.slot {
+            CopyProviderSlot::Optional(provider) => {
                 let mut guard = provider.lock().await;
                 let provider = guard.as_mut().ok_or(ProviderError::NotConnected)?;
                 provider.download_checked(remote, local, None, None).await
             }
-            Self::Required(provider) => {
+            CopyProviderSlot::Required(provider) => {
                 provider
                     .lock()
                     .await
@@ -430,13 +469,15 @@ impl CopyProviderHandle {
     }
 
     async fn upload(&self, local: &str, remote: &str) -> Result<(), ProviderError> {
-        match self {
-            Self::Optional(provider) => {
+        match &self.slot {
+            CopyProviderSlot::Optional(provider) => {
                 let mut guard = provider.lock().await;
                 let provider = guard.as_mut().ok_or(ProviderError::NotConnected)?;
                 provider.upload(local, remote, None).await
             }
-            Self::Required(provider) => provider.lock().await.upload(local, remote, None).await,
+            CopyProviderSlot::Required(provider) => {
+                provider.lock().await.upload(local, remote, None).await
+            }
         }
     }
 }
@@ -820,6 +861,10 @@ async fn copy_folder_by_files(
                 if entry.is_walkable_dir() {
                     pending.push((source, target));
                     continue;
+                }
+                // A Stop starts no further file; the copies made stay.
+                if provider.stop_requested() {
+                    return Err(ProviderError::Cancelled);
                 }
                 let child: Arc<dyn DagObserver> = Arc::clone(&folder_observer) as _;
                 let outcome =
