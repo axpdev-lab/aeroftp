@@ -15873,8 +15873,8 @@ const App: React.FC = () => {
               // copied and that the source is unchanged: not a failure. The
               // error itself says so; a Stop pressed during another failure
               // leaves that failure a failure.
-              if (isServerCopyStoppedError(e)) (copyLogged ? notify.warningToastOnly : notify.warning)(t('toast.copyStopped'), `${file.name}: ${String(e)}`);
-              else (copyLogged ? notify.errorToastOnly : notify.error)(t('toast.copyFailed'), `${file.name}: ${String(e)}`);
+              if (isServerCopyStoppedError(e)) (copyLogged ? notify.warningToastOnly : notify.warning)(t('toast.copyStopped'), `${file.name}: ${redactCredentialParams(String(e))}`);
+              else (copyLogged ? notify.errorToastOnly : notify.error)(t('toast.copyFailed'), `${file.name}: ${redactCredentialParams(String(e))}`);
               anyFailed = true;
               if (isTargetChangedRefusal(e)) { retargetNotified = true; break; }
             } finally {

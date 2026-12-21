@@ -279,7 +279,7 @@ fn conditional_write_error(
     }
     let message = format!(
         "{what} failed (HTTP {status} {}): {}",
-        code.unwrap_or("without an error code"),
+        shown_error_code(code),
         sanitize_api_error(body)
     );
     if super::server_copy_progress::write_was_refused(status) {
@@ -287,6 +287,58 @@ fn conditional_write_error(
     } else {
         ProviderError::PartialCopy(message)
     }
+}
+
+/// The error codes of Put Blob and Copy Blob that a message names. The header
+/// is the endpoint's own text, which can echo a part of the signed request.
+const SHOWN_ERROR_CODES: &[&str] = &[
+    "AccountBeingCreated",
+    "AccountIsDisabled",
+    "AuthenticationFailed",
+    "AuthorizationFailure",
+    "AuthorizationPermissionMismatch",
+    "BlobArchived",
+    "BlobBeingRehydrated",
+    "BlobImmutableDueToPolicy",
+    "BlobNotFound",
+    "CannotVerifyCopySource",
+    "ContainerBeingDeleted",
+    "ContainerDisabled",
+    "ContainerNotFound",
+    "CopyAcrossAccountsNotSupported",
+    "FeatureVersionMismatch",
+    "InsufficientAccountPermissions",
+    "InternalError",
+    "InvalidBlobType",
+    "InvalidHeaderValue",
+    "InvalidResourceName",
+    "InvalidUri",
+    "LeaseIdMismatchWithBlobOperation",
+    "LeaseIdMissing",
+    "LeaseLost",
+    "MissingRequiredHeader",
+    "NoAuthenticationInformation",
+    "NotImplemented",
+    "OperationTimedOut",
+    "PendingCopyOperation",
+    "ResourceNotFound",
+    "ServerBusy",
+    "SnapshotsPresent",
+    "SourceConditionNotMet",
+    "UnauthorizedBlobOverwrite",
+    "UnsupportedHeader",
+];
+
+/// `code` as a message may show it: a known code, or fixed text.
+fn shown_error_code(code: Option<&str>) -> &'static str {
+    let Some(code) = code else {
+        return "without an error code";
+    };
+    SHOWN_ERROR_CODES
+        .iter()
+        .find(|known| **known == code)
+        .copied()
+        .unwrap_or("with an unrecognized error code")
 }
 
 /// The `x-ms-error-code` of a failed answer.
@@ -878,7 +930,7 @@ impl AzureProvider {
         }
         resp.text()
             .await
-            .map_http_err(|e| ProviderError::ParseError(e.to_string()))
+            .map_http_err(|e| ProviderError::ParseError(e.without_url().to_string()))
     }
 
     /// AZ-005/AZ-006: Send a request with retry logic for transient errors (429/5xx).
@@ -939,7 +991,7 @@ impl AzureProvider {
             &azure_retry_config(),
         )
         .await
-        .map_http_err(|e| ProviderError::NetworkError(e.to_string()))
+        .map_http_err(|e| ProviderError::NetworkError(e.without_url().to_string()))
     }
 
     /// Parse XML blob list response using quick-xml event-based parser.
@@ -1286,7 +1338,7 @@ impl AzureProvider {
             let body = resp
                 .text()
                 .await
-                .map_http_err(|e| ProviderError::ParseError(e.to_string()))?;
+                .map_http_err(|e| ProviderError::ParseError(e.without_url().to_string()))?;
 
             let (items, next_marker) = Self::parse_blob_list(&body, strip_prefix);
             // The same directory can be a blob on one page and a BlobPrefix
@@ -1551,7 +1603,7 @@ impl AzureProvider {
                     )
                 })?;
                 return Ok(Some(PendingBlobCopy {
-                    reader: self.copy_status_reader(),
+                    reader: self.clone(),
                     dest_url,
                     copy_id,
                 }));
@@ -1564,17 +1616,6 @@ impl AzureProvider {
                 status,
                 sanitize_api_error(&body)
             )))
-        }
-    }
-
-    /// This provider's settings for reading the status of a pending copy
-    /// while the provider itself is given back to its other users.
-    fn copy_status_reader(&self) -> AzureProvider {
-        AzureProvider {
-            config: self.config.clone(),
-            client: self.client.clone(),
-            connected: self.connected,
-            ..AzureProvider::new(self.config.clone())
         }
     }
 
@@ -1594,19 +1635,29 @@ impl AzureProvider {
             .map_err(|e| self.withhold_session_in(e))
     }
 
-    /// `text` with this session's SAS token and account key withheld. A blob
+    /// `text` with this session's SAS token, its signature alone, and the
+    /// account key withheld. A blob
     /// name can hold any bytes, a reflected token included, and copy
     /// diagnostics reach the Activity Log and the webview.
     fn withhold_session(&self, text: &str) -> String {
         let mut shown = text.to_string();
-        let secrets = [
-            self.config
-                .sas_token
-                .as_ref()
-                .map(|t| t.expose_secret().to_string()),
-            Some(self.config.access_key.expose_secret().to_string()),
-        ];
-        for secret in secrets.into_iter().flatten() {
+        let mut secrets = Vec::new();
+        if let Some(token) = &self.config.sas_token {
+            let token = token.expose_secret();
+            secrets.push(token.to_string());
+            let signature = token
+                .trim_start_matches('?')
+                .split('&')
+                .find_map(|pair| pair.strip_prefix("sig="));
+            if let Some(signature) = signature {
+                secrets.push(signature.to_string());
+                if let Ok(decoded) = urlencoding::decode(signature) {
+                    secrets.push(decoded.into_owned());
+                }
+            }
+        }
+        secrets.push(self.config.access_key.expose_secret().to_string());
+        for secret in secrets {
             let secret = secret.trim_start_matches('?');
             if secret.len() >= 8 {
                 shown = shown.replace(secret, "[redacted]");
@@ -1626,6 +1677,8 @@ impl AzureProvider {
             NotFound(m) => NotFound(self.withhold_session(&m)),
             AlreadyExists(m) => AlreadyExists(self.withhold_session(&m)),
             PartialCopy(m) => PartialCopy(self.withhold_session(&m)),
+            NetworkError(m) => NetworkError(self.withhold_session(&m)),
+            TransferFailed(m) => TransferFailed(self.withhold_session(&m)),
             other => other,
         }
     }
@@ -1838,6 +1891,7 @@ impl AzureProvider {
 
 /// A Copy Blob the service accepted and left pending.
 struct PendingBlobCopy {
+    /// Reads the copy's status, so the provider itself is free meanwhile.
     reader: AzureProvider,
     dest_url: String,
     copy_id: String,
@@ -1852,7 +1906,9 @@ impl PendingBlobCopy {
             .await
             .map_err(|error| match error {
                 ProviderError::Cancelled => ProviderError::Cancelled,
-                other => ProviderError::PartialCopy(other.to_string()),
+                other => {
+                    ProviderError::PartialCopy(self.reader.withhold_session(&other.to_string()))
+                }
             })
     }
 }
@@ -2125,7 +2181,8 @@ impl StorageProvider for AzureProvider {
 
         let mut bytes_received: u64 = 0;
         while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_http_err(|e| ProviderError::TransferFailed(e.to_string()))?;
+            let chunk = chunk
+                .map_http_err(|e| ProviderError::TransferFailed(e.without_url().to_string()))?;
             crate::transfer_dag::throttle::charge(
                 crate::transfer_dag::governor::TransferDirection::Download,
                 chunk.len() as u64,
@@ -2728,7 +2785,8 @@ impl StorageProvider for AzureProvider {
                 observer.planned(1, Some(entry.size));
                 super::server_copy_progress::stop_before_write(observer)?;
                 let name = from.trim_start_matches('/').to_string();
-                if let Some(pending) = self.start_copy_blob(from, to, false).await? {
+                let started = self.start_copy_blob(from, to, false).await;
+                if let Some(pending) = started.map_err(|e| self.withhold_session_in(e))? {
                     return Ok(Some(Box::new(BlobCopyJob {
                         pending,
                         name,
@@ -4249,6 +4307,93 @@ mod tests {
                     && from.as_deref().is_some_and(|from| from.ends_with(source))),
                 "{target}: {puts:?}"
             );
+        }
+    }
+
+    /// Review of #1752: neither the copy's error nor its event carries the
+    /// SAS signature: not when the connection drops while the status of a
+    /// pending copy is read (reqwest's text holds the signed URL), and not
+    /// when the endpoint echoes the signature as its error code, in its
+    /// answer or in the description of a failed copy.
+    #[tokio::test]
+    async fn a_failed_copy_never_shows_the_sas_signature() {
+        const ENCODED: &str = "c2VjcmV0U2lnbmF0dXJl%2BMTIz%3D";
+        const DECODED: &str = "c2VjcmV0U2lnbmF0dXJl+MTIz=";
+        #[derive(Default)]
+        struct Sink(std::sync::Mutex<Vec<String>>);
+        impl crate::TransferEventSink for Sink {
+            fn emit_transfer_event(&self, event: crate::TransferEvent) {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push(serde_json::to_string(&event).unwrap());
+            }
+        }
+        for case in ["dropped", "described", "coded"] {
+            let app = axum::Router::new().fallback(axum::routing::any(
+                move |req: axum::extract::Request| async move {
+                    let path = req.uri().path().to_string();
+                    let builder = axum::response::Response::builder().header("x-ms-copy-id", "C1");
+                    let builder = match (req.method().as_str(), path.as_str()) {
+                        ("PUT", _) if case == "coded" => {
+                            builder.status(412).header("x-ms-error-code", DECODED)
+                        }
+                        ("PUT", _) => builder.status(202).header("x-ms-copy-status", "pending"),
+                        (_, "/mycontainer/b.txt") if case == "dropped" => {
+                            panic!("the connection drops")
+                        }
+                        (_, "/mycontainer/b.txt") => builder
+                            .status(200)
+                            .header("x-ms-copy-status", "failed")
+                            .header("x-ms-copy-status-description", DECODED),
+                        _ => builder.status(200),
+                    };
+                    builder.body(axum::body::Body::from(DECODED)).unwrap()
+                },
+            ));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move { axum::serve(listener, app).await.ok() });
+            let mut config = test_config();
+            config.endpoint = Some(format!("http://{addr}"));
+            config.sas_token = Some(secrecy::SecretString::from(format!(
+                "?sv=2024-11-04&sp=rwl&sig={ENCODED}"
+            )));
+            let mut provider = AzureProvider::new(config);
+            provider.connected = true;
+            let error = if case == "coded" {
+                // The conditional write of a folder copy, before its text is
+                // withheld by the caller.
+                provider.put_marker("/e", true).await.unwrap_err()
+            } else {
+                provider
+                    .server_side_copy("/a.txt", "/b.txt")
+                    .await
+                    .unwrap_err()
+            };
+            if case == "coded" {
+                let text = error.to_string();
+                assert!(text.contains("with an unrecognized error code"), "{text}");
+                let shown = conditional_write_error("Copy Blob", "/e", 412, Some(DECODED), "");
+                assert!(!shown.to_string().contains(DECODED), "{shown}");
+                continue;
+            }
+            assert!(matches!(error, ProviderError::PartialCopy(_)), "{error:?}");
+            let sink = std::sync::Arc::new(Sink::default());
+            let events = crate::server_copy_events::ServerCopyEvents::new(
+                std::sync::Arc::clone(&sink) as _,
+                "copy-1".to_string(),
+                "/a.txt",
+                "/b.txt",
+                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            );
+            let answer = events.finished(Err(error)).unwrap_err();
+            let sent = sink.0.lock().unwrap().join("\n");
+            assert!(sent.contains("Failed to copy"), "{sent}");
+            for secret in [ENCODED, DECODED] {
+                assert!(!answer.contains(secret), "{case}: {answer}");
+                assert!(!sent.contains(secret), "{case}: {sent}");
+            }
         }
     }
 

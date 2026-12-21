@@ -6487,7 +6487,9 @@ mod tests {
 
     /// CodeRabbit on #1752: the file-by-file handle forwards the news that a
     /// stopped wait left a server job running, so the end of the copy can
-    /// still say the job may complete; it drops only the counts.
+    /// still say the job may complete; it drops the counts, and the news that
+    /// a job was accepted: that is one file of a walk which still needs the
+    /// connection, so the target must stay pinned.
     #[test]
     fn the_stop_only_observer_forwards_a_server_job_that_continues() {
         #[derive(Default)]
@@ -6511,11 +6513,16 @@ mod tests {
                 self.continues
                     .store(true, std::sync::atomic::Ordering::SeqCst);
             }
+            fn server_job_accepted(&self) {
+                self.counted
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
         }
         let outer = Arc::new(Outer::default());
         let adapter = StopOnlyObserver(Arc::clone(&outer) as Arc<dyn ServerCopyObserver>);
         adapter.planned(3, None);
         adapter.object_done("a", None);
+        adapter.server_job_accepted();
         adapter.server_job_continues();
         assert!(outer.continues.load(std::sync::atomic::Ordering::SeqCst));
         assert_eq!(outer.counted.load(std::sync::atomic::Ordering::SeqCst), 0);

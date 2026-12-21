@@ -1570,6 +1570,19 @@ describe('a Stop during a paste ends the paste, not only the command in flight',
         expect(f.notify.warning).not.toHaveBeenCalledWith('toast.copyStopped', expect.anything());
     });
 
+    // Review of #1752: a provider's error can carry its signed URL.
+    it.each([
+        ['copyFailed', 'error', 'Failed to copy: error sending request for url'],
+        ['copyStopped', 'warning', 'Copy of a.txt stopped after 1 of 2 objects'],
+    ] as const)('shows no signature in the %s toast of a server copy', async (title, level, text) => {
+        const f = fixture({ folders: { [REMOTE]: names.map(n => remote(n)) } });
+        stopOnFirst(f, 'provider_server_copy', () => { throw new Error(`${text} (https://a.blob.test/c/b.txt?sv=1&sig=c2VjcmV0U2ln)`); });
+        f.clipboardCopy(names.map(n => ({ name: n, path: `${REMOTE}/${n}`, is_dir: false })), true, REMOTE);
+        await f.clipboardPaste(true, INBOX);
+        expect(f.notify[level]).toHaveBeenCalledWith(`toast.${title}`, expect.stringContaining(text));
+        expect(f.notify[level]).not.toHaveBeenCalledWith(`toast.${title}`, expect.stringContaining('c2VjcmV0U2ln'));
+    });
+
     it('gives every server copy of a paste a distinct id', async () => {
         const f = fixture({ folders: { [REMOTE]: names.map(n => remote(n)) } });
         f.clipboardCopy(names.map(n => ({ name: n, path: `${REMOTE}/${n}`, is_dir: false })), true, REMOTE);
