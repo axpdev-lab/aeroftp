@@ -1153,6 +1153,7 @@ impl StorageProvider for FourSharedProvider {
     }
 
     async fn connect(&mut self) -> Result<(), ProviderError> {
+        self.connected = false;
         self.account_email = None;
         self.account_id = None;
         self.root_folder_id.clear();
