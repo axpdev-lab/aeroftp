@@ -299,9 +299,12 @@ const SHOWN_ERROR_CODES: &[&str] = &[
     "AuthorizationPermissionMismatch",
     "BlobArchived",
     "BlobBeingRehydrated",
+    "BlobImmutableDueToLegalHold",
     "BlobImmutableDueToPolicy",
     "BlobNotFound",
+    "BlobOperationNotSupported",
     "CannotVerifyCopySource",
+    "ConditionHeadersNotSupported",
     "ContainerBeingDeleted",
     "ContainerDisabled",
     "ContainerNotFound",
@@ -309,24 +312,37 @@ const SHOWN_ERROR_CODES: &[&str] = &[
     "FeatureVersionMismatch",
     "InsufficientAccountPermissions",
     "InternalError",
+    "InvalidAuthenticationInfo",
     "InvalidBlobType",
     "InvalidHeaderValue",
+    "InvalidInput",
+    "InvalidQueryParameterValue",
     "InvalidResourceName",
+    "InvalidSourceBlobType",
     "InvalidUri",
+    "KeyVaultAccessTokenCannotBeAcquired",
+    "KeyVaultEncryptionKeyNotFound",
+    "KeyVaultVaultNotFound",
     "LeaseIdMismatchWithBlobOperation",
     "LeaseIdMissing",
     "LeaseLost",
+    "LeaseNotPresentWithBlobOperation",
+    "MissingContentLengthHeader",
     "MissingRequiredHeader",
+    "MultipleConditionHeadersNotSupported",
     "NoAuthenticationInformation",
     "NotImplemented",
     "OperationTimedOut",
     "PendingCopyOperation",
+    "RequestBodyTooLarge",
     "ResourceNotFound",
     "ServerBusy",
     "SnapshotsPresent",
     "SourceConditionNotMet",
+    "SystemInUse",
     "UnauthorizedBlobOverwrite",
     "UnsupportedHeader",
+    "UnsupportedHttpVerb",
 ];
 
 /// `code` as a message may show it: a known code, or fixed text.
@@ -967,9 +983,9 @@ impl AzureProvider {
         // limit the body is paced (Put Block, Put Blob and every other raw
         // body land here), so the upload cap holds on Azure too.
         let body: Option<bytes::Bytes> = body.map(bytes::Bytes::from);
-        let request = builder
-            .build()
-            .map_err(|e| ProviderError::NetworkError(format!("Failed to build request: {}", e)))?;
+        let request = builder.build().map_err(|e| {
+            ProviderError::NetworkError(format!("Failed to build request: {}", e.without_url()))
+        })?;
         let client = self.client.clone();
         super::send_with_retry_replayable(
             &self.client,
@@ -1636,9 +1652,9 @@ impl AzureProvider {
     }
 
     /// `text` with this session's SAS token, its signature alone, and the
-    /// account key withheld. A blob
-    /// name can hold any bytes, a reflected token included, and copy
-    /// diagnostics reach the Activity Log and the webview.
+    /// account key withheld. A blob name can hold any bytes, a reflected
+    /// token included, and copy diagnostics reach the Activity Log and the
+    /// webview.
     fn withhold_session(&self, text: &str) -> String {
         let mut shown = text.to_string();
         let mut secrets = Vec::new();
@@ -4321,7 +4337,7 @@ mod tests {
         const DECODED: &str = "c2VjcmV0U2lnbmF0dXJl+MTIz=";
         #[derive(Default)]
         struct Sink(std::sync::Mutex<Vec<String>>);
-        impl crate::TransferEventSink for Sink {
+        impl crate::transfer_event_sink::TransferEventSink for Sink {
             fn emit_transfer_event(&self, event: crate::TransferEvent) {
                 self.0
                     .lock()
