@@ -732,13 +732,14 @@ impl StorageProvider for GooglePhotosProvider {
     }
 
     async fn connect(&mut self) -> Result<(), ProviderError> {
+        self.connected = false;
+        self.account_id = None;
+        self.account_email = None;
         if !self.is_authenticated() {
             return Err(ProviderError::AuthenticationFailed(
                 "Not authenticated. Call start_auth() first.".to_string(),
             ));
         }
-        self.account_id = None;
-        self.account_email = None;
 
         // Validate token by listing albums (lightweight call)
         let albums = self.list_albums().await?;
@@ -1539,6 +1540,21 @@ mod tests {
         assert!(provider.account_id.is_none());
         assert!(provider.account_email.is_none());
         assert!(provider.sync_namespace_identity().is_none());
+    }
+
+    #[tokio::test]
+    async fn google_photos_unauthenticated_reconnect_clears_identity() {
+        let mut provider = GooglePhotosProvider::new(GooglePhotosConfig::new("id", "secret"))
+            .with_profile_id("missing-google-photos-stable-identity");
+        connect_account_for_test(&mut provider, "user-a");
+        assert!(!provider.is_authenticated());
+
+        assert!(provider.connect().await.is_err());
+        assert!(!provider.is_connected());
+        assert!(provider.account_id.is_none());
+        assert!(provider.account_email.is_none());
+        assert!(provider.sync_namespace_identity().is_none());
+        assert!(provider.resume_account().is_none());
     }
 
     /// There is no rename here, so a replace could only fail after a caller
