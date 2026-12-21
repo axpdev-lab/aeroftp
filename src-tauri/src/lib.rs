@@ -11112,10 +11112,12 @@ type InheritedAccess = ();
 mod windows_dacl {
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::BOOL;
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::Security::{
-        GetKernelObjectSecurity, SetKernelObjectSecurity, DACL_SECURITY_INFORMATION,
-        PSECURITY_DESCRIPTOR,
+        GetKernelObjectSecurity, GetSecurityDescriptorControl, GetSecurityDescriptorDacl,
+        SetKernelObjectSecurity, ACL, DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+        SE_DACL_PROTECTED,
     };
 
     const READ_CONTROL: u32 = 0x0002_0000;
@@ -11172,15 +11174,48 @@ mod windows_dacl {
         Ok((buffer, needed as usize))
     }
 
-    fn bytes(descriptor: &(Vec<u64>, usize)) -> &[u8] {
-        // SAFETY: the buffer holds at least `descriptor.1` initialized bytes.
-        unsafe { std::slice::from_raw_parts(descriptor.0.as_ptr().cast::<u8>(), descriptor.1) }
+    /// What decides the access an entry gives: its DACL as stored (its
+    /// entries in order, each with its inherited mark; `None` where it has
+    /// none, an empty `Some` for a null one) and whether it is protected
+    /// from what its folder hands down. The descriptor's other control
+    /// flags are left out: `SetKernelObjectSecurity` clears the
+    /// auto-inherited flag unless the request asks for propagation, and
+    /// that request rebuilds the inherited entries from the folder the
+    /// entry is in now, the one thing a probe must not decide.
+    type Access = (Option<Vec<u8>>, bool);
+
+    fn access(descriptor: &(Vec<u64>, usize)) -> std::io::Result<Access> {
+        let held = PSECURITY_DESCRIPTOR(descriptor.0.as_ptr().cast_mut().cast());
+        let mut present = BOOL(0);
+        let mut defaulted = BOOL(0);
+        let mut list: *mut ACL = std::ptr::null_mut();
+        // SAFETY: `held` is the self-relative descriptor the kernel wrote
+        // in `descriptor.0`, alive for this call; the outputs are writable.
+        unsafe { GetSecurityDescriptorDacl(held, &mut present, &mut list, &mut defaulted) }
+            .map_err(std::io::Error::from)?;
+        let mut control = 0u16;
+        let mut revision = 0u32;
+        // SAFETY: as above.
+        unsafe { GetSecurityDescriptorControl(held, &mut control, &mut revision) }
+            .map_err(std::io::Error::from)?;
+        let list = if !present.as_bool() {
+            None
+        } else if list.is_null() {
+            Some(Vec::new())
+        } else {
+            // SAFETY: `list` points into `descriptor.0`, at a DACL the
+            // kernel wrote whole there, `AclSize` bytes long.
+            let size = usize::from(unsafe { (*list).AclSize });
+            // SAFETY: as above: `size` bytes from `list` are in the buffer.
+            Some(unsafe { std::slice::from_raw_parts(list.cast::<u8>(), size) }.to_vec())
+        };
+        Ok((list, control & SE_DACL_PROTECTED.0 != 0))
     }
 
-    /// The DACL of `path` (a link itself where `link`), as its bytes.
+    /// The access of `path` (a link itself where `link`), as [`Access`].
     #[cfg(test)]
-    pub(super) fn of(path: &std::path::Path, link: bool) -> std::io::Result<Vec<u8>> {
-        Ok(bytes(&read(&open(path, READ_CONTROL, link)?)?).to_vec())
+    pub(super) fn of(path: &std::path::Path, link: bool) -> std::io::Result<Access> {
+        access(&read(&open(path, READ_CONTROL, link)?)?)
     }
 
     /// Gives `staged` (a link itself where `link`, a folder or a link to one
@@ -11189,8 +11224,9 @@ mod windows_dacl {
     /// which inherit as a link of that kind does) and removed at once.
     /// `SetKernelObjectSecurity` stores the list as given, its inherited
     /// entries still marked inherited, where `SetSecurityInfo` would compute
-    /// them again from the folder `staged` is in now. Read back: a list that
-    /// does not read as the probe's is an error, never published.
+    /// them again from the folder `staged` is in now. Read back: a list, or
+    /// a protection, that does not read as the probe's is an error, never
+    /// published (see [`Access`] for what is compared).
     pub(super) fn take_from_probe(
         staged: &std::path::Path,
         link: bool,
@@ -11231,8 +11267,7 @@ mod windows_dacl {
             )
         }
         .map_err(std::io::Error::from)?;
-        let held = read(&target)?;
-        if bytes(&held) != bytes(&wanted) {
+        if access(&read(&target)?)? != access(&wanted)? {
             return Err(std::io::Error::other(
                 "its access list does not read back as the one an entry made at its destination has",
             ));

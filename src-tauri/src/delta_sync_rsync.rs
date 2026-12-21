@@ -1640,7 +1640,12 @@ mod tests {
     async fn a_windows_stage_holds_no_inherited_access_and_the_file_gets_it_back() {
         // S-1-5-32-546, BUILTIN\Guests, as a SID's bytes.
         const GUESTS: [u8; 16] = [1, 2, 0, 0, 0, 0, 0, 5, 0x20, 0, 0, 0, 0x22, 0x02, 0, 0];
-        let names_guests = |bytes: &[u8]| bytes.windows(GUESTS.len()).any(|w| w == GUESTS);
+        let names_guests = |access: &(Option<Vec<u8>>, bool)| {
+            access
+                .0
+                .as_deref()
+                .is_some_and(|list| list.windows(GUESTS.len()).any(|w| w == GUESTS))
+        };
         let dacl = |path: &Path| crate::windows_dacl::of(path, false).unwrap();
         let owed = owed(false, false);
         let dir = tempfile::tempdir().expect("tempdir");
