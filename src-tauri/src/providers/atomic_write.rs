@@ -146,7 +146,19 @@ async fn read_part_record(record: &Path) -> Option<PartRecord> {
         .read_to_end(&mut bytes)
         .await
         .ok()?;
-    let parsed: PartRecord = serde_json::from_slice(&bytes).ok()?;
+    parse_part_record(&bytes)
+}
+
+/// [`read_part_record`] off the async runtime.
+fn read_part_record_now(record: &Path) -> Option<PartRecord> {
+    if !std::fs::symlink_metadata(record).ok()?.is_file() {
+        return None;
+    }
+    parse_part_record(&read_record_bytes(record).ok()?)
+}
+
+fn parse_part_record(bytes: &[u8]) -> Option<PartRecord> {
+    let parsed: PartRecord = serde_json::from_slice(bytes).ok()?;
     (parsed.format == PART_RECORD_FORMAT).then_some(parsed)
 }
 
@@ -519,20 +531,57 @@ pub async fn resumable_part_len(final_path: &Path) -> u64 {
     let Ok(meta) = fs::symlink_metadata(&temp).await else {
         return 0;
     };
+    let record = part_record_path_for(final_path);
     if meta.is_file()
-        && read_part_record(&part_record_path_for(final_path))
+        && read_part_record(&record)
             .await
-            .is_some_and(|recorded| {
-                recorded.provenance.is_some() && recorded.source.pins_a_version()
-            })
+            .is_some_and(|recorded| names_a_resumable_version(&recorded))
     {
         return meta.len();
     }
-    let removed = tokio::task::spawn_blocking(move || remove_temp_unless_live(&temp)).await;
-    if let Ok(Err(e)) = removed {
-        tracing::debug!("a part with no record was kept: {e}");
+    #[cfg(test)]
+    hand_over_hook::before_the_part_removal();
+    let removed =
+        tokio::task::spawn_blocking(move || remove_part_unless_resumable(&temp, &record)).await;
+    match removed {
+        Ok(Ok(Some(kept))) => kept,
+        Ok(Err(e)) => {
+            tracing::debug!("a part with no record was kept: {e}");
+            0
+        }
+        _ => 0,
     }
-    0
+}
+
+/// Whether a part's record names the version the part was started from, so
+/// that the part may be resumed (the provider then checks that version).
+fn names_a_resumable_version(recorded: &PartRecord) -> bool {
+    recorded.provenance.is_some() && recorded.source.pins_a_version()
+}
+
+/// [`remove_temp_unless_live`] for a part [`resumable_part_len`] found with
+/// no record that names a version. A hand-back puts the part at its name
+/// before its record, both under the part's claim: one that finished
+/// between that look and this removal left a part that may be resumed. So
+/// while this call holds the part, the record is read again, and one that
+/// names a version now keeps the part and its record: `Ok(Some(length))`.
+fn remove_part_unless_resumable(temp: &Path, record: &Path) -> std::io::Result<Option<u64>> {
+    let mut kept = None;
+    let removed = temp_claim::remove_unless_live_or_keep(temp, || {
+        let is_file = std::fs::symlink_metadata(temp)
+            .ok()
+            .filter(|meta| meta.is_file());
+        if let Some(meta) = is_file.filter(|_| {
+            read_part_record_now(record)
+                .is_some_and(|recorded| names_a_resumable_version(&recorded))
+        }) {
+            kept = Some(meta.len());
+            return false;
+        }
+        remove_record_of(temp);
+        true
+    });
+    removed.map(|_| kept)
 }
 
 /// Hand the resumable part of a download into `from` (its `.aerotmp` and the
@@ -768,8 +817,14 @@ fn create_record(record: &Path, bytes: &[u8]) -> std::io::Result<()> {
 
 /// Whether `path` names the file `claim` holds. Only a claim that took a
 /// lock gets this far, and those are on Linux.
+#[cfg(unix)]
 fn names_the_claimed(claim: &temp_claim::Claimed, path: &Path) -> bool {
     names_the_file(claim.file(), path)
+}
+
+#[cfg(not(unix))]
+fn names_the_claimed(_claim: &temp_claim::Claimed, _path: &Path) -> bool {
+    false
 }
 
 /// Whether `path` names the open file `file`.
@@ -897,6 +952,23 @@ mod hand_over_hook {
         NO_HARD_LINKS.with(std::cell::Cell::get)
     }
 
+    thread_local! {
+        static BEFORE_THE_PART_REMOVAL: RefCell<Option<Box<dyn FnOnce()>>> =
+            const { RefCell::new(None) };
+    }
+
+    /// Runs `hook` once, on this thread, after the next measurement found a
+    /// part with no record and before it removes the part.
+    pub(super) fn set_before_the_part_removal(hook: impl FnOnce() + 'static) {
+        BEFORE_THE_PART_REMOVAL.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    }
+
+    pub(super) fn before_the_part_removal() {
+        if let Some(hook) = BEFORE_THE_PART_REMOVAL.with(|slot| slot.borrow_mut().take()) {
+            hook();
+        }
+    }
+
     /// Runs `hook` once, on this thread, after the next hand-back's check.
     pub(super) fn set(hook: impl FnOnce() + 'static) {
         AFTER_THE_CHECK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
@@ -966,6 +1038,8 @@ pub(crate) mod temp_claim {
         Live,
         /// This filesystem cannot say: left alone.
         Unknown,
+        /// Stale, and kept: asked for while this call held it.
+        Kept,
     }
 
     /// A temporary this process holds: its file, and the claim on it.
@@ -1089,23 +1163,41 @@ pub(crate) mod temp_claim {
         temp: &Path,
         before_removal: impl FnOnce(),
     ) -> Result<()> {
+        remove_unless_live_or_keep(temp, || {
+            before_removal();
+            true
+        })
+        .map(|_| ())
+    }
+
+    /// [`remove_unless_live_then`] whose `before_removal` decides, while it
+    /// runs where that one does, whether the temporary goes: `false` keeps
+    /// it, and this returns `Ok(false)`. `Ok(true)` when it went or was
+    /// already gone.
+    pub(crate) fn remove_unless_live_or_keep(
+        temp: &Path,
+        before_removal: impl FnOnce() -> bool,
+    ) -> Result<bool> {
         let mut before_removal = Some(before_removal);
         let mut before = || {
-            if let Some(before_removal) = before_removal.take() {
-                before_removal();
-            }
+            before_removal
+                .take()
+                .is_none_or(|before_removal| before_removal())
         };
         match take_if_stale(temp, try_lock, &mut before) {
-            Ok(Found::Stale) => Ok(()),
+            Ok(Found::Stale) => Ok(true),
+            Ok(Found::Kept) => Ok(false),
             Ok(Found::Live) => Err(in_use(temp)),
             Ok(Found::Unknown) => {
-                before();
+                if !before() {
+                    return Ok(false);
+                }
                 match std::fs::remove_file(temp) {
-                    Err(gone) if gone.kind() == ErrorKind::NotFound => Ok(()),
-                    removed => removed,
+                    Err(gone) if gone.kind() == ErrorKind::NotFound => Ok(true),
+                    removed => removed.map(|()| true),
                 }
             }
-            Err(gone) if gone.kind() == ErrorKind::NotFound => Ok(()),
+            Err(gone) if gone.kind() == ErrorKind::NotFound => Ok(true),
             Err(e) => Err(e),
         }
     }
@@ -1130,8 +1222,10 @@ pub(crate) mod temp_claim {
                 }
                 Err(taken) if taken.kind() == ErrorKind::AlreadyExists && !probed => {
                     probed = true;
-                    match take_if_stale(temp, &lock, &mut || {}) {
+                    match take_if_stale(temp, &lock, &mut || true) {
                         Ok(Found::Stale) => continue,
+                        // Not asked for here.
+                        Ok(Found::Kept) => return Err(in_use(temp)),
                         Ok(Found::Live) => return Err(in_use(temp)),
                         Ok(Found::Unknown) => return Err(cannot_tell(temp)),
                         // The other writer committed or removed it meanwhile.
@@ -1328,7 +1422,7 @@ pub(crate) mod temp_claim {
     fn take_if_stale(
         temp: &Path,
         lock: impl Fn(&std::fs::File) -> std::result::Result<(), std::fs::TryLockError>,
-        before_removal: &mut dyn FnMut(),
+        before_removal: &mut dyn FnMut() -> bool,
     ) -> Result<Found> {
         if !locks_usable(temp) {
             return Ok(Found::Unknown);
@@ -1336,7 +1430,9 @@ pub(crate) mod temp_claim {
         let meta = std::fs::symlink_metadata(temp)?;
         if meta.file_type().is_symlink() {
             // Removed as a link, never followed.
-            before_removal();
+            if !before_removal() {
+                return Ok(Found::Kept);
+            }
             remove_leftover_link(temp)?;
             return Ok(Found::Stale);
         }
@@ -1346,14 +1442,15 @@ pub(crate) mod temp_claim {
         let existing = open_to_probe(temp)?;
         match lock(&existing) {
             Ok(()) => {
-                let found = if same_file(&existing, temp) {
-                    before_removal();
+                let found = if !same_file(&existing, temp) {
+                    Ok(Found::Live)
+                } else if before_removal() {
                     let removed = std::fs::remove_file(temp).map(|()| Found::Stale);
                     #[cfg(test)]
                     after_a_stale_removal();
                     removed
                 } else {
-                    Ok(Found::Live)
+                    Ok(Found::Kept)
                 };
                 // Ended by an unlock, not by the close, as a claim is (see
                 // `Claimed`): a temporary whose removal failed stays at the
@@ -1792,7 +1889,7 @@ pub(crate) mod temp_claim {
                 file.try_lock()
             };
 
-            let kept = take_if_stale(&temp, lock_and_copy, &mut || {});
+            let kept = take_if_stale(&temp, lock_and_copy, &mut || true);
             let probe = std::fs::File::open(&temp).unwrap();
             let free = probe.try_lock().is_ok();
             drop(inherited);
@@ -1924,7 +2021,7 @@ pub(crate) mod temp_claim {
                 Ok(())
             };
             assert_eq!(
-                take_if_stale(&temp, replaced_then_locked, &mut || {}).unwrap(),
+                take_if_stale(&temp, replaced_then_locked, &mut || true).unwrap(),
                 Found::Live
             );
             assert_eq!(std::fs::read(&temp).unwrap(), b"second");
@@ -2031,15 +2128,19 @@ pub fn remove_temp_unless_live(temp: &Path) -> std::io::Result<()> {
     // and held: removed after, by name, it could be the record a hand-back
     // put there with its own part in between. A record left with no part
     // (the part was already gone) is ignored by every reader.
-    temp_claim::remove_unless_live_then(temp, || {
-        if let Some(record) = record_of_part(temp) {
-            if let Err(e) = std::fs::remove_file(&record) {
-                if e.kind() != std::io::ErrorKind::NotFound {
-                    tracing::debug!("could not remove {}: {e}", record.display());
-                }
+    temp_claim::remove_unless_live_then(temp, || remove_record_of(temp))
+}
+
+/// Removes the record of the part at `temp`, if `temp` is a resumable part
+/// and its record is there.
+fn remove_record_of(temp: &Path) {
+    if let Some(record) = record_of_part(temp) {
+        if let Err(e) = std::fs::remove_file(&record) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                tracing::debug!("could not remove {}: {e}", record.display());
             }
         }
-    })
+    }
 }
 
 /// Run a claim, which is filesystem work, off the async runtime.
@@ -3416,6 +3517,45 @@ mod tests {
             .await
             .unwrap();
         part_settlement::wait(&key).await.unwrap();
+    }
+
+    /// CodeRabbit review 6432985200 on #1666: a hand-back puts the part at
+    /// the target before its record, both under the part's claim. A
+    /// measurement that looked in between saw a part with no record and
+    /// removed it once the claim was free, with the record the hand-back
+    /// had just written: the progress was lost. The removal now reads the
+    /// record again while it holds the part, and keeps both when the record
+    /// names a version; with no record the part still goes.
+    #[tokio::test]
+    async fn a_part_handed_back_while_it_is_measured_is_kept() {
+        for handed_back in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let v1 = version(100, Some("\"v1\""), None);
+            let target = dir.path().join("f.bin");
+            leave_part(target.to_str().unwrap(), &v1, &[b'a'; 10]).await;
+            settle_part(&target).await;
+            let (temp, record) = (
+                AtomicFile::temp_path_for(&target),
+                part_record_path_for(&target),
+            );
+            // The hand-back has put the part at its name, not yet its record.
+            let bytes = std::fs::read(&record).unwrap();
+            std::fs::remove_file(&record).unwrap();
+            if handed_back {
+                let record = record.clone();
+                hand_over_hook::set_before_the_part_removal(move || {
+                    create_record(&record, &bytes).unwrap();
+                });
+            }
+            let len = resumable_part_len(&target).await;
+            if handed_back {
+                assert_eq!(len, 10, "the part handed back is resumed");
+                assert!(temp.exists() && record.exists());
+            } else {
+                assert_eq!(len, 0);
+                assert!(!temp.exists(), "a part with no record still goes");
+            }
+        }
     }
 
     /// Where the claims take no lock, a hand-over refuses both ways, and a

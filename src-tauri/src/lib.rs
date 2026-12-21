@@ -9938,7 +9938,8 @@ fn is_cross_device_rename_error(err: &std::io::Error) -> bool {
 /// first copied into a private folder beside `to`, on the destination's
 /// volume ([`MovePreparation`]): until it is complete nothing at `to` has
 /// changed, a link there included, and a copy that fails, or meets a
-/// download stage, removes only that folder. The copy is then published at
+/// download stage (in the copy's walk, or in a second walk of the source
+/// once the copy is complete), removes only that folder. The copy is then published at
 /// `to` by renames on that volume ([`publish_moved`]): with `NoReplace` it
 /// never replaces anything another writer put at `to` meanwhile, and is
 /// refused where the volume cannot promise that; with `Replace` a folder is
@@ -9956,7 +9957,7 @@ async fn copy_then_delete_local(
     // changes at either end. A stage made after this walk stops the copy
     // into the private folder, still before anything changes at `to`.
     if local_delete_walks_into(from) {
-        if let Some(stage) = find_download_stage(from, 0).await? {
+        if let Some(stage) = find_download_stage(from, 0, None).await? {
             return Err(format!(
                 "Cannot move a directory containing a download stage: {}",
                 stage.display()
@@ -9997,6 +9998,27 @@ async fn copy_then_delete_local(
     }
     #[cfg(test)]
     move_hook::at("before the publication", &staged);
+    #[cfg(target_os = "macos")]
+    give_destination_access(from, &staged, to, to, publish, true, 0).map_err(|e| {
+        format!(
+            "Failed to publish the move to {}: the access its destination gives could not be set on the copy, so nothing was published: {e}",
+            to.display()
+        )
+    })?;
+    // A stage made in a folder the copy had already passed is seen here,
+    // right before the publication and still before anything changes at
+    // `to`, also one made while this walk runs ([`find_settled_download_stage`]).
+    // One made once its last check has started is made after the move's
+    // commit point: the source removal leaves it, and the move names what of
+    // the source it kept.
+    if local_delete_walks_into(from) {
+        if let Some(stage) = find_settled_download_stage(from).await? {
+            return Err(format!(
+                "Cannot move a directory containing a download stage: {}",
+                stage.display()
+            ));
+        }
+    }
     publish_moved(&staged, to, publish).await?;
     drop(prepared);
 
@@ -10099,6 +10121,106 @@ impl MovePreparation {
     fn entry(&self) -> PathBuf {
         self.dir.path().join(&self.name)
     }
+}
+
+/// macOS: gives each entry of the copy `staged` the access list it would
+/// have had made at its destination `dest`, as the copy did before it was
+/// prepared in a folder that holds no ACL entry ([`MovePreparation`]): a
+/// file the source's own entries and those a new file inherits where it
+/// will be published, as `fcopyfile` with `COPYFILE_ALL` gives
+/// ([`macos_acl::copy_from`]), a folder only those a new folder inherits
+/// there, as `create_dir` gives. What it inherits is read from a probe made
+/// beside `probe_at`: in the folder at the destination where the entry goes
+/// into one already there (a merge, or the top of the move), otherwise in
+/// the prepared folder above it, which already holds what it will have, so
+/// the probe inherits as one made under it at the destination would. A
+/// folder merged into one already there is not published, and only its
+/// entries are given access. Only the entries of a folder merged into one
+/// already there are looked up at the destination (`may_merge`): below the
+/// first folder that is new, every entry is new, with its probe in the
+/// prepared folder above it, so a link at the destination, which the
+/// publication replaces, is never looked through. Each list is read back.
+/// Links have none.
+/// A probe is made and removed for each entry: one whose removal fails is
+/// the one thing a refused move leaves at the destination. Declared: a
+/// destination folder replaced or removed while the move publishes is not
+/// read again.
+#[cfg(target_os = "macos")]
+fn give_destination_access(
+    source: &std::path::Path,
+    staged: &std::path::Path,
+    dest: &std::path::Path,
+    probe_at: &std::path::Path,
+    publish: LocalPublish,
+    may_merge: bool,
+    depth: u32,
+) -> std::io::Result<()> {
+    if depth > 50 {
+        return Err(std::io::Error::other(
+            "Directory nesting too deep (max 50 levels)",
+        ));
+    }
+    let meta = std::fs::symlink_metadata(staged)?;
+    if meta.file_type().is_symlink() {
+        return Ok(());
+    }
+    let merged = merges_into(publish, meta.is_dir(), dest, may_merge);
+    if !merged {
+        let target = std::fs::File::open(staged)?;
+        if meta.is_dir() {
+            macos_acl::copy_from(
+                None,
+                &target,
+                macos_acl::inherited_by_a_new_folder(probe_at)?,
+            )?;
+        } else {
+            let own = std::fs::File::open(source)?;
+            macos_acl::copy_from(
+                Some(&own),
+                &target,
+                macos_acl::inherited_by_a_new_file(probe_at)?,
+            )?;
+        }
+    }
+    if meta.is_dir() {
+        for entry in std::fs::read_dir(staged)? {
+            let name = entry?.file_name();
+            let probe_at = if merged {
+                dest.join(&name)
+            } else {
+                staged.join(&name)
+            };
+            give_destination_access(
+                &source.join(&name),
+                &staged.join(&name),
+                &dest.join(&name),
+                &probe_at,
+                publish,
+                merged,
+                depth + 1,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether a prepared entry is merged into a folder already at `dest`
+/// rather than published as new: only a folder, with `Replace`, into a
+/// folder there (not a link to one), and only where the folder above it was
+/// merged too (`may_merge`; true for the top of the move). Below a folder
+/// that is new nothing at the destination is read: `dest` may run through
+/// a link there that the publication replaces.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn merges_into(
+    publish: LocalPublish,
+    staged_is_dir: bool,
+    dest: &std::path::Path,
+    may_merge: bool,
+) -> bool {
+    may_merge
+        && publish == LocalPublish::Replace
+        && staged_is_dir
+        && std::fs::symlink_metadata(dest).is_ok_and(|dest| dest.is_dir())
 }
 
 /// Publishes the copy `staged` of a cross-device move at `to`, by renames
@@ -10989,9 +11111,11 @@ mod macos_acl {
     /// staged (`copyfile_security` in Apple's copyfile.c): the source's own entries,
     /// then the entries a new file next to the destination inherits
     /// (`inherits`). Read back: an entry that did not take is an error, never
-    /// a copy wider than its source (`copyfile` only logs it).
+    /// a copy wider than its source (`copyfile` only logs it). With no
+    /// `source` (a folder a move made, as `create_dir` there would), only
+    /// the inherited entries.
     pub(super) fn copy_from(
-        source: &std::fs::File,
+        source: Option<&std::fs::File>,
         target: &std::fs::File,
         inherits: Option<Acl>,
     ) -> std::io::Result<()> {
@@ -11001,7 +11125,11 @@ mod macos_acl {
             return Err(std::io::Error::last_os_error());
         }
         let mut merged = Acl(empty);
-        append(&mut merged, read(source)?.as_ref(), false)?;
+        let own = match source {
+            Some(source) => read(source)?,
+            None => None,
+        };
+        append(&mut merged, own.as_ref(), false)?;
         append(&mut merged, inherits.as_ref(), true)?;
         let mut first: AclEntryT = std::ptr::null_mut();
         // SAFETY: a live ACL and a writable entry pointer.
@@ -11053,6 +11181,20 @@ mod macos_acl {
         let inherited = read(&file);
         drop(file);
         let removed = std::fs::remove_file(&probe);
+        let inherited = inherited?;
+        removed?;
+        Ok(inherited)
+    }
+
+    /// [`inherited_by_a_new_file`] for a folder: the entries a new folder
+    /// made next to `to` inherits (those marked for folders), read from a
+    /// probe folder made there, empty, and removed at once.
+    pub(super) fn inherited_by_a_new_folder(to: &std::path::Path) -> std::io::Result<Option<Acl>> {
+        use std::os::unix::fs::DirBuilderExt;
+        let probe = super::local_copy_temp(to);
+        std::fs::DirBuilder::new().mode(0o700).create(&probe)?;
+        let inherited = std::fs::File::open(&probe).and_then(|folder| read(&folder));
+        let removed = std::fs::remove_dir(&probe);
         let inherited = inherited?;
         removed?;
         Ok(inherited)
@@ -12008,7 +12150,7 @@ fn secure_macos_copy(
                 .set_modified(original.modified()?),
         )
         .map_err(|e| std::io::Error::other(format!("its dates could not be copied: {e}")))?;
-    macos_acl::copy_from(source, target, inherits)?;
+    macos_acl::copy_from(Some(source), target, inherits)?;
     let _ = std::os::unix::fs::fchown(target, Some(original.uid()), Some(original.gid()));
     target.set_permissions(permissions.clone())?;
     let held = target.metadata()?.permissions().mode() & 0o7777;
@@ -13541,12 +13683,19 @@ async fn remove_moved_source(
 }
 
 /// The first download stage folder below `dir`, without following links.
+/// With `read`, notes each folder it reads with its depth and its stamp,
+/// taken before it is read ([`FolderStamp`]).
 async fn find_download_stage(
     dir: &std::path::Path,
     depth: u32,
+    mut read: Option<&mut Vec<ReadFolder>>,
 ) -> Result<Option<std::path::PathBuf>, String> {
     if depth > 50 {
         return Err("Directory nesting too deep (max 50 levels)".to_string());
+    }
+    if let Some(read) = read.as_deref_mut() {
+        let stamp = FolderStamp::of(dir).map_err(|e| format!("Failed to read directory: {}", e))?;
+        read.push((dir.to_path_buf(), depth, stamp));
     }
     let mut entries = tokio::fs::read_dir(dir)
         .await
@@ -13566,11 +13715,112 @@ async fn find_download_stage(
         if crate::providers::atomic_write::is_download_staging_name(&entry.file_name()) {
             return Ok(Some(path));
         }
-        if let Some(stage) = Box::pin(find_download_stage(&path, depth + 1)).await? {
+        if let Some(stage) =
+            Box::pin(find_download_stage(&path, depth + 1, read.as_deref_mut())).await?
+        {
             return Ok(Some(stage));
         }
+        #[cfg(test)]
+        move_hook::at("after a walked folder", &path);
     }
     Ok(None)
+}
+
+/// A folder a walk read: its path, its depth below the walk's root, and its
+/// stamp from before the read.
+type ReadFolder = (std::path::PathBuf, u32, FolderStamp);
+
+/// What a folder's own metadata says of its entries, compared before and
+/// after a walk: its modified time, and on Unix also its inode, link count
+/// and change time, which an entry made, removed or renamed in it moves.
+/// Off Unix (Windows) it is the modified time alone. Declared: on a volume
+/// whose folder times are coarser than the walk and whose folders keep no
+/// link count (on Windows, any volume with coarse times), an entry made in
+/// the same tick a folder was read leaves its stamp as it was; and a stage
+/// brought in by a rename inside one folder, which leaves its link count as
+/// it was, is seen through that folder's times alone, also where folders
+/// keep a link count.
+#[derive(PartialEq)]
+struct FolderStamp {
+    modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    unix: (u64, u64, i64, i64),
+}
+
+impl FolderStamp {
+    fn of(dir: &std::path::Path) -> std::io::Result<Self> {
+        Ok(Self::from(&std::fs::symlink_metadata(dir)?))
+    }
+
+    fn from(meta: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            modified: meta.modified().ok(),
+            #[cfg(unix)]
+            unix: (meta.ino(), meta.nlink(), meta.ctime(), meta.ctime_nsec()),
+        }
+    }
+}
+
+/// [`find_download_stage`] for the last check of a move before it
+/// publishes: when the walk finds no stage, the stamp of every folder it
+/// read is checked again ([`FolderStamp`]), and only the folders whose stamp
+/// moved are walked again, with what is below them, then checked again:
+/// a change in one folder costs a read of that folder, not of the whole
+/// source. A folder made meanwhile moves the stamp of the folder above it,
+/// so it is read too. A folder gone is dropped, and the check that found it
+/// gone is not the last: the folder above it, or the one it was renamed
+/// into, may have been compared before it went, so the next check finds
+/// them moved and reads them. So a stage that is there when the last of those checks starts is
+/// found, also one made in a folder the walk had already passed, by this
+/// process or any other; one made after that (also while that check runs,
+/// in a folder it had already compared) is made after the move's commit
+/// point. Declared: a source where some folder still changes at the eighth
+/// check is refused, with nothing published and the copy discarded.
+async fn find_settled_download_stage(
+    from: &std::path::Path,
+) -> Result<Option<std::path::PathBuf>, String> {
+    let mut read = Vec::new();
+    if let Some(stage) = find_download_stage(from, 0, Some(&mut read)).await? {
+        return Ok(Some(stage));
+    }
+    for _ in 0..8 {
+        let mut kept = Vec::with_capacity(read.len());
+        let mut moved = Vec::new();
+        let mut gone = false;
+        for (dir, depth, stamp) in read {
+            let now = tokio::fs::symlink_metadata(&dir).await;
+            #[cfg(test)]
+            move_hook::at("after a compared folder", &dir);
+            match now {
+                Ok(meta) if FolderStamp::from(&meta) == stamp => kept.push((dir, depth, stamp)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => gone = true,
+                _ => moved.push((dir, depth)),
+            }
+        }
+        if moved.is_empty() && !gone {
+            return Ok(None);
+        }
+        read = kept;
+        // A folder sorts before the folders below it: one walk of it reads them.
+        moved.sort();
+        let mut walked: Vec<std::path::PathBuf> = Vec::new();
+        for (dir, depth) in moved {
+            if walked.iter().any(|above| dir.starts_with(above)) {
+                continue;
+            }
+            read.retain(|(path, ..)| !path.starts_with(&dir));
+            if let Some(stage) = find_download_stage(&dir, depth, Some(&mut read)).await? {
+                return Ok(Some(stage));
+            }
+            walked.push(dir);
+        }
+    }
+    Err(format!(
+        "Cannot move {}: its folders kept changing while the move checked them for a download stage, so nothing was published",
+        from.display()
+    ))
 }
 
 /// Copies the folder `src` to `dst`. With `cancel`, observes it between
@@ -13705,6 +13955,8 @@ async fn copy_dir_recursive_cancellable(
 /// Deep-scan 38, 39, 40: local delete and copy never act through a link.
 #[cfg(all(test, unix))]
 mod local_link_tests {
+    #[cfg(unix)]
+    use super::merges_into;
     use super::{
         copy_dir_recursive_cancellable, copy_local_file_with, copy_then_delete_local,
         local_delete_walks_into, remove_local_file_or_link, remove_moved_source,
@@ -13866,10 +14118,28 @@ mod local_link_tests {
     /// folder it merges into keeps its old bytes and gains nothing, the
     /// source is whole, and the private folder is gone. Without the stage,
     /// the same move merges and keeps the destination's other files.
+    /// CodeRabbit review 6432985200 (reassessed from 6431368305): a stage
+    /// made in a folder the copy had already passed was seen only by the
+    /// source removal, after the merge had replaced the destination's file.
+    /// The source is walked again once the copy is complete, before the
+    /// publication: such a stage stops the move the same way. Review of
+    /// #1666 (Onda, R3): a stage made in a folder that walk had already
+    /// read, while it read the next, was missed and the merge went ahead.
+    /// The folders the walk read are checked again after it and the walk is
+    /// made again when one changed: the stage made as the walk leaves the
+    /// first folder it read, whichever read_dir gives first, stops the move.
     #[tokio::test]
     async fn a_move_stopped_by_a_late_stage_leaves_both_ends_as_they_were() {
-        for (onto_link, with_stage) in [(true, true), (false, true), (false, false)] {
-            let label = format!("onto_link {onto_link}, with_stage {with_stage}");
+        for (onto_link, with_stage, when) in [
+            (true, true, "after a copied file"),
+            (false, true, "after a copied file"),
+            (true, true, "before the publication"),
+            (false, true, "before the publication"),
+            (true, true, "during the last walk"),
+            (false, true, "during the last walk"),
+            (false, false, ""),
+        ] {
+            let label = format!("onto_link {onto_link}, with_stage {with_stage}, {when}");
             let dir = tempfile::tempdir().unwrap();
             let source = dir.path().join("source");
             for sub in ["one", "two"] {
@@ -13888,9 +14158,15 @@ mod local_link_tests {
                 std::fs::write(moved.join("one/x.txt"), b"old").unwrap();
                 std::fs::write(moved.join("theirs.txt"), b"theirs").unwrap();
             }
-            if with_stage {
+            if when == "during the last walk" {
+                super::move_hook::set("before the publication", |_| {
+                    super::move_hook::set("after a walked folder", |walked| {
+                        std::fs::create_dir(walked.join(".aeroftp-fallback-dl-late")).unwrap();
+                    });
+                });
+            } else if with_stage {
                 let source = source.clone();
-                super::move_hook::set("after a copied file", move |_| {
+                super::move_hook::set(when, move |_| {
                     for sub in ["one", "two"] {
                         std::fs::create_dir(source.join(sub).join(".aeroftp-fallback-dl-late"))
                             .unwrap();
@@ -13925,6 +14201,112 @@ mod local_link_tests {
             assert_eq!(std::fs::read(source.join("one/x.txt")).unwrap(), b"new");
             assert_eq!(std::fs::read(source.join("two/y.txt")).unwrap(), b"new");
         }
+    }
+
+    /// Review of #1666 (Moon, on the check above): a folder found gone by a
+    /// check was dropped and that check could be the last, though the
+    /// folder it went into had been compared before it went. A stage made
+    /// after the walk read its folder `e`, then `d` (above it) moved from
+    /// `p` into `q`, once `p` was compared: the check found `d` and `e`
+    /// gone and nothing moved, and the move published with the stage at
+    /// `q/d/e`. A folder gone now makes the next check run: `p` and `q` have
+    /// moved (their link counts, whatever the clock's tick, and whichever
+    /// was compared first), are read again, and the stage stops the move
+    /// with both ends as they were.
+    #[tokio::test]
+    async fn a_stage_renamed_into_a_compared_folder_stops_the_move() {
+        fn rename_after(p: std::path::PathBuf, q: std::path::PathBuf) {
+            super::move_hook::set("after a compared folder", move |compared| {
+                if compared == p {
+                    std::fs::rename(p.join("d"), q.join("d")).unwrap();
+                } else {
+                    rename_after(p, q);
+                }
+            });
+        }
+        fn stage_in_e() {
+            super::move_hook::set("after a walked folder", |walked| {
+                if walked.ends_with("d/e") {
+                    std::fs::create_dir(walked.join(".aeroftp-fallback-dl-late")).unwrap();
+                } else {
+                    stage_in_e();
+                }
+            });
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        let p = source.join("p");
+        let q = source.join("q");
+        std::fs::create_dir_all(p.join("d/e")).unwrap();
+        std::fs::create_dir(&q).unwrap();
+        std::fs::write(p.join("d/e/x.txt"), b"new").unwrap();
+        let moved = dir.path().join("moved");
+        super::move_hook::set("before the publication", move |_| {
+            stage_in_e();
+            rename_after(p, q);
+        });
+        let result = copy_then_delete_local(&source, &moved, crate::LocalPublish::Replace).await;
+        super::move_hook::allow_all();
+        no_move_leftover(dir.path());
+        assert!(
+            result.as_ref().is_err_and(
+                |e| e.starts_with("Cannot move a directory containing a download stage")
+            ),
+            "{result:?}"
+        );
+        assert!(!moved.exists(), "nothing published");
+        assert_eq!(std::fs::read(source.join("q/d/e/x.txt")).unwrap(), b"new");
+        assert!(source.join("q/d/e/.aeroftp-fallback-dl-late").is_dir());
+    }
+
+    /// Review of #1666 (Moon, on the check above): a source where an
+    /// unrelated entry is made in a folder each time the whole source was
+    /// walked again was refused after three walks, a move that went through
+    /// before the check. Only the folders whose stamp moved are read again
+    /// now, so the same source settles: the move publishes, and the entries
+    /// made during it stay at the source, which the move names as kept.
+    #[tokio::test]
+    async fn a_source_changing_during_the_last_check_still_moves() {
+        fn churn(left: u32) {
+            super::move_hook::set("after a walked folder", move |walked| {
+                std::fs::write(walked.join(format!("churn-{left}.txt")), b"").unwrap();
+                if left > 0 {
+                    churn(left - 1);
+                }
+            });
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        for sub in ["one", "two"] {
+            std::fs::create_dir_all(source.join(sub)).unwrap();
+        }
+        std::fs::write(source.join("one/x.txt"), b"new").unwrap();
+        std::fs::write(source.join("two/y.txt"), b"new").unwrap();
+        let moved = dir.path().join("moved");
+        super::move_hook::set("before the publication", |_| churn(20));
+        let result = copy_then_delete_local(&source, &moved, crate::LocalPublish::Replace).await;
+        super::move_hook::allow_all();
+        no_move_leftover(dir.path());
+        // Published, with the entries made during the move kept at the
+        // source: never the refusal of a source that kept changing.
+        let error = result.unwrap_err();
+        assert!(error.starts_with("Copied to"), "{error}");
+        assert!(error.contains("part of the source was kept"), "{error}");
+        assert_eq!(std::fs::read(moved.join("one/x.txt")).unwrap(), b"new");
+        assert_eq!(std::fs::read(moved.join("two/y.txt")).unwrap(), b"new");
+        let churned = ["one", "two"]
+            .iter()
+            .flat_map(|sub| std::fs::read_dir(source.join(sub)).into_iter().flatten())
+            .filter(|entry| {
+                entry
+                    .as_ref()
+                    .is_ok_and(|e| e.file_name().to_string_lossy().starts_with("churn-"))
+            })
+            .count();
+        assert!(
+            churned >= 2,
+            "the entries made during the move stay: {churned}"
+        );
     }
 
     /// Review of #1666: a move without overwrite checked that nothing was at
@@ -14073,6 +14455,147 @@ mod local_link_tests {
         );
         drop(taker);
         assert!(!folder.exists(), "removed once empty");
+    }
+
+    /// Review of #1666 (Onda, R3): the access pass of a move onto a link to
+    /// a folder looked up the entries below it through that link: a folder
+    /// of the same name at the link's target counted as a merge, so the new
+    /// folder that replaces the link took no access of its own and its files
+    /// took what a file made at the target inherits. Only a folder merged
+    /// into one already there now has its entries looked up at the
+    /// destination: the link is not merged into, so nothing below it is.
+    #[cfg(unix)]
+    #[test]
+    fn a_move_onto_a_link_looks_nothing_up_through_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::create_dir_all(elsewhere.join("sub")).unwrap();
+        let dest = dir.path().join("dest");
+        std::fs::create_dir_all(dest.join("real/sub")).unwrap();
+        let linked = dest.join("linked");
+        std::os::unix::fs::symlink(&elsewhere, &linked).unwrap();
+        let replace = crate::LocalPublish::Replace;
+        assert!(
+            std::fs::symlink_metadata(linked.join("sub")).is_ok_and(|m| m.is_dir()),
+            "the path below the link reaches a folder"
+        );
+        assert!(!merges_into(replace, true, &linked, true), "the link");
+        assert!(
+            !merges_into(replace, true, &linked.join("sub"), false),
+            "below the link"
+        );
+        assert!(merges_into(replace, true, &dest.join("real"), true));
+        assert!(merges_into(replace, true, &dest.join("real/sub"), true));
+        assert!(!merges_into(replace, true, &dest.join("real/sub"), false));
+        assert!(!merges_into(replace, false, &dest.join("real"), true));
+        assert!(!merges_into(
+            crate::LocalPublish::NoReplace,
+            true,
+            &dest.join("real"),
+            true
+        ));
+    }
+
+    /// CodeRabbit review 6432985200 on #1666: a cross-device move prepares
+    /// its copy in a folder that holds no ACL entry, so what it published
+    /// had none of the entries its destination folder hands down (here a
+    /// deny for another account): the merge base made them at the
+    /// destination, where they inherited them. Each entry of the copy now
+    /// gets, before the publication, the list an entry made there has: the
+    /// moved folder, a folder in it, and the files in both read the same as
+    /// a folder and files made at the destination. Then the same move into
+    /// a folder already there (a merge) gives its new entries the same.
+    /// Review of #1666 (Onda, R3): the same move onto a link to a folder
+    /// outside the destination, holding a folder of the same name with no
+    /// such entry, gives the tree that replaces the link what is made at
+    /// the destination, not what is made at the link's target.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn a_moved_folder_takes_the_access_its_destination_hands_down() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("dest");
+        std::fs::create_dir(&dest).unwrap();
+        let denied = std::process::Command::new("/bin/chmod")
+            .args([
+                "+a",
+                "user:nobody deny read,list,file_inherit,directory_inherit",
+            ])
+            .arg(&dest)
+            .output()
+            .expect("chmod runs");
+        assert!(
+            denied.status.success(),
+            "chmod +a refused: {}",
+            String::from_utf8_lossy(&denied.stderr)
+        );
+        let reference = dest.join("reference");
+        std::fs::create_dir_all(reference.join("sub")).unwrap();
+        std::fs::write(reference.join("g.txt"), b"made here").unwrap();
+        std::fs::write(reference.join("sub/f.txt"), b"made here").unwrap();
+        let acl = |path: &std::path::Path| {
+            crate::macos_acl::read(&std::fs::File::open(path).unwrap())
+                .unwrap()
+                .map(|acl| crate::macos_acl::text(&acl).unwrap())
+        };
+        let source = dir.path().join("source");
+        std::fs::create_dir_all(source.join("sub")).unwrap();
+        std::fs::write(source.join("g.txt"), b"moved").unwrap();
+        std::fs::write(source.join("sub/f.txt"), b"moved").unwrap();
+        let moved = dest.join("moved");
+        copy_then_delete_local(&source, &moved, crate::LocalPublish::Replace)
+            .await
+            .unwrap();
+        for entry in ["", "sub", "g.txt", "sub/f.txt"] {
+            let want = acl(&reference.join(entry));
+            assert!(
+                want.is_some(),
+                "{entry}: the destination hands down entries"
+            );
+            assert_eq!(acl(&moved.join(entry)), want, "{entry}");
+        }
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::create_dir_all(elsewhere.join("sub")).unwrap();
+        let linked = dest.join("linked");
+        std::os::unix::fs::symlink(&elsewhere, &linked).unwrap();
+        let linked_source = dir.path().join("source-link");
+        std::fs::create_dir_all(linked_source.join("sub")).unwrap();
+        std::fs::write(linked_source.join("g.txt"), b"moved").unwrap();
+        std::fs::write(linked_source.join("sub/f.txt"), b"moved").unwrap();
+        copy_then_delete_local(&linked_source, &linked, crate::LocalPublish::Replace)
+            .await
+            .unwrap();
+        assert!(!std::fs::symlink_metadata(&linked)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        for entry in ["", "sub", "g.txt", "sub/f.txt"] {
+            assert_eq!(
+                acl(&linked.join(entry)),
+                acl(&reference.join(entry)),
+                "onto the link: {entry}"
+            );
+        }
+        assert!(
+            acl(&elsewhere.join("sub")).is_none(),
+            "the target is untouched"
+        );
+        // The merge: new entries made in folders already there.
+        let merged_source = dir.path().join("source-merge");
+        std::fs::create_dir_all(merged_source.join("sub/new")).unwrap();
+        std::fs::write(merged_source.join("new.txt"), b"moved").unwrap();
+        std::fs::write(merged_source.join("sub/new/h.txt"), b"moved").unwrap();
+        copy_then_delete_local(&merged_source, &reference, crate::LocalPublish::Replace)
+            .await
+            .unwrap();
+        assert_eq!(
+            acl(&reference.join("new.txt")),
+            acl(&reference.join("g.txt"))
+        );
+        assert_eq!(acl(&reference.join("sub/new")), acl(&reference.join("sub")));
+        assert_eq!(
+            acl(&reference.join("sub/new/h.txt")),
+            acl(&reference.join("sub/f.txt"))
+        );
     }
 
     /// Review of #1666 (F15b): a source entry that cannot be set aside on

@@ -10881,20 +10881,82 @@ fn cap_files_to_max_transfer(
     files: &[(String, String, u64)],
     cli: &Cli,
 ) -> (Vec<(String, String, u64)>, usize) {
-    let Some(limit) = resolve_max_transfer(cli) else {
-        return (files.to_vec(), 0);
+    let admitted = max_transfer_admits(
+        files.iter().map(|f| f.2),
+        resolve_max_transfer(cli),
+        SESSION_TRANSFERRED_BYTES.load(Ordering::Relaxed),
+    );
+    (files[..admitted].to_vec(), files.len() - admitted)
+}
+
+/// How many of the files of `sizes`, in their order, a `--max-transfer`
+/// budget of `limit` starts once `transferred` bytes are counted: a file
+/// starts while the running total is under the budget, so the file that
+/// crosses it still transfers whole (see [`cap_files_to_max_transfer`]).
+fn max_transfer_admits(
+    sizes: impl IntoIterator<Item = u64>,
+    limit: Option<u64>,
+    transferred: u64,
+) -> usize {
+    let Some(limit) = limit else {
+        return sizes.into_iter().count();
     };
-    let mut running = SESSION_TRANSFERRED_BYTES.load(Ordering::Relaxed);
-    let mut kept: Vec<(String, String, u64)> = Vec::with_capacity(files.len());
-    for f in files {
+    let mut running = transferred;
+    let mut admitted = 0;
+    for size in sizes {
         if running >= limit {
             break;
         }
-        running = running.saturating_add(f.2);
-        kept.push(f.clone());
+        running = running.saturating_add(size);
+        admitted += 1;
     }
-    let skipped = files.len() - kept.len();
-    (kept, skipped)
+    admitted
+}
+
+/// The downloads of a sync, as `(relative, local, remote, size)` in plan
+/// order, split into the classic stream and the files that owe remote
+/// metadata (`owed`, by relative path), after one `--max-transfer` cut over
+/// all of them: an owed file early in the plan keeps its place in the
+/// budget ahead of the classic files after it, though the owed files run
+/// after the classic ones. Returns the classic jobs, the owed jobs with
+/// what they owe, and how many files the cut left behind. Where no file
+/// owes metadata nothing is cut here, and the classic paths cut as before.
+#[cfg(feature = "aerorsync")]
+#[allow(clippy::type_complexity)]
+fn split_owed_downloads<O>(
+    jobs: Vec<(String, String, String, u64)>,
+    owed: &mut HashMap<String, O>,
+    limit: Option<u64>,
+    transferred: u64,
+) -> (
+    Vec<(String, String, String, u64)>,
+    Vec<(String, String, String, O)>,
+    usize,
+) {
+    let total = jobs.len();
+    let admitted = if jobs
+        .iter()
+        .any(|(relative, ..)| owed.contains_key(relative))
+    {
+        max_transfer_admits(jobs.iter().map(|job| job.3), limit, transferred)
+    } else {
+        total
+    };
+    let mut owed_jobs = Vec::new();
+    let classic = jobs
+        .into_iter()
+        .take(admitted)
+        .filter_map(
+            |(relative, local_path, remote_path, size)| match owed.remove(&relative) {
+                Some(what) => {
+                    owed_jobs.push((relative, local_path, remote_path, what));
+                    None
+                }
+                None => Some((relative, local_path, remote_path, size)),
+            },
+        )
+        .collect();
+    (classic, owed_jobs, total - admitted)
 }
 
 // ── Retry helper ──────────────────────────────────────────────────
@@ -12107,7 +12169,8 @@ impl BindRefusal {
 }
 
 /// One job of a sync's staged downloads (see [`download_staged_on`]) on a
-/// worker of [`run_on_worker_connections`]. A bind refused its pinned login
+/// worker of [`run_on_worker_connections`], admitted by the sync's
+/// `--max-transfer` cut ([`split_owed_downloads`]). A bind refused its pinned login
 /// is noted in `refusal`, and every job taken after it ends refused without
 /// a transfer: no later file asks the server again for the login it refused
 /// or publishes past the refusal. [`cmd_sync`] then ends the run before its
@@ -12142,6 +12205,9 @@ async fn staged_sync_download_job(
             return WorkerJobDone::without_transfer(None, format!("download {}: {}", path, err))
         }
     };
+    // The sync admitted the job with its cut over the whole plan
+    // ([`split_owed_downloads`]): the budget is not checked again here,
+    // where the classic files run before it would take its place.
     let outcome = download_staged_on(
         &mut *conn,
         &owed,
@@ -12151,7 +12217,7 @@ async fn staged_sync_download_job(
         cli,
         aggregate,
         overall_pb,
-        resolve_max_transfer(cli),
+        None,
         cancelled,
         Some(refusal),
     )
@@ -63899,26 +63965,23 @@ async fn cmd_sync(
     }
     // The files that owe remote metadata leave the classic stream: each goes
     // through its own stage below, published only with that metadata set.
+    // CodeRabbit review 6432985200 on #1666: the budget is cut once, over
+    // the whole plan in its order, before the split, so the files the cut
+    // admits run whatever the classic ones spent first (the staged run
+    // below checks no budget), and the files it leaves are counted in
+    // `over_budget`, as the classic paths count theirs.
     #[cfg(feature = "aerorsync")]
-    let mut owed_download_jobs: Vec<(
-        String,
-        String,
-        String,
-        std::sync::Arc<dyn ftp_client_gui_lib::delta_transport::ClassicFallbackMetadata>,
-    )> = Vec::new();
+    let (download_jobs, owed_download_jobs, owed_cut) = split_owed_downloads(
+        leftover_download_jobs,
+        &mut owed_by_relative,
+        resolve_max_transfer(cli),
+        SESSION_TRANSFERRED_BYTES.load(Ordering::Relaxed),
+    );
     #[cfg(feature = "aerorsync")]
-    let download_jobs: Vec<(String, String, String, u64)> = leftover_download_jobs
-        .into_iter()
-        .filter_map(|(relative, local_path, remote_path, size)| {
-            match owed_by_relative.remove(&relative) {
-                Some(owed) => {
-                    owed_download_jobs.push((relative, local_path, remote_path, owed));
-                    None
-                }
-                None => Some((relative, local_path, remote_path, size)),
-            }
-        })
-        .collect();
+    {
+        note_max_transfer_skips(cli, owed_cut);
+        over_budget += owed_cut as u32;
+    }
     let relative_of_local: HashMap<String, String> = download_jobs
         .iter()
         .map(|(relative, local_path, _, _)| (local_path.clone(), relative.clone()))
@@ -64079,7 +64142,8 @@ async fn cmd_sync(
             effective_parallel_workers(cli),
             owed_download_jobs,
             &cancelled,
-            resolve_max_transfer(cli),
+            // Admitted by the plan's cut above: no second budget check.
+            None,
             || {
                 bind_refusal
                     .current()
@@ -111445,6 +111509,92 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
         .await
         .expect_err("the budget is spent");
         assert_eq!(next.message, "max-transfer limit reached");
+        SESSION_TRANSFERRED_BYTES.store(0, Ordering::Relaxed);
+    }
+
+    /// CodeRabbit review 6432985200 on #1666: the files that owe remote
+    /// metadata left the classic stream before its budget cut and ran after
+    /// it, so a budget the classic files spent stopped them as errors, an
+    /// owed file early in the plan losing its place to classic files after
+    /// it. One cut over the whole plan, in its order, now comes before the
+    /// split: with a 50-byte budget the first classic file and the owed one
+    /// after it are admitted, the classic file after them is left behind
+    /// and counted. With no owed file nothing is cut here, and with no
+    /// budget nothing at all.
+    #[cfg(feature = "aerorsync")]
+    #[test]
+    fn the_budget_is_cut_in_plan_order_before_the_owed_downloads_leave() {
+        let job = |name: &str| {
+            (
+                name.to_string(),
+                format!("/local/{name}"),
+                format!("/root/{name}"),
+                40u64,
+            )
+        };
+        let plan = vec![job("a"), job("b"), job("c")];
+        let mut owed: HashMap<String, &str> = HashMap::from([("b".to_string(), "xattrs")]);
+        let (classic, staged, cut) = split_owed_downloads(plan.clone(), &mut owed, Some(50), 0);
+        let names = |jobs: &[(String, String, String, u64)]| {
+            jobs.iter().map(|j| j.0.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(names(&classic), ["a"]);
+        assert_eq!(staged.len(), 1);
+        assert_eq!((staged[0].0.as_str(), staged[0].3), ("b", "xattrs"));
+        assert_eq!(cut, 1, "c is left behind, and counted");
+
+        let mut none_owed: HashMap<String, &str> = HashMap::new();
+        let (classic, staged, cut) =
+            split_owed_downloads(plan.clone(), &mut none_owed, Some(50), 0);
+        assert_eq!(
+            (names(&classic), staged.len(), cut),
+            (vec!["a".into(), "b".into(), "c".into()], 0, 0)
+        );
+
+        let mut owed: HashMap<String, &str> = HashMap::from([("c".to_string(), "acl")]);
+        let (classic, staged, cut) = split_owed_downloads(plan, &mut owed, None, 0);
+        assert_eq!((classic.len(), staged.len(), cut), (2, 1, 0));
+    }
+
+    /// The same: a staged sync download the cut admitted runs once the
+    /// classic files have spent the budget, published, not stopped.
+    #[cfg(feature = "aerorsync")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_admitted_staged_download_runs_past_a_spent_budget() {
+        let _session = SESSION_TRANSFER_TEST_LOCK.lock().await;
+        SESSION_TRANSFERRED_BYTES.store(100, Ordering::Relaxed);
+        let dir = tempfile::tempdir().expect("temp dir");
+        let local = dir.path().join("down.bin");
+        let state = WorkerFake::state();
+        state
+            .lock()
+            .unwrap()
+            .files
+            .insert("/root/down.bin".to_string(), vec![1u8; 10]);
+        let mut cli = test_cli();
+        cli.max_transfer = Some("50".to_string());
+        let bind = Arc::new(RecordedBind::default());
+        let owed: Arc<dyn ftp_client_gui_lib::delta_transport::ClassicFallbackMetadata> =
+            bind.clone();
+        let cancelled = AtomicBool::new(false);
+        let done = staged_sync_download_job(
+            Ok(WorkerFake::held(&state)),
+            "down.bin".to_string(),
+            local.to_string_lossy().into_owned(),
+            "/root/down.bin".to_string(),
+            owed,
+            None,
+            &cli,
+            None,
+            None,
+            &cancelled,
+            &BindRefusal::default(),
+        )
+        .await;
+        let (path, _) = done.result.expect("admitted: published");
+        assert_eq!(path, "down.bin");
+        assert!(bind.ran.load(Ordering::Relaxed), "the bind ran");
+        assert_eq!(std::fs::read(&local).unwrap(), vec![1u8; 10]);
         SESSION_TRANSFERRED_BYTES.store(0, Ordering::Relaxed);
     }
 
