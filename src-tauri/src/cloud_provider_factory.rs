@@ -1975,7 +1975,7 @@ async fn create_fourshared(
         access_token_secret: SecretString::from(access_token_secret),
     };
 
-    let mut p = FourSharedProvider::new(fs_config);
+    let mut p = FourSharedProvider::new(fs_config).with_profile_id(&app.profile_id);
     p.connect().await.map_err(|e| format!("4shared: {}", e))?;
     enter_profile_root(&mut p, app.root.as_deref()).await?;
     info!("AeroCloud: connected to 4shared");

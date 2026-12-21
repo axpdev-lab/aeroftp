@@ -134,6 +134,7 @@ fn string_or_i64<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<i6
 #[derive(Debug, Deserialize)]
 #[allow(dead_code)]
 struct FourSharedUser {
+    id: Option<String>,
     #[serde(rename = "rootFolderId")]
     root_folder_id: Option<String>,
     email: Option<String>,
@@ -220,6 +221,8 @@ pub struct FourSharedProvider {
     /// path -> file_id cache
     file_cache: HashMap<String, String>,
     account_email: Option<String>,
+    account_id: Option<String>,
+    profile_id: String,
     /// Replaces `UPLOAD_BASE` in tests.
     #[cfg(test)]
     upload_base_override: Option<String>,
@@ -262,11 +265,33 @@ impl FourSharedProvider {
             folder_cache: HashMap::new(),
             file_cache: HashMap::new(),
             account_email: None,
+            account_id: None,
+            profile_id: String::new(),
             #[cfg(test)]
             upload_base_override: None,
             #[cfg(test)]
             api_base_override: None,
         }
+    }
+
+    pub fn with_profile_id(mut self, profile_id: impl Into<String>) -> Self {
+        self.profile_id = profile_id.into();
+        self
+    }
+
+    fn apply_user(&mut self, user: &FourSharedUser) {
+        self.account_id = user
+            .id
+            .as_deref()
+            .filter(|account_id| !account_id.trim().is_empty())
+            .map(str::to_string);
+        self.root_folder_id = user.root_folder_id.clone().unwrap_or_default();
+        self.account_email = user.email.clone();
+    }
+
+    fn resume_account(&self) -> Option<String> {
+        self.sync_namespace_identity()
+            .or_else(|| self.account_email.clone())
     }
 
     /// `self.api_base()`, pointed at a local server in tests.
@@ -1115,7 +1140,22 @@ impl StorageProvider for FourSharedProvider {
         self.account_email.clone()
     }
 
+    fn sync_namespace_identity(&self) -> Option<String> {
+        if !self.connected {
+            return None;
+        }
+        if let Some(account_id) = self.account_id.as_deref() {
+            return Some(serde_json::json!(["fourshared", "user", account_id]).to_string());
+        }
+        let root_id = self.root_folder_id.trim();
+        (!root_id.is_empty())
+            .then(|| serde_json::json!(["fourshared", "root", root_id]).to_string())
+    }
+
     async fn connect(&mut self) -> Result<(), ProviderError> {
+        self.account_email = None;
+        self.account_id = None;
+        self.root_folder_id.clear();
         info!("Connecting to 4shared...");
 
         let url = format!("{}/user", self.api_base());
@@ -1143,9 +1183,8 @@ impl StorageProvider for FourSharedProvider {
             ))
         })?;
 
-        self.root_folder_id = user.root_folder_id.unwrap_or_default();
+        self.apply_user(&user);
         self.current_folder_id = self.root_folder_id.clone();
-        self.account_email = user.email.clone();
 
         self.folder_cache
             .insert("/".to_string(), self.root_folder_id.clone());
@@ -1164,6 +1203,9 @@ impl StorageProvider for FourSharedProvider {
         self.connected = false;
         self.folder_cache.clear();
         self.file_cache.clear();
+        self.root_folder_id.clear();
+        self.account_email = None;
+        self.account_id = None;
         Ok(())
     }
 
@@ -1464,13 +1506,17 @@ impl StorageProvider for FourSharedProvider {
         let url = format!("{}/files/{}/download", self.api_base(), file_id);
         let creds = self.credentials();
         let auth = oauth1::authorization_header("GET", &url, &creds, &[]);
+        let account = self.resume_account();
 
         super::http_resumable_download(
             local_path,
             &super::atomic_write::ResumeSource::new(
                 "fourshared",
                 self.api_base(),
-                &super::atomic_write::ResumeSource::account("", self.account_email.as_deref()),
+                &crate::providers::atomic_write::ResumeSource::account(
+                    &self.profile_id,
+                    account.as_deref(),
+                ),
                 &file_id,
             ),
             |range_header| {
@@ -2003,6 +2049,80 @@ mod tests {
             access_token_secret: secrecy::SecretString::from("ats".to_string()),
         };
         FourSharedProvider::new(config)
+    }
+
+    fn connect_account_for_test(
+        provider: &mut FourSharedProvider,
+        account_id: Option<&str>,
+        root_id: &str,
+    ) {
+        provider.connected = true;
+        let user: FourSharedUser = serde_json::from_value(serde_json::json!({
+            "id": account_id,
+            "rootFolderId": root_id,
+            "email": "shared@example.test"
+        }))
+        .unwrap();
+        provider.apply_user(&user);
+    }
+
+    #[tokio::test]
+    async fn fourshared_identity_uses_user_id_and_resume_separates_profiles() {
+        let mut provider = test_provider().with_profile_id("profile-a");
+        assert!(provider.sync_namespace_identity().is_none());
+
+        connect_account_for_test(&mut provider, Some("user-a"), "root-a");
+        let stable = serde_json::json!(["fourshared", "user", "user-a"]).to_string();
+        assert_eq!(
+            provider.sync_namespace_identity().as_deref(),
+            Some(stable.as_str())
+        );
+        assert_eq!(provider.resume_account().as_deref(), Some(stable.as_str()));
+        assert!(!stable.contains("shared@example.test"));
+        let profile_a = crate::providers::atomic_write::ResumeSource::account(
+            &provider.profile_id,
+            provider.resume_account().as_deref(),
+        );
+
+        connect_account_for_test(&mut provider, Some("user-a"), "root-a");
+        assert_eq!(
+            provider.sync_namespace_identity().as_deref(),
+            Some(stable.as_str())
+        );
+        provider.account_email = Some("renamed@example.test".to_string());
+        assert_eq!(provider.resume_account().as_deref(), Some(stable.as_str()));
+
+        let mut other = test_provider().with_profile_id("profile-b");
+        connect_account_for_test(&mut other, Some("user-a"), "root-a");
+        let profile_b = crate::providers::atomic_write::ResumeSource::account(
+            &other.profile_id,
+            other.resume_account().as_deref(),
+        );
+        assert_ne!(profile_a, profile_b);
+
+        connect_account_for_test(&mut provider, Some("user-b"), "root-a");
+        assert_ne!(
+            provider.sync_namespace_identity().as_deref(),
+            Some(stable.as_str())
+        );
+        connect_account_for_test(&mut provider, None, "root-fallback");
+        let root_fallback = serde_json::json!(["fourshared", "root", "root-fallback"]).to_string();
+        assert_eq!(
+            provider.sync_namespace_identity().as_deref(),
+            Some(root_fallback.as_str())
+        );
+        provider.root_folder_id.clear();
+        assert!(provider.sync_namespace_identity().is_none());
+        assert_eq!(
+            provider.resume_account().as_deref(),
+            Some("shared@example.test")
+        );
+
+        provider.disconnect().await.unwrap();
+        assert!(provider.account_id.is_none());
+        assert!(provider.root_folder_id.is_empty());
+        assert!(provider.account_email.is_none());
+        assert!(provider.sync_namespace_identity().is_none());
     }
 
     /// Upload a 300 KB file to the root folder through a local fixture that
