@@ -313,6 +313,7 @@ pub fn remote_move_support(provider: ProviderType) -> RemoteMove {
         P::ImageKit => Native,            // file move (folders are refused, files are what we move)
         P::Cloudinary => Native,          // public_id rename
         P::Filen => Native,               // v3/file/move or v3/dir/move, then rename
+        P::Dosya => Native,               // one PUT move with folder_id and name
         P::S3 => ServerCopyDelete,        // CopyObject (multipart copy above 5 GiB), then delete
         P::Azure => ServerCopyDelete,     // Copy Blob, then delete
         P::Swift => ServerCopyDelete,     // X-Copy-From, then delete
@@ -749,10 +750,11 @@ mod tests {
             (P::AeroVaultMount, "unsupported"),
             (P::Peer, "unsupported"),
             (P::Mtp, "unsupported"),
+            (P::Dosya, "native"),
         ];
-        // 37 variants today; the match in remote_move_support is what makes a
-        // 38th fail to compile. This count makes it fail here too.
-        assert_eq!(expected.len(), 37);
+        // 38 variants today; the match in remote_move_support is what makes a
+        // 39th fail to compile. This count makes it fail here too.
+        assert_eq!(expected.len(), 38);
         let unique: BTreeSet<String> = expected.iter().map(|(p, _)| format!("{:?}", p)).collect();
         assert_eq!(
             unique.len(),

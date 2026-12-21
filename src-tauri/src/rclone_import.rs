@@ -825,6 +825,7 @@ pub(crate) const RCLONE_BRIDGE_BACKENDS: &[RcloneBridgeBackend] = &[
     backend("cloudinary", "Cloudinary"),
     backend("imagekit", "ImageKit"),
     backend("protondrive", "Proton Drive"),
+    backend("dosya", "Dosya"),
     RcloneBridgeBackend {
         rclone_type: "gphotos",
         label: None,
@@ -1048,6 +1049,7 @@ const RCLONE_CONSUMED_KEYS: &[(&str, &[&str])] = &[
     ),
     ("imagekit", &["endpoint", "private_key", "public_key"]),
     ("protondrive", &["username"]),
+    ("dosya", &["api_key", "api_url", "workspace_id"]),
     ("filelu", &["port"]),
     ("alias", &["remote"]),
     (
@@ -2256,6 +2258,46 @@ fn map_remote(
             })
         }
 
+        // ---- Dosya ----
+        // `api_key` is the dos_ key AeroFTP sends as a Bearer token: rclone
+        // marks it Sensitive, not IsPassword, so it is read as written. The
+        // workspace goes where the connection form keeps it (`bucket`); an
+        // empty one means "the only workspace the key reaches" on both sides.
+        "dosya" => {
+            let api_key = get_plain_secret("api_key")
+                .map(|k| k.trim().to_string())
+                .filter(|k| !k.is_empty())
+                .ok_or_else(|| "dosya remote has no api_key".to_string())?;
+            if get_str("api_url")
+                .map(|u| u.trim().trim_end_matches('/'))
+                .is_some_and(|u| !u.is_empty() && u != "https://api.dosya.dev")
+            {
+                return Err(
+                    "dosya remote sets a custom api_url; AeroFTP calls api.dosya.dev only"
+                        .to_string(),
+                );
+            }
+            let workspace = get_str("workspace_id")
+                .map(str::trim)
+                .filter(|w| !w.is_empty());
+            Ok(MappedProfile {
+                protocol: "dosya".to_string(),
+                provider_id: Some("dosya".to_string()),
+                host: crate::providers::dosya::DOSYA_API_HOST.to_string(),
+                port: 443,
+                // The key is the password; the GUI asks every profile for a
+                // user, so the API profiles carry a fixed placeholder.
+                username: "api-key".to_string(),
+                password: Some(api_key),
+                options: workspace.map(|w| serde_json::json!({ "bucket": w })),
+                initial_path: None,
+                oauth_token: None,
+                jotta_refresh: None,
+                proton_session: None,
+                credential_warning: None,
+            })
+        }
+
         // ---- ImageKit ----
         // The URL endpoint becomes the profile's "URL Endpoint ID", which takes
         // the whole URL. The public key AeroFTP does not use is kept, so the
@@ -3389,6 +3431,19 @@ pub struct TemplateEngineOutput {
     pub total_blocks: usize,
     pub source_label: String,
     pub capped: bool,
+}
+
+/// The workspace a native Dosya profile names, under any key a surface saves
+/// it with (`bucket` from the form and the rclone import, `workspace_id` or
+/// `workspace` from the CLI options and launch URLs).
+fn dosya_workspace_option(options: Option<&serde_json::Value>) -> Option<String> {
+    let options = options?.as_object()?;
+    ["workspace_id", "workspace", "bucket"]
+        .iter()
+        .filter_map(|key| options.get(*key)?.as_str())
+        .map(str::trim)
+        .find(|w| !w.is_empty())
+        .map(str::to_string)
 }
 
 /// Secret keys read through obscured password decoding for each backend type.
@@ -5586,6 +5641,7 @@ const CLEAR_SECRET_BACKENDS: &[&str] = &[
     "imagekit",
     "cloudinary",
     "drime",
+    "dosya",
 ];
 
 /// The backends whose section carries the profile's user name (`user`,
@@ -7184,6 +7240,19 @@ pub fn export_rclone(
                 body.push_str(&format!("api_key = {}\n", server.username.trim()));
                 if let Some(pw) = password.filter(|p| !p.is_empty()) {
                     body.push_str(&format!("api_secret = {}\n", ini_value(pw)));
+                }
+            }
+            "dosya" => {
+                // The dos_ key in clear (rclone reads `api_key` as written),
+                // and the workspace when the profile names one; without it
+                // rclone adopts the only workspace the key reaches, as
+                // AeroFTP does.
+                body.push_str("type = dosya\n");
+                if let Some(pw) = password.filter(|p| !p.is_empty()) {
+                    body.push_str(&format!("api_key = {}\n", ini_value(pw)));
+                }
+                if let Some(workspace) = dosya_workspace_option(options) {
+                    body.push_str(&format!("workspace_id = {}\n", ini_value(&workspace)));
                 }
             }
             "imagekit" => {
@@ -12548,6 +12617,68 @@ token = {\"access_token\":\"eyJhbGciOi.x.y\",\"token_type\":\"Bearer\",\"expiry\
         ] {
             assert!(conf.contains(section), "missing:\n{section}\nin:\n{conf}");
         }
+    }
+
+    /// rclone's `dosya` backend keeps `api_key` in clear (`Sensitive`, not
+    /// `IsPassword`): an import that revealed it or an export that obscured
+    /// it would hand over a key every call refuses. The workspace travels as
+    /// `workspace_id`, a custom `api_url` is refused, and a remote without a
+    /// workspace stays without one (the provider then adopts the only one).
+    #[test]
+    fn a_native_dosya_remote_round_trips_its_key_in_clear_and_its_workspace() {
+        // A key that also decodes as an obscured value, so a reveal would
+        // change it.
+        let key = "jux3pFx5rDYgmXi0rjy5CWhBCyCRMiJMswW7zVQl";
+        assert!(matches!(reveal_obscured(key), Ok(ref r) if !r.is_empty()));
+        let conf = format!(
+            "[ds]\ntype = dosya\napi_key = {key}\nworkspace_id = ws_team\n\n\
+             [ds-only]\ntype = dosya\napi_key = dos_plain\n\n\
+             [ds-elsewhere]\ntype = dosya\napi_key = dos_x\napi_url = https://staging.example.test/api\n"
+        );
+        let path = tmp_write(
+            &conf,
+            &format!("aeroftp-test-import-dosya-{}.conf", std::process::id()),
+        );
+        let result = import_rclone(&path).unwrap();
+        std::fs::remove_file(&path).ok();
+        let server = |name: &str| result.servers.iter().find(|s| s.name == name);
+
+        let ds = server("ds").expect("ds imported");
+        assert_eq!(ds.protocol.as_deref(), Some("dosya"));
+        assert_eq!(ds.host, "api.dosya.dev");
+        assert_eq!(ds.port, 443);
+        assert_eq!(ds.username, "api-key");
+        assert_eq!(ds.credential.as_deref(), Some(key));
+        assert_eq!(ds.options, Some(serde_json::json!({ "bucket": "ws_team" })));
+        let only = server("ds-only").expect("ds-only imported");
+        assert_eq!(only.credential.as_deref(), Some("dos_plain"));
+        assert_eq!(only.options, None);
+        assert!(
+            server("ds-elsewhere").is_none(),
+            "a custom api_url must not import as a profile for api.dosya.dev"
+        );
+
+        let servers = vec![api_key_server(
+            "ds",
+            "dosya",
+            "api.dosya.dev",
+            "api-key",
+            ds.options.clone(),
+        )];
+        let passwords: HashMap<String, String> = [("ds".to_string(), key.to_string())].into();
+        let tmp = std::env::temp_dir().join(format!(
+            "aeroftp-test-export-dosya-{}.conf",
+            std::process::id()
+        ));
+        let outcome = export_rclone(&servers, &passwords, &tmp).expect("should export");
+        let written = std::fs::read_to_string(&tmp).expect("read conf");
+        std::fs::remove_file(&tmp).ok();
+        assert_eq!(outcome.exported, 1, "{written}");
+        let section = format!("[ds]\ntype = dosya\napi_key = {key}\nworkspace_id = ws_team\n");
+        assert!(
+            written.contains(&section),
+            "missing:\n{section}\nin:\n{written}"
+        );
     }
 
     /// Written by the real rclone binary (`rclone config create`, v1.75.1),
@@ -18779,6 +18910,13 @@ token = {\"access_token\":\"acc\",\"token_type\":\"Zoho-oauthtoken\",\"refresh_t
                 ))
                 .ok()
                 .map(|c| c.bucket),
+                // The form keeps the workspace in `bucket`.
+                "dosya" => crate::providers::dosya::DosyaConfig::from_provider_config(&config(
+                    ProviderType::Dosya,
+                    "bucket",
+                ))
+                .ok()
+                .and_then(|c| c.workspace_id),
                 _ => None,
             }
         };

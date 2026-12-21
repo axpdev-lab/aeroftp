@@ -69,6 +69,7 @@ Legend:
 | Internxt | yes | - | pending | E2E encrypted |
 | 4shared | yes | - | pending | |
 | Drime | yes | - | pending | |
+| Dosya | yes | - | pending | Native REST API, local axum double only |
 | GitHub | yes | - | pending | |
 | GitLab | yes | - | pending | |
 | Immich | yes | - | pending | |

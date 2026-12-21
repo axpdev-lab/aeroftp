@@ -100,6 +100,7 @@ const PROTOCOL_COLORS: Record<string, string> = {
     opendrive: 'from-cyan-500 to-sky-400',
     immich: 'from-indigo-500 to-violet-400',
     twake: 'from-sky-500 to-indigo-400',
+    dosya: 'from-green-600 to-emerald-400',
 };
 
 // AeroCloud config interface (matching Rust struct)
@@ -2003,6 +2004,8 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
             ? { ...connectionParams, server: connectionParams.server || 'api.cloudinary.com', port: connectionParams.port || 443, providerId: connectionParams.providerId || 'cloudinary' }
             : protocol === 'filelu'
             ? { ...connectionParams, server: connectionParams.server || 'filelu.com', username: connectionParams.username || 'api-key', port: connectionParams.port || 443 }
+            : protocol === 'dosya'
+            ? { ...connectionParams, server: 'api.dosya.dev', username: connectionParams.username || 'api-key', port: 443, providerId: connectionParams.providerId || 'dosya' }
             : protocol === 'opendrive'
                 ? { ...connectionParams, server: connectionParams.server || 'dev.opendrive.com', port: connectionParams.port || 443 }
             : protocol === 'github' || protocol === 'gitlab'
@@ -2168,6 +2171,8 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
             ? { ...connectionParams, server: connectionParams.server || 'api.cloudinary.com', port: connectionParams.port || 443, providerId: connectionParams.providerId || 'cloudinary' }
             : protocol === 'filelu'
             ? { ...connectionParams, server: connectionParams.server || 'filelu.com', username: connectionParams.username || 'api-key', port: connectionParams.port || 443 }
+            : protocol === 'dosya'
+            ? { ...connectionParams, server: 'api.dosya.dev', username: connectionParams.username || 'api-key', port: 443, providerId: connectionParams.providerId || 'dosya' }
             : protocol === 'opendrive'
                 ? { ...connectionParams, server: connectionParams.server || 'dev.opendrive.com', port: connectionParams.port || 443 }
             : protocol === 'github' || protocol === 'gitlab'
@@ -3805,7 +3810,7 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
     };
 
     // Card width: wider for 2-column protocols, narrower for single-column providers
-    const twoColProtocols = ['ftp', 'ftps', 'sftp', 'scp', 's3', 'webdav', 'azure', 'filen', 'internxt', 'koofr', 'opendrive', 'kdrive', 'immich', 'twake', 'imagekit', 'uploadcare', 'cloudinary', 'filelu', 'drime', 'jottacloud', 'backblaze',
+    const twoColProtocols = ['ftp', 'ftps', 'sftp', 'scp', 's3', 'webdav', 'azure', 'filen', 'internxt', 'koofr', 'opendrive', 'kdrive', 'immich', 'twake', 'imagekit', 'uploadcare', 'cloudinary', 'filelu', 'drime', 'dosya', 'jottacloud', 'backblaze',
         // #215 harmonization: OAuth clouds are now two-column too, so they get the
         // same wide card (max-w-4xl) as the rest instead of the narrow single-column one.
         'googledrive', 'googlephotos', 'dropbox', 'onedrive', 'box', 'pcloud', 'zohoworkdrive', 'yandexdisk', 'fourshared', 'swift',
@@ -4717,6 +4722,66 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
                                         {renderRightColumn({
                                             disabled: !connectionParams.password,
                                             buttonColorClass: 'bg-purple-600 hover:bg-purple-700'
+                                        })}
+                                    </div>
+                                ) : protocol === 'dosya' ? (
+                                    /* Dosya native API: the dos_ key, and the workspace when the key reaches several */
+                                    <div className="grid grid-cols-2 gap-6 items-start">
+                                        <div className="space-y-4">
+                                            <div>
+                                                {renderPasswordLabel(t('connection.forms.dosyaApiKey'))}
+                                                <div className="relative">
+                                                    <input
+                                                        type={showPassword ? 'text' : 'password'}
+                                                        value={connectionParams.password}
+                                                        onChange={(e) => onConnectionParamsChange({
+                                                            ...connectionParams,
+                                                            password: e.target.value,
+                                                            server: 'api.dosya.dev',
+                                                            port: 443,
+                                                            username: 'api-key',
+                                                            providerId: connectionParams.providerId || 'dosya',
+                                                        })}
+                                                        className="w-full px-4 py-2.5 pr-12 bg-gray-50 dark:bg-gray-700 border border-gray-300 dark:border-gray-600 rounded-lg text-sm focus:ring-2 focus:ring-sky-500 focus:border-sky-500"
+                                                        placeholder="dos_..."
+                                                        autoFocus
+                                                    />
+                                                    <button data-agent="deny" tabIndex={-1} type="button" onClick={() => setShowPassword(!showPassword)} className="absolute right-3 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-600 dark:hover:text-gray-300">
+                                                        {showPassword ? <EyeOff size={18} /> : <Eye size={18} />}
+                                                    </button>
+                                                </div>
+                                                <p className="text-xs text-gray-500 mt-1">
+                                                    {t('connection.forms.dosyaApiKeyHint')}
+                                                </p>
+                                            </div>
+                                            <div>
+                                                <label className="block text-sm font-medium mb-1.5">{t('connection.forms.dosyaWorkspace')}</label>
+                                                <input
+                                                    type="text"
+                                                    value={connectionParams.options?.bucket || ''}
+                                                    onChange={(e) => onConnectionParamsChange({
+                                                        ...connectionParams,
+                                                        server: 'api.dosya.dev',
+                                                        port: 443,
+                                                        username: 'api-key',
+                                                        providerId: connectionParams.providerId || 'dosya',
+                                                        options: {
+                                                            ...connectionParams.options,
+                                                            bucket: e.target.value.trim(),
+                                                        },
+                                                    })}
+                                                    className="w-full px-4 py-2.5 bg-gray-50 dark:bg-gray-700 border border-gray-300 dark:border-gray-600 rounded-lg text-sm focus:ring-2 focus:ring-sky-500 focus:border-sky-500"
+                                                    placeholder={t('connection.forms.dosyaWorkspacePlaceholder')}
+                                                />
+                                                <p className="text-xs text-gray-500 mt-1">
+                                                    {t('connection.forms.dosyaWorkspaceHint')}
+                                                </p>
+                                            </div>
+                                        </div>
+
+                                        {renderRightColumn({
+                                            disabled: !connectionParams.password,
+                                            buttonColorClass: 'bg-sky-600 hover:bg-sky-700'
                                         })}
                                     </div>
                                 ) : protocol === 'drime' ? (

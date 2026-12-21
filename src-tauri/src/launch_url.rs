@@ -156,6 +156,8 @@ pub static LAUNCH_SCHEMES: &[LaunchScheme] = &[
         user_env: &["B2_APPLICATION_KEY_ID"],
     },
     server("cloudinary", "cloudinary", &["CLOUDINARY_API_SECRET"]),
+    // The API key alone signs in; the workspace is a query option.
+    server("dosya", "dosya", &["DOSYA_API_KEY"]),
     // Yandex Disk signs in through OAuth; the CLI also takes its token with
     // `--token` ([`TOKEN_LOGIN_ACCOUNTS`]).
     account("yandexdisk", "yandexdisk", false),
@@ -192,6 +194,7 @@ pub fn fixed_host(token: &str) -> Option<&'static str> {
         "uploadcare" => "api.uploadcare.com",
         "backblaze" => "api.backblazeb2.com",
         "cloudinary" => "api.cloudinary.com",
+        "dosya" => crate::providers::dosya::DOSYA_API_HOST,
         _ => return None,
     })
 }
@@ -271,6 +274,7 @@ fn query_options(token: &str) -> &'static [&'static str] {
         "azure" => &["container"],
         "github" | "gitlab" => &["branch"],
         "immich" => &["scheme"],
+        "dosya" => &["workspace"],
         _ => &[],
     }
 }
@@ -728,7 +732,7 @@ pub fn example_url(entry: &LaunchScheme) -> String {
     if let Some(host) = fixed_host(entry.token).filter(|_| {
         !matches!(
             entry.token,
-            "kdrive" | "backblaze" | "cloudinary" | "imagekit" | "uploadcare"
+            "kdrive" | "backblaze" | "cloudinary" | "imagekit" | "uploadcare" | "dosya"
         )
     }) {
         return format!("{s}://you%40example.com@{host}/Documents/");
@@ -752,6 +756,7 @@ pub fn example_url(entry: &LaunchScheme) -> String {
         "cloudinary" => format!("{s}://APIKEY@my-cloud/assets/"),
         "imagekit" => format!("{s}://my_imagekit_id/assets/"),
         "uploadcare" => format!("{s}://PUBLICKEY/"),
+        "dosya" => format!("{s}:///Documents/?workspace=ws_example"),
         other => format!("{s}://{other}.example.com/"),
     }
 }
