@@ -9,11 +9,22 @@ export interface RecoveryBackupNotice {
 }
 
 /**
+ * Backend ACK function returning the exact subset of notices confirmed as
+ * `acked = 1` in SQLite (covering both newly updated and already-acknowledged
+ * rows, while omitting notices not yet present in SQLite).
+ */
+export type AckRecoveryNoticesFn = (
+  notices: RecoveryBackupNotice[]
+) => Promise<RecoveryBackupNotice[]>;
+
+/**
  * Maximum distinct recovery backup notices logged and eligible for ACK per UI
  * display window. Strictly below `useActivityLog`'s 500-entry ring-buffer cap
  * so routine log traffic never evicts a batch before the user can inspect it.
  */
 export const MAX_RECOVERY_NOTICES_PER_WINDOW = 200;
+
+export const DEFAULT_ACK_RETRY_DELAY_MS = 5000;
 
 interface TrackedNotice {
   notice: RecoveryBackupNotice;
@@ -57,13 +68,14 @@ export interface RecoveryNoticeSession {
    * Called strictly AFTER React commits `activityLog.entries`.
    *
    * Only notices whose logged `entryId` is still present in `committedEntries`
-   * are acknowledged via `ackFn`. Any notice evicted from the 500-entry ring
-   * buffer before commit is NOT acknowledged (stays `acked = 0` in SQLite).
-   * Failed ACK calls are retained for retry without duplicating log rows.
+   * are sent to `ackFn`, and ONLY identities explicitly confirmed by `ackFn`
+   * are recorded as acknowledged. Evicted notices stay unacknowledged in SQLite;
+   * rejected or unconfirmed notices (including partial batches or absent
+   * fallback notices) are retained for retry without duplicating log rows.
    */
   flushCommittedAcks: (
     committedEntries: readonly Pick<LogEntry, 'id'>[],
-    ackFn: (notices: RecoveryBackupNotice[]) => Promise<number>
+    ackFn: AckRecoveryNoticesFn
   ) => Promise<FlushAckResult>;
 
   /**
@@ -74,7 +86,7 @@ export interface RecoveryNoticeSession {
    */
   retryCommittedAcks: (
     committedEntries: readonly Pick<LogEntry, 'id'>[],
-    ackFn: (notices: RecoveryBackupNotice[]) => Promise<number>
+    ackFn: AckRecoveryNoticesFn
   ) => Promise<FlushAckResult>;
 
   /** Snapshot helper for diagnostics and unit tests. */
@@ -82,8 +94,34 @@ export interface RecoveryNoticeSession {
     displayedCount: number;
     ackedCount: number;
     pendingAckCount: number;
+    inFlightAckCount: number;
     overflowCount: number;
   };
+}
+
+export interface RecoveryNoticeAckDriverOptions {
+  session: RecoveryNoticeSession;
+  ackFn: AckRecoveryNoticesFn;
+  retryDelayMs?: number;
+  scheduleTimer?: (fn: () => void, delayMs: number) => ReturnType<typeof setTimeout>;
+  clearTimer?: (handle: ReturnType<typeof setTimeout>) => void;
+}
+
+export interface RecoveryNoticeAckDriver {
+  /** Mark active on component mount (React StrictMode safe). */
+  activate: () => void;
+  /** Called strictly from `useEffect([activityLog.entries])` after React commits. */
+  onCommittedEntries: (
+    committedEntries: readonly Pick<LogEntry, 'id'>[]
+  ) => Promise<FlushAckResult>;
+  /** Called when `ingest()` re-queued already-committed notices without adding rows. */
+  onRequeuedCommitted: (
+    committedEntries: readonly Pick<LogEntry, 'id'>[]
+  ) => Promise<FlushAckResult>;
+  /** Cancel any scheduled retry timer and stop future scheduling on unmount ONLY. */
+  dispose: () => void;
+  /** True while a retry timer is currently armed. */
+  hasPendingRetryTimer: () => boolean;
 }
 
 function noticeKey(notice: RecoveryBackupNotice): string {
@@ -154,8 +192,8 @@ export function createRecoveryNoticeSession(
       }
       const existing = displayedByKey.get(key);
       if (existing) {
-        // Already logged in this session (for example, after a failed ACK IPC):
-        // re-queue for ACK retry without logging a duplicate row.
+        // Already logged in this session (for example, after a failed or
+        // unconfirmed ACK IPC): re-queue for ACK retry without duplicating rows.
         if (!inFlightAckKeys.has(key)) {
           if (!pendingAckByKey.has(key)) {
             pendingAckByKey.set(key, existing);
@@ -198,7 +236,7 @@ export function createRecoveryNoticeSession(
 
   const flushInternal = async (
     committedEntries: readonly Pick<LogEntry, 'id'>[],
-    ackFn: (notices: RecoveryBackupNotice[]) => Promise<number>,
+    ackFn: AckRecoveryNoticesFn,
     includeAwaitingCommit: boolean
   ): Promise<FlushAckResult> => {
     if (pendingAckByKey.size === 0) {
@@ -239,16 +277,45 @@ export function createRecoveryNoticeSession(
     }
 
     try {
-      await ackFn(batchNotices);
+      const confirmed = await ackFn(batchNotices);
+      const confirmedKeys = new Set<string>();
+      if (Array.isArray(confirmed)) {
+        for (const item of confirmed) {
+          if (item && typeof item.backupPath === 'string' && item.backupPath) {
+            confirmedKeys.add(
+              noticeKey({
+                originalPath:
+                  typeof item.originalPath === 'string' ? item.originalPath : '',
+                backupPath: item.backupPath,
+              })
+            );
+          }
+        }
+      }
+
+      let ackedCount = 0;
+      let unconfirmedCount = 0;
       for (const key of batchKeys) {
         inFlightAckKeys.delete(key);
-        ackedKeys.add(key);
-        overflowKeys.delete(key);
+        if (confirmedKeys.has(key)) {
+          ackedKeys.add(key);
+          overflowKeys.delete(key);
+          ackedCount += 1;
+        } else {
+          // Backend did not confirm this identity (e.g. in-memory fallback not
+          // yet persisted in SQLite, or partial batch confirmation): keep
+          // displayedByKey intact (no duplicate rows) and re-queue for retry.
+          const tracked = displayedByKey.get(key);
+          if (tracked && !ackedKeys.has(key)) {
+            pendingAckByKey.set(key, tracked);
+          }
+          unconfirmedCount += 1;
+        }
       }
       return {
-        ackedCount: batchKeys.length,
+        ackedCount,
         evictedCount,
-        retriableFailure: false,
+        retriableFailure: unconfirmedCount > 0,
       };
     } catch {
       // Keep displayedByKey intact (no duplicate rows) and re-queue for ACK retry.
@@ -278,7 +345,99 @@ export function createRecoveryNoticeSession(
       displayedCount: displayedByKey.size,
       ackedCount: ackedKeys.size,
       pendingAckCount: pendingAckByKey.size,
+      inFlightAckCount: inFlightAckKeys.size,
       overflowCount: overflowKeys.size,
     }),
+  };
+}
+
+/**
+ * Coordinates post-commit ACK flushing and retry timer scheduling independently
+ * of React `activityLog.entries` effect re-runs.
+ *
+ * A React `entries` update while an ACK IPC is in flight never cancels retry
+ * scheduling for the in-flight request; the retry timer is cleared ONLY when
+ * all pending ACKs settle or when `dispose()` runs on component unmount.
+ */
+export function createRecoveryNoticeAckDriver(
+  options: RecoveryNoticeAckDriverOptions
+): RecoveryNoticeAckDriver {
+  const {
+    session,
+    ackFn,
+    retryDelayMs = DEFAULT_ACK_RETRY_DELAY_MS,
+    scheduleTimer = (fn, ms) => setTimeout(fn, ms),
+    clearTimer = (handle) => clearTimeout(handle),
+  } = options;
+
+  let disposed = false;
+  let retryTimer: ReturnType<typeof setTimeout> | null = null;
+  let latestEntries: readonly Pick<LogEntry, 'id'>[] = [];
+
+  const clearRetryTimer = () => {
+    if (retryTimer !== null) {
+      clearTimer(retryTimer);
+      retryTimer = null;
+    }
+  };
+
+  const handleAckResult = (res: FlushAckResult): FlushAckResult => {
+    if (disposed) {
+      clearRetryTimer();
+      return res;
+    }
+    const snap = session.getStateSnapshot();
+    const stillPending = snap.pendingAckCount > 0;
+    if (res.retriableFailure || stillPending) {
+      if (retryTimer === null) {
+        retryTimer = scheduleTimer(() => {
+          retryTimer = null;
+          if (disposed) return;
+          void session
+            .retryCommittedAcks(latestEntries, ackFn)
+            .then(handleAckResult);
+        }, retryDelayMs);
+      }
+    } else if (snap.inFlightAckCount === 0) {
+      clearRetryTimer();
+    }
+    return res;
+  };
+
+  return {
+    activate: () => {
+      disposed = false;
+    },
+    onCommittedEntries: (committedEntries) => {
+      latestEntries = committedEntries;
+      if (disposed) {
+        return Promise.resolve({
+          ackedCount: 0,
+          evictedCount: 0,
+          retriableFailure: false,
+        });
+      }
+      return session
+        .flushCommittedAcks(committedEntries, ackFn)
+        .then(handleAckResult);
+    },
+    onRequeuedCommitted: (committedEntries) => {
+      latestEntries = committedEntries;
+      if (disposed) {
+        return Promise.resolve({
+          ackedCount: 0,
+          evictedCount: 0,
+          retriableFailure: false,
+        });
+      }
+      return session
+        .retryCommittedAcks(committedEntries, ackFn)
+        .then(handleAckResult);
+    },
+    dispose: () => {
+      disposed = true;
+      clearRetryTimer();
+    },
+    hasPendingRetryTimer: () => retryTimer !== null,
   };
 }

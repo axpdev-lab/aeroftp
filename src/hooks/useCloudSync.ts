@@ -19,6 +19,7 @@ import { logger } from '../utils/logger';
 import { selectAeroCloudProfile } from '../utils/liveConnection';
 import { loadSavedServerProfiles } from '../utils/serverProfileStore';
 import {
+  createRecoveryNoticeAckDriver,
   createRecoveryNoticeSession,
   type RecoveryBackupNotice,
 } from './cloudRecoveryNotices';
@@ -173,38 +174,36 @@ export function useCloudSync(options: UseCloudSyncOptions) {
   // Refs for callbacks to avoid stale closures without re-subscribing
   const callbacksRef = useRef({ activityLog, humanLog, t, checkForUpdate, cloudServerName, onSyncComplete: options.onSyncComplete });
   useLayoutEffect(() => { callbacksRef.current = { activityLog, humanLog, t, checkForUpdate, cloudServerName, onSyncComplete: options.onSyncComplete }; });
-  // Shared per-window recovery notice session across `cloud_sync_complete`
-  // (`preserved_backups`), `cloud-sync-recovery-backup` (`preservedBackups`),
-  // and mount-time `list_pending_cloud_recovery_backup_notices`.
+  // Shared per-window recovery notice session and retry driver across
+  // `cloud_sync_complete` (`preserved_backups`), `cloud-sync-recovery-backup`
+  // (`preservedBackups`), and mount-time `list_pending_cloud_recovery_backup_notices`.
   const recoveryNoticeSessionRef = useRef(createRecoveryNoticeSession());
-  const [ackRetryTick, setAckRetryTick] = useState(0);
+  const recoveryAckDriverRef = useRef(
+    createRecoveryNoticeAckDriver({
+      session: recoveryNoticeSessionRef.current,
+      ackFn: (notices: RecoveryBackupNotice[]) =>
+        invoke<RecoveryBackupNotice[]>('ack_cloud_recovery_backup_notices', {
+          notices,
+        }),
+    })
+  );
+
+  // Arm driver on mount and clear any pending retry timer strictly on unmount
+  // (never cancelled by unrelated `activityLog.entries` updates).
+  useEffect(() => {
+    const driver = recoveryAckDriverRef.current;
+    driver.activate();
+    return () => {
+      driver.dispose();
+    };
+  }, []);
 
   // Acknowledge recovery backup notices strictly AFTER React commits
   // `activityLog.entries` and only for notices still present in the 500-entry
-  // ring buffer (evicted or overflow notices remain pending in SQLite).
+  // ring buffer (evicted, overflow, or unconfirmed notices remain pending).
   useEffect(() => {
-    let cancelled = false;
-    let retryTimer: ReturnType<typeof setTimeout> | null = null;
-    void recoveryNoticeSessionRef.current
-      .flushCommittedAcks(
-        activityLog.entries,
-        (notices: RecoveryBackupNotice[]) =>
-          invoke<number>('ack_cloud_recovery_backup_notices', { notices })
-      )
-      .then((res) => {
-        if (!cancelled && res.retriableFailure) {
-          retryTimer = setTimeout(() => {
-            setAckRetryTick((tick) => tick + 1);
-          }, 5000);
-        }
-      });
-    return () => {
-      cancelled = true;
-      if (retryTimer !== null) {
-        clearTimeout(retryTimer);
-      }
-    };
-  }, [activityLog.entries, ackRetryTick]);
+    void recoveryAckDriverRef.current.onCommittedEntries(activityLog.entries);
+  }, [activityLog.entries]);
 
   useEffect(() => {
     let mounted = true;
@@ -359,13 +358,9 @@ export function useCloudSync(options: UseCloudSyncOptions) {
       const ingestResult = recoveryNoticeSessionRef.current.ingest(backups, al);
       // Only retry ACK synchronously for notices ALREADY committed in an
       // earlier render (`awaitingCommit === false`) when no new log row was
-      // added. Newly logged rows strictly wait for `useEffect([activityLog.entries])`.
+      // added. Retry timer scheduling is centralized in `recoveryAckDriverRef`.
       if (ingestResult.requeuedCommittedCount > 0) {
-        void recoveryNoticeSessionRef.current.retryCommittedAcks(
-          al.entries,
-          (notices: RecoveryBackupNotice[]) =>
-            invoke<number>('ack_cloud_recovery_backup_notices', { notices })
-        );
+        void recoveryAckDriverRef.current.onRequeuedCommitted(al.entries);
       }
     };
 

@@ -24733,18 +24733,29 @@ async fn list_pending_cloud_recovery_backup_notices() -> Result<Vec<RecoveryBack
 }
 
 /// Explicitly acknowledge recovery backup notices after the UI has recorded them
-/// in the user-visible activity log, removing only the acknowledged rows.
+/// in the user-visible activity log, returning the exact identities confirmed
+/// as `acked = 1` in SQLite (including rows already acknowledged, while omitting
+/// absent/unpersisted fallback notices so the UI can retry them once persisted).
 #[tauri::command]
 async fn ack_cloud_recovery_backup_notices(
     notices: Vec<RecoveryBackupNoticeDto>,
-) -> Result<usize, String> {
+) -> Result<Vec<RecoveryBackupNoticeDto>, String> {
     let pairs: Vec<(String, String)> = notices
         .into_iter()
         .map(|n| (n.original_path, n.backup_path))
         .collect();
-    tokio::task::spawn_blocking(move || crate::sync::ack_recovery_backup_notices(&pairs))
-        .await
-        .map_err(|e| format!("ack_cloud_recovery_backup_notices task failed: {e}"))?
+    tokio::task::spawn_blocking(move || {
+        crate::sync::ack_recovery_backup_notices_confirmed(&pairs).map(|rows| {
+            rows.into_iter()
+                .map(|(original_path, backup_path)| RecoveryBackupNoticeDto {
+                    original_path,
+                    backup_path,
+                })
+                .collect()
+        })
+    })
+    .await
+    .map_err(|e| format!("ack_cloud_recovery_backup_notices task failed: {e}"))?
 }
 
 /// Invalidate sibling enabled pairs sharing the same local sync root after a

@@ -4911,6 +4911,57 @@ pub fn list_all_pending_recovery_backup_notices() -> Result<Vec<(String, String)
     list_pending_recovery_backup_notices_in(&conn, None)
 }
 
+/// Mark matching recovery backup notice rows as acknowledged (`acked = 1`) and
+/// return the exact `(original_path, backup_path)` identities confirmed present
+/// with `acked = 1` in SQLite (covering both newly updated rows and rows that
+/// were already `acked = 1`, while excluding absent/unpersisted fallback items).
+fn ack_recovery_backup_notices_confirmed_in(
+    conn: &mut rusqlite::Connection,
+    notices: &[(String, String)],
+) -> Result<Vec<(String, String)>, String> {
+    if notices.is_empty() {
+        return Ok(Vec::new());
+    }
+    use rusqlite::OptionalExtension;
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())?;
+    let mut confirmed: Vec<(String, String)> = Vec::new();
+    for (orig, bp) in notices {
+        if bp.is_empty() {
+            continue;
+        }
+        // Mark acknowledged rather than deleting the row so later retirements
+        // or duplicate registrations of the same `(pair, original_path, backup_path)`
+        // remain persistently deduplicated across restarts (`INSERT OR IGNORE`).
+        tx.execute(
+            "UPDATE recovery_backup_notices
+             SET acked=1
+             WHERE original_path=?1 AND backup_path=?2 AND acked=0",
+            rusqlite::params![orig, bp],
+        )
+        .map_err(|e| e.to_string())?;
+        let is_acked: Option<i64> = tx
+            .query_row(
+                "SELECT 1 FROM recovery_backup_notices
+                 WHERE original_path=?1 AND backup_path=?2 AND acked=1
+                 LIMIT 1",
+                rusqlite::params![orig, bp],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        if is_acked.is_some() {
+            let item = (orig.clone(), bp.clone());
+            if !confirmed.contains(&item) {
+                confirmed.push(item);
+            }
+        }
+    }
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(confirmed)
+}
+
 fn ack_recovery_backup_notices_in(
     conn: &mut rusqlite::Connection,
     notices: &[(String, String)],
@@ -4926,9 +4977,6 @@ fn ack_recovery_backup_notices_in(
         if bp.is_empty() {
             continue;
         }
-        // Mark acknowledged rather than deleting the row so later retirements
-        // or duplicate registrations of the same `(pair, original_path, backup_path)`
-        // remain persistently deduplicated across restarts (`INSERT OR IGNORE`).
         acked += tx
             .execute(
                 "UPDATE recovery_backup_notices
@@ -5035,6 +5083,19 @@ pub fn lookup_recovery_backup_notice_status_readonly(
         .join("transfer-intents.sqlite3");
     let pair = index_filename(local, remote);
     lookup_recovery_backup_notice_status_readonly_in(&db_path, &pair, original_path, backup_path)
+}
+
+/// Acknowledge recovery backup notices in SQLite and return the exact
+/// `(original_path, backup_path)` identities confirmed as `acked = 1` (including
+/// rows already `acked = 1`, while excluding absent/unpersisted items).
+pub fn ack_recovery_backup_notices_confirmed(
+    notices: &[(String, String)],
+) -> Result<Vec<(String, String)>, String> {
+    if notices.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut conn = intent_connection()?;
+    ack_recovery_backup_notices_confirmed_in(&mut conn, notices)
 }
 
 /// Delete recovery backup notices strictly after explicit UI acknowledgement.
@@ -19187,5 +19248,38 @@ mod sync_intent_tests {
             .is_err(),
             "corrupt/unreadable DB must return Err rather than falsely claiming Acked or Absent"
         );
+
+        // 4. Confirmed ACK returns exact identities (newly acked + already acked=1)
+        //    and excludes absent/unpersisted fallback notices (partial batch included).
+        {
+            let mut conn = intent_connection_in(&db_path).unwrap();
+            let confirmed = ack_recovery_backup_notices_confirmed_in(
+                &mut conn,
+                &[
+                    ("report.txt".to_string(), bak_acked.to_string()),
+                    ("notes.txt".to_string(), bak_pending.to_string()),
+                    ("missing.txt".to_string(), bak_absent.to_string()),
+                ],
+            )
+            .unwrap();
+            assert_eq!(
+                confirmed,
+                vec![
+                    ("report.txt".to_string(), bak_acked.to_string()),
+                    ("notes.txt".to_string(), bak_pending.to_string()),
+                ],
+                "confirmed ACK must include already-acked and newly-acked rows while excluding absent notices"
+            );
+            // Calling again for only an absent notice returns empty Vec.
+            let confirmed_absent = ack_recovery_backup_notices_confirmed_in(
+                &mut conn,
+                &[("missing.txt".to_string(), bak_absent.to_string())],
+            )
+            .unwrap();
+            assert!(
+                confirmed_absent.is_empty(),
+                "absent fallback notice must not be confirmed as ACKed"
+            );
+        }
     }
 }
