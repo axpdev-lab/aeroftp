@@ -969,34 +969,22 @@ impl SwiftProvider {
     /// 2026-09-27: a rename took the name of a folder just created). Then
     /// one listing of the prefix answers for a folder without a marker.
     /// One server-side copy: a PUT on `to` with `X-Copy-From` naming `from`.
-    /// With `only_if_absent` the PUT carries `If-None-Match: *`, so an object
-    /// another writer put at `to` meanwhile is never overwritten: the server
-    /// refuses with 412, which comes back as [`ProviderError::AlreadyExists`].
+    /// It replaces whatever `to` holds, and never carries `If-None-Match: *`:
+    /// Swift evaluates a copy's conditional headers on the source, so every
+    /// copy would answer 304 (see `copy_then_delete`).
     /// A refusal the server answered (any other status) wrote nothing and is
     /// a [`ProviderError::ServerError`] naming the status.
-    async fn copy_object(
-        &mut self,
-        from: &str,
-        to: &str,
-        only_if_absent: bool,
-    ) -> Result<(), ProviderError> {
+    async fn copy_object(&mut self, from: &str, to: &str) -> Result<(), ProviderError> {
         let dest_url = self.object_url(to)?;
-        let mut headers = vec![
+        let headers = vec![
             ("X-Copy-From".to_string(), self.object_reference(from)),
             ("Content-Length".to_string(), "0".to_string()),
         ];
-        if only_if_absent {
-            headers.push(("If-None-Match".to_string(), "*".to_string()));
-        }
         let resp = self
             .swift_request(Method::PUT, &dest_url, Some(vec![]), &headers)
             .await?;
         if resp.status() == StatusCode::CREATED || resp.status().is_success() {
             Ok(())
-        } else if only_if_absent && resp.status() == StatusCode::PRECONDITION_FAILED {
-            Err(ProviderError::AlreadyExists(format!(
-                "{to} appeared at the destination while copying, written by someone else, and was left untouched"
-            )))
         } else {
             Err(ProviderError::ServerError(format!(
                 "Server copy failed: HTTP {}",
@@ -1199,19 +1187,29 @@ impl SwiftProvider {
             }
             let rest = &name[from.len() + 1..];
             let target = format!("{to}/{rest}");
-            // Each object is written only where nothing is: the emptiness
-            // check above does not reserve the destination against another
-            // writer, the conditional PUT does.
-            if let Err(error) = self.copy_object(name, &target, true).await {
-                // The first object answered with a refusal: nothing was
-                // written, and the refusal stands as it is, so a server
-                // that cannot copy (HTTP 501) still lets the copy go on
-                // another way. Any other failure leaves the destination
+            // The emptiness check above does not reserve the destination, and
+            // Swift has no conditional copy (see `copy_object`): each target
+            // is looked at right before its own copy, so an object another
+            // writer put there during the walk is left untouched. Only a
+            // write landing between this look and the PUT is not seen.
+            let (sent, outcome) = match self.object_exists(&target).await {
+                Ok(false) => (true, self.copy_object(name, &target).await),
+                Ok(true) => (
+                    false,
+                    Err(ProviderError::AlreadyExists(format!(
+                        "{target} appeared at the destination while copying, written by someone else, and was left untouched"
+                    ))),
+                ),
+                Err(error) => (false, Err(error)),
+            };
+            if let Err(error) = outcome {
+                // Nothing was written when the first object was never sent,
+                // or was answered with a refusal: the error stands as it is,
+                // so a server that cannot copy (HTTP 501) still lets the copy
+                // go on another way. Any other failure leaves the destination
                 // changed, or may have: never retried another way.
-                if copied == 0 {
-                    if let ProviderError::ServerError(_) | ProviderError::AlreadyExists(_) = error {
-                        return Err(self.withhold_session_in(error));
-                    }
+                if copied == 0 && (!sent || matches!(error, ProviderError::ServerError(_))) {
+                    return Err(self.withhold_session_in(error));
                 }
                 return Err(ProviderError::PartialCopy(self.withhold_session(&format!(
                     "Copied {copied} of {total} objects of {from} to {to}, then {name} failed: {error}. {from} is unchanged; {to} holds the objects copied so far and possibly objects written there by others, so check it before removing anything or copying again"
@@ -2320,7 +2318,7 @@ impl StorageProvider for SwiftProvider {
         if observer.should_stop() {
             return Err(ProviderError::Cancelled);
         }
-        self.copy_object(&from_clean, &to_clean, false).await?;
+        self.copy_object(&from_clean, &to_clean).await?;
         observer.object_done(&from_clean, None);
         Ok(())
     }
@@ -2517,8 +2515,11 @@ mod tests {
                     let cannot_copy = copy_from
                         .as_deref()
                         .is_some_and(|source| source.contains("NOCOPY"));
-                    let only_if_absent =
-                        req.headers().get("if-none-match").is_some_and(|v| v == "*");
+                    // Swift's copy middleware sends the client's conditional
+                    // headers to the GET of the source, which exists: a copy
+                    // with `If-None-Match: *` always answers 304.
+                    let conditional_copy =
+                        copy_from.is_some() && req.headers().contains_key("if-none-match");
                     let body = axum::body::to_bytes(req.into_body(), 1 << 20)
                         .await
                         .unwrap();
@@ -2531,7 +2532,7 @@ mod tests {
                         "HEAD" => 404,
                         "PUT" if from_absent => 404,
                         "PUT" if cannot_copy => 501,
-                        "PUT" if only_if_absent && existing.contains(&path.as_str()) => 412,
+                        "PUT" if conditional_copy => 304,
                         "PUT" => 201,
                         "DELETE" => 204,
                         _ => 200,
@@ -2951,9 +2952,10 @@ mod tests {
     }
 
     /// CodeRabbit on #1752: the emptiness check does not reserve the
-    /// destination, so every object is written only where nothing is: an
+    /// destination, so each target is looked at right before its copy: an
     /// object another writer put there meanwhile is left untouched, and the
-    /// message does not ask to remove the destination wholesale.
+    /// message does not ask to remove the destination wholesale. The look is
+    /// a HEAD, not `If-None-Match: *`, which fails every copy on Swift.
     #[tokio::test]
     async fn a_folder_copy_never_overwrites_an_object_that_appeared_meanwhile() {
         let listing = serde_json::json!([
@@ -2979,8 +2981,8 @@ mod tests {
             .filter(|r| r.0 == "PUT")
             .map(|r| r.1.clone())
             .collect();
-        assert_eq!(puts.len(), 2, "{puts:?}");
-        let (mut p, _) = provider_on_storage(
+        assert_eq!(puts, vec!["/v1/AUTH_a/my%20box/e/a.txt"]);
+        let (mut p, log) = provider_on_storage(
             &["/v1/AUTH_a/my%20box/d/", "/v1/AUTH_a/my%20box/e/a.txt"],
             listing,
         )
@@ -2990,6 +2992,7 @@ mod tests {
             matches!(error, ProviderError::AlreadyExists(ref m) if m.contains("left untouched")),
             "{error:?}"
         );
+        assert!(log.lock().unwrap().iter().all(|r| r.0 != "PUT"));
     }
 
     #[tokio::test]
