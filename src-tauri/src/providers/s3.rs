@@ -4371,6 +4371,7 @@ impl S3Provider {
                     Vec::with_capacity(to_delete.len());
                 let mut validated: Vec<(String, SourceValidation)> = Vec::new();
                 let mut copied: Vec<(String, SourceValidation)> = Vec::new();
+                let mut confirmed: HashMap<String, SourceValidation> = HashMap::new();
                 for key in to_delete.iter() {
                     match self.marker_source_validations.remove(key) {
                         Some(validation @ SourceValidation::Copied(_)) => {
@@ -4417,25 +4418,57 @@ impl S3Provider {
                             Some(Some(now))
                                 if now.trim_matches('"') == validation.etag().trim_matches('"') =>
                             {
-                                originals.push((key, None))
+                                originals.push((key.clone(), None));
+                                confirmed.insert(key, validation);
                             }
                             _ => validated.push((key, validation)),
                         }
                     }
                 }
                 if !originals.is_empty() {
-                    let sent = self.sent_secrets();
-                    self.batch_delete_objects(&originals).await.map_err(|e| {
-                        // The batch error can name the listed keys it failed on.
+                    // The batch error can name the listed keys it failed on,
+                    // and says which markers are already gone.
+                    let batch_failed = |provider: &Self, e: ProviderError| {
+                        let sent = provider.sent_secrets();
+                        let markers = match markers_deleted {
+                            0 => String::new(),
+                            1 => " (its empty folder marker was already deleted)".to_string(),
+                            n => format!(" (its {n} empty folder markers were already deleted)"),
+                        };
                         ProviderError::Other(format!(
                             "rename copied {} objects to {}, but deleting the originals failed, \
-                             so the folder now exists under both names: {}",
+                             so the folder now exists under both names{markers}: {}",
                             to_delete.len(),
                             shown_path(to, &sent),
                             listed_key_cause_text(&e, &sent)
                         ))
-                    })?;
+                    };
+                    let unsent = self
+                        .batch_delete_confirmed_sources(&originals)
+                        .await
+                        .map_err(|e| batch_failed(self, e))?;
+                    // A batch the server refused or did not answer: a key the
+                    // listing confirmed is deleted after its own HEAD, with the
+                    // others still validated; a key never bound to an ETag
+                    // keeps the plain delete it always had.
+                    let mut unbound = Vec::new();
+                    for key in unsent {
+                        match confirmed.remove(&key) {
+                            Some(validation) => validated.push((key, validation)),
+                            None => unbound.push((key, None)),
+                        }
+                    }
+                    if !unbound.is_empty() {
+                        self.batch_delete_objects(&unbound)
+                            .await
+                            .map_err(|e| batch_failed(self, e))?;
+                    }
                 }
+                // Folder markers go first, shallowest first, whatever check
+                // they need: a marker copied by CopyObject lands here when
+                // the listing did not confirm it or its batch was refused,
+                // and deleting a child before it could rotate its ETag.
+                validated.sort_by_key(|(key, _)| (!key.ends_with('/'), key.matches('/').count()));
                 self.delete_rename_sources(validated, to_delete.len(), to)
                     .await?;
             }
@@ -10486,107 +10519,139 @@ impl S3Provider {
             // A large multi-chunk delete can outrun the STS credential lifetime;
             // re-check freshness per chunk (no-op when not near expiry / no role).
             self.ensure_fresh_credentials().await?;
-
-            let xml_bytes = build_batch_delete_xml(chunk);
-
-            // S3 batch delete requires Content-MD5
-            let md5_digest = {
-                use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
-                use md5::{Digest, Md5};
-                let mut hasher = Md5::new();
-                hasher.update(&xml_bytes);
-                BASE64.encode(hasher.finalize())
-            };
-
-            // Build signed request manually (need custom Content-MD5 header)
-            let url = format!("{}?delete", self.build_url(""));
-            let payload_hash = {
-                use sha2::{Digest, Sha256};
-                let mut hasher = Sha256::new();
-                hasher.update(&xml_bytes);
-                hex::encode(hasher.finalize())
-            };
-
-            let mut headers = HashMap::new();
-            headers.insert("content-md5".to_string(), md5_digest);
-            let authorization = self.sign_request("POST", &url, &mut headers, &payload_hash)?;
-
-            let mut request = self.client.post(&url);
-            for (k, v) in headers.iter() {
-                request = request.header(k, v);
-            }
-            request = request.header("Authorization", &authorization);
-            request = request.header("Content-Length", xml_bytes.len().to_string());
-            request = request.body(xml_bytes);
-
-            let response = request
-                .send()
-                .await
-                .map_http_err(|e| ProviderError::NetworkError(e.to_string()))?;
-
-            if response.status().is_success() {
-                // Quiet mode: a 2xx body carries ONLY <Error> elements for the
-                // keys that failed; an empty <DeleteResult/> means all deleted.
-                let body = response
-                    .text()
-                    .await
-                    .map_http_err(|e| ProviderError::NetworkError(e.to_string()))?;
-                // Key and Code are the server's words: shown as an error
-                // reply is, without this session's secrets.
-                let sent = self.sent_secrets();
-                failures.extend(parse_batch_delete_errors(&body).into_iter().map(
-                    |(key, reason)| {
-                        (
-                            s3_server_text(&key, body.len(), &sent),
-                            s3_server_text(&reason, body.len(), &sent),
-                        )
-                    },
-                ));
-            } else {
-                // Fall back to sequential delete if the batch call itself fails,
-                // recording every key whose individual DELETE errors.
-                let status = response.status();
-                tracing::warn!(
-                    "S3 batch delete failed ({}), falling back to sequential",
-                    status
-                );
-                for (key, version_id) in chunk {
-                    let params = version_id.as_ref().map(|v| vec![("versionId", v.as_str())]);
-                    match self
-                        .s3_request(Method::DELETE, key, params.as_deref(), None)
-                        .await
-                    {
-                        Ok(response)
-                            if response.status().is_success()
-                                || response.status() == StatusCode::NOT_FOUND => {}
-                        Ok(response) => failures.push((
-                            key.clone(),
-                            format!("DELETE returned {}", response.status()),
-                        )),
-                        Err(e) => failures.push((key.clone(), e.to_string())),
+            match self.send_batch_delete_chunk(chunk).await? {
+                Ok(refused) => failures.extend(refused),
+                Err(status) => {
+                    // Fall back to sequential delete if the batch call itself
+                    // fails, recording every key whose individual DELETE errors.
+                    tracing::warn!(
+                        "S3 batch delete failed ({}), falling back to sequential",
+                        status
+                    );
+                    for (key, version_id) in chunk {
+                        let params = version_id.as_ref().map(|v| vec![("versionId", v.as_str())]);
+                        match self
+                            .s3_request(Method::DELETE, key, params.as_deref(), None)
+                            .await
+                        {
+                            Ok(response)
+                                if response.status().is_success()
+                                    || response.status() == StatusCode::NOT_FOUND => {}
+                            Ok(response) => failures.push((
+                                key.clone(),
+                                format!("DELETE returned {}", response.status()),
+                            )),
+                            Err(e) => failures.push((key.clone(), e.to_string())),
+                        }
                     }
                 }
             }
         }
+        batch_delete_result(&failures, requested)
+    }
 
-        if !failures.is_empty() {
-            let sample = failures
-                .iter()
-                .take(5)
-                .map(|(k, c)| format!("{} ({})", k, c))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let ellipsis = if failures.len() > 5 { ", ..." } else { "" };
-            return Err(ProviderError::TransferFailed(format!(
-                "S3 batch delete: {} of {} object(s) failed: {}{}",
-                failures.len(),
-                requested,
-                sample,
-                ellipsis
-            )));
+    /// Delete the sources of a folder rename that one fresh listing has just
+    /// confirmed, in batches, with no sequential fallback: a batch that the
+    /// server refuses as a whole, or whose answer is lost, would otherwise
+    /// be followed by one unconditional DELETE per key, each later than the
+    /// listing. Those keys are returned instead, for the caller to delete
+    /// each after its own check. Keys a 2xx answer names as failed are an
+    /// error, as in [`Self::batch_delete_objects`].
+    async fn batch_delete_confirmed_sources(
+        &self,
+        objects: &[(String, Option<String>)],
+    ) -> Result<Vec<String>, ProviderError> {
+        let mut failures: Vec<(String, String)> = Vec::new();
+        let mut unsent = Vec::new();
+        for chunk in objects.chunks(1000) {
+            self.ensure_fresh_credentials().await?;
+            match self.send_batch_delete_chunk(chunk).await {
+                Ok(Ok(refused)) => failures.extend(refused),
+                Ok(Err(status)) => {
+                    tracing::warn!(
+                        "S3 batch delete of rename sources failed ({}), checking each key",
+                        status
+                    );
+                    unsent.extend(chunk.iter().map(|(key, _)| key.clone()));
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        "S3 batch delete of rename sources got no answer ({}), checking each key",
+                        e
+                    );
+                    unsent.extend(chunk.iter().map(|(key, _)| key.clone()));
+                }
+            }
         }
+        batch_delete_result(&failures, objects.len())?;
+        Ok(unsent)
+    }
 
-        Ok(())
+    /// Send one `POST /?delete` chunk. `Ok(Ok(failures))` is a 2xx answer
+    /// with the keys it names as failed, `Ok(Err(status))` a batch the
+    /// server refused as a whole, `Err` a request that got no answer.
+    async fn send_batch_delete_chunk(
+        &self,
+        chunk: &[(String, Option<String>)],
+    ) -> Result<Result<Vec<(String, String)>, StatusCode>, ProviderError> {
+        let xml_bytes = build_batch_delete_xml(chunk);
+
+        // S3 batch delete requires Content-MD5
+        let md5_digest = {
+            use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+            use md5::{Digest, Md5};
+            let mut hasher = Md5::new();
+            hasher.update(&xml_bytes);
+            BASE64.encode(hasher.finalize())
+        };
+
+        // Build signed request manually (need custom Content-MD5 header)
+        let url = format!("{}?delete", self.build_url(""));
+        let payload_hash = {
+            use sha2::{Digest, Sha256};
+            let mut hasher = Sha256::new();
+            hasher.update(&xml_bytes);
+            hex::encode(hasher.finalize())
+        };
+
+        let mut headers = HashMap::new();
+        headers.insert("content-md5".to_string(), md5_digest);
+        let authorization = self.sign_request("POST", &url, &mut headers, &payload_hash)?;
+
+        let mut request = self.client.post(&url);
+        for (k, v) in headers.iter() {
+            request = request.header(k, v);
+        }
+        request = request.header("Authorization", &authorization);
+        request = request.header("Content-Length", xml_bytes.len().to_string());
+        request = request.body(xml_bytes);
+
+        let response = request
+            .send()
+            .await
+            .map_http_err(|e| ProviderError::NetworkError(e.to_string()))?;
+
+        if !response.status().is_success() {
+            return Ok(Err(response.status()));
+        }
+        // Quiet mode: a 2xx body carries ONLY <Error> elements for the
+        // keys that failed; an empty <DeleteResult/> means all deleted.
+        let body = response
+            .text()
+            .await
+            .map_http_err(|e| ProviderError::NetworkError(e.to_string()))?;
+        // Key and Code are the server's words: shown as an error
+        // reply is, without this session's secrets.
+        let sent = self.sent_secrets();
+        Ok(Ok(parse_batch_delete_errors(&body)
+            .into_iter()
+            .map(|(key, reason)| {
+                (
+                    s3_server_text(&key, body.len(), &sent),
+                    s3_server_text(&reason, body.len(), &sent),
+                )
+            })
+            .collect()))
     }
 
     /// Change the storage class of an existing object via server-side copy.
@@ -11291,6 +11356,31 @@ async fn download_range_to_offset(
 /// Each object may carry an optional version id: `Some(id)` targets that
 /// specific version or delete marker (version-aware purge / empty-trash),
 /// `None` targets the current version (plain recursive delete).
+/// The error a batch delete reports for the keys that did not delete,
+/// naming at most five of them.
+fn batch_delete_result(
+    failures: &[(String, String)],
+    requested: usize,
+) -> Result<(), ProviderError> {
+    if failures.is_empty() {
+        return Ok(());
+    }
+    let sample = failures
+        .iter()
+        .take(5)
+        .map(|(k, c)| format!("{} ({})", k, c))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let ellipsis = if failures.len() > 5 { ", ..." } else { "" };
+    Err(ProviderError::TransferFailed(format!(
+        "S3 batch delete: {} of {} object(s) failed: {}{}",
+        failures.len(),
+        requested,
+        sample,
+        ellipsis
+    )))
+}
+
 fn build_batch_delete_xml(chunk: &[(String, Option<String>)]) -> Vec<u8> {
     let mut xml = String::from("<Delete><Quiet>true</Quiet>");
     for (key, version_id) in chunk {
@@ -18859,11 +18949,24 @@ mod tests {
                         return reply(200).header("ETag", tag).body(axum::body::Body::empty()).unwrap();
                     }
                     if method == Method::POST && query.contains_key("delete") {
+                        // A test sets this key to make every batch delete fail as a whole.
+                        if objects.contains_key("__refuse_batch__") {
+                            return reply(503).body(axum::body::Body::from("<Error><Code>SlowDown</Code></Error>")).unwrap();
+                        }
+                        // A test stores a key name here: the batch keeps that key and names it as failed.
+                        let keep = objects.get("__batch_keeps__").map(|k| String::from_utf8_lossy(k).into_owned());
                         let text = String::from_utf8_lossy(&body).into_owned();
                         let mut deleted = String::new();
                         for part in text.split("<Key>").skip(1) {
                             let gone = part.split("</Key>").next().unwrap_or_default();
                             let gone = quick_xml::escape::unescape(gone).unwrap().into_owned();
+                            if keep.as_deref() == Some(gone.as_str()) {
+                                deleted.push_str(&format!(
+                                    "<Error><Key>{}</Key><Code>AccessDenied</Code></Error>",
+                                    quick_xml::escape::escape(&gone)
+                                ));
+                                continue;
+                            }
                             objects.remove(&gone);
                             deleted.push_str(&format!("<Deleted><Key>{}</Key></Deleted>", quick_xml::escape::escape(&gone)));
                         }
@@ -19692,6 +19795,140 @@ mod tests {
             "{message}"
         );
         assert!(!message.contains("nothing was deleted"), "{message}");
+    }
+
+    /// A batch delete of confirmed rename sources that the server refuses
+    /// as a whole is not followed by unconditional deletes: each key is read
+    /// again by HEAD right before its own delete, so a write landing while
+    /// they run is kept.
+    #[tokio::test]
+    async fn a_refused_batch_of_rename_sources_checks_each_key_again() {
+        let (endpoint, objects, _refused, server) = spawn_no_copy_s3_with(Some(LateWrite {
+            refuse_conditional_delete: false,
+            on_delete_write: Some(("src/d/a.txt", "src/d/b.txt", b"v2v2")),
+            ..copying("", "", b"")
+        }))
+        .await;
+        let mut provider = no_copy_provider(
+            &endpoint,
+            &objects,
+            &[
+                ("src/d/a.txt", b"a"),
+                ("src/d/b.txt", b"v1v1"),
+                ("__refuse_batch__", b""),
+            ],
+        )
+        .await;
+        let renamed = provider.rename("/src/d", "/moved").await;
+        server.abort();
+        let store = objects.lock().unwrap().clone();
+        assert_eq!(store["moved/a.txt"], b"a");
+        assert_eq!(store["moved/b.txt"], b"v1v1");
+        assert!(!store.contains_key("src/d/a.txt"), "{store:?}");
+        assert_eq!(
+            store.get("src/d/b.txt").map(Vec::as_slice),
+            Some(b"v2v2".as_slice()),
+            "{store:?}"
+        );
+        let message = renamed.unwrap_err().to_string();
+        assert!(message.contains("changed after it was copied"), "{message}");
+    }
+
+    /// A folder marker copied by CopyObject whose batch was refused is
+    /// deleted before a child copied by transfer: deleting the child first
+    /// could rotate the marker's ETag on a directory-backed backend, and the
+    /// marker's own check would then stop the rename.
+    #[tokio::test]
+    async fn a_copied_marker_checked_per_key_still_goes_before_its_children() {
+        let (endpoint, objects, _refused, server) = spawn_no_copy_s3_with(Some(LateWrite {
+            refuse_conditional_delete: false,
+            refuse_copy_of: Some("src/d/a.txt"),
+            on_delete_write: Some(("src/d/a.txt", "src/d/", b"rotated")),
+            ..copying("", "", b"")
+        }))
+        .await;
+        let mut provider = no_copy_provider(
+            &endpoint,
+            &objects,
+            &[
+                ("src/d/", b""),
+                ("src/d/a.txt", b"a"),
+                ("__refuse_batch__", b""),
+            ],
+        )
+        .await;
+        let renamed = provider.rename("/src/d", "/moved").await;
+        server.abort();
+        let store = objects.lock().unwrap().clone();
+        renamed.unwrap_or_else(|e| panic!("{e}: {store:?}"));
+        assert_eq!(store["moved/a.txt"], b"a");
+        assert!(!store.contains_key("src/d/a.txt"), "{store:?}");
+    }
+
+    /// The same refused batch with nothing written meanwhile still completes
+    /// the rename through the per-key checks.
+    #[tokio::test]
+    async fn a_refused_batch_of_rename_sources_still_completes_the_rename() {
+        let (endpoint, objects, _refused, server) = spawn_no_copy_s3_with(Some(LateWrite {
+            refuse_conditional_delete: false,
+            ..copying("", "", b"")
+        }))
+        .await;
+        let mut provider = no_copy_provider(
+            &endpoint,
+            &objects,
+            &[
+                ("src/d/a.txt", b"a"),
+                ("src/d/b.txt", b"b"),
+                ("__refuse_batch__", b""),
+            ],
+        )
+        .await;
+        provider.rename("/src/d", "/moved").await.unwrap();
+        server.abort();
+        let store = objects.lock().unwrap().clone();
+        assert!(!store.keys().any(|k| k.starts_with("src/d/")), "{store:?}");
+        assert_eq!(store["moved/a.txt"], b"a");
+        assert_eq!(store["moved/b.txt"], b"b");
+    }
+
+    /// A batch that fails after the empty markers were deleted says they
+    /// are gone.
+    #[tokio::test]
+    async fn a_failed_batch_after_the_markers_names_them() {
+        let (endpoint, objects, _refused, server) = spawn_no_copy_s3_with(Some(LateWrite {
+            refuse_conditional_delete: false,
+            refuse_copy_of: Some("src/d/"),
+            ..copying("", "", b"")
+        }))
+        .await;
+        let mut provider = no_copy_provider(
+            &endpoint,
+            &objects,
+            &[
+                ("src/d/", b""),
+                ("src/d/b.txt", b"b"),
+                ("__batch_keeps__", b"src/d/b.txt"),
+            ],
+        )
+        .await;
+        let message = provider
+            .rename("/src/d", "/moved")
+            .await
+            .unwrap_err()
+            .to_string();
+        server.abort();
+        let store = objects.lock().unwrap().clone();
+        assert!(!store.contains_key("src/d/"), "{store:?}");
+        assert_eq!(store["src/d/b.txt"], b"b");
+        assert!(
+            message.contains("deleting the originals failed"),
+            "{message}"
+        );
+        assert!(
+            message.contains("its empty folder marker was already deleted"),
+            "{message}"
+        );
     }
 
     /// Review S3-2: a 408 or 429 that outlived the retries on the delete of
