@@ -95,7 +95,6 @@ impl KoofrConfig {
 
 #[derive(Debug, Deserialize)]
 struct KoofrUser {
-    #[allow(dead_code)]
     #[serde(default)]
     id: String,
     #[serde(rename = "firstName", default)]
@@ -334,6 +333,7 @@ pub struct KoofrProvider {
     space_total: i64,
     space_used: i64,
     account_email: Option<String>,
+    account_id: Option<String>,
     /// Multi-thread concurrent-Range download (rclone `--multi-thread-streams`).
     /// `1` = disabled (default). Set via `set_multi_thread_download`.
     multi_thread_streams: usize,
@@ -396,6 +396,7 @@ impl KoofrProvider {
             space_total: 0,
             space_used: 0,
             account_email: None,
+            account_id: None,
             download_time: Default::default(),
             expects_moved_source: false,
             multi_thread_streams: 1,
@@ -707,6 +708,13 @@ impl KoofrProvider {
 pub(crate) const KOOFR_TRASH_NOT_PURGED: &str =
     "Koofr keeps deleted items in its trash and AeroFTP cannot purge a single one there yet; empty it from Koofr to free the space";
 
+impl KoofrProvider {
+    fn apply_user(&mut self, user: &KoofrUser) {
+        self.account_id = (!user.id.trim().is_empty()).then(|| user.id.clone());
+        self.account_email = user.email.clone();
+    }
+}
+
 #[async_trait]
 impl StorageProvider for KoofrProvider {
     fn trash_left_unpurged(&self) -> Option<&'static str> {
@@ -729,7 +737,18 @@ impl StorageProvider for KoofrProvider {
         self.account_email.clone()
     }
 
+    fn sync_namespace_identity(&self) -> Option<String> {
+        let account_id = self
+            .account_id
+            .as_deref()
+            .filter(|account_id| !account_id.trim().is_empty())?;
+        self.connected
+            .then(|| serde_json::json!(["koofr", account_id]).to_string())
+    }
+
     async fn connect(&mut self) -> Result<(), ProviderError> {
+        self.account_id = None;
+        self.account_email = None;
         koofr_log("Connecting");
 
         // 1. Verify credentials by fetching user info
@@ -750,7 +769,7 @@ impl StorageProvider for KoofrProvider {
             ))
         })?;
 
-        self.account_email = user.email.clone();
+        self.apply_user(&user);
         koofr_log(&format!(
             "Authenticated as {} {}",
             mask_credential(user.first_name.as_deref().unwrap_or("")),
@@ -870,6 +889,8 @@ impl StorageProvider for KoofrProvider {
         self.connected = false;
         self.mount_id.clear();
         self.current_path = "/".into();
+        self.account_id = None;
+        self.account_email = None;
         koofr_log("Disconnected");
         Ok(())
     }
@@ -2329,6 +2350,69 @@ pub async fn koofr_empty_trash(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    fn identity_test_provider() -> KoofrProvider {
+        KoofrProvider::new(KoofrConfig {
+            email: "shared@example.test".to_string(),
+            password: secrecy::SecretString::from("pass".to_string()),
+            initial_path: None,
+        })
+    }
+
+    fn connect_account_for_test(provider: &mut KoofrProvider, account_id: &str) {
+        provider.connected = true;
+        let user: KoofrUser = serde_json::from_value(serde_json::json!({
+            "id": account_id,
+            "email": "shared@example.test"
+        }))
+        .unwrap();
+        provider.apply_user(&user);
+    }
+
+    #[tokio::test]
+    async fn koofr_identity_uses_user_id_not_email() {
+        let mut provider = identity_test_provider();
+        assert!(provider.sync_namespace_identity().is_none());
+
+        connect_account_for_test(&mut provider, "user-a");
+        let stable = serde_json::json!(["koofr", "user-a"]).to_string();
+        assert_eq!(
+            provider.sync_namespace_identity().as_deref(),
+            Some(stable.as_str())
+        );
+        assert!(!stable.contains("shared@example.test"));
+
+        connect_account_for_test(&mut provider, "user-a");
+        assert_eq!(
+            provider.sync_namespace_identity().as_deref(),
+            Some(stable.as_str())
+        );
+        provider.account_email = Some("renamed@example.test".to_string());
+        assert_eq!(
+            provider.sync_namespace_identity().as_deref(),
+            Some(stable.as_str())
+        );
+
+        connect_account_for_test(&mut provider, "user-b");
+        assert_ne!(
+            provider.sync_namespace_identity().as_deref(),
+            Some(stable.as_str())
+        );
+
+        let user: KoofrUser = serde_json::from_value(serde_json::json!({
+            "email": "fallback@example.test"
+        }))
+        .unwrap();
+        provider.apply_user(&user);
+        assert!(provider.sync_namespace_identity().is_none());
+
+        provider.disconnect().await.unwrap();
+        assert!(provider.account_id.is_none());
+        assert!(provider.account_email.is_none());
+        assert!(provider.sync_namespace_identity().is_none());
+    }
+
     /// Koofr lists only past versions, oldest first; the versions dialog
     /// reads row 0 as the current one, so the file comes first.
     #[test]
@@ -2388,8 +2472,6 @@ mod tests {
             ProviderError::NotFound(_)
         ));
     }
-
-    use super::*;
 
     /// A byte cut inside a multibyte character panics: masking must cut on a
     /// character boundary (an email or a name is not always ASCII).
