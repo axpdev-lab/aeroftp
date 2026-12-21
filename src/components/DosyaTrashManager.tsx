@@ -19,6 +19,15 @@ const trashTarget = (item: RemoteFile) => ({
   isFolder: item.metadata?.kind === 'folder' || item.is_dir,
 });
 
+/** The key a row is selected by: its kind and Dosya id, never its path or
+ *  name, which two trashed items share when they came from two folders or
+ *  are two generations of one file. A row without an id keeps a key of its
+ *  own, and the backend refuses a command for it. */
+const trashKey = (item: RemoteFile, index: number) => {
+  const { id, isFolder } = trashTarget(item);
+  return id ? `${isFolder ? 'folder' : 'file'}:${id}` : `missing:${index}`;
+};
+
 interface DosyaTrashManagerProps {
   onClose: () => void;
   onRefreshFiles?: () => void;
@@ -68,16 +77,18 @@ export function DosyaTrashManager({ onClose, onRefreshFiles }: DosyaTrashManager
   }, [guarded.requestClose, pendingEmptyConfirm]);
 
 
+  const keyed = useMemo(() => items.map((item, index) => ({ key: trashKey(item, index), item })), [items]);
+
   const toggleSelectAll = () => {
     if (selected.size === items.length) {
       setSelected(new Set());
     } else {
-      setSelected(new Set(items.map(i => i.path)));
+      setSelected(new Set(keyed.map(k => k.key)));
     }
   };
 
   const getSelectedItems = (): RemoteFile[] => {
-    return items.filter(item => selected.has(item.path));
+    return keyed.filter(k => selected.has(k.key)).map(k => k.item);
   };
 
   const handleRestore = async () => {
@@ -146,14 +157,14 @@ export function DosyaTrashManager({ onClose, onRefreshFiles }: DosyaTrashManager
   // Normalized for the shared trash table (sorting, Type column,
   // Ctrl/Shift and rubber-band selection live there).
   const trashRows: TrashRow[] = useMemo(
-    () => items.map(item => ({
-      id: item.path,
+    () => keyed.map(({ key, item }) => ({
+      id: key,
       name: item.name,
       isDir: item.is_dir,
       size: item.size,
       deletedAt: item.modified,
     })),
-    [items],
+    [keyed],
   );
 
   return (
