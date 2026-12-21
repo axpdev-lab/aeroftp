@@ -8,6 +8,7 @@ import { useTranslation } from '../i18n';
 import { useDraggableModal } from '../hooks/useDraggableModal';
 import { useGuardedClose } from '../hooks/useGuardedClose';
 import { GuardedCloseConfirm } from './GuardedCloseConfirm';
+import { TrashConfirmDialog } from './Trash/TrashConfirmDialog';
 import { formatDate } from '../utils/formatters';
 import { useHumanizedLog } from '../hooks/useHumanizedLog';
 
@@ -47,6 +48,9 @@ export function B2HiddenManager({ onClose, onRefreshFiles, currentPath }: B2Hidd
   // A restore or delete already sent goes on after a close: the backdrop is inert while it runs (Discussion #1527).
   const guarded = useGuardedClose({ guard: actionLoading !== null ? 'busy' : null, onClose });
   const [pendingDeleteConfirm, setPendingDeleteConfirm] = useState(false);
+  // A confirmation is about the selection it opened on: a selection that
+  // changes under it closes it, so a yes never acts on other rows.
+  useEffect(() => { setPendingDeleteConfirm(false); }, [selected]);
 
   const loadHidden = useCallback(async () => {
     setLoading(true);
@@ -253,34 +257,20 @@ export function B2HiddenManager({ onClose, onRefreshFiles, currentPath }: B2Hidd
 
         {/* Permanent delete confirmation */}
         {pendingDeleteConfirm && (
-          <div className="absolute inset-0 z-10 flex items-center justify-center bg-black/60" onClick={() => setPendingDeleteConfirm(false)}>
-            <div
-              className="bg-white dark:bg-gray-800 border border-red-300 dark:border-red-700 rounded-lg shadow-2xl w-[420px] p-4"
-              onClick={e => e.stopPropagation()}
-              role="alertdialog"
-              aria-modal="true"
-            >
-              <div className="flex items-start gap-3 mb-3">
+          <TrashConfirmDialog
+            message={
+              <div className="flex items-start gap-3">
                 <AlertTriangle size={20} className="text-red-500 shrink-0 mt-0.5" />
                 <div>
-                  <h3 className="text-sm font-semibold text-gray-900 dark:text-gray-100 mb-1">
-                    {t('b2.hidden.confirmDeleteTitle')}
-                  </h3>
-                  <p className="text-xs text-gray-600 dark:text-gray-400">
-                    {t('b2.hidden.confirmDeleteBody', { count: selected.size })}
-                  </p>
+                  <h3 className="text-sm font-semibold mb-1">{t('b2.hidden.confirmDeleteTitle')}</h3>
+                  <p className="text-xs text-gray-600 dark:text-gray-400">{t('b2.hidden.confirmDeleteBody', { count: selected.size })}</p>
                 </div>
               </div>
-              <div className="flex justify-end gap-2">
-                <button onClick={() => setPendingDeleteConfirm(false)} className="px-3 py-1.5 text-xs rounded bg-gray-200 dark:bg-gray-700 text-gray-700 dark:text-gray-300 hover:bg-gray-300 dark:hover:bg-gray-600">
-                  {t('common.cancel')}
-                </button>
-                <button onClick={confirmPermanentDelete} className="px-3 py-1.5 text-xs rounded bg-red-600 text-white hover:bg-red-700">
-                  {t('contextMenu.permanentDelete')}
-                </button>
-              </div>
-            </div>
-          </div>
+            }
+            confirmLabel={t('contextMenu.permanentDelete')}
+            onCancel={() => setPendingDeleteConfirm(false)}
+            onConfirm={confirmPermanentDelete}
+          />
         )}
       </div>
       {guarded.confirmOpen && guarded.confirmKind && (

@@ -9,6 +9,7 @@ import { useDraggableModal } from '../hooks/useDraggableModal';
 import { useGuardedClose } from '../hooks/useGuardedClose';
 import { GuardedCloseConfirm } from './GuardedCloseConfirm';
 import { TrashTable, type TrashRow } from './Trash/TrashTable';
+import { TrashConfirmDialog } from './Trash/TrashConfirmDialog';
 import { useHumanizedLog } from '../hooks/useHumanizedLog';
 import { formatSize } from '../utils/formatters';
 
@@ -347,64 +348,40 @@ export function S3TrashManager({ onClose, onRefreshFiles }: S3TrashManagerProps)
 
       {/* Per-version purge confirmation */}
       {pendingPurge && (
-        <div className="fixed inset-0 z-[10000] bg-black/50 flex items-center justify-center" role="dialog" aria-modal="true" onClick={() => setPendingPurge(null)}>
-          <div className="bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-lg p-6 shadow-2xl max-w-sm animate-scale-in" onClick={e => e.stopPropagation()}>
-            <div className="flex items-start gap-2 mb-4">
+        <TrashConfirmDialog
+          message={
+            <div className="flex items-start gap-2 text-sm">
               <AlertTriangle size={18} className="text-red-500 shrink-0 mt-0.5" />
-              <p className="text-gray-900 dark:text-gray-100 text-sm">
+              <p>
                 {t('contextMenu.s3TrashPurgeConfirm') || 'Permanently delete this version? This cannot be undone.'}
                 <span className="block mt-1 text-xs text-gray-500 dark:text-gray-400 truncate">{pendingPurge.display_key}</span>
               </p>
             </div>
-            <div className="flex justify-end gap-2">
-              <button
-                onClick={() => setPendingPurge(null)}
-                className="px-3 py-1.5 text-sm rounded bg-gray-200 hover:bg-gray-300 dark:bg-gray-700 dark:hover:bg-gray-600 text-gray-900 dark:text-gray-100"
-              >
-                {t('common.cancel')}
-              </button>
-              <button
-                onClick={confirmPurge}
-                className="px-3 py-1.5 text-sm rounded bg-red-600 hover:bg-red-700 text-white"
-              >
-                {t('contextMenu.s3TrashPurge') || 'Purge'}
-              </button>
-            </div>
-          </div>
-        </div>
+          }
+          confirmLabel={t('contextMenu.s3TrashPurge') || 'Purge'}
+          onCancel={() => setPendingPurge(null)}
+          onConfirm={confirmPurge}
+        />
       )}
 
       {/* Empty-trash dry-run summary + confirmation */}
       {emptyPreview && (
-        <div className="fixed inset-0 z-[10000] bg-black/50 flex items-center justify-center" role="dialog" aria-modal="true" onClick={() => setEmptyPreview(null)}>
-          <div className="bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-lg p-6 shadow-2xl max-w-md animate-scale-in" onClick={e => e.stopPropagation()}>
-            <div className="flex items-start gap-2 mb-4">
+        <TrashConfirmDialog
+          message={
+            <div className="flex items-start gap-2 text-sm">
               <AlertTriangle size={18} className="text-amber-500 shrink-0 mt-0.5" />
-              <div className="text-sm text-gray-900 dark:text-gray-100">
-                <p>
-                  {(t('contextMenu.s3TrashEmptySummary') || 'This will permanently delete {count} object(s) ({bytes}). This cannot be undone.')
-                    .replace('{count}', String(emptyPreview.count))
-                    .replace('{bytes}', formatSize(emptyPreview.bytes))}
-                </p>
-              </div>
+              <p>
+                {(t('contextMenu.s3TrashEmptySummary') || 'This will permanently delete {count} object(s) ({bytes}). This cannot be undone.')
+                  .replace('{count}', String(emptyPreview.count))
+                  .replace('{bytes}', formatSize(emptyPreview.bytes))}
+              </p>
             </div>
-            <div className="flex justify-end gap-2">
-              <button
-                onClick={() => setEmptyPreview(null)}
-                className="px-3 py-1.5 text-sm rounded bg-gray-200 hover:bg-gray-300 dark:bg-gray-700 dark:hover:bg-gray-600 text-gray-900 dark:text-gray-100"
-              >
-                {t('common.cancel')}
-              </button>
-              <button
-                onClick={confirmEmptyTrash}
-                disabled={emptyPreview.count === 0}
-                className="px-3 py-1.5 text-sm rounded bg-red-600 hover:bg-red-700 text-white disabled:opacity-40 disabled:cursor-not-allowed"
-              >
-                {t('contextMenu.emptyTrash')}
-              </button>
-            </div>
-          </div>
-        </div>
+          }
+          confirmLabel={t('contextMenu.emptyTrash')}
+          confirmDisabled={emptyPreview.count === 0}
+          onCancel={() => setEmptyPreview(null)}
+          onConfirm={confirmEmptyTrash}
+        />
       )}
       {guarded.confirmOpen && guarded.confirmKind && (
         <GuardedCloseConfirm kind={guarded.confirmKind} canAbort={guarded.canAbort} onKeep={guarded.cancelConfirm} onConfirm={guarded.confirmAndClose} />

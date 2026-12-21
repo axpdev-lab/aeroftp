@@ -107,6 +107,9 @@ export function NextcloudTrashManager({ generation, providerName, onClose, onRef
   };
 
   const [pendingDeleteConfirm, setPendingDeleteConfirm] = useState(false);
+  // A confirmation is about the selection it opened on: a selection that
+  // changes under it closes it, so a yes never acts on other rows.
+  useEffect(() => { setPendingDeleteConfirm(false); }, [selected]);
   const [pendingEmptyConfirm, setPendingEmptyConfirm] = useState(false);
 
   const handleDeleteSelected = () => {

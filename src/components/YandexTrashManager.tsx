@@ -30,6 +30,9 @@ export function YandexTrashManager({ onClose, onRefreshFiles }: YandexTrashManag
   // A restore or delete already sent goes on after a close: the backdrop is inert while it runs (Discussion #1527).
   const guarded = useGuardedClose({ guard: actionLoading !== null ? 'busy' : null, onClose });
   const [pendingDeleteConfirm, setPendingDeleteConfirm] = useState(false);
+  // A confirmation is about the selection it opened on: a selection that
+  // changes under it closes it, so a yes never acts on other rows.
+  useEffect(() => { setPendingDeleteConfirm(false); }, [selected]);
   const [pendingEmptyConfirm, setPendingEmptyConfirm] = useState(false);
 
   const loadTrash = useCallback(async () => {

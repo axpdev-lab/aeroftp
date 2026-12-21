@@ -71,6 +71,19 @@ describe('the Dosya trash manager', () => {
         expect(sent('dosya_permanently_delete_trash')).toEqual([{ id: 'file_2', isFolder: false }]);
     });
 
+    // Gral G7: a yes acts on the rows the confirmation was opened on. A
+    // selection that changes under it closes it, and nothing is sent.
+    it('closes the delete confirmation when the selection changes under it', async () => {
+        await selectSecondRow();
+        click(button('contextMenu.permanentDelete'));
+        await flush();
+        expect(host.querySelectorAll('[role="dialog"] button').length).toBeGreaterThan(0);
+        click(rows()[0]);
+        await flush();
+        expect([...host.querySelectorAll('[role="dialog"] button')].some(b => b.textContent === 'common.cancel')).toBe(false);
+        expect(sent('dosya_permanently_delete_trash')).toEqual([]);
+    });
+
     it('restores only the selected one of two trashed items sharing a path', async () => {
         await selectSecondRow();
         expect(button('contextMenu.restoreFromTrash').textContent).toContain('(1)');
