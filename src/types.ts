@@ -403,6 +403,16 @@ export const s3OffersShareLinks = (providerId?: string | null, server?: string |
 export const s3PresetOffersTrash = (providerId?: string | null): boolean =>
   canonicalPresetId(providerId) !== "fastly";
 
+// Providers whose Delete moves the item to the provider's trash (the
+// backend's `delete` is a soft delete; purging stays in the trash manager),
+// so the file menu names it "Move to Trash".
+const DELETE_MOVES_TO_TRASH = new Set<string>([
+  "zohoworkdrive", "opendrive", "jottacloud", "googledrive", "mega", "dosya",
+]);
+
+export const deleteMovesToTrash = (type?: ProviderType | null): boolean =>
+  !!type && DELETE_MOVES_TO_TRASH.has(type);
+
 // Whether a native share link can be made for a folder row. An object store
 // signs a link for one object: its folders are key prefixes, so a link made
 // for a folder row would sign the object of the same name, a file the user
