@@ -574,7 +574,7 @@
     "mcp_tools_aliases": 38,
     "mcp_tools_primary": 40,
     "mcp_tools_total": 78,
-    "tauri_commands": 833
+    "tauri_commands": 834
   },
   "mcp": {
     "count": 78,
@@ -1271,6 +1271,7 @@
       "pty_resize",
       "pty_close",
       "ssh_shell_open",
+      "ssh_shell_ready",
       "ssh_shell_resize",
       "ssh_shell_close",
       "sftp_accept_host_key",
@@ -2060,6 +2061,7 @@
       "pty_resize",
       "pty_close",
       "ssh_shell_open",
+      "ssh_shell_ready",
       "ssh_shell_write",
       "ssh_shell_resize",
       "ssh_shell_close",
