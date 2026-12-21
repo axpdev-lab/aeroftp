@@ -1600,6 +1600,7 @@ pub async fn run_pair_incremental_cycle(
             verified_entries: svc.take_cycle_verified_entries(),
             has_pending_reconciliation: svc.take_pending_reconciliation(),
             needs_retry_full_scan: svc.take_needs_retry_full_scan(),
+            preserved_backups: svc.take_preserved_backups(),
         }),
         Ok(IncrementalRun::TooLarge(partial)) => svc
             .perform_full_sync_with_provider(&mut *provider)

@@ -3501,6 +3501,7 @@ fn record_aeroignore_raw_preserves_absent_and_empty_snapshots() {
         volume_serial: Some(1),
         file_index: Some(1),
         usn: Some(10),
+        content_sha256: None,
     };
     let make_entry = |p: String| crate::cloud_filter_packaged_policy::VerifiedLocalEntry {
         relative_path: p,
@@ -4267,7 +4268,7 @@ fn guarded_staged_download_preserves_concurrent_create_and_edit() {
     // Concurrent local creation while download ran:
     std::fs::write(&dest_a, b"user-created-local").unwrap();
     let err_a =
-        CloudService::install_staged_download_guarded(&staging_a, &dest_a, expected_a, mtime)
+        CloudService::install_staged_download_guarded(&staging_a, &dest_a, expected_a, mtime, None)
             .unwrap_err();
     assert!(
         err_a.message().contains("created concurrently"),
@@ -4291,7 +4292,7 @@ fn guarded_staged_download_preserves_concurrent_create_and_edit() {
     set_mtime(&swap_b, SYNCED_AT);
     std::fs::rename(&swap_b, &dest_b).unwrap();
     let err_b =
-        CloudService::install_staged_download_guarded(&staging_b, &dest_b, expected_b, mtime)
+        CloudService::install_staged_download_guarded(&staging_b, &dest_b, expected_b, mtime, None)
             .unwrap_err();
     assert!(
         err_b.message().contains("changed concurrently"),
@@ -4307,7 +4308,7 @@ fn guarded_staged_download_preserves_concurrent_create_and_edit() {
     let staging_c = dir.path().join(".aeroftp_dl_c.tmp");
     std::fs::write(&staging_c, b"fresh-remote").unwrap();
     let proof_c =
-        CloudService::install_staged_download_guarded(&staging_c, &dest_c, expected_c, mtime)
+        CloudService::install_staged_download_guarded(&staging_c, &dest_c, expected_c, mtime, None)
             .expect("untouched absent destination installs cleanly");
     assert_eq!(std::fs::read(&dest_c).unwrap(), b"fresh-remote");
     assert_eq!(proof_c.size, b"fresh-remote".len() as u64);
@@ -4318,7 +4319,7 @@ fn guarded_staged_download_preserves_concurrent_create_and_edit() {
     let staging_d = dir.path().join(".aeroftp_dl_d.tmp");
     std::fs::write(&staging_d, b"updated-remote-v2").unwrap();
     let proof_d =
-        CloudService::install_staged_download_guarded(&staging_d, &dest_c, expected_d, mtime)
+        CloudService::install_staged_download_guarded(&staging_d, &dest_c, expected_d, mtime, None)
             .expect("untouched existing destination updates cleanly");
     assert_eq!(std::fs::read(&dest_c).unwrap(), b"updated-remote-v2");
     assert_eq!(proof_d.size, b"updated-remote-v2".len() as u64);
@@ -4829,6 +4830,7 @@ fn transactional_download_fault_injection_after_first_chunk_and_on_promote_rollb
                 &dest,
                 Some(original_proof),
                 mtime,
+                None,
                 Some(&mut fail_promote),
                 None,
             )
@@ -4863,6 +4865,7 @@ fn transactional_download_fault_injection_after_first_chunk_and_on_promote_rollb
                 &dest,
                 Some(original_proof),
                 mtime,
+                None,
                 Some(&mut occupy_and_fail),
                 None,
             )
@@ -4903,6 +4906,7 @@ fn transactional_download_fault_injection_after_first_chunk_and_on_promote_rollb
                 &dest,
                 Some(orig_p4),
                 mtime,
+                None,
                 None,
                 Some(&mut concurrent_post_edit),
             )
@@ -5415,6 +5419,7 @@ fn missing_or_mismatched_identical_proof_sets_pending_and_retry_flags() {
             volume_serial: Some(1),
             file_index: Some(42),
             usn: Some(10),
+            content_sha256: None,
         };
         svc.record_local_proof("doc.txt", stale_proof);
         let scanned_info = crate::sync::FileInfo {
@@ -5551,5 +5556,338 @@ fn missing_or_mismatched_identical_proof_sets_pending_and_retry_flags() {
             &dir_cfg.local_folder.to_string_lossy(),
             &dir_cfg.remote_folder,
         );
+    });
+}
+
+/// R3-1 / R3-3 mandatory regression: without NTFS USN, an in-place concurrent
+/// edit that changes file content while keeping the EXACT same inode, EXACT
+/// same byte length, and EXACT same mtime MUST be rejected by SHA-256 content
+/// verification both before backup AND in the post-install verification window.
+#[cfg(not(windows))]
+#[test]
+fn packaged_download_without_usn_rejects_same_size_same_mtime_in_place_content_swap() {
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("secret.bin");
+    std::fs::write(&dest, b"AAAA").unwrap();
+    set_mtime(&dest, SYNCED_AT);
+
+    // 1. Pre-backup in-place content swap (same inode, same size=4, same mtime):
+    let planned_proof = CloudService::capture_local_proof(&dest).unwrap();
+    assert!(planned_proof.usn.is_none());
+    assert!(planned_proof.content_sha256.is_some());
+
+    // Overwrite IN PLACE (same inode!), then restore the exact original mtime.
+    std::fs::write(&dest, b"BBBB").unwrap();
+    set_mtime(&dest, SYNCED_AT);
+    let after_inplace_edit = CloudService::capture_local_proof(&dest).unwrap();
+    assert_eq!(after_inplace_edit.file_index, planned_proof.file_index);
+    assert_eq!(after_inplace_edit.size, planned_proof.size);
+    assert_eq!(
+        after_inplace_edit.modified_nanos,
+        planned_proof.modified_nanos
+    );
+    assert_ne!(
+        after_inplace_edit.content_sha256,
+        planned_proof.content_sha256
+    );
+
+    let staging1 = dir.path().join(".aeroftp_dl_r31.aerotmp");
+    std::fs::write(&staging1, b"CCCC").unwrap();
+    let mtime = DateTime::<Utc>::from_timestamp(SYNCED_AT + 100, 0);
+    let err1 = CloudService::install_staged_download_guarded_unix(
+        &staging1,
+        &dest,
+        Some(planned_proof),
+        mtime,
+        None,
+        None,
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        err1.message().contains("changed concurrently"),
+        "same-inode same-size same-mtime edit without USN must be rejected: {err1:?}"
+    );
+    assert_eq!(
+        std::fs::read(&dest).unwrap(),
+        b"BBBB",
+        "in-place concurrent edit must be preserved untouched"
+    );
+
+    // 2. Post-install window in-place content swap (same inode, same size=4, same mtime):
+    let expected2 = CloudService::capture_local_proof(&dest).unwrap();
+    let staging2 = dir.path().join(".aeroftp_dl_r33.aerotmp");
+    std::fs::write(&staging2, b"DDDD").unwrap();
+    let dest_c = dest.clone();
+    let mut post_inplace_swap = move || {
+        // Modify promoted destination IN PLACE with same length and restore mtime!
+        let m = std::fs::metadata(&dest_c).unwrap().modified().unwrap();
+        std::fs::write(&dest_c, b"EEEE").unwrap();
+        filetime::set_file_mtime(&dest_c, filetime::FileTime::from_system_time(m)).unwrap();
+        Ok(())
+    };
+    let err2 = CloudService::install_staged_download_guarded_unix(
+        &staging2,
+        &dest,
+        Some(expected2),
+        mtime,
+        None,
+        None,
+        Some(&mut post_inplace_swap),
+    )
+    .unwrap_err();
+    match &err2 {
+        crate::cloud_filter_packaged_policy::TransactionalReplaceError::Unrecovered {
+            backup_path: Some(bp),
+            ..
+        } => {
+            assert_eq!(
+                std::fs::read(bp).unwrap(),
+                b"BBBB",
+                "backup must be preserved on post-install content mismatch"
+            );
+            let _ = std::fs::remove_file(bp);
+        }
+        other => panic!("expected Unrecovered with preserved backup, got {other:?}"),
+    }
+    assert_eq!(std::fs::read(&dest).unwrap(), b"EEEE");
+}
+
+/// R3-7 mandatory regression: two simultaneous interrupted download replaces in
+/// the SAME directory persist their own exact backup paths in SQLite
+/// `intent_backup` before the first rename; on restart, each recovered file is
+/// associated EXCLUSIVELY with its own backup (zero cross-attribution, zero
+/// remote deletions, both backups preserved intact).
+#[cfg(not(windows))]
+#[test]
+fn two_simultaneous_crash_recoveries_in_same_dir_map_each_file_exclusively_to_its_own_backup() {
+    run_with_isolated_sync_index(|| async {
+        // Deterministic 2-crash sequence in the SAME directory:
+        // Crash 1 on `z_second.txt` (updated first), Crash 2 on `a_first.txt`
+        // (sorted BEFORE `z_second.txt`, so Crash 2 hits `a_first.txt` BEFORE
+        // `z_second.txt` recovers, leaving BOTH fenced & backed up together!).
+        let root2 = tempfile::tempdir().unwrap();
+        let mut cfg2 = pair(root2.path());
+        cfg2.sync_direction = CompareDirection::Bidirectional;
+        let first_p = root2.path().join("a_first.txt");
+        let second_p = root2.path().join("z_second.txt");
+        let keep_p = root2.path().join("m_keep.txt");
+        std::fs::write(&first_p, b"first-orig").unwrap();
+        std::fs::write(&second_p, b"second-orig").unwrap();
+        std::fs::write(&keep_p, b"keep-orig").unwrap();
+        set_mtime(&first_p, SYNCED_AT);
+        set_mtime(&second_p, SYNCED_AT);
+        set_mtime(&keep_p, SYNCED_AT);
+
+        let mut remote2 = MemRemote::new();
+        remote2.put("/remote/a_first.txt", b"first-orig", SYNCED_AT);
+        remote2.put("/remote/z_second.txt", b"second-orig", SYNCED_AT);
+        remote2.put("/remote/m_keep.txt", b"keep-orig", SYNCED_AT);
+
+        let svc0 = CloudService::new();
+        svc0.init(cfg2.clone()).await;
+        assert!(svc0
+            .perform_full_sync_with_provider(&mut remote2)
+            .await
+            .unwrap()
+            .errors
+            .is_empty());
+
+        // Crash 1: only z_second.txt changes on remote.
+        remote2.put("/remote/z_second.txt", b"second-v2", SYNCED_AT + 100);
+        {
+            let cfg_c1 = cfg2.clone();
+            let mut remote_c1 = remote2.clone();
+            let crash1 = std::thread::spawn(move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("crash1 runtime")
+                    .block_on(async move {
+                        let mut svc_c1 = CloudService::new();
+                        svc_c1.force_packaged_download_guard = true;
+                        svc_c1.simulate_crash_between_download_renames = true;
+                        svc_c1.init(cfg_c1).await;
+                        let _ = svc_c1.perform_full_sync_with_provider(&mut remote_c1).await;
+                    });
+            })
+            .join();
+            assert!(
+                crash1.is_err(),
+                "crash 1 must unwind between the two renames"
+            );
+        }
+        assert!(!second_p.exists());
+        let bak_second = std::fs::read_dir(root2.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with(".aeroftp_bak_"))
+            })
+            .expect("z_second backup must exist");
+        assert_eq!(std::fs::read(&bak_second).unwrap(), b"second-orig");
+
+        // Crash 2: a_first.txt changes on remote (sorts BEFORE z_second.txt!).
+        remote2.put("/remote/a_first.txt", b"first-v2", SYNCED_AT + 120);
+        {
+            let cfg_c2 = cfg2.clone();
+            let mut remote_c2 = remote2.clone();
+            let crash2 = std::thread::spawn(move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("crash2 runtime")
+                    .block_on(async move {
+                        let mut svc_c2 = CloudService::new();
+                        svc_c2.force_packaged_download_guard = true;
+                        svc_c2.simulate_crash_between_download_renames = true;
+                        svc_c2.init(cfg_c2).await;
+                        let _ = svc_c2.perform_full_sync_with_provider(&mut remote_c2).await;
+                    });
+            })
+            .join();
+            assert!(
+                crash2.is_err(),
+                "crash 2 must unwind between the two renames"
+            );
+        }
+        assert!(!first_p.exists());
+        let bak_first = std::fs::read_dir(root2.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| {
+                p != &bak_second
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with(".aeroftp_bak_"))
+            })
+            .expect("a_first backup must exist alongside z_second backup");
+        assert_eq!(std::fs::read(&bak_first).unwrap(), b"first-orig");
+
+        // Capture the active fence tokens BEFORE recovery retires them so we
+        // can also assert SQLite `intent_backup` garbage collection after commit.
+        let local_str = cfg2.local_folder.to_string_lossy().to_string();
+        let active_tokens_before: Vec<String> =
+            crate::sync::snapshot_sync_intents(&local_str, &cfg2.remote_folder)
+                .unwrap()
+                .into_values()
+                .collect();
+        assert_eq!(
+            crate::sync::lookup_sync_intent_backups(
+                &local_str,
+                &cfg2.remote_folder,
+                &active_tokens_before
+            )
+            .unwrap()
+            .len(),
+            2,
+            "both backup mappings must be persisted in SQLite intent_backup before recovery"
+        );
+
+        // Restart and recover BOTH files simultaneously in one full sync!
+        let mut svc_rec = CloudService::new();
+        svc_rec.force_packaged_download_guard = true;
+        svc_rec.init(cfg2.clone()).await;
+        let res_rec = svc_rec
+            .perform_full_sync_with_provider(&mut remote2)
+            .await
+            .unwrap();
+        assert!(res_rec.errors.is_empty(), "{:?}", res_rec.errors);
+        assert_eq!(
+            res_rec.deleted, 0,
+            "neither fenced file may be deleted remotely"
+        );
+        assert_eq!(std::fs::read(&first_p).unwrap(), b"first-v2");
+        assert_eq!(std::fs::read(&second_p).unwrap(), b"second-v2");
+
+        // After recovery committed and retired both fences, obsolete SQLite
+        // `intent_backup` rows MUST be garbage-collected transactionally.
+        assert!(
+            crate::sync::lookup_sync_intent_backups(
+                &local_str,
+                &cfg2.remote_folder,
+                &active_tokens_before
+            )
+            .unwrap()
+            .is_empty(),
+            "obsolete intent_backup rows must be cleaned up once fences retire"
+        );
+
+        // Also verify orphan GC when a newer intent supersedes an older token
+        // on the same path before a subsequent index save.
+        let tok_old = crate::sync::begin_sync_intents(
+            &local_str,
+            &cfg2.remote_folder,
+            &["orphan.txt".to_string()],
+        )
+        .unwrap();
+        crate::sync::record_sync_intent_backup(
+            &local_str,
+            &cfg2.remote_folder,
+            &tok_old,
+            "/tmp/.aeroftp_bak_orphan.aerotmp",
+        )
+        .unwrap();
+        let tok_new = crate::sync::begin_sync_intents(
+            &local_str,
+            &cfg2.remote_folder,
+            &["orphan.txt".to_string()],
+        )
+        .unwrap();
+        assert_ne!(tok_old, tok_new);
+        let idx = crate::sync::load_sync_index(&local_str, &cfg2.remote_folder)
+            .unwrap()
+            .unwrap();
+        crate::sync::save_sync_index_with_intents(&idx, &tok_new).unwrap();
+        assert!(
+            crate::sync::lookup_sync_intent_backups(&local_str, &cfg2.remote_folder, &tok_old)
+                .unwrap()
+                .is_empty(),
+            "superseded orphan intent_backup row must be garbage-collected on save"
+        );
+
+        let report_rec = svc_rec.build_full_cycle_report(
+            res_rec,
+            ProviderScanTraits::of(&remote2),
+            "pair-two-crash".to_string(),
+        );
+        let bak_first_str = bak_first.to_string_lossy().to_string();
+        let bak_second_str = bak_second.to_string_lossy().to_string();
+        assert_eq!(
+            report_rec.preserved_backups.len(),
+            2,
+            "expected exactly two 1-to-1 preserved backup mappings: {:?}",
+            report_rec.preserved_backups
+        );
+        assert!(
+            report_rec
+                .preserved_backups
+                .contains(&("a_first.txt".to_string(), bak_first_str.clone())),
+            "a_first.txt must map exclusively to its own backup: {:?}",
+            report_rec.preserved_backups
+        );
+        assert!(
+            report_rec
+                .preserved_backups
+                .contains(&("z_second.txt".to_string(), bak_second_str.clone())),
+            "z_second.txt must map exclusively to its own backup: {:?}",
+            report_rec.preserved_backups
+        );
+        // Zero cross-attribution!
+        assert!(!report_rec
+            .preserved_backups
+            .contains(&("a_first.txt".to_string(), bak_second_str)));
+        assert!(!report_rec
+            .preserved_backups
+            .contains(&("z_second.txt".to_string(), bak_first_str)));
+        // Both original backup copies stay intact on disk for user recovery.
+        assert_eq!(std::fs::read(&bak_first).unwrap(), b"first-orig");
+        assert_eq!(std::fs::read(&bak_second).unwrap(), b"second-orig");
+
+        crate::sync::remove_sync_index(&cfg2.local_folder.to_string_lossy(), &cfg2.remote_folder);
     });
 }

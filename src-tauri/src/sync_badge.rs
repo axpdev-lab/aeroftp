@@ -99,6 +99,64 @@ struct PackagedBadgeGateRegistry {
     roots: HashMap<String, PackagedRootBadgeGateState>,
 }
 
+/// Serialization lock shared by `invalidate_packaged_badge_state_for_stop`
+/// and packaged CFAPI badge commits (`run_serialized_packaged_badge_commit`),
+/// preventing a Stop invalidation from completing between gate admission and
+/// the CFAPI `IN_SYNC` write.
+///
+/// Global lock order (strict DAG, never invert):
+/// `BACKGROUND_SYNC_HANDLE -> PACKAGED_OPS_LOCK -> PACKAGED_BADGE_COMMIT_LOCK -> BADGE_TRACKER -> PACKAGED_BADGE_GATE`.
+static PACKAGED_BADGE_COMMIT_LOCK: LazyLock<std::sync::Mutex<()>> =
+    LazyLock::new(|| std::sync::Mutex::new(()));
+
+/// Result of running a packaged badge commit serialized against Stop
+/// invalidation.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PackagedBadgeSerializedCommit<T> {
+    Committed(T),
+    Skipped(crate::cloud_filter_packaged_policy::PackagedBadgeUpdateDecision),
+}
+
+/// Execute a packaged badge write serialized with
+/// [`invalidate_packaged_badge_state_for_stop`] under
+/// `PACKAGED_BADGE_COMMIT_LOCK`:
+/// 1. Acquires `PACKAGED_BADGE_COMMIT_LOCK`.
+/// 2. Evaluates `check_packaged_badge_gate`; if not `Apply`, returns
+///    `Ok(Skipped(decision))` without running `write_fn`.
+/// 3. Runs `write_fn()` while still holding `PACKAGED_BADGE_COMMIT_LOCK`, so
+///    any concurrent Stop invalidation waits until the commit finishes and
+///    cannot complete mid-write.
+/// 4. On `Ok(value)`, calls `mark_packaged_badge_applied` when `should_mark`
+///    returns `true` before releasing the lock.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) fn run_serialized_packaged_badge_commit<T, E>(
+    canonical_root: &str,
+    published_seq: u64,
+    published_epoch: Option<u64>,
+    active_connection_epoch: Option<u64>,
+    should_mark: impl FnOnce(&T) -> bool,
+    write_fn: impl FnOnce() -> Result<T, E>,
+) -> Result<PackagedBadgeSerializedCommit<T>, E> {
+    let _commit_guard = PACKAGED_BADGE_COMMIT_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let decision = check_packaged_badge_gate(
+        canonical_root,
+        published_seq,
+        published_epoch,
+        active_connection_epoch,
+    );
+    if decision != crate::cloud_filter_packaged_policy::PackagedBadgeUpdateDecision::Apply {
+        return Ok(PackagedBadgeSerializedCommit::Skipped(decision));
+    }
+    let value = write_fn()?;
+    if should_mark(&value) {
+        mark_packaged_badge_applied(canonical_root, published_seq, published_epoch);
+    }
+    Ok(PackagedBadgeSerializedCommit::Committed(value))
+}
+
 static PACKAGED_BADGE_GATE: LazyLock<std::sync::Mutex<PackagedBadgeGateRegistry>> =
     LazyLock::new(|| std::sync::Mutex::new(PackagedBadgeGateRegistry::default()));
 
@@ -206,7 +264,14 @@ pub(crate) fn mark_packaged_badge_applied(
 /// epochs (`epoch < stop_epoch` or untagged), retaining a monotonic stop-epoch
 /// barrier so a draining worker publishing an older epoch immediately after
 /// Stop (before disconnect or any new worker publication) is rejected.
+///
+/// Serializes with in-flight packaged badge commits via
+/// `PACKAGED_BADGE_COMMIT_LOCK` so Stop invalidation can never complete while
+/// a previously admitted commit is still writing `IN_SYNC`.
 pub fn invalidate_packaged_badge_state_for_stop(stop_epoch: u64) {
+    let _commit_guard = PACKAGED_BADGE_COMMIT_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
     {
         let mut tracker = BADGE_TRACKER.write().unwrap_or_else(|p| p.into_inner());
         tracker

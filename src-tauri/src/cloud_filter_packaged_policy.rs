@@ -607,6 +607,10 @@ pub struct VerifiedLocalProof {
     /// never treated as an authoritative USN match because `CfSetInSyncState`
     /// treats zero as NULL.
     pub usn: Option<i64>,
+    /// SHA-256 content digest captured under a protected handle when no NTFS
+    /// USN is available (exFAT, FAT32, SMB shares, Unix tests) and for
+    /// post-close staged-install verification.
+    pub content_sha256: Option<[u8; 32]>,
 }
 
 impl VerifiedLocalProof {
@@ -617,7 +621,8 @@ impl VerifiedLocalProof {
     }
 
     /// True when `current` still represents the exact same file identity and
-    /// byte/timestamp version as `self`.
+    /// byte/timestamp version as `self`. When both proofs carry a SHA-256
+    /// digest, content equality is also enforced.
     pub fn matches_identity_and_version(&self, current: &VerifiedLocalProof) -> bool {
         if self.size != current.size || self.modified_nanos != current.modified_nanos {
             return false;
@@ -636,7 +641,159 @@ impl VerifiedLocalProof {
         } else if self.file_index.is_some() != current.file_index.is_some() {
             return false;
         }
+        if let (Some(a), Some(b)) = (self.content_sha256, current.content_sha256) {
+            if a != b {
+                return false;
+            }
+        }
         true
+    }
+
+    /// Strict verification before replacing an existing destination file:
+    /// - When an authoritative NTFS USN is present, requires exact USN equality.
+    /// - When no NTFS USN is available (exFAT / FAT32 / network share / Unix),
+    ///   requires a matching SHA-256 content digest captured at planning/scan
+    ///   time and re-verified under the exclusive handle (same size + same
+    ///   mtime with different bytes is rejected).
+    pub fn matches_for_download_replace(&self, current: &VerifiedLocalProof) -> bool {
+        if !self.matches_identity_and_version(current) {
+            return false;
+        }
+        if self.has_authoritative_windows_proof() {
+            current.has_authoritative_windows_proof() && current.usn == self.usn
+        } else {
+            self.content_sha256.is_some() && current.content_sha256 == self.content_sha256
+        }
+    }
+
+    /// Strict verification after rolling a protected backup handle back to the
+    /// destination path (accounting for NTFS rename USN advances while still
+    /// requiring exact content equality whenever no NTFS USN is present).
+    pub fn matches_for_rollback_restore(&self, restored: &VerifiedLocalProof) -> bool {
+        if !self.matches_identity_and_version(restored) {
+            return false;
+        }
+        if self.has_authoritative_windows_proof() {
+            restored.has_authoritative_windows_proof()
+                && match (self.usn, restored.usn) {
+                    (Some(pre), Some(post)) => post >= pre,
+                    _ => false,
+                }
+        } else {
+            self.content_sha256.is_some() && restored.content_sha256 == self.content_sha256
+        }
+    }
+
+    /// Strict verification after closing the staged promotion handle and
+    /// reopening the installed destination under a read-shared handle: ALWAYS
+    /// requires exact SHA-256 content equality against the staged file so a
+    /// concurrent same-size, same-mtime overwrite between handle close and
+    /// reopen can never be accepted as verified.
+    pub fn matches_post_close_install(&self, post_close: &VerifiedLocalProof) -> bool {
+        if !self.matches_identity_and_version(post_close) {
+            return false;
+        }
+        if self.content_sha256.is_none() || post_close.content_sha256 != self.content_sha256 {
+            return false;
+        }
+        if let (Some(pre), Some(post)) = (self.usn, post_close.usn) {
+            if post < pre {
+                return false;
+            }
+        }
+        true
+    }
+    /// True when two proofs captured by different pairs in the same cycle
+    /// represent the same verified local version:
+    /// - Always requires matching identity, size, and mtime (`matches_identity_and_version`,
+    ///   which also checks `content_sha256` whenever both proofs carry one).
+    /// - When BOTH proofs carry an authoritative NTFS USN, identical USN means
+    ///   the same version even if only one side hashed the file (e.g. a download
+    ///   proof vs an NTFS scan proof).
+    /// - Without authoritative NTFS USNs, requires matching non-empty SHA-256
+    ///   content hashes.
+    pub fn same_verified_version(&self, other: &VerifiedLocalProof) -> bool {
+        if !self.matches_identity_and_version(other) {
+            return false;
+        }
+        if self.has_authoritative_windows_proof() && other.has_authoritative_windows_proof() {
+            self.usn == other.usn
+        } else {
+            self.usn == other.usn
+                && self.content_sha256.is_some()
+                && self.content_sha256 == other.content_sha256
+        }
+    }
+}
+
+/// Accumulates verified local entries across multiple enabled pairs that share
+/// the same canonical sync root during one background cycle.
+///
+/// Whenever two pairs report conflicting versions for the same `relative_path`,
+/// that path is removed from the certified set and recorded permanently in
+/// `diverged_paths` for the rest of the cycle so a third pair can NEVER
+/// re-insert it, the root stays `Pending`, and EVERY prior pair that certified
+/// the superseded version on that root is queued for reconciliation.
+#[derive(Debug, Default)]
+pub struct PackagedRootVerifiedEntryAccumulator {
+    order: Vec<String>,
+    entries: std::collections::HashMap<String, (VerifiedLocalEntry, Vec<String>)>,
+    diverged_paths: std::collections::HashSet<String>,
+    superseded_pair_keys: std::collections::HashSet<String>,
+}
+
+impl PackagedRootVerifiedEntryAccumulator {
+    pub fn merge_pair_entries(
+        &mut self,
+        pair_key: &str,
+        pair_entries: Vec<VerifiedLocalEntry>,
+    ) -> bool {
+        let mut saw_divergence = false;
+        for entry in pair_entries {
+            if self.diverged_paths.contains(&entry.relative_path) {
+                saw_divergence = true;
+                continue;
+            }
+            if let Some((existing, certifying_pairs)) = self.entries.get_mut(&entry.relative_path) {
+                let same_version = existing.is_dir == entry.is_dir
+                    && existing.proof.same_verified_version(&entry.proof);
+                if !same_version {
+                    let prior_pairs = std::mem::take(certifying_pairs);
+                    self.entries.remove(&entry.relative_path);
+                    self.diverged_paths.insert(entry.relative_path);
+                    self.superseded_pair_keys.extend(prior_pairs);
+                    saw_divergence = true;
+                } else if !certifying_pairs.iter().any(|k| k == pair_key) {
+                    certifying_pairs.push(pair_key.to_string());
+                }
+            } else {
+                let key = entry.relative_path.clone();
+                self.order.push(key.clone());
+                self.entries
+                    .insert(key, (entry, vec![pair_key.to_string()]));
+            }
+        }
+        saw_divergence
+    }
+
+    pub fn has_diverged_paths(&self) -> bool {
+        !self.diverged_paths.is_empty()
+    }
+
+    pub fn superseded_pair_keys(&self) -> Vec<String> {
+        let mut keys: Vec<String> = self.superseded_pair_keys.iter().cloned().collect();
+        keys.sort();
+        keys
+    }
+
+    pub fn into_verified_entries(mut self) -> Vec<VerifiedLocalEntry> {
+        let mut out = Vec::with_capacity(self.entries.len());
+        for path in self.order {
+            if let Some((entry, _)) = self.entries.remove(&path) {
+                out.push(entry);
+            }
+        }
+        out
     }
 }
 
@@ -670,8 +827,6 @@ pub enum PackagedRootExclusionResolution {
     NoActiveRules,
 }
 
-/// Normalize a root path into a canonical key suitable for case-insensitive
-/// Windows root matching (stripping `\\?\` / `\\?\UNC\` prefixes, normalizing
 /// Normalize a path for case-insensitive packaged sync-root identity
 /// matching (stripping `\\?\` / `\\?\UNC\` prefixes, normalizing separators to
 /// `/`, dropping standalone `.` segments, collapsing redundant `/`, and
@@ -1315,13 +1470,34 @@ pub fn dehydrate_refusal_ntstatus() -> i32 {
     NTSTATUS_CLOUD_FILE_DEHYDRATION_DISALLOWED
 }
 
-/// True when a tree entry must be skipped: symlinks and foreign reparse
-/// points, plus any `desktop.ini` (the root icon file is written locally and
-/// never synced).
-pub fn should_skip_tree_entry(file_name: &str, is_symlink_or_foreign_reparse: bool) -> bool {
+/// True when a tree entry must be skipped during registration/sync walks:
+/// symlinks and foreign reparse points, any `desktop.ini`, and internal
+/// download staging/backup sibling artifacts.
+pub fn should_skip_tree_entry_for_sync(
+    file_name: &str,
+    is_symlink_or_foreign_reparse: bool,
+) -> bool {
     is_symlink_or_foreign_reparse
         || file_name.eq_ignore_ascii_case("desktop.ini")
         || is_internal_download_artifact_name(file_name)
+}
+
+/// True when a tree entry must be skipped during Disable / root-move restore
+/// walks: symlinks, foreign reparse points, and `desktop.ini` (handled
+/// separately by content-verified removal). Preserved `.aeroftp_bak_*.aerotmp`
+/// and `.aeroftp_dl_*.aerotmp` files are intentionally NOT skipped so any
+/// cloud placeholder tags on recovery copies are reverted cleanly to plain
+/// files before `Unregister`.
+pub fn should_skip_tree_entry_for_restore(
+    file_name: &str,
+    is_symlink_or_foreign_reparse: bool,
+) -> bool {
+    is_symlink_or_foreign_reparse || file_name.eq_ignore_ascii_case("desktop.ini")
+}
+
+/// Alias for [`should_skip_tree_entry_for_sync`].
+pub fn should_skip_tree_entry(file_name: &str, is_symlink_or_foreign_reparse: bool) -> bool {
+    should_skip_tree_entry_for_sync(file_name, is_symlink_or_foreign_reparse)
 }
 
 /// Identity bytes stored on a placeholder: the normalized relative path as

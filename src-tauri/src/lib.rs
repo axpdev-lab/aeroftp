@@ -23356,6 +23356,21 @@ where
     }
 }
 
+/// Adapter used by `save_cloud_config_cmd` for stopping background sync before
+/// a packaged root move: ALWAYS invokes `stop_fn` even when
+/// `BACKGROUND_SYNC_RUNNING` is already `false`, so a draining worker handle
+/// retained after an earlier timed-out stop is awaited (or refuses the move)
+/// before touching the old sync root.
+async fn stop_background_sync_for_packaged_root_move<F, Fut>(stop_fn: F) -> Result<bool, String>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<String, String>>,
+{
+    let was_running = BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst);
+    stop_fn().await?;
+    Ok(was_running)
+}
+
 /// Saves the settings edited from `read_as`, the configuration the settings
 /// view read, and returns the configuration saved ([`cloud_config::settings_save`]).
 #[tauri::command]
@@ -23376,12 +23391,8 @@ async fn save_cloud_config_cmd(
         PackagedRootMoveOps {
             load_strict: cloud_config::load_cloud_config_strict,
             stop_worker: move || async move {
-                let was_running = BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst);
-                // Always invoke stop_background_sync even when `was_running` is
-                // false so a draining worker handle retained after a prior
-                // timed-out stop is awaited before restoring the old root.
-                stop_background_sync(app_for_stop).await?;
-                Ok(was_running)
+                stop_background_sync_for_packaged_root_move(|| stop_background_sync(app_for_stop))
+                    .await
             },
             restore_old_root: |old_root: std::path::PathBuf| async move {
                 #[cfg(windows)]
@@ -25019,6 +25030,67 @@ fn mark_scheduled_tick_done() {
     }
 }
 
+fn build_cloud_sync_status_payload(
+    result: &cloud_service::SyncOperationResult,
+    preserved_backups: &[(String, String)],
+) -> serde_json::Value {
+    let base_message = format!("Synced: ↑{} ↓{}", result.uploaded, result.downloaded);
+    if preserved_backups.is_empty() {
+        serde_json::json!({
+            "status": if result.errors.is_empty() { "active" } else { "error" },
+            "message": base_message
+        })
+    } else {
+        let items: Vec<serde_json::Value> = preserved_backups
+            .iter()
+            .map(|(orig, bak)| {
+                serde_json::json!({
+                    "originalPath": orig,
+                    "backupPath": bak
+                })
+            })
+            .collect();
+        let summary = preserved_backups
+            .iter()
+            .map(|(orig, bak)| format!("{orig} -> {bak}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        serde_json::json!({
+            "status": if result.errors.is_empty() { "active" } else { "error" },
+            "message": format!(
+                "{base_message} (recovered with {} preserved backup(s): {summary})",
+                preserved_backups.len()
+            ),
+            "preservedBackups": items
+        })
+    }
+}
+
+fn build_cloud_sync_complete_payload(
+    result: &cloud_service::SyncOperationResult,
+    preserved_backups: &[(String, String)],
+) -> serde_json::Value {
+    let mut payload = serde_json::to_value(result).unwrap_or_else(|_| serde_json::json!({}));
+    if !preserved_backups.is_empty() {
+        if let Some(obj) = payload.as_object_mut() {
+            let items: Vec<serde_json::Value> = preserved_backups
+                .iter()
+                .map(|(orig, bak)| {
+                    serde_json::json!({
+                        "originalPath": orig,
+                        "backupPath": bak
+                    })
+                })
+                .collect();
+            obj.insert(
+                "preserved_backups".to_string(),
+                serde_json::Value::Array(items),
+            );
+        }
+    }
+    payload
+}
+
 /// Report a visible background cycle: log, badges, tray, events.
 /// Returns `true` when packaged CFAPI badge commit detected a version/USN
 /// divergence and requires follow-up reconciliation.
@@ -25026,6 +25098,7 @@ async fn finish_background_cycle(
     app: Option<&AppHandle>,
     config: &cloud_config::CloudConfig,
     result: &cloud_service::SyncOperationResult,
+    preserved_backups: &[(String, String)],
     worker_epoch: u64,
     pre_cycle_scope: Option<crate::cloud_filter_packaged_policy::PackagedSyncScopeSnapshot>,
 ) -> bool {
@@ -25118,14 +25191,25 @@ async fn finish_background_cycle(
             },
         );
 
-        let _ = app.emit(
-            "cloud-sync-status",
-            serde_json::json!({
-                "status": if result.errors.is_empty() { "active" } else { "error" },
-                "message": format!("Synced: ↑{} ↓{}", result.uploaded, result.downloaded)
-            }),
-        );
-        let _ = app.emit("cloud_sync_complete", result);
+        let status_payload = build_cloud_sync_status_payload(result, preserved_backups);
+        let _ = app.emit("cloud-sync-status", &status_payload);
+        if !preserved_backups.is_empty() {
+            let items: Vec<serde_json::Value> = preserved_backups
+                .iter()
+                .map(|(orig, bak)| {
+                    serde_json::json!({
+                        "originalPath": orig,
+                        "backupPath": bak
+                    })
+                })
+                .collect();
+            let _ = app.emit(
+                "cloud-sync-recovery-backup",
+                serde_json::json!({ "preservedBackups": items }),
+            );
+        }
+        let complete_payload = build_cloud_sync_complete_payload(result, preserved_backups);
+        let _ = app.emit("cloud_sync_complete", &complete_payload);
     }
     needs_badge_reconciliation
 }
@@ -25517,8 +25601,9 @@ async fn background_sync_worker_for_epoch(app: Option<AppHandle>, worker_epoch: 
                 let mut root_has_errors = root_prep_errors;
                 let mut root_has_conflicts = false;
                 let mut root_has_pending_work = root_prep_pending;
-                let mut verified_index_by_path: std::collections::HashMap<String, usize> =
-                    std::collections::HashMap::new();
+                let mut root_verified_accumulator =
+                    crate::cloud_filter_packaged_policy::PackagedRootVerifiedEntryAccumulator::default(
+                    );
 
                 // Real engine activity (tray/UI events) stays separate from
                 // packaged badge-only pending notifications on pure deferred passes.
@@ -25530,6 +25615,7 @@ async fn background_sync_worker_for_epoch(app: Option<AppHandle>, worker_epoch: 
                     crate::windows_packaging::is_packaged() && (visible || root_prep_pending);
                 let mut retry_paths: Vec<std::path::PathBuf> = Vec::new();
                 let mut agg = empty_sync_result();
+                let mut agg_preserved_backups: Vec<(String, String)> = Vec::new();
                 agg.errors.extend(prep_errors);
                 // The ledger key each run's writes belong to: the config the
                 // connection opened, which a `~/...` folder placed during
@@ -25774,18 +25860,17 @@ async fn background_sync_worker_for_epoch(app: Option<AppHandle>, worker_epoch: 
                                             scope.aeroignore_snapshots.push(raw);
                                         }
                                     }
-                                    for entry in report.verified_entries {
-                                        if let Some(&idx) =
-                                            verified_index_by_path.get(&entry.relative_path)
-                                        {
-                                            scope.verified_entries[idx] = entry;
-                                        } else {
-                                            let idx = scope.verified_entries.len();
-                                            verified_index_by_path
-                                                .insert(entry.relative_path.clone(), idx);
-                                            scope.verified_entries.push(entry);
-                                        }
+                                    if root_verified_accumulator.merge_pair_entries(
+                                        &report.placed_key,
+                                        report.verified_entries,
+                                    ) {
+                                        root_has_pending_work = true;
                                     }
+                                }
+                            }
+                            for backup_entry in report.preserved_backups {
+                                if !agg_preserved_backups.contains(&backup_entry) {
+                                    agg_preserved_backups.push(backup_entry);
                                 }
                             }
                             let r = report.result;
@@ -25842,6 +25927,17 @@ async fn background_sync_worker_for_epoch(app: Option<AppHandle>, worker_epoch: 
                     .map(|(_, placed_key)| placed_key.clone())
                     .collect();
                 if let Some(scope) = pre_cycle_scope.as_mut() {
+                    if root_verified_accumulator.has_diverged_paths() {
+                        root_has_pending_work = true;
+                        let mut guard = ledger();
+                        for superseded_key in root_verified_accumulator.superseded_pair_keys() {
+                            guard.request_full_scan(
+                                &superseded_key,
+                                "another enabled pair on the same sync root changed a verified file",
+                            );
+                        }
+                    }
+                    scope.verified_entries = root_verified_accumulator.into_verified_entries();
                     if retry_paths
                         .iter()
                         .any(|path| path.starts_with(&config.local_folder))
@@ -25876,6 +25972,7 @@ async fn background_sync_worker_for_epoch(app: Option<AppHandle>, worker_epoch: 
                         app.as_ref(),
                         &config,
                         &agg,
+                        &agg_preserved_backups,
                         worker_epoch,
                         pre_cycle_scope,
                     )
@@ -29372,10 +29469,12 @@ mod background_sync_quit_guard_tests {
             "{err_reactivate}"
         );
 
-        // 2c. N2 regression: when BACKGROUND_SYNC_RUNNING is false (e.g. after a
-        //     prior timed-out stop) but a draining worker handle is still held,
-        //     `stop_background_sync_worker_state_with_epoch` MUST still await it
-        //     and refuse restore with StillDraining instead of skipping stop.
+        // 2c. N2 + R3-5 regression: exercise the REAL root-move stop adapter
+        //     (`stop_background_sync_for_packaged_root_move`) through
+        //     `execute_packaged_root_move_save` when `BACKGROUND_SYNC_RUNNING`
+        //     is false (e.g. after a prior timed-out stop) while an unfinished
+        //     draining worker handle is still held. The move MUST be refused
+        //     and `restore_old_root` MUST NOT be called.
         {
             let _serial = TEST_SERIALIZE.lock().await;
             let (_tx, rx) = tokio::sync::oneshot::channel::<()>();
@@ -29387,14 +29486,61 @@ mod background_sync_quit_guard_tests {
                 guard.drain_origin = Some(DrainOrigin::UserStop);
             }
             BACKGROUND_SYNC_RUNNING.store(false, Ordering::SeqCst);
-            let (state, _) =
-                stop_background_sync_worker_state_with_epoch(std::time::Duration::from_millis(30))
-                    .await;
-            assert_eq!(
-                state,
-                StopWorkerState::StillDraining,
-                "false running flag with unfinished worker handle must still drain/refuse"
+
+            let restores_drain = Arc::new(AtomicUsize::new(0));
+            let restores_drain_c = Arc::clone(&restores_drain);
+            let commits_drain = Arc::new(AtomicUsize::new(0));
+            let commits_drain_c = Arc::clone(&commits_drain);
+            let move_err = execute_packaged_root_move_save(
+                make_cfg("/new/root"),
+                make_cfg("/old/root"),
+                true,
+                PackagedRootMoveOps {
+                    load_strict: || Ok(make_cfg("/old/root")),
+                    stop_worker: move || async move {
+                        stop_background_sync_for_packaged_root_move(|| async {
+                            let (state, _) = stop_background_sync_worker_state_with_epoch(
+                                std::time::Duration::from_millis(30),
+                            )
+                            .await;
+                            if state == StopWorkerState::StillDraining {
+                                Err("Background sync is still stopping".to_string())
+                            } else {
+                                Ok("Stopped".to_string())
+                            }
+                        })
+                        .await
+                    },
+                    restore_old_root: move |_old: PathBuf| {
+                        let rs = Arc::clone(&restores_drain_c);
+                        async move {
+                            rs.fetch_add(1, Ordering::SeqCst);
+                            Ok(())
+                        }
+                    },
+                    commit_save: move |cfg: CloudConfig, _base: CloudConfig| {
+                        let cm = Arc::clone(&commits_drain_c);
+                        async move {
+                            cm.fetch_add(1, Ordering::SeqCst);
+                            Ok(cfg)
+                        }
+                    },
+                    recover_still_valid_root: |_cfg: CloudConfig, _restart: bool| async { Ok(()) },
+                },
+            )
+            .await
+            .expect_err("false running flag with unfinished worker handle must refuse root move");
+            assert!(
+                move_err.contains("still stopping"),
+                "unexpected error from root-move stop adapter: {move_err}"
             );
+            assert_eq!(
+                restores_drain.load(Ordering::SeqCst),
+                0,
+                "restore_old_root must NEVER run while a draining worker is still unfinished"
+            );
+            assert_eq!(commits_drain.load(Ordering::SeqCst), 0);
+
             // Clean up retained task handle so subsequent tests start clean.
             let mut guard = BACKGROUND_SYNC_HANDLE.lock().await;
             if let Some(handle) = guard.handle.take() {
@@ -29663,6 +29809,167 @@ mod background_sync_quit_guard_tests {
         assert_eq!(state, StopWorkerState::Stopped);
         assert!(stop_epoch > worker_epoch);
         assert!(sync_badge::current_packaged_stop_epoch_barrier() >= stop_epoch);
+    }
+
+    /// R3-4 regression: `invalidate_packaged_badge_state_for_stop` and
+    /// `run_serialized_packaged_badge_commit` share `PACKAGED_BADGE_COMMIT_LOCK`
+    /// so:
+    /// 1. If a commit is paused inside its write phase after admission,
+    ///    concurrent Stop invalidation MUST wait until that commit completes
+    ///    (never completing mid-write while `IN_SYNC` is still being applied).
+    /// 2. Any subsequent commit with the pre-stop epoch MUST skip without
+    ///    invoking `write_fn`, while a commit at the current epoch still runs.
+    #[tokio::test]
+    async fn stop_invalidation_serializes_with_in_flight_packaged_badge_commit() {
+        use crate::cloud_filter_packaged_policy::PackagedBadgeUpdateDecision;
+        use crate::sync_badge::PackagedBadgeSerializedCommit;
+
+        let _serial = TEST_SERIALIZE.lock().await;
+        let root = format!(
+            "c:/test/packaged-commit-serialize-{}",
+            uuid::Uuid::new_v4().simple()
+        );
+        let old_epoch = note_background_sync_stop();
+        let seq1 = sync_badge::record_packaged_badge_publication_seq(&root, Some(old_epoch));
+        assert_eq!(seq1, 1);
+
+        let (entered_write_tx, entered_write_rx) = std::sync::mpsc::channel::<()>();
+        let (release_write_tx, release_write_rx) = std::sync::mpsc::channel::<()>();
+        let root_c = root.clone();
+        let commit_thread = std::thread::spawn(move || {
+            sync_badge::run_serialized_packaged_badge_commit(
+                &root_c,
+                seq1,
+                Some(old_epoch),
+                Some(old_epoch),
+                |_| true,
+                || -> Result<&'static str, String> {
+                    let _ = entered_write_tx.send(());
+                    let _ = release_write_rx.recv();
+                    Ok("wrote")
+                },
+            )
+        });
+
+        // Wait until the commit passed gate admission and entered its write phase.
+        entered_write_rx.recv().unwrap();
+
+        let (stop_done_tx, stop_done_rx) = std::sync::mpsc::channel::<u64>();
+        let stop_thread = std::thread::spawn(move || {
+            let stop_epoch = note_background_sync_stop();
+            let _ = stop_done_tx.send(stop_epoch);
+        });
+
+        // While the admitted commit is still inside its write critical section,
+        // Stop invalidation MUST stay serialized behind PACKAGED_BADGE_COMMIT_LOCK.
+        assert!(
+            stop_done_rx
+                .recv_timeout(std::time::Duration::from_millis(60))
+                .is_err(),
+            "Stop invalidation must not complete while an admitted badge commit is mid-write"
+        );
+
+        // Release the in-flight commit; Stop invalidation now completes cleanly.
+        let _ = release_write_tx.send(());
+        assert_eq!(
+            commit_thread.join().unwrap().unwrap(),
+            PackagedBadgeSerializedCommit::Committed("wrote")
+        );
+        let stop_epoch = stop_done_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("Stop invalidation must complete once the in-flight commit finishes");
+        stop_thread.join().unwrap();
+        assert!(stop_epoch > old_epoch);
+
+        // After Stop invalidation completed, an older-epoch commit MUST NOT run
+        // `write_fn` and must return Skipped(StaleEpoch).
+        let stale_write_called = Arc::new(AtomicBool::new(false));
+        let stale_flag = Arc::clone(&stale_write_called);
+        let stale_res = sync_badge::run_serialized_packaged_badge_commit(
+            &root,
+            seq1,
+            Some(old_epoch),
+            Some(old_epoch),
+            |_| true,
+            || -> Result<(), String> {
+                stale_flag.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            stale_res,
+            PackagedBadgeSerializedCommit::Skipped(PackagedBadgeUpdateDecision::StaleEpoch)
+        );
+        assert!(
+            !stale_write_called.load(Ordering::SeqCst),
+            "stale pre-stop commit must never execute IN_SYNC write after invalidation"
+        );
+
+        // Ordinary current-epoch commits still succeed normally.
+        let new_seq = sync_badge::record_packaged_badge_publication_seq(&root, Some(stop_epoch));
+        assert_eq!(new_seq, 1);
+        let fresh_res = sync_badge::run_serialized_packaged_badge_commit(
+            &root,
+            new_seq,
+            Some(stop_epoch),
+            Some(stop_epoch),
+            |_| true,
+            || -> Result<&'static str, String> { Ok("fresh-wrote") },
+        )
+        .unwrap();
+        assert_eq!(
+            fresh_res,
+            PackagedBadgeSerializedCommit::Committed("fresh-wrote")
+        );
+    }
+
+    /// R3-7 notification propagation regression: `build_cloud_sync_status_payload`
+    /// and `build_cloud_sync_complete_payload` surface exact `(originalPath, backupPath)`
+    /// mappings to the visible frontend status and completion notifications.
+    #[test]
+    fn preserved_backup_recovery_propagates_to_visible_sync_notifications() {
+        let mut res = empty_sync_result();
+        res.downloaded = 2;
+        let backups = vec![
+            (
+                "a_first.txt".to_string(),
+                "/cloud/.aeroftp_bak_first.aerotmp".to_string(),
+            ),
+            (
+                "z_second.txt".to_string(),
+                "/cloud/.aeroftp_bak_second.aerotmp".to_string(),
+            ),
+        ];
+
+        let status = build_cloud_sync_status_payload(&res, &backups);
+        let msg = status["message"].as_str().unwrap();
+        assert!(msg.contains("a_first.txt -> /cloud/.aeroftp_bak_first.aerotmp"));
+        assert!(msg.contains("z_second.txt -> /cloud/.aeroftp_bak_second.aerotmp"));
+        let status_list = status["preservedBackups"].as_array().unwrap();
+        assert_eq!(status_list.len(), 2);
+        assert_eq!(status_list[0]["originalPath"], "a_first.txt");
+        assert_eq!(
+            status_list[0]["backupPath"],
+            "/cloud/.aeroftp_bak_first.aerotmp"
+        );
+        assert_eq!(status_list[1]["originalPath"], "z_second.txt");
+        assert_eq!(
+            status_list[1]["backupPath"],
+            "/cloud/.aeroftp_bak_second.aerotmp"
+        );
+
+        let complete = build_cloud_sync_complete_payload(&res, &backups);
+        let complete_list = complete["preserved_backups"].as_array().unwrap();
+        assert_eq!(complete_list.len(), 2);
+        assert_eq!(complete_list[0]["originalPath"], "a_first.txt");
+        assert_eq!(complete_list[1]["originalPath"], "z_second.txt");
+
+        // Ordinary cycles with no recovered backups keep clean payloads.
+        let clean_status = build_cloud_sync_status_payload(&res, &[]);
+        assert!(clean_status.get("preservedBackups").is_none());
+        let clean_complete = build_cloud_sync_complete_payload(&res, &[]);
+        assert!(clean_complete.get("preserved_backups").is_none());
     }
 
     /// P1 finding 4 + P2 finding 5 regressions:

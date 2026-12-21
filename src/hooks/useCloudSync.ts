@@ -324,11 +324,15 @@ export function useCloudSync(options: UseCloudSyncOptions) {
       downloaded: number;
       errors: string[];
       file_details?: { path: string; direction: string; size: number }[];
+      preserved_backups?: { originalPath: string; backupPath: string }[];
     }>('cloud_sync_complete', (event) => {
       const { activityLog: al, t: tr } = callbacksRef.current;
       const result = event.payload;
       const hasErrors = result.errors.length > 0;
       const syncedFiles = Array.isArray(result.file_details) ? result.file_details : [];
+      const preservedBackups = Array.isArray(result.preserved_backups)
+        ? result.preserved_backups
+        : [];
       const details = undefined;
       const msg = hasErrors
         ? tr('cloud.syncError', { count: result.errors.length.toString() })
@@ -343,6 +347,14 @@ export function useCloudSync(options: UseCloudSyncOptions) {
         cloudSyncLogId = null;
       } else {
         al.log('INFO', msg, hasErrors ? 'error' : 'success', details);
+      }
+
+      for (const backup of preservedBackups) {
+        al.log(
+          'INFO',
+          `AeroCloud recovery: previous copy of ${backup.originalPath} preserved at ${backup.backupPath}`,
+          'success'
+        );
       }
 
       // Also emit per-file records for clearer activity browsing/copying

@@ -4163,6 +4163,8 @@ fn intent_connection_in(path: &Path) -> Result<rusqlite::Connection, String> {
         seq INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS intent_exact(token TEXT NOT NULL, pair TEXT NOT NULL,
         exact_path TEXT NOT NULL, PRIMARY KEY(token, exact_path));
+        CREATE TABLE IF NOT EXISTS intent_backup(token TEXT NOT NULL, pair TEXT NOT NULL,
+        backup_path TEXT NOT NULL, PRIMARY KEY(token, pair));
         CREATE TABLE IF NOT EXISTS intent_retired(pair TEXT NOT NULL, path TEXT NOT NULL,
         seq INTEGER NOT NULL, PRIMARY KEY(pair,path));",
     )
@@ -4505,8 +4507,72 @@ pub fn retire_sync_intent_tokens(
             rusqlite::params![pair, token],
         )
         .map_err(|e| e.to_string())?;
+        tx.execute(
+            "DELETE FROM intent_backup WHERE pair=?1 AND token=?2",
+            rusqlite::params![pair, token],
+        )
+        .map_err(|e| e.to_string())?;
     }
     tx.commit().map_err(|e| e.to_string())
+}
+
+/// Associate an exact sibling backup path with active recovery fence `tokens`
+/// BEFORE the first transactional download rename (`dest -> backup`), so
+/// recovery after an interrupted replace maps each recovered file exclusively
+/// to its own preserved backup without ambiguous directory scans.
+pub fn record_sync_intent_backup(
+    local: &str,
+    remote: &str,
+    tokens: &[String],
+    backup_path: &str,
+) -> Result<(), String> {
+    if tokens.is_empty() || backup_path.is_empty() {
+        return Ok(());
+    }
+    let mut conn = intent_connection()?;
+    let pair = index_filename(local, remote);
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())?;
+    for token in tokens {
+        tx.execute(
+            "INSERT INTO intent_backup(token,pair,backup_path) VALUES(?1,?2,?3)
+            ON CONFLICT(token,pair) DO UPDATE SET backup_path=excluded.backup_path",
+            rusqlite::params![token, pair, backup_path],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    tx.commit().map_err(|e| e.to_string())
+}
+
+/// Return the deduplicated exact backup path(s) previously bound to `tokens`
+/// via [`record_sync_intent_backup`].
+pub fn lookup_sync_intent_backups(
+    local: &str,
+    remote: &str,
+    tokens: &[String],
+) -> Result<Vec<String>, String> {
+    if tokens.is_empty() {
+        return Ok(Vec::new());
+    }
+    let conn = intent_connection()?;
+    let pair = index_filename(local, remote);
+    let mut stmt = conn
+        .prepare("SELECT backup_path FROM intent_backup WHERE pair=?1 AND token=?2")
+        .map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    for token in tokens {
+        let rows = stmt
+            .query_map(rusqlite::params![pair, token], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        for row in rows {
+            let path = row.map_err(|e| e.to_string())?;
+            if !out.contains(&path) {
+                out.push(path);
+            }
+        }
+    }
+    Ok(out)
 }
 
 fn pending_intents_in(
@@ -4780,6 +4846,11 @@ fn save_index_with_trust_and_fence_in(
                     rusqlite::params![pair, token],
                 )
                 .map_err(|e| e.to_string())?;
+                tx.execute(
+                    "DELETE FROM intent_backup WHERE pair=?1 AND token=?2",
+                    rusqlite::params![pair, token],
+                )
+                .map_err(|e| e.to_string())?;
             }
         }
         // A completed token keeps its begin tick while its intent row still
@@ -4795,6 +4866,12 @@ fn save_index_with_trust_and_fence_in(
         .map_err(|e| e.to_string())?;
         tx.execute(
             "DELETE FROM intent_exact WHERE pair=?1
+             AND token NOT IN (SELECT token FROM intents WHERE pair=?1)",
+            rusqlite::params![pair],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.execute(
+            "DELETE FROM intent_backup WHERE pair=?1
              AND token NOT IN (SELECT token FROM intents WHERE pair=?1)",
             rusqlite::params![pair],
         )

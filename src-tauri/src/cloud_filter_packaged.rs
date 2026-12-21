@@ -11,6 +11,7 @@
 
 #![cfg(windows)]
 
+use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
@@ -76,14 +77,15 @@ use crate::cloud_filter_packaged_policy::{
     pin_reset_hr_is_benign, placeholder_identity_bytes, provider_status_for_badge_state,
     provider_status_indicates_crash, revert_hr_disposition, root_icon_resource,
     run_transactional_replace, should_disconnect_connection_for_stale_epoch,
-    should_disconnect_connection_for_stop, should_revert_entry_on_restore, should_skip_tree_entry,
-    startup_recovery_action_with_config_health, ConvertDisposition, PackagedBadgeUpdateDecision,
-    PackagedExclusionRuleSet, PackagedRootExclusionResolution, PackagedRootOwnership,
-    PackagedSyncScopeSnapshot, PackagedTreeSyncDisposition, PackagedUnregisterCandidateDecision,
-    RevertDisposition, RootBadgeOutcome, StartupRecoveryAction, TransactionalReplaceError,
-    TransactionalReplaceOps, VerifiedLocalEntry, VerifiedLocalProof, MAX_DESKTOP_INI_INSPECT_BYTES,
-    PACKAGED_DISPLAY_NAME, PACKAGED_PROVIDER_VERSION, PACKAGED_SYNC_ROOT_CONTEXT,
-    PROVIDER_STATUS_DISCONNECTED, PROVIDER_STATUS_IDLE, PROVIDER_STATUS_TERMINATED,
+    should_disconnect_connection_for_stop, should_revert_entry_on_restore,
+    should_skip_tree_entry_for_restore, should_skip_tree_entry_for_sync,
+    startup_recovery_action_with_config_health, ConvertDisposition, PackagedExclusionRuleSet,
+    PackagedRootExclusionResolution, PackagedRootOwnership, PackagedSyncScopeSnapshot,
+    PackagedTreeSyncDisposition, PackagedUnregisterCandidateDecision, RevertDisposition,
+    RootBadgeOutcome, StartupRecoveryAction, TransactionalReplaceError, TransactionalReplaceOps,
+    VerifiedLocalEntry, VerifiedLocalProof, MAX_DESKTOP_INI_INSPECT_BYTES, PACKAGED_DISPLAY_NAME,
+    PACKAGED_PROVIDER_VERSION, PACKAGED_SYNC_ROOT_CONTEXT, PROVIDER_STATUS_DISCONNECTED,
+    PROVIDER_STATUS_IDLE, PROVIDER_STATUS_TERMINATED,
 };
 use crate::cloud_filter_policy::{
     classify_root, parse_sync_root_identity, path_is_the_root_itself, DirIdentity, RootOwnership,
@@ -488,18 +490,69 @@ fn read_handle_proof(handle: HANDLE) -> Option<(VerifiedLocalProof, bool, bool)>
             volume_serial: Some(info.dwVolumeSerialNumber),
             file_index: Some(file_index),
             usn,
+            content_sha256: None,
         },
         is_dir,
         is_placeholder,
     ))
 }
 
+/// Hash the full byte stream of an open `FILE_READ_DATA` handle with SHA-256,
+/// rewinding to offset 0 first so repeated calls on the same handle are exact.
+fn hash_handle_sha256(handle: HANDLE) -> Result<[u8; 32], String> {
+    // SAFETY: handle is open with FILE_READ_DATA; seeking to 0 before reading
+    // ensures deterministic hashing even if the handle was previously read.
+    unsafe {
+        SetFilePointerEx(handle, 0, None, FILE_BEGIN)
+            .map_err(|e| format!("SetFilePointerEx failed while hashing file handle: {e}"))?;
+    }
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let mut bytes_read = 0u32;
+        // SAFETY: handle has FILE_READ_DATA, buf is valid writable memory, and
+        // bytes_read is a valid out-parameter.
+        unsafe {
+            ReadFile(handle, Some(&mut buf), Some(&mut bytes_read), None)
+                .map_err(|e| format!("ReadFile failed while hashing file handle: {e}"))?;
+        }
+        if bytes_read == 0 {
+            break;
+        }
+        hasher.update(&buf[..bytes_read as usize]);
+    }
+    Ok(hasher.finalize().into())
+}
+
 /// Capture local file/directory identity and NTFS USN through a no-follow
-/// handle for sync verification proofs (Contract A).
+/// handle for sync verification proofs (Contract A). On volumes without an
+/// authoritative NTFS USN (e.g. exFAT, FAT32, SMB shares), also captures a
+/// SHA-256 content digest under a no-follow read handle so non-destructive
+/// download replacement can verify original contents rather than relying only
+/// on size and mtime.
 pub(crate) fn capture_local_proof(path: &Path) -> Option<VerifiedLocalProof> {
     let handle =
         open_existing_handle(path, FILE_READ_ATTRIBUTES.0, FILE_FLAG_OPEN_REPARSE_POINT).ok()?;
-    let (proof, _, _) = read_handle_proof(handle.0)?;
+    let (mut proof, is_dir, _) = read_handle_proof(handle.0)?;
+    if !is_dir && !proof.has_authoritative_windows_proof() {
+        let read_handle = open_existing_handle(
+            path,
+            FILE_READ_DATA.0 | FILE_READ_ATTRIBUTES.0 | SYNCHRONIZE.0,
+            FILE_FLAG_OPEN_REPARSE_POINT,
+        )
+        .ok()?;
+        let (before, before_dir, _) = read_handle_proof(read_handle.0)?;
+        if before_dir || !before.matches_identity_and_version(&proof) {
+            return None;
+        }
+        let digest = hash_handle_sha256(read_handle.0).ok()?;
+        let (after, _, _) = read_handle_proof(read_handle.0)?;
+        if !after.matches_identity_and_version(&before) {
+            return None;
+        }
+        proof = after;
+        proof.content_sha256 = Some(digest);
+    }
     Some(proof)
 }
 
@@ -682,10 +735,11 @@ fn discard_backup_handle(handle: SafeHandle, backup_path: &Path) {
 }
 
 /// Open `staging_path` with a write/delete-exclusive (`FILE_SHARE_READ` only)
-/// no-follow handle, optionally stamp `remote_mtime` on that same handle, and
-/// return `(handle, staged_proof)`. Keeping this handle open through
-/// `FileRenameInfo` promotion and post-promotion proof read prevents any
-/// concurrent metadata-preserving write before the installed USN is captured.
+/// no-follow handle, optionally stamp `remote_mtime` on that same handle,
+/// hash its exact bytes with SHA-256, and return `(handle, staged_proof)`.
+/// Keeping this handle open through `FileRenameInfo` promotion prevents any
+/// concurrent write or swap during promotion, and does NOT require an NTFS USN
+/// so downloads on exFAT / FAT32 / network shares continue to succeed safely.
 fn open_and_prepare_staging_exclusive(
     staging_path: &Path,
     remote_mtime: Option<chrono::DateTime<chrono::Utc>>,
@@ -696,7 +750,11 @@ fn open_and_prepare_staging_exclusive(
     let raw = unsafe {
         CreateFileW(
             &h_src,
-            FILE_READ_ATTRIBUTES.0 | FILE_WRITE_ATTRIBUTES.0 | DELETE.0 | SYNCHRONIZE.0,
+            FILE_READ_DATA.0
+                | FILE_READ_ATTRIBUTES.0
+                | FILE_WRITE_ATTRIBUTES.0
+                | DELETE.0
+                | SYNCHRONIZE.0,
             FILE_SHARE_READ,
             None,
             OPEN_EXISTING,
@@ -731,43 +789,96 @@ fn open_and_prepare_staging_exclusive(
             };
         }
     }
-    let Some((staged_proof, is_dir, _)) = read_handle_proof(handle.0) else {
+    let Some((mut staged_proof, is_dir, _)) = read_handle_proof(handle.0) else {
         return Err("Failed to capture staged download proof on exclusive handle".to_string());
     };
-    if is_dir || !staged_proof.has_authoritative_windows_proof() {
+    if is_dir {
         return Err(
-            "Staged download lacks authoritative NTFS USN proof; original destination preserved"
-                .to_string(),
+            "Staged download resolved to a directory; original destination preserved".to_string(),
         );
     }
+    let digest = hash_handle_sha256(handle.0)?;
+    staged_proof.content_sha256 = Some(digest);
     Ok((handle, staged_proof))
 }
 
+/// Verify the promoted staging handle, close it so NTFS flushes any
+/// `USN_REASON_CLOSE` record from `FileBasicInfo` / `FileRenameInfo`, then
+/// immediately reopen `dest_path` under a read-shared (`FILE_SHARE_READ` only,
+/// no-follow) handle to capture the final post-close USN AND re-verify the
+/// full SHA-256 content hash against `staged_proof`.
+///
+/// Closing the read-only verification handle does not emit `USN_REASON_CLOSE`,
+/// so the returned USN matches what `CfSetInSyncState` will later observe.
 fn verify_promoted_staging_handle(
     staging_handle: SafeHandle,
+    dest_path: &Path,
     staged_proof: &VerifiedLocalProof,
 ) -> Result<VerifiedLocalProof, String> {
-    let Some((installed, is_dir, _)) = read_handle_proof(staging_handle.0) else {
+    let Some((pre_close, is_dir, _)) = read_handle_proof(staging_handle.0) else {
         return Err("Failed to verify installed download proof on protected handle".to_string());
     };
+    if is_dir || !pre_close.matches_identity_and_version(staged_proof) {
+        return Err(
+            "Download destination diverged before handle close; certification withheld".to_string(),
+        );
+    }
+    // Release the promotion handle so NTFS commits its final USN_REASON_CLOSE
+    // record before we capture the authoritative post-close proof.
     drop(staging_handle);
-    // Promotion via FileRenameInfo legitimately advances the file's NTFS USN,
-    // while the exclusive FILE_SHARE_READ handle prevented any external writer
-    // from mutating bytes between preparation and this read.
-    if is_dir
-        || !installed.matches_identity_and_version(staged_proof)
-        || !installed.has_authoritative_windows_proof()
+
+    let h_dest = path_hstring(dest_path)?;
+    // SAFETY: h_dest is alive; FILE_SHARE_READ blocks concurrent writers and
+    // renames while we capture the final post-close USN and re-verify SHA-256.
+    // Opening with read-only access avoids emitting another USN_REASON_CLOSE.
+    let post_raw = unsafe {
+        CreateFileW(
+            &h_dest,
+            FILE_READ_DATA.0 | FILE_READ_ATTRIBUTES.0 | SYNCHRONIZE.0,
+            FILE_SHARE_READ,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT,
+            None,
+        )
+    }
+    .map_err(|e| {
+        format!(
+            "Failed to reopen installed download {} for post-close verification: {e}",
+            dest_path.display()
+        )
+    })?;
+    let post_handle = SafeHandle(post_raw);
+    let Some((mut post_close, post_is_dir, _)) = read_handle_proof(post_handle.0) else {
+        return Err("Failed to capture post-close installed download proof".to_string());
+    };
+    let post_digest = hash_handle_sha256(post_handle.0)?;
+    post_close.content_sha256 = Some(post_digest);
+    drop(post_handle);
+
+    if post_is_dir
+        || !post_close.matches_identity_and_version(&pre_close)
+        || !staged_proof.matches_post_close_install(&post_close)
     {
         return Err(
             "Download destination diverged after install; certification withheld".to_string(),
         );
     }
-    Ok(installed)
+    if let (Some(pre_usn), Some(post_usn)) = (pre_close.usn, post_close.usn) {
+        if post_usn < pre_usn {
+            return Err(
+                "Download destination USN regressed after handle close; certification withheld"
+                    .to_string(),
+            );
+        }
+    }
+    Ok(post_close)
 }
 
 struct WindowsTransactionalReplace<'a> {
     staging_path: &'a Path,
     dest_path: &'a Path,
+    backup_path: PathBuf,
     remote_mtime: Option<chrono::DateTime<chrono::Utc>>,
     staging_handle: Option<SafeHandle>,
 }
@@ -791,21 +902,25 @@ impl TransactionalReplaceOps for WindowsTransactionalReplace<'_> {
         &mut self,
         expected: &VerifiedLocalProof,
     ) -> Result<Self::BackupToken, String> {
-        if !expected.has_authoritative_windows_proof() {
+        if !expected.has_authoritative_windows_proof() && expected.content_sha256.is_none() {
             return Err(
-                "Original destination proof lacks authoritative NTFS USN; destination preserved"
+                "Original destination proof lacks both NTFS USN and content hash; destination preserved"
                     .to_string(),
             );
         }
         let h_dst = path_hstring(self.dest_path)?;
         // SAFETY: FILE_SHARE_READ ONLY (no FILE_WRITE_DATA, no FILE_SHARE_WRITE,
         // no FILE_SHARE_DELETE) prevents concurrent writes, renames, or deletes
-        // while we verify identity/USN and move this exact handle to a recoverable
-        // sibling backup. The original file is never written to in place.
+        // while we verify identity/USN (or SHA-256 content hash when no USN
+        // exists) and move this exact handle to the pre-recorded backup path.
         let raw = unsafe {
             CreateFileW(
                 &h_dst,
-                FILE_READ_ATTRIBUTES.0 | FILE_WRITE_ATTRIBUTES.0 | DELETE.0 | SYNCHRONIZE.0,
+                FILE_READ_DATA.0
+                    | FILE_READ_ATTRIBUTES.0
+                    | FILE_WRITE_ATTRIBUTES.0
+                    | DELETE.0
+                    | SYNCHRONIZE.0,
                 FILE_SHARE_READ,
                 None,
                 OPEN_EXISTING,
@@ -820,23 +935,22 @@ impl TransactionalReplaceOps for WindowsTransactionalReplace<'_> {
             )
         })?;
         let handle = SafeHandle(raw);
-        let Some((current, is_dir, _)) = read_handle_proof(handle.0) else {
+        let Some((mut current, is_dir, _)) = read_handle_proof(handle.0) else {
             return Err(
                 "Download destination could not be verified on handle; local file preserved"
                     .to_string(),
             );
         };
-        if is_dir
-            || !expected.matches_identity_and_version(&current)
-            || expected.usn.is_none()
-            || current.usn != expected.usn
-        {
+        if !is_dir && !expected.has_authoritative_windows_proof() {
+            current.content_sha256 = Some(hash_handle_sha256(handle.0)?);
+        }
+        if is_dir || !expected.matches_for_download_replace(&current) {
             return Err(
                 "Download destination changed concurrently during download; local edit preserved"
                     .to_string(),
             );
         }
-        let backup_path = unique_sibling_backup_path(self.dest_path);
+        let backup_path = self.backup_path.clone();
         rename_handle_no_replace(handle.0, &backup_path).map_err(|e| {
             format!(
                 "Cannot move verified destination to recoverable backup; original untouched: {e}"
@@ -872,15 +986,12 @@ impl TransactionalReplaceOps for WindowsTransactionalReplace<'_> {
         let Some(handle) = self.staging_handle.take() else {
             return Err("Staged download handle missing after promotion".to_string());
         };
-        verify_promoted_staging_handle(handle, staged_proof)
+        verify_promoted_staging_handle(handle, self.dest_path, staged_proof)
     }
 
     fn destination_still_matches(&mut self, expected: &VerifiedLocalProof) -> bool {
-        capture_local_proof(self.dest_path).is_some_and(|current| {
-            expected.matches_identity_and_version(&current)
-                && expected.usn.is_some()
-                && current.usn == expected.usn
-        })
+        capture_local_proof(self.dest_path)
+            .is_some_and(|current| expected.matches_for_download_replace(&current))
     }
 
     fn verify_restored_backup(
@@ -891,26 +1002,28 @@ impl TransactionalReplaceOps for WindowsTransactionalReplace<'_> {
         // `backup.handle` kept FILE_SHARE_READ (exclusive against all external
         // writers/deletes) across both our backup rename and rollback rename.
         // NTFS renames advance USN, so verify identity + size + mtime +
-        // authoritative post-rename USN on the protected handle AND confirm
-        // `dest_path` resolves to that exact handle identity and USN.
-        let Some((restored, is_dir, _)) = read_handle_proof(backup.handle.0) else {
+        // post-rename USN (or exact SHA-256 content hash when no USN exists) on
+        // the protected handle AND confirm `dest_path` resolves to that exact
+        // handle identity.
+        let Some((mut restored, is_dir, _)) = read_handle_proof(backup.handle.0) else {
             return false;
         };
-        if is_dir
-            || !expected.matches_identity_and_version(&restored)
-            || !restored.has_authoritative_windows_proof()
-        {
+        if is_dir {
             return false;
         }
-        if let (Some(pre_usn), Some(post_usn)) = (expected.usn, restored.usn) {
-            if post_usn < pre_usn {
+        if !expected.has_authoritative_windows_proof() {
+            let Ok(digest) = hash_handle_sha256(backup.handle.0) else {
                 return false;
-            }
+            };
+            restored.content_sha256 = Some(digest);
+        }
+        if !expected.matches_for_rollback_restore(&restored) {
+            return false;
         }
         capture_local_proof(self.dest_path).is_some_and(|dest_proof| {
             dest_proof.volume_serial == restored.volume_serial
                 && dest_proof.file_index == restored.file_index
-                && dest_proof.usn == restored.usn
+                && (!expected.has_authoritative_windows_proof() || dest_proof.usn == restored.usn)
         })
     }
 
@@ -951,6 +1064,7 @@ pub(crate) fn install_staged_download_preserving_concurrent_changes(
     dest_path: &Path,
     expected_pre: Option<&VerifiedLocalProof>,
     remote_mtime: Option<chrono::DateTime<chrono::Utc>>,
+    backup_path: Option<&Path>,
 ) -> Result<VerifiedLocalProof, TransactionalReplaceError> {
     let cleanup = |p: &Path| {
         let _ = std::fs::remove_file(p);
@@ -976,12 +1090,16 @@ pub(crate) fn install_staged_download_preserving_concurrent_changes(
                 }
                 return Err(unrecovered(format!("Download install failed: {e}")));
             }
-            verify_promoted_staging_handle(staging_handle, &staged_proof).map_err(unrecovered)
+            verify_promoted_staging_handle(staging_handle, dest_path, &staged_proof)
+                .map_err(unrecovered)
         }
         Some(expected) => {
             let mut ops = WindowsTransactionalReplace {
                 staging_path,
                 dest_path,
+                backup_path: backup_path
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| unique_sibling_backup_path(dest_path)),
                 remote_mtime,
                 staging_handle: None,
             };
@@ -1388,9 +1506,19 @@ fn reparse_tag(path: &Path) -> Result<u32, String> {
     Ok(info.ReparseTag)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TreeWalkMode {
+    Sync,
+    Restore,
+}
+
 /// Classifies one entry without following it. Cloud placeholders are accepted
 /// only when their containing root file id is the root being processed.
-fn classify_tree_entry(path: &Path, root_file_id: i64) -> Result<Option<TreeEntry>, String> {
+fn classify_tree_entry(
+    path: &Path,
+    root_file_id: i64,
+    mode: TreeWalkMode,
+) -> Result<Option<TreeEntry>, String> {
     let metadata = std::fs::symlink_metadata(path)
         .map_err(|e| format!("symlink_metadata failed for {path:?}: {e}"))?;
     let file_name = path
@@ -1417,7 +1545,13 @@ fn classify_tree_entry(path: &Path, root_file_id: i64) -> Result<Option<TreeEntr
         }
     }
 
-    if should_skip_tree_entry(&file_name, is_symlink_or_foreign) {
+    let skip = match mode {
+        TreeWalkMode::Sync => should_skip_tree_entry_for_sync(&file_name, is_symlink_or_foreign),
+        TreeWalkMode::Restore => {
+            should_skip_tree_entry_for_restore(&file_name, is_symlink_or_foreign)
+        }
+    };
+    if skip {
         return Ok(None);
     }
 
@@ -1438,6 +1572,7 @@ fn collect_tree_entries(
     sync_root: &Path,
     root_file_id: i64,
     filter: Option<&CombinedSyncTreeFilter>,
+    mode: TreeWalkMode,
 ) -> Result<Vec<TreeEntry>, String> {
     let mut entries = Vec::new();
     let mut pending = vec![walk_base.to_path_buf()];
@@ -1447,7 +1582,7 @@ fn collect_tree_entries(
         for item in read_dir {
             let item = item.map_err(|e| format!("read_dir entry failed for {directory:?}: {e}"))?;
             let path = item.path();
-            if let Some(entry) = classify_tree_entry(&path, root_file_id)? {
+            if let Some(entry) = classify_tree_entry(&path, root_file_id, mode)? {
                 let disposition = match filter {
                     Some(f) => f.disposition(sync_root, &entry.path, entry.is_dir),
                     None => PackagedTreeSyncDisposition::Include,
@@ -2536,7 +2671,8 @@ fn restore_and_unregister_packaged_root_inner(
     // Unfiltered on purpose: even previously converted placeholders in folders
     // later added to excluded_folders must revert cleanly on Disable.
     let root_identity = path_dir_identity(path)?;
-    let revert_entries = collect_tree_entries(path, path, root_identity.1, None)?;
+    let revert_entries =
+        collect_tree_entries(path, path, root_identity.1, None, TreeWalkMode::Restore)?;
 
     // Abort BEFORE Unregister if clearing recursive pin state, reverting any
     // child placeholder, removing our desktop.ini, or clearing +R fails:
@@ -2752,7 +2888,13 @@ pub fn register_and_connect_root_for_epoch(
     // Convert only unconverted items inside the sync scope WITHOUT marking
     // them in sync. Excluded folders/patterns are never converted or marked.
     let filter = CombinedSyncTreeFilter::load(path, None)?;
-    let mut entries = collect_tree_entries(path, path, root_identity.1, Some(&filter))?;
+    let mut entries = collect_tree_entries(
+        path,
+        path,
+        root_identity.1,
+        Some(&filter),
+        TreeWalkMode::Sync,
+    )?;
     let newly_converted = match convert_unconverted_for_registration(path, &mut entries) {
         Ok(count) => count,
         Err(e) => {
@@ -2807,7 +2949,7 @@ fn ancestors_within_sync_root_are_safe(
             break;
         }
         current.push(segment);
-        match classify_tree_entry(&current, root_file_id)? {
+        match classify_tree_entry(&current, root_file_id, TreeWalkMode::Sync)? {
             Some(entry) if entry.is_dir => {}
             _ => return Ok(false),
         }
@@ -2873,222 +3015,172 @@ pub fn update_packaged_directory_state_for_publication(
     } else {
         publication.canonical_root.clone()
     };
-    if !matches!(
-        crate::sync_badge::check_packaged_badge_gate(
-            &canonical_root,
-            publication.seq,
-            publication.epoch,
-            tracked.epoch,
-        ),
-        PackagedBadgeUpdateDecision::Apply
-    ) {
-        return Ok(PackagedBadgeCommitOutcome::SkippedStale);
-    }
-
-    if publication.scope.as_ref().map(|scope| scope.root_outcome)
-        == Some(RootBadgeOutcome::Unchanged)
-    {
-        crate::sync_badge::mark_packaged_badge_applied(
-            &canonical_root,
-            publication.seq,
-            publication.epoch,
-        );
-        return Ok(PackagedBadgeCommitOutcome::Applied);
-    }
-
-    let connection = ensure_connection_healthy(tracked)?;
-    let root = connection.root_path.clone();
-    let root_identity = match connection.root_identity {
-        Some(identity) => identity,
-        None => path_dir_identity(&root)?,
-    };
-
-    if let Some(scope) = publication.scope.as_ref() {
-        match scope.root_outcome {
-            RootBadgeOutcome::Synced => {
-                let filter = match CombinedSyncTreeFilter::load(&root, Some(scope)) {
-                    Ok(filter) => filter,
-                    Err(e) => {
-                        let _ = update_provider_status(
-                            connection.connection_key,
-                            provider_status_for_badge_state(SyncBadgeState::Error),
-                        );
-                        notify_explorer(&root);
-                        return Err(e);
-                    }
-                };
-                if filter.fail_closed {
-                    set_in_sync_state(&root, CF_IN_SYNC_STATE_NOT_IN_SYNC)?;
-                    update_provider_status(
-                        connection.connection_key,
-                        provider_status_for_badge_state(SyncBadgeState::New),
-                    )?;
-                    notify_explorer(&root);
-                    crate::sync_badge::mark_packaged_badge_applied(
-                        &canonical_root,
-                        publication.seq,
-                        publication.epoch,
-                    );
-                    return Ok(PackagedBadgeCommitOutcome::NeedsReconciliation);
-                }
-
-                // Certify ONLY entries carrying valid version/USN proofs;
-                // NEVER re-walk the filesystem to discover new files.
-                let (_certified, had_divergence) = apply_verified_entries(
-                    &root,
-                    root_identity.1,
-                    &scope.verified_entries,
-                    &filter,
-                );
-                if had_divergence {
-                    set_in_sync_state(&root, CF_IN_SYNC_STATE_NOT_IN_SYNC)?;
-                    update_provider_status(
-                        connection.connection_key,
-                        provider_status_for_badge_state(SyncBadgeState::New),
-                    )?;
-                    notify_explorer(&root);
-                    crate::sync_badge::mark_packaged_badge_applied(
-                        &canonical_root,
-                        publication.seq,
-                        publication.epoch,
-                    );
-                    return Ok(PackagedBadgeCommitOutcome::NeedsReconciliation);
-                }
-
-                // Decide root green ONLY AFTER all verified candidates committed.
-                set_pin_state(&root, CF_PIN_STATE_PINNED, CF_SET_PIN_FLAG_NONE)?;
-                set_in_sync_state(&root, CF_IN_SYNC_STATE_IN_SYNC)?;
-                update_provider_status(
-                    connection.connection_key,
-                    provider_status_for_badge_state(SyncBadgeState::Synced),
-                )?;
-                notify_explorer_item_and_parents(dir, &root);
-                if root != dir {
-                    notify_explorer(&root);
-                }
-                crate::sync_badge::mark_packaged_badge_applied(
-                    &canonical_root,
-                    publication.seq,
-                    publication.epoch,
-                );
+    match crate::sync_badge::run_serialized_packaged_badge_commit(
+        &canonical_root,
+        publication.seq,
+        publication.epoch,
+        tracked.epoch,
+        |_| true,
+        || {
+            if publication.scope.as_ref().map(|scope| scope.root_outcome)
+                == Some(RootBadgeOutcome::Unchanged)
+            {
                 return Ok(PackagedBadgeCommitOutcome::Applied);
             }
-            RootBadgeOutcome::Pending => {
-                if !scope.verified_entries.is_empty() {
-                    let filter = CombinedSyncTreeFilter::load(&root, Some(scope))?;
-                    if !filter.fail_closed {
-                        let _ = apply_verified_entries(
+
+            let connection = ensure_connection_healthy(tracked)?;
+            let root = connection.root_path.clone();
+            let root_identity = match connection.root_identity {
+                Some(identity) => identity,
+                None => path_dir_identity(&root)?,
+            };
+
+            if let Some(scope) = publication.scope.as_ref() {
+                return match scope.root_outcome {
+                    RootBadgeOutcome::Synced => {
+                        let filter = match CombinedSyncTreeFilter::load(&root, Some(scope)) {
+                            Ok(filter) => filter,
+                            Err(e) => {
+                                let _ = update_provider_status(
+                                    connection.connection_key,
+                                    provider_status_for_badge_state(SyncBadgeState::Error),
+                                );
+                                notify_explorer(&root);
+                                return Err(e);
+                            }
+                        };
+                        if filter.fail_closed {
+                            set_in_sync_state(&root, CF_IN_SYNC_STATE_NOT_IN_SYNC)?;
+                            update_provider_status(
+                                connection.connection_key,
+                                provider_status_for_badge_state(SyncBadgeState::New),
+                            )?;
+                            notify_explorer(&root);
+                            return Ok(PackagedBadgeCommitOutcome::NeedsReconciliation);
+                        }
+
+                        // Certify ONLY entries carrying valid version/USN proofs;
+                        // NEVER re-walk the filesystem to discover new files.
+                        let (_certified, had_divergence) = apply_verified_entries(
                             &root,
                             root_identity.1,
                             &scope.verified_entries,
                             &filter,
                         );
-                    }
-                }
-                set_in_sync_state(&root, CF_IN_SYNC_STATE_NOT_IN_SYNC)?;
-                update_provider_status(
-                    connection.connection_key,
-                    provider_status_for_badge_state(SyncBadgeState::New),
-                )?;
-                notify_explorer(&root);
-                crate::sync_badge::mark_packaged_badge_applied(
-                    &canonical_root,
-                    publication.seq,
-                    publication.epoch,
-                );
-                return Ok(PackagedBadgeCommitOutcome::Applied);
-            }
-            RootBadgeOutcome::Conflict | RootBadgeOutcome::Error => {
-                let effective = if scope.root_outcome == RootBadgeOutcome::Conflict {
-                    SyncBadgeState::Conflict
-                } else {
-                    SyncBadgeState::Error
-                };
-                set_in_sync_state(&root, CF_IN_SYNC_STATE_NOT_IN_SYNC)?;
-                update_provider_status(
-                    connection.connection_key,
-                    provider_status_for_badge_state(effective),
-                )?;
-                notify_explorer(&root);
-                crate::sync_badge::mark_packaged_badge_applied(
-                    &canonical_root,
-                    publication.seq,
-                    publication.epoch,
-                );
-                return Ok(PackagedBadgeCommitOutcome::Applied);
-            }
-            RootBadgeOutcome::Unchanged => {
-                crate::sync_badge::mark_packaged_badge_applied(
-                    &canonical_root,
-                    publication.seq,
-                    publication.epoch,
-                );
-                return Ok(PackagedBadgeCommitOutcome::Applied);
-            }
-        }
-    }
+                        if had_divergence {
+                            set_in_sync_state(&root, CF_IN_SYNC_STATE_NOT_IN_SYNC)?;
+                            update_provider_status(
+                                connection.connection_key,
+                                provider_status_for_badge_state(SyncBadgeState::New),
+                            )?;
+                            notify_explorer(&root);
+                            return Ok(PackagedBadgeCommitOutcome::NeedsReconciliation);
+                        }
 
-    // Without an explicit cycle scope carrying version proofs, NEVER promote
-    // any file or root to IN_SYNC (Contract A).
-    match publication.state {
-        SyncBadgeState::Synced => {
-            warn!(
-                "Refusing unscoped packaged Synced update without version proof for {:?}",
-                dir
-            );
-            set_in_sync_state(&root, CF_IN_SYNC_STATE_NOT_IN_SYNC)?;
-            update_provider_status(
-                connection.connection_key,
-                provider_status_for_badge_state(SyncBadgeState::New),
-            )?;
-            notify_explorer(&root);
-            crate::sync_badge::mark_packaged_badge_applied(
-                &canonical_root,
-                publication.seq,
-                publication.epoch,
-            );
-            Ok(PackagedBadgeCommitOutcome::NeedsReconciliation)
-        }
-        SyncBadgeState::Syncing
-        | SyncBadgeState::Error
-        | SyncBadgeState::Conflict
-        | SyncBadgeState::New => {
-            update_provider_status(
-                connection.connection_key,
-                provider_status_for_badge_state(publication.state),
-            )?;
-            if root != dir {
-                if !ancestors_within_sync_root_are_safe(&root, dir, root_identity.1)? {
-                    return Ok(PackagedBadgeCommitOutcome::Applied);
+                        // Decide root green ONLY AFTER all verified candidates committed.
+                        set_pin_state(&root, CF_PIN_STATE_PINNED, CF_SET_PIN_FLAG_NONE)?;
+                        set_in_sync_state(&root, CF_IN_SYNC_STATE_IN_SYNC)?;
+                        update_provider_status(
+                            connection.connection_key,
+                            provider_status_for_badge_state(SyncBadgeState::Synced),
+                        )?;
+                        notify_explorer_item_and_parents(dir, &root);
+                        if root != dir {
+                            notify_explorer(&root);
+                        }
+                        Ok(PackagedBadgeCommitOutcome::Applied)
+                    }
+                    RootBadgeOutcome::Pending => {
+                        if !scope.verified_entries.is_empty() {
+                            let filter = CombinedSyncTreeFilter::load(&root, Some(scope))?;
+                            if !filter.fail_closed {
+                                let _ = apply_verified_entries(
+                                    &root,
+                                    root_identity.1,
+                                    &scope.verified_entries,
+                                    &filter,
+                                );
+                            }
+                        }
+                        set_in_sync_state(&root, CF_IN_SYNC_STATE_NOT_IN_SYNC)?;
+                        update_provider_status(
+                            connection.connection_key,
+                            provider_status_for_badge_state(SyncBadgeState::New),
+                        )?;
+                        notify_explorer(&root);
+                        Ok(PackagedBadgeCommitOutcome::Applied)
+                    }
+                    RootBadgeOutcome::Conflict | RootBadgeOutcome::Error => {
+                        let effective = if scope.root_outcome == RootBadgeOutcome::Conflict {
+                            SyncBadgeState::Conflict
+                        } else {
+                            SyncBadgeState::Error
+                        };
+                        set_in_sync_state(&root, CF_IN_SYNC_STATE_NOT_IN_SYNC)?;
+                        update_provider_status(
+                            connection.connection_key,
+                            provider_status_for_badge_state(effective),
+                        )?;
+                        notify_explorer(&root);
+                        Ok(PackagedBadgeCommitOutcome::Applied)
+                    }
+                    RootBadgeOutcome::Unchanged => Ok(PackagedBadgeCommitOutcome::Applied),
+                };
+            }
+
+            // Without an explicit cycle scope carrying version proofs, NEVER promote
+            // any file or root to IN_SYNC (Contract A).
+            match publication.state {
+                SyncBadgeState::Synced => {
+                    warn!(
+                        "Refusing unscoped packaged Synced update without version proof for {:?}",
+                        dir
+                    );
+                    set_in_sync_state(&root, CF_IN_SYNC_STATE_NOT_IN_SYNC)?;
+                    update_provider_status(
+                        connection.connection_key,
+                        provider_status_for_badge_state(SyncBadgeState::New),
+                    )?;
+                    notify_explorer(&root);
+                    Ok(PackagedBadgeCommitOutcome::NeedsReconciliation)
                 }
-                let filter = CombinedSyncTreeFilter::load(&root, None)?;
-                if !matches!(
-                    filter.path_disposition(&root, dir, true),
-                    PackagedTreeSyncDisposition::Include
-                ) {
-                    return Ok(PackagedBadgeCommitOutcome::Applied);
+                SyncBadgeState::Syncing
+                | SyncBadgeState::Error
+                | SyncBadgeState::Conflict
+                | SyncBadgeState::New => {
+                    update_provider_status(
+                        connection.connection_key,
+                        provider_status_for_badge_state(publication.state),
+                    )?;
+                    if root != dir {
+                        if !ancestors_within_sync_root_are_safe(&root, dir, root_identity.1)? {
+                            return Ok(PackagedBadgeCommitOutcome::Applied);
+                        }
+                        let filter = CombinedSyncTreeFilter::load(&root, None)?;
+                        if !matches!(
+                            filter.path_disposition(&root, dir, true),
+                            PackagedTreeSyncDisposition::Include
+                        ) {
+                            return Ok(PackagedBadgeCommitOutcome::Applied);
+                        }
+                    }
+                    set_in_sync_state(dir, CF_IN_SYNC_STATE_NOT_IN_SYNC)?;
+                    if root != dir {
+                        set_in_sync_state(&root, CF_IN_SYNC_STATE_NOT_IN_SYNC)?;
+                    }
+                    notify_explorer_item_and_parents(dir, &root);
+                    Ok(PackagedBadgeCommitOutcome::Applied)
+                }
+                SyncBadgeState::Ignored => {
+                    notify_explorer_item_and_parents(dir, &root);
+                    Ok(PackagedBadgeCommitOutcome::Applied)
                 }
             }
-            set_in_sync_state(dir, CF_IN_SYNC_STATE_NOT_IN_SYNC)?;
-            if root != dir {
-                set_in_sync_state(&root, CF_IN_SYNC_STATE_NOT_IN_SYNC)?;
-            }
-            notify_explorer_item_and_parents(dir, &root);
-            crate::sync_badge::mark_packaged_badge_applied(
-                &canonical_root,
-                publication.seq,
-                publication.epoch,
-            );
-            Ok(PackagedBadgeCommitOutcome::Applied)
-        }
-        SyncBadgeState::Ignored => {
-            notify_explorer_item_and_parents(dir, &root);
-            crate::sync_badge::mark_packaged_badge_applied(
-                &canonical_root,
-                publication.seq,
-                publication.epoch,
-            );
-            Ok(PackagedBadgeCommitOutcome::Applied)
+        },
+    )? {
+        crate::sync_badge::PackagedBadgeSerializedCommit::Committed(outcome) => Ok(outcome),
+        crate::sync_badge::PackagedBadgeSerializedCommit::Skipped(_) => {
+            Ok(PackagedBadgeCommitOutcome::SkippedStale)
         }
     }
 }
@@ -3124,7 +3216,7 @@ pub fn set_packaged_file_state(
     if !ancestors_within_sync_root_are_safe(&root, path, root_identity.1)? {
         return Ok(());
     }
-    let Some(entry) = classify_tree_entry(path, root_identity.1)? else {
+    let Some(entry) = classify_tree_entry(path, root_identity.1, TreeWalkMode::Sync)? else {
         return Ok(());
     };
     let filter = CombinedSyncTreeFilter::load(&root, None)?;
@@ -3538,6 +3630,8 @@ mod windows_tests {
             SetFileAttributesW(&h_bak, FILE_FLAGS_AND_ATTRIBUTES(FILE_ATTRIBUTE_READONLY.0))
                 .unwrap();
         }
+        // SAFETY: h_bak is alive and points to our temp backup file opened with
+        // exclusive FILE_SHARE_READ for attribute clearing and delete-on-close.
         let raw = unsafe {
             CreateFileW(
                 &h_bak,
@@ -3557,10 +3651,10 @@ mod windows_tests {
         );
     }
 
-    /// N3 Windows regression: holding the exclusive `FILE_SHARE_READ` staging
-    /// handle across `FileRenameInfo` promotion blocks any concurrent writer
-    /// (including a metadata-preserving edit) until installed-proof USN capture
-    /// completes.
+    /// N3 + R3-3 Windows regression: holding the exclusive `FILE_SHARE_READ`
+    /// staging handle across `FileRenameInfo` promotion blocks any concurrent
+    /// writer until handle close, and post-close verification returns the final
+    /// post-close USN + SHA-256 matching what `capture_local_proof` observes.
     #[test]
     fn staged_promotion_blocks_concurrent_metadata_preserving_edit_until_verified() {
         let dir = tempfile::tempdir().unwrap();
@@ -3579,9 +3673,111 @@ mod windows_tests {
             "promoted file must reject concurrent writers before installed-proof capture"
         );
 
-        let installed = verify_promoted_staging_handle(handle, &staged_proof).unwrap();
-        assert!(installed.has_authoritative_windows_proof());
+        let installed = verify_promoted_staging_handle(handle, &dest, &staged_proof).unwrap();
+        assert!(installed.content_sha256.is_some());
         assert_eq!(std::fs::read(&dest).unwrap(), b"AAAA");
+        // R3-3: returned USN must match the final post-close USN on disk so
+        // CfSetInSyncState does not fail on the handle's USN_REASON_CLOSE.
+        let disk_after = capture_local_proof(&dest).unwrap();
+        assert_eq!(installed.usn, disk_after.usn);
+    }
+
+    /// R3-1 + R3-3 Windows regression: a packaged download without a usable
+    /// NTFS USN (`usn: None`, e.g. exFAT / SMB) succeeds for both absent and
+    /// existing destinations when SHA-256 matches, and REJECTS a concurrent
+    /// edit with different bytes, identical size, and identical mtime.
+    #[test]
+    fn packaged_download_without_usn_uses_content_hash_and_rejects_same_size_same_mtime_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("nousn.bin");
+        let staging_ok = dir.path().join(".aeroftp_dl_ok.aerotmp");
+        std::fs::write(&dest, b"OLD!").unwrap();
+        std::fs::write(&staging_ok, b"NEW!").unwrap();
+
+        let mut expected_no_usn = capture_local_proof(&dest).unwrap();
+        expected_no_usn.usn = None;
+        expected_no_usn.content_sha256 = Some(Sha256::digest(b"OLD!").into());
+
+        // 1. Clean replacement without USN succeeds and preserves content hash.
+        let installed = install_staged_download_preserving_concurrent_changes(
+            &staging_ok,
+            &dest,
+            Some(&expected_no_usn),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"NEW!");
+        assert_eq!(
+            installed.content_sha256,
+            Some(Sha256::digest(b"NEW!").into())
+        );
+
+        // 2. Concurrent edit with DIFFERENT content, SAME size, SAME mtime MUST
+        //    be rejected when USN is absent.
+        let mut expected_before_edit = capture_local_proof(&dest).unwrap();
+        let orig_mtime = std::fs::metadata(&dest).unwrap().modified().unwrap();
+        expected_before_edit.usn = None;
+        expected_before_edit.content_sha256 = Some(Sha256::digest(b"NEW!").into());
+
+        std::fs::write(&dest, b"EDIT").unwrap();
+        filetime::set_file_mtime(&dest, filetime::FileTime::from_system_time(orig_mtime)).unwrap();
+
+        let staging_blocked = dir.path().join(".aeroftp_dl_blocked.aerotmp");
+        std::fs::write(&staging_blocked, b"REM!").unwrap();
+        let err = install_staged_download_preserving_concurrent_changes(
+            &staging_blocked,
+            &dest,
+            Some(&expected_before_edit),
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, TransactionalReplaceError::Unrecovered { .. }),
+            "same-size same-mtime edit without USN must be rejected: {err:?}"
+        );
+        assert_eq!(
+            std::fs::read(&dest).unwrap(),
+            b"EDIT",
+            "concurrent user edit must be preserved untouched"
+        );
+        assert!(!staging_blocked.exists());
+    }
+
+    /// R3-2 Windows regression: sync tree walks skip `.aeroftp_bak_*.aerotmp`,
+    /// whereas restore walks (Disable / root move) include preserved backups so
+    /// any placeholder tags on recovery copies are reverted before unregister.
+    #[test]
+    fn restore_tree_walk_includes_preserved_backup_while_sync_walk_skips_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let backup = dir.path().join(".aeroftp_bak_recovery.aerotmp");
+        let regular = dir.path().join("doc.txt");
+        std::fs::write(&backup, b"recovered-copy").unwrap();
+        std::fs::write(&regular, b"doc").unwrap();
+        let root_id = path_dir_identity(dir.path()).unwrap();
+
+        let sync_entries =
+            collect_tree_entries(dir.path(), dir.path(), root_id.1, None, TreeWalkMode::Sync)
+                .unwrap();
+        assert!(
+            !sync_entries.iter().any(|e| e.path == backup),
+            "sync walk must skip preserved backup artifacts"
+        );
+        assert!(sync_entries.iter().any(|e| e.path == regular));
+
+        let restore_entries = collect_tree_entries(
+            dir.path(),
+            dir.path(),
+            root_id.1,
+            None,
+            TreeWalkMode::Restore,
+        )
+        .unwrap();
+        assert!(
+            restore_entries.iter().any(|e| e.path == backup),
+            "restore walk must include preserved backup artifacts so placeholder tags revert"
+        );
     }
 
     /// N4 Windows regression: promotion failure followed by clean rollback via
@@ -3598,10 +3794,6 @@ mod windows_tests {
         let Some(expected) = capture_local_proof(&dest) else {
             return;
         };
-        if !expected.has_authoritative_windows_proof() {
-            // Runner volume without an active USN journal cannot test USN rollback.
-            return;
-        }
 
         struct FailPromoteWrapper<'a> {
             inner: WindowsTransactionalReplace<'a>,
@@ -3662,6 +3854,7 @@ mod windows_tests {
             inner: WindowsTransactionalReplace {
                 staging_path: &staging,
                 dest_path: &dest,
+                backup_path: unique_sibling_backup_path(&dest),
                 remote_mtime: None,
                 staging_handle: None,
             },
@@ -3669,7 +3862,7 @@ mod windows_tests {
         let err = run_transactional_replace(&mut ops, &expected).unwrap_err();
         assert!(
             matches!(err, TransactionalReplaceError::RolledBackVerified { .. }),
-            "clean NTFS rollback must return RolledBackVerified despite rename USN advance: {err:?}"
+            "clean rollback must return RolledBackVerified: {err:?}"
         );
         assert_eq!(std::fs::read(&dest).unwrap(), b"ORIGINAL-DATA");
         assert!(!staging.exists());

@@ -1686,6 +1686,7 @@ fn version_proof_desktop_ini_hardlink_and_badge_ordering_gates() {
         volume_serial: Some(0x1234_5678),
         file_index: Some(42),
         usn: Some(9001),
+        content_sha256: None,
     };
     assert!(valid.has_authoritative_windows_proof());
     assert!(!VerifiedLocalProof { usn: None, ..valid }.has_authoritative_windows_proof());
@@ -1820,6 +1821,7 @@ fn transactional_replace_state_machine_covers_rollback_and_backup_preservation()
         volume_serial: Some(1),
         file_index: Some(10),
         usn: Some(50),
+        content_sha256: None,
     };
     let staged = VerifiedLocalProof {
         size: 200,
@@ -1827,6 +1829,7 @@ fn transactional_replace_state_machine_covers_rollback_and_backup_preservation()
         volume_serial: Some(1),
         file_index: Some(20),
         usn: Some(60),
+        content_sha256: None,
     };
 
     #[derive(Default)]
@@ -2154,4 +2157,234 @@ fn attribute_normalizer_unverified_unregister_and_dot_alias_root_keys() {
         resolve_root_badge_outcome(true, false, false, true),
         RootBadgeOutcome::Pending
     );
+}
+
+/// Round 3 policy regressions (Numo L2 prescriptions):
+/// - R3-1 / R3-3: without NTFS USN, `matches_for_download_replace`,
+///   `matches_for_rollback_restore`, and `matches_post_close_install` enforce
+///   SHA-256 content equality and reject same-size, same-mtime byte swaps.
+/// - R3-2: sync walks skip `.aeroftp_bak_*.aerotmp`, whereas restore walks
+///   (Disable / root move) include them so placeholder tags are reverted while
+///   still skipping `desktop.ini` and symlinks/foreign reparse points.
+/// - R3-6: `PackagedRootVerifiedEntryAccumulator` retains a permanent
+///   `diverged_paths` set for the entire cycle so a 3-pair sequence `A -> B -> B`
+///   never re-inserts the invalidated path, keeps `RootBadgeOutcome::Pending`,
+///   and schedules reconciliation for the superseded pair.
+#[test]
+fn round3_content_hash_restore_walk_and_three_pair_divergence_invariants() {
+    use ftp_client_gui_lib::cloud_filter_packaged_policy::{
+        resolve_root_badge_outcome, should_skip_tree_entry_for_restore,
+        should_skip_tree_entry_for_sync, PackagedRootVerifiedEntryAccumulator, RootBadgeOutcome,
+        VerifiedLocalEntry, VerifiedLocalProof,
+    };
+
+    // R3-1 & R3-3: same size, same mtime, same volume/inode, DIFFERENT bytes.
+    let hash_a = [0x11u8; 32];
+    let hash_b = [0x22u8; 32];
+    let no_usn_a = VerifiedLocalProof {
+        size: 4,
+        modified_nanos: Some(1_700_000_000_000_000_000),
+        volume_serial: Some(7),
+        file_index: Some(99),
+        usn: None,
+        content_sha256: Some(hash_a),
+    };
+    let no_usn_b = VerifiedLocalProof {
+        content_sha256: Some(hash_b),
+        ..no_usn_a
+    };
+    let no_usn_no_hash = VerifiedLocalProof {
+        content_sha256: None,
+        ..no_usn_a
+    };
+    assert!(no_usn_a.matches_for_download_replace(&no_usn_a));
+    assert!(!no_usn_a.matches_for_download_replace(&no_usn_b));
+    assert!(!no_usn_no_hash.matches_for_download_replace(&no_usn_no_hash));
+    assert!(no_usn_a.matches_for_rollback_restore(&no_usn_a));
+    assert!(!no_usn_a.matches_for_rollback_restore(&no_usn_b));
+
+    // Even with authoritative NTFS USN, post-close verification rejects a
+    // content mismatch (same size, same mtime, same inode, different bytes).
+    let staged_with_usn = VerifiedLocalProof {
+        usn: Some(100),
+        content_sha256: Some(hash_a),
+        ..no_usn_a
+    };
+    let post_close_ok = VerifiedLocalProof {
+        usn: Some(105),
+        content_sha256: Some(hash_a),
+        ..no_usn_a
+    };
+    let post_close_tampered = VerifiedLocalProof {
+        usn: Some(105),
+        content_sha256: Some(hash_b),
+        ..no_usn_a
+    };
+    assert!(staged_with_usn.matches_post_close_install(&post_close_ok));
+    assert!(!staged_with_usn.matches_post_close_install(&post_close_tampered));
+
+    // R3-2: sync walk vs restore walk separation.
+    assert!(should_skip_tree_entry_for_sync(
+        ".aeroftp_bak_123.aerotmp",
+        false
+    ));
+    assert!(should_skip_tree_entry_for_sync(
+        ".aeroftp_dl_456.aerotmp",
+        false
+    ));
+    assert!(!should_skip_tree_entry_for_restore(
+        ".aeroftp_bak_123.aerotmp",
+        false
+    ));
+    assert!(!should_skip_tree_entry_for_restore(
+        ".aeroftp_dl_456.aerotmp",
+        false
+    ));
+    // Symlinks/foreign reparse points and desktop.ini stay skipped in BOTH.
+    assert!(should_skip_tree_entry_for_restore("desktop.ini", false));
+    assert!(should_skip_tree_entry_for_restore("DESKTOP.INI", false));
+    assert!(should_skip_tree_entry_for_restore(
+        ".aeroftp_bak_123.aerotmp",
+        true
+    ));
+
+    // R3-6 (Numo L2 mandatory): 3-pair sequence A -> B -> B on the same root.
+    let proof_a = VerifiedLocalProof {
+        size: 10,
+        modified_nanos: Some(1_000),
+        volume_serial: Some(1),
+        file_index: Some(1),
+        usn: Some(10),
+        content_sha256: Some(hash_a),
+    };
+    let proof_b = VerifiedLocalProof {
+        size: 10,
+        modified_nanos: Some(2_000),
+        volume_serial: Some(1),
+        file_index: Some(2),
+        usn: Some(20),
+        content_sha256: Some(hash_b),
+    };
+    let mut acc = PackagedRootVerifiedEntryAccumulator::default();
+    // Pair 1 verifies `shared.txt` at version A and `only1.txt`.
+    assert!(!acc.merge_pair_entries(
+        "pair-1",
+        vec![
+            VerifiedLocalEntry {
+                relative_path: "shared.txt".to_string(),
+                is_dir: false,
+                proof: proof_a,
+            },
+            VerifiedLocalEntry {
+                relative_path: "only1.txt".to_string(),
+                is_dir: false,
+                proof: proof_a,
+            },
+        ],
+    ));
+    // Pair 2 downloads version B onto `shared.txt` -> divergence recorded!
+    assert!(acc.merge_pair_entries(
+        "pair-2",
+        vec![VerifiedLocalEntry {
+            relative_path: "shared.txt".to_string(),
+            is_dir: false,
+            proof: proof_b,
+        }],
+    ));
+    // Pair 3 also sees version B on `shared.txt` -> MUST NOT re-insert it!
+    assert!(acc.merge_pair_entries(
+        "pair-3",
+        vec![VerifiedLocalEntry {
+            relative_path: "shared.txt".to_string(),
+            is_dir: false,
+            proof: proof_b,
+        }],
+    ));
+    assert!(acc.has_diverged_paths());
+    assert_eq!(acc.superseded_pair_keys(), vec!["pair-1".to_string()]);
+    let surviving = acc.into_verified_entries();
+    assert!(
+        !surviving.iter().any(|e| e.relative_path == "shared.txt"),
+        "diverged path must remain permanently excluded even after third pair reports B"
+    );
+    assert_eq!(surviving.len(), 1);
+    assert_eq!(surviving[0].relative_path, "only1.txt");
+    assert_eq!(
+        resolve_root_badge_outcome(true, false, false, true),
+        RootBadgeOutcome::Pending
+    );
+
+    // R3-6 P1 regression (Numo L2): sequence A -> A -> B must invalidate and
+    // request full scan for BOTH pair-1 AND pair-2 (every pair that certified A).
+    let mut acc_aab = PackagedRootVerifiedEntryAccumulator::default();
+    assert!(!acc_aab.merge_pair_entries(
+        "pair-1",
+        vec![VerifiedLocalEntry {
+            relative_path: "doc.txt".to_string(),
+            is_dir: false,
+            proof: proof_a,
+        }],
+    ));
+    assert!(!acc_aab.merge_pair_entries(
+        "pair-2",
+        vec![VerifiedLocalEntry {
+            relative_path: "doc.txt".to_string(),
+            is_dir: false,
+            proof: proof_a,
+        }],
+    ));
+    assert!(acc_aab.merge_pair_entries(
+        "pair-3",
+        vec![VerifiedLocalEntry {
+            relative_path: "doc.txt".to_string(),
+            is_dir: false,
+            proof: proof_b,
+        }],
+    ));
+    assert!(acc_aab.has_diverged_paths());
+    assert_eq!(
+        acc_aab.superseded_pair_keys(),
+        vec!["pair-1".to_string(), "pair-2".to_string()],
+        "A -> A -> B must queue reconciliation for BOTH prior pairs that certified A"
+    );
+    assert!(acc_aab.into_verified_entries().is_empty());
+
+    // R3-6 P2 regression (Numo L2): identical NTFS identity + USN must match
+    // even when one proof carries an optional SHA-256 hash and the other does not,
+    // while no-USN proofs still strictly require matching content hashes.
+    let ntfs_with_hash = proof_a;
+    let ntfs_without_hash = VerifiedLocalProof {
+        content_sha256: None,
+        ..proof_a
+    };
+    let ntfs_different_hash = VerifiedLocalProof {
+        content_sha256: Some(hash_b),
+        ..proof_a
+    };
+    assert!(ntfs_with_hash.same_verified_version(&ntfs_without_hash));
+    assert!(ntfs_without_hash.same_verified_version(&ntfs_with_hash));
+    assert!(!ntfs_with_hash.same_verified_version(&ntfs_different_hash));
+    assert!(!no_usn_a.same_verified_version(&no_usn_no_hash));
+    assert!(no_usn_a.same_verified_version(&no_usn_a));
+    assert!(!no_usn_a.same_verified_version(&no_usn_b));
+
+    let mut acc_ntfs = PackagedRootVerifiedEntryAccumulator::default();
+    assert!(!acc_ntfs.merge_pair_entries(
+        "pair-scan",
+        vec![VerifiedLocalEntry {
+            relative_path: "ntfs.bin".to_string(),
+            is_dir: false,
+            proof: ntfs_without_hash,
+        }],
+    ));
+    assert!(!acc_ntfs.merge_pair_entries(
+        "pair-download",
+        vec![VerifiedLocalEntry {
+            relative_path: "ntfs.bin".to_string(),
+            is_dir: false,
+            proof: ntfs_with_hash,
+        }],
+    ));
+    assert!(!acc_ntfs.has_diverged_paths());
+    assert_eq!(acc_ntfs.into_verified_entries().len(), 1);
 }
