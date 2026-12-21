@@ -4152,8 +4152,7 @@ fn intent_connection_in(path: &Path) -> Result<rusqlite::Connection, String> {
     let mut conn = rusqlite::Connection::open(path).map_err(|e| e.to_string())?;
     conn.busy_timeout(std::time::Duration::from_secs(5))
         .map_err(|e| e.to_string())?;
-    conn.execute_batch(
-        "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
+    let init_sql = "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
         CREATE TABLE IF NOT EXISTS intents(pair TEXT NOT NULL, path TEXT NOT NULL,
         token TEXT NOT NULL, active INTEGER NOT NULL, PRIMARY KEY(pair,path));
         CREATE INDEX IF NOT EXISTS intent_token_lookup ON intents(pair,token);
@@ -4170,9 +4169,26 @@ fn intent_connection_in(path: &Path) -> Result<rusqlite::Connection, String> {
         acked INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY(pair, original_path, backup_path));
         CREATE TABLE IF NOT EXISTS intent_retired(pair TEXT NOT NULL, path TEXT NOT NULL,
-        seq INTEGER NOT NULL, PRIMARY KEY(pair,path));",
-    )
-    .map_err(|e| e.to_string())?;
+        seq INTEGER NOT NULL, PRIMARY KEY(pair,path));";
+    // `PRAGMA journal_mode=WAL` can return immediate SQLITE_BUSY when two
+    // connections transition a brand-new or legacy DB simultaneously.
+    let mut attempt = 0u8;
+    loop {
+        match conn.execute_batch(init_sql) {
+            Ok(()) => break,
+            Err(rusqlite::Error::SqliteFailure(err, _))
+                if attempt < 10
+                    && matches!(
+                        err.code,
+                        rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                    ) =>
+            {
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_millis(25 * u64::from(attempt)));
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    }
     migrate_intent_backup_schema(&mut conn)?;
     migrate_recovery_backup_notices_schema(&mut conn)?;
     Ok(conn)
@@ -4183,8 +4199,8 @@ fn intent_connection_in(path: &Path) -> Result<rusqlite::Connection, String> {
 /// IMMEDIATE transaction, preserving every existing row so chained recoveries
 /// can attach multiple backup paths to one token without silent drops.
 fn migrate_intent_backup_schema(conn: &mut rusqlite::Connection) -> Result<(), String> {
-    let backup_path_is_pk: bool = {
-        let mut stmt = conn
+    let check_is_pk = |c: &rusqlite::Connection| -> Result<bool, String> {
+        let mut stmt = c
             .prepare("PRAGMA table_info(intent_backup)")
             .map_err(|e| e.to_string())?;
         let mut rows = stmt.query([]).map_err(|e| e.to_string())?;
@@ -4196,14 +4212,19 @@ fn migrate_intent_backup_schema(conn: &mut rusqlite::Connection) -> Result<(), S
                 is_pk = true;
             }
         }
-        is_pk
+        Ok(is_pk)
     };
-    if backup_path_is_pk {
+    if check_is_pk(conn)? {
         return Ok(());
     }
     let tx = conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
+    // Re-check inside the IMMEDIATE write lock so concurrent openers cannot
+    // race and run the DDL migration twice.
+    if check_is_pk(&tx)? {
+        return Ok(());
+    }
     tx.execute_batch(
         "CREATE TABLE intent_backup_migrated(
             token TEXT NOT NULL,
@@ -4224,8 +4245,8 @@ fn migrate_intent_backup_schema(conn: &mut rusqlite::Connection) -> Result<(), S
 /// existed so acknowledged notices remain persistently deduplicated across
 /// restarts and later token retirements.
 fn migrate_recovery_backup_notices_schema(conn: &mut rusqlite::Connection) -> Result<(), String> {
-    let has_acked: bool = {
-        let mut stmt = conn
+    let check_has_acked = |c: &rusqlite::Connection| -> Result<bool, String> {
+        let mut stmt = c
             .prepare("PRAGMA table_info(recovery_backup_notices)")
             .map_err(|e| e.to_string())?;
         let mut rows = stmt.query([]).map_err(|e| e.to_string())?;
@@ -4236,14 +4257,19 @@ fn migrate_recovery_backup_notices_schema(conn: &mut rusqlite::Connection) -> Re
                 found = true;
             }
         }
-        found
+        Ok(found)
     };
-    if has_acked {
+    if check_has_acked(conn)? {
         return Ok(());
     }
     let tx = conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
+    // Re-check inside the IMMEDIATE write lock so concurrent connections never
+    // race into `duplicate column name: acked`.
+    if check_has_acked(&tx)? {
+        return Ok(());
+    }
     tx.execute(
         "ALTER TABLE recovery_backup_notices ADD COLUMN acked INTEGER NOT NULL DEFAULT 0",
         [],
@@ -18784,7 +18810,9 @@ mod sync_intent_tests {
         let db_path = dir.path().join("intents_gc_ack.sqlite");
         let idx_path = dir.path().join("index_gc_ack.json");
 
-        // 1. Verify schema migration from pre-`acked` table preserves pending rows.
+        // 1. Verify concurrent schema migration from pre-`acked` table succeeds
+        //    on two simultaneous connections without `duplicate column name: acked`
+        //    and preserves pending rows.
         {
             let raw = rusqlite::Connection::open(&db_path).unwrap();
             raw.execute_batch(
@@ -18799,6 +18827,65 @@ mod sync_intent_tests {
             )
             .unwrap();
         }
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let db1 = db_path.clone();
+        let db2 = db_path.clone();
+        let b1 = std::sync::Arc::clone(&barrier);
+        let b2 = std::sync::Arc::clone(&barrier);
+        let t_mig1 = std::thread::spawn(move || {
+            b1.wait();
+            intent_connection_in(&db1).map(|_| ())
+        });
+        let t_mig2 = std::thread::spawn(move || {
+            b2.wait();
+            intent_connection_in(&db2).map(|_| ())
+        });
+        t_mig1
+            .join()
+            .unwrap()
+            .expect("concurrent opener 1 must migrate cleanly");
+        t_mig2
+            .join()
+            .unwrap()
+            .expect("concurrent opener 2 must re-check schema inside IMMEDIATE tx without error");
+        // Also verify direct concurrent calls to `migrate_recovery_backup_notices_schema`
+        // on two already-open WAL connections racing past the outer PRAGMA check.
+        let db_direct = dir.path().join("intents_direct_race.sqlite");
+        {
+            let raw = rusqlite::Connection::open(&db_direct).unwrap();
+            raw.execute_batch(
+                "PRAGMA journal_mode=WAL;
+                CREATE TABLE recovery_backup_notices(
+                    pair TEXT NOT NULL,
+                    original_path TEXT NOT NULL,
+                    backup_path TEXT NOT NULL,
+                    PRIMARY KEY(pair, original_path, backup_path)
+                );",
+            )
+            .unwrap();
+        }
+        let mut c1 = rusqlite::Connection::open(&db_direct).unwrap();
+        c1.busy_timeout(std::time::Duration::from_secs(5)).unwrap();
+        let mut c2 = rusqlite::Connection::open(&db_direct).unwrap();
+        c2.busy_timeout(std::time::Duration::from_secs(5)).unwrap();
+        let b_direct = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let bd1 = std::sync::Arc::clone(&b_direct);
+        let bd2 = std::sync::Arc::clone(&b_direct);
+        let td1 = std::thread::spawn(move || {
+            bd1.wait();
+            migrate_recovery_backup_notices_schema(&mut c1)
+        });
+        let td2 = std::thread::spawn(move || {
+            bd2.wait();
+            migrate_recovery_backup_notices_schema(&mut c2)
+        });
+        td1.join()
+            .unwrap()
+            .expect("direct concurrent migrator 1 must succeed");
+        td2.join()
+            .unwrap()
+            .expect("direct concurrent migrator 2 must succeed");
+
         let mut conn = intent_connection_in(&db_path).unwrap();
         assert_eq!(
             list_pending_recovery_backup_notices_in(&conn, Some("legacy-pair")).unwrap(),

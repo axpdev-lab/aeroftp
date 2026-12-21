@@ -909,9 +909,15 @@ impl CloudService {
             VerifiedLocalProof,
         };
 
-        let unrecovered = |message: String| TransactionalReplaceError::Unrecovered {
+        let unrecovered_pre = |message: String| TransactionalReplaceError::Unrecovered {
             message,
             backup_path: None,
+            destination_mutated: false,
+        };
+        let unrecovered_mutated = |message: String| TransactionalReplaceError::Unrecovered {
+            message,
+            backup_path: None,
+            destination_mutated: true,
         };
         match expected_pre {
             None => {
@@ -920,14 +926,14 @@ impl CloudService {
                 }
                 let Some(staged_proof) = Self::capture_local_proof(staging_path) else {
                     let _ = std::fs::remove_file(staging_path);
-                    return Err(unrecovered(
+                    return Err(unrecovered_pre(
                         "Failed to capture staged download proof".to_string(),
                     ));
                 };
                 if let Some(hook) = promote_fault {
                     if let Err(e) = hook() {
                         let _ = std::fs::remove_file(staging_path);
-                        return Err(unrecovered(e));
+                        return Err(unrecovered_pre(e));
                     }
                 }
                 // Kernel-atomic no-overwrite link: fails with AlreadyExists
@@ -935,24 +941,24 @@ impl CloudService {
                 if let Err(e) = std::fs::hard_link(staging_path, dest_path) {
                     let _ = std::fs::remove_file(staging_path);
                     if e.kind() == std::io::ErrorKind::AlreadyExists {
-                        return Err(unrecovered(
+                        return Err(unrecovered_pre(
                             "Download destination was created concurrently; local file preserved"
                                 .to_string(),
                         ));
                     }
-                    return Err(unrecovered(format!("Download install failed: {e}")));
+                    return Err(unrecovered_pre(format!("Download install failed: {e}")));
                 }
                 let _ = std::fs::remove_file(staging_path);
                 if let Some(hook) = post_verify_fault {
                     if let Err(e) = hook() {
-                        return Err(unrecovered(e));
+                        return Err(unrecovered_mutated(e));
                     }
                 }
                 let installed = Self::capture_local_proof(dest_path).ok_or_else(|| {
-                    unrecovered("Failed to verify installed download proof".to_string())
+                    unrecovered_mutated("Failed to verify installed download proof".to_string())
                 })?;
                 if !staged_proof.matches_post_close_install(&installed) {
-                    return Err(unrecovered(
+                    return Err(unrecovered_mutated(
                         "Download destination changed immediately after install; certification withheld"
                             .to_string(),
                     ));
@@ -1340,6 +1346,11 @@ impl CloudService {
     /// confirmed absent (`ErrorKind::NotFound`) for `relative_path` once
     /// recovery settles (Download, Upload, KeepBoth, or Identical settle).
     /// Access/IO errors on the backup file never suppress or discard the notice.
+    ///
+    /// SQLite `recovery_backup_notices` is authoritative (respecting prior UI
+    /// ACKs across restarts). `cycle_preserved_backups` is populated ONLY as a
+    /// fallback when SQLite persistence fails, so previously-ACKed backups can
+    /// never bypass ACK deduplication via the in-memory cache.
     fn emit_observed_recovery_backups(&self, config: &CloudConfig, relative_path: &str) {
         let backups = self
             .cycle_observed_recovery_backups
@@ -1347,7 +1358,7 @@ impl CloudService {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(relative_path)
             .unwrap_or_default();
-        let mut persisted: Vec<(String, String)> = Vec::new();
+        let mut to_persist: Vec<(String, String)> = Vec::new();
         for bp in backups {
             if !crate::sync::backup_file_is_confirmed_absent(&bp) {
                 tracing::warn!(
@@ -1355,22 +1366,24 @@ impl CloudService {
                     relative_path,
                     bp
                 );
-                self.record_preserved_backup(relative_path, &bp);
-                persisted.push((relative_path.to_string(), bp));
+                to_persist.push((relative_path.to_string(), bp));
             }
         }
-        if !persisted.is_empty() {
+        if !to_persist.is_empty() {
             let local_str = config.local_folder.to_string_lossy().into_owned();
             if let Err(e) = crate::sync::record_recovery_backup_notices(
                 &local_str,
                 &config.remote_folder,
-                &persisted,
+                &to_persist,
             ) {
                 tracing::warn!(
                     "AeroCloud: failed to persist recovery backup notice(s) for '{}': {}",
                     relative_path,
                     e
                 );
+                for (orig, bp) in to_persist {
+                    self.record_preserved_backup(&orig, &bp);
+                }
             }
         }
     }
@@ -1418,19 +1431,22 @@ impl CloudService {
     }
 
     pub(crate) fn merged_preserved_backups(&self, config: &CloudConfig) -> Vec<(String, String)> {
-        let mut merged = self
+        let local_str = config.local_folder.to_string_lossy().into_owned();
+        let mut merged = match crate::sync::list_pending_recovery_backup_notices(
+            &local_str,
+            &config.remote_folder,
+        ) {
+            Ok(persisted) => persisted,
+            Err(_) => Vec::new(),
+        };
+        let fallback = self
             .cycle_preserved_backups
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
-        let local_str = config.local_folder.to_string_lossy().into_owned();
-        if let Ok(persisted) =
-            crate::sync::list_pending_recovery_backup_notices(&local_str, &config.remote_folder)
-        {
-            for item in persisted {
-                if !merged.contains(&item) {
-                    merged.push(item);
-                }
+        for item in fallback {
+            if !merged.contains(&item) {
+                merged.push(item);
             }
         }
         merged
@@ -1440,15 +1456,17 @@ impl CloudService {
         &self,
         config: &CloudConfig,
     ) -> Vec<(String, String)> {
-        let mut merged = self.take_preserved_backups();
         let local_str = config.local_folder.to_string_lossy().into_owned();
-        if let Ok(persisted) =
-            crate::sync::list_pending_recovery_backup_notices(&local_str, &config.remote_folder)
-        {
-            for item in persisted {
-                if !merged.contains(&item) {
-                    merged.push(item);
-                }
+        let mut merged = match crate::sync::list_pending_recovery_backup_notices(
+            &local_str,
+            &config.remote_folder,
+        ) {
+            Ok(persisted) => persisted,
+            Err(_) => Vec::new(),
+        };
+        for item in self.take_preserved_backups() {
+            if !merged.contains(&item) {
+                merged.push(item);
             }
         }
         merged
@@ -5767,16 +5785,10 @@ impl CloudService {
                                 }
                             }
                             Err(err) => {
-                                if matches!(
-                                    &err,
-                                    crate::cloud_filter_packaged_policy::TransactionalReplaceError::Unrecovered {
-                                        backup_path: Some(_),
-                                        ..
-                                    }
-                                ) {
-                                    // Promotion succeeded (or backup moved) and
-                                    // post-install verification or rollback failed:
-                                    // the local filesystem was mutated.
+                                if err.destination_mutated() {
+                                    // Promotion succeeded (even for an absent
+                                    // destination with no backup) or rollback
+                                    // left the local destination mutated.
                                     self.note_local_mutation();
                                 }
                                 if replacing_existing {

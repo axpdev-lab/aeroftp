@@ -1069,29 +1069,35 @@ pub(crate) fn install_staged_download_preserving_concurrent_changes(
     let cleanup = |p: &Path| {
         let _ = std::fs::remove_file(p);
     };
-    let unrecovered = |message: String| TransactionalReplaceError::Unrecovered {
+    let unrecovered_pre = |message: String| TransactionalReplaceError::Unrecovered {
         message,
         backup_path: None,
+        destination_mutated: false,
+    };
+    let unrecovered_mutated = |message: String| TransactionalReplaceError::Unrecovered {
+        message,
+        backup_path: None,
+        destination_mutated: true,
     };
     match expected_pre {
         None => {
             let (staging_handle, staged_proof) =
                 open_and_prepare_staging_exclusive(staging_path, remote_mtime)
                     .inspect_err(|_| cleanup(staging_path))
-                    .map_err(unrecovered)?;
+                    .map_err(unrecovered_pre)?;
             if let Err(e) = rename_handle_no_replace(staging_handle.0, dest_path) {
                 drop(staging_handle);
                 cleanup(staging_path);
                 if dest_path.exists() {
-                    return Err(unrecovered(
+                    return Err(unrecovered_pre(
                         "Download destination was created concurrently; local file preserved"
                             .to_string(),
                     ));
                 }
-                return Err(unrecovered(format!("Download install failed: {e}")));
+                return Err(unrecovered_pre(format!("Download install failed: {e}")));
             }
             verify_promoted_staging_handle(staging_handle, dest_path, &staged_proof)
-                .map_err(unrecovered)
+                .map_err(unrecovered_mutated)
         }
         Some(expected) => {
             let mut ops = WindowsTransactionalReplace {

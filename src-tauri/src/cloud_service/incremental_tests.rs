@@ -4924,6 +4924,7 @@ fn transactional_download_fault_injection_after_first_chunk_and_on_promote_rollb
                 crate::cloud_filter_packaged_policy::TransactionalReplaceError::Unrecovered {
                     message,
                     backup_path: Some(bp),
+                    ..
                 } => {
                     assert!(
                         message.contains("recoverable original backup preserved at"),
@@ -6103,10 +6104,11 @@ fn post_promotion_crash_recovery_preserves_backup_notice_across_prefer_remote_pr
                 .unwrap();
             assert_eq!(action, crate::sync::SyncAction::Skip);
             assert_eq!(
-                svc.take_preserved_backups(),
-                vec![("same.txt".to_string(), bak_str)],
+                svc.take_merged_preserved_backups(&cfg),
+                vec![("same.txt".to_string(), bak_str.clone())],
                 "Identical settle with recovery_fence_tokens must emit preserved backup notice"
             );
+            let _ = crate::sync::ack_recovery_backup_notices(&[("same.txt".to_string(), bak_str)]);
             crate::sync::remove_sync_index(&local_str, &cfg.remote_folder);
         }
     });
@@ -6194,8 +6196,11 @@ fn round4_bulk_recovery_full_incremental_unsettled_sync_now_and_delete_local_mut
                 vec![("fenced.txt".to_string(), bak_s.clone())]
             );
             assert_eq!(
-                crate::sync::ack_recovery_backup_notices(&[("fenced.txt".to_string(), bak_s)])
-                    .unwrap(),
+                crate::sync::ack_recovery_backup_notices(&[(
+                    "fenced.txt".to_string(),
+                    bak_s.clone()
+                )])
+                .unwrap(),
                 1
             );
             assert!(crate::sync::list_pending_recovery_backup_notices(
@@ -6204,6 +6209,45 @@ fn round4_bulk_recovery_full_incremental_unsettled_sync_now_and_delete_local_mut
             )
             .unwrap()
             .is_empty());
+
+            // Repeat recovery after ACK + restart while an active fence still points to
+            // the same backup: authoritative SQLite acked=1 MUST suppress re-emission in
+            // BOTH `take_merged_preserved_backups` and `completion_payload` (no in-memory
+            // cache bypass).
+            let _ = crate::sync::begin_sync_intents_with_backup(
+                &local_str,
+                &cfg.remote_folder,
+                &["fenced.txt".to_string()],
+                &[],
+                Some(&bak_s),
+            )
+            .unwrap();
+            std::fs::write(&fenced_p, b"local-fenced-v3").unwrap();
+            set_mtime(&fenced_p, SYNCED_AT + 160);
+            remote.put("/remote/fenced.txt", b"remote-fenced-v2", SYNCED_AT + 100);
+            let svc_repeat = CloudService::new();
+            svc_repeat.init(cfg.clone()).await;
+            let res_repeat = svc_repeat
+                .perform_full_sync_with_provider(&mut remote)
+                .await
+                .unwrap();
+            assert!(
+                res_repeat.errors.is_empty(),
+                "errors: {:?}",
+                res_repeat.errors
+            );
+            let repeat_backups = svc_repeat.take_merged_preserved_backups(&cfg);
+            assert!(
+                repeat_backups.is_empty(),
+                "already-ACKed backup must NEVER re-enter UI payload on repeat recovery: {:?}",
+                repeat_backups
+            );
+            let repeat_payload =
+                CloudService::completion_payload(&cfg, &res_repeat, true, &repeat_backups);
+            assert!(
+                repeat_payload.get("preserved_backups").is_none(),
+                "completion_payload must omit preserved_backups when already ACKed"
+            );
             crate::sync::remove_sync_index(&local_str, &cfg.remote_folder);
         }
 
@@ -6510,6 +6554,39 @@ fn round4_bulk_recovery_full_incremental_unsettled_sync_now_and_delete_local_mut
             assert!(
                 svc_post_fail.take_wrote_local_files(),
                 "successful promotion followed by verification failure MUST mark wrote_local_files=true"
+            );
+
+            // 5c. Initially ABSENT destination whose promotion succeeds (backup_path: None)
+            //     and post-install verification fails: must still mark wrote_local_files=true
+            //     via explicit `destination_mutated: true`.
+            let absent_p = root.path().join("absent_verify_fail.txt");
+            assert!(!absent_p.exists());
+            let mut remote_absent = MemRemote::new();
+            remote_absent.put(
+                "/remote/absent_verify_fail.txt",
+                b"newly-promoted-bytes",
+                SYNCED_AT + 90,
+            );
+            let mut svc_absent_fail = CloudService::new();
+            svc_absent_fail.force_packaged_download_guard = true;
+            svc_absent_fail.simulate_post_promote_verify_failure = true;
+            svc_absent_fail.init(cfg.clone()).await;
+            let res_absent_fail = svc_absent_fail
+                .perform_full_sync_with_provider(&mut remote_absent)
+                .await
+                .unwrap();
+            assert!(
+                !res_absent_fail.errors.is_empty(),
+                "post-promote verification failure on absent destination must report an error"
+            );
+            assert_eq!(
+                std::fs::read(&absent_p).unwrap(),
+                b"newly-promoted-bytes",
+                "promoted file must exist on disk for absent destination"
+            );
+            assert!(
+                svc_absent_fail.take_wrote_local_files(),
+                "successful promotion on initially absent destination followed by verify failure MUST mark wrote_local_files=true"
             );
             crate::sync::remove_sync_index(&local_str, &cfg.remote_folder);
         }

@@ -1098,10 +1098,14 @@ pub enum TransactionalReplaceError {
     RolledBackVerified { message: String },
     /// Destination diverged concurrently, rollback could not reclaim an
     /// occupied destination, or post-install verification failed (backup
-    /// preserved on disk). Caller MUST keep recovery protection active.
+    /// preserved on disk when replacing an existing file). Caller MUST keep
+    /// recovery protection active; `destination_mutated` explicitly indicates
+    /// whether the local destination was modified on disk (including a newly
+    /// promoted file whose post-install verification failed without a backup).
     Unrecovered {
         message: String,
         backup_path: Option<String>,
+        destination_mutated: bool,
     },
 }
 
@@ -1109,6 +1113,20 @@ impl TransactionalReplaceError {
     pub fn message(&self) -> &str {
         match self {
             Self::RolledBackVerified { message } | Self::Unrecovered { message, .. } => message,
+        }
+    }
+
+    /// True when the local destination on disk was modified (for example,
+    /// promotion succeeded before post-install verification failed, or
+    /// rollback failed to restore the destination), independent of whether a
+    /// sibling backup file exists.
+    pub fn destination_mutated(&self) -> bool {
+        match self {
+            Self::RolledBackVerified { .. } => false,
+            Self::Unrecovered {
+                destination_mutated,
+                ..
+            } => *destination_mutated,
         }
     }
 }
@@ -1187,6 +1205,7 @@ pub fn run_transactional_replace<O: TransactionalReplaceOps>(
                 Err(TransactionalReplaceError::Unrecovered {
                     message: e,
                     backup_path: None,
+                    destination_mutated: false,
                 })
             };
         }
@@ -1198,6 +1217,7 @@ pub fn run_transactional_replace<O: TransactionalReplaceOps>(
             return Err(TransactionalReplaceError::Unrecovered {
                 message: e,
                 backup_path: None,
+                destination_mutated: false,
             });
         }
     };
@@ -1224,6 +1244,7 @@ pub fn run_transactional_replace<O: TransactionalReplaceOps>(
                             "Download install failed ({promote_err}); restored destination could not be re-verified"
                         ),
                         backup_path: None,
+                        destination_mutated: true,
                     })
                 }
             }
@@ -1235,6 +1256,7 @@ pub fn run_transactional_replace<O: TransactionalReplaceOps>(
                         "Download install failed ({promote_err}) and original backup preserved at {backup_loc} ({rollback_err})"
                     ),
                     backup_path: Some(backup_loc),
+                    destination_mutated: true,
                 })
             }
         };
@@ -1255,6 +1277,7 @@ pub fn run_transactional_replace<O: TransactionalReplaceOps>(
                     "{verify_err}; recoverable original backup preserved at {backup_loc}"
                 ),
                 backup_path: Some(backup_loc),
+                destination_mutated: true,
             })
         }
     }
