@@ -2678,6 +2678,13 @@ pub fn scp_fallback_allowed(config: &ProviderConfig) -> bool {
 /// The most bytes one Dosya SFTP upload can carry (352 MiB).
 const DOSYA_SFTP_UPLOAD_CEILING: u64 = 352 * 1024 * 1024;
 
+/// True for a server whose RMDIR deletes a folder together with its content
+/// instead of refusing a non-empty one: `rmdir` lists first there. Today that
+/// is Dosya's gateway, the same host as [`sftp_upload_ceiling`].
+pub(crate) fn rmdir_takes_contents(host: &str) -> bool {
+    sftp_upload_ceiling(host).is_some()
+}
+
 /// The largest file one upload can carry on an SFTP gateway that caps it.
 ///
 /// Dosya's gateway (`sftp.dosya.dev`, port 2222) buffers an upload until its
@@ -4574,6 +4581,11 @@ impl StorageProvider for SftpProvider {
 
     async fn rmdir(&mut self, path: &str) -> Result<(), ProviderError> {
         in_scp_mode!(self.rmdir(path).await);
+        // Dosya's SFTP gateway removes a folder with its content on RMDIR
+        // (vendor docs), so the refusal below never comes: look first.
+        if rmdir_takes_contents(&self.config.host) {
+            self.refuse_non_empty_dir(path).await?;
+        }
         let sftp = self.get_sftp()?;
         let full_path = self.normalize_path(path);
 
@@ -7753,6 +7765,14 @@ mod tests {
             }
             other => panic!("expected FileTooLarge, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn only_the_dosya_gateway_is_listed_before_an_rmdir() {
+        assert!(rmdir_takes_contents("sftp.dosya.dev"));
+        assert!(rmdir_takes_contents("SFTP.Dosya.Dev."));
+        assert!(!rmdir_takes_contents("sftp.dosya.dev.example"));
+        assert!(!rmdir_takes_contents("sftp.example.com"));
     }
 
     #[test]
