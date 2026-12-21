@@ -12427,7 +12427,8 @@ impl SetAsideRecord {
 
     /// What [`Self::mark_linked`] appends, the field and its NUL in one
     /// write: the move on one volume linked the entry at its destination
-    /// itself.
+    /// itself. Only the moves that link (every platform but Windows) write it.
+    #[cfg(not(windows))]
     const LINKED: &'static [u8] = b"linked\0";
 
     /// The entry is now also at the destination the record names, by the
@@ -12435,6 +12436,7 @@ impl SetAsideRecord {
     /// leaves the folder. Only a record that says so lets the recovery drop
     /// the entry as a second name: a link to the same file made there by
     /// someone else does not prove the move published it.
+    #[cfg(not(windows))]
     fn mark_linked(&self) -> std::io::Result<()> {
         use std::io::Write;
         let mut file = self.claim.file();
