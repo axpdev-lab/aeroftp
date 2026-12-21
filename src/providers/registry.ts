@@ -2244,7 +2244,7 @@ export const PROVIDERS: ProviderConfig[] = [
             'Use a dos_ API key as the password: Read-only or Full scope, SFTP allowed, not anchored to a folder and with no IP allowlist (such keys are refused over SFTP)',
             'The server key is ED25519 SHA256:on10rX3hp/rGeg5i9oZ6OUb5+mPgMKmvT/oH1U1k5Mw: compare it with the fingerprint shown when you first connect',
             'The root lists your workspaces; files go inside /<workspace>/',
-            'One upload can be at most 352 MiB and cannot be resumed; use the S3 method for larger files',
+            'One upload can be at most 352 MiB and cannot be resumed; use the Dosya API or S3 method for larger files',
             'Five failed logins from one IP within a minute block that IP for 15 minutes',
         ],
     },
