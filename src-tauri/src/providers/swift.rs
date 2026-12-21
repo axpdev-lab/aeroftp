@@ -3010,6 +3010,10 @@ mod tests {
         assert!(message.contains("Copied 1 of 2"), "{message}");
         assert!(message.contains("left untouched"), "{message}");
         assert!(!message.contains("remove e"), "{message}");
+        assert!(
+            message.contains("check it before removing anything"),
+            "{message}"
+        );
         let puts: Vec<String> = log
             .lock()
             .unwrap()

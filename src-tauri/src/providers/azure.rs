@@ -278,7 +278,7 @@ fn conditional_write_error(
         ));
     }
     let message = format!(
-        "{what} failed ({status} {}): {}",
+        "{what} failed (HTTP {status} {}): {}",
         code.unwrap_or("without an error code"),
         sanitize_api_error(body)
     );
@@ -4026,6 +4026,7 @@ mod tests {
             ] {
                 let error = partial_blob_copy(0, 2, "d", "e", "d/a.txt", error);
                 let text = error.to_string();
+                let fallback = crate::copy_fallback::should_attempt_copy_fallback(&error);
                 let kind = match error {
                     ProviderError::AlreadyExists(_) => "exists",
                     ProviderError::ServerError(_) => "refused",
@@ -4039,6 +4040,8 @@ mod tests {
                     "{text}"
                 );
                 assert!(expected == "exists" || text.contains(code), "{text}");
+                // Only a service that cannot copy leaves another way open.
+                assert_eq!(fallback, status == 501, "{text}");
             }
         }
     }

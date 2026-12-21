@@ -412,6 +412,9 @@ pub struct OneDriveProvider {
     /// Bearer token for the double, instead of the OAuth manager's.
     #[cfg(test)]
     test_access_token: Option<String>,
+    /// How many times the authorization header was read.
+    #[cfg(test)]
+    test_token_reads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 /// Characters a OneDrive name cannot hold.
@@ -449,6 +452,8 @@ impl OneDriveProvider {
             api_origin_override: None,
             #[cfg(test)]
             test_access_token: None,
+            #[cfg(test)]
+            test_token_reads: Default::default(),
         }
     }
 
@@ -649,6 +654,8 @@ impl OneDriveProvider {
         use secrecy::ExposeSecret;
         #[cfg(test)]
         if let Some(token) = &self.test_access_token {
+            self.test_token_reads
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             return HeaderValue::from_str(&format!("Bearer {token}"))
                 .map_err(|e| ProviderError::Other(format!("Invalid token: {}", e)));
         }
@@ -4294,6 +4301,52 @@ mod tests {
             "Graph was asked and accepted the copy"
         );
         assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// Review of #1752: reading the token can refresh it over the network. A
+    /// Stop pressed during the read made for the copy request itself is seen
+    /// before that request is sent.
+    #[tokio::test]
+    async fn a_stop_during_the_token_read_of_the_copy_starts_nothing() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+        // The last token read of a whole copy is the copy request's own.
+        let (mut p, _, _) = copy_double(vec![(303, "")]).await;
+        p.server_side_copy("/a.txt", "/b.txt").await.expect("copy");
+        let last_read = p.test_token_reads.load(Ordering::SeqCst);
+
+        struct StopAtRead {
+            reads: Arc<AtomicUsize>,
+            at: usize,
+            accepted: AtomicBool,
+        }
+        impl crate::providers::ServerCopyObserver for StopAtRead {
+            fn planned(&self, _: u64, _: Option<u64>) {}
+            fn object_done(&self, _: &str, _: Option<u64>) {}
+            fn should_stop(&self) -> bool {
+                self.reads.load(Ordering::SeqCst) >= self.at
+            }
+            fn server_job_continues(&self) {
+                self.accepted.store(true, Ordering::SeqCst);
+            }
+        }
+        let (mut p, _, _) = copy_double(vec![IN_PROGRESS]).await;
+        let observer = StopAtRead {
+            reads: Arc::clone(&p.test_token_reads),
+            at: last_read,
+            accepted: AtomicBool::new(false),
+        };
+        let outcome = p
+            .server_side_copy_observed("/a.txt", "/b.txt", &observer)
+            .await;
+        assert!(
+            matches!(outcome, Err(ProviderError::Cancelled)),
+            "{outcome:?}"
+        );
+        assert!(
+            !observer.accepted.load(Ordering::SeqCst),
+            "Graph was asked and accepted the copy"
+        );
     }
 
     /// CodeRabbit on #1752: a redirect that names neither the item nor a
