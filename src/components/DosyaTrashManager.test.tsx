@@ -77,7 +77,8 @@ describe('the Dosya trash manager', () => {
         await selectSecondRow();
         click(button('contextMenu.permanentDelete'));
         await flush();
-        expect(host.querySelectorAll('[role="dialog"] button').length).toBeGreaterThan(0);
+        // The manager is a dialog too: the confirmation is the one above it.
+        expect([...host.querySelectorAll('[role="dialog"] button')].some(b => b.textContent === 'common.cancel')).toBe(true);
         click(rows()[0]);
         await flush();
         expect([...host.querySelectorAll('[role="dialog"] button')].some(b => b.textContent === 'common.cancel')).toBe(false);
