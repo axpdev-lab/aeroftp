@@ -1505,7 +1505,7 @@ impl StorageProvider for InternxtProvider {
     }
 
     fn account_email(&self) -> Option<String> {
-        Some(self.config.email.clone())
+        self.connected.then(|| self.config.email.clone())
     }
 
     fn sync_namespace_identity(&self) -> Option<String> {
@@ -1518,6 +1518,7 @@ impl StorageProvider for InternxtProvider {
     }
 
     async fn connect(&mut self) -> Result<(), ProviderError> {
+        self.connected = false;
         self.account_id = None;
         let email = self.config.email.clone();
         // INT-023: use expose_secret() inline, avoid storing password in a plain String
@@ -4441,6 +4442,7 @@ mod tests {
     async fn internxt_identity_prefers_uuid_and_never_uses_email() {
         let mut provider = test_provider();
         assert!(provider.sync_namespace_identity().is_none());
+        assert!(provider.account_email().is_none());
 
         connect_account_for_test(&mut provider, "uuid-a", "user-a");
         let stable = serde_json::json!(["internxt", "uuid-a"]).to_string();
@@ -4473,6 +4475,7 @@ mod tests {
 
         provider.disconnect().await.unwrap();
         assert!(provider.account_id.is_none());
+        assert!(provider.account_email().is_none());
         assert!(provider.sync_namespace_identity().is_none());
     }
 
