@@ -3611,6 +3611,15 @@ const COPY_MONITOR_POLL: std::time::Duration = if cfg!(test) {
 };
 /// Monitor reads in a row that may fail (network, 5xx) before the wait ends.
 const COPY_MONITOR_FAILURES: u32 = 5;
+/// How long the monitor may answer the same thing (status and percentage)
+/// before the wait ends. A copy that moves keeps the wait open however long
+/// it runs; a job stuck in one state, or in a status Graph adds later, does
+/// not hold the paste forever.
+const COPY_MONITOR_STALL: std::time::Duration = if cfg!(test) {
+    std::time::Duration::from_millis(60)
+} else {
+    std::time::Duration::from_secs(600)
+};
 
 /// Wait until the Graph copy behind `monitor` ends. The monitor URL is
 /// pre-authenticated and may be on another host, so no token is sent to
@@ -3626,6 +3635,8 @@ async fn wait_for_copy_monitor(
         .build()
         .map_err(|e| ProviderError::ConnectionFailed(e.to_string()))?;
     let mut failures = 0;
+    let mut last_seen: Option<String> = None;
+    let mut unchanged_since = std::time::Instant::now();
     loop {
         if observer.should_stop() {
             return Err(ProviderError::Cancelled);
@@ -3650,7 +3661,24 @@ async fn wait_for_copy_monitor(
                     sanitize_api_error(reason)
                 )));
             }
-            Some(_) => failures = 0,
+            Some(status) => {
+                failures = 0;
+                let seen = format!(
+                    "{status} {}",
+                    answer
+                        .as_ref()
+                        .map_or(serde_json::Value::Null, |a| a["percentageComplete"].clone())
+                );
+                if last_seen.as_deref() != Some(seen.as_str()) {
+                    last_seen = Some(seen);
+                    unchanged_since = std::time::Instant::now();
+                } else if unchanged_since.elapsed() >= COPY_MONITOR_STALL {
+                    return Err(ProviderError::Other(format!(
+                        "Stopped waiting for the copy: the server has reported it as {status} without progress for {} minutes, and may still complete it",
+                        COPY_MONITOR_STALL.as_secs() / 60
+                    )));
+                }
+            }
             None => {
                 failures += 1;
                 if failures >= COPY_MONITOR_FAILURES {
@@ -4013,6 +4041,41 @@ mod tests {
             reads.load(std::sync::atomic::Ordering::SeqCst),
             super::COPY_MONITOR_FAILURES as usize
         );
+    }
+
+    /// Quick F8: a job that keeps answering the same non-final state ends
+    /// the wait instead of holding the paste forever; a copy that moves
+    /// is waited for however long it runs.
+    #[tokio::test]
+    async fn a_copy_stuck_in_one_state_ends_the_wait_saying_so() {
+        let (mut p, _, _) = copy_double(vec![(202, r#"{"status":"waiting"}"#)]).await;
+        let error = p
+            .server_side_copy("/a.txt", "/b.txt")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("Stopped waiting for the copy"), "{error}");
+        assert!(error.contains("may still complete it"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_copy_that_keeps_moving_is_waited_for_past_the_stall_bound() {
+        // 40 reads at 5 ms each outlast the 60 ms bound, but every one moves.
+        let mut answers: Vec<(u16, &'static str)> = (0..40)
+            .map(|n| {
+                (
+                    202,
+                    &*Box::leak(
+                        format!(r#"{{"status":"inProgress","percentageComplete":{n}}}"#)
+                            .into_boxed_str(),
+                    ),
+                )
+            })
+            .collect();
+        answers.push((200, r#"{"status":"completed"}"#));
+        let (mut p, reads, _) = copy_double(answers).await;
+        p.server_side_copy("/a.txt", "/b.txt").await.unwrap();
+        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 41);
     }
 
     #[tokio::test]
