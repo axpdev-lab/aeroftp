@@ -1101,6 +1101,7 @@ impl StorageProvider for YandexDiskProvider {
 
         self.authenticated_account = None;
         self.authenticated_login = None;
+        self.resume_account = uuid::Uuid::new_v4().to_string();
         let resp = self
             .client
             .get(format!("{}/", self.api_base()))
@@ -1118,15 +1119,14 @@ impl StorageProvider for YandexDiskProvider {
             ProviderError::ConnectionFailed(format!("Failed to parse disk info: {}", e))
         })?;
         if let Some(user) = info.user {
-            self.authenticated_login = (!user.login.is_empty()).then(|| user.login.clone());
-            let account = if user.uid.is_empty() {
-                user.login
-            } else {
-                user.uid
-            };
-            if !account.is_empty() {
-                self.resume_account = account.clone();
-                self.authenticated_account = Some(account);
+            let has_uid = !user.uid.is_empty();
+            let has_login = !user.login.is_empty();
+            self.authenticated_login = has_login.then(|| user.login.clone());
+            if has_uid {
+                self.resume_account = user.uid;
+            }
+            if has_uid || has_login {
+                self.authenticated_account = Some(self.resume_account.clone());
             }
         }
 
@@ -2104,6 +2104,53 @@ mod tests {
         provider.connect().await.unwrap();
         assert!(provider.account_email().is_none());
         assert!(provider.sync_namespace_identity().is_none());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn sync_namespace_uses_uid_or_a_connection_id_never_login() {
+        use super::*;
+        let body = std::sync::Arc::new(std::sync::Mutex::new(serde_json::json!({
+            "user": {"uid": "uid-1", "login": "shared@example.test"}
+        })));
+        let response = body.clone();
+        let app = axum::Router::new().route(
+            "/",
+            axum::routing::get(move || {
+                let response = response.clone();
+                async move { axum::Json(response.lock().unwrap().clone()) }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut provider =
+            YandexDiskProvider::new("token".into(), None).with_test_api_base(&endpoint);
+
+        provider.connect().await.unwrap();
+        assert_eq!(provider.sync_namespace_identity().as_deref(), Some("uid-1"));
+        provider.connect().await.unwrap();
+        assert_eq!(provider.sync_namespace_identity().as_deref(), Some("uid-1"));
+
+        body.lock().unwrap()["user"]["uid"] = serde_json::json!("");
+        provider.connect().await.unwrap();
+        let first_connection = provider.sync_namespace_identity().unwrap();
+        assert_ne!(first_connection, "uid-1");
+        assert!(!first_connection.contains("shared@example.test"));
+        assert_eq!(
+            provider.account_email().as_deref(),
+            Some("shared@example.test")
+        );
+
+        body.lock().unwrap()["user"]["login"] = serde_json::json!("renamed@example.test");
+        provider.connect().await.unwrap();
+        let second_connection = provider.sync_namespace_identity().unwrap();
+        assert_ne!(first_connection, second_connection);
+        assert!(!second_connection.contains("renamed@example.test"));
+        assert_eq!(
+            provider.account_email().as_deref(),
+            Some("renamed@example.test")
+        );
         server.abort();
     }
 
