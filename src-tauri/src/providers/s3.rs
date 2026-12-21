@@ -6995,10 +6995,9 @@ impl StorageProvider for S3Provider {
                     self.reply_text(&body)
                 )))
             }
-            StatusCode::NOT_FOUND => Err(ProviderError::NotFound(format!(
-                "Bucket '{}' not found",
-                self.config.bucket
-            ))),
+            StatusCode::NOT_FOUND => Err(ProviderError::NotFound(
+                self.bucket_not_found_message().await,
+            )),
             status => {
                 let body = response.text().await.unwrap_or_default();
                 debug!(
@@ -11182,6 +11181,9 @@ fn tigris_dotted_bucket_message(bucket: &str) -> String {
          bucket name without dots, or turn on Path-Style Access for this profile."
     )
 }
+
+#[path = "s3_bucket_location.rs"]
+mod bucket_location;
 
 #[cfg(test)]
 mod tests {
