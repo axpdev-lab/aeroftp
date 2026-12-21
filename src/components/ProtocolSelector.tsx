@@ -38,7 +38,7 @@ import { ResetEndpointLink } from './common/ResetEndpointLink';
 import { s3ConnectionPort, s3ShownEndpoint } from '../providers/presetEndpoint';
 import { Bucket } from './connectionMethodIcons';
 import { DiscoverableTargetField, regionFromDiscoveredTarget, type ConnectionTarget } from './common/DiscoverableTargetField';
-import { GoogleDriveLogo, GooglePhotosLogo, DropboxLogo, OneDriveLogo, BoxLogo, PCloudLogo, AzureLogo, FilenLogo, FourSharedLogo, ZohoWorkDriveLogo, InternxtLogo, ProtonDriveLogo, KDriveLogo, JottacloudLogo, DrimeCloudLogo, FileLuLogo, KoofrLogo, OpenDriveLogo, YandexDiskLogo, GitHubLogo, GitLabLogo, BlompLogo, FeliCloudLogo, TabDigitalLogo, ImmichLogo, TwakeLogo, ImageKitLogo, UploadcareLogo, CloudinaryLogo } from './ProviderLogos';
+import { GoogleDriveLogo, GooglePhotosLogo, DropboxLogo, OneDriveLogo, BoxLogo, PCloudLogo, AzureLogo, FilenLogo, FourSharedLogo, ZohoWorkDriveLogo, InternxtLogo, ProtonDriveLogo, KDriveLogo, JottacloudLogo, DrimeCloudLogo, FileLuLogo, KoofrLogo, OpenDriveLogo, YandexDiskLogo, GitHubLogo, GitLabLogo, BlompLogo, FeliCloudLogo, TabDigitalLogo, ImmichLogo, TwakeLogo, ImageKitLogo, UploadcareLogo, CloudinaryLogo, DosyaLogo } from './ProviderLogos';
 
 // Google Drive, Google Photos, Dropbox and OneDrive used to be redrawn here as
 // local copies. The 2026 mark refresh (#347, Ehud) updated the canonical ones in
@@ -312,6 +312,16 @@ const getProtocols = (t: (key: string, params?: Record<string, string>) => strin
         tooltip: t('protocol.fileluTooltip'),
     },
     {
+        type: 'dosya',
+        name: 'Dosya',
+        icon: <DosyaLogo size={18} />,
+        description: t('protocol.dosyaDesc'),
+        badge: 'API',
+        color: 'text-green-600',
+        isCloudStorage: true,
+        tooltip: t('protocol.dosyaTooltip'),
+    },
+    {
         type: 'fourshared',
         name: '4shared',
         icon: <FourSharedLogo size={18} />,
@@ -476,6 +486,7 @@ const PROTOCOLS_FALLBACK: ProtocolFallbackInfo[] = withConnectionDefaults<Omit<P
     { type: 'filen', name: 'Filen', icon: <FilenLogo size={18} />, badge: 'E2E 256-bit', color: 'text-emerald-600', isCloudStorage: true },
     { type: 'drime', name: 'Drime', icon: <DrimeCloudLogo size={18} />, badge: 'API', color: 'text-green-500', isCloudStorage: true },
     { type: 'filelu', name: 'FileLu', icon: <FileLuLogo size={18} />, badge: 'API', color: 'text-sky-500', isCloudStorage: true },
+    { type: 'dosya', name: 'Dosya', icon: <DosyaLogo size={18} />, badge: 'API', color: 'text-green-600', isCloudStorage: true },
     { type: 'fourshared', name: '4shared', icon: <FourSharedLogo size={18} />, badge: 'OAuth', isOAuth: true, isCloudStorage: true },
     { type: 'kdrive', name: 'kDrive', icon: <KDriveLogo size={18} />, badge: 'API', color: 'text-blue-500', isCloudStorage: true },
     { type: 'jottacloud', name: 'Jottacloud', icon: <JottacloudLogo size={18} />, badge: 'API', color: 'text-purple-500', isCloudStorage: true },

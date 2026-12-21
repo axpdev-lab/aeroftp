@@ -474,6 +474,20 @@
       "defaultHost": "api.uploadcare.com"
     },
     {
+      "token": "dosya",
+      "backend": "dosya",
+      "aliases": [],
+      "credentialKind": "server",
+      "defaultPort": 443,
+      "creation": "profile",
+      "frontend": true,
+      "defaultOptions": {},
+      "requiredOptions": [],
+      "nativeProviderId": "dosya",
+      "devOnly": false,
+      "defaultHost": "api.dosya.dev"
+    },
+    {
       "token": "backblaze",
       "backend": "backblaze",
       "aliases": [
@@ -781,6 +795,16 @@
         "pathStyle": true,
         "region": "us-east-1",
         "endpoint": "https://api.dosya.dev/s3"
+      },
+      "firstRegion": null
+    },
+    {
+      "id": "dosya",
+      "protocol": "dosya",
+      "generic": false,
+      "defaults": {
+        "server": "api.dosya.dev",
+        "port": 443
       },
       "firstRegion": null
     },

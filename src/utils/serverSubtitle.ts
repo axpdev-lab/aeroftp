@@ -80,6 +80,13 @@ export const getServerSubtitle = (
         return showUsername ? hostPort : '';
     }
 
+    // Dosya: the user is a fixed placeholder (the key is the password), so
+    // the card names the workspace the profile opens, else the API host.
+    if (proto === 'dosya') {
+        const workspace = typeof server.options?.bucket === 'string' ? server.options.bucket.trim() : '';
+        return showUsername ? (workspace || host) : '';
+    }
+
     // Native API providers known to store opaque identifiers in `username`.
     // These providers (Jotta, kDrive, Drime, FileLu, Internxt, Koofr,
     // OpenDrive, Yandex Disk) authenticate via API key / login token / OAuth

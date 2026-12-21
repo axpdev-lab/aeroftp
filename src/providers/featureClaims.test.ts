@@ -51,6 +51,7 @@ const BACKENDS_BY_PROTOCOL: Record<string, string[]> = {
     uploadcare: ['uploadcare.rs'],
     cloudinary: ['cloudinary.rs'],
     imagekit: ['imagekit.rs'],
+    dosya: ['dosya.rs'],
 };
 
 /** How each flag is kept. `sync` runs on the generic transfer operations every backend has. */
@@ -82,6 +83,8 @@ const BACKEND_BY_ROW: Record<string, string> = {
     drime: 'drime_cloud.rs',
     filelu: 'filelu.rs',
     jottacloud: 'jottacloud.rs',
+    // One logo for four surfaces: the API row by name.
+    'Dosya (API)': 'dosya.rs',
     'amazon-s3': 's3.rs',
     backblaze: 'b2.rs',
     nextcloud: 'webdav.rs',

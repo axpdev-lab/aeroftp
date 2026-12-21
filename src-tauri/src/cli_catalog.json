@@ -775,6 +775,14 @@
     ],
     "protocols": [
       {
+        "label": "API",
+        "protocol": "dosya",
+        "providerId": null,
+        "paid": false,
+        "category": "cloud-storage",
+        "note": null
+      },
+      {
         "label": "S3",
         "protocol": "s3",
         "providerId": "dosya-s3",

@@ -379,7 +379,20 @@ const NATIVE_API_PROTOCOLS: &[&str] = &[
     "jottacloud",
     "github",
     "gitlab",
+    "dosya",
 ];
+
+/// The workspace a native Dosya profile reads: `workspace_id` or `workspace`
+/// (CLI options, launch URLs), or `bucket` (the connection form and the rclone
+/// import). Workspace ids are global (`ws_...`).
+fn dosya_workspace(options: Option<&serde_json::Value>) -> Option<String> {
+    let options = options?.as_object()?;
+    ["workspace_id", "workspace", "bucket"]
+        .iter()
+        .filter_map(|key| options.get(*key)?.as_str())
+        .map(|w| w.trim().to_ascii_lowercase())
+        .find(|w| !w.is_empty())
+}
 
 /// True when `proto` is a provider's native REST API protocol (Koofr, kDrive,
 /// MEGA, Filen, …) rather than a generic transport (webdav / s3 / ftp / sftp) or
@@ -905,6 +918,20 @@ pub fn dedup_key(profile: &ProfileView<'_>) -> String {
     if proto == "aerocloud" {
         // AeroCloud profiles always represent a single logical drive per id.
         return format!("aerocloud:{}", profile.id);
+    }
+
+    // Native Dosya signs in with a dos_ API key alone: the profile holds no
+    // user, and the key is in the vault, out of a profile's reach. The
+    // workspace is what the quota belongs to, so two profiles on one
+    // workspace (two keys of it) are one drive; with none saved the key
+    // picks the only workspace it reaches, which a profile cannot tell, so
+    // it stays its own. Not the email family of WebDAV and SFTP: a native
+    // profile has no email to join it on.
+    if proto == "dosya" {
+        return match dosya_workspace(profile.options) {
+            Some(workspace) => format!("api:dosya:{workspace}"),
+            None => format!("id:{}", profile.id),
+        };
     }
 
     if NATIVE_API_PROTOCOLS.contains(&proto) {
