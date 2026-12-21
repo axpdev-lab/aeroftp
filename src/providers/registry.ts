@@ -2608,7 +2608,8 @@ export const PROVIDERS: ProviderConfig[] = [
         category: 'oauth',
         icon: 'Cloud',
         color: '#16A34A',
-        stable: true,
+        // Not verified live yet (Tier 0 pending).
+        stable: false,
         fields: [
             {
                 key: 'password',
