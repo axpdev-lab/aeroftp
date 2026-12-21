@@ -186,6 +186,7 @@ pub struct GitLabProvider {
     connected: bool,
     account_name: Option<String>,
     account_email: Option<String>,
+    account_id: Option<u64>,
     default_branch: String,
     project_visibility: String,
     repo_size: Option<u64>,
@@ -218,6 +219,7 @@ impl GitLabProvider {
             connected: false,
             account_name: None,
             account_email: None,
+            account_id: None,
             default_branch: String::from("main"),
             project_visibility: String::new(),
             repo_size: None,
@@ -673,21 +675,38 @@ impl StorageProvider for GitLabProvider {
         self.account_email.clone()
     }
 
+    fn endpoint_identity(&self) -> crate::transfer_dag::EndpointIdentity {
+        let mut endpoint = crate::transfer_dag::EndpointIdentity::new(
+            self.provider_type().to_string(),
+            self.client.api_base(),
+            self.account_email().unwrap_or_default(),
+        );
+        if let Some(identity) = self.sync_namespace_identity() {
+            endpoint.account = identity;
+        }
+        endpoint
+    }
+
     /// The account, the project and the branch the listing reads (the
     /// configured branch or the project's default one resolved at connect).
     /// Another branch of the same project is another tree, so a sync index
     /// of one never serves the other as a baseline.
     fn sync_namespace_identity(&self) -> Option<String> {
         let branch = self.active_branch();
-        (self.connected && !branch.is_empty()).then(|| {
-            serde_json::json!(["gitlab", self.account_email, self.project_path, branch]).to_string()
+        (self.connected && !branch.is_empty() && self.project_id.is_some()).then(|| {
+            serde_json::json!(["gitlab", self.account_id, self.project_id, branch]).to_string()
         })
     }
 
     async fn connect(&mut self) -> Result<(), ProviderError> {
+        self.account_id = None;
+        self.project_id = None;
         // 1. Validate token: GET /user
         match self.client.get_json::<GitLabUser>("/user").await {
             Ok(user) => {
+                self.account_id = Some(user.id.ok_or_else(|| {
+                    ProviderError::ParseError("GitLab /user response missing id".into())
+                })?);
                 self.account_name = user.name.clone().or(Some(user.username.clone()));
                 self.account_email = user
                     .email
@@ -748,6 +767,8 @@ impl StorageProvider for GitLabProvider {
 
     async fn disconnect(&mut self) -> Result<(), ProviderError> {
         self.connected = false;
+        self.account_id = None;
+        self.project_id = None;
         Ok(())
     }
 
@@ -1249,6 +1270,8 @@ mod tests {
             })
             .unwrap();
             provider.account_email = Some("alice@gitlab".into());
+            provider.account_id = Some(7);
+            provider.project_id = Some(42);
             provider.default_branch = default_branch.into();
             provider.connected = connected;
             provider.sync_namespace_identity()
@@ -1259,6 +1282,177 @@ mod tests {
         assert_ne!(provider("develop", "main", true).unwrap(), main);
         assert_eq!(provider("", "main", true).unwrap(), main);
         assert_ne!(provider("", "develop", true).unwrap(), main);
+    }
+
+    #[test]
+    fn gitlab_user_model_deserializes_stable_id() {
+        let user: GitLabUser = serde_json::from_value(serde_json::json!({
+            "id": 123,
+            "username": "alice",
+            "email": "alice@example.test",
+            "name": "Alice"
+        }))
+        .unwrap();
+        assert_eq!(user.id, Some(123));
+    }
+
+    async fn connect_with_gitlab_user(
+        user_status: u16,
+        user: serde_json::Value,
+    ) -> (
+        GitLabProvider,
+        Result<(), ProviderError>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use axum::response::IntoResponse;
+        let app = axum::Router::new().fallback(axum::routing::get(move |uri: axum::http::Uri| {
+            let user = user.clone();
+            async move {
+                if uri.path().ends_with("/user") {
+                    return (
+                        axum::http::StatusCode::from_u16(user_status).unwrap(),
+                        axum::Json(user),
+                    )
+                        .into_response();
+                }
+                if uri.path().ends_with("/projects/group%2Fproject") {
+                    return axum::Json(serde_json::json!({
+                        "id": 42,
+                        "name": "project",
+                        "path_with_namespace": "group/project",
+                        "default_branch": "main",
+                        "visibility": "private",
+                        "repository_size": 0
+                    }))
+                    .into_response();
+                }
+                if uri.path().ends_with("/repository/branches/main") {
+                    return axum::Json(serde_json::json!({
+                        "name": "main",
+                        "protected": false,
+                        "default": true,
+                        "can_push": false
+                    }))
+                    .into_response();
+                }
+                (
+                    axum::http::StatusCode::NOT_FOUND,
+                    axum::Json(serde_json::json!({"message": "Not Found"})),
+                )
+                    .into_response()
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api_base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut provider = GitLabProvider::new(GitLabConfig {
+            token: "t".into(),
+            api_base,
+            project_path: "group/project".into(),
+            branch: "main".into(),
+            initial_path: None,
+            accept_invalid_certs: false,
+        })
+        .unwrap();
+        let outcome = provider.connect().await;
+        (provider, outcome, server)
+    }
+
+    #[tokio::test]
+    async fn gitlab_connect_requires_user_id_except_for_project_tokens() {
+        let user = || {
+            serde_json::json!({
+                "id": 7,
+                "username": "alice",
+                "email": "shared@example.test",
+                "name": "Alice"
+            })
+        };
+        let (provider, outcome, server) = connect_with_gitlab_user(200, user()).await;
+        outcome.unwrap();
+        assert_eq!(
+            provider.sync_namespace_identity(),
+            Some(serde_json::json!(["gitlab", 7, 42, "main"]).to_string())
+        );
+        server.abort();
+
+        let (provider, outcome, server) = connect_with_gitlab_user(401, user()).await;
+        outcome.unwrap();
+        assert_eq!(
+            provider.sync_namespace_identity(),
+            Some(serde_json::json!(["gitlab", null, 42, "main"]).to_string())
+        );
+        server.abort();
+
+        let (provider, outcome, server) = connect_with_gitlab_user(
+            200,
+            serde_json::json!({"username": "alice", "email": "shared@example.test"}),
+        )
+        .await;
+        assert!(matches!(outcome, Err(ProviderError::ParseError(_))));
+        assert!(provider.sync_namespace_identity().is_none());
+        server.abort();
+    }
+
+    #[test]
+    fn gitlab_endpoint_identity_distinguishes_instances() {
+        let provider = |api_base: &str| {
+            let mut provider = GitLabProvider::new(GitLabConfig {
+                token: "t".into(),
+                api_base: api_base.into(),
+                project_path: "group/project".into(),
+                branch: "main".into(),
+                initial_path: None,
+                accept_invalid_certs: false,
+            })
+            .unwrap();
+            provider.account_id = Some(7);
+            provider.project_id = Some(42);
+            provider.connected = true;
+            provider.endpoint_identity()
+        };
+        let first = provider("https://one.example/api/v4");
+        let second = provider("https://two.example/api/v4");
+        assert_ne!(first, second);
+        assert_eq!(first.host, "https://one.example/api/v4");
+        assert_eq!(second.host, "https://two.example/api/v4");
+    }
+
+    #[tokio::test]
+    async fn gitlab_sync_identity_uses_stable_user_and_project_ids_not_email() {
+        let mut provider = GitLabProvider::new(GitLabConfig {
+            token: "t".into(),
+            api_base: "https://gitlab.example/api/v4".into(),
+            project_path: "group/project".into(),
+            branch: "main".into(),
+            initial_path: None,
+            accept_invalid_certs: false,
+        })
+        .unwrap();
+        assert!(provider.sync_namespace_identity().is_none());
+        provider.account_email = Some("shared@example.test".into());
+        provider.account_id = Some(7);
+        provider.project_id = Some(42);
+        provider.connected = true;
+        let initial = provider.sync_namespace_identity().unwrap();
+        assert!(!initial.contains("shared@example.test"));
+
+        provider.account_email = Some("renamed@example.test".into());
+        assert_eq!(provider.sync_namespace_identity().unwrap(), initial);
+        provider.account_id = Some(8);
+        assert_ne!(provider.sync_namespace_identity().unwrap(), initial);
+
+        provider.account_id = None;
+        provider.project_id = Some(42);
+        let project_token = provider.sync_namespace_identity().unwrap();
+        assert!(!project_token.contains("renamed@example.test"));
+        provider.account_email = None;
+        assert_eq!(provider.sync_namespace_identity().unwrap(), project_token);
+
+        provider.disconnect().await.unwrap();
+        assert!(provider.sync_namespace_identity().is_none());
+        assert!(provider.account_id.is_none());
+        assert!(provider.project_id.is_none());
     }
 
     #[tokio::test]
