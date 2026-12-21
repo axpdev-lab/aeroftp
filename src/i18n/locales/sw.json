@@ -343,7 +343,12 @@
                 "megacmdSetupFirst": "Sanidi MEGAcmd kwanza",
                 "megacmdFetchUrlTitle": "Endesha {cmd} na ujaze URL kiotomatiki",
                 "fetchUrl": "Leta URL",
-                "megacmdWebdavHint": "Jina la mtumiaji na nenosiri vimeachwa kwa makusudi. AeroFTP huendesha \"{cmd}\" yenyewe wakati wa kuunganisha ili kuanzisha daraja na kusoma anwani hii: ni sawa kuiacha tupu. \"Leta URL\" ni uonyeshaji upya wa mkono wa hiari; badilisha mlango hapa ikiwa MEGAcmd inatumia mlango maalum."
+                "megacmdWebdavHint": "Jina la mtumiaji na nenosiri vimeachwa kwa makusudi. AeroFTP huendesha \"{cmd}\" yenyewe wakati wa kuunganisha ili kuanzisha daraja na kusoma anwani hii: ni sawa kuiacha tupu. \"Leta URL\" ni uonyeshaji upya wa mkono wa hiari; badilisha mlango hapa ikiwa MEGAcmd inatumia mlango maalum.",
+                "dosyaApiKey": "Ufunguo wa API",
+                "dosyaApiKeyHint": "Wasifu > Funguo za API kwenye dosya.dev. Ufunguo uliofungwa kwenye folda hufanya kazi kupitia WebDAV au S3 pekee.",
+                "dosyaWorkspace": "Kitambulisho cha eneo la kazi (si lazima)",
+                "dosyaWorkspacePlaceholder": "ws_...",
+                "dosyaWorkspaceHint": "Inahitajika tu wakati ufunguo unafikia zaidi ya eneo moja la kazi. Acha tupu ili kutumia lile pekee."
             },
             "manualStorageUnitLabel": "Kipimo cha {label}",
             "protonSwitch": {
@@ -549,7 +554,8 @@
             "makeAllPrivate": "Fanya zote za faragha",
             "dropboxRestoreLimit": "AeroFTP inaweza kurejesha matoleo ya faili yanayoweza kurejeshwa. Rejesha folda kutoka sehemu ya Faili zilizofutwa kwenye dropbox.com. Alama ya kuuliza inamaanisha kuwa Dropbox haikutambua aina ya kipengee.",
             "openWithDefaultApp": "Fungua kwa programu chaguomsingi",
-            "extractHereUncheckedConfirm": "Majina ndani ya {name} hayawezi kusomwa kabla ya kufungua, kwa hivyo AeroFTP haiwezi kukagua kama “Fungua Hapa” itaandika juu ya faili zilizopo katika folda hii. “Fungua kwenye Folda” haiandiki juu ya faili zilizopo kamwe."
+            "extractHereUncheckedConfirm": "Majina ndani ya {name} hayawezi kusomwa kabla ya kufungua, kwa hivyo AeroFTP haiwezi kukagua kama “Fungua Hapa” itaandika juu ya faili zilizopo katika folda hii. “Fungua kwenye Folda” haiandiki juu ya faili zilizopo kamwe.",
+            "dosyaTrashTitle": "Tupio la Dosya"
         },
         "transfer": {
             "transferring": "Inahamisha...",
@@ -2298,7 +2304,10 @@
             "discoverDosyaWebdav": "Dosya kupitia WebDAV kwa ufunguo wa API (5 GB bila malipo, kadi haihitajiki)",
             "discoverGmxWebdav": "Hifadhi ya wingu ya GMX kupitia WebDAV kwa nenosiri la programu (2 GB bila malipo)",
             "discoverMailcomWebdav": "Hifadhi ya wingu ya mail.com kupitia WebDAV kwa nenosiri la programu (2 GB bila malipo)",
-            "discoverDosyaSftp": "Dosya kupitia SFTP kwa ufunguo wa API (5 GB bila malipo, kadi haihitajiki)"
+            "discoverDosyaSftp": "Dosya kupitia SFTP kwa ufunguo wa API (5 GB bila malipo, kadi haihitajiki)",
+            "dosyaDesc": "Hifadhi ya wingu yenye tupio, matoleo na viungo vya kushiriki (5 GB bila malipo, kadi haihitajiki)",
+            "dosyaTooltip": "API asilia ya Dosya: unganisha kwa ufunguo wa API wa dos_ kutoka Wasifu > Funguo za API",
+            "discoverDosyaApi": "Dosya kupitia API yake asilia kwa ufunguo wa API: tupio, matoleo na viungo vya kushiriki (5 GB bila malipo, kadi haihitajiki)"
         },
         "shortcuts": {
             "title": "Njia za Mkato",
@@ -4989,7 +4998,8 @@
                 "sharedAlbum": "Kiungo cha albamu iliyoshirikiwa",
                 "megaPresignedS4": "Kiungo cha kushiriki / URL iliyotiwa sahihi awali (hadi siku 7 kwa S4)",
                 "autoPasswordExpiry": "Nenosiri (lililotengenezwa kiotomatiki) + muda wa kuisha",
-                "presigned": "URL iliyotiwa sahihi awali (hadi siku 7)"
+                "presigned": "URL iliyotiwa sahihi awali (hadi siku 7)",
+                "passwordExpiry": "Nenosiri + muda wa kuisha"
             }
         },
         "healthCheck": {
@@ -6619,6 +6629,12 @@
                     "apiDescription": "API asilia ya MEGA yenye barua pepe + nenosiri (+ TOTP ya hiari). Vipengele kamili: usimbaji fiche upande wa mteja, kiwango cha hifadhi, viungo vya kushiriki, picha ndogo.",
                     "webdavDescription": "Daraja la WebDAV la ndani linalohudumiwa na CLI rasmi ya MEGAcmd, bila jina kwenye 127.0.0.1. AeroFTP huendesha \"mega-webdav /\" kwa niaba yako unapounganisha, kwa hivyo hakuna hatua ya mkono.",
                     "s4Description": "Hifadhi ya vitu ya MEGA S4, inayooana na S3 (maeneo EU/CA). Ufunguo wa ufikiaji + ufunguo wa siri + ndoo. Inahitaji mpango wa Pro."
+                },
+                "dosya": {
+                    "apiDescription": "API asilia kwa ufunguo wako wa API wa dos_: tupio, matoleo, viungo vya kushiriki na kunakili upande wa seva",
+                    "s3Description": "Lango la S3 lenye jozi ya funguo za ufikiaji, kwa zana za S3 na bucket",
+                    "webdavDescription": "WebDAV kwa barua pepe ya akaunti yako na ufunguo wa API kama nenosiri",
+                    "sftpDescription": "SFTP kwa barua pepe ya akaunti yako na ufunguo wa API kama nenosiri"
                 }
             }
         },

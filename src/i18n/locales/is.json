@@ -343,7 +343,12 @@
                 "megacmdSetupFirst": "Settu upp MEGAcmd fyrst",
                 "megacmdFetchUrlTitle": "Keyra {cmd} og fylla út vefslóðina sjálfkrafa",
                 "fetchUrl": "Sækja vefslóð",
-                "megacmdWebdavHint": "Notandanafni og lykilorði er sleppt viljandi. AeroFTP keyrir sjálft „{cmd}“ við tengingu til að ræsa brúna og lesa þetta vistfang: það má vera autt. „Sækja vefslóð“ er valfrjáls handvirk uppfærsla; breyttu gáttinni hér ef MEGAcmd notar sérsniðna gátt."
+                "megacmdWebdavHint": "Notandanafni og lykilorði er sleppt viljandi. AeroFTP keyrir sjálft „{cmd}“ við tengingu til að ræsa brúna og lesa þetta vistfang: það má vera autt. „Sækja vefslóð“ er valfrjáls handvirk uppfærsla; breyttu gáttinni hér ef MEGAcmd notar sérsniðna gátt.",
+                "dosyaApiKey": "API-lykill",
+                "dosyaApiKeyHint": "Prófíll > API-lyklar á dosya.dev. Lykill sem er festur við möppu virkar aðeins yfir WebDAV eða S3.",
+                "dosyaWorkspace": "Auðkenni vinnusvæðis (valfrjálst)",
+                "dosyaWorkspacePlaceholder": "ws_...",
+                "dosyaWorkspaceHint": "Aðeins nauðsynlegt þegar lykillinn nær til fleiri en eins vinnusvæðis. Skildu eftir autt til að nota það eina."
             },
             "manualStorageUnitLabel": "{label}-eining",
             "protonSwitch": {
@@ -549,7 +554,8 @@
             "makeAllPrivate": "Gera allt óopinbert",
             "dropboxRestoreLimit": "AeroFTP getur endurheimt endurheimtanlegar útgáfur skráa. Endurheimtu möppur úr Eyddum skrám á dropbox.com. Spurningarmerki þýðir að Dropbox hefur ekki greint gerð atriðisins.",
             "openWithDefaultApp": "Opna með sjálfgefnu forriti",
-            "extractHereUncheckedConfirm": "Ekki er hægt að lesa nöfnin í {name} áður en afþjappað er, svo AeroFTP getur ekki athugað hvað „Afþjappa hér“ myndi skrifa yfir í þessari möppu. „Afþjappa í möppu“ skrifar aldrei yfir neitt."
+            "extractHereUncheckedConfirm": "Ekki er hægt að lesa nöfnin í {name} áður en afþjappað er, svo AeroFTP getur ekki athugað hvað „Afþjappa hér“ myndi skrifa yfir í þessari möppu. „Afþjappa í möppu“ skrifar aldrei yfir neitt.",
+            "dosyaTrashTitle": "Dosya rusl"
         },
         "transfer": {
             "transferring": "Flytur...",
@@ -2298,7 +2304,10 @@
             "discoverDosyaWebdav": "Dosya yfir WebDAV með API-lykli (5 GB ókeypis, ekkert greiðslukort nauðsynlegt)",
             "discoverGmxWebdav": "GMX skýjageymsla yfir WebDAV með forritaaðgangsorði (2 GB ókeypis)",
             "discoverMailcomWebdav": "mail.com skýjageymsla yfir WebDAV með forritaaðgangsorði (2 GB ókeypis)",
-            "discoverDosyaSftp": "Dosya yfir SFTP með API-lykli (5 GB ókeypis, ekkert greiðslukort nauðsynlegt)"
+            "discoverDosyaSftp": "Dosya yfir SFTP með API-lykli (5 GB ókeypis, ekkert greiðslukort nauðsynlegt)",
+            "dosyaDesc": "Skýjageymsla með rusli, útgáfum og deilitenglum (5 GB ókeypis, ekkert greiðslukort nauðsynlegt)",
+            "dosyaTooltip": "Innbyggt API Dosya: tengstu með dos_ API-lykli úr Prófíll > API-lyklar",
+            "discoverDosyaApi": "Dosya yfir innbyggt API með API-lykli: rusl, útgáfur og deilitenglar (5 GB ókeypis, ekkert greiðslukort nauðsynlegt)"
         },
         "shortcuts": {
             "title": "Flýtilyklar",
@@ -5008,7 +5017,8 @@
                 "sharedAlbum": "Tengill á deilt albúm",
                 "megaPresignedS4": "Deilitengill / forundirrituð vefslóð (hám. 7 dagar fyrir S4)",
                 "autoPasswordExpiry": "Lykilorð (sjálfvirkt búið til) + gildistími",
-                "presigned": "Forundirrituð vefslóð (hám. 7 dagar)"
+                "presigned": "Forundirrituð vefslóð (hám. 7 dagar)",
+                "passwordExpiry": "Lykilorð + gildistími"
             }
         },
         "healthCheck": {
@@ -6638,6 +6648,12 @@
                     "apiDescription": "Innbyggt MEGA API með netfangi + lykilorði (+ valfrjálst TOTP). Allir eiginleikar: dulkóðun á biðlara, geymslukvóti, deilitenglar, smámyndir.",
                     "webdavDescription": "Staðbundin WebDAV-brú sem opinbera MEGAcmd CLI veitir, nafnlaus á 127.0.0.1. AeroFTP keyrir \"mega-webdav /\" fyrir þig við tengingu, svo það er ekkert handvirkt skref.",
                     "s4Description": "MEGA S4 hlutageymsla, S3-samhæfð (svæðin EU/CA). Aðgangslykill + leynilykill + fata. Krefst Pro-áskriftar."
+                },
+                "dosya": {
+                    "apiDescription": "Innbyggt API með dos_ API-lyklinum þínum: rusl, útgáfur, deilitenglar og afritun á þjóni",
+                    "s3Description": "S3-gátt með aðgangslyklapari, fyrir S3-verkfæri og bucket",
+                    "webdavDescription": "WebDAV með netfangi reikningsins þíns og API-lykli sem lykilorði",
+                    "sftpDescription": "SFTP með netfangi reikningsins þíns og API-lykli sem lykilorði"
                 }
             }
         },

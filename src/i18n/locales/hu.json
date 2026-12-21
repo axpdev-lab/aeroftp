@@ -343,7 +343,12 @@
                 "megacmdSetupFirst": "Először állítsa be a MEGAcmd-t",
                 "megacmdFetchUrlTitle": "A(z) {cmd} futtatása és az URL automatikus kitöltése",
                 "fetchUrl": "URL lekérése",
-                "megacmdWebdavHint": "A felhasználónév és a jelszó szándékosan maradt ki. Az AeroFTP csatlakozáskor maga futtatja a(z) „{cmd}” parancsot, hogy elindítsa a hidat és kiolvassa ezt a címet: a mező üresen is maradhat. Az „URL lekérése” egy opcionális kézi frissítés; itt módosítsa a portot, ha a MEGAcmd egyéni portot használ."
+                "megacmdWebdavHint": "A felhasználónév és a jelszó szándékosan maradt ki. Az AeroFTP csatlakozáskor maga futtatja a(z) „{cmd}” parancsot, hogy elindítsa a hidat és kiolvassa ezt a címet: a mező üresen is maradhat. Az „URL lekérése” egy opcionális kézi frissítés; itt módosítsa a portot, ha a MEGAcmd egyéni portot használ.",
+                "dosyaApiKey": "API-kulcs",
+                "dosyaApiKeyHint": "Profil > API-kulcsok a dosya.dev oldalon. Egy mappához rögzített kulcs csak WebDAV-on vagy S3-on keresztül működik.",
+                "dosyaWorkspace": "Munkaterület-azonosító (nem kötelező)",
+                "dosyaWorkspacePlaceholder": "ws_...",
+                "dosyaWorkspaceHint": "Csak akkor szükséges, ha a kulcs egynél több munkaterülethez fér hozzá. Hagyja üresen az egyetlen használatához."
             },
             "manualStorageUnitLabel": "{label} mértékegysége",
             "protonSwitch": {
@@ -549,7 +554,8 @@
             "makeAllPrivate": "Összes priváttá tétele",
             "dropboxRestoreLimit": "Az AeroFTP vissza tudja állítani a helyreállítható fájlverziókat. A mappákat a dropbox.com Törölt fájlok részéből állíthatja vissza. A kérdőjel azt jelenti, hogy a Dropbox nem azonosította az elem típusát.",
             "openWithDefaultApp": "Megnyitás az alapértelmezett alkalmazással",
-            "extractHereUncheckedConfirm": "A(z) {name} belsejében lévő nevek kibontás előtt nem olvashatók, ezért az AeroFTP nem tudja ellenőrizni, mit írna felül a „Kibontás ide” művelet ebben a mappában. A „Kibontás mappába” művelet soha nem ír felül semmit."
+            "extractHereUncheckedConfirm": "A(z) {name} belsejében lévő nevek kibontás előtt nem olvashatók, ezért az AeroFTP nem tudja ellenőrizni, mit írna felül a „Kibontás ide” művelet ebben a mappában. A „Kibontás mappába” művelet soha nem ír felül semmit.",
+            "dosyaTrashTitle": "Dosya lomtár"
         },
         "transfer": {
             "transferring": "Átvitel...",
@@ -2298,7 +2304,10 @@
             "discoverDosyaWebdav": "Dosya WebDAV-on keresztül API-kulccsal (5 GB ingyenes, kártya nélkül)",
             "discoverGmxWebdav": "GMX felhőtárhely WebDAV-on keresztül alkalmazásjelszóval (2 GB ingyenes)",
             "discoverMailcomWebdav": "mail.com felhőtárhely WebDAV-on keresztül alkalmazásjelszóval (2 GB ingyenes)",
-            "discoverDosyaSftp": "Dosya SFTP-on keresztül API-kulccsal (5 GB ingyenes, kártya nélkül)"
+            "discoverDosyaSftp": "Dosya SFTP-on keresztül API-kulccsal (5 GB ingyenes, kártya nélkül)",
+            "dosyaDesc": "Felhőtárhely lomtárral, verziókkal és megosztási linkekkel (5 GB ingyenes, kártya nélkül)",
+            "dosyaTooltip": "Dosya natív API: csatlakozzon egy dos_ API-kulccsal a Profil > API-kulcsok menüből",
+            "discoverDosyaApi": "Dosya a natív API-ján keresztül API-kulccsal: lomtár, verziók és megosztási linkek (5 GB ingyenes, kártya nélkül)"
         },
         "shortcuts": {
             "title": "Billentyűparancsok",
@@ -4989,7 +4998,8 @@
                 "sharedAlbum": "Megosztott album hivatkozása",
                 "megaPresignedS4": "Megosztási hivatkozás / előre aláírt URL (S4 esetén max. 7 nap)",
                 "autoPasswordExpiry": "Jelszó (automatikusan generált) + lejárat",
-                "presigned": "Előre aláírt URL (max. 7 nap)"
+                "presigned": "Előre aláírt URL (max. 7 nap)",
+                "passwordExpiry": "Jelszó + lejárat"
             }
         },
         "healthCheck": {
@@ -6619,6 +6629,12 @@
                     "apiDescription": "Natív MEGA API e-mail-címmel + jelszóval (+ opcionális TOTP). Teljes funkciókészlet: kliensoldali titkosítás, tárhelykvóta, megosztási hivatkozások, bélyegképek.",
                     "webdavDescription": "A hivatalos MEGAcmd CLI által kiszolgált helyi WebDAV-híd, névtelen a 127.0.0.1 címen. Az AeroFTP csatlakozáskor Ön helyett futtatja a \"mega-webdav /\" parancsot, így nincs kézi lépés.",
                     "s4Description": "MEGA S4 objektumtárhely, S3-kompatibilis (EU/CA régiók). Hozzáférési kulcs + titkos kulcs + bucket. Pro előfizetés szükséges."
+                },
+                "dosya": {
+                    "apiDescription": "Natív API a dos_ API-kulcsával: lomtár, verziók, megosztási linkek és kiszolgálóoldali másolás",
+                    "s3Description": "S3-átjáró hozzáférésikulcs-párral, S3-eszközökhöz és bucketekhez",
+                    "webdavDescription": "WebDAV a fiókja e-mail-címével és jelszóként egy API-kulccsal",
+                    "sftpDescription": "SFTP a fiókja e-mail-címével és jelszóként egy API-kulccsal"
                 }
             }
         },

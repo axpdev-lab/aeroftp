@@ -343,7 +343,12 @@
                 "megacmdSetupFirst": "Najprv nastavte MEGAcmd",
                 "megacmdFetchUrlTitle": "Spustiť {cmd} a automaticky vyplniť URL",
                 "fetchUrl": "Načítať URL",
-                "megacmdWebdavHint": "Používateľské meno a heslo sú zámerne vynechané. AeroFTP pri pripojení sám spustí „{cmd}“, aby naštartoval most a načítal túto adresu: pole môže zostať prázdne. „Načítať URL“ je voliteľné ručné obnovenie; ak MEGAcmd používa vlastný port, zmeňte ho tu."
+                "megacmdWebdavHint": "Používateľské meno a heslo sú zámerne vynechané. AeroFTP pri pripojení sám spustí „{cmd}“, aby naštartoval most a načítal túto adresu: pole môže zostať prázdne. „Načítať URL“ je voliteľné ručné obnovenie; ak MEGAcmd používa vlastný port, zmeňte ho tu.",
+                "dosyaApiKey": "API kľúč",
+                "dosyaApiKeyHint": "Profil > API kľúče na dosya.dev. Kľúč ukotvený k priečinku funguje iba cez WebDAV alebo S3.",
+                "dosyaWorkspace": "ID pracovného priestoru (voliteľné)",
+                "dosyaWorkspacePlaceholder": "ws_...",
+                "dosyaWorkspaceHint": "Potrebné iba vtedy, keď má kľúč prístup k viac ako jednému pracovnému priestoru. Ponechajte prázdne na použitie jediného."
             },
             "manualStorageUnitLabel": "Jednotka {label}",
             "protonSwitch": {
@@ -549,7 +554,8 @@
             "makeAllPrivate": "Nastaviť všetko ako súkromné",
             "dropboxRestoreLimit": "AeroFTP môže obnoviť obnoviteľné verzie súborov. Priečinky obnovte v časti Odstránené súbory na dropbox.com. Otáznik znamená, že Dropbox nerozpoznal typ položky.",
             "openWithDefaultApp": "Otvoriť predvolenou aplikáciou",
-            "extractHereUncheckedConfirm": "Názvy v archíve {name} nie je možné pred rozbalením prečítať, takže AeroFTP nemôže skontrolovať, čo by „Rozbaliť tu“ v tomto priečinku prepísalo. „Rozbaliť do priečinka“ nikdy nič neprepisuje."
+            "extractHereUncheckedConfirm": "Názvy v archíve {name} nie je možné pred rozbalením prečítať, takže AeroFTP nemôže skontrolovať, čo by „Rozbaliť tu“ v tomto priečinku prepísalo. „Rozbaliť do priečinka“ nikdy nič neprepisuje.",
+            "dosyaTrashTitle": "Kôš Dosya"
         },
         "transfer": {
             "transferring": "Prenáša sa...",
@@ -2298,7 +2304,10 @@
             "discoverDosyaWebdav": "Dosya cez WebDAV s API kľúčom (5 GB zadarmo, bez karty)",
             "discoverGmxWebdav": "Cloudové úložisko GMX cez WebDAV s heslom aplikácie (2 GB zadarmo)",
             "discoverMailcomWebdav": "Cloudové úložisko mail.com cez WebDAV s heslom aplikácie (2 GB zadarmo)",
-            "discoverDosyaSftp": "Dosya cez SFTP s API kľúčom (5 GB zadarmo, bez karty)"
+            "discoverDosyaSftp": "Dosya cez SFTP s API kľúčom (5 GB zadarmo, bez karty)",
+            "dosyaDesc": "Cloudové úložisko s košom, verziami a odkazmi na zdieľanie (5 GB zadarmo, bez karty)",
+            "dosyaTooltip": "Natívne API Dosya: pripojte sa pomocou API kľúča dos_ z Profil > API kľúče",
+            "discoverDosyaApi": "Dosya cez natívne API s API kľúčom: kôš, verzie a odkazy na zdieľanie (5 GB zadarmo, bez karty)"
         },
         "shortcuts": {
             "title": "Klávesové skratky",
@@ -4989,7 +4998,8 @@
                 "sharedAlbum": "Odkaz na zdieľaný album",
                 "megaPresignedS4": "Odkaz na zdieľanie / vopred podpísaná URL (max. 7 dní pre S4)",
                 "autoPasswordExpiry": "Heslo (automaticky generované) + platnosť",
-                "presigned": "Vopred podpísaná URL (max. 7 dní)"
+                "presigned": "Vopred podpísaná URL (max. 7 dní)",
+                "passwordExpiry": "Heslo + platnosť"
             }
         },
         "healthCheck": {
@@ -6619,6 +6629,12 @@
                     "apiDescription": "Natívne API MEGA s e-mailom + heslom (+ voliteľne TOTP). Kompletné funkcie: šifrovanie na strane klienta, kvóta úložiska, odkazy na zdieľanie, miniatúry.",
                     "webdavDescription": "Lokálny most WebDAV poskytovaný oficiálnym CLI MEGAcmd, anonymný na 127.0.0.1. AeroFTP pri pripojení spustí \"mega-webdav /\" za vás, takže nie je potrebný žiadny ručný krok.",
                     "s4Description": "Objektové úložisko MEGA S4, kompatibilné s S3 (regióny EU/CA). Prístupový kľúč + tajný kľúč + bucket. Vyžaduje plán Pro."
+                },
+                "dosya": {
+                    "apiDescription": "Natívne API s vaším API kľúčom dos_: kôš, verzie, odkazy na zdieľanie a kopírovanie na strane servera",
+                    "s3Description": "S3 brána s párom prístupových kľúčov, pre nástroje S3 a buckety",
+                    "webdavDescription": "WebDAV s e-mailom vášho účtu a API kľúčom ako heslom",
+                    "sftpDescription": "SFTP s e-mailom vášho účtu a API kľúčom ako heslom"
                 }
             }
         },

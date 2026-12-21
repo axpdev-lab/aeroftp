@@ -343,7 +343,12 @@
                 "megacmdSetupFirst": "Thiết lập MEGAcmd trước",
                 "megacmdFetchUrlTitle": "Chạy {cmd} và tự động điền URL",
                 "fetchUrl": "Lấy URL",
-                "megacmdWebdavHint": "Tên người dùng và mật khẩu được cố ý bỏ qua. AeroFTP tự chạy \"{cmd}\" khi kết nối để khởi động cầu nối và đọc địa chỉ này: có thể để trống. \"Lấy URL\" là thao tác làm mới thủ công tùy chọn; hãy đổi cổng tại đây nếu MEGAcmd dùng cổng tùy chỉnh."
+                "megacmdWebdavHint": "Tên người dùng và mật khẩu được cố ý bỏ qua. AeroFTP tự chạy \"{cmd}\" khi kết nối để khởi động cầu nối và đọc địa chỉ này: có thể để trống. \"Lấy URL\" là thao tác làm mới thủ công tùy chọn; hãy đổi cổng tại đây nếu MEGAcmd dùng cổng tùy chỉnh.",
+                "dosyaApiKey": "Khóa API",
+                "dosyaApiKeyHint": "Hồ sơ > Khóa API trên dosya.dev. Khóa được neo vào một thư mục chỉ hoạt động qua WebDAV hoặc S3.",
+                "dosyaWorkspace": "ID không gian làm việc (tùy chọn)",
+                "dosyaWorkspacePlaceholder": "ws_...",
+                "dosyaWorkspaceHint": "Chỉ cần khi khóa truy cập được nhiều hơn một không gian làm việc. Để trống để dùng không gian duy nhất."
             },
             "manualStorageUnitLabel": "Đơn vị {label}",
             "protonSwitch": {
@@ -549,7 +554,8 @@
             "makeAllPrivate": "Đặt tất cả ở chế độ riêng tư",
             "dropboxRestoreLimit": "AeroFTP có thể khôi phục các phiên bản tệp còn khôi phục được. Khôi phục thư mục từ mục Tệp đã xóa trên dropbox.com. Dấu hỏi có nghĩa là Dropbox chưa xác định được loại mục.",
             "openWithDefaultApp": "Mở bằng ứng dụng mặc định",
-            "extractHereUncheckedConfirm": "Không thể đọc tên bên trong {name} trước khi giải nén, nên AeroFTP không thể kiểm tra “Giải nén tại đây” sẽ ghi đè lên những gì trong thư mục này. “Giải nén vào thư mục” không bao giờ ghi đè."
+            "extractHereUncheckedConfirm": "Không thể đọc tên bên trong {name} trước khi giải nén, nên AeroFTP không thể kiểm tra “Giải nén tại đây” sẽ ghi đè lên những gì trong thư mục này. “Giải nén vào thư mục” không bao giờ ghi đè.",
+            "dosyaTrashTitle": "Thùng rác Dosya"
         },
         "transfer": {
             "transferring": "Đang truyền...",
@@ -2298,7 +2304,10 @@
             "discoverDosyaWebdav": "Dosya qua WebDAV với khóa API (5 GB miễn phí, không cần thẻ)",
             "discoverGmxWebdav": "Lưu trữ đám mây GMX qua WebDAV với mật khẩu ứng dụng (2 GB miễn phí)",
             "discoverMailcomWebdav": "Lưu trữ đám mây mail.com qua WebDAV với mật khẩu ứng dụng (2 GB miễn phí)",
-            "discoverDosyaSftp": "Dosya qua SFTP với khóa API (5 GB miễn phí, không cần thẻ)"
+            "discoverDosyaSftp": "Dosya qua SFTP với khóa API (5 GB miễn phí, không cần thẻ)",
+            "dosyaDesc": "Lưu trữ đám mây với thùng rác, phiên bản và liên kết chia sẻ (5 GB miễn phí, không cần thẻ)",
+            "dosyaTooltip": "API gốc của Dosya: kết nối bằng khóa API dos_ từ Hồ sơ > Khóa API",
+            "discoverDosyaApi": "Dosya qua API gốc với khóa API: thùng rác, phiên bản và liên kết chia sẻ (5 GB miễn phí, không cần thẻ)"
         },
         "shortcuts": {
             "title": "Phím tắt",
@@ -4989,7 +4998,8 @@
                 "sharedAlbum": "Liên kết album chia sẻ",
                 "megaPresignedS4": "Liên kết chia sẻ / URL ký trước (tối đa 7 ngày với S4)",
                 "autoPasswordExpiry": "Mật khẩu (tự tạo) + hết hạn",
-                "presigned": "URL ký trước (tối đa 7 ngày)"
+                "presigned": "URL ký trước (tối đa 7 ngày)",
+                "passwordExpiry": "Mật khẩu + hết hạn"
             }
         },
         "healthCheck": {
@@ -6619,6 +6629,12 @@
                     "apiDescription": "API MEGA gốc với email + mật khẩu (+ TOTP tùy chọn). Đầy đủ tính năng: mã hóa phía máy khách, hạn mức lưu trữ, liên kết chia sẻ, hình thu nhỏ.",
                     "webdavDescription": "Cầu nối WebDAV cục bộ do CLI MEGAcmd chính thức phục vụ, ẩn danh trên 127.0.0.1. AeroFTP chạy \"mega-webdav /\" thay bạn khi kết nối, nên không có bước thủ công nào.",
                     "s4Description": "Lưu trữ đối tượng MEGA S4, tương thích S3 (khu vực EU/CA). Khóa truy cập + khóa bí mật + bucket. Yêu cầu gói Pro."
+                },
+                "dosya": {
+                    "apiDescription": "API gốc với khóa API dos_ của bạn: thùng rác, phiên bản, liên kết chia sẻ và sao chép phía máy chủ",
+                    "s3Description": "Cổng S3 với cặp khóa truy cập, dành cho công cụ S3 và bucket",
+                    "webdavDescription": "WebDAV với email tài khoản của bạn và khóa API làm mật khẩu",
+                    "sftpDescription": "SFTP với email tài khoản của bạn và khóa API làm mật khẩu"
                 }
             }
         },

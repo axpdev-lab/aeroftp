@@ -343,7 +343,12 @@
                 "megacmdSetupFirst": "先に MEGAcmd を設定してください",
                 "megacmdFetchUrlTitle": "{cmd} を実行して URL を自動入力",
                 "fetchUrl": "URL を取得",
-                "megacmdWebdavHint": "ユーザー名とパスワードは意図的に省略されています。AeroFTP は接続時に自ら「{cmd}」を実行してブリッジを起動し、このアドレスを読み取ります。空欄のままで問題ありません。「URL を取得」は任意の手動更新です。MEGAcmd がカスタムポートを使う場合は、ここでポートを変更してください。"
+                "megacmdWebdavHint": "ユーザー名とパスワードは意図的に省略されています。AeroFTP は接続時に自ら「{cmd}」を実行してブリッジを起動し、このアドレスを読み取ります。空欄のままで問題ありません。「URL を取得」は任意の手動更新です。MEGAcmd がカスタムポートを使う場合は、ここでポートを変更してください。",
+                "dosyaApiKey": "API キー",
+                "dosyaApiKeyHint": "dosya.dev の プロフィール > API キー。フォルダーに固定されたキーは WebDAV または S3 経由でのみ機能します。",
+                "dosyaWorkspace": "ワークスペース ID (任意)",
+                "dosyaWorkspacePlaceholder": "ws_...",
+                "dosyaWorkspaceHint": "キーが複数のワークスペースにアクセスできる場合のみ必要です。空欄のままにすると唯一のワークスペースを使用します。"
             },
             "manualStorageUnitLabel": "{label} の単位",
             "protonSwitch": {
@@ -549,7 +554,8 @@
             "makeAllPrivate": "すべて非公開にする",
             "dropboxRestoreLimit": "AeroFTP は復元可能なファイルのバージョンを復元できます。フォルダーは dropbox.com の「削除したファイル」から復元してください。疑問符は、Dropbox が項目の種類を識別できなかったことを示します。",
             "openWithDefaultApp": "既定のアプリで開く",
-            "extractHereUncheckedConfirm": "{name} 内のファイル名は展開前に読み取れないため、AeroFTP は「ここに展開」がこのフォルダ内の何を上書きするか確認できません。「フォルダに展開」は何も上書きしません。"
+            "extractHereUncheckedConfirm": "{name} 内のファイル名は展開前に読み取れないため、AeroFTP は「ここに展開」がこのフォルダ内の何を上書きするか確認できません。「フォルダに展開」は何も上書きしません。",
+            "dosyaTrashTitle": "Dosya ゴミ箱"
         },
         "transfer": {
             "transferring": "転送中...",
@@ -2298,7 +2304,10 @@
             "discoverDosyaWebdav": "APIキーを使ったWebDAV経由のDosya (5 GB無料、カード不要)",
             "discoverGmxWebdav": "アプリパスワードを使ったWebDAV経由のGMXクラウドストレージ (2 GB無料)",
             "discoverMailcomWebdav": "アプリパスワードを使ったWebDAV経由のmail.comクラウドストレージ (2 GB無料)",
-            "discoverDosyaSftp": "APIキーを使ったSFTP経由のDosya (5 GB無料、カード不要)"
+            "discoverDosyaSftp": "APIキーを使ったSFTP経由のDosya (5 GB無料、カード不要)",
+            "dosyaDesc": "ゴミ箱、バージョン、共有リンクを備えたクラウドストレージ (5 GB無料、カード不要)",
+            "dosyaTooltip": "Dosya ネイティブ API: プロフィール > API キー で取得した dos_ API キーで接続します",
+            "discoverDosyaApi": "APIキーを使ったネイティブAPI経由のDosya: ゴミ箱、バージョン、共有リンク (5 GB無料、カード不要)"
         },
         "shortcuts": {
             "title": "キーボードショートカット",
@@ -4989,7 +4998,8 @@
                 "sharedAlbum": "共有アルバムのリンク",
                 "megaPresignedS4": "共有リンク / 署名付き URL (S4 は最大 7 日)",
                 "autoPasswordExpiry": "パスワード (自動生成) + 有効期限",
-                "presigned": "署名付き URL (最大 7 日)"
+                "presigned": "署名付き URL (最大 7 日)",
+                "passwordExpiry": "パスワード + 有効期限"
             }
         },
         "healthCheck": {
@@ -6619,6 +6629,12 @@
                     "apiDescription": "メール + パスワード (+ 任意の TOTP) によるネイティブ MEGA API。全機能: クライアント側暗号化、ストレージ容量、共有リンク、サムネイル。",
                     "webdavDescription": "公式 MEGAcmd CLI が提供するローカル WebDAV ブリッジで、127.0.0.1 上で匿名接続します。接続時に AeroFTP が \"mega-webdav /\" を代わりに実行するため、手動の手順はありません。",
                     "s4Description": "MEGA S4 オブジェクトストレージ、S3 互換 (EU/CA リージョン)。アクセスキー + シークレットキー + バケット。Pro プランが必要です。"
+                },
+                "dosya": {
+                    "apiDescription": "dos_ API キーを使うネイティブ API: ゴミ箱、バージョン、共有リンク、サーバー側コピー",
+                    "s3Description": "アクセスキーペアを使う S3 ゲートウェイ (S3 ツールとバケット向け)",
+                    "webdavDescription": "アカウントのメールアドレスと、パスワードとして API キーを使う WebDAV",
+                    "sftpDescription": "アカウントのメールアドレスと、パスワードとして API キーを使う SFTP"
                 }
             }
         },

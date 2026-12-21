@@ -343,7 +343,12 @@
                 "megacmdSetupFirst": "Pirmiausia nustatykite MEGAcmd",
                 "megacmdFetchUrlTitle": "Paleisti {cmd} ir automatiškai užpildyti URL",
                 "fetchUrl": "Gauti URL",
-                "megacmdWebdavHint": "Naudotojo vardas ir slaptažodis praleisti tyčia. Jungiantis AeroFTP pats paleidžia „{cmd}“, kad paleistų tiltą ir nuskaitytų šį adresą: lauką galima palikti tuščią. „Gauti URL“ yra pasirenkamas rankinis atnaujinimas; pakeiskite prievadą čia, jei MEGAcmd naudoja pasirinktinį."
+                "megacmdWebdavHint": "Naudotojo vardas ir slaptažodis praleisti tyčia. Jungiantis AeroFTP pats paleidžia „{cmd}“, kad paleistų tiltą ir nuskaitytų šį adresą: lauką galima palikti tuščią. „Gauti URL“ yra pasirenkamas rankinis atnaujinimas; pakeiskite prievadą čia, jei MEGAcmd naudoja pasirinktinį.",
+                "dosyaApiKey": "API raktas",
+                "dosyaApiKeyHint": "Profilis > API raktai svetainėje dosya.dev. Prie aplanko pririštas raktas veikia tik per WebDAV arba S3.",
+                "dosyaWorkspace": "Darbo srities ID (neprivaloma)",
+                "dosyaWorkspacePlaceholder": "ws_...",
+                "dosyaWorkspaceHint": "Reikia tik tada, kai raktas pasiekia daugiau nei vieną darbo sritį. Palikite tuščią, kad būtų naudojama vienintelė."
             },
             "manualStorageUnitLabel": "{label} vienetas",
             "protonSwitch": {
@@ -549,7 +554,8 @@
             "makeAllPrivate": "Padaryti visus privačius",
             "dropboxRestoreLimit": "AeroFTP gali atkurti atkuriamas failų versijas. Aplankus atkurkite dropbox.com skiltyje „Ištrinti failai“. Klaustukas reiškia, kad Dropbox neatpažino elemento tipo.",
             "openWithDefaultApp": "Atidaryti numatytąja programa",
-            "extractHereUncheckedConfirm": "Pavadinimų archyve {name} negalima perskaityti prieš išskleidžiant, todėl AeroFTP negali patikrinti, ką „Išskleisti čia“ perrašytų šiame aplanke. „Išskleisti į aplanką“ niekada nieko neperrašo."
+            "extractHereUncheckedConfirm": "Pavadinimų archyve {name} negalima perskaityti prieš išskleidžiant, todėl AeroFTP negali patikrinti, ką „Išskleisti čia“ perrašytų šiame aplanke. „Išskleisti į aplanką“ niekada nieko neperrašo.",
+            "dosyaTrashTitle": "Dosya šiukšliadėžė"
         },
         "transfer": {
             "transferring": "Perduodama...",
@@ -2298,7 +2304,10 @@
             "discoverDosyaWebdav": "Dosya per WebDAV su API raktu (5 GB nemokamai, kortelė nereikalinga)",
             "discoverGmxWebdav": "GMX debesų saugykla per WebDAV su programos slaptažodžiu (2 GB nemokamai)",
             "discoverMailcomWebdav": "mail.com debesų saugykla per WebDAV su programos slaptažodžiu (2 GB nemokamai)",
-            "discoverDosyaSftp": "Dosya per SFTP su API raktu (5 GB nemokamai, kortelė nereikalinga)"
+            "discoverDosyaSftp": "Dosya per SFTP su API raktu (5 GB nemokamai, kortelė nereikalinga)",
+            "dosyaDesc": "Debesų saugykla su šiukšliadėže, versijomis ir bendrinimo nuorodomis (5 GB nemokamai, kortelė nereikalinga)",
+            "dosyaTooltip": "Dosya savasis API: prisijunkite naudodami dos_ API raktą iš Profilis > API raktai",
+            "discoverDosyaApi": "Dosya per savąjį API su API raktu: šiukšliadėžė, versijos ir bendrinimo nuorodos (5 GB nemokamai, kortelė nereikalinga)"
         },
         "shortcuts": {
             "title": "Spartieji klavišai",
@@ -4989,7 +4998,8 @@
                 "sharedAlbum": "Bendrinamo albumo nuoroda",
                 "megaPresignedS4": "Bendrinimo nuoroda / iš anksto pasirašytas URL (iki 7 dienų S4)",
                 "autoPasswordExpiry": "Slaptažodis (sugeneruotas automatiškai) + galiojimo pabaiga",
-                "presigned": "Iš anksto pasirašytas URL (iki 7 dienų)"
+                "presigned": "Iš anksto pasirašytas URL (iki 7 dienų)",
+                "passwordExpiry": "Slaptažodis + galiojimo pabaiga"
             }
         },
         "healthCheck": {
@@ -6619,6 +6629,12 @@
                     "apiDescription": "Savoji MEGA API su el. paštu + slaptažodžiu (+ neprivalomas TOTP). Visos funkcijos: šifravimas kliento pusėje, saugyklos kvota, bendrinimo nuorodos, miniatiūros.",
                     "webdavDescription": "Vietinis WebDAV tiltas, kurį teikia oficialus MEGAcmd CLI, anoniminis adresu 127.0.0.1. Jungiantis AeroFTP už jus paleidžia \"mega-webdav /\", todėl jokio rankinio veiksmo nėra.",
                     "s4Description": "MEGA S4 objektų saugykla, suderinama su S3 (regionai EU/CA). Prieigos raktas + slaptasis raktas + kibiras. Reikalingas Pro planas."
+                },
+                "dosya": {
+                    "apiDescription": "Savasis API su jūsų dos_ API raktu: šiukšliadėžė, versijos, bendrinimo nuorodos ir kopijavimas serverio pusėje",
+                    "s3Description": "S3 šliuzas su prieigos raktų pora, skirtas S3 įrankiams ir bucket",
+                    "webdavDescription": "WebDAV su jūsų paskyros el. paštu ir API raktu kaip slaptažodžiu",
+                    "sftpDescription": "SFTP su jūsų paskyros el. paštu ir API raktu kaip slaptažodžiu"
                 }
             }
         },

@@ -343,7 +343,12 @@
                 "megacmdSetupFirst": "Seadistage esmalt MEGAcmd",
                 "megacmdFetchUrlTitle": "Käivita {cmd} ja täida URL automaatselt",
                 "fetchUrl": "Too URL",
-                "megacmdWebdavHint": "Kasutajanimi ja parool on meelega välja jäetud. AeroFTP käivitab ühendamisel ise käsu \"{cmd}\", et silla käivitada ja see aadress lugeda: välja võib tühjaks jätta. \"Too URL\" on valikuline käsitsi värskendus; muutke porti siin, kui MEGAcmd kasutab kohandatud porti."
+                "megacmdWebdavHint": "Kasutajanimi ja parool on meelega välja jäetud. AeroFTP käivitab ühendamisel ise käsu \"{cmd}\", et silla käivitada ja see aadress lugeda: välja võib tühjaks jätta. \"Too URL\" on valikuline käsitsi värskendus; muutke porti siin, kui MEGAcmd kasutab kohandatud porti.",
+                "dosyaApiKey": "API-võti",
+                "dosyaApiKeyHint": "Profiil > API-võtmed saidil dosya.dev. Kausta külge ankurdatud võti töötab ainult WebDAV-i või S3 kaudu.",
+                "dosyaWorkspace": "Tööruumi ID (valikuline)",
+                "dosyaWorkspacePlaceholder": "ws_...",
+                "dosyaWorkspaceHint": "Vajalik ainult siis, kui võti ulatub rohkem kui ühte tööruumi. Jäta tühjaks, et kasutada ainsat."
             },
             "manualStorageUnitLabel": "{label} ühik",
             "protonSwitch": {
@@ -549,7 +554,8 @@
             "makeAllPrivate": "Muuda kõik privaatseks",
             "dropboxRestoreLimit": "AeroFTP saab taastada taastatavaid failiversioone. Taasta kaustad lehel dropbox.com jaotises Kustutatud failid. Küsimärk tähendab, et Dropbox ei tuvastanud üksuse tüüpi.",
             "openWithDefaultApp": "Ava vaikerakendusega",
-            "extractHereUncheckedConfirm": "Arhiivi {name} sees olevaid nimesid ei saa enne lahtipakkimist lugeda, seega ei saa AeroFTP kontrollida, mida „Paki siia lahti“ selles kaustas üle kirjutaks. „Paki kausta lahti“ ei kirjuta kunagi midagi üle."
+            "extractHereUncheckedConfirm": "Arhiivi {name} sees olevaid nimesid ei saa enne lahtipakkimist lugeda, seega ei saa AeroFTP kontrollida, mida „Paki siia lahti“ selles kaustas üle kirjutaks. „Paki kausta lahti“ ei kirjuta kunagi midagi üle.",
+            "dosyaTrashTitle": "Dosya prügikast"
         },
         "transfer": {
             "transferring": "Ülekanne...",
@@ -2298,7 +2304,10 @@
             "discoverDosyaWebdav": "Dosya WebDAV-i kaudu API-võtmega (5 GB tasuta, kaarti pole vaja)",
             "discoverGmxWebdav": "GMX pilvesalvestus WebDAV-i kaudu rakenduse parooliga (2 GB tasuta)",
             "discoverMailcomWebdav": "mail.com pilvesalvestus WebDAV-i kaudu rakenduse parooliga (2 GB tasuta)",
-            "discoverDosyaSftp": "Dosya SFTP-i kaudu API-võtmega (5 GB tasuta, kaarti pole vaja)"
+            "discoverDosyaSftp": "Dosya SFTP-i kaudu API-võtmega (5 GB tasuta, kaarti pole vaja)",
+            "dosyaDesc": "Pilvesalvestus prügikasti, versioonide ja jagamislinkidega (5 GB tasuta, kaarti pole vaja)",
+            "dosyaTooltip": "Dosya natiivne API: ühenda dos_ API-võtmega jaotisest Profiil > API-võtmed",
+            "discoverDosyaApi": "Dosya natiivse API kaudu API-võtmega: prügikast, versioonid ja jagamislingid (5 GB tasuta, kaarti pole vaja)"
         },
         "shortcuts": {
             "title": "Kiirklahvid",
@@ -4989,7 +4998,8 @@
                 "sharedAlbum": "Jagatud albumi link",
                 "megaPresignedS4": "Jagamislink / eelallkirjastatud URL (kuni 7 päeva S4 puhul)",
                 "autoPasswordExpiry": "Parool (automaatselt loodud) + aegumine",
-                "presigned": "Eelallkirjastatud URL (kuni 7 päeva)"
+                "presigned": "Eelallkirjastatud URL (kuni 7 päeva)",
+                "passwordExpiry": "Parool + aegumine"
             }
         },
         "healthCheck": {
@@ -6619,6 +6629,12 @@
                     "apiDescription": "MEGA omane API e-posti + parooliga (+ valikuline TOTP). Kõik funktsioonid: kliendipoolne krüpteerimine, salvestuskvoot, jagamislingid, pisipildid.",
                     "webdavDescription": "Kohalik WebDAV-sild, mida pakub ametlik MEGAcmd CLI, anonüümne aadressil 127.0.0.1. AeroFTP käivitab ühendamisel teie eest \"mega-webdav /\", seega pole käsitsi sammu.",
                     "s4Description": "MEGA S4 objektisalvestus, S3-ühilduv (piirkonnad EU/CA). Juurdepääsuvõti + salajane võti + ämber. Nõuab Pro-paketti."
+                },
+                "dosya": {
+                    "apiDescription": "Natiivne API oma dos_ API-võtmega: prügikast, versioonid, jagamislingid ja serveripoolne kopeerimine",
+                    "s3Description": "S3-lüüs juurdepääsuvõtmete paariga, S3-tööriistade ja bucketite jaoks",
+                    "webdavDescription": "WebDAV konto e-posti aadressi ja paroolina kasutatava API-võtmega",
+                    "sftpDescription": "SFTP konto e-posti aadressi ja paroolina kasutatava API-võtmega"
                 }
             }
         },

@@ -343,7 +343,12 @@
                 "megacmdSetupFirst": "Vispirms iestatiet MEGAcmd",
                 "megacmdFetchUrlTitle": "Palaist {cmd} un automātiski aizpildīt URL",
                 "fetchUrl": "Iegūt URL",
-                "megacmdWebdavHint": "Lietotājvārds un parole ir apzināti izlaisti. Savienojoties AeroFTP pats palaiž \"{cmd}\", lai startētu tiltu un nolasītu šo adresi: lauku drīkst atstāt tukšu. \"Iegūt URL\" ir neobligāta manuāla atsvaidzināšana; mainiet portu šeit, ja MEGAcmd izmanto pielāgotu portu."
+                "megacmdWebdavHint": "Lietotājvārds un parole ir apzināti izlaisti. Savienojoties AeroFTP pats palaiž \"{cmd}\", lai startētu tiltu un nolasītu šo adresi: lauku drīkst atstāt tukšu. \"Iegūt URL\" ir neobligāta manuāla atsvaidzināšana; mainiet portu šeit, ja MEGAcmd izmanto pielāgotu portu.",
+                "dosyaApiKey": "API atslēga",
+                "dosyaApiKeyHint": "Profils > API atslēgas vietnē dosya.dev. Mapei piesaistīta atslēga darbojas tikai caur WebDAV vai S3.",
+                "dosyaWorkspace": "Darbvietas ID (neobligāti)",
+                "dosyaWorkspacePlaceholder": "ws_...",
+                "dosyaWorkspaceHint": "Nepieciešams tikai tad, ja atslēga sasniedz vairāk nekā vienu darbvietu. Atstājiet tukšu, lai izmantotu vienīgo."
             },
             "manualStorageUnitLabel": "{label} vienība",
             "protonSwitch": {
@@ -549,7 +554,8 @@
             "makeAllPrivate": "Padarīt visus privātus",
             "dropboxRestoreLimit": "AeroFTP var atjaunot atjaunojamās failu versijas. Mapes atjaunojiet vietnes dropbox.com sadaļā Dzēstie faili. Jautājuma zīme nozīmē, ka Dropbox nav noteicis vienuma veidu.",
             "openWithDefaultApp": "Atvērt ar noklusējuma lietotni",
-            "extractHereUncheckedConfirm": "Nosaukumus arhīvā {name} nevar nolasīt pirms izvilkšanas, tāpēc AeroFTP nevar pārbaudīt, ko „Izvilkt šeit“ pārrakstītu šajā mapē. „Izvilkt mapē“ nekad neko nepārraksta."
+            "extractHereUncheckedConfirm": "Nosaukumus arhīvā {name} nevar nolasīt pirms izvilkšanas, tāpēc AeroFTP nevar pārbaudīt, ko „Izvilkt šeit“ pārrakstītu šajā mapē. „Izvilkt mapē“ nekad neko nepārraksta.",
+            "dosyaTrashTitle": "Dosya atkritne"
         },
         "transfer": {
             "transferring": "Pārsūta...",
@@ -2298,7 +2304,10 @@
             "discoverDosyaWebdav": "Dosya, izmantojot WebDAV ar API atslēgu (5 GB bez maksas, karte nav nepieciešama)",
             "discoverGmxWebdav": "GMX mākoņkrātuve, izmantojot WebDAV ar lietotnes paroli (2 GB bez maksas)",
             "discoverMailcomWebdav": "mail.com mākoņkrātuve, izmantojot WebDAV ar lietotnes paroli (2 GB bez maksas)",
-            "discoverDosyaSftp": "Dosya, izmantojot SFTP ar API atslēgu (5 GB bez maksas, karte nav nepieciešama)"
+            "discoverDosyaSftp": "Dosya, izmantojot SFTP ar API atslēgu (5 GB bez maksas, karte nav nepieciešama)",
+            "dosyaDesc": "Mākoņkrātuve ar atkritni, versijām un koplietošanas saitēm (5 GB bez maksas, karte nav nepieciešama)",
+            "dosyaTooltip": "Dosya vietējais API: izveidojiet savienojumu ar dos_ API atslēgu no Profils > API atslēgas",
+            "discoverDosyaApi": "Dosya, izmantojot tā vietējo API ar API atslēgu: atkritne, versijas un koplietošanas saites (5 GB bez maksas, karte nav nepieciešama)"
         },
         "shortcuts": {
             "title": "Tastatūras saīsnes",
@@ -4989,7 +4998,8 @@
                 "sharedAlbum": "Koplietota albuma saite",
                 "megaPresignedS4": "Koplietošanas saite / iepriekš parakstīts URL (maks. 7 dienas S4)",
                 "autoPasswordExpiry": "Parole (automātiski ģenerēta) + derīguma termiņš",
-                "presigned": "Iepriekš parakstīts URL (maks. 7 dienas)"
+                "presigned": "Iepriekš parakstīts URL (maks. 7 dienas)",
+                "passwordExpiry": "Parole + derīguma termiņš"
             }
         },
         "healthCheck": {
@@ -6619,6 +6629,12 @@
                     "apiDescription": "MEGA vietējais API ar e-pastu + paroli (+ neobligāts TOTP). Visas funkcijas: klienta puses šifrēšana, krātuves kvota, koplietošanas saites, sīktēli.",
                     "webdavDescription": "Lokāls WebDAV tilts, ko apkalpo oficiālais MEGAcmd CLI, anonīms adresē 127.0.0.1. AeroFTP savienojoties jūsu vietā palaiž \"mega-webdav /\", tāpēc nav neviena manuāla soļa.",
                     "s4Description": "MEGA S4 objektu krātuve, saderīga ar S3 (reģioni EU/CA). Piekļuves atslēga + slepenā atslēga + spainis. Nepieciešams Pro plāns."
+                },
+                "dosya": {
+                    "apiDescription": "Vietējais API ar jūsu dos_ API atslēgu: atkritne, versijas, koplietošanas saites un kopēšana servera pusē",
+                    "s3Description": "S3 vārteja ar piekļuves atslēgu pāri, S3 rīkiem un bucket",
+                    "webdavDescription": "WebDAV ar jūsu konta e-pastu un API atslēgu kā paroli",
+                    "sftpDescription": "SFTP ar jūsu konta e-pastu un API atslēgu kā paroli"
                 }
             }
         },

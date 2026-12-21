@@ -343,7 +343,12 @@
                 "megacmdSetupFirst": "Configure o MEGAcmd primeiro",
                 "megacmdFetchUrlTitle": "Executar {cmd} e preencher o URL automaticamente",
                 "fetchUrl": "Obter URL",
-                "megacmdWebdavHint": "O nome de usuário e a senha são omitidos de propósito. O AeroFTP executa ele próprio \"{cmd}\" ao conectar para iniciar a ponte e ler este endereço: pode deixá-lo em branco. \"Obter URL\" é uma atualização manual opcional; altere aqui a porta se o MEGAcmd usar uma personalizada."
+                "megacmdWebdavHint": "O nome de usuário e a senha são omitidos de propósito. O AeroFTP executa ele próprio \"{cmd}\" ao conectar para iniciar a ponte e ler este endereço: pode deixá-lo em branco. \"Obter URL\" é uma atualização manual opcional; altere aqui a porta se o MEGAcmd usar uma personalizada.",
+                "dosyaApiKey": "Chave de API",
+                "dosyaApiKeyHint": "Perfil > Chaves de API em dosya.dev. Uma chave ancorada a uma pasta funciona apenas via WebDAV ou S3.",
+                "dosyaWorkspace": "ID do espaço de trabalho (opcional)",
+                "dosyaWorkspacePlaceholder": "ws_...",
+                "dosyaWorkspaceHint": "Necessário apenas quando a chave alcança mais de um espaço de trabalho. Deixe vazio para usar o único."
             },
             "manualStorageUnitLabel": "Unidade de {label}",
             "protonSwitch": {
@@ -549,7 +554,8 @@
             "makeAllPrivate": "Tornar tudo privado",
             "dropboxRestoreLimit": "O AeroFTP pode restaurar versões recuperáveis de arquivos. Restaure pastas em Arquivos excluídos no dropbox.com. Um ponto de interrogação significa que o Dropbox não identificou o tipo de item.",
             "openWithDefaultApp": "Abrir com o aplicativo padrão",
-            "extractHereUncheckedConfirm": "Os nomes dentro de {name} não podem ser lidos antes da extração, por isso o AeroFTP não consegue verificar o que “Extrair Aqui” sobrescreveria nesta pasta. “Extrair para Pasta” nunca sobrescreve nada."
+            "extractHereUncheckedConfirm": "Os nomes dentro de {name} não podem ser lidos antes da extração, por isso o AeroFTP não consegue verificar o que “Extrair Aqui” sobrescreveria nesta pasta. “Extrair para Pasta” nunca sobrescreve nada.",
+            "dosyaTrashTitle": "Lixeira Dosya"
         },
         "transfer": {
             "transferring": "Transferindo...",
@@ -2298,7 +2304,10 @@
             "discoverDosyaWebdav": "Dosya via WebDAV com uma chave de API (5 GB grátis, sem cartão)",
             "discoverGmxWebdav": "Armazenamento em nuvem GMX via WebDAV com uma senha de aplicativo (2 GB grátis)",
             "discoverMailcomWebdav": "Armazenamento em nuvem mail.com via WebDAV com uma senha de aplicativo (2 GB grátis)",
-            "discoverDosyaSftp": "Dosya via SFTP com uma chave de API (5 GB grátis, sem cartão)"
+            "discoverDosyaSftp": "Dosya via SFTP com uma chave de API (5 GB grátis, sem cartão)",
+            "dosyaDesc": "Armazenamento em nuvem com lixeira, versões e links de compartilhamento (5 GB grátis, sem cartão)",
+            "dosyaTooltip": "API nativa do Dosya: conecte-se com uma chave de API dos_ de Perfil > Chaves de API",
+            "discoverDosyaApi": "Dosya via sua API nativa com uma chave de API: lixeira, versões e links de compartilhamento (5 GB grátis, sem cartão)"
         },
         "shortcuts": {
             "title": "Atalhos de Teclado",
@@ -4989,7 +4998,8 @@
                 "sharedAlbum": "Link de álbum compartilhado",
                 "megaPresignedS4": "Link de compartilhamento / URL pré-assinada (máx. 7 dias para S4)",
                 "autoPasswordExpiry": "Senha (gerada automaticamente) + expiração",
-                "presigned": "URL pré-assinada (máx. 7 dias)"
+                "presigned": "URL pré-assinada (máx. 7 dias)",
+                "passwordExpiry": "Senha + expiração"
             }
         },
         "healthCheck": {
@@ -6619,6 +6629,12 @@
                     "apiDescription": "API nativa do MEGA com e-mail + senha (+ TOTP opcional). Recursos completos: criptografia no cliente, cota de armazenamento, links de compartilhamento, miniaturas.",
                     "webdavDescription": "Ponte WebDAV local servida pela CLI oficial MEGAcmd, anônima em 127.0.0.1. O AeroFTP executa \"mega-webdav /\" para você ao conectar, então não há nenhuma etapa manual.",
                     "s4Description": "Armazenamento de objetos MEGA S4, compatível com S3 (regiões EU/CA). Chave de acesso + chave secreta + bucket. Requer um plano Pro."
+                },
+                "dosya": {
+                    "apiDescription": "API nativa com sua chave de API dos_: lixeira, versões, links de compartilhamento e cópia no servidor",
+                    "s3Description": "Gateway S3 com um par de chaves de acesso, para ferramentas S3 e buckets",
+                    "webdavDescription": "WebDAV com o e-mail da sua conta e uma chave de API como senha",
+                    "sftpDescription": "SFTP com o e-mail da sua conta e uma chave de API como senha"
                 }
             }
         },

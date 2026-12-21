@@ -343,7 +343,12 @@
                 "megacmdSetupFirst": "Najprije postavite MEGAcmd",
                 "megacmdFetchUrlTitle": "Pokreni {cmd} i automatski ispuni URL",
                 "fetchUrl": "Dohvati URL",
-                "megacmdWebdavHint": "Korisničko ime i lozinka namjerno su izostavljeni. AeroFTP pri povezivanju sam pokreće „{cmd}“ kako bi pokrenuo most i pročitao ovu adresu: polje možete ostaviti prazno. „Dohvati URL“ je neobavezno ručno osvježavanje; ovdje promijenite port ako MEGAcmd koristi prilagođeni."
+                "megacmdWebdavHint": "Korisničko ime i lozinka namjerno su izostavljeni. AeroFTP pri povezivanju sam pokreće „{cmd}“ kako bi pokrenuo most i pročitao ovu adresu: polje možete ostaviti prazno. „Dohvati URL“ je neobavezno ručno osvježavanje; ovdje promijenite port ako MEGAcmd koristi prilagođeni.",
+                "dosyaApiKey": "API ključ",
+                "dosyaApiKeyHint": "Profil > API ključevi na dosya.dev. Ključ vezan uz mapu radi samo putem WebDAV-a ili S3.",
+                "dosyaWorkspace": "ID radnog prostora (neobavezno)",
+                "dosyaWorkspacePlaceholder": "ws_...",
+                "dosyaWorkspaceHint": "Potrebno samo kada ključ doseže više od jednog radnog prostora. Ostavite prazno za korištenje jedinog."
             },
             "manualStorageUnitLabel": "Jedinica {label}",
             "protonSwitch": {
@@ -549,7 +554,8 @@
             "makeAllPrivate": "Postavi sve kao privatno",
             "dropboxRestoreLimit": "AeroFTP može vratiti verzije datoteka koje je moguće oporaviti. Mape vratite iz odjeljka Izbrisane datoteke na dropbox.com. Upitnik znači da Dropbox nije prepoznao vrstu stavke.",
             "openWithDefaultApp": "Otvori zadanom aplikacijom",
-            "extractHereUncheckedConfirm": "Imena unutar {name} ne mogu se pročitati prije izdvajanja, pa AeroFTP ne može provjeriti što bi „Izdvoji ovdje“ prepisalo u ovoj mapi. „Izdvoji u mapu“ nikada ništa ne prepisuje."
+            "extractHereUncheckedConfirm": "Imena unutar {name} ne mogu se pročitati prije izdvajanja, pa AeroFTP ne može provjeriti što bi „Izdvoji ovdje“ prepisalo u ovoj mapi. „Izdvoji u mapu“ nikada ništa ne prepisuje.",
+            "dosyaTrashTitle": "Dosya smeće"
         },
         "transfer": {
             "transferring": "Prijenos...",
@@ -2298,7 +2304,10 @@
             "discoverDosyaWebdav": "Dosya putem WebDAV-a s API ključem (5 GB besplatno, bez kartice)",
             "discoverGmxWebdav": "Pohrana u oblaku GMX putem WebDAV-a s lozinkom aplikacije (2 GB besplatno)",
             "discoverMailcomWebdav": "Pohrana u oblaku mail.com putem WebDAV-a s lozinkom aplikacije (2 GB besplatno)",
-            "discoverDosyaSftp": "Dosya putem SFTP-a s API ključem (5 GB besplatno, bez kartice)"
+            "discoverDosyaSftp": "Dosya putem SFTP-a s API ključem (5 GB besplatno, bez kartice)",
+            "dosyaDesc": "Pohrana u oblaku sa smećem, verzijama i poveznicama za dijeljenje (5 GB besplatno, bez kartice)",
+            "dosyaTooltip": "Izvorni API za Dosya: povežite se API ključem dos_ iz Profil > API ključevi",
+            "discoverDosyaApi": "Dosya putem izvornog API-ja s API ključem: smeće, verzije i poveznice za dijeljenje (5 GB besplatno, bez kartice)"
         },
         "shortcuts": {
             "title": "Tipkovnički prečaci",
@@ -4989,7 +4998,8 @@
                 "sharedAlbum": "Poveznica na dijeljeni album",
                 "megaPresignedS4": "Poveznica za dijeljenje / unaprijed potpisani URL (najviše 7 dana za S4)",
                 "autoPasswordExpiry": "Lozinka (automatski generirana) + istek",
-                "presigned": "Unaprijed potpisani URL (najviše 7 dana)"
+                "presigned": "Unaprijed potpisani URL (najviše 7 dana)",
+                "passwordExpiry": "Lozinka + istek"
             }
         },
         "healthCheck": {
@@ -6619,6 +6629,12 @@
                     "apiDescription": "Izvorni MEGA API s e-poštom + lozinkom (+ neobavezni TOTP). Sve značajke: šifriranje na strani klijenta, kvota pohrane, poveznice za dijeljenje, minijature.",
                     "webdavDescription": "Lokalni WebDAV most koji poslužuje službeni MEGAcmd CLI, anoniman na 127.0.0.1. AeroFTP pri povezivanju pokreće „mega-webdav /“ umjesto vas, pa nema ručnog koraka.",
                     "s4Description": "MEGA S4 objektna pohrana, kompatibilna s S3 (regije EU/CA). Pristupni ključ + tajni ključ + spremnik. Zahtijeva Pro paket."
+                },
+                "dosya": {
+                    "apiDescription": "Izvorni API s vašim API ključem dos_: smeće, verzije, poveznice za dijeljenje i kopiranje na strani poslužitelja",
+                    "s3Description": "S3 pristupnik s parom pristupnih ključeva, za S3 alate i buckete",
+                    "webdavDescription": "WebDAV s e-mail adresom vašeg računa i API ključem kao lozinkom",
+                    "sftpDescription": "SFTP s e-mail adresom vašeg računa i API ključem kao lozinkom"
                 }
             }
         },
