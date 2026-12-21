@@ -1608,10 +1608,7 @@ async fn create_via_factory(
     let identity = resolved_target_identity(
         &provider_config,
         &identity_overlay_binding(profile.as_ref(), &config.remote_folder, &binding),
-        provider
-            .sync_namespace_identity()
-            .or_else(|| provider.account_email())
-            .as_deref(),
+        provider.durable_account_identity().as_deref(),
     );
     Ok(OpenedCloudProvider {
         provider,
@@ -1711,8 +1708,7 @@ async fn open_yandex_oauth(
     enter_profile_root(&mut provider, root.as_deref()).await?;
     let binding = overlay_binding(profile);
     let identity = provider
-        .sync_namespace_identity()
-        .or_else(|| provider.account_email())
+        .durable_account_identity()
         .filter(|account| !account.trim().is_empty())
         .map(|account| {
             let identity_binding = identity_overlay_binding(profile, remote_folder, &binding);
@@ -1821,8 +1817,7 @@ fn oauth_app(
 /// OAuth receipts require a stable authenticated account, not merely a reusable token slot.
 fn opened_oauth(provider: Box<dyn StorageProvider>, app: &OAuthApp) -> OpenedCloudProvider {
     let account = provider
-        .sync_namespace_identity()
-        .or_else(|| provider.account_email())
+        .durable_account_identity()
         .filter(|value| !value.trim().is_empty());
     let endpoint = provider.endpoint_identity();
     let identity = account.map(|account| {
@@ -3536,6 +3531,23 @@ mod tests {
             opened_oauth(second.provider, &oauth).identity,
             generic.identity
         );
+        *user.lock().unwrap() = serde_json::json!({"uid":"","login":"durable"});
+        let durable_first =
+            open_yandex_oauth(open(&endpoint), "same-slot", Some(&profile), "/cloud/")
+                .await
+                .unwrap();
+        let durable_second =
+            open_yandex_oauth(open(&endpoint), "same-slot", Some(&profile), "/cloud/")
+                .await
+                .unwrap();
+        assert_ne!(
+            durable_first.provider.sync_namespace_identity(),
+            durable_second.provider.sync_namespace_identity()
+        );
+        assert_eq!(durable_second.identity, durable_first.identity);
+        let first_generic = opened_oauth(durable_first.provider, &oauth).identity;
+        let second_generic = opened_oauth(durable_second.provider, &oauth).identity;
+        assert_eq!(second_generic, first_generic);
         *user.lock().unwrap() = serde_json::Value::Null;
         let unknown = open_yandex_oauth(open(&endpoint), "same-slot", Some(&profile), "/cloud/")
             .await

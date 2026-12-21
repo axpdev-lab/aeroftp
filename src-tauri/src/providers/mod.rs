@@ -3378,6 +3378,14 @@ pub trait StorageProvider: Send + Sync {
         None
     }
 
+    /// Account identity that survives reconnects and can scope AeroCloud
+    /// transfer receipts. A connection-local sync identity is not sufficient:
+    /// providers with no durable provider ID must return their documented
+    /// account compatibility key, or `None` when no such key exists.
+    fn durable_account_identity(&self) -> Option<String> {
+        self.sync_namespace_identity()
+    }
+
     /// Raised once the tree this session reads and writes is no longer the
     /// one it connected to (GitHub switching to a working branch after a
     /// protected-branch refusal). From then on the provider itself refuses

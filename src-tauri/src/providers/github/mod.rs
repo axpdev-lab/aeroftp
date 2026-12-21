@@ -1719,6 +1719,24 @@ impl StorageProvider for GitHubProvider {
         })
     }
 
+    fn durable_account_identity(&self) -> Option<String> {
+        self.account_id
+            .filter(|_| self.connected)
+            .map(|account_id| serde_json::json!(["github", account_id]).to_string())
+    }
+
+    fn endpoint_identity(&self) -> crate::transfer_dag::EndpointIdentity {
+        let mut endpoint = crate::transfer_dag::EndpointIdentity::new(
+            self.provider_type().to_string(),
+            self.display_name(),
+            self.account_email().unwrap_or_default(),
+        );
+        if let Some(identity) = self.durable_account_identity() {
+            endpoint.account = identity;
+        }
+        endpoint
+    }
+
     async fn connect(&mut self) -> Result<(), ProviderError> {
         self.connected = false;
         self.account_id = None;
@@ -6402,6 +6420,14 @@ mod tests {
             provider.sync_namespace_identity(),
             Some(serde_json::json!(["github", 123, 456, "main"]).to_string())
         );
+        assert_eq!(
+            provider.durable_account_identity().as_deref(),
+            Some(serde_json::json!(["github", 123]).to_string().as_str())
+        );
+        assert_eq!(
+            provider.endpoint_identity().account,
+            serde_json::json!(["github", 123]).to_string()
+        );
         server.abort();
 
         let (provider, outcome, server) = connect_with_api_user(401, user(), repo()).await;
@@ -6413,6 +6439,11 @@ mod tests {
                 .to_string()
         );
         assert!(!installation_identity.contains("aeroftp[bot]"));
+        assert!(provider.durable_account_identity().is_none());
+        assert_eq!(
+            provider.endpoint_identity().account,
+            "aeroftp[bot]@users.noreply.github.com"
+        );
         server.abort();
 
         let (other, outcome, server) = connect_with_api_user(401, user(), repo()).await;
@@ -6421,6 +6452,7 @@ mod tests {
             installation_identity,
             other.sync_namespace_identity().unwrap()
         );
+        assert!(other.durable_account_identity().is_none());
         server.abort();
 
         let (provider, outcome, server) = connect_with_api_user(
@@ -6456,6 +6488,16 @@ mod tests {
                 .sync_namespace_identity()
                 .as_deref(),
             Some(initial.as_str())
+        );
+        let develop = GitHubProvider::connected_for_test(
+            &provider_config("o/r", Some("develop"), Some("/")),
+            "shared@example.test",
+            "main",
+        );
+        assert_ne!(develop.sync_namespace_identity().unwrap(), initial);
+        assert_eq!(
+            develop.endpoint_identity().account,
+            provider.endpoint_identity().account
         );
 
         provider.account_email = Some("renamed@example.test".into());

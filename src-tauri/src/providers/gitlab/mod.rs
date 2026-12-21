@@ -683,10 +683,16 @@ impl StorageProvider for GitLabProvider {
             self.client.api_base(),
             self.account_email().unwrap_or_default(),
         );
-        if let Some(identity) = self.sync_namespace_identity() {
+        if let Some(identity) = self.durable_account_identity() {
             endpoint.account = identity;
         }
         endpoint
+    }
+
+    fn durable_account_identity(&self) -> Option<String> {
+        self.account_id
+            .filter(|_| self.connected)
+            .map(|account_id| serde_json::json!(["gitlab", account_id]).to_string())
     }
 
     /// The account, the project and the branch the listing reads (the
@@ -1388,6 +1394,14 @@ mod tests {
             provider.sync_namespace_identity(),
             Some(serde_json::json!(["gitlab", 7, 42, "main"]).to_string())
         );
+        assert_eq!(
+            provider.durable_account_identity().as_deref(),
+            Some(serde_json::json!(["gitlab", 7]).to_string().as_str())
+        );
+        assert_eq!(
+            provider.endpoint_identity().account,
+            serde_json::json!(["gitlab", 7]).to_string()
+        );
         server.abort();
 
         let (provider, outcome, server) = connect_with_gitlab_user(401, user(), 200).await;
@@ -1398,6 +1412,8 @@ mod tests {
             serde_json::json!(["gitlab", provider.connection_identity.clone(), 42, "main"])
                 .to_string()
         );
+        assert!(provider.durable_account_identity().is_none());
+        assert!(provider.endpoint_identity().account.is_empty());
         server.abort();
 
         let (other, outcome, server) = connect_with_gitlab_user(401, user(), 200).await;
@@ -1406,6 +1422,7 @@ mod tests {
             project_token_identity,
             other.sync_namespace_identity().unwrap()
         );
+        assert!(other.durable_account_identity().is_none());
         server.abort();
 
         let (provider, outcome, server) = connect_with_gitlab_user(
@@ -1469,6 +1486,11 @@ mod tests {
         provider.connected = true;
         let initial = provider.sync_namespace_identity().unwrap();
         assert!(!initial.contains("shared@example.test"));
+        let budget = provider.endpoint_identity().account;
+        provider.branch = "develop".into();
+        assert_ne!(provider.sync_namespace_identity().unwrap(), initial);
+        assert_eq!(provider.endpoint_identity().account, budget);
+        provider.branch = "main".into();
 
         provider.account_email = Some("renamed@example.test".into());
         assert_eq!(provider.sync_namespace_identity().unwrap(), initial);

@@ -399,6 +399,7 @@ pub struct YandexDiskProvider {
     client: reqwest::Client,
     resume_account: String,
     authenticated_account: Option<String>,
+    authenticated_uid: Option<String>,
     authenticated_login: Option<String>,
     access_token: SecretString,
     connected: bool,
@@ -426,6 +427,7 @@ impl YandexDiskProvider {
             client,
             resume_account: uuid::Uuid::new_v4().to_string(),
             authenticated_account: None,
+            authenticated_uid: None,
             authenticated_login: None,
             access_token: SecretString::from(access_token),
             connected: false,
@@ -1084,6 +1086,27 @@ impl StorageProvider for YandexDiskProvider {
             .flatten()
     }
 
+    fn durable_account_identity(&self) -> Option<String> {
+        if !self.connected {
+            return None;
+        }
+        self.authenticated_uid
+            .clone()
+            .or_else(|| self.authenticated_login.clone())
+    }
+
+    fn endpoint_identity(&self) -> crate::transfer_dag::EndpointIdentity {
+        let mut endpoint = crate::transfer_dag::EndpointIdentity::new(
+            self.provider_type().to_string(),
+            self.display_name(),
+            self.account_email().unwrap_or_default(),
+        );
+        if let Some(identity) = self.durable_account_identity() {
+            endpoint.account = identity;
+        }
+        endpoint
+    }
+
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
         self
     }
@@ -1101,6 +1124,7 @@ impl StorageProvider for YandexDiskProvider {
         yd_log("Connecting: verifying token via GET /v1/disk/");
 
         self.authenticated_account = None;
+        self.authenticated_uid = None;
         self.authenticated_login = None;
         self.resume_account = uuid::Uuid::new_v4().to_string();
         let resp = self
@@ -1124,6 +1148,7 @@ impl StorageProvider for YandexDiskProvider {
             let has_login = !user.login.is_empty();
             self.authenticated_login = has_login.then(|| user.login.clone());
             if has_uid {
+                self.authenticated_uid = Some(user.uid.clone());
                 self.resume_account = user.uid;
             }
             if has_uid || has_login {
@@ -2130,8 +2155,16 @@ mod tests {
 
         provider.connect().await.unwrap();
         assert_eq!(provider.sync_namespace_identity().as_deref(), Some("uid-1"));
+        assert_eq!(
+            provider.durable_account_identity().as_deref(),
+            Some("uid-1")
+        );
         provider.connect().await.unwrap();
         assert_eq!(provider.sync_namespace_identity().as_deref(), Some("uid-1"));
+        assert_eq!(
+            provider.durable_account_identity().as_deref(),
+            Some("uid-1")
+        );
 
         body.lock().unwrap()["user"]["uid"] = serde_json::json!("");
         provider.connect().await.unwrap();
@@ -2140,6 +2173,20 @@ mod tests {
         assert!(!first_connection.contains("shared@example.test"));
         assert_eq!(
             provider.account_email().as_deref(),
+            Some("shared@example.test")
+        );
+        assert_eq!(
+            provider.durable_account_identity().as_deref(),
+            Some("shared@example.test")
+        );
+        assert_eq!(provider.endpoint_identity().account, "shared@example.test");
+        provider.connect().await.unwrap();
+        assert_ne!(
+            provider.sync_namespace_identity().unwrap(),
+            first_connection
+        );
+        assert_eq!(
+            provider.durable_account_identity().as_deref(),
             Some("shared@example.test")
         );
 
