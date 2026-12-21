@@ -181,6 +181,7 @@ pub struct GooglePhotosProvider {
     /// Media item baseUrl cache: media_id -> (base_url, fetched_at)
     base_url_cache: HashMap<String, (String, Instant)>,
     account_email: Option<String>,
+    account_id: Option<String>,
     /// Server profile identifier owning these OAuth tokens. Empty when the
     /// caller has not bound a profile (legacy singleton key path). Issue #214.
     profile_id: String,
@@ -208,6 +209,7 @@ impl GooglePhotosProvider {
             album_cache: HashMap::new(),
             base_url_cache: HashMap::new(),
             account_email: None,
+            account_id: None,
             profile_id: String::new(),
         }
     }
@@ -678,6 +680,20 @@ impl GooglePhotosProvider {
     }
 }
 
+impl GooglePhotosProvider {
+    fn apply_account_response(&mut self, body: &serde_json::Value) {
+        if let Some(email) = body["email"].as_str() {
+            self.account_email = Some(email.to_string());
+        }
+        self.account_id = body["id"].as_str().map(str::to_string);
+    }
+
+    fn resume_account(&self) -> Option<String> {
+        self.sync_namespace_identity()
+            .or_else(|| self.account_email.clone())
+    }
+}
+
 // ---------------------------------------------------------------------------
 // StorageProvider trait implementation
 // ---------------------------------------------------------------------------
@@ -706,12 +722,23 @@ impl StorageProvider for GooglePhotosProvider {
         self.account_email.clone()
     }
 
+    fn sync_namespace_identity(&self) -> Option<String> {
+        let account_id = self
+            .account_id
+            .as_deref()
+            .filter(|account_id| !account_id.trim().is_empty())?;
+        self.connected
+            .then(|| serde_json::json!(["googlephotos", account_id]).to_string())
+    }
+
     async fn connect(&mut self) -> Result<(), ProviderError> {
         if !self.is_authenticated() {
             return Err(ProviderError::AuthenticationFailed(
                 "Not authenticated. Call start_auth() first.".to_string(),
             ));
         }
+        self.account_id = None;
+        self.account_email = None;
 
         // Validate token by listing albums (lightweight call)
         let albums = self.list_albums().await?;
@@ -734,9 +761,7 @@ impl StorageProvider for GooglePhotosProvider {
                 .await
             {
                 if let Ok(body) = resp.json::<serde_json::Value>().await {
-                    if let Some(email) = body["email"].as_str() {
-                        self.account_email = Some(email.to_string());
-                    }
+                    self.apply_account_response(&body);
                 }
             }
         }
@@ -753,6 +778,7 @@ impl StorageProvider for GooglePhotosProvider {
         self.album_cache.clear();
         self.base_url_cache.clear();
         self.account_email = None;
+        self.account_id = None;
         info!("Disconnected from Google Photos");
         Ok(())
     }
@@ -1026,6 +1052,7 @@ impl StorageProvider for GooglePhotosProvider {
 
         let base_url = self.get_fresh_base_url(&media_id).await?;
         let download_url = Self::download_url(&base_url, is_video);
+        let account = self.resume_account();
 
         // Google Photos download URLs are pre-authenticated (no auth header needed)
         super::http_resumable_download(
@@ -1033,10 +1060,7 @@ impl StorageProvider for GooglePhotosProvider {
             &super::atomic_write::ResumeSource::new(
                 "googlephotos",
                 "https://photoslibrary.googleapis.com",
-                &super::atomic_write::ResumeSource::account(
-                    &self.profile_id,
-                    self.account_email.as_deref(),
-                ),
+                &super::atomic_write::ResumeSource::account(&self.profile_id, account.as_deref()),
                 &media_id,
             ),
             |range_header| {
@@ -1464,6 +1488,58 @@ impl StorageProvider for GooglePhotosProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn connect_account_for_test(provider: &mut GooglePhotosProvider, account_id: &str) {
+        provider.connected = true;
+        provider.apply_account_response(&serde_json::json!({
+            "id": account_id,
+            "email": "shared@example.test"
+        }));
+    }
+
+    #[tokio::test]
+    async fn google_photos_identity_uses_user_id_and_resume_falls_back_to_email() {
+        let mut provider = GooglePhotosProvider::new(GooglePhotosConfig::new("id", "secret"));
+        assert!(provider.sync_namespace_identity().is_none());
+        assert!(provider.resume_account().is_none());
+
+        connect_account_for_test(&mut provider, "user-a");
+        let stable = serde_json::json!(["googlephotos", "user-a"]).to_string();
+        assert_eq!(
+            provider.sync_namespace_identity().as_deref(),
+            Some(stable.as_str())
+        );
+        assert_eq!(provider.resume_account().as_deref(), Some(stable.as_str()));
+        assert!(!stable.contains("shared@example.test"));
+
+        connect_account_for_test(&mut provider, "user-a");
+        assert_eq!(
+            provider.sync_namespace_identity().as_deref(),
+            Some(stable.as_str())
+        );
+        provider.account_email = Some("renamed@example.test".to_string());
+        assert_eq!(provider.resume_account().as_deref(), Some(stable.as_str()));
+
+        connect_account_for_test(&mut provider, "user-b");
+        assert_ne!(
+            provider.sync_namespace_identity().as_deref(),
+            Some(stable.as_str())
+        );
+
+        provider.apply_account_response(&serde_json::json!({
+            "email": "fallback@example.test"
+        }));
+        assert!(provider.sync_namespace_identity().is_none());
+        assert_eq!(
+            provider.resume_account().as_deref(),
+            Some("fallback@example.test")
+        );
+
+        provider.disconnect().await.unwrap();
+        assert!(provider.account_id.is_none());
+        assert!(provider.account_email.is_none());
+        assert!(provider.sync_namespace_identity().is_none());
+    }
 
     /// There is no rename here, so a replace could only fail after a caller
     /// staged its temporary. The answer is no, so those callers (CLI `edit`, MCP
