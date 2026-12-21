@@ -18367,7 +18367,7 @@ mod tests {
                                 "<Contents><Key>{}</Key><Size>{}</Size><ETag>{}</ETag><LastModified>2026-12-20T10:00:00Z</LastModified></Contents>",
                                 quick_xml::escape::escape(name),
                                 data.len(),
-                                quick_xml::escape::escape(&etag(data))
+                                quick_xml::escape::escape(etag(data))
                             ));
                         }
                         let common: String = folders
@@ -22139,7 +22139,7 @@ mod tests {
         // 200 GiB at Scaleway's 1000 parts: 100 MiB would need 2048 parts.
         let source = 200 * GIB;
         let part = copy_part_size(source, 1_000);
-        assert!(part > base && part % MIB == 0, "{part}");
+        assert!(part > base && part.is_multiple_of(MIB), "{part}");
         let plan = plan_copy_parts(source, part, 1_000).unwrap();
         assert!(plan.len() <= 1_000, "{}", plan.len());
         assert_eq!(plan.last().unwrap().2, source - 1);

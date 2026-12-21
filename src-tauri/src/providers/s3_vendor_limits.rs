@@ -273,13 +273,13 @@ mod tests {
             S3VendorLimits::for_endpoint(Some("https://eu-central-1.telnyxcloudstorage.com"));
         assert!(!telnyx_eu.server_copy && !telnyx_eu.presigned_urls && !telnyx_eu.multipart);
         assert!(telnyx_eu.access_key_is_secret);
-        assert!(!S3_SPEC_LIMITS.access_key_is_secret);
+        const { assert!(!S3_SPEC_LIMITS.access_key_is_secret) };
 
         let altare = S3VendorLimits::for_endpoint(Some("https://u3.altare.global"));
         assert!(!altare.server_copy && altare.presigned_urls && altare.multipart);
         assert!(!altare.access_key_is_secret);
 
-        assert!(S3_SPEC_LIMITS.server_copy && S3_SPEC_LIMITS.multipart);
+        const { assert!(S3_SPEC_LIMITS.server_copy && S3_SPEC_LIMITS.multipart) };
     }
 
     #[test]
