@@ -1462,6 +1462,32 @@ impl DosyaProvider {
         id: &str,
         is_folder: bool,
     ) -> Result<(), ProviderError> {
+        self.purge_trashed(id, is_folder, None).await
+    }
+
+    /// Whether the trash lists the file `id`. `name` narrows the search to a
+    /// page; a miss is settled by the whole list.
+    async fn trash_lists_file(&self, id: &str, name: Option<&str>) -> Result<bool, ProviderError> {
+        let has = |listing: &Listing| {
+            listing
+                .files
+                .iter()
+                .any(|f| f.id == id && f.is_trash_item())
+        };
+        if name.is_some() && has(&self.list_folder(None, name, true).await?) {
+            return Ok(true);
+        }
+        Ok(has(&self.list_folder(None, None, true).await?))
+    }
+
+    /// [`Self::permanently_delete_trash`] for an item whose `name` the caller
+    /// may know.
+    async fn purge_trashed(
+        &mut self,
+        id: &str,
+        is_folder: bool,
+        name: Option<&str>,
+    ) -> Result<(), ProviderError> {
         if !self.connected {
             return Err(ProviderError::NotConnected);
         }
@@ -1483,8 +1509,19 @@ impl DosyaProvider {
                 true,
             )
             .await?;
-        let reply: serde_json::Value = Self::json(resp, id).await?;
-        match trash_state(reply.get(if is_folder { "folder" } else { "file" })) {
+        // A trashed folder answers with its state, a trashed file with 404:
+        // the trash itself then says whether the file is there.
+        let state = if resp.status() == StatusCode::NOT_FOUND && !is_folder {
+            let missing = Self::error_from(resp, id).await;
+            if !self.trash_lists_file(id, name).await? {
+                return Err(missing);
+            }
+            TrashState::Trashed
+        } else {
+            let reply: serde_json::Value = Self::json(resp, id).await?;
+            trash_state(reply.get(if is_folder { "folder" } else { "file" }))
+        };
+        match state {
             TrashState::Trashed => {}
             TrashState::Live => {
                 return Err(ProviderError::Other(format!(
@@ -1511,7 +1548,7 @@ impl DosyaProvider {
         for item in &items {
             let id = item.metadata.get("id").map(String::as_str).unwrap_or("");
             let is_folder = item.metadata.get("kind").map(String::as_str) == Some("folder");
-            self.permanently_delete_trash(id, is_folder).await?;
+            self.purge_trashed(id, is_folder, Some(&item.name)).await?;
             purged += 1;
         }
         Ok(purged)
@@ -1611,7 +1648,7 @@ impl DosyaProvider {
             ([], [folder]) => (folder.id.clone(), true),
             _ => return Ok(false),
         };
-        self.permanently_delete_trash(&id, is_folder).await?;
+        self.purge_trashed(&id, is_folder, Some(&name)).await?;
         Ok(true)
     }
 
@@ -4160,6 +4197,10 @@ mod tests {
         if fs.bare_item_state {
             return reply(200, serde_json::json!({ "ok": true, key: { "id": id } }));
         }
+        // As Dosya answers: a trashed folder is found, a trashed file is not.
+        if deleted && route == "files" {
+            return refused(404, "File not found");
+        }
         reply(
             200,
             serde_json::json!({ "ok": true, key: { "id": id, "deleted_at": deleted_at,
@@ -4966,6 +5007,22 @@ mod tests {
         assert_eq!(provider.empty_trash().await.unwrap(), 1);
         assert_eq!(state.lock().unwrap().files.len(), 1);
         assert!(log_of(&state).contains(&format!("PUT /api/files/{id}")));
+    }
+
+    /// Dosya answers 404 for a trashed file and for one that is gone: only a
+    /// file the trash lists is purged.
+    #[tokio::test]
+    async fn a_file_neither_live_nor_in_the_trash_is_not_purged() {
+        let (state, mut provider) = connected().await;
+        let id = add_file(&state, "a.txt", None, b"a");
+        provider.delete("/a.txt").await.unwrap();
+        assert!(matches!(
+            provider.permanently_delete_trash("file_gone", false).await,
+            Err(ProviderError::NotFound(_))
+        ));
+        assert!(!log_of(&state).iter().any(|l| l.contains("permanent=1")));
+        provider.permanently_delete_trash(&id, false).await.unwrap();
+        assert!(state.lock().unwrap().files.is_empty());
     }
 
     #[test]
