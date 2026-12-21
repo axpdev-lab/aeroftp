@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { sharesFoldersByLink, supportsNativeShareLink } from './types';
+import { s3OffersShareLinks, sharesFoldersByLink, supportsNativeShareLink } from './types';
+import appSource from './App.tsx?raw';
 
 describe('supportsNativeShareLink', () => {
     it('does not offer native Filen links while creation fails closed', () => {
@@ -22,5 +23,34 @@ describe('sharesFoldersByLink', () => {
     it('keeps folder links where the provider shares a folder', () => {
         expect(sharesFoldersByLink('dropbox')).toBe(true);
         expect(sharesFoldersByLink('googledrive')).toBe(true);
+    });
+});
+
+describe('s3OffersShareLinks', () => {
+    // The backend refuses a Telnyx presign (it would carry the account API
+    // key), so the file menu must not offer a link that can only fail.
+    it('hides the link for the Telnyx preset and for any profile on a Telnyx host', () => {
+        expect(s3OffersShareLinks('telnyx', 'https://us-central-1.telnyxcloudstorage.com')).toBe(false);
+        expect(s3OffersShareLinks('custom-s3', 'https://eu-central-1.telnyxcloudstorage.com')).toBe(false);
+        expect(s3OffersShareLinks(undefined, 'us-east-1.telnyxcloudstorage.com:443')).toBe(false);
+        expect(s3OffersShareLinks('', 'HTTPS://US-CENTRAL-1.TELNYXCLOUDSTORAGE.COM/')).toBe(false);
+    });
+
+    it('keeps the link everywhere else, including a host that only looks like Telnyx', () => {
+        for (const [id, server] of [
+            ['amazon-s3', 'https://s3.amazonaws.com'],
+            ['scaleway', 'https://s3.fr-par.scw.cloud'],
+            ['custom-s3', 'https://nottelnyxcloudstorage.com'],
+            ['custom-s3', 'https://telnyxcloudstorage.com.example.org'],
+            [null, null],
+        ] as const) {
+            expect(s3OffersShareLinks(id, server), `${id} ${server}`).toBe(true);
+        }
+    });
+
+    it('is checked by the file menu for every S3 connection', () => {
+        expect(appSource).toMatch(
+            /const hasNativeShareLink = currentProtocol && supportsNativeShareLink\(currentProtocol\)\s*&& \(currentProtocol !== 's3' \|\| s3OffersShareLinks\(liveConnectionParams\.providerId, liveConnectionParams\.server\)\)/,
+        );
     });
 });
