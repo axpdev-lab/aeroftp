@@ -832,12 +832,13 @@ pub struct S3Provider {
     /// A GET of one of them can 404 until `rclone serve s3` finishes its
     /// write-back. Shared across clones of this provider.
     recent_markerless_uploads: Arc<std::sync::Mutex<HashMap<String, tokio::time::Instant>>>,
-    /// Marker sources whose refused CopyObject fell back to a marker PUT,
-    /// each with the ETag the validating HEAD named. A rename deletes such
-    /// a source only with that ETag as `If-Match`, so content written to the
+    /// Rename sources copied without CopyObject (a marker written as a
+    /// marker, or an object copied by download and upload), each with the
+    /// ETag the validating HEAD named. A rename deletes such a source only
+    /// while it is still that object (`If-Match`), so content written to the
     /// source after the validation is refused (412) and preserved instead
     /// of deleted uncopied.
-    marker_source_validations: HashMap<String, String>,
+    marker_source_validations: HashMap<String, SourceValidation>,
     #[cfg(test)]
     baseline_test_path: Option<PathBuf>,
     config: S3Config,
@@ -1261,6 +1262,38 @@ fn is_single_strong_etag(value: &str) -> bool {
 /// reads only the first field and ignores a repeated one; a repeated field
 /// does not name a single revision, so no marker PUT and no conditional
 /// delete may be bound to it.
+/// How a rename source was copied without CopyObject, and the ETag its
+/// validating HEAD named: what its delete must still find there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SourceValidation {
+    /// An empty folder marker, written at the destination as a marker.
+    EmptyMarker(String),
+    /// An object downloaded and uploaded again under the new key.
+    Transferred(String),
+}
+
+impl SourceValidation {
+    fn etag(&self) -> &str {
+        match self {
+            Self::EmptyMarker(etag) | Self::Transferred(etag) => etag,
+        }
+    }
+
+    /// What the destination holds when the source changed after the HEAD.
+    fn changed_after(&self) -> &'static str {
+        match self {
+            Self::EmptyMarker(_) => {
+                "after it was validated as an empty marker; the conditional delete was refused \
+                 (412), so it was not deleted and the destination holds only the marker copy"
+            }
+            Self::Transferred(_) => {
+                "while it was copied; it was not deleted, and the destination holds the copy \
+                 of the version read before the change"
+            }
+        }
+    }
+}
+
 fn single_strong_etag(headers: &reqwest::header::HeaderMap) -> Option<String> {
     let mut fields = headers.get_all(reqwest::header::ETAG).iter();
     let first = fields.next()?;
@@ -2870,13 +2903,23 @@ impl S3Provider {
     /// of being deleted uncopied. Only the 412 confirms preservation: an
     /// unanswered DELETE may still have deleted server-side, so a transport
     /// failure is reported as unconfirmed, never as "kept".
-    async fn delete_if_match(&mut self, key: &str, etag: &str) -> Result<(), ProviderError> {
+    async fn delete_if_match(
+        &mut self,
+        key: &str,
+        validation: &SourceValidation,
+    ) -> Result<(), ProviderError> {
         // A rename deletes listed keys, whose names can repeat this
         // session's token: the errors name the key without it.
         let sent = self.sent_secrets();
         let shown = listed_key_text(key, &sent);
         let response = self
-            .s3_request_ext(Method::DELETE, key, None, None, &[("if-match", etag)])
+            .s3_request_ext(
+                Method::DELETE,
+                key,
+                None,
+                None,
+                &[("if-match", validation.etag())],
+            )
             .await
             .map_err(|e| {
                 let e = listed_key_cause_text(&e, &sent);
@@ -2890,9 +2933,8 @@ impl S3Provider {
         match response.status() {
             StatusCode::OK | StatusCode::NO_CONTENT | StatusCode::ACCEPTED => Ok(()),
             StatusCode::PRECONDITION_FAILED => Err(ProviderError::Other(format!(
-                "rename source {shown} changed after it was validated as an empty marker; \
-                 the conditional delete was refused (412), so it was not deleted and \
-                 the destination holds only the marker copy"
+                "rename source {shown} changed {}",
+                validation.changed_after()
             ))),
             StatusCode::NOT_FOUND => Err(ProviderError::NotFound(shown)),
             // Like an unanswered request, a 5xx may already have deleted the
@@ -2909,14 +2951,42 @@ impl S3Provider {
         }
     }
 
-    /// The delete a rename runs on its source: bound to the validated marker
-    /// ETag when the copy fell back to a marker PUT, plain otherwise.
+    /// The delete a rename runs on its source: bound to the validated ETag
+    /// when the copy ran without CopyObject, plain otherwise.
     async fn delete_rename_source(&mut self, path: &str) -> Result<(), ProviderError> {
         let key = path.trim_start_matches('/');
         match self.marker_source_validations.remove(key) {
-            Some(etag) => self.delete_if_match(key, &etag).await,
+            Some(validation) => self.delete_validated_source(key, &validation).await,
             None => self.delete(path).await,
         }
+    }
+
+    /// Delete a rename source copied without CopyObject, only while it is
+    /// still the object its validating HEAD named. A transferred source is
+    /// read again first, so a server that ignores `If-Match` still keeps a
+    /// version written during the copy; the DELETE then carries the ETag, so
+    /// one that honors it refuses a write landing after that read too.
+    async fn delete_validated_source(
+        &mut self,
+        key: &str,
+        validation: &SourceValidation,
+    ) -> Result<(), ProviderError> {
+        if let SourceValidation::Transferred(etag) = validation {
+            let now = match self.s3_request(Method::HEAD, key, None, None).await {
+                Ok(response) if response.status() == StatusCode::OK => {
+                    single_strong_etag(response.headers())
+                }
+                _ => None,
+            };
+            if now.as_deref() != Some(etag.as_str()) {
+                let shown = listed_key_text(key, &self.sent_secrets());
+                return Err(ProviderError::Other(format!(
+                    "rename source {shown} changed {}",
+                    validation.changed_after()
+                )));
+            }
+        }
+        self.delete_if_match(key, validation).await
     }
 
     /// Copy after the caller has prepared the source. Rename also classifies
@@ -2948,12 +3018,38 @@ impl S3Provider {
     /// and goes up again under the new key, its modification time carried by
     /// the file. The size is read back before the caller hears the copy
     /// exists, because a rename deletes its source right after.
+    ///
+    /// Only a rename comes here, and it deletes the source afterwards: the
+    /// source ETag is read before the download and recorded, so that delete
+    /// finds the same object or keeps it (a version written during the copy
+    /// is never deleted uncopied). A source without one strong ETag cannot
+    /// be proven unchanged, so it is not copied at all.
     async fn copy_by_transfer(
         &mut self,
         from: &str,
         to: &str,
         source_size: u64,
     ) -> Result<(), ProviderError> {
+        let from_key = from.trim_start_matches('/').to_string();
+        let etag = match self.s3_request(Method::HEAD, &from_key, None, None).await {
+            Ok(response) if response.status() == StatusCode::OK => {
+                single_strong_etag(response.headers())
+            }
+            Ok(response) if response.status() == StatusCode::NOT_FOUND => {
+                return Err(ProviderError::NotFound(shown_path(
+                    from,
+                    &self.sent_secrets(),
+                )));
+            }
+            _ => None,
+        };
+        let Some(etag) = etag else {
+            return Err(ProviderError::NotSupported(format!(
+                "{} has no single strong ETag, so a rename without server-side copy cannot \
+                 prove the source unchanged before deleting it: nothing was copied",
+                shown_path(from, &self.sent_secrets())
+            )));
+        };
         crate::copy_fallback::copy_via_download_upload(self, from, to).await?;
         let copied = self.stat(to).await?;
         if copied.size != source_size {
@@ -2964,7 +3060,9 @@ impl S3Provider {
                 source_size
             )));
         }
-        self.log_copied_key(from.trim_start_matches('/'), to.trim_start_matches('/'));
+        self.marker_source_validations
+            .insert(from_key.clone(), SourceValidation::Transferred(etag));
+        self.log_copied_key(&from_key, to.trim_start_matches('/'));
         Ok(())
     }
 
@@ -3011,7 +3109,7 @@ impl S3Provider {
         self.put_folder_marker_as_copy(to_key).await?;
         if record_validation {
             self.marker_source_validations
-                .insert(from_key.to_string(), etag);
+                .insert(from_key.to_string(), SourceValidation::EmptyMarker(etag));
         }
         Ok(())
     }
@@ -3109,8 +3207,10 @@ impl S3Provider {
                             // unconsumed entry would bind a later rename of
                             // the same key to a stale ETag.
                             if record_validation {
-                                self.marker_source_validations
-                                    .insert(from_key.to_string(), etag);
+                                self.marker_source_validations.insert(
+                                    from_key.to_string(),
+                                    SourceValidation::EmptyMarker(etag),
+                                );
                             }
                             Ok(())
                         }
@@ -3759,25 +3859,27 @@ impl S3Provider {
             if !to_delete.is_empty() {
                 let mut originals: Vec<(String, Option<String>)> =
                     Vec::with_capacity(to_delete.len());
-                let mut validated: Vec<(String, String)> = Vec::new();
+                let mut validated: Vec<(String, SourceValidation)> = Vec::new();
                 for key in to_delete.iter() {
                     match self.marker_source_validations.remove(key) {
-                        Some(etag) => validated.push((key.clone(), etag)),
+                        Some(validation) => validated.push((key.clone(), validation)),
                         None => originals.push((key.clone(), None)),
                     }
                 }
-                for (key, etag) in validated {
+                for (key, validation) in validated {
                     let shown = listed_key_text(&key, &self.sent_secrets());
                     let shown_to = shown_path(to, &self.sent_secrets());
-                    self.delete_if_match(&key, &etag).await.map_err(|e| {
-                        ProviderError::Other(format!(
-                            "rename copied {} objects to {}, but deleting the validated marker \
+                    self.delete_validated_source(&key, &validation)
+                        .await
+                        .map_err(|e| {
+                            ProviderError::Other(format!(
+                            "rename copied {} objects to {}, but deleting the validated source \
                              {} failed, so the rename is incomplete: {e}",
                             to_delete.len(),
                             shown_to,
                             shown
                         ))
-                    })?;
+                        })?;
                 }
                 if !originals.is_empty() {
                     let sent = self.sent_secrets();
@@ -18169,13 +18271,33 @@ mod tests {
         Arc<std::sync::atomic::AtomicUsize>,
         tokio::task::JoinHandle<()>,
     ) {
+        spawn_no_copy_s3_with(None).await
+    }
+
+    /// A second client's write during a copy: when the PUT of `upload` lands,
+    /// `source` is replaced with `data` before the answer goes back.
+    struct LateWrite {
+        upload: &'static str,
+        source: &'static str,
+        data: &'static [u8],
+    }
+
+    async fn spawn_no_copy_s3_with(
+        late: Option<LateWrite>,
+    ) -> (
+        String,
+        MemoryObjects,
+        Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
         use std::sync::atomic::Ordering;
+        let late = Arc::new(late);
         let objects: MemoryObjects = Arc::default();
         let copies = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let (store, refused) = (objects.clone(), copies.clone());
         let app = axum::Router::new().fallback(axum::routing::any(
             move |req: axum::extract::Request| {
-                let (store, refused) = (store.clone(), refused.clone());
+                let (store, refused, late) = (store.clone(), refused.clone(), late.clone());
                 async move {
                     let method = req.method().clone();
                     let path = urlencoding::decode(req.uri().path()).unwrap().into_owned();
@@ -18209,6 +18331,9 @@ mod tests {
                     }
                     if method == Method::PUT {
                         let tag = etag(&body);
+                        if let Some(late) = late.as_ref().as_ref().filter(|l| l.upload == key) {
+                            objects.insert(late.source.to_string(), late.data.to_vec());
+                        }
                         objects.insert(key, body.to_vec());
                         return reply(200).header("ETag", tag).body(axum::body::Body::empty()).unwrap();
                     }
@@ -18401,6 +18526,61 @@ mod tests {
             0,
             "no CopyObject is ever sent"
         );
+    }
+
+    /// Gral G1: a rename without CopyObject downloads the source and uploads
+    /// it again. A second client that writes the source meanwhile must find
+    /// its version still there: the rename fails and the source is kept,
+    /// for a file and for a file inside a renamed folder.
+    #[tokio::test]
+    async fn a_rename_by_transfer_keeps_a_source_written_during_the_copy() {
+        let no_copy = super::super::s3_vendor_limits::S3VendorLimits {
+            server_copy: false,
+            ..super::super::s3_vendor_limits::S3_SPEC_LIMITS
+        };
+        // A file. The late write has the length of the original, so the
+        // size read back cannot tell the versions apart.
+        let (endpoint, objects, _refused, server) = spawn_no_copy_s3_with(Some(LateWrite {
+            upload: "dst.txt",
+            source: "src.txt",
+            data: b"v2v2",
+        }))
+        .await;
+        let mut provider = no_copy_provider(&endpoint, &objects, &[("src.txt", b"v1v1")]).await;
+        provider.force_vendor_limits = Some(no_copy);
+        let renamed = provider.rename("/src.txt", "/dst.txt").await;
+        server.abort();
+        assert!(renamed.is_err(), "{renamed:?}");
+        let store = objects.lock().unwrap().clone();
+        assert_eq!(
+            store["src.txt"], b"v2v2",
+            "the version written during the copy is kept"
+        );
+        assert_eq!(store["dst.txt"], b"v1v1");
+
+        // A file inside a folder renamed key by key.
+        let (endpoint, objects, _refused, server) = spawn_no_copy_s3_with(Some(LateWrite {
+            upload: "moved/one.txt",
+            source: "src/d/one.txt",
+            data: b"two",
+        }))
+        .await;
+        let mut provider = no_copy_provider(
+            &endpoint,
+            &objects,
+            &[("src/d/one.txt", b"one"), ("src/d/other.txt", b"other")],
+        )
+        .await;
+        provider.force_vendor_limits = Some(no_copy);
+        let renamed = provider.rename("/src/d", "/moved").await;
+        server.abort();
+        assert!(renamed.is_err(), "{renamed:?}");
+        let store = objects.lock().unwrap().clone();
+        assert_eq!(
+            store["src/d/one.txt"], b"two",
+            "the version written during the copy is kept"
+        );
+        assert_eq!(store["moved/one.txt"], b"one");
     }
 
     /// A marker copied without CopyObject binds the rename's delete of its
