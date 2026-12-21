@@ -8,7 +8,23 @@ import { useTranslation } from '../../i18n';
 export interface ConnectionTarget {
     value: string;
     label: string;
+    /** The bucket's region, sent only by a service that binds a bucket to its region's endpoint (Telnyx). */
+    region?: string;
 }
+
+/**
+ * The region a form should switch to when the user picks `target`: the
+ * target's own region, only when it differs from the current one and the
+ * preset offers it. A region the preset does not list is never written.
+ */
+export const regionFromDiscoveredTarget = (
+    target: ConnectionTarget | undefined,
+    currentRegion: string | undefined,
+    regionOptions: ReadonlyArray<{ value: string }> | undefined,
+): string | undefined =>
+    target?.region && target.region !== currentRegion && regionOptions?.some((option) => option.value === target.region)
+        ? target.region
+        : undefined;
 
 /** Non-secret change token for clearing results when credential inputs change. */
 export function discoveryResetKey(...parts: Array<string | undefined>): string {
@@ -23,7 +39,8 @@ export function discoveryResetKey(...parts: Array<string | undefined>): string {
 interface DiscoverableTargetFieldProps {
     label: string;
     value: string;
-    onChange: (value: string) => void;
+    /** `target` is the discovered entry the value names, when it names one. */
+    onChange: (value: string, target?: ConnectionTarget) => void;
     onDiscover: () => Promise<ConnectionTarget[]>;
     canDiscover: boolean;
     disabled?: boolean;
@@ -92,7 +109,7 @@ export const DiscoverableTargetField: React.FC<DiscoverableTargetFieldProps> = (
             if (requested !== epoch.current) return;
             setTargets(discovered);
             setHasFetched(true);
-            if (discovered.length === 1) onChange(discovered[0].value);
+            if (discovered.length === 1) onChange(discovered[0].value, discovered[0]);
         } catch (reason) {
             if (requested !== epoch.current) return;
             setError(reason instanceof Error ? reason.message : String(reason));
@@ -111,7 +128,7 @@ export const DiscoverableTargetField: React.FC<DiscoverableTargetFieldProps> = (
                     type="text"
                     list={targets.length > 0 ? listId : undefined}
                     value={value}
-                    onChange={(event) => onChange(event.target.value)}
+                    onChange={(event) => onChange(event.target.value, targets.find((target) => target.value === event.target.value))}
                     disabled={disabled}
                     className="min-w-0 flex-1 px-4 py-2.5 bg-gray-50 dark:bg-gray-700 border border-gray-300 dark:border-gray-600 rounded-lg text-sm"
                     placeholder={placeholder}
