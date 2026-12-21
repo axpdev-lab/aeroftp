@@ -187,6 +187,7 @@ pub struct GitLabProvider {
     account_name: Option<String>,
     account_email: Option<String>,
     account_id: Option<u64>,
+    connection_identity: String,
     default_branch: String,
     project_visibility: String,
     repo_size: Option<u64>,
@@ -220,6 +221,7 @@ impl GitLabProvider {
             account_name: None,
             account_email: None,
             account_id: None,
+            connection_identity: uuid::Uuid::new_v4().to_string(),
             default_branch: String::from("main"),
             project_visibility: String::new(),
             repo_size: None,
@@ -694,12 +696,17 @@ impl StorageProvider for GitLabProvider {
     fn sync_namespace_identity(&self) -> Option<String> {
         let branch = self.active_branch();
         (self.connected && !branch.is_empty() && self.project_id.is_some()).then(|| {
-            serde_json::json!(["gitlab", self.account_id, self.project_id, branch]).to_string()
+            let account = self
+                .account_id
+                .map(serde_json::Value::from)
+                .unwrap_or_else(|| serde_json::Value::String(self.connection_identity.clone()));
+            serde_json::json!(["gitlab", account, self.project_id, branch]).to_string()
         })
     }
 
     async fn connect(&mut self) -> Result<(), ProviderError> {
         self.account_id = None;
+        self.connection_identity = uuid::Uuid::new_v4().to_string();
         self.project_id = None;
         // 1. Validate token: GET /user
         match self.client.get_json::<GitLabUser>("/user").await {
@@ -768,6 +775,7 @@ impl StorageProvider for GitLabProvider {
     async fn disconnect(&mut self) -> Result<(), ProviderError> {
         self.connected = false;
         self.account_id = None;
+        self.connection_identity.clear();
         self.project_id = None;
         Ok(())
     }
@@ -1378,9 +1386,19 @@ mod tests {
 
         let (provider, outcome, server) = connect_with_gitlab_user(401, user()).await;
         outcome.unwrap();
+        let project_token_identity = provider.sync_namespace_identity().unwrap();
         assert_eq!(
-            provider.sync_namespace_identity(),
-            Some(serde_json::json!(["gitlab", null, 42, "main"]).to_string())
+            project_token_identity,
+            serde_json::json!(["gitlab", provider.connection_identity.clone(), 42, "main"])
+                .to_string()
+        );
+        server.abort();
+
+        let (other, outcome, server) = connect_with_gitlab_user(401, user()).await;
+        outcome.unwrap();
+        assert_ne!(
+            project_token_identity,
+            other.sync_namespace_identity().unwrap()
         );
         server.abort();
 
