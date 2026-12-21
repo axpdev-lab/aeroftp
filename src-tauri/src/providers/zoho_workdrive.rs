@@ -4961,6 +4961,13 @@ impl StorageProvider for ZohoWorkdriveProvider {
                     "Copied {file_name} into the destination folder, but the server did not say which item is the copy, so it keeps the name {file_name} instead of {to_name}"
                 ))
             })?;
+            // An answer that names the source itself would turn the rename
+            // onto the original: the copy would become a move.
+            if copy_id == file.id {
+                return Err(ProviderError::Other(format!(
+                    "Copied {file_name} into the destination folder, but the server named the original as the copy, so nothing was renamed and the copy keeps the name {file_name} instead of {to_name}"
+                )));
+            }
             self.rename_file_in_place(&copy_id, to_name, to).await?;
             self.forget_folder(to);
         }
@@ -8117,6 +8124,19 @@ mod tests {
                 "{answer}"
             );
         }
+    }
+
+    /// Quick F9: an answer naming the source as the copy renames nothing.
+    #[tokio::test]
+    async fn a_copy_whose_answer_names_the_source_renames_nothing() {
+        let (mut p, renames) = copy_double(r#"{"data":[{"id":"F"}]}"#).await;
+        let error = p
+            .server_side_copy("/a.txt", "/a (copy).txt")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("named the original as the copy"), "{error}");
+        assert!(renames.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
