@@ -2415,36 +2415,69 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn koofr_failed_mounts_clears_account_fallback() {
+    async fn koofr_failed_reconnect_clears_identity_and_retry_uses_new_account() {
         use axum::response::IntoResponse;
-        let app =
-            axum::Router::new().fallback(axum::routing::get(|uri: axum::http::Uri| async move {
-                match uri.path() {
-                    "/user" => (
+        use std::sync::{Arc, Mutex};
+        let stage = Arc::new(Mutex::new(1usize));
+        let current = stage.clone();
+        let app = axum::Router::new().fallback(axum::routing::get(move |uri: axum::http::Uri| {
+            let current = current.clone();
+            async move {
+                let stage = *current.lock().unwrap();
+                match (uri.path(), stage) {
+                    ("/user", 1) => (
                         axum::http::StatusCode::OK,
                         r#"{"id":"user-a","email":"shared@example.test"}"#,
                     )
                         .into_response(),
-                    "/mounts" => (
-                        axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                        "mounts failed",
+                    ("/user", _) => (
+                        axum::http::StatusCode::OK,
+                        r#"{"id":"user-b","email":"shared@example.test"}"#,
+                    )
+                        .into_response(),
+                    ("/mounts", 2) => {
+                        (axum::http::StatusCode::UNAUTHORIZED, "expired").into_response()
+                    }
+                    ("/mounts", _) => (
+                        axum::http::StatusCode::OK,
+                        r#"[{"id":"m","name":"Main","isPrimary":true,"online":true}]"#,
+                    )
+                        .into_response(),
+                    ("/mounts/m", _) => (
+                        axum::http::StatusCode::OK,
+                        r#"{"id":"m","name":"Main","isPrimary":true,"online":true}"#,
                     )
                         .into_response(),
                     _ => (axum::http::StatusCode::NOT_FOUND, "unexpected").into_response(),
                 }
-            }));
+            }
+        }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let mut provider = identity_test_provider();
         provider.api_base_override = Some(origin);
 
+        provider.connect().await.unwrap();
+        assert!(provider.sync_namespace_identity().is_some());
+        *stage.lock().unwrap() = 2;
         assert!(provider.connect().await.is_err());
-        server.abort();
         assert!(!provider.is_connected());
         assert!(provider.account_email().is_none());
         assert!(provider.sync_namespace_identity().is_none());
         assert!(provider.endpoint_identity().account.is_empty());
+
+        *stage.lock().unwrap() = 3;
+        provider.connect().await.unwrap();
+        server.abort();
+        assert_eq!(
+            provider.sync_namespace_identity().as_deref(),
+            Some(serde_json::json!(["koofr", "user-b"]).to_string().as_str())
+        );
+        assert_eq!(
+            provider.account_email().as_deref(),
+            Some("shared@example.test")
+        );
     }
 
     /// Koofr lists only past versions, oldest first; the versions dialog

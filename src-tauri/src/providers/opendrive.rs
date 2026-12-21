@@ -2892,6 +2892,63 @@ mod tests {
         assert!(provider.endpoint_identity().account.is_empty());
     }
 
+    #[tokio::test]
+    async fn opendrive_failed_reconnect_clears_identity_and_retry_uses_new_account() {
+        use std::sync::{Arc, Mutex};
+        let calls = Arc::new(Mutex::new(0usize));
+        let seen = calls.clone();
+        let app = axum::Router::new().fallback(axum::routing::any(move || {
+            let seen = seen.clone();
+            async move {
+                let mut calls = seen.lock().unwrap();
+                *calls += 1;
+                match *calls {
+                    1 => (
+                        axum::http::StatusCode::OK,
+                        r#"{"SessionID":"session-a","UserID":"101","UserName":"shared@example.test"}"#,
+                    ),
+                    2 => (axum::http::StatusCode::UNAUTHORIZED, "expired"),
+                    _ => (
+                        axum::http::StatusCode::OK,
+                        r#"{"SessionID":"session-b","UserID":"202","UserName":"shared@example.test"}"#,
+                    ),
+                }
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut provider = OpenDriveProvider::new(OpenDriveConfig {
+            host: origin,
+            username: "shared@example.test".into(),
+            password: secrecy::SecretString::from("pass".to_string()),
+            initial_path: None,
+            default_privacy: None,
+        });
+
+        provider.connect().await.unwrap();
+        assert!(provider.sync_namespace_identity().is_some());
+        assert!(provider.connect().await.is_err());
+        assert!(!provider.is_connected());
+        assert!(provider.session_id.is_empty());
+        assert!(provider.account_id.is_none());
+        assert!(provider.account_email().is_none());
+        assert!(provider.sync_namespace_identity().is_none());
+        assert!(provider.endpoint_identity().account.is_empty());
+
+        provider.connect().await.unwrap();
+        server.abort();
+        assert_eq!(
+            provider.sync_namespace_identity().as_deref(),
+            Some(serde_json::json!(["opendrive", "202"]).to_string().as_str())
+        );
+        assert_eq!(provider.session_id, "session-b");
+        assert_eq!(
+            provider.account_email().as_deref(),
+            Some("shared@example.test")
+        );
+    }
+
     /// Deep-scan 67: a `.` or `..` that a backslash split out is refused,
     /// never resolved into a path outside the name's folder.
     #[test]

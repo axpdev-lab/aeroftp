@@ -2126,6 +2126,60 @@ mod tests {
         assert!(provider.sync_namespace_identity().is_none());
     }
 
+    #[tokio::test]
+    async fn fourshared_failed_reconnect_clears_identity_and_retry_uses_new_account() {
+        use std::sync::{Arc, Mutex};
+        let calls = Arc::new(Mutex::new(0usize));
+        let seen = calls.clone();
+        let app = axum::Router::new().fallback(axum::routing::get(move || {
+            let seen = seen.clone();
+            async move {
+                let mut calls = seen.lock().unwrap();
+                *calls += 1;
+                match *calls {
+                    1 => (
+                        axum::http::StatusCode::OK,
+                        r#"{"id":"user-a","rootFolderId":"root-a","email":"shared@example.test"}"#,
+                    ),
+                    2 => (axum::http::StatusCode::UNAUTHORIZED, "expired"),
+                    _ => (
+                        axum::http::StatusCode::OK,
+                        r#"{"id":"user-b","rootFolderId":"root-b","email":"shared@example.test"}"#,
+                    ),
+                }
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut provider = test_provider();
+        provider.api_base_override = Some(origin);
+
+        provider.connect().await.unwrap();
+        assert!(provider.sync_namespace_identity().is_some());
+        assert!(provider.connect().await.is_err());
+        assert!(!provider.is_connected());
+        assert!(provider.account_id.is_none());
+        assert!(provider.account_email.is_none());
+        assert!(provider.sync_namespace_identity().is_none());
+        assert!(provider.resume_account().is_none());
+
+        provider.connect().await.unwrap();
+        server.abort();
+        assert_eq!(
+            provider.sync_namespace_identity().as_deref(),
+            Some(
+                serde_json::json!(["fourshared", "user", "user-b"])
+                    .to_string()
+                    .as_str()
+            )
+        );
+        assert_eq!(
+            provider.account_email().as_deref(),
+            Some("shared@example.test")
+        );
+    }
+
     /// Upload a 300 KB file to the root folder through a local fixture that
     /// answers `POST /files` with `status`; returns the outcome and the
     /// progress updates.

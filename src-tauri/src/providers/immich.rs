@@ -1639,43 +1639,67 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn immich_failed_albums_clears_account_fallback() {
+    async fn immich_failed_reconnect_clears_identity_and_retry_uses_new_account() {
         use axum::response::IntoResponse;
-        let app =
-            axum::Router::new().fallback(axum::routing::get(|uri: axum::http::Uri| async move {
-                match uri.path() {
-                    "/api/server/ping" => {
+        use std::sync::{Arc, Mutex};
+        let stage = Arc::new(Mutex::new(1usize));
+        let current = stage.clone();
+        let app = axum::Router::new().fallback(axum::routing::get(move |uri: axum::http::Uri| {
+            let current = current.clone();
+            async move {
+                let stage = *current.lock().unwrap();
+                match (uri.path(), stage) {
+                    ("/api/server/ping", _) => {
                         (axum::http::StatusCode::OK, r#"{"res":"pong"}"#).into_response()
                     }
-                    "/api/server/version" => (
+                    ("/api/server/version", _) => (
                         axum::http::StatusCode::OK,
                         r#"{"major":3,"minor":2,"patch":2}"#,
                     )
                         .into_response(),
-                    "/api/users/me" => (
+                    ("/api/users/me", 1) => (
                         axum::http::StatusCode::OK,
                         r#"{"id":"user-a","email":"shared@example.test"}"#,
                     )
                         .into_response(),
-                    "/api/albums" => (
-                        axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                        "albums failed",
+                    ("/api/users/me", _) => (
+                        axum::http::StatusCode::OK,
+                        r#"{"id":"user-b","email":"shared@example.test"}"#,
                     )
                         .into_response(),
+                    ("/api/albums", 1 | 3) => (axum::http::StatusCode::OK, "[]").into_response(),
+                    ("/api/albums", _) => {
+                        (axum::http::StatusCode::UNAUTHORIZED, "expired").into_response()
+                    }
                     _ => (axum::http::StatusCode::NOT_FOUND, "unexpected").into_response(),
                 }
-            }));
+            }
+        }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let mut provider = ImmichProvider::new(ImmichConfig::new(&origin, "key"));
 
+        provider.connect().await.unwrap();
+        assert!(provider.sync_namespace_identity().is_some());
+        *stage.lock().unwrap() = 2;
         assert!(provider.connect().await.is_err());
-        server.abort();
         assert!(!provider.is_connected());
         assert!(provider.account_email().is_none());
         assert!(provider.sync_namespace_identity().is_none());
         assert!(provider.endpoint_identity().account.is_empty());
+
+        *stage.lock().unwrap() = 3;
+        provider.connect().await.unwrap();
+        server.abort();
+        assert_eq!(
+            provider.sync_namespace_identity().as_deref(),
+            Some(serde_json::json!(["immich", "user-b"]).to_string().as_str())
+        );
+        assert_eq!(
+            provider.account_email().as_deref(),
+            Some("shared@example.test")
+        );
     }
 
     /// An Immich 3.x server, in the two respects this file gets wrong.
