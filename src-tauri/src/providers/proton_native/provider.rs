@@ -1060,6 +1060,10 @@ impl StorageProvider for ProtonNativeProvider {
     /// over the unbound one (a sign-in made before the profile was saved),
     /// once the account it unlocks is the one the profile names.
     async fn connect(&mut self) -> Result<(), ProviderError> {
+        self.drive = None;
+        self.current_path = "/".to_string();
+        // A reconnect starts clean; clones of the old connection keep theirs.
+        self.shared = Arc::default();
         let owner = match self.credential_owner {
             Some(owner) => owner,
             None => vault::SessionOwner::current()?,
@@ -1121,9 +1125,6 @@ impl StorageProvider for ProtonNativeProvider {
         .map_err(|error| map_error("/", error))?;
 
         self.drive = Some(Arc::new(drive));
-        self.current_path = "/".to_string();
-        // A new connection starts clean; clones of the old one keep theirs.
-        self.shared = Arc::default();
         tracing::info!("[Proton native] connected");
         Ok(())
     }
@@ -1871,6 +1872,20 @@ mod tests {
             Some(stable.as_str())
         );
         assert!(!stable.contains("someone@example.com"));
+    }
+
+    #[tokio::test]
+    async fn proton_native_failed_reconnect_clears_drive_identity() {
+        let (mut provider, _) = provider();
+        provider.config.profile_id = Some("srv_missing_proton_stable_identity".into());
+        provider = provider.with_credential_user(Some(i64::MIN));
+        assert!(provider.sync_namespace_identity().is_some());
+
+        assert!(provider.connect().await.is_err());
+        assert!(!provider.is_connected());
+        assert!(provider.drive.is_none());
+        assert!(provider.account_email().is_none());
+        assert!(provider.sync_namespace_identity().is_none());
     }
 
     fn local_file_with(dir: &tempfile::TempDir, name: &str, content: &[u8]) -> String {
