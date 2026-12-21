@@ -11,7 +11,7 @@
 #![cfg(feature = "aerorsync")]
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -31,7 +31,7 @@ use crate::aerorsync::transport::{
     CancelHandle, RawByteStream, RawRemoteShellTransport, RemoteCommandOutput, RemoteExecRequest,
     RemoteShellTransport, TransportProbe,
 };
-use crate::aerorsync::types::AerorsyncError;
+use crate::aerorsync::types::{AerorsyncError, COMMANDS_UNAVAILABLE};
 
 pub struct RusshSessionTransport {
     handle: Arc<HandleSlot>,
@@ -43,13 +43,33 @@ pub struct RusshSessionTransport {
 
 struct HandleSlot {
     inner: AsyncMutex<Option<Handle<RusshHandler>>>,
+    /// Why this login runs no remote commands, once the server has shown it.
+    /// Shared by every clone of the session and kept across a reconnect (the
+    /// same login gets the same answer), so a batch asks once, not per file.
+    commands_unavailable: OnceLock<AerorsyncError>,
 }
 
 impl HandleSlot {
     fn new(handle: Option<Handle<RusshHandler>>) -> Self {
         Self {
             inner: AsyncMutex::new(handle),
+            commands_unavailable: OnceLock::new(),
         }
+    }
+
+    /// Err once the server has shown that it runs no commands.
+    fn check_commands(&self) -> Result<(), AerorsyncError> {
+        match self.commands_unavailable.get() {
+            Some(error) => Err(error.clone()),
+            None => Ok(()),
+        }
+    }
+
+    /// Record `error` as the answer for the rest of the session, and give
+    /// the channel back: russh sends no close when a `Channel` is dropped.
+    async fn no_commands(&self, channel: &Channel<Msg>, error: AerorsyncError) -> AerorsyncError {
+        let _ = channel.close().await;
+        self.commands_unavailable.get_or_init(|| error).clone()
     }
 }
 
@@ -592,6 +612,7 @@ impl RusshSessionTransport {
                 "RusshSessionTransport cancelled before open_raw_channel",
             ));
         }
+        self.handle.check_commands()?;
         let mut guard = self.handle.inner.lock().await;
         let handle = guard.as_mut().ok_or_else(|| {
             AerorsyncError::transport(
@@ -622,26 +643,59 @@ impl RusshSessionTransport {
             .exec(true, cmd.as_str())
             .await
             .map_err(|e| AerorsyncError::transport(format!("russh channel.exec({cmd}): {e}")))?;
-        Ok(RusshRawStream::new(self.cancel_flag.clone(), channel))
+        Ok(RusshRawStream::new(
+            self.cancel_flag.clone(),
+            channel,
+            self.handle.clone(),
+            self.reply_limit(),
+        ))
+    }
+
+    /// How long the server may take to answer an exec request.
+    fn reply_limit(&self) -> Duration {
+        Duration::from_millis(self.config.io_timeout_ms)
     }
 
     /// Drain a channel-exec result fully. Returns stdout + stderr + exit
     /// code, mirroring the libssh2 `exec_once` semantics.
     async fn drain_exec_channel(
-        cancel_flag: &Arc<AtomicBool>,
+        &self,
         channel: &mut Channel<Msg>,
     ) -> Result<RemoteCommandOutput, AerorsyncError> {
+        // As in `ssh_exec`: a late `ExitStatus` may follow `Eof`, but a
+        // server that never sends `Close` must not hold the caller.
+        const EOF_GRACE: Duration = Duration::from_secs(5);
+        let mut answered = false;
+        let reply_by = tokio::time::Instant::now() + self.reply_limit();
+        let mut draining = false;
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         let mut exit_code: Option<i32> = None;
 
         loop {
-            if cancel_flag.load(Ordering::SeqCst) {
+            if self.cancel_flag.load(Ordering::SeqCst) {
                 return Err(AerorsyncError::cancelled(
                     "RusshSessionTransport cancelled mid drain_exec_channel",
                 ));
             }
-            match channel.wait().await {
+            let message = if draining {
+                tokio::time::timeout(EOF_GRACE, channel.wait())
+                    .await
+                    .unwrap_or(None)
+            } else if answered {
+                channel.wait().await
+            } else {
+                match tokio::time::timeout_at(reply_by, channel.wait()).await {
+                    Ok(message) => message,
+                    Err(_) => {
+                        let error = commands_unanswered(self.reply_limit());
+                        return Err(self.handle.no_commands(channel, error).await);
+                    }
+                }
+            };
+            // A window update says nothing about the request.
+            answered |= !matches!(message, Some(ChannelMsg::WindowAdjusted { .. }));
+            match message {
                 Some(ChannelMsg::Data { data }) => {
                     stdout.extend_from_slice(&data);
                 }
@@ -660,18 +714,22 @@ impl RusshSessionTransport {
                 Some(ChannelMsg::Eof) => {
                     // Server signalled end of stdout/stderr. Continue
                     // waiting for ExitStatus + Close if not yet seen.
-                    continue;
+                    draining = true;
                 }
                 Some(ChannelMsg::Close) | None => {
                     break;
                 }
+                Some(ChannelMsg::Failure) => {
+                    return Err(self.handle.no_commands(channel, commands_refused()).await);
+                }
                 Some(_) => {
-                    // ExitSignal, Success, Failure, WindowAdjusted, etc.
+                    // ExitSignal, Success, WindowAdjusted, etc.
                     continue;
                 }
             }
         }
 
+        let _ = channel.close().await;
         Ok(RemoteCommandOutput {
             exit_code: exit_code.unwrap_or(-1),
             stdout,
@@ -736,15 +794,31 @@ pub struct RusshRawStream {
     eof: bool,
     /// `None` after `shutdown` or after the channel naturally ends.
     channel: Option<Channel<Msg>>,
+    /// The session, to remember a refusal of remote commands.
+    session: Arc<HandleSlot>,
+    /// True once the server has sent anything but a window update. Until then
+    /// a read waits no longer than `reply_by`.
+    answered: bool,
+    reply_by: tokio::time::Instant,
+    reply_limit: Duration,
 }
 
 impl RusshRawStream {
-    fn new(cancel_flag: Arc<AtomicBool>, channel: Channel<Msg>) -> Self {
+    fn new(
+        cancel_flag: Arc<AtomicBool>,
+        channel: Channel<Msg>,
+        session: Arc<HandleSlot>,
+        reply_limit: Duration,
+    ) -> Self {
         Self {
             cancel_flag,
             pending: Vec::new(),
             eof: false,
             channel: Some(channel),
+            session,
+            answered: false,
+            reply_by: tokio::time::Instant::now() + reply_limit,
+            reply_limit,
         }
     }
 }
@@ -800,7 +874,22 @@ impl RawByteStream for RusshRawStream {
                     "RusshRawStream cancelled mid read_bytes",
                 ));
             }
-            match channel.wait().await {
+            let message = if self.answered {
+                channel.wait().await
+            } else {
+                match tokio::time::timeout_at(self.reply_by, channel.wait()).await {
+                    Ok(message) => message,
+                    Err(_) => {
+                        let error = commands_unanswered(self.reply_limit);
+                        let error = self.session.no_commands(channel, error).await;
+                        self.eof = true;
+                        self.channel = None;
+                        return Err(error);
+                    }
+                }
+            };
+            self.answered |= !matches!(message, Some(ChannelMsg::WindowAdjusted { .. }));
+            match message {
                 Some(ChannelMsg::Data { data }) => {
                     let bytes = data.to_vec();
                     // Record the channel event once, before splitting any
@@ -834,6 +923,12 @@ impl RawByteStream for RusshRawStream {
                     self.eof = true;
                     self.channel = None;
                     return Ok(Vec::new());
+                }
+                Some(ChannelMsg::Failure) => {
+                    let error = self.session.no_commands(channel, commands_refused()).await;
+                    self.eof = true;
+                    self.channel = None;
+                    return Err(error);
                 }
                 Some(_) => continue,
             }
@@ -908,6 +1003,7 @@ impl RemoteShellTransport for RusshSessionTransport {
                 "RusshSessionTransport cancelled before exec",
             ));
         }
+        self.handle.check_commands()?;
         let mut guard = self.handle.inner.lock().await;
         let handle = guard.as_mut().ok_or_else(|| {
             AerorsyncError::transport(
@@ -923,7 +1019,7 @@ impl RemoteShellTransport for RusshSessionTransport {
             .exec(true, cmd.as_str())
             .await
             .map_err(|e| AerorsyncError::transport(format!("russh channel.exec({cmd}): {e}")))?;
-        Self::drain_exec_channel(&self.cancel_flag, &mut channel).await
+        self.drain_exec_channel(&mut channel).await
     }
 
     async fn open_stream(
@@ -986,6 +1082,24 @@ impl crate::aerorsync::transport::BidirectionalByteStream for RusshUnusedStream 
     async fn shutdown(&mut self) -> Result<(), AerorsyncError> {
         Ok(())
     }
+}
+
+/// The error of an exec request the server refuses. The exec is the only
+/// request these channels send with a reply wanted, so a channel failure can
+/// only be that refusal. A server that runs no commands may then keep the
+/// channel open in silence, so waiting on for a `Close` could last forever.
+fn commands_refused() -> AerorsyncError {
+    AerorsyncError::transport(format!(
+        "{COMMANDS_UNAVAILABLE}: the server refused the exec request"
+    ))
+}
+
+/// The error of an exec request the server leaves unanswered.
+fn commands_unanswered(limit: Duration) -> AerorsyncError {
+    AerorsyncError::transport(format!(
+        "{COMMANDS_UNAVAILABLE}: no answer to the exec request within {} s",
+        limit.as_secs()
+    ))
 }
 
 /// The error of a refused or failed `client::connect`. A host key the
@@ -2098,5 +2212,211 @@ mod tests {
             crate::aerorsync::fallback_policy::classify_fallback(&err, false),
             crate::aerorsync::fallback_policy::FallbackVerdict::HardError
         );
+    }
+
+    /// A server that lets the login in and runs no command: it refuses every
+    /// exec request, or with `mute` never answers one, and then says nothing
+    /// more, the channel left open. What an SFTP-only service does.
+    #[derive(Clone, Default)]
+    struct RunsNoCommand {
+        mute: bool,
+        execs: Arc<AtomicU32>,
+        closed: Arc<AtomicU32>,
+    }
+
+    impl russh::server::Handler for RunsNoCommand {
+        type Error = russh::Error;
+
+        async fn auth_password(
+            &mut self,
+            _user: &str,
+            _password: &str,
+        ) -> Result<russh::server::Auth, Self::Error> {
+            Ok(russh::server::Auth::Accept)
+        }
+
+        async fn channel_open_session(
+            &mut self,
+            _channel: Channel<russh::server::Msg>,
+            reply: russh::server::ChannelOpenHandle,
+            _session: &mut russh::server::Session,
+        ) -> Result<(), Self::Error> {
+            reply.accept().await;
+            Ok(())
+        }
+
+        async fn exec_request(
+            &mut self,
+            channel: russh::ChannelId,
+            _data: &[u8],
+            session: &mut russh::server::Session,
+        ) -> Result<(), Self::Error> {
+            self.execs.fetch_add(1, Ordering::SeqCst);
+            if self.mute {
+                return Ok(());
+            }
+            session.channel_failure(channel)
+        }
+
+        async fn channel_close(
+            &mut self,
+            _channel: russh::ChannelId,
+            _session: &mut russh::server::Session,
+        ) -> Result<(), Self::Error> {
+            self.closed.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    impl RunsNoCommand {
+        /// A transport logged in to this server, which takes any number of
+        /// connections, so that a needless reconnect would succeed and show.
+        async fn connect(&self) -> RusshSessionTransport {
+            let host_key =
+                russh::keys::PrivateKey::random(&mut rand_010::rng(), Algorithm::Ed25519).unwrap();
+            let config = Arc::new(russh::server::Config {
+                keys: vec![host_key],
+                ..Default::default()
+            });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let handler = self.clone();
+            tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    let (config, handler) = (config.clone(), handler.clone());
+                    tokio::spawn(async move {
+                        if let Ok(running) =
+                            russh::server::run_stream(config, stream, handler).await
+                        {
+                            let _ = running.await;
+                        }
+                    });
+                }
+            });
+            RusshSessionTransport::connect(SshTransportConfig {
+                port,
+                auth_password: Some(SecretString::from("any".to_string())),
+                io_timeout_ms: if self.mute { 300 } else { 30_000 },
+                ..dummy_config()
+            })
+            .await
+            .expect("the login is accepted")
+        }
+
+        /// The client's `CHANNEL_CLOSE` reaches the server on its own time.
+        async fn assert_closed(&self, channels: u32) {
+            for _ in 0..200 {
+                if self.closed.load(Ordering::SeqCst) == channels {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            panic!(
+                "the server saw {} of {channels} channels closed",
+                self.closed.load(Ordering::SeqCst)
+            );
+        }
+    }
+
+    const REFUSAL_LIMIT: Duration = Duration::from_secs(20);
+
+    /// A refused command is an error at once, never a wait for a `Close` the
+    /// server does not send; its channel is given back.
+    #[tokio::test]
+    async fn a_refused_exec_is_an_error_not_a_hang() {
+        let server = RunsNoCommand::default();
+        let transport = server.connect().await;
+        let err = tokio::time::timeout(REFUSAL_LIMIT, transport.exec(dummy_config().probe_request))
+            .await
+            .expect("exec must not wait on after the refusal")
+            .expect_err("a refused command has no output");
+        assert_eq!(err.detail, commands_refused().detail);
+        server.assert_closed(1).await;
+    }
+
+    /// The same refusal on the raw byte stream the delta driver reads.
+    #[tokio::test]
+    async fn a_refused_exec_ends_the_raw_stream_with_an_error() {
+        let server = RunsNoCommand::default();
+        let transport = server.connect().await;
+        let mut stream = transport
+            .open_raw_channel(dummy_config().probe_request)
+            .await
+            .expect("the channel itself opens");
+        let err = tokio::time::timeout(REFUSAL_LIMIT, stream.read_bytes(1024))
+            .await
+            .expect("read_bytes must not wait on after the refusal")
+            .expect_err("a refused command sends no bytes");
+        assert_eq!(err.detail, commands_refused().detail);
+        server.assert_closed(1).await;
+    }
+
+    /// A server that never answers the exec request at all is given up on
+    /// after the configured I/O timeout, on both readers.
+    #[tokio::test]
+    async fn an_unanswered_exec_ends_at_the_io_timeout() {
+        let server = RunsNoCommand {
+            mute: true,
+            ..Default::default()
+        };
+        let err = tokio::time::timeout(
+            REFUSAL_LIMIT,
+            server.connect().await.exec(dummy_config().probe_request),
+        )
+        .await
+        .expect("exec must give up on a mute server")
+        .expect_err("no answer, no output");
+        assert!(err.detail.starts_with(COMMANDS_UNAVAILABLE), "{err}");
+
+        let mut stream = server
+            .connect()
+            .await
+            .open_raw_channel(dummy_config().probe_request)
+            .await
+            .expect("the channel itself opens");
+        let err = tokio::time::timeout(REFUSAL_LIMIT, stream.read_bytes(1024))
+            .await
+            .expect("read_bytes must give up on a mute server")
+            .expect_err("no answer, no bytes");
+        assert!(err.detail.starts_with(COMMANDS_UNAVAILABLE), "{err}");
+        server.assert_closed(2).await;
+    }
+
+    /// A batch asks once: every file fails softly, for the classic transfer
+    /// to take over, with one login, one exec request and no channel left
+    /// open however many files there are.
+    #[tokio::test]
+    async fn a_batch_asks_a_server_that_refuses_commands_only_once() {
+        use crate::aerorsync::delta_transport_impl::AerorsyncBatch;
+        let server = RunsNoCommand::default();
+        let transport = server.connect().await;
+        let watched = transport.share_session();
+        let batch = AerorsyncBatch::new(transport, 1, false, false, false);
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("file.bin");
+        std::fs::write(&local, vec![7u8; 4096]).unwrap();
+        for upload in [true, true, false] {
+            let outcome = tokio::time::timeout(REFUSAL_LIMIT, async {
+                if upload {
+                    batch.upload_file(&local, "/remote/file.bin").await
+                } else {
+                    batch.download_file("/remote/file.bin", &local).await
+                }
+            })
+            .await
+            .expect("no file may hang");
+            let err = outcome.expect_err("no command, no delta");
+            assert!(!err.is_transient_channel_drop(), "{err}");
+            assert_eq!(
+                err.verdict(),
+                Some(
+                    crate::aerorsync::fallback_policy::FallbackVerdict::AttemptClassicSftpFallback
+                ),
+                "{err}"
+            );
+        }
+        assert_eq!(watched.handshake_count(), 1, "no reconnect");
+        assert_eq!(server.execs.load(Ordering::SeqCst), 1, "asked once");
+        server.assert_closed(1).await;
     }
 }
