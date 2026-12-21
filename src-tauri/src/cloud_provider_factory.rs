@@ -391,6 +391,10 @@ fn target_selectors(
                     | "branch"
                     // ImageKit: the URL endpoint id is the media library.
                     | "imagekit_id"
+                    // Dosya: the workspace is the tree read (a profile saved
+                    // from the form keeps it in `bucket`).
+                    | "workspace_id"
+                    | "workspace"
                     // AeroShare: the shared drive and its replica folder.
                     | "peer_namespace"
                     | "peer_local_folder"
@@ -654,6 +658,7 @@ fn direct_provider_type(protocol: &str) -> Option<ProviderType> {
         "imagekit" => ProviderType::ImageKit,
         "uploadcare" => ProviderType::Uploadcare,
         "cloudinary" => ProviderType::Cloudinary,
+        "dosya" => ProviderType::Dosya,
         "backblaze" | "b2" | "backblazeb2" => ProviderType::Backblaze,
         _ => return None,
     })
@@ -2506,6 +2511,7 @@ mod tests {
             "region",
             "branch",
             "imagekit_id",
+            "workspace_id",
             "peer_namespace",
             "peer_local_folder",
             "client_id",

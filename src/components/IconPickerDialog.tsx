@@ -38,7 +38,7 @@ const POPULARITY_PRIORITY: Record<string, number> = {
     // Cloud
     'googledrive': 0, 'dropbox': 1, 'onedrive': 2, 'mega': 3, 'box': 4,
     'pcloud': 5, 'koofr-cloud': 6, 'kdrive': 7, 'filen': 8, 'internxt': 9,
-    'jottacloud': 10, 'zohoworkdrive': 11,
+    'jottacloud': 10, 'zohoworkdrive': 11, 'dosya': 12,
     // Developer
     'github': 0, 'gitlab': 1, 'sourceforge': 2,
     // Media

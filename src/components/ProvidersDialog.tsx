@@ -88,6 +88,8 @@ const SHARE_LINK_DETAILS: Record<string, (t: TranslationFunction) => string> = {
   felicloud: (t) => t('providers.shareLinkDetails.autoPasswordExpiry'),
   murena: (t) => t('providers.shareLinkDetails.autoPasswordExpiry'),
   drime: (t) => t('providers.shareLinkDetails.passwordExpiryPermissions'),
+  // Password and expiry; the workspace may cap the expiry.
+  dosya: (t) => t('providers.shareLinkDetails.passwordExpiry'),
   'amazon-s3': (t) => t('providers.shareLinkDetails.presigned'),
 };
 
@@ -150,6 +152,9 @@ const ALL_PROVIDERS: ProviderFeatures[] = [
   { name: 'FileLu', logoId: 'filelu',
     base: ['upload', 'download', 'delete', 'rename', 'move', 'mkdir', 'search', 'shareLink', 'trash'],
     advanced: ['filePassword'] },
+  { name: 'Dosya (API)', logoId: 'dosya',
+    base: ['upload', 'download', 'delete', 'rename', 'move', 'mkdir', 'search', 'shareLink', 'trash', 'versioning'],
+    advanced: ['checksum'] },
   { name: 'Twake Drive', logoId: 'twake',
     base: ['upload', 'download', 'delete', 'rename', 'move', 'mkdir'],
     advanced: ['checksum'] },

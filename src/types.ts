@@ -60,6 +60,7 @@ export type ProviderType =
   | "uploadcare"
   | "backblaze"
   | "cloudinary"
+  | "dosya"
   | "peer"
   /**
    * Portable device over MTP/WPD. Session from PLACES discovery, or a saved
@@ -144,7 +145,7 @@ export const getE2EBits = (type: ProviderType): 128 | 256 | null => {
 export const NATIVE_PROVIDER_PROTOCOLS: ReadonlySet<string> = new Set([
   "mega", "proton", "box", "pcloud", "azure", "filen", "internxt", "kdrive", "drime",
   "filelu", "koofr", "opendrive", "yandexdisk", "googledrive", "dropbox", "onedrive",
-  "fourshared", "zohoworkdrive", "github", "gitlab", "immich", "twake",
+  "fourshared", "zohoworkdrive", "github", "gitlab", "immich", "twake", "dosya",
 ]);
 
 // Check if a provider uses non-FTP backend (provider_* Tauri commands)
@@ -182,6 +183,7 @@ export const isNonFtpProvider = (type: ProviderType): boolean => {
     "uploadcare",
     "backblaze",
     "cloudinary",
+    "dosya",
     // AeroShare peer drives browse a local replica through the provider_*
     // command surface (protocol "peer"), so they dispatch like any non-FTP
     // provider. The replica is read-only in Phase 1.
@@ -254,7 +256,7 @@ const NATIVE_API_PROTOCOLS: ReadonlySet<string> = new Set([
   "mega", "proton", "box", "pcloud", "azure", "filen", "internxt", "kdrive", "drime",
   "filelu", "koofr", "opendrive", "yandexdisk", "googledrive", "dropbox",
   "onedrive", "fourshared", "zohoworkdrive", "github", "gitlab", "immich",
-  "jottacloud", "swift", "twake",
+  "jottacloud", "swift", "twake", "dosya",
 ]);
 
 export const isNativeApiProtocol = (protocol?: string | null): boolean => {
@@ -339,6 +341,7 @@ export const supportsStorageQuota = (type: ProviderType): boolean => {
     "cloudinary",
     "backblaze",
     "twake",
+    "dosya",
   ].includes(type);
 };
 
@@ -432,6 +435,7 @@ export const supportsNativeShareLink = (type: ProviderType): boolean => {
     "uploadcare",
     "cloudinary",
     "backblaze",
+    "dosya",
   ].includes(type);
 };
 

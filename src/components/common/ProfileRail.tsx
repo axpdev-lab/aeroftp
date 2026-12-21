@@ -38,6 +38,7 @@ const PROTOCOL_COLORS: Record<string, string> = {
     googlephotos: 'from-amber-500 to-amber-400',
     immich: 'from-indigo-500 to-purple-400',
     twake: 'from-sky-500 to-indigo-400',
+    dosya: 'from-green-600 to-emerald-400',
     imagekit: 'from-blue-500 to-cyan-400',
     uploadcare: 'from-emerald-500 to-green-400',
 };

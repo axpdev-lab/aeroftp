@@ -65,7 +65,7 @@ For the full encryption architecture, cipher comparison tables, and AeroVault v2
 
 ### Connection Protocols
 
-AeroFTP supports 8 transport protocols and 26 native provider integrations with appropriate transport security:
+AeroFTP supports 8 transport protocols and 27 native provider integrations with appropriate transport security:
 
 | Category | Protocols |
 | -------- | --------- |
@@ -73,6 +73,7 @@ AeroFTP supports 8 transport protocols and 26 native provider integrations with 
 | **Browser authorization** | Google Drive, Dropbox, OneDrive, Box, pCloud, Zoho WorkDrive, Twake Drive and 4shared use provider-specific flows; PKCE and client-secret requirements depend on the provider |
 | **TLS/HTTPS** | S3, WebDAV, Azure Blob, pCloud, FileLu, Jottacloud, OpenDrive, Yandex Disk |
 | **API Token over HTTPS** | GitHub, GitLab (PAT / Project Access Token, API v4) |
+| **API Key over HTTPS** | Dosya (`dos_` key as a Bearer token; the presigned download link is fetched without it, and the HTTP client follows no redirect with it) |
 | **API Key over HTTPS (media)** | ImageKit (private key, HTTP Basic), Uploadcare (public + secret), Cloudinary (cloudname + key + secret), Immich (`x-api-key`) |
 | **SSH** | SFTP and SCP, with TOFU host key verification. Key exchange offers the post-quantum hybrids `mlkem768x25519-sha256` and then `sntrup761x25519-sha512` before curve25519 |
 | **Configurable TLS** | FTP/FTPS: None, Explicit TLS, Explicit TLS if available, or Implicit TLS. A failed explicit upgrade stops the connection |

@@ -3,15 +3,15 @@
   "generated_by": "scripts/gen-provider-inventory.ts",
   "counts": {
     "transport_protocols": 8,
-    "native_integrations": 26,
-    "presets": 64,
+    "native_integrations": 27,
+    "presets": 65,
     "presets_over_transport": 60,
-    "connection_forms": 69,
+    "connection_forms": 70,
     "connection_forms_generic": 2,
     "connection_forms_named_without_defaults": 3,
     "providers": 72,
-    "connection_methods": 88,
-    "catalog_services": 97
+    "connection_methods": 89,
+    "catalog_services": 98
   },
   "transport_protocols": [
     "ftp",
@@ -27,6 +27,7 @@
     "backblaze",
     "box",
     "cloudinary",
+    "dosya",
     "drime",
     "dropbox",
     "filelu",
@@ -61,6 +62,9 @@
     ],
     "mega": [
       "mega"
+    ],
+    "oauth": [
+      "dosya"
     ],
     "object": [
       "cloudinary",
@@ -142,7 +146,7 @@
     "protocols": 9,
     "object-storage": 33,
     "webdav": 25,
-    "cloud-storage": 21,
+    "cloud-storage": 22,
     "media-services": 5,
     "developer": 3
   },
@@ -230,6 +234,7 @@
     {
       "id": "dosya",
       "protocols": [
+        "dosya",
         "s3",
         "webdav",
         "sftp"
