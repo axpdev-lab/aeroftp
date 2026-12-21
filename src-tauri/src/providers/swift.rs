@@ -301,11 +301,11 @@ impl SwiftProvider {
     /// Every token-bearing request must stay on the origin selected by the
     /// authenticated storage endpoint. This also re-runs after a 401 refresh,
     /// because a refreshed catalog is allowed to move the endpoint.
-    fn validate_request_target(&self, target: &str) -> Result<(), ProviderError> {
+    fn validate_request_target(&self, raw_target: &str) -> Result<(), ProviderError> {
         let storage = reqwest::Url::parse(self.storage_url()?).map_err(|e| {
             ProviderError::AuthenticationFailed(format!("Invalid Swift storage URL: {e}"))
         })?;
-        let target = reqwest::Url::parse(target)
+        let target = reqwest::Url::parse(raw_target)
             .map_err(|e| ProviderError::InvalidPath(format!("Invalid Swift request URL: {e}")))?;
         let same_origin = storage.scheme() == target.scheme()
             && storage.host_str() == target.host_str()
@@ -316,7 +316,9 @@ impl SwiftProvider {
                     .into(),
             ));
         }
-        Ok(())
+        // An object name with a `.` or `..` segment is addressed by a URL
+        // the parser rewrites: the request would reach another object.
+        super::s3::refuse_rewritten_path(raw_target, &target)
     }
 
     /// Authenticate against OpenStack Swift.
@@ -1052,6 +1054,14 @@ impl SwiftProvider {
             )));
         }
         let names = self.names_under(from).await?;
+        // A `.` or `..` segment in a name is removed by URL parsing, so the
+        // copy's PUT would write outside `to` (`d/../keep` copied to `e`
+        // lands on `keep`). Every target is checked before the first copy.
+        for name in &names {
+            self.validate_request_target(
+                &self.object_url(&format!("{to}/{}", &name[from.len() + 1..]))?,
+            )?;
+        }
         let total = names.len();
         observer.planned(total as u64, None);
         for (copied, name) in names.iter().enumerate() {
@@ -2636,6 +2646,24 @@ mod tests {
     async fn a_folder_is_not_copied_into_itself() {
         let (mut p, log) = provider_on_storage(&["/v1/AUTH_a/my%20box/d/"], folder_listing()).await;
         let outcome = p.server_side_copy("/d", "/d/inner").await;
+        assert!(
+            matches!(outcome, Err(ProviderError::InvalidPath(_))),
+            "{outcome:?}"
+        );
+        assert!(copies(&log).is_empty());
+    }
+
+    /// Quick F10: a listed name with a `..` segment would be copied through
+    /// a PUT URL the parser rewrites, onto an object outside the
+    /// destination. The copy is refused before any object is copied.
+    #[tokio::test]
+    async fn a_folder_copy_refuses_a_name_that_would_land_outside_its_destination() {
+        let listing = serde_json::json!([
+            { "name": "d/a.txt", "bytes": 1 },
+            { "name": "d/../keep", "bytes": 1 },
+        ]);
+        let (mut p, log) = provider_on_storage(&["/v1/AUTH_a/my%20box/d/"], listing).await;
+        let outcome = p.server_side_copy("/d", "/e").await;
         assert!(
             matches!(outcome, Err(ProviderError::InvalidPath(_))),
             "{outcome:?}"

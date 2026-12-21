@@ -3566,6 +3566,18 @@ mod tests {
         );
     }
 
+    /// Quick F10: a `..` child of the folder would be copied through a URL
+    /// the parser rewrites; the walk refuses it before any copy.
+    #[tokio::test]
+    async fn a_folder_copy_refuses_a_dot_dot_child_before_copying() {
+        let (mut provider, puts) =
+            provider_on_copy_listings(&[("d/", &["d/a.txt", "d/../"]), ("d/../", &["d/../keep"])])
+                .await;
+        let outcome = provider.server_side_copy("/d", "/e").await;
+        assert!(outcome.is_err(), "{outcome:?}");
+        assert!(puts.lock().unwrap().is_empty());
+    }
+
     #[tokio::test]
     async fn a_stop_halts_a_folder_copy_between_blobs() {
         let (mut provider, puts) = provider_on_copy_listings(FOLDER).await;

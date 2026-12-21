@@ -197,7 +197,7 @@ pub(crate) fn refuse_rewritten_path(url: &str, parsed: &url::Url) -> Result<(), 
         return Ok(());
     }
     Err(ProviderError::InvalidPath(format!(
-        "S3 cannot address '{}': a '.' or '..' segment in an object name is \
+        "Cannot address '{}': a '.' or '..' segment in an object name is \
          rewritten by every HTTP client, so the request would reach '{}' instead. \
          Rename the object with a tool that sends raw paths, or work on its folder.",
         urlencoding::decode(built).unwrap_or(std::borrow::Cow::Borrowed(built)),
