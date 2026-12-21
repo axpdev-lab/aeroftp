@@ -3007,6 +3007,10 @@ impl ProviderConnectionParams {
 pub struct ConnectionTarget {
     pub value: String,
     pub label: String,
+    /// The bucket's region, when the service binds a bucket to the endpoint
+    /// of its region (Telnyx): the form takes it with the bucket.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
 }
 
 /// Stand-in value for the not-yet-chosen bucket/drive, so discovery can build a
@@ -3070,15 +3074,20 @@ pub async fn provider_discover_targets(
                 // A Fetch comes before any connect: the bridge scheme is
                 // reconciled here too, or an HTTP bridge is asked over HTTPS.
                 crate::providers::s3::reconcile_bridge_endpoint(&mut s3_config).await;
-                crate::providers::S3Provider::new(s3_config)
-                    .map_err(|error| error.to_string())?
+                let provider = crate::providers::S3Provider::new(s3_config)
+                    .map_err(|error| error.to_string())?;
+                let buckets = provider
                     .discover_buckets()
                     .await
-                    .map_err(|error| error.to_string())?
+                    .map_err(|error| error.to_string())?;
+                let regions = provider.discovered_bucket_regions(&buckets).await;
+                buckets
                     .into_iter()
-                    .map(|bucket| ConnectionTarget {
+                    .zip(regions)
+                    .map(|(bucket, region)| ConnectionTarget {
                         label: bucket.clone(),
                         value: bucket,
+                        region,
                     })
                     .collect()
             }
@@ -3093,6 +3102,7 @@ pub async fn provider_discover_targets(
                     .map(|bucket| ConnectionTarget {
                         label: bucket.clone(),
                         value: bucket,
+                        region: None,
                     })
                     .collect()
             }
@@ -3104,7 +3114,11 @@ pub async fn provider_discover_targets(
                     .await
                     .map_err(|error| error.to_string())?
                     .into_iter()
-                    .map(|(value, label)| ConnectionTarget { value, label })
+                    .map(|(value, label)| ConnectionTarget {
+                        value,
+                        label,
+                        region: None,
+                    })
                     .collect()
             }
             _ => unreachable!("protocol guard and provider mapping must agree"),

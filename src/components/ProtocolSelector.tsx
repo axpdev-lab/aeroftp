@@ -37,7 +37,7 @@ import { CopyLinkButton } from './common/CopyLinkButton';
 import { ResetEndpointLink } from './common/ResetEndpointLink';
 import { s3ConnectionPort, s3ShownEndpoint } from '../providers/presetEndpoint';
 import { Bucket } from './connectionMethodIcons';
-import { DiscoverableTargetField, type ConnectionTarget } from './common/DiscoverableTargetField';
+import { DiscoverableTargetField, regionFromDiscoveredTarget, type ConnectionTarget } from './common/DiscoverableTargetField';
 import { GoogleDriveLogo, GooglePhotosLogo, DropboxLogo, OneDriveLogo, BoxLogo, PCloudLogo, AzureLogo, FilenLogo, FourSharedLogo, ZohoWorkDriveLogo, InternxtLogo, ProtonDriveLogo, KDriveLogo, JottacloudLogo, DrimeCloudLogo, FileLuLogo, KoofrLogo, OpenDriveLogo, YandexDiskLogo, GitHubLogo, GitLabLogo, BlompLogo, FeliCloudLogo, TabDigitalLogo, ImmichLogo, TwakeLogo, ImageKitLogo, UploadcareLogo, CloudinaryLogo, DosyaLogo } from './ProviderLogos';
 
 // Google Drive, Google Photos, Dropbox and OneDrive used to be redrawn here as
@@ -1032,7 +1032,21 @@ export const ProtocolFields: React.FC<ProtocolFieldsProps> = ({
                 <DiscoverableTargetField
                     label={bucketField?.label || t('protocol.bucketNameRequired')}
                     value={options.bucket || ''}
-                    onChange={(bucket) => onChange({ ...options, bucket })}
+                    onChange={(bucket, target) => {
+                        // A bucket Fetch found in another region brings its region
+                        // along (Telnyx answers only there), endpoint included.
+                        const region = hasRegionSelect ? regionFromDiscoveredTarget(target, options.region, regionField?.options) : undefined;
+                        if (!region) {
+                            onChange({ ...options, bucket });
+                            return;
+                        }
+                        const updatedOptions = { ...options, bucket, region };
+                        if (hasEndpointTemplate && selectedProviderId) {
+                            const computed = resolveS3Endpoint(selectedProviderId, region, endpointExtraParams());
+                            if (computed) updatedOptions.endpoint = computed;
+                        }
+                        onChange(updatedOptions);
+                    }}
                     onDiscover={discoverS3Targets || (async () => [])}
                     canDiscover={canDiscoverS3Targets && !!discoverS3Targets}
                     disabled={disabled}
