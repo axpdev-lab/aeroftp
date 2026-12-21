@@ -705,28 +705,29 @@ impl StorageProvider for GitLabProvider {
     }
 
     async fn connect(&mut self) -> Result<(), ProviderError> {
+        self.connected = false;
         self.account_id = None;
+        self.account_email = None;
         self.connection_identity = uuid::Uuid::new_v4().to_string();
         self.project_id = None;
         // 1. Validate token: GET /user
-        match self.client.get_json::<GitLabUser>("/user").await {
+        let account_email = match self.client.get_json::<GitLabUser>("/user").await {
             Ok(user) => {
                 self.account_id = Some(user.id.ok_or_else(|| {
                     ProviderError::ParseError("GitLab /user response missing id".into())
                 })?);
                 self.account_name = user.name.clone().or(Some(user.username.clone()));
-                self.account_email = user
-                    .email
+                user.email
                     .clone()
-                    .or(Some(format!("{}@gitlab", user.username)));
+                    .or(Some(format!("{}@gitlab", user.username)))
             }
             Err(ProviderError::AuthenticationFailed(_)) => {
                 // Project access tokens return a bot user, still works
                 self.account_name = Some("GitLab Token".to_string());
-                self.account_email = None;
+                None
             }
             Err(e) => return Err(e),
-        }
+        };
 
         // 2. Resolve project: GET /projects/:id
         let project_url = format!("/projects/{}", encode_project_path(&self.project_path));
@@ -759,6 +760,7 @@ impl StorageProvider for GitLabProvider {
             }
         }
 
+        self.account_email = account_email;
         self.connected = true;
 
         log::info!(
@@ -1307,6 +1309,7 @@ mod tests {
     async fn connect_with_gitlab_user(
         user_status: u16,
         user: serde_json::Value,
+        project_status: u16,
     ) -> (
         GitLabProvider,
         Result<(), ProviderError>,
@@ -1324,15 +1327,18 @@ mod tests {
                         .into_response();
                 }
                 if uri.path().ends_with("/projects/group%2Fproject") {
-                    return axum::Json(serde_json::json!({
-                        "id": 42,
-                        "name": "project",
-                        "path_with_namespace": "group/project",
-                        "default_branch": "main",
-                        "visibility": "private",
-                        "repository_size": 0
-                    }))
-                    .into_response();
+                    return (
+                        axum::http::StatusCode::from_u16(project_status).unwrap(),
+                        axum::Json(serde_json::json!({
+                            "id": 42,
+                            "name": "project",
+                            "path_with_namespace": "group/project",
+                            "default_branch": "main",
+                            "visibility": "private",
+                            "repository_size": 0
+                        })),
+                    )
+                        .into_response();
                 }
                 if uri.path().ends_with("/repository/branches/main") {
                     return axum::Json(serde_json::json!({
@@ -1376,7 +1382,7 @@ mod tests {
                 "name": "Alice"
             })
         };
-        let (provider, outcome, server) = connect_with_gitlab_user(200, user()).await;
+        let (provider, outcome, server) = connect_with_gitlab_user(200, user(), 200).await;
         outcome.unwrap();
         assert_eq!(
             provider.sync_namespace_identity(),
@@ -1384,7 +1390,7 @@ mod tests {
         );
         server.abort();
 
-        let (provider, outcome, server) = connect_with_gitlab_user(401, user()).await;
+        let (provider, outcome, server) = connect_with_gitlab_user(401, user(), 200).await;
         outcome.unwrap();
         let project_token_identity = provider.sync_namespace_identity().unwrap();
         assert_eq!(
@@ -1394,7 +1400,7 @@ mod tests {
         );
         server.abort();
 
-        let (other, outcome, server) = connect_with_gitlab_user(401, user()).await;
+        let (other, outcome, server) = connect_with_gitlab_user(401, user(), 200).await;
         outcome.unwrap();
         assert_ne!(
             project_token_identity,
@@ -1405,10 +1411,19 @@ mod tests {
         let (provider, outcome, server) = connect_with_gitlab_user(
             200,
             serde_json::json!({"username": "alice", "email": "shared@example.test"}),
+            200,
         )
         .await;
         assert!(matches!(outcome, Err(ProviderError::ParseError(_))));
         assert!(provider.sync_namespace_identity().is_none());
+        assert!(provider.account_email().is_none());
+        server.abort();
+
+        let (provider, outcome, server) = connect_with_gitlab_user(200, user(), 500).await;
+        assert!(outcome.is_err());
+        assert!(provider.sync_namespace_identity().is_none());
+        assert!(provider.account_email().is_none());
+        assert!(provider.endpoint_identity().account.is_empty());
         server.abort();
     }
 
