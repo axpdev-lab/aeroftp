@@ -238,8 +238,11 @@ mod tests {
         (sink, events)
     }
 
+    /// (transferred, total, total_files) of an event's progress.
+    type Counts = (u64, u64, Option<u64>);
+
     /// (event_type, transferred, total, total_files) of each recorded event.
-    fn shape(sink: &RecordingSink) -> Vec<(String, Option<(u64, u64, Option<u64>)>)> {
+    fn shape(sink: &RecordingSink) -> Vec<(String, Option<Counts>)> {
         sink.events
             .lock()
             .unwrap()

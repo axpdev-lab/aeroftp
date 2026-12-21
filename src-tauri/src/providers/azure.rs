@@ -3415,17 +3415,17 @@ mod tests {
         (provider, deletes)
     }
 
+    /// Every PUT a copy double received: (path, `x-ms-copy-source`).
+    type CopyLog = std::sync::Arc<std::sync::Mutex<Vec<(String, Option<String>)>>>;
+
     /// [`provider_on_prefix_listings`] for copies: every PUT is recorded as
     /// (path, `x-ms-copy-source`) and answers 202 with the copy done; a
     /// blob HEAD is a 404, so a folder path has no blob of its own.
     async fn provider_on_copy_listings(
         listings: &'static [(&'static str, &'static [&'static str])],
-    ) -> (
-        AzureProvider,
-        std::sync::Arc<std::sync::Mutex<Vec<(String, Option<String>)>>>,
-    ) {
-        use std::sync::{Arc, Mutex};
-        let puts: Arc<Mutex<Vec<(String, Option<String>)>>> = Arc::default();
+    ) -> (AzureProvider, CopyLog) {
+        use std::sync::Arc;
+        let puts: CopyLog = Arc::default();
         let seen = Arc::clone(&puts);
         let app =
             axum::Router::new().fallback(axum::routing::any(move |req: axum::extract::Request| {
@@ -3481,7 +3481,7 @@ mod tests {
                     }
                 }
             }));
-        fn source_is_copy(seen: &Arc<Mutex<Vec<(String, Option<String>)>>>) -> bool {
+        fn source_is_copy(seen: &CopyLog) -> bool {
             seen.lock()
                 .unwrap()
                 .last()
