@@ -169,8 +169,13 @@ export function useCloudSync(options: UseCloudSyncOptions) {
   // Refs for callbacks to avoid stale closures without re-subscribing
   const callbacksRef = useRef({ activityLog, humanLog, t, checkForUpdate, cloudServerName, onSyncComplete: options.onSyncComplete });
   useLayoutEffect(() => { callbacksRef.current = { activityLog, humanLog, t, checkForUpdate, cloudServerName, onSyncComplete: options.onSyncComplete }; });
+  // Session-level deduplication for recovery backup notices across
+  // `cloud_sync_complete` (`preserved_backups`), `cloud-sync-recovery-backup`
+  // (`preservedBackups`), and mount-time pending notice fetch.
+  const loggedRecoveryBackupsRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
+    let mounted = true;
     const formatBytes = (bytes: number): string => {
       if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
       const units = ['B', 'KB', 'MB', 'GB', 'TB'];
@@ -316,6 +321,47 @@ export function useCloudSync(options: UseCloudSyncOptions) {
       }
     });
 
+    const recordRecoveryBackups = (
+      backups: { originalPath: string; backupPath: string }[]
+    ) => {
+      if (!Array.isArray(backups) || backups.length === 0) return;
+      const { activityLog: al } = callbacksRef.current;
+      const ackPayload: { originalPath: string; backupPath: string }[] = [];
+      for (const backup of backups) {
+        if (!backup || typeof backup.backupPath !== 'string' || !backup.backupPath) {
+          continue;
+        }
+        const originalPath =
+          typeof backup.originalPath === 'string' ? backup.originalPath : '';
+        const key = `${originalPath}\0${backup.backupPath}`;
+        if (!loggedRecoveryBackupsRef.current.has(key)) {
+          loggedRecoveryBackupsRef.current.add(key);
+          al.log(
+            'INFO',
+            `AeroCloud recovery: previous copy of ${originalPath} preserved at ${backup.backupPath}`,
+            'success'
+          );
+        }
+        ackPayload.push({ originalPath, backupPath: backup.backupPath });
+      }
+      if (ackPayload.length > 0) {
+        void invoke<number>('ack_cloud_recovery_backup_notices', {
+          notices: ackPayload,
+        }).catch((err) => {
+          logger.debug('Failed to acknowledge cloud recovery backup notices:', err);
+        });
+      }
+    };
+
+    const unlistenRecoveryBackup = createTauriListener<{
+      preservedBackups?: { originalPath: string; backupPath: string }[];
+    }>('cloud-sync-recovery-backup', (event) => {
+      const preservedBackups = Array.isArray(event.payload?.preservedBackups)
+        ? event.payload.preservedBackups
+        : [];
+      recordRecoveryBackups(preservedBackups);
+    });
+
     // Listen for cloud sync completion: update the existing "Syncing..." log entry
     // instead of creating a duplicate. Clear cloudSyncLogId so the later 'active' status
     // event doesn't create yet another update.
@@ -349,13 +395,7 @@ export function useCloudSync(options: UseCloudSyncOptions) {
         al.log('INFO', msg, hasErrors ? 'error' : 'success', details);
       }
 
-      for (const backup of preservedBackups) {
-        al.log(
-          'INFO',
-          `AeroCloud recovery: previous copy of ${backup.originalPath} preserved at ${backup.backupPath}`,
-          'success'
-        );
-      }
+      recordRecoveryBackups(preservedBackups);
 
       // Also emit per-file records for clearer activity browsing/copying
       if (!hasErrors && syncedFiles.length > 0) {
@@ -381,14 +421,29 @@ export function useCloudSync(options: UseCloudSyncOptions) {
       callbacksRef.current.onSyncComplete?.();
     });
 
+    // Surface any durable recovery backup notices persisted before UI mount or
+    // across a crash between SQLite intent retirement and event delivery.
+    void invoke<{ originalPath: string; backupPath: string }[]>(
+      'list_pending_cloud_recovery_backup_notices'
+    )
+      .then((pending) => {
+        if (!mounted) return;
+        recordRecoveryBackups(pending);
+      })
+      .catch((err) => {
+        logger.debug('Failed to list pending cloud recovery backup notices:', err);
+      });
+
     const reread = rereadConfig.current;
     return () => {
+      mounted = false;
       configRereads.delete(reread);
       rereadConfig.current = () => {};
       // A read still in flight belongs to this mount.
       latestRead.current += 1;
       unlistenStatus();
       unlistenMenu();
+      unlistenRecoveryBackup();
       unlistenSyncComplete();
     };
   }, []);

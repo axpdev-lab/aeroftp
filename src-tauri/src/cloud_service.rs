@@ -562,6 +562,11 @@ pub struct CloudService {
     /// any replacement fence can supersede or GC the prior token), keyed by
     /// `comparison.relative_path`.
     cycle_observed_recovery_backups: Arc<std::sync::Mutex<HashMap<String, Vec<String>>>>,
+    /// True when this cycle actually mutated the local filesystem (Download,
+    /// KeepBoth, or a real `DeleteLocal` file removal), so other enabled pairs
+    /// sharing the same local sync root must reconcile before the root is
+    /// certified `Synced`.
+    cycle_local_mutations: Arc<std::sync::atomic::AtomicBool>,
     /// Test-only switch to exercise the packaged (MSIX) transactional download
     /// guard in end-to-end tests on Linux without altering unpackaged behavior.
     #[cfg(test)]
@@ -693,6 +698,7 @@ impl CloudService {
             cycle_needs_retry_full_scan: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             cycle_preserved_backups: Arc::default(),
             cycle_observed_recovery_backups: Arc::default(),
+            cycle_local_mutations: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(test)]
             force_packaged_download_guard: false,
             #[cfg(test)]
@@ -1130,6 +1136,8 @@ impl CloudService {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clear();
+        self.cycle_local_mutations
+            .store(false, std::sync::atomic::Ordering::SeqCst);
     }
 
     pub(crate) fn record_local_proof(
@@ -1321,26 +1329,157 @@ impl CloudService {
         }
     }
 
-    /// Emit and record every pre-captured preserved backup still present on
-    /// disk for `relative_path` once recovery succeeds (Download, Upload,
-    /// KeepBoth, or Identical settle).
-    fn emit_observed_recovery_backups(&self, relative_path: &str) {
+    /// Emit and durably record every pre-captured preserved backup that is not
+    /// confirmed absent (`ErrorKind::NotFound`) for `relative_path` once
+    /// recovery settles (Download, Upload, KeepBoth, or Identical settle).
+    /// Access/IO errors on the backup file never suppress or discard the notice.
+    fn emit_observed_recovery_backups(&self, config: &CloudConfig, relative_path: &str) {
         let backups = self
             .cycle_observed_recovery_backups
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(relative_path)
             .unwrap_or_default();
+        let mut persisted: Vec<(String, String)> = Vec::new();
         for bp in backups {
-            if Path::new(&bp).exists() {
+            if !crate::sync::backup_file_is_confirmed_absent(&bp) {
                 tracing::warn!(
                     "AeroCloud: '{}' recovered after an interrupted replace; previous local copy preserved at '{}'",
                     relative_path,
                     bp
                 );
                 self.record_preserved_backup(relative_path, &bp);
+                persisted.push((relative_path.to_string(), bp));
             }
         }
+        if !persisted.is_empty() {
+            let local_str = config.local_folder.to_string_lossy().into_owned();
+            if let Err(e) = crate::sync::record_recovery_backup_notices(
+                &local_str,
+                &config.remote_folder,
+                &persisted,
+            ) {
+                tracing::warn!(
+                    "AeroCloud: failed to persist recovery backup notice(s) for '{}': {}",
+                    relative_path,
+                    e
+                );
+            }
+        }
+    }
+
+    pub(crate) fn note_local_mutation(&self) {
+        self.cycle_local_mutations
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub(crate) fn take_wrote_local_files(&self) -> bool {
+        self.cycle_local_mutations
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn is_path_unsettled(&self, relative_path: &str) -> bool {
+        self.unsettled
+            .lock()
+            .map(|u| u.iter().any(|p| p == relative_path))
+            .unwrap_or(false)
+    }
+
+    /// Finalize per-file completion side effects shared across single-file and
+    /// bulk transfers in both full scans and incremental passes:
+    /// - marks effective local mutations (`Download`, `KeepBoth`; `DeleteLocal`
+    ///   is recorded at the `remove_file` site),
+    /// - emits and durably records observed recovery backup notices for settled
+    ///   recoveries, explicitly excluding `UNSETTLED` uploads.
+    pub(super) fn finalize_completed_action(
+        &self,
+        config: &CloudConfig,
+        comparison: &FileComparison,
+        action: &SyncAction,
+    ) {
+        if matches!(action, SyncAction::Download | SyncAction::KeepBoth) {
+            self.note_local_mutation();
+        }
+        if self.is_path_unsettled(&comparison.relative_path) {
+            return;
+        }
+        if matches!(
+            action,
+            SyncAction::Upload | SyncAction::Download | SyncAction::KeepBoth
+        ) || (*action == SyncAction::Skip
+            && comparison.status == SyncStatus::Identical
+            && !comparison.name_match_blocked)
+        {
+            self.emit_observed_recovery_backups(config, &comparison.relative_path);
+        }
+    }
+
+    pub(crate) fn merged_preserved_backups(&self, config: &CloudConfig) -> Vec<(String, String)> {
+        let mut merged = self
+            .cycle_preserved_backups
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let local_str = config.local_folder.to_string_lossy().into_owned();
+        if let Ok(persisted) =
+            crate::sync::list_pending_recovery_backup_notices(&local_str, &config.remote_folder)
+        {
+            for item in persisted {
+                if !merged.contains(&item) {
+                    merged.push(item);
+                }
+            }
+        }
+        merged
+    }
+
+    pub(crate) fn take_merged_preserved_backups(
+        &self,
+        config: &CloudConfig,
+    ) -> Vec<(String, String)> {
+        let mut merged = self.take_preserved_backups();
+        let local_str = config.local_folder.to_string_lossy().into_owned();
+        if let Ok(persisted) =
+            crate::sync::list_pending_recovery_backup_notices(&local_str, &config.remote_folder)
+        {
+            for item in persisted {
+                if !merged.contains(&item) {
+                    merged.push(item);
+                }
+            }
+        }
+        merged
+    }
+
+    pub(super) fn emit_completion_events(
+        &self,
+        config: &CloudConfig,
+        result: &SyncOperationResult,
+        complete: bool,
+    ) {
+        let Some(app) = &self.app_handle else {
+            return;
+        };
+        let preserved = self.merged_preserved_backups(config);
+        if !preserved.is_empty() {
+            let items: Vec<serde_json::Value> = preserved
+                .iter()
+                .map(|(orig, bak)| {
+                    serde_json::json!({
+                        "originalPath": orig,
+                        "backupPath": bak
+                    })
+                })
+                .collect();
+            let _ = app.emit(
+                "cloud-sync-recovery-backup",
+                serde_json::json!({ "preservedBackups": items }),
+            );
+        }
+        let _ = app.emit(
+            "cloud_sync_complete",
+            Self::completion_payload(config, result, complete, &preserved),
+        );
     }
 
     pub(crate) fn take_preserved_backups(&self) -> Vec<(String, String)> {
@@ -1359,6 +1498,7 @@ impl CloudService {
 
     pub(crate) fn build_full_cycle_report(
         &self,
+        config: &CloudConfig,
         result: SyncOperationResult,
         traits: ProviderScanTraits,
         placed_key: String,
@@ -1376,7 +1516,8 @@ impl CloudService {
             verified_entries: self.take_cycle_verified_entries(),
             has_pending_reconciliation,
             needs_retry_full_scan,
-            preserved_backups: self.take_preserved_backups(),
+            preserved_backups: self.take_merged_preserved_backups(config),
+            wrote_local_files: self.take_wrote_local_files(),
         }
     }
 
@@ -4041,6 +4182,7 @@ impl CloudService {
                     }
                     _ => {
                         self.record_sync_action(&mut result, &config, comparison, &action);
+                        self.finalize_completed_action(&config, comparison, &action);
                         if action == SyncAction::Skip {
                             if comparison.status == SyncStatus::Identical
                                 && !comparison.name_match_blocked
@@ -4128,17 +4270,12 @@ impl CloudService {
             .await;
         }
 
-        // Emit sync complete event
-        if let Some(app) = &self.app_handle {
-            let _ = app.emit(
-                "cloud_sync_complete",
-                Self::completion_payload(
-                    &config,
-                    &result,
-                    plan.inventory_complete && result.errors.is_empty(),
-                ),
-            );
-        }
+        // Emit sync complete + preserved backup recovery events (including Sync Now).
+        self.emit_completion_events(
+            &config,
+            &result,
+            plan.inventory_complete && result.errors.is_empty(),
+        );
 
         Ok(result)
     }
@@ -4160,10 +4297,11 @@ impl CloudService {
     }
 
     /// Scope review inventory to one pair; partial watcher events cannot clear other warnings.
-    fn completion_payload(
+    pub(crate) fn completion_payload(
         config: &CloudConfig,
         result: &SyncOperationResult,
         complete: bool,
+        preserved_backups: &[(String, String)],
     ) -> serde_json::Value {
         let mut value = serde_json::json!(result);
         value["review_scope"] = serde_json::json!([
@@ -4175,6 +4313,18 @@ impl CloudService {
         .to_string()
         .into();
         value["review_inventory_complete"] = serde_json::json!(complete);
+        if !preserved_backups.is_empty() {
+            let items: Vec<serde_json::Value> = preserved_backups
+                .iter()
+                .map(|(orig, bak)| {
+                    serde_json::json!({
+                        "originalPath": orig,
+                        "backupPath": bak
+                    })
+                })
+                .collect();
+            value["preserved_backups"] = serde_json::Value::Array(items);
+        }
         value
     }
 
@@ -6007,6 +6157,7 @@ impl CloudService {
                     archive_before_propagated_delete(config, &local_path);
                     std::fs::remove_file(&local_path)
                         .map_err(|e| format!("Delete propagation (local) failed: {}", e))?;
+                    self.note_local_mutation();
                     tracing::info!(
                         "AeroCloud: delete propagated to local '{}'",
                         local_path.display()
@@ -6022,15 +6173,7 @@ impl CloudService {
         {
             self.note_landed_at(config, &comparison.relative_path, local_rel);
         }
-        if matches!(
-            action,
-            SyncAction::Upload | SyncAction::Download | SyncAction::KeepBoth
-        ) || (action == SyncAction::Skip
-            && comparison.status == SyncStatus::Identical
-            && !comparison.name_match_blocked)
-        {
-            self.emit_observed_recovery_backups(&comparison.relative_path);
-        }
+        self.finalize_completed_action(config, comparison, &action);
         Ok(action)
     }
 }
@@ -6051,12 +6194,34 @@ impl CloudService {
 /// `store` is passed explicitly (from_cache() or opened vault) so CLI and GUI
 /// paths both work. `config` must have protocol_type resolved (CLI does the
 /// vault lookup before calling because `set` can run vault-less).
+/// Outcome returned by manual `Sync Now` (`sync_one_config_detailed`), carrying
+/// the sync result together with preserved recovery backups, local-mutation
+/// signal (for shared-root sibling invalidation), and the placed scheduler key.
+#[derive(Debug, Clone)]
+pub struct ManualSyncOutcome {
+    pub result: SyncOperationResult,
+    pub preserved_backups: Vec<(String, String)>,
+    pub wrote_local_files: bool,
+    pub scheduler_key: String,
+}
+
 pub async fn sync_one_config(
     config: CloudConfig,
     store: Option<&credential_store::CredentialStore>,
     app: Option<AppHandle>,
     dry_run: bool,
 ) -> Result<SyncOperationResult, String> {
+    Ok(sync_one_config_detailed(config, store, app, dry_run)
+        .await?
+        .result)
+}
+
+pub async fn sync_one_config_detailed(
+    config: CloudConfig,
+    store: Option<&credential_store::CredentialStore>,
+    app: Option<AppHandle>,
+    dry_run: bool,
+) -> Result<ManualSyncOutcome, String> {
     let mut config = config;
     let opened = open_aerocloud_connection(&mut config, store, !dry_run).await?;
     if !dry_run {
@@ -6069,15 +6234,27 @@ pub async fn sync_one_config(
         crate::cloud_scan_schedule::ledger()
             .record_full_scan(&opened.scheduler_key(&config), std::time::Instant::now());
     }
-    sync_opened_config(config, opened, app, dry_run).await
+    sync_opened_config_detailed(config, opened, app, dry_run).await
 }
 
+#[cfg(test)]
 async fn sync_opened_config(
     config: CloudConfig,
     opened: ConnectedCloudProvider,
     app: Option<AppHandle>,
     dry_run: bool,
 ) -> Result<SyncOperationResult, String> {
+    sync_opened_config_detailed(config, opened, app, dry_run)
+        .await
+        .map(|outcome| outcome.result)
+}
+
+async fn sync_opened_config_detailed(
+    config: CloudConfig,
+    opened: ConnectedCloudProvider,
+    app: Option<AppHandle>,
+    dry_run: bool,
+) -> Result<ManualSyncOutcome, String> {
     let scheduler_key = opened.scheduler_key(&config);
     let mut provider = opened.provider;
     // A manual "Sync now" connects here, not through the background cycle, so
@@ -6107,7 +6284,16 @@ async fn sync_opened_config(
 
     let _ = provider.disconnect().await;
 
-    sync_result
+    sync_result.map(|result| ManualSyncOutcome {
+        result,
+        preserved_backups: if dry_run {
+            Vec::new()
+        } else {
+            svc.take_merged_preserved_backups(&config)
+        },
+        wrote_local_files: !dry_run && svc.take_wrote_local_files(),
+        scheduler_key,
+    })
 }
 
 /// Connect the provider of an AeroCloud config and compose its overlay
@@ -6910,6 +7096,10 @@ pub struct PairCycleReport {
     /// recovering files whose prior transactional replace crashed between the
     /// two renames, mapping each recovered file exclusively to its own backup.
     pub preserved_backups: Vec<(String, String)>,
+    /// True when this pair actually mutated local files (`Download`,
+    /// `KeepBoth`, or `DeleteLocal`), requiring sibling pairs on the same local
+    /// sync root to reconcile before Explorer certifies the root `Synced`.
+    pub wrote_local_files: bool,
 }
 
 /// A pair's background cycle that failed. A failure after the connection
@@ -6979,11 +7169,11 @@ pub async fn run_pair_full_cycle(
     if let Some(handle) = app {
         svc.set_app_handle(handle);
     }
-    svc.init(config).await;
+    svc.init(config.clone()).await;
     let result = svc.perform_full_sync_with_provider(&mut *provider).await;
     let _ = provider.disconnect().await;
     match result {
-        Ok(result) => Ok(svc.build_full_cycle_report(result, traits, placed_key)),
+        Ok(result) => Ok(svc.build_full_cycle_report(&config, result, traits, placed_key)),
         Err(message) => Err(PairCycleError {
             message,
             traits: Some(traits),

@@ -24706,6 +24706,113 @@ fn get_default_cloud_folder_blocking() -> String {
     default_config.local_folder.to_string_lossy().to_string()
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct RecoveryBackupNoticeDto {
+    original_path: String,
+    backup_path: String,
+}
+
+/// Return all unacknowledged durable recovery backup notices persisted in SQLite.
+/// Reading notices never deletes them; removal requires explicit UI acknowledgement.
+#[tauri::command]
+async fn list_pending_cloud_recovery_backup_notices() -> Result<Vec<RecoveryBackupNoticeDto>, String>
+{
+    tokio::task::spawn_blocking(|| {
+        crate::sync::list_all_pending_recovery_backup_notices().map(|rows| {
+            rows.into_iter()
+                .map(|(original_path, backup_path)| RecoveryBackupNoticeDto {
+                    original_path,
+                    backup_path,
+                })
+                .collect()
+        })
+    })
+    .await
+    .map_err(|e| format!("list_pending_cloud_recovery_backup_notices task failed: {e}"))?
+}
+
+/// Explicitly acknowledge recovery backup notices after the UI has recorded them
+/// in the user-visible activity log, removing only the acknowledged rows.
+#[tauri::command]
+async fn ack_cloud_recovery_backup_notices(
+    notices: Vec<RecoveryBackupNoticeDto>,
+) -> Result<usize, String> {
+    let pairs: Vec<(String, String)> = notices
+        .into_iter()
+        .map(|n| (n.original_path, n.backup_path))
+        .collect();
+    tokio::task::spawn_blocking(move || crate::sync::ack_recovery_backup_notices(&pairs))
+        .await
+        .map_err(|e| format!("ack_cloud_recovery_backup_notices task failed: {e}"))?
+}
+
+/// Invalidate sibling enabled pairs sharing the same local sync root after a
+/// background cycle where at least one primary pair actually mutated local
+/// files (`Download`, `KeepBoth`, or `DeleteLocal`).
+///
+/// Each element in `primary_runs` is `(placed_key, ran_full_scan, wrote_local_files)`.
+/// Only siblings that did NOT complete a full scan *after* the last local
+/// mutator in this cycle are marked pending for reconciliation. When a sibling
+/// runs its follow-up full scan and only uploads or deletes remotely
+/// (`wrote_local_files == false`), no re-invalidation occurs (no scan loops).
+fn reconcile_shared_root_local_mutations(
+    ledger: &mut cloud_scan_schedule::ScanLedger,
+    primary_runs: &[(String, bool, bool)],
+) -> bool {
+    if primary_runs.len() <= 1 {
+        return false;
+    }
+    let Some(last_mutator_idx) = primary_runs
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(idx, (_, _, wrote_local))| (*wrote_local).then_some(idx))
+    else {
+        return false;
+    };
+    let mut invalidated_any = false;
+    for (idx, (placed_key, ran_full_scan, _)) in primary_runs.iter().enumerate() {
+        if idx != last_mutator_idx && (!*ran_full_scan || idx < last_mutator_idx) {
+            ledger.request_full_scan(
+                placed_key,
+                "another enabled pair on the same sync root modified local files",
+            );
+            invalidated_any = true;
+        }
+    }
+    invalidated_any
+}
+
+/// Invalidate enabled sibling pairs sharing `local_folder` when manual
+/// `Sync Now` actually mutated local files (`Download`, `KeepBoth`, or
+/// `DeleteLocal`).
+fn invalidate_shared_root_siblings_for_manual_sync(
+    ledger: &mut cloud_scan_schedule::ScanLedger,
+    local_folder: &std::path::Path,
+    mutator_key: &str,
+    enabled_configs: &[cloud_config::CloudConfig],
+) -> bool {
+    let mut invalidated_any = false;
+    for other in enabled_configs {
+        if !crate::cloud_filter_packaged_policy::packaged_paths_equal(
+            &other.local_folder,
+            local_folder,
+        ) {
+            continue;
+        }
+        let other_key = cloud_scan_schedule::pair_key(other);
+        if other_key != mutator_key {
+            ledger.request_full_scan(
+                &other_key,
+                "manual Sync Now modified local files on a shared sync root",
+            );
+            invalidated_any = true;
+        }
+    }
+    invalidated_any
+}
+
 #[tauri::command]
 async fn trigger_cloud_sync(
     app: AppHandle,
@@ -24737,13 +24844,19 @@ async fn trigger_cloud_sync(
     if let Some(ref s) = store {
         cloud_provider_factory::apply_saved_profile_protocol(s, &mut cfg);
     }
-    // "Sync now" is a full scan, which `sync_one_config` records for the
-    // background scheduler under the key of the folder it opened.
-    let result =
-        cloud_service::sync_one_config(cfg, store.as_ref(), Some(app.clone()), false).await;
+    // "Sync now" is a full scan, which `sync_one_config_detailed` records for
+    // the background scheduler under the key of the folder it opened.
+    let outcome = cloud_service::sync_one_config_detailed(
+        cfg.clone(),
+        store.as_ref(),
+        Some(app.clone()),
+        false,
+    )
+    .await;
 
-    match result {
-        Ok(result) => {
+    match outcome {
+        Ok(outcome) => {
+            let result = outcome.result;
             // Update global last sync timestamp so watcher cooldown applies
             LAST_SYNC_EPOCH.store(
                 std::time::SystemTime::now()
@@ -24752,7 +24865,28 @@ async fn trigger_cloud_sync(
                     .as_secs(),
                 Ordering::SeqCst,
             );
-            let summary = format!(
+            if outcome.wrote_local_files {
+                let enabled_cfgs = enabled_cloud_configs();
+                let invalidated = {
+                    let mut guard = cloud_scan_schedule::ledger();
+                    invalidate_shared_root_siblings_for_manual_sync(
+                        &mut guard,
+                        &cfg.local_folder,
+                        &outcome.scheduler_key,
+                        &enabled_cfgs,
+                    )
+                };
+                if invalidated && crate::windows_packaging::is_packaged() {
+                    let _ = sync_badge::update_directory_state_with_scope_for_epoch(
+                        &cfg.local_folder,
+                        sync_badge::SyncBadgeState::New,
+                        Some(BACKGROUND_SYNC_STOP_EPOCH.load(Ordering::SeqCst)),
+                        None,
+                    )
+                    .await;
+                }
+            }
+            let base_summary = format!(
                 "Sync complete: {} uploaded, {} downloaded, {} conflicts, {} skipped, {} errors",
                 result.uploaded,
                 result.downloaded,
@@ -24760,6 +24894,20 @@ async fn trigger_cloud_sync(
                 result.skipped,
                 result.errors.len()
             );
+            let summary = if outcome.preserved_backups.is_empty() {
+                base_summary
+            } else {
+                let pairs_text = outcome
+                    .preserved_backups
+                    .iter()
+                    .map(|(orig, bak)| format!("{orig} -> {bak}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!(
+                    "{base_summary} (recovered with {} preserved backup(s): {pairs_text})",
+                    outcome.preserved_backups.len()
+                )
+            };
             info!("{}", summary);
             if !result.errors.is_empty() {
                 for err in &result.errors {
@@ -25621,6 +25769,8 @@ async fn background_sync_worker_for_epoch(app: Option<AppHandle>, worker_epoch: 
                 // connection opened, which a `~/...` folder placed during
                 // connect can move away from the pre-cycle `pair_key`.
                 let mut cycle_keys: Vec<String> = Vec::with_capacity(runs.len());
+                // Per-primary-root run summary: `(placed_key, ran_full_scan, wrote_local_files)`.
+                let mut primary_run_summaries: Vec<(String, bool, bool)> = Vec::new();
 
                 // Capture every active pair's exclusion rule set governing
                 // `config.local_folder` so multi-pair rules are evaluated
@@ -25813,11 +25963,28 @@ async fn background_sync_worker_for_epoch(app: Option<AppHandle>, worker_epoch: 
                             None
                         }
                     };
-                    cycle_keys.push(match &outcome {
+                    let placed_key_for_run = match &outcome {
                         Some(Ok(report)) => report.placed_key.clone(),
                         Some(Err(e)) => e.placed_key.clone(),
                         None => key.clone(),
-                    });
+                    };
+                    let is_primary_root_pair =
+                        crate::cloud_filter_packaged_policy::packaged_paths_equal(
+                            &cfg.local_folder,
+                            &config.local_folder,
+                        );
+                    if is_primary_root_pair {
+                        let (ran_full_scan, wrote_local_files) = match &outcome {
+                            Some(Ok(report)) => (report.ran_full_scan, report.wrote_local_files),
+                            _ => (false, false),
+                        };
+                        primary_run_summaries.push((
+                            placed_key_for_run.clone(),
+                            ran_full_scan,
+                            wrote_local_files,
+                        ));
+                    }
+                    cycle_keys.push(placed_key_for_run);
                     match outcome {
                         Some(Ok(report)) => {
                             if let Some(traits) = report.traits {
@@ -25853,6 +26020,15 @@ async fn background_sync_worker_for_epoch(app: Option<AppHandle>, worker_epoch: 
                                     || !report.failed_paths.is_empty()
                                 {
                                     root_has_pending_work = true;
+                                }
+                                {
+                                    let mut guard = ledger();
+                                    if reconcile_shared_root_local_mutations(
+                                        &mut guard,
+                                        &primary_run_summaries,
+                                    ) {
+                                        root_has_pending_work = true;
+                                    }
                                 }
                                 if let Some(scope) = pre_cycle_scope.as_mut() {
                                     for raw in report.aeroignore_snapshots {
@@ -25926,6 +26102,12 @@ async fn background_sync_worker_for_epoch(app: Option<AppHandle>, worker_epoch: 
                     })
                     .map(|(_, placed_key)| placed_key.clone())
                     .collect();
+                {
+                    let mut guard = ledger();
+                    if reconcile_shared_root_local_mutations(&mut guard, &primary_run_summaries) {
+                        root_has_pending_work = true;
+                    }
+                }
                 if let Some(scope) = pre_cycle_scope.as_mut() {
                     if root_verified_accumulator.has_diverged_paths() {
                         root_has_pending_work = true;
@@ -30095,6 +30277,124 @@ mod background_sync_quit_guard_tests {
         assert!(
             ledger.pending_full_scan_due(&k2, t0 + cloud_scan_schedule::FAILED_SCAN_RETRY_BACKOFF)
         );
+    }
+
+    /// Round 4 (R4-4): shared-root local mutations (`Download`, `KeepBoth`,
+    /// `DeleteLocal`) invalidate idle/unreconciled sibling pairs in both
+    /// background cycles and manual `Sync Now`, without creating permanent
+    /// scan ping-pong once the sibling reconciles via upload/delete-remote.
+    #[test]
+    fn shared_root_local_mutations_invalidate_idle_and_prior_siblings_without_loops_and_on_sync_now(
+    ) {
+        use crate::cloud_filter_packaged_policy::{resolve_root_badge_outcome, RootBadgeOutcome};
+        use std::time::{Duration, Instant};
+
+        let mut ledger = cloud_scan_schedule::ScanLedger::default();
+        let t0 = Instant::now();
+        let p_a = CloudConfig {
+            enabled: true,
+            server_profile: "srv-a".to_string(),
+            local_folder: std::path::PathBuf::from(r"C:\Users\Alice\SharedRoot"),
+            remote_folder: "/a".to_string(),
+            ..CloudConfig::default()
+        };
+        let p_b = CloudConfig {
+            enabled: true,
+            server_profile: "srv-b".to_string(),
+            local_folder: std::path::PathBuf::from(r"c:\users\alice\sharedroot\"),
+            remote_folder: "/b".to_string(),
+            ..CloudConfig::default()
+        };
+        let p_other = CloudConfig {
+            enabled: true,
+            server_profile: "srv-other".to_string(),
+            local_folder: std::path::PathBuf::from(r"C:\Users\Alice\OtherRoot"),
+            remote_folder: "/other".to_string(),
+            ..CloudConfig::default()
+        };
+        let k_a = cloud_scan_schedule::pair_key(&p_a);
+        let k_b = cloud_scan_schedule::pair_key(&p_b);
+        let k_other = cloud_scan_schedule::pair_key(&p_other);
+
+        // 1. Pair A writes locally (Download or DeleteLocal) while Pair B is Idle.
+        let invalidated = reconcile_shared_root_local_mutations(
+            &mut ledger,
+            &[(k_a.clone(), true, true), (k_b.clone(), false, false)],
+        );
+        assert!(invalidated, "idle sibling must be invalidated");
+        assert!(ledger.has_pending_full_scan(&k_b));
+        assert!(!ledger.has_pending_full_scan(&k_a));
+        assert_eq!(
+            resolve_root_badge_outcome(true, false, false, invalidated),
+            RootBadgeOutcome::Pending,
+            "shared root must remain Pending until idle sibling reconciles"
+        );
+
+        // 2. Follow-up cycle: Pair B runs full scan and only uploads/deletes remotely
+        //    (`wrote_local_files = false`) -> no re-invalidation (zero scan loop), root Synced.
+        ledger.record_full_scan_reconciliation(
+            &k_b,
+            t0,
+            t0 + Duration::from_secs(1),
+            true,
+            false,
+            false,
+            false,
+            false,
+        );
+        let loop_invalidated = reconcile_shared_root_local_mutations(
+            &mut ledger,
+            &[(k_a.clone(), false, false), (k_b.clone(), true, false)],
+        );
+        assert!(
+            !loop_invalidated,
+            "reconciling sibling with upload/delete-remote must not trigger a scan loop"
+        );
+        assert!(!ledger.has_pending_full_scan(&k_a));
+        assert!(!ledger.has_pending_full_scan(&k_b));
+        assert_eq!(
+            resolve_root_badge_outcome(true, false, false, loop_invalidated),
+            RootBadgeOutcome::Synced
+        );
+
+        // 3. Ordering inside one cycle:
+        //    - Pair B ran Full BEFORE Pair A mutated -> Pair B must be invalidated.
+        let mut l_prior = cloud_scan_schedule::ScanLedger::default();
+        assert!(reconcile_shared_root_local_mutations(
+            &mut l_prior,
+            &[(k_b.clone(), true, false), (k_a.clone(), true, true)],
+        ));
+        assert!(l_prior.has_pending_full_scan(&k_b));
+
+        //    - Pair B ran only Incremental (pre-mutation plan) AFTER Pair A mutated -> invalidated.
+        let mut l_inc = cloud_scan_schedule::ScanLedger::default();
+        assert!(reconcile_shared_root_local_mutations(
+            &mut l_inc,
+            &[(k_a.clone(), true, true), (k_b.clone(), false, false)],
+        ));
+        assert!(l_inc.has_pending_full_scan(&k_b));
+
+        //    - Pair B ran Full AFTER Pair A mutated and did not write locally -> already reconciled.
+        let mut l_post = cloud_scan_schedule::ScanLedger::default();
+        assert!(!reconcile_shared_root_local_mutations(
+            &mut l_post,
+            &[(k_a.clone(), true, true), (k_b.clone(), true, false)],
+        ));
+        assert!(!l_post.has_pending_full_scan(&k_b));
+
+        // 4. Manual Sync Now mutating local files invalidates sibling on the same
+        //    canonical root and leaves mutator + other roots untouched.
+        let mut l_manual = cloud_scan_schedule::ScanLedger::default();
+        let all_enabled = vec![p_a.clone(), p_b.clone(), p_other.clone()];
+        assert!(invalidate_shared_root_siblings_for_manual_sync(
+            &mut l_manual,
+            &p_a.local_folder,
+            &k_a,
+            &all_enabled,
+        ));
+        assert!(l_manual.has_pending_full_scan(&k_b));
+        assert!(!l_manual.has_pending_full_scan(&k_a));
+        assert!(!l_manual.has_pending_full_scan(&k_other));
     }
 }
 
@@ -35944,6 +36244,8 @@ pub fn run() {
             generate_share_link_remote,
             generate_server_share_link,
             get_default_cloud_folder,
+            list_pending_cloud_recovery_backup_notices,
+            ack_cloud_recovery_backup_notices,
             trigger_cloud_sync,
             // Background sync & tray commands
             start_background_sync,

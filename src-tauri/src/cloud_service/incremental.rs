@@ -1374,6 +1374,9 @@ impl CloudService {
         }
 
         let total = comparisons.len();
+        for comparison in &comparisons {
+            self.capture_observed_recovery_backups(&config, comparison);
+        }
         let mut done = Vec::with_capacity(total);
         let mut ahead = super::bulk::BulkAhead::new(update_policy);
         for (i, comparison) in comparisons.iter().enumerate() {
@@ -1395,6 +1398,7 @@ impl CloudService {
                 }
                 Ok(action) => {
                     self.record_sync_action(&mut result, &config, comparison, &action);
+                    self.finalize_completed_action(&config, comparison, &action);
                     if action == SyncAction::Skip {
                         if comparison.status == SyncStatus::Identical
                             && !comparison.name_match_blocked
@@ -1501,12 +1505,7 @@ impl CloudService {
             })
             .await;
         }
-        if let Some(app) = &self.app_handle {
-            let _ = app.emit(
-                "cloud_sync_complete",
-                Self::completion_payload(&config, &result, false),
-            );
-        }
+        self.emit_completion_events(&config, &result, false);
         Ok((IncrementalRun::Done(result, failed), saved))
     }
 
@@ -1583,7 +1582,7 @@ pub async fn run_pair_incremental_cycle(
     if let Some(handle) = app {
         svc.set_app_handle(handle);
     }
-    svc.init(config).await;
+    svc.init(config.clone()).await;
     svc.record_aeroignore_raw(plan.plan_aeroignore_raw.clone());
     let work_limit = full_scan_allowed.then_some(REMOTE_WORK_LIMIT);
     let outcome = svc
@@ -1600,7 +1599,8 @@ pub async fn run_pair_incremental_cycle(
             verified_entries: svc.take_cycle_verified_entries(),
             has_pending_reconciliation: svc.take_pending_reconciliation(),
             needs_retry_full_scan: svc.take_needs_retry_full_scan(),
-            preserved_backups: svc.take_preserved_backups(),
+            preserved_backups: svc.take_merged_preserved_backups(&config),
+            wrote_local_files: svc.take_wrote_local_files(),
         }),
         Ok(IncrementalRun::TooLarge(partial)) => svc
             .perform_full_sync_with_provider(&mut *provider)
@@ -1608,7 +1608,7 @@ pub async fn run_pair_incremental_cycle(
             .map(|mut full| {
                 full.errors.splice(0..0, partial.errors);
                 full.duration_secs += partial.duration_secs;
-                svc.build_full_cycle_report(full, traits, placed_key.clone())
+                svc.build_full_cycle_report(&config, full, traits, placed_key.clone())
             }),
         Err(e) => Err(e),
     };

@@ -4165,6 +4165,9 @@ fn intent_connection_in(path: &Path) -> Result<rusqlite::Connection, String> {
         exact_path TEXT NOT NULL, PRIMARY KEY(token, exact_path));
         CREATE TABLE IF NOT EXISTS intent_backup(token TEXT NOT NULL, pair TEXT NOT NULL,
         backup_path TEXT NOT NULL, PRIMARY KEY(token, pair, backup_path));
+        CREATE TABLE IF NOT EXISTS recovery_backup_notices(pair TEXT NOT NULL,
+        original_path TEXT NOT NULL, backup_path TEXT NOT NULL,
+        PRIMARY KEY(pair, original_path, backup_path));
         CREATE TABLE IF NOT EXISTS intent_retired(pair TEXT NOT NULL, path TEXT NOT NULL,
         seq INTEGER NOT NULL, PRIMARY KEY(pair,path));",
     )
@@ -4602,6 +4605,114 @@ pub fn begin_sync_intents_if_observed(
     )
 }
 
+/// True only when `std::fs::metadata` confirms the backup file does not exist
+/// (`ErrorKind::NotFound`). Access errors (such as `PermissionDenied` or
+/// temporary I/O failures) return `false` so an unreadable backup never causes
+/// a durable recovery notice to be skipped or deleted.
+pub(crate) fn backup_file_is_confirmed_absent(backup_path: &str) -> bool {
+    match std::fs::metadata(backup_path) {
+        Ok(_) => false,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+        Err(_) => false,
+    }
+}
+
+/// Atomically copy still-present (or access-errored) `intent_backup` mappings
+/// into `recovery_backup_notices` inside an active SQLite transaction BEFORE
+/// `intent_backup` rows are deleted by retirement or orphan garbage collection.
+fn transfer_intent_backups_to_notices_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    pair: &str,
+    token: Option<&str>,
+) -> Result<(), String> {
+    let rows_to_copy: Vec<(String, String)> = match token {
+        Some(tok) => {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT COALESCE(e.exact_path, i.path, ''), b.backup_path
+                     FROM intent_backup b
+                     LEFT JOIN intent_exact e ON e.pair = b.pair AND e.token = b.token
+                     LEFT JOIN intents i ON i.pair = b.pair AND i.token = b.token
+                     WHERE b.pair = ?1 AND b.token = ?2",
+                )
+                .map_err(|e| e.to_string())?;
+            let mapped = stmt
+                .query_map(rusqlite::params![pair, tok], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })
+                .map_err(|e| e.to_string())?;
+            let mut out = Vec::new();
+            for item in mapped {
+                out.push(item.map_err(|e| e.to_string())?);
+            }
+            out
+        }
+        None => {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT COALESCE(e.exact_path, ''), b.backup_path
+                     FROM intent_backup b
+                     LEFT JOIN intent_exact e ON e.pair = b.pair AND e.token = b.token
+                     WHERE b.pair = ?1
+                       AND b.token NOT IN (SELECT token FROM intents WHERE pair = ?1)",
+                )
+                .map_err(|e| e.to_string())?;
+            let mapped = stmt
+                .query_map(rusqlite::params![pair], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })
+                .map_err(|e| e.to_string())?;
+            let mut out = Vec::new();
+            for item in mapped {
+                out.push(item.map_err(|e| e.to_string())?);
+            }
+            out
+        }
+    };
+
+    for (orig, bp) in rows_to_copy {
+        if bp.is_empty() || backup_file_is_confirmed_absent(&bp) {
+            continue;
+        }
+        tx.execute(
+            "INSERT OR IGNORE INTO recovery_backup_notices(pair, original_path, backup_path)
+             VALUES(?1, ?2, ?3)",
+            rusqlite::params![pair, orig, bp],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn retire_sync_intent_tokens_in(
+    conn: &mut rusqlite::Connection,
+    pair: &str,
+    tokens: &[String],
+) -> Result<(), String> {
+    if tokens.is_empty() {
+        return Ok(());
+    }
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())?;
+    for token in tokens {
+        // Persist durable notices for any preserved (or inaccessible) backups
+        // atomically BEFORE deleting `intent_backup` mappings.
+        transfer_intent_backups_to_notices_in_tx(&tx, pair, Some(token))?;
+        tx.execute(
+            "UPDATE intents SET active=0 WHERE pair=?1 AND token=?2",
+            rusqlite::params![pair, token],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.execute(
+            "DELETE FROM intent_backup WHERE pair=?1 AND token=?2",
+            rusqlite::params![pair, token],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    tx.commit().map_err(|e| e.to_string())
+}
+
 /// Retire previously-created active sync intent tokens (`active = 1 -> 0`)
 /// without publishing any index baseline. Used once a KeepBoth download has
 /// landed locally (with remote mtime preserved) so that if final baseline
@@ -4618,22 +4729,148 @@ pub fn retire_sync_intent_tokens(
     }
     let mut conn = intent_connection()?;
     let pair = index_filename(local, remote);
+    retire_sync_intent_tokens_in(&mut conn, &pair, tokens)
+}
+
+fn record_recovery_backup_notices_in(
+    conn: &mut rusqlite::Connection,
+    pair: &str,
+    notices: &[(String, String)],
+) -> Result<(), String> {
+    if notices.is_empty() {
+        return Ok(());
+    }
     let tx = conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
-    for token in tokens {
+    for (orig, bp) in notices {
+        if bp.is_empty() {
+            continue;
+        }
         tx.execute(
-            "UPDATE intents SET active=0 WHERE pair=?1 AND token=?2",
-            rusqlite::params![pair, token],
-        )
-        .map_err(|e| e.to_string())?;
-        tx.execute(
-            "DELETE FROM intent_backup WHERE pair=?1 AND token=?2",
-            rusqlite::params![pair, token],
+            "INSERT OR IGNORE INTO recovery_backup_notices(pair, original_path, backup_path)
+             VALUES(?1, ?2, ?3)",
+            rusqlite::params![pair, orig, bp],
         )
         .map_err(|e| e.to_string())?;
     }
     tx.commit().map_err(|e| e.to_string())
+}
+
+/// Durably record preserved recovery backup notices for `(local, remote)` with
+/// persistent deduplication on `(pair, original_path, backup_path)`.
+pub fn record_recovery_backup_notices(
+    local: &str,
+    remote: &str,
+    notices: &[(String, String)],
+) -> Result<(), String> {
+    if notices.is_empty() {
+        return Ok(());
+    }
+    let mut conn = intent_connection()?;
+    let pair = index_filename(local, remote);
+    record_recovery_backup_notices_in(&mut conn, &pair, notices)
+}
+
+fn list_pending_recovery_backup_notices_in(
+    conn: &rusqlite::Connection,
+    pair: Option<&str>,
+) -> Result<Vec<(String, String)>, String> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    match pair {
+        Some(p) => {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT original_path, backup_path FROM recovery_backup_notices
+                     WHERE pair=?1 ORDER BY original_path, backup_path",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(rusqlite::params![p], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })
+                .map_err(|e| e.to_string())?;
+            for row in rows {
+                let item = row.map_err(|e| e.to_string())?;
+                if !out.contains(&item) {
+                    out.push(item);
+                }
+            }
+        }
+        None => {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT DISTINCT original_path, backup_path FROM recovery_backup_notices
+                     ORDER BY original_path, backup_path",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                .map_err(|e| e.to_string())?;
+            for row in rows {
+                let item = row.map_err(|e| e.to_string())?;
+                if !out.contains(&item) {
+                    out.push(item);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// List all unacknowledged recovery backup notices for `(local, remote)`.
+/// Never deletes notices on read or on backup access error.
+pub fn list_pending_recovery_backup_notices(
+    local: &str,
+    remote: &str,
+) -> Result<Vec<(String, String)>, String> {
+    let conn = intent_connection()?;
+    let pair = index_filename(local, remote);
+    list_pending_recovery_backup_notices_in(&conn, Some(&pair))
+}
+
+/// List all unacknowledged recovery backup notices across all pairs (used on UI
+/// mount to recover notices created while no UI listener was active or before
+/// a crash). Never deletes notices on read.
+pub fn list_all_pending_recovery_backup_notices() -> Result<Vec<(String, String)>, String> {
+    let conn = intent_connection()?;
+    list_pending_recovery_backup_notices_in(&conn, None)
+}
+
+fn ack_recovery_backup_notices_in(
+    conn: &mut rusqlite::Connection,
+    notices: &[(String, String)],
+) -> Result<usize, String> {
+    if notices.is_empty() {
+        return Ok(0);
+    }
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())?;
+    let mut removed = 0usize;
+    for (orig, bp) in notices {
+        if bp.is_empty() {
+            continue;
+        }
+        removed += tx
+            .execute(
+                "DELETE FROM recovery_backup_notices
+                 WHERE original_path=?1 AND backup_path=?2",
+                rusqlite::params![orig, bp],
+            )
+            .map_err(|e| e.to_string())?;
+    }
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(removed)
+}
+
+/// Delete recovery backup notices strictly after explicit UI acknowledgement.
+pub fn ack_recovery_backup_notices(notices: &[(String, String)]) -> Result<usize, String> {
+    if notices.is_empty() {
+        return Ok(0);
+    }
+    let mut conn = intent_connection()?;
+    ack_recovery_backup_notices_in(&mut conn, notices)
 }
 
 /// Associate an exact sibling backup path with active recovery fence `tokens`
@@ -4960,6 +5197,9 @@ fn save_index_with_trust_and_fence_in(
         };
         if !keep_active {
             for token in tokens.iter().chain(conditional_retire_tokens.iter()) {
+                // Transfer any still-present (or access-errored) backups into
+                // durable `recovery_backup_notices` BEFORE deleting `intent_backup`.
+                transfer_intent_backups_to_notices_in_tx(&tx, &pair, Some(token))?;
                 tx.execute(
                     "UPDATE intents SET active=0 WHERE pair=?1 AND token=?2",
                     rusqlite::params![pair, token],
@@ -4972,6 +5212,10 @@ fn save_index_with_trust_and_fence_in(
                 .map_err(|e| e.to_string())?;
             }
         }
+        // Preserve notices for any orphaned `intent_backup` rows BEFORE
+        // dropping `intent_exact` and `intent_backup`, so `exact_path` is
+        // still joinable during garbage collection.
+        transfer_intent_backups_to_notices_in_tx(&tx, &pair, None)?;
         // A completed token keeps its begin tick while its intent row still
         // accepts it: a repeated save of the same snapshot is checked as the
         // first was. Ticks of tokens no row holds any more (a newer begin or a
@@ -18304,5 +18548,181 @@ mod sync_intent_tests {
             3,
             "re-running migration check must be a no-op preserving all rows"
         );
+    }
+
+    #[test]
+    fn durable_recovery_notices_transfer_atomically_survive_crash_rollback_and_inaccessible_backup()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("intents.sqlite");
+        let idx_path = dir.path().join("index.json");
+        let mut conn = intent_connection_in(&db_path).unwrap();
+
+        // Real backup files on disk: one preserved, one already discarded (absent).
+        let bak_preserved = dir.path().join(".aeroftp_bak_preserved.aerotmp");
+        let bak_discarded = dir.path().join(".aeroftp_bak_discarded.aerotmp");
+        std::fs::write(&bak_preserved, b"original-bytes").unwrap();
+        let bak_preserved_s = bak_preserved.to_string_lossy().into_owned();
+        let bak_discarded_s = bak_discarded.to_string_lossy().into_owned();
+
+        // 1. Atomic transfer in `retire_sync_intent_tokens_in` + SQLite rollback check.
+        let tok_retire = begin_intents_checked_in(
+            &mut conn,
+            "pair-r4",
+            &["doc.txt".to_string()],
+            None,
+            &[],
+            Some(&bak_preserved_s),
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT OR IGNORE INTO intent_backup(token, pair, backup_path) VALUES(?1, 'pair-r4', ?2)",
+            rusqlite::params![&tok_retire[0], &bak_discarded_s],
+        )
+        .unwrap();
+
+        // Inject a SQLite failure during `DELETE FROM intent_backup` to verify full rollback.
+        conn.execute_batch(
+            "CREATE TEMP TRIGGER fail_intent_backup_delete
+             BEFORE DELETE ON intent_backup
+             BEGIN
+                 SELECT RAISE(ABORT, 'injected delete failure');
+             END;",
+        )
+        .unwrap();
+        let failed = retire_sync_intent_tokens_in(&mut conn, "pair-r4", &tok_retire);
+        assert!(
+            failed.is_err(),
+            "injected SQLite error must fail retirement"
+        );
+        assert!(
+            list_pending_recovery_backup_notices_in(&conn, Some("pair-r4"))
+                .unwrap()
+                .is_empty(),
+            "rolled-back retirement must not leave partial recovery_backup_notices"
+        );
+        let remaining_intent_backups: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM intent_backup WHERE pair='pair-r4' AND token=?1",
+                [&tok_retire[0]],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            remaining_intent_backups, 2,
+            "rolled-back retirement must preserve intent_backup rows"
+        );
+
+        // Remove trigger and retire cleanly: preserved backup transfers atomically,
+        // already-discarded (NotFound) backup does not create a spurious notice.
+        conn.execute_batch("DROP TRIGGER temp.fail_intent_backup_delete;")
+            .unwrap();
+        retire_sync_intent_tokens_in(&mut conn, "pair-r4", &tok_retire).unwrap();
+        assert_eq!(
+            list_pending_recovery_backup_notices_in(&conn, Some("pair-r4")).unwrap(),
+            vec![("doc.txt".to_string(), bak_preserved_s.clone())],
+            "retirement must atomically transfer preserved backup and skip confirmed-absent backup"
+        );
+
+        // 2. Reading notices (simulating crash/restart before UI ack) never deletes them,
+        //    and re-recording is persistently deduplicated.
+        record_recovery_backup_notices_in(
+            &mut conn,
+            "pair-r4",
+            &[("doc.txt".to_string(), bak_preserved_s.clone())],
+        )
+        .unwrap();
+        drop(conn);
+        let mut conn = intent_connection_in(&db_path).unwrap();
+        assert_eq!(
+            list_pending_recovery_backup_notices_in(&conn, None).unwrap(),
+            vec![("doc.txt".to_string(), bak_preserved_s.clone())],
+            "unacknowledged notice must survive restart without duplication"
+        );
+
+        // 3. Explicit UI ack deletes ONLY acknowledged notices.
+        let removed = ack_recovery_backup_notices_in(
+            &mut conn,
+            &[("doc.txt".to_string(), bak_preserved_s.clone())],
+        )
+        .unwrap();
+        assert_eq!(removed, 1);
+        assert!(
+            list_pending_recovery_backup_notices_in(&conn, Some("pair-r4"))
+                .unwrap()
+                .is_empty(),
+            "explicit UI ack must clear acknowledged notice"
+        );
+
+        // 4. `save_index_with_intents_in` transfers preserved backups atomically
+        //    before deleting `intent_backup`, including on orphan GC.
+        let bak_save = dir.path().join(".aeroftp_bak_save.aerotmp");
+        std::fs::write(&bak_save, b"save-orig").unwrap();
+        let bak_save_s = bak_save.to_string_lossy().into_owned();
+        let index = SyncIndex::new(dir.path().to_string_lossy().into_owned(), "/remote".into());
+        let pair_save = index_filename(&index.local_path, &index.remote_path);
+        let tok_save = begin_intents_checked_in(
+            &mut conn,
+            &pair_save,
+            &["report.txt".to_string()],
+            None,
+            &[],
+            Some(&bak_save_s),
+        )
+        .unwrap();
+        save_index_with_intents_in(&mut conn, &idx_path, &index, &tok_save).unwrap();
+        assert_eq!(
+            list_pending_recovery_backup_notices_in(&conn, Some(&pair_save)).unwrap(),
+            vec![("report.txt".to_string(), bak_save_s.clone())],
+            "save_index_with_intents_in must atomically preserve notice before deleting intent_backup"
+        );
+        let _ =
+            ack_recovery_backup_notices_in(&mut conn, &[("report.txt".to_string(), bak_save_s)]);
+
+        // 5. Temporarily inaccessible backup (PermissionDenied) must NOT be treated
+        //    as absent and must NOT cause notice deletion.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let locked_dir = dir.path().join("locked_subdir");
+            std::fs::create_dir_all(&locked_dir).unwrap();
+            let locked_bak = locked_dir.join(".aeroftp_bak_locked.aerotmp");
+            std::fs::write(&locked_bak, b"locked-orig").unwrap();
+            let locked_bak_s = locked_bak.to_string_lossy().into_owned();
+
+            struct RestorePerms(std::path::PathBuf);
+            impl Drop for RestorePerms {
+                fn drop(&mut self) {
+                    let _ =
+                        std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+                }
+            }
+            let _guard = RestorePerms(locked_dir.clone());
+            std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+            // Skip permission assertion only if running as root (CAP_DAC_OVERRIDE).
+            let probe = std::fs::metadata(&locked_bak);
+            if matches!(probe, Err(ref e) if e.kind() == std::io::ErrorKind::PermissionDenied) {
+                assert!(
+                    !backup_file_is_confirmed_absent(&locked_bak_s),
+                    "PermissionDenied must NEVER be treated as confirmed absent"
+                );
+                let tok_locked = begin_intents_checked_in(
+                    &mut conn,
+                    "pair-r4",
+                    &["locked.txt".to_string()],
+                    None,
+                    &[],
+                    Some(&locked_bak_s),
+                )
+                .unwrap();
+                retire_sync_intent_tokens_in(&mut conn, "pair-r4", &tok_locked).unwrap();
+                assert_eq!(
+                    list_pending_recovery_backup_notices_in(&conn, Some("pair-r4")).unwrap(),
+                    vec![("locked.txt".to_string(), locked_bak_s.clone())],
+                    "inaccessible backup must still transfer to durable notices and survive reads"
+                );
+            }
+        }
     }
 }

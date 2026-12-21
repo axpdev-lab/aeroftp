@@ -50,6 +50,9 @@ struct RemoteState {
     bulk: bool,
     non_authoritative: bool,
     bulks: Vec<Vec<String>>,
+    /// Optional local file mutation applied mid-`upload_bulk` to exercise the
+    /// `UNSETTLED` upload branch (`bulk.rs:349-355`).
+    mutate_during_bulk: Option<(std::path::PathBuf, Vec<u8>)>,
 }
 
 /// A remote in memory, shared so a test still reads it once an overlay owns
@@ -330,7 +333,7 @@ impl StorageProvider for MemRemote {
         state
             .bulks
             .push(items.iter().map(|i| i.remote_path.clone()).collect());
-        Ok(items
+        let res = items
             .iter()
             .map(|item| {
                 let bytes = std::fs::read(&item.local_path).unwrap();
@@ -339,7 +342,11 @@ impl StorageProvider for MemRemote {
                 state.files.insert(item.remote_path.clone(), (bytes, at));
                 crate::providers::bulk::BulkTransferOutcome::Completed
             })
-            .collect())
+            .collect();
+        if let Some((mutate_path, new_bytes)) = state.mutate_during_bulk.take() {
+            std::fs::write(&mutate_path, &new_bytes).unwrap();
+        }
+        Ok(res)
     }
 }
 
@@ -1518,7 +1525,7 @@ async fn update_incomplete_inventory_cannot_retire_review_notices() {
         duration_secs: 0,
         file_details: Vec::new(),
     };
-    let partial = CloudService::completion_payload(&config, &result, plan.inventory_complete);
+    let partial = CloudService::completion_payload(&config, &result, plan.inventory_complete, &[]);
     assert_eq!(partial["review_inventory_complete"], false);
     remote.state().non_authoritative = false;
     let complete = svc
@@ -1527,7 +1534,7 @@ async fn update_incomplete_inventory_cannot_retire_review_notices() {
         .unwrap();
     assert!(complete.inventory_complete);
     assert_eq!(
-        CloudService::completion_payload(&config, &result, true)["review_scope"],
+        CloudService::completion_payload(&config, &result, true, &[])["review_scope"],
         partial["review_scope"]
     );
 }
@@ -4031,6 +4038,7 @@ fn full_scan_carries_exact_verified_entries_and_withheld_or_non_authoritative_pe
         set_mtime(&late_path, SYNCED_AT);
 
         let report = svc.build_full_cycle_report(
+            &config,
             res,
             ProviderScanTraits::of(&remote),
             "pair-update".to_string(),
@@ -4076,12 +4084,13 @@ fn full_scan_carries_exact_verified_entries_and_withheld_or_non_authoritative_pe
         non_auth.put("/remote/ok.txt", b"ok", SYNCED_AT);
 
         let svc_na = CloudService::new();
-        svc_na.init(config_na).await;
+        svc_na.init(config_na.clone()).await;
         let res_na = svc_na
             .perform_full_sync_with_provider(&mut non_auth)
             .await
             .unwrap();
         let rep_na = svc_na.build_full_cycle_report(
+            &config_na,
             res_na,
             ProviderScanTraits::of(&non_auth),
             "pair-na".to_string(),
@@ -5434,6 +5443,7 @@ fn missing_or_mismatched_identical_proof_sets_pending_and_retry_flags() {
         svc.record_verified_identical_files(&[("doc.txt".to_string(), scanned_info.clone())]);
 
         let report_mismatch = svc.build_full_cycle_report(
+            &CloudConfig::default(),
             super::super::SyncOperationResult {
                 uploaded: 0,
                 downloaded: 0,
@@ -5466,6 +5476,7 @@ fn missing_or_mismatched_identical_proof_sets_pending_and_retry_flags() {
         svc.reset_cycle_verification_state();
         svc.record_verified_identical_files(&[("doc.txt".to_string(), scanned_info)]);
         let report_missing = svc.build_full_cycle_report(
+            &CloudConfig::default(),
             super::super::SyncOperationResult {
                 uploaded: 0,
                 downloaded: 0,
@@ -5521,6 +5532,7 @@ fn missing_or_mismatched_identical_proof_sets_pending_and_retry_flags() {
         assert!(svc_dir.lookup_local_proof("docs").is_none());
         svc_dir.record_verified_identical_comparison(&dir_comparison);
         let report_dir_missing = svc_dir.build_full_cycle_report(
+            &CloudConfig::default(),
             super::super::SyncOperationResult {
                 uploaded: 0,
                 downloaded: 0,
@@ -5851,6 +5863,7 @@ fn two_simultaneous_crash_recoveries_in_same_dir_map_each_file_exclusively_to_it
         );
 
         let report_rec = svc_rec.build_full_cycle_report(
+            &cfg2,
             res_rec,
             ProviderScanTraits::of(&remote2),
             "pair-two-crash".to_string(),
@@ -5985,6 +5998,7 @@ fn post_promotion_crash_recovery_preserves_backup_notice_across_prefer_remote_pr
             assert_eq!(res_rec.deleted, 0, "strategy={label}: zero remote deletes");
 
             let report = svc_rec.build_full_cycle_report(
+                &cfg,
                 res_rec,
                 ProviderScanTraits::of(&remote),
                 format!("pair-{label}"),
@@ -6092,6 +6106,320 @@ fn post_promotion_crash_recovery_preserves_backup_notice_across_prefer_remote_pr
                 svc.take_preserved_backups(),
                 vec![("same.txt".to_string(), bak_str)],
                 "Identical settle with recovery_fence_tokens must emit preserved backup notice"
+            );
+            crate::sync::remove_sync_index(&local_str, &cfg.remote_folder);
+        }
+    });
+}
+
+/// Round 4 regressions (R4-1, R4-2, R4-4):
+/// 1. Native `bulk_upload` in full scan reports preserved backups for a
+///    `PreferLocal` recovery joined with a sibling upload, surfaces them in
+///    `CloudService::completion_payload` (`Sync Now`), and keeps them durable
+///    in SQLite until explicit UI ack.
+/// 2. Native `bulk_upload` in an incremental pass captures and reports the
+///    exact preserved backup for a `PreferLocal` recovery.
+/// 3. An `UNSETTLED` bulk upload (`update_only`, local file modified mid-send)
+///    is NOT treated as a settled recovery and emits zero backup notices while
+///    leaving the recovery fence active.
+/// 4. `DeleteLocal` sets `wrote_local_files = true` while pure `Upload` leaves
+///    `wrote_local_files = false`.
+#[cfg(not(windows))]
+#[test]
+fn round4_bulk_recovery_full_incremental_unsettled_sync_now_and_delete_local_mutation() {
+    run_with_isolated_sync_index(|| async {
+        // --- Case 1: Full-scan bulk recovery + Sync Now completion_payload + durable notice until UI ack ---
+        {
+            let root = tempfile::tempdir().unwrap();
+            let mut cfg = pair(root.path());
+            cfg.sync_direction = CompareDirection::Bidirectional;
+            cfg.conflict_strategy = crate::cloud_config::ConflictStrategy::PreferLocal;
+            let local_str = cfg.local_folder.to_string_lossy().into_owned();
+
+            let fenced_p = root.path().join("fenced.txt");
+            let peer_p = root.path().join("peer.txt");
+            let bak_p = root.path().join(".aeroftp_bak_fenced_r4.aerotmp");
+            std::fs::write(&fenced_p, b"local-fenced-v2").unwrap();
+            std::fs::write(&peer_p, b"local-peer-v2").unwrap();
+            std::fs::write(&bak_p, b"local-fenced-v0").unwrap();
+            set_mtime(&fenced_p, SYNCED_AT + 50);
+            set_mtime(&peer_p, SYNCED_AT + 50);
+            let bak_s = bak_p.to_string_lossy().into_owned();
+
+            let tok = crate::sync::begin_sync_intents_with_backup(
+                &local_str,
+                &cfg.remote_folder,
+                &["fenced.txt".to_string()],
+                &[],
+                Some(&bak_s),
+            )
+            .unwrap();
+            assert_eq!(tok.len(), 1);
+
+            let mut remote = MemRemote::new();
+            remote.state().bulk = true;
+            remote.put("/remote/fenced.txt", b"remote-fenced-v1", SYNCED_AT + 20);
+
+            let svc = CloudService::new();
+            svc.init(cfg.clone()).await;
+            let res = svc
+                .perform_full_sync_with_provider(&mut remote)
+                .await
+                .unwrap();
+            assert!(res.errors.is_empty(), "errors: {:?}", res.errors);
+            assert!(
+                !remote.state().bulks.is_empty(),
+                "full scan must execute native bulk_upload for the two uploads"
+            );
+            let reported = svc.take_merged_preserved_backups(&cfg);
+            assert_eq!(
+                reported,
+                vec![("fenced.txt".to_string(), bak_s.clone())],
+                "bulk_upload PreferLocal recovery must emit preserved backup"
+            );
+            // Sync Now completion payload carries snake_case `preserved_backups`.
+            let payload = CloudService::completion_payload(&cfg, &res, true, &reported);
+            assert_eq!(
+                payload["preserved_backups"],
+                serde_json::json!([{
+                    "originalPath": "fenced.txt",
+                    "backupPath": bak_s.clone(),
+                }]),
+                "Sync Now completion payload must carry preserved_backups"
+            );
+            // Survives in SQLite until explicit UI ack (simulates crash before UI delivery).
+            assert_eq!(
+                crate::sync::list_pending_recovery_backup_notices(&local_str, &cfg.remote_folder)
+                    .unwrap(),
+                vec![("fenced.txt".to_string(), bak_s.clone())]
+            );
+            assert_eq!(
+                crate::sync::ack_recovery_backup_notices(&[("fenced.txt".to_string(), bak_s)])
+                    .unwrap(),
+                1
+            );
+            assert!(crate::sync::list_pending_recovery_backup_notices(
+                &local_str,
+                &cfg.remote_folder
+            )
+            .unwrap()
+            .is_empty());
+            crate::sync::remove_sync_index(&local_str, &cfg.remote_folder);
+        }
+
+        // --- Case 2: Incremental bulk recovery ---
+        {
+            let root = tempfile::tempdir().unwrap();
+            let mut cfg = pair(root.path());
+            cfg.sync_direction = CompareDirection::Bidirectional;
+            cfg.conflict_strategy = crate::cloud_config::ConflictStrategy::PreferLocal;
+            let local_str = cfg.local_folder.to_string_lossy().into_owned();
+
+            let fenced_p = root.path().join("fenced.txt");
+            let peer_p = root.path().join("peer.txt");
+            std::fs::write(&fenced_p, b"orig-fenced").unwrap();
+            std::fs::write(&peer_p, b"orig-peer").unwrap();
+            set_mtime(&fenced_p, SYNCED_AT);
+            set_mtime(&peer_p, SYNCED_AT);
+
+            let mut remote = MemRemote::new();
+            remote.put("/remote/fenced.txt", b"orig-fenced", SYNCED_AT);
+            remote.put("/remote/peer.txt", b"orig-peer", SYNCED_AT);
+
+            let svc0 = CloudService::new();
+            svc0.init(cfg.clone()).await;
+            assert!(svc0
+                .perform_full_sync_with_provider(&mut remote)
+                .await
+                .unwrap()
+                .errors
+                .is_empty());
+
+            // Local edits on both files -> prepare incremental work plan first,
+            // then attach an active recovery fence + preserved backup to the
+            // plan's index so `perform_incremental_sync_with_provider` exercises
+            // `capture_observed_recovery_backups` + native `bulk_upload` +
+            // `finalize_completed_action` end-to-end.
+            std::fs::write(&fenced_p, b"local-inc-v2").unwrap();
+            std::fs::write(&peer_p, b"local-peer-v2").unwrap();
+            set_mtime(&fenced_p, SYNCED_AT + 120);
+            set_mtime(&peer_p, SYNCED_AT + 120);
+            remote.put("/remote/fenced.txt", b"remote-inc-v2", SYNCED_AT + 90);
+            remote.state().bulk = true;
+
+            let prep = prepare_incremental(
+                &cfg,
+                &changes(root.path(), &["fenced.txt", "peer.txt"], &[]),
+                EXACT,
+            )
+            .unwrap();
+            let IncrementalPrep::Work { mut plan, .. } = prep else {
+                panic!("expected incremental work plan for two changed files");
+            };
+            let bak_p = root.path().join(".aeroftp_bak_inc_r4.aerotmp");
+            std::fs::write(&bak_p, b"orig-fenced").unwrap();
+            let bak_s = bak_p.to_string_lossy().into_owned();
+            let inc_tok = crate::sync::begin_sync_intents_with_backup(
+                &local_str,
+                &cfg.remote_folder,
+                &["fenced.txt".to_string()],
+                &[],
+                Some(&bak_s),
+            )
+            .unwrap();
+            plan.index.unverified_keys.insert("fenced.txt".to_string());
+            plan.index
+                .pending_recovery_keys
+                .insert("fenced.txt".to_string());
+            plan.index
+                .pending_recovery_tokens
+                .insert("fenced.txt".to_string(), inc_tok[0].clone());
+            let svc_inc = CloudService::new();
+            svc_inc.init(cfg.clone()).await;
+            let run = svc_inc
+                .perform_incremental_sync_with_provider(&mut remote, plan, None)
+                .await
+                .unwrap();
+            let IncrementalRun::Done(res, failed) = run else {
+                panic!("expected incremental Done");
+            };
+            assert!(res.errors.is_empty(), "errors: {:?}", res.errors);
+            assert!(failed.is_empty(), "failed: {:?}", failed);
+            assert!(
+                !remote.state().bulks.is_empty(),
+                "incremental pass must use native bulk_upload"
+            );
+            assert_eq!(
+                svc_inc.take_merged_preserved_backups(&cfg),
+                vec![("fenced.txt".to_string(), bak_s.clone())],
+                "incremental bulk_upload recovery must emit exact preserved backup"
+            );
+            let _ = crate::sync::ack_recovery_backup_notices(&[("fenced.txt".to_string(), bak_s)]);
+            crate::sync::remove_sync_index(&local_str, &cfg.remote_folder);
+        }
+
+        // --- Case 3: UNSETTLED bulk upload must NOT emit recovery backup notice ---
+        {
+            let root = tempfile::tempdir().unwrap();
+            let mut cfg = pair(root.path());
+            cfg.sync_direction = CompareDirection::LocalToRemote;
+            cfg.update_only = true;
+            cfg.conflict_strategy = crate::cloud_config::ConflictStrategy::PreferLocal;
+            let local_str = cfg.local_folder.to_string_lossy().into_owned();
+
+            let unsettled_p = root.path().join("unsettled.txt");
+            let peer_p = root.path().join("peer.txt");
+            let bak_p = root.path().join(".aeroftp_bak_unsettled_r4.aerotmp");
+            std::fs::write(&unsettled_p, b"initial-send-v1").unwrap();
+            std::fs::write(&peer_p, b"peer-send-v1").unwrap();
+            std::fs::write(&bak_p, b"previous-local-copy").unwrap();
+            set_mtime(&unsettled_p, SYNCED_AT + 50);
+            set_mtime(&peer_p, SYNCED_AT + 50);
+            let bak_s = bak_p.to_string_lossy().into_owned();
+
+            let tok = crate::sync::begin_sync_intents_with_backup(
+                &local_str,
+                &cfg.remote_folder,
+                &["unsettled.txt".to_string()],
+                &[],
+                Some(&bak_s),
+            )
+            .unwrap();
+
+            let mut remote = MemRemote::new();
+            remote.state().bulk = true;
+            remote.state().mutate_during_bulk =
+                Some((unsettled_p.clone(), b"mutated-while-uploading-v2".to_vec()));
+
+            let svc = CloudService::new();
+            svc.init(cfg.clone()).await;
+            let res = svc
+                .perform_full_sync_with_provider(&mut remote)
+                .await
+                .unwrap();
+            assert!(
+                !remote.state().bulks.is_empty(),
+                "must exercise bulk_upload path"
+            );
+            assert!(
+                !res.errors.is_empty(),
+                "unsettled upload must surface an error"
+            );
+            assert!(
+                svc.take_preserved_backups().is_empty(),
+                "UNSETTLED bulk upload must NOT emit recovery backup as completed"
+            );
+            assert!(
+                crate::sync::list_pending_recovery_backup_notices(&local_str, &cfg.remote_folder)
+                    .unwrap()
+                    .is_empty(),
+                "UNSETTLED bulk upload must NOT transfer recovery notice as completed"
+            );
+            assert_eq!(
+                crate::sync::lookup_sync_intent_backups(&local_str, &cfg.remote_folder, &tok)
+                    .unwrap(),
+                vec![bak_s],
+                "UNSETTLED bulk upload must keep its active intent_backup mapping intact"
+            );
+            crate::sync::remove_sync_index(&local_str, &cfg.remote_folder);
+        }
+
+        // --- Case 4: DeleteLocal sets wrote_local_files=true; pure Upload leaves false ---
+        {
+            let root = tempfile::tempdir().unwrap();
+            let mut cfg = pair(root.path());
+            cfg.sync_direction = CompareDirection::Bidirectional;
+            cfg.preserve_remote_deletes = false;
+            let local_str = cfg.local_folder.to_string_lossy().into_owned();
+
+            let keep_p = root.path().join("keep.txt");
+            let gone_p = root.path().join("gone.txt");
+            std::fs::write(&keep_p, b"keep-v1").unwrap();
+            std::fs::write(&gone_p, b"gone-v1").unwrap();
+            set_mtime(&keep_p, SYNCED_AT);
+            set_mtime(&gone_p, SYNCED_AT);
+
+            let mut remote = MemRemote::new();
+
+            let svc0 = CloudService::new();
+            svc0.init(cfg.clone()).await;
+            let res0 = svc0
+                .perform_full_sync_with_provider(&mut remote)
+                .await
+                .unwrap();
+            assert!(res0.errors.is_empty(), "errors: {:?}", res0.errors);
+            assert_eq!(res0.uploaded, 2);
+            assert!(!svc0.take_wrote_local_files());
+
+            // Delete gone.txt on remote -> DeleteLocal mutates local filesystem.
+            remote.state().files.remove("/remote/gone.txt");
+            let svc_del = CloudService::new();
+            svc_del.init(cfg.clone()).await;
+            let res_del = svc_del
+                .perform_full_sync_with_provider(&mut remote)
+                .await
+                .unwrap();
+            assert!(res_del.errors.is_empty(), "errors: {:?}", res_del.errors);
+            assert!(!gone_p.exists(), "DeleteLocal must remove gone.txt");
+            assert!(
+                svc_del.take_wrote_local_files(),
+                "DeleteLocal must mark wrote_local_files=true for shared-root sibling invalidation"
+            );
+
+            // Pure local upload must NOT mark wrote_local_files=true.
+            std::fs::write(&keep_p, b"keep-v2-upload-only").unwrap();
+            set_mtime(&keep_p, SYNCED_AT + 120);
+            let svc_up = CloudService::new();
+            svc_up.init(cfg.clone()).await;
+            let res_up = svc_up
+                .perform_full_sync_with_provider(&mut remote)
+                .await
+                .unwrap();
+            assert!(res_up.errors.is_empty(), "errors: {:?}", res_up.errors);
+            assert!(res_up.uploaded >= 1 && res_up.downloaded == 0 && res_up.deleted == 0);
+            assert!(
+                !svc_up.take_wrote_local_files(),
+                "pure Upload must leave wrote_local_files=false to avoid scan ping-pong"
             );
             crate::sync::remove_sync_index(&local_str, &cfg.remote_folder);
         }
