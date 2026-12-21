@@ -710,7 +710,7 @@
             "resumeConnectConfirm_one": "Připojit se k \"{name}\" a obnovit {count} přenos?",
             "resumeConnectConfirm_many": "Připojit se k \"{name}\" a obnovit přenosy ({count})?",
             "badgeServerCopy": "KOPIE NA SERVERU",
-            "serverCopyObjectsProgress": "{done}/{total} objektů"
+            "serverCopyObjectsProgress": "Objekty: {done}/{total}"
         },
         "settings": {
             "title": "Nastavení",
@@ -1983,7 +1983,8 @@
             "transfer_details": "({size} za {time})",
             "download_error_reason": "Stažení {filename} selhalo: {reason}",
             "upload_error_reason": "Nahrání {filename} selhalo: {reason}",
-            "servercopy_start": "[Kopie na serveru] Kopírování {source} do {dest} na serveru"
+            "servercopy_start": "[Vzdálená kopie] Kopírování {source} do {dest}",
+            "servercopy_progress": "[Vzdálená kopie] Kopírování {source} do {dest} (objekty: {done}/{total})"
         },
         "protocol": {
             "selectProtocol": "Vybrat protokol...",

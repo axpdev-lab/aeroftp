@@ -1,0 +1,135 @@
+// @vitest-environment jsdom
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
+
+import { act, createElement } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { useTransferEvents } from '../hooks/useTransferEvents';
+import { INBOX, REMOTE, fixture, remote } from './appTransfers.testkit';
+
+const listeners = vi.hoisted(() => new Map<string, (event: { payload: unknown }) => void>());
+vi.mock('@tauri-apps/api/event', () => ({
+    listen: (name: string, handler: (event: { payload: unknown }) => void) => {
+        listeners.set(name, handler);
+        return Promise.resolve(() => undefined);
+    },
+}));
+
+type Options = Parameters<typeof useTransferEvents>[0];
+type Fixture = ReturnType<typeof fixture>;
+
+let root: Root;
+let host: HTMLDivElement;
+
+/** App's paste and App's transfer-event hook over one Activity Log. */
+const mountEvents = async (f: Fixture) => {
+    const options = {
+        t: f.t,
+        activityLog: { updateEntry: f.humanLog.updateEntry },
+        humanLog: f.humanLog,
+        transferQueue: { ...f.transferQueue, items: [] },
+        notify: f.notify,
+        setActiveTransfer: () => undefined,
+        loadRemoteFiles: () => undefined,
+        loadLocalFiles: () => undefined,
+        currentLocalPath: '/home/me',
+        currentRemotePath: REMOTE,
+    } as unknown as Options;
+    const Probe = () => {
+        useTransferEvents(options);
+        return null;
+    };
+    await act(async () => root.render(createElement(Probe)));
+};
+
+/** The backend's `provider_server_copy`: the events it sends, then its answer. */
+const backendCopy = (f: Fixture, events: (id: string, from: string, to: string) => Record<string, unknown>[], answer: () => unknown) => {
+    const original = f.invoke.getMockImplementation()!;
+    f.invoke.mockImplementation((async (command: string, args?: Record<string, any>) => {
+        if (command !== 'provider_server_copy') return original(command, args);
+        const send = listeners.get('transfer_event')!;
+        for (const payload of events(args!.transferId, args!.from, args!.to)) send({ payload });
+        return answer();
+    }) as typeof original);
+};
+const lifecycle = (terminal: string, message: string) => (id: string, from: string, to: string) => {
+    const copy = { transfer_id: id, filename: 'a.txt', direction: 'server-copy', path: from };
+    return [
+        { ...copy, event_type: 'start', message: `${from} -> ${to}` },
+        { ...copy, event_type: terminal, message },
+    ];
+};
+/** Copy then paste one file; the Activity Log entries the paste wrote. */
+const paste = async (f: Fixture) => {
+    f.clipboardCopy([{ name: 'a.txt', path: `${REMOTE}/a.txt`, is_dir: false }], true, REMOTE);
+    const before = f.activityLogEntries.length;
+    await f.clipboardPaste(true, INBOX);
+    return f.activityLogEntries.slice(before);
+};
+
+beforeEach(() => {
+    (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
+    listeners.clear();
+    host = document.createElement('div');
+    document.body.append(host);
+    root = createRoot(host);
+});
+afterEach(async () => {
+    await act(async () => root.unmount());
+    host.remove();
+});
+
+// CodeRabbit on #1752: the copy's own events open and close its Activity Log
+// entry, and the paste wrote a second terminal line for the same copy
+// (a stopped copy left an error line and a success-status warning line).
+describe('one Activity Log entry for each server copy', () => {
+    it('closes the copy\'s own entry when it is stopped, and only toasts', async () => {
+        const f = fixture({ folders: { [REMOTE]: [remote('a.txt')] } });
+        await mountEvents(f);
+        const stopped = 'Copy of /remote/a.txt stopped after 2 of 5 objects';
+        backendCopy(f, lifecycle('cancelled', stopped), () => { throw new Error(stopped); });
+        expect(await paste(f)).toEqual([expect.objectContaining({ status: 'error', message: stopped })]);
+        expect(f.notify.warningToastOnly).toHaveBeenCalledWith('toast.copyStopped', expect.stringContaining('stopped after 2 of 5 objects'));
+        expect(f.notify.warning).not.toHaveBeenCalled();
+    });
+
+    it('closes the copy\'s own entry when it fails, and only toasts', async () => {
+        const f = fixture({ folders: { [REMOTE]: [remote('a.txt')] } });
+        await mountEvents(f);
+        const failed = 'Failed to copy: permission denied';
+        backendCopy(f, lifecycle('error', failed), () => { throw new Error(failed); });
+        expect(await paste(f)).toEqual([expect.objectContaining({ status: 'error', message: failed })]);
+        expect(f.notify.errorToastOnly).toHaveBeenCalledWith('toast.copyFailed', expect.stringContaining('permission denied'));
+        expect(f.notify.error).not.toHaveBeenCalled();
+    });
+
+    it('closes the copy\'s own entry when it completes, and only toasts the summary', async () => {
+        const f = fixture({ folders: { [REMOTE]: [remote('a.txt')] } });
+        await mountEvents(f);
+        backendCopy(f, lifecycle('complete', 'Copied server-side'), () => undefined);
+        expect(await paste(f)).toEqual([expect.objectContaining({ status: 'success', message: 'Copied server-side' })]);
+        expect(f.notify.infoToastOnly).toHaveBeenCalledWith('toast.copyCompleted', 'a.txt');
+        expect(f.notify.info).not.toHaveBeenCalled();
+    });
+
+    it('logs a copy refused before its start, which has no entry of its own', async () => {
+        const f = fixture({ folders: { [REMOTE]: [remote('a.txt')] } });
+        await mountEvents(f);
+        backendCopy(f, () => [], () => { throw new Error('Not connected to any provider'); });
+        expect(await paste(f)).toEqual([expect.objectContaining({ status: 'error', message: expect.stringContaining('Not connected to any provider') })]);
+        expect(f.notify.error).toHaveBeenCalledWith('toast.copyFailed', expect.stringContaining('Not connected to any provider'));
+    });
+
+    it('logs a failed copy inside an AeroVault, which sends no copy events', async () => {
+        const f = fixture({ folders: { [REMOTE]: [remote('a.txt')] }, vaultOverlay: true });
+        await mountEvents(f);
+        const original = f.invoke.getMockImplementation()!;
+        f.invoke.mockImplementation((async (command: string, args?: Record<string, any>) => {
+            if (command === 'aerovault_overlay_copy_entry') throw new Error('Vault entry is locked');
+            return original(command, args);
+        }) as typeof original);
+        expect(await paste(f)).toEqual([expect.objectContaining({ status: 'error', message: expect.stringContaining('Vault entry is locked') })]);
+        expect(f.notify.error).toHaveBeenCalledWith('toast.copyFailed', expect.stringContaining('Vault entry is locked'));
+    });
+});

@@ -710,7 +710,7 @@
             "resumeConnectConfirm_one": "Połącz z „{name}\" i wznów {count} transfer?",
             "resumeConnectConfirm_many": "Połącz z „{name}\" i wznów transfery ({count})?",
             "badgeServerCopy": "KOPIA NA SERWERZE",
-            "serverCopyObjectsProgress": "{done}/{total} obiektów"
+            "serverCopyObjectsProgress": "Obiekty: {done}/{total}"
         },
         "settings": {
             "title": "Ustawienia",
@@ -1983,7 +1983,8 @@
             "transfer_details": "({size} w {time})",
             "download_error_reason": "Nie udało się pobrać {filename}: {reason}",
             "upload_error_reason": "Nie udało się przesłać {filename}: {reason}",
-            "servercopy_start": "[Kopia na serwerze] Kopiowanie {source} do {dest} na serwerze"
+            "servercopy_start": "[Zdalna kopia] Kopiowanie {source} do {dest}",
+            "servercopy_progress": "[Zdalna kopia] Kopiowanie {source} do {dest} (obiekty: {done}/{total})"
         },
         "protocol": {
             "selectProtocol": "Wybierz protokół...",

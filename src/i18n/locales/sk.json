@@ -710,7 +710,7 @@
             "resumeConnectConfirm_one": "Pripojiť sa k \"{name}\" a obnoviť {count} prenos?",
             "resumeConnectConfirm_many": "Pripojiť sa k \"{name}\" a obnoviť prenosy ({count})?",
             "badgeServerCopy": "KÓPIA NA SERVERI",
-            "serverCopyObjectsProgress": "{done}/{total} objektov"
+            "serverCopyObjectsProgress": "Objekty: {done}/{total}"
         },
         "settings": {
             "title": "Nastavenia",
@@ -1983,7 +1983,8 @@
             "transfer_details": "({size} za {time})",
             "download_error_reason": "Stiahnutie {filename} zlyhalo: {reason}",
             "upload_error_reason": "Nahratie {filename} zlyhalo: {reason}",
-            "servercopy_start": "[Kópia na serveri] Kopírovanie {source} do {dest} na serveri"
+            "servercopy_start": "[Vzdialená kópia] Kopírovanie {source} do {dest}",
+            "servercopy_progress": "[Vzdialená kópia] Kopírovanie {source} do {dest} (objekty: {done}/{total})"
         },
         "protocol": {
             "selectProtocol": "Vybrať protokol...",

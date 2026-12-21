@@ -710,7 +710,7 @@
             "resumeConnectConfirm_one": "Conectar a \"{name}\" e retomar {count} transferencia?",
             "resumeConnectConfirm_many": "Conectar a \"{name}\" e retomar {count} transferencias?",
             "badgeServerCopy": "COPIA NO SERVIDOR",
-            "serverCopyObjectsProgress": "{done}/{total} obxectos"
+            "serverCopyObjectsProgress": "Obxectos: {done}/{total}"
         },
         "settings": {
             "title": "Axustes",
@@ -1983,7 +1983,8 @@
             "transfer_details": "({size} en {time})",
             "download_error_reason": "Erro ao descargar {filename}: {reason}",
             "upload_error_reason": "Erro ao subir {filename}: {reason}",
-            "servercopy_start": "[Copia no servidor] Copiando {source} a {dest} no servidor"
+            "servercopy_start": "[Copia remota] Copiando {source} a {dest}",
+            "servercopy_progress": "[Copia remota] Copiando {source} a {dest} (obxectos: {done}/{total})"
         },
         "protocol": {
             "selectProtocol": "Seleccionar protocolo...",

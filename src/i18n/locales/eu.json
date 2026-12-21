@@ -710,7 +710,7 @@
             "resumeConnectConfirm_one": "\"{name}\"-ra konektatu eta {count} transferentziari berrekin?",
             "resumeConnectConfirm_many": "\"{name}\"-ra konektatu eta {count} transferentziari berrekin?",
             "badgeServerCopy": "ZERBITZARI-KOPIA",
-            "serverCopyObjectsProgress": "{done}/{total} objektu"
+            "serverCopyObjectsProgress": "Objektuak: {done}/{total}"
         },
         "settings": {
             "title": "Ezarpenak",
@@ -1983,7 +1983,8 @@
             "transfer_details": "({size} {time} denboran)",
             "download_error_reason": "[Tokikoa] {filename} deskargatzeak huts egin du: {reason}",
             "upload_error_reason": "[Urrunekoa] {filename} igotzeak huts egin du: {reason}",
-            "servercopy_start": "[Zerbitzari-kopia] {source} {dest}(e)ra kopiatzen zerbitzarian"
+            "servercopy_start": "[Urruneko kopia] {source} {dest}(e)ra kopiatzen",
+            "servercopy_progress": "[Urruneko kopia] {source} {dest}(e)ra kopiatzen (objektuak: {done}/{total})"
         },
         "protocol": {
             "selectProtocol": "Aukeratu protokoloa...",

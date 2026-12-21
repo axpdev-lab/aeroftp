@@ -710,7 +710,7 @@
             "resumeConnectConfirm_one": "Poveži se s „{name}“ i nastavi {count} prijenos?",
             "resumeConnectConfirm_many": "Poveži se s „{name}“ i nastavi prijenose ({count})?",
             "badgeServerCopy": "KOPIJA NA POSLUŽITELJU",
-            "serverCopyObjectsProgress": "{done}/{total} objekata"
+            "serverCopyObjectsProgress": "Objekti: {done}/{total}"
         },
         "settings": {
             "title": "Postavke",
@@ -1983,7 +1983,8 @@
             "transfer_details": "({size} za {time})",
             "download_error_reason": "[Lokalno] Preuzimanje {filename} nije uspjelo: {reason}",
             "upload_error_reason": "[Udaljeno] Prijenos {filename} nije uspio: {reason}",
-            "servercopy_start": "[Kopija na poslužitelju] Kopiranje {source} u {dest} na poslužitelju"
+            "servercopy_start": "[Udaljena kopija] Kopiranje {source} u {dest}",
+            "servercopy_progress": "[Udaljena kopija] Kopiranje {source} u {dest} (objekti: {done}/{total})"
         },
         "protocol": {
             "selectProtocol": "Odaberi protokol...",

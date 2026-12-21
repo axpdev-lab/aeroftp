@@ -710,7 +710,7 @@
             "resumeConnectConfirm_one": "Csatlakozás a következőhöz: \"{name}\", és {count} átvitel folytatása?",
             "resumeConnectConfirm_many": "Csatlakozás a következőhöz: \"{name}\", és {count} átvitel folytatása?",
             "badgeServerCopy": "SZERVERMÁSOLÁS",
-            "serverCopyObjectsProgress": "{done}/{total} objektum"
+            "serverCopyObjectsProgress": "Objektumok: {done}/{total}"
         },
         "settings": {
             "title": "Beállítások",
@@ -1983,7 +1983,8 @@
             "transfer_details": "({size}, {time} alatt)",
             "download_error_reason": "{filename} letöltése sikertelen: {reason}",
             "upload_error_reason": "{filename} feltöltése sikertelen: {reason}",
-            "servercopy_start": "[Szerveroldali másolás] {source} másolása ide: {dest} a szerveren"
+            "servercopy_start": "[Távoli másolás] {source} másolása ide: {dest}",
+            "servercopy_progress": "[Távoli másolás] {source} másolása ide: {dest} (objektumok: {done}/{total})"
         },
         "protocol": {
             "selectProtocol": "Protokoll kiválasztása...",

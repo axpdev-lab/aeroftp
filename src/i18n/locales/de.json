@@ -710,7 +710,7 @@
             "resumeConnectConfirm_one": "Mit \"{name}\" verbinden und {count} Übertragung fortsetzen?",
             "resumeConnectConfirm_many": "Mit \"{name}\" verbinden und {count} Übertragungen fortsetzen?",
             "badgeServerCopy": "SERVER-KOPIE",
-            "serverCopyObjectsProgress": "{done}/{total} Objekte"
+            "serverCopyObjectsProgress": "Objekte: {done}/{total}"
         },
         "settings": {
             "title": "Einstellungen",
@@ -1983,7 +1983,8 @@
             "transfer_details": "({size} in {time})",
             "download_error_reason": "Download von {filename} fehlgeschlagen: {reason}",
             "upload_error_reason": "Upload von {filename} fehlgeschlagen: {reason}",
-            "servercopy_start": "[Server-Kopie] {source} wird auf dem Server nach {dest} kopiert"
+            "servercopy_start": "[Remote-Kopie] {source} wird nach {dest} kopiert",
+            "servercopy_progress": "[Remote-Kopie] {source} wird nach {dest} kopiert (Objekte: {done}/{total})"
         },
         "protocol": {
             "selectProtocol": "Protokoll auswählen...",

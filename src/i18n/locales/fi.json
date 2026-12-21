@@ -710,7 +710,7 @@
             "resumeConnectConfirm_one": "Yhdistä kohteeseen \"{name}\" ja jatka {count} siirtoa?",
             "resumeConnectConfirm_many": "Yhdistä kohteeseen \"{name}\" ja jatka {count} siirtoa?",
             "badgeServerCopy": "PALVELINKOPIO",
-            "serverCopyObjectsProgress": "{done}/{total} objektia"
+            "serverCopyObjectsProgress": "Objektit: {done}/{total}"
         },
         "settings": {
             "title": "Asetukset",
@@ -1983,7 +1983,8 @@
             "transfer_details": "({size} ajassa {time})",
             "download_error_reason": "Tiedoston {filename} lataus epäonnistui: {reason}",
             "upload_error_reason": "Tiedoston {filename} lähetys epäonnistui: {reason}",
-            "servercopy_start": "[Palvelinkopio] Kopioidaan {source} kohteeseen {dest} palvelimella"
+            "servercopy_start": "[Etäkopio] Kopioidaan {source} kohteeseen {dest}",
+            "servercopy_progress": "[Etäkopio] Kopioidaan {source} kohteeseen {dest} (objektit: {done}/{total})"
         },
         "protocol": {
             "selectProtocol": "Valitse protokolla...",

@@ -710,7 +710,7 @@
             "resumeConnectConfirm_one": "连接到“{name}”并恢复 {count} 个传输？",
             "resumeConnectConfirm_many": "连接到“{name}”并恢复 {count} 个传输？",
             "badgeServerCopy": "服务器复制",
-            "serverCopyObjectsProgress": "{done}/{total} 个对象"
+            "serverCopyObjectsProgress": "对象：{done}/{total}"
         },
         "settings": {
             "title": "设置",
@@ -1983,7 +1983,8 @@
             "transfer_details": "({size}，用时 {time})",
             "download_error_reason": "下载 {filename} 失败：{reason}",
             "upload_error_reason": "上传 {filename} 失败：{reason}",
-            "servercopy_start": "[服务器复制] 正在服务器上将 {source} 复制到 {dest}"
+            "servercopy_start": "[远程复制] 正在将 {source} 复制到 {dest}",
+            "servercopy_progress": "[远程复制] 正在将 {source} 复制到 {dest}（对象：{done}/{total}）"
         },
         "protocol": {
             "selectProtocol": "选择协议...",

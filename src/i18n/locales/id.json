@@ -710,7 +710,7 @@
             "resumeConnectConfirm_one": "Hubungkan ke \"{name}\" dan lanjutkan {count} transfer?",
             "resumeConnectConfirm_many": "Hubungkan ke \"{name}\" dan lanjutkan {count} transfer?",
             "badgeServerCopy": "SALINAN SERVER",
-            "serverCopyObjectsProgress": "{done}/{total} objek"
+            "serverCopyObjectsProgress": "Objek: {done}/{total}"
         },
         "settings": {
             "title": "Pengaturan",
@@ -1983,7 +1983,8 @@
             "transfer_details": "({size} dalam {time})",
             "download_error_reason": "Gagal mengunduh {filename}: {reason}",
             "upload_error_reason": "Gagal mengunggah {filename}: {reason}",
-            "servercopy_start": "[Salinan server] Menyalin {source} ke {dest} di server"
+            "servercopy_start": "[Salinan jarak jauh] Menyalin {source} ke {dest}",
+            "servercopy_progress": "[Salinan jarak jauh] Menyalin {source} ke {dest} (objek: {done}/{total})"
         },
         "protocol": {
             "selectProtocol": "Pilih protokol...",

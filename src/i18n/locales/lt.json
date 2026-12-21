@@ -710,7 +710,7 @@
             "resumeConnectConfirm_one": "Prisijungti prie „{name}“ ir tęsti {count} perdavimą?",
             "resumeConnectConfirm_many": "Prisijungti prie „{name}“ ir tęsti perdavimus ({count})?",
             "badgeServerCopy": "KOPIJA SERVERYJE",
-            "serverCopyObjectsProgress": "{done}/{total} objektų"
+            "serverCopyObjectsProgress": "Objektai: {done}/{total}"
         },
         "settings": {
             "title": "Nustatymai",
@@ -1983,7 +1983,8 @@
             "transfer_details": "({size} per {time})",
             "download_error_reason": "[Vietinis] Nepavyko atsisiųsti {filename}: {reason}",
             "upload_error_reason": "[Nuotolinis] Nepavyko įkelti {filename}: {reason}",
-            "servercopy_start": "[Kopija serveryje] Kopijuojama {source} į {dest} serveryje"
+            "servercopy_start": "[Nuotolinė kopija] Kopijuojama {source} į {dest}",
+            "servercopy_progress": "[Nuotolinė kopija] Kopijuojama {source} į {dest} (objektai: {done}/{total})"
         },
         "protocol": {
             "selectProtocol": "Pasirinkti protokolą...",

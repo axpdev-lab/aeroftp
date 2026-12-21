@@ -710,7 +710,7 @@
             "resumeConnectConfirm_one": "Cysylltu â \"{name}\" ac ailgychwyn {count} trosglwyddiad?",
             "resumeConnectConfirm_many": "Cysylltu â \"{name}\" ac ailgychwyn {count} o drosglwyddiadau?",
             "badgeServerCopy": "COPI GWEINYDD",
-            "serverCopyObjectsProgress": "{done}/{total} gwrthrych"
+            "serverCopyObjectsProgress": "Gwrthrychau: {done}/{total}"
         },
         "settings": {
             "title": "Gosodiadau",
@@ -1983,7 +1983,8 @@
             "transfer_details": "({size} mewn {time})",
             "download_error_reason": "[Lleol] Methodd lawrlwytho {filename}: {reason}",
             "upload_error_reason": "[Pell] Methodd uwchlwytho {filename}: {reason}",
-            "servercopy_start": "[Copi gweinydd] Yn copïo {source} i {dest} ar y gweinydd"
+            "servercopy_start": "[Copi pell] Yn copïo {source} i {dest}",
+            "servercopy_progress": "[Copi pell] Yn copïo {source} i {dest} (gwrthrychau: {done}/{total})"
         },
         "protocol": {
             "selectProtocol": "Dewis protocol...",

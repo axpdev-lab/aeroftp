@@ -710,7 +710,7 @@
             "resumeConnectConfirm_one": "Kết nối tới \"{name}\" và tiếp tục {count} lần truyền?",
             "resumeConnectConfirm_many": "Kết nối tới \"{name}\" và tiếp tục {count} lần truyền?",
             "badgeServerCopy": "SAO CHÉP MÁY CHỦ",
-            "serverCopyObjectsProgress": "{done}/{total} đối tượng"
+            "serverCopyObjectsProgress": "Đối tượng: {done}/{total}"
         },
         "settings": {
             "title": "Cài đặt",
@@ -1983,7 +1983,8 @@
             "transfer_details": "({size} trong {time})",
             "download_error_reason": "Tải xuống {filename} thất bại: {reason}",
             "upload_error_reason": "Tải lên {filename} thất bại: {reason}",
-            "servercopy_start": "[Sao chép trên máy chủ] Đang sao chép {source} sang {dest} trên máy chủ"
+            "servercopy_start": "[Sao chép từ xa] Đang sao chép {source} sang {dest}",
+            "servercopy_progress": "[Sao chép từ xa] Đang sao chép {source} sang {dest} (đối tượng: {done}/{total})"
         },
         "protocol": {
             "selectProtocol": "Chọn giao thức...",

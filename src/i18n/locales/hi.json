@@ -710,7 +710,7 @@
             "resumeConnectConfirm_one": "\"{name}\" से कनेक्ट करें और {count} स्थानांतरण फिर से शुरू करें?",
             "resumeConnectConfirm_many": "\"{name}\" से कनेक्ट करें और {count} स्थानांतरण फिर से शुरू करें?",
             "badgeServerCopy": "सर्वर कॉपी",
-            "serverCopyObjectsProgress": "{done}/{total} ऑब्जेक्ट"
+            "serverCopyObjectsProgress": "ऑब्जेक्ट: {done}/{total}"
         },
         "settings": {
             "title": "सेटिंग्स",
@@ -1983,7 +1983,8 @@
             "transfer_details": "({time} में {size})",
             "download_error_reason": "[Local] {filename} का डाउनलोड विफल रहा: {reason}",
             "upload_error_reason": "[Remote] {filename} का अपलोड विफल रहा: {reason}",
-            "servercopy_start": "[सर्वर कॉपी] सर्वर पर {source} को {dest} में कॉपी किया जा रहा है"
+            "servercopy_start": "[दूरस्थ कॉपी] {source} को {dest} में कॉपी किया जा रहा है",
+            "servercopy_progress": "[दूरस्थ कॉपी] {source} को {dest} में कॉपी किया जा रहा है (ऑब्जेक्ट: {done}/{total})"
         },
         "protocol": {
             "selectProtocol": "प्रोटोकॉल चुनें...",

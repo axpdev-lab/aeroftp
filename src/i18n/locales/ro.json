@@ -710,7 +710,7 @@
             "resumeConnectConfirm_one": "Conectează-te la \"{name}\" și reia {count} transfer?",
             "resumeConnectConfirm_many": "Conectează-te la \"{name}\" și reia transferurile ({count})?",
             "badgeServerCopy": "COPIERE PE SERVER",
-            "serverCopyObjectsProgress": "{done}/{total} obiecte"
+            "serverCopyObjectsProgress": "Obiecte: {done}/{total}"
         },
         "settings": {
             "title": "Setări",
@@ -1983,7 +1983,8 @@
             "transfer_details": "({size} în {time})",
             "download_error_reason": "Descărcarea {filename} a eșuat: {reason}",
             "upload_error_reason": "Încărcarea {filename} a eșuat: {reason}",
-            "servercopy_start": "[Copiere pe server] Se copiază {source} în {dest} pe server"
+            "servercopy_start": "[Copiere la distanță] Se copiază {source} în {dest}",
+            "servercopy_progress": "[Copiere la distanță] Se copiază {source} în {dest} (obiecte: {done}/{total})"
         },
         "protocol": {
             "selectProtocol": "Selectare protocol...",

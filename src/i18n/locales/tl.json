@@ -710,7 +710,7 @@
             "resumeConnectConfirm_one": "Kumonekta sa \"{name}\" at ipagpatuloy ang {count} paglilipat?",
             "resumeConnectConfirm_many": "Kumonekta sa \"{name}\" at ipagpatuloy ang {count} paglilipat?",
             "badgeServerCopy": "KOPYA SA SERVER",
-            "serverCopyObjectsProgress": "{done}/{total} object"
+            "serverCopyObjectsProgress": "Mga object: {done}/{total}"
         },
         "settings": {
             "title": "Mga Setting",
@@ -1983,7 +1983,8 @@
             "transfer_details": "({size} sa loob ng {time})",
             "download_error_reason": "Hindi na-download ang {filename}: {reason}",
             "upload_error_reason": "Hindi na-upload ang {filename}: {reason}",
-            "servercopy_start": "[Kopya sa server] Kinokopya ang {source} papunta sa {dest} sa server"
+            "servercopy_start": "[Remote na kopya] Kinokopya ang {source} papunta sa {dest}",
+            "servercopy_progress": "[Remote na kopya] Kinokopya ang {source} papunta sa {dest} (mga object: {done}/{total})"
         },
         "protocol": {
             "selectProtocol": "Pumili ng protocol...",

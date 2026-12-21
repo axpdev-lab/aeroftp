@@ -710,7 +710,7 @@
             "resumeConnectConfirm_one": "Verbinden met \"{name}\" en {count} overdracht hervatten?",
             "resumeConnectConfirm_many": "Verbinden met \"{name}\" en {count} overdrachten hervatten?",
             "badgeServerCopy": "SERVERKOPIE",
-            "serverCopyObjectsProgress": "{done}/{total} objecten"
+            "serverCopyObjectsProgress": "Objecten: {done}/{total}"
         },
         "settings": {
             "title": "Instellingen",
@@ -1983,7 +1983,8 @@
             "transfer_details": "({size} in {time})",
             "download_error_reason": "Downloaden van {filename} mislukt: {reason}",
             "upload_error_reason": "Uploaden van {filename} mislukt: {reason}",
-            "servercopy_start": "[Serverkopie] {source} wordt op de server gekopieerd naar {dest}"
+            "servercopy_start": "[Externe kopie] {source} wordt gekopieerd naar {dest}",
+            "servercopy_progress": "[Externe kopie] {source} wordt gekopieerd naar {dest} (objecten: {done}/{total})"
         },
         "protocol": {
             "selectProtocol": "Selecteer protocol...",

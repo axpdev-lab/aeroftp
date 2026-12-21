@@ -710,7 +710,7 @@
             "resumeConnectConfirm_one": "\"{name}\"-এ সংযোগ করে {count}টি স্থানান্তর পুনরায় শুরু করবেন?",
             "resumeConnectConfirm_many": "\"{name}\"-এ সংযোগ করে {count}টি স্থানান্তর পুনরায় শুরু করবেন?",
             "badgeServerCopy": "সার্ভার কপি",
-            "serverCopyObjectsProgress": "{done}/{total} অবজেক্ট"
+            "serverCopyObjectsProgress": "অবজেক্ট: {done}/{total}"
         },
         "settings": {
             "title": "সেটিংস",
@@ -1983,7 +1983,8 @@
             "transfer_details": "({time}-এ {size})",
             "download_error_reason": "[Local] {filename}-এর ডাউনলোড ব্যর্থ: {reason}",
             "upload_error_reason": "[Remote] {filename}-এর আপলোড ব্যর্থ: {reason}",
-            "servercopy_start": "[সার্ভার কপি] সার্ভারে {source} থেকে {dest} এ কপি করা হচ্ছে"
+            "servercopy_start": "[দূরবর্তী কপি] {source} থেকে {dest} এ কপি করা হচ্ছে",
+            "servercopy_progress": "[দূরবর্তী কপি] {source} থেকে {dest} এ কপি করা হচ্ছে (অবজেক্ট: {done}/{total})"
         },
         "protocol": {
             "selectProtocol": "প্রোটোকল নির্বাচন করুন...",

@@ -710,7 +710,7 @@
             "resumeConnectConfirm_one": "「{name}」に接続して {count} 件の転送を再開しますか？",
             "resumeConnectConfirm_many": "「{name}」に接続して {count} 件の転送を再開しますか？",
             "badgeServerCopy": "サーバーコピー",
-            "serverCopyObjectsProgress": "{done}/{total} オブジェクト"
+            "serverCopyObjectsProgress": "オブジェクト：{done}/{total}"
         },
         "settings": {
             "title": "設定",
@@ -1983,7 +1983,8 @@
             "transfer_details": "({time}で{size})",
             "download_error_reason": "{filename} のダウンロードに失敗しました: {reason}",
             "upload_error_reason": "{filename} のアップロードに失敗しました: {reason}",
-            "servercopy_start": "[サーバーコピー] サーバー上で {source} を {dest} にコピー中"
+            "servercopy_start": "[リモートコピー] {source} を {dest} にコピー中",
+            "servercopy_progress": "[リモートコピー] {source} を {dest} にコピー中（オブジェクト：{done}/{total}）"
         },
         "protocol": {
             "selectProtocol": "プロトコルを選択...",

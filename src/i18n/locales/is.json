@@ -710,7 +710,7 @@
             "resumeConnectConfirm_one": "Tengjast \"{name}\" og halda áfram {count} flutningi?",
             "resumeConnectConfirm_many": "Tengjast \"{name}\" og halda áfram flutningum ({count})?",
             "badgeServerCopy": "AFRITUN Á NETÞJÓNI",
-            "serverCopyObjectsProgress": "{done}/{total} hlutir"
+            "serverCopyObjectsProgress": "Hlutir: {done}/{total}"
         },
         "settings": {
             "title": "Stillingar",
@@ -1983,7 +1983,8 @@
             "transfer_details": "({size} á {time})",
             "download_error_reason": "[Staðbundinn] Niðurhal {filename} mistókst: {reason}",
             "upload_error_reason": "[Fjartengdur] Upphleðsla {filename} mistókst: {reason}",
-            "servercopy_start": "[Afritun á netþjóni] Afrita {source} í {dest} á netþjóninum"
+            "servercopy_start": "[Fjartengd afritun] Afrita {source} í {dest}",
+            "servercopy_progress": "[Fjartengd afritun] Afrita {source} í {dest} (hlutir: {done}/{total})"
         },
         "protocol": {
             "selectProtocol": "Veldu samskiptareglu...",

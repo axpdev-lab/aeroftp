@@ -710,7 +710,7 @@
             "resumeConnectConfirm_one": "Միանա՞լ «{name}»-ին և վերսկսել {count} փոխանցում։",
             "resumeConnectConfirm_many": "Միանա՞լ «{name}»-ին և վերսկսել {count} փոխանցում։",
             "badgeServerCopy": "ՍԵՐՎԵՐԻ ՊԱՏՃԵՆ",
-            "serverCopyObjectsProgress": "{done}/{total} օբյեկտ"
+            "serverCopyObjectsProgress": "Օբյեկտներ: {done}/{total}"
         },
         "settings": {
             "title": "Կարգավորումներ",
@@ -1983,7 +1983,8 @@
             "transfer_details": "({size}՝ {time}-ում)",
             "download_error_reason": "[Տեղական] Չկարողացա ներբեռնել {filename}: {reason}",
             "upload_error_reason": "[Հեռավոր] Չկարողացա վերբեռնել {filename}: {reason}",
-            "servercopy_start": "[Սերվերի պատճեն] {source}-ը պատճենվում է {dest}-ում սերվերի վրա"
+            "servercopy_start": "[Հեռավոր պատճեն] {source}-ը պատճենվում է {dest}-ում",
+            "servercopy_progress": "[Հեռավոր պատճեն] {source}-ը պատճենվում է {dest}-ում (օբյեկտներ: {done}/{total})"
         },
         "protocol": {
             "selectProtocol": "Ընտրեք արձանագրություն...",

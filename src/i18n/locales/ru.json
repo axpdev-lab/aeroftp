@@ -710,7 +710,7 @@
             "resumeConnectConfirm_one": "Подключиться к \"{name}\" и возобновить {count} передачу?",
             "resumeConnectConfirm_many": "Подключиться к \"{name}\" и возобновить передачи ({count})?",
             "badgeServerCopy": "КОПИЯ НА СЕРВЕРЕ",
-            "serverCopyObjectsProgress": "{done}/{total} объектов"
+            "serverCopyObjectsProgress": "Объекты: {done}/{total}"
         },
         "settings": {
             "title": "Настройки",
@@ -1983,7 +1983,8 @@
             "transfer_details": "({size} за {time})",
             "download_error_reason": "Не удалось скачать {filename}: {reason}",
             "upload_error_reason": "Не удалось загрузить {filename}: {reason}",
-            "servercopy_start": "[Копирование на сервере] Копирование {source} в {dest} на сервере"
+            "servercopy_start": "[Удалённое копирование] Копирование {source} в {dest}",
+            "servercopy_progress": "[Удалённое копирование] Копирование {source} в {dest} (объекты: {done}/{total})"
         },
         "protocol": {
             "selectProtocol": "Выберите протокол...",

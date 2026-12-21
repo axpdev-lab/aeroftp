@@ -710,7 +710,7 @@
             "resumeConnectConfirm_one": "Свържи се с \"{name}\" и възобнови {count} прехвърляне?",
             "resumeConnectConfirm_many": "Свържи се с \"{name}\" и възобнови {count} прехвърляния?",
             "badgeServerCopy": "КОПИЕ НА СЪРВЪРА",
-            "serverCopyObjectsProgress": "{done}/{total} обекта"
+            "serverCopyObjectsProgress": "Обекти: {done}/{total}"
         },
         "settings": {
             "title": "Настройки",
@@ -1983,7 +1983,8 @@
             "transfer_details": "({size} за {time})",
             "download_error_reason": "[Локално] Изтеглянето на {filename} неуспешно: {reason}",
             "upload_error_reason": "[Отдалечено] Качването на {filename} неуспешно: {reason}",
-            "servercopy_start": "[Копиране на сървъра] Копиране на {source} в {dest} на сървъра"
+            "servercopy_start": "[Отдалечено копиране] Копиране на {source} в {dest}",
+            "servercopy_progress": "[Отдалечено копиране] Копиране на {source} в {dest} (обекти: {done}/{total})"
         },
         "protocol": {
             "selectProtocol": "Избери протокол...",

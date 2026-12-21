@@ -710,7 +710,7 @@
             "resumeConnectConfirm_one": "เชื่อมต่อกับ \"{name}\" และดำเนินการต่อการถ่ายโอน {count} รายการหรือไม่?",
             "resumeConnectConfirm_many": "เชื่อมต่อกับ \"{name}\" และดำเนินการต่อการถ่ายโอน {count} รายการหรือไม่?",
             "badgeServerCopy": "คัดลอกบนเซิร์ฟเวอร์",
-            "serverCopyObjectsProgress": "{done}/{total} ออบเจกต์"
+            "serverCopyObjectsProgress": "ออบเจ็กต์: {done}/{total}"
         },
         "settings": {
             "title": "การตั้งค่า",
@@ -1983,7 +1983,8 @@
             "transfer_details": "({size} ใน {time})",
             "download_error_reason": "ดาวน์โหลด {filename} ล้มเหลว: {reason}",
             "upload_error_reason": "อัปโหลด {filename} ล้มเหลว: {reason}",
-            "servercopy_start": "[คัดลอกบนเซิร์ฟเวอร์] กำลังคัดลอก {source} ไปยัง {dest} บนเซิร์ฟเวอร์"
+            "servercopy_start": "[คัดลอกระยะไกล] กำลังคัดลอก {source} ไปยัง {dest}",
+            "servercopy_progress": "[คัดลอกระยะไกล] กำลังคัดลอก {source} ไปยัง {dest} (ออบเจ็กต์: {done}/{total})"
         },
         "protocol": {
             "selectProtocol": "เลือกโปรโตคอล...",

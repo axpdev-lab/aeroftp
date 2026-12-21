@@ -710,7 +710,7 @@
             "resumeConnectConfirm_one": "\"{name}\" adresine bağlan ve {count} aktarımı sürdür?",
             "resumeConnectConfirm_many": "\"{name}\" adresine bağlan ve {count} aktarımı sürdür?",
             "badgeServerCopy": "SUNUCU KOPYASI",
-            "serverCopyObjectsProgress": "{done}/{total} nesne"
+            "serverCopyObjectsProgress": "Nesneler: {done}/{total}"
         },
         "settings": {
             "title": "Ayarlar",
@@ -1983,7 +1983,8 @@
             "transfer_details": "({time} içinde {size})",
             "download_error_reason": "{filename} indirilemedi: {reason}",
             "upload_error_reason": "{filename} yüklenemedi: {reason}",
-            "servercopy_start": "[Sunucu kopyası] {source}, sunucuda {dest} konumuna kopyalanıyor"
+            "servercopy_start": "[Uzak kopya] {source}, {dest} konumuna kopyalanıyor",
+            "servercopy_progress": "[Uzak kopya] {source}, {dest} konumuna kopyalanıyor (nesneler: {done}/{total})"
         },
         "protocol": {
             "selectProtocol": "Protokol seç...",

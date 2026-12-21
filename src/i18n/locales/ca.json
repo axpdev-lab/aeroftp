@@ -710,7 +710,7 @@
             "resumeConnectConfirm_one": "Connecta't a \"{name}\" i reprèn {count} transferència?",
             "resumeConnectConfirm_many": "Connecta't a \"{name}\" i reprèn {count} transferències?",
             "badgeServerCopy": "CÒPIA AL SERVIDOR",
-            "serverCopyObjectsProgress": "{done}/{total} objectes"
+            "serverCopyObjectsProgress": "Objectes: {done}/{total}"
         },
         "settings": {
             "title": "Configuració",
@@ -1983,7 +1983,8 @@
             "transfer_details": "({size} en {time})",
             "download_error_reason": "La baixada de {filename} ha fallat: {reason}",
             "upload_error_reason": "La pujada de {filename} ha fallat: {reason}",
-            "servercopy_start": "[Còpia al servidor] Copiant {source} a {dest} al servidor"
+            "servercopy_start": "[Còpia remota] Copiant {source} a {dest}",
+            "servercopy_progress": "[Còpia remota] Copiant {source} a {dest} (objectes: {done}/{total})"
         },
         "protocol": {
             "selectProtocol": "Seleccioni protocol...",

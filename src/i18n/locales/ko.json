@@ -710,7 +710,7 @@
             "resumeConnectConfirm_one": "\"{name}\"에 연결하고 {count}개 전송을 다시 시작하시겠습니까?",
             "resumeConnectConfirm_many": "\"{name}\"에 연결하고 {count}개 전송을 다시 시작하시겠습니까?",
             "badgeServerCopy": "서버 복사",
-            "serverCopyObjectsProgress": "{done}/{total}개 객체"
+            "serverCopyObjectsProgress": "개체: {done}/{total}"
         },
         "settings": {
             "title": "설정",
@@ -1983,7 +1983,8 @@
             "transfer_details": "({time} 동안 {size})",
             "download_error_reason": "{filename} 다운로드 실패: {reason}",
             "upload_error_reason": "{filename} 업로드 실패: {reason}",
-            "servercopy_start": "[서버 복사] 서버에서 {source}을(를) {dest}(으)로 복사하는 중"
+            "servercopy_start": "[원격 복사] {source}을(를) {dest}(으)로 복사하는 중",
+            "servercopy_progress": "[원격 복사] {source}을(를) {dest}(으)로 복사하는 중 (개체: {done}/{total})"
         },
         "protocol": {
             "selectProtocol": "프로토콜 선택...",

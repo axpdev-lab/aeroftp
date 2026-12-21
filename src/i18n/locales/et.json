@@ -710,7 +710,7 @@
             "resumeConnectConfirm_one": "Ühenda teenusega \"{name}\" ja jätka {count} ülekannet?",
             "resumeConnectConfirm_many": "Ühenda teenusega \"{name}\" ja jätka {count} ülekannet?",
             "badgeServerCopy": "SERVERIKOOPIA",
-            "serverCopyObjectsProgress": "{done}/{total} objekti"
+            "serverCopyObjectsProgress": "Objektid: {done}/{total}"
         },
         "settings": {
             "title": "Seaded",
@@ -1983,7 +1983,8 @@
             "transfer_details": "({size} ajaga {time})",
             "download_error_reason": "Faili {filename} allalaadimine ebaõnnestus: {reason}",
             "upload_error_reason": "Faili {filename} üleslaadimine ebaõnnestus: {reason}",
-            "servercopy_start": "[Serverikoopia] Kopeeritakse {source} asukohta {dest} serveris"
+            "servercopy_start": "[Kaugkoopia] Kopeeritakse {source} asukohta {dest}",
+            "servercopy_progress": "[Kaugkoopia] Kopeeritakse {source} asukohta {dest} (objektid: {done}/{total})"
         },
         "protocol": {
             "selectProtocol": "Vali protokoll...",

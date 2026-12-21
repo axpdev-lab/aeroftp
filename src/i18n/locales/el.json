@@ -710,7 +710,7 @@
             "resumeConnectConfirm_one": "Σύνδεση στο \"{name}\" και συνέχιση {count} μεταφοράς;",
             "resumeConnectConfirm_many": "Σύνδεση στο \"{name}\" και συνέχιση {count} μεταφορών;",
             "badgeServerCopy": "ΑΝΤΙΓΡΑΦΗ ΔΙΑΚΟΜΙΣΤΗ",
-            "serverCopyObjectsProgress": "{done}/{total} αντικείμενα"
+            "serverCopyObjectsProgress": "Αντικείμενα: {done}/{total}"
         },
         "settings": {
             "title": "Ρυθμίσεις",
@@ -1983,7 +1983,8 @@
             "transfer_details": "({size} σε {time})",
             "download_error_reason": "Η λήψη του {filename} απέτυχε: {reason}",
             "upload_error_reason": "Η μεταφόρτωση του {filename} απέτυχε: {reason}",
-            "servercopy_start": "[Αντιγραφή διακομιστή] Αντιγραφή του {source} στο {dest} στον διακομιστή"
+            "servercopy_start": "[Απομακρυσμένη αντιγραφή] Αντιγραφή του {source} στο {dest}",
+            "servercopy_progress": "[Απομακρυσμένη αντιγραφή] Αντιγραφή του {source} στο {dest} (αντικείμενα: {done}/{total})"
         },
         "protocol": {
             "selectProtocol": "Επιλογή πρωτοκόλλου...",

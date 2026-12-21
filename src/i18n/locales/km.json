@@ -710,7 +710,7 @@
             "resumeConnectConfirm_one": "ភ្ជាប់ទៅ \"{name}\" និងបន្តការផ្ទេរ {count}?",
             "resumeConnectConfirm_many": "ភ្ជាប់ទៅ \"{name}\" និងបន្តការផ្ទេរ {count}?",
             "badgeServerCopy": "ចម្លងលើម៉ាស៊ីនមេ",
-            "serverCopyObjectsProgress": "{done}/{total} វត្ថុ"
+            "serverCopyObjectsProgress": "វត្ថុ: {done}/{total}"
         },
         "settings": {
             "title": "ការកំណត់",
@@ -1983,7 +1983,8 @@
             "transfer_details": "({size} ក្នុងរយៈពេល {time})",
             "download_error_reason": "[Local] ការទាញយក {filename} បានបរាជ័យ: {reason}",
             "upload_error_reason": "[Remote] ការផ្ទុកឡើង {filename} បានបរាជ័យ: {reason}",
-            "servercopy_start": "[ចម្លងលើម៉ាស៊ីនមេ] កំពុងចម្លង {source} ទៅ {dest} នៅលើម៉ាស៊ីនមេ"
+            "servercopy_start": "[ចម្លងពីចម្ងាយ] កំពុងចម្លង {source} ទៅ {dest}",
+            "servercopy_progress": "[ចម្លងពីចម្ងាយ] កំពុងចម្លង {source} ទៅ {dest} (វត្ថុ: {done}/{total})"
         },
         "protocol": {
             "selectProtocol": "ជ្រើសរើសពិធីការ...",

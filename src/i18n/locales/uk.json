@@ -710,7 +710,7 @@
             "resumeConnectConfirm_one": "Підключитися до \"{name}\" і відновити {count} передачу?",
             "resumeConnectConfirm_many": "Підключитися до \"{name}\" і відновити передачі ({count})?",
             "badgeServerCopy": "КОПІЯ НА СЕРВЕРІ",
-            "serverCopyObjectsProgress": "{done}/{total} об'єктів"
+            "serverCopyObjectsProgress": "Об'єкти: {done}/{total}"
         },
         "settings": {
             "title": "Налаштування",
@@ -1983,7 +1983,8 @@
             "transfer_details": "({size} за {time})",
             "download_error_reason": "[Локально] Не вдалося завантажити {filename}: {reason}",
             "upload_error_reason": "[Віддалено] Не вдалося завантажити {filename}: {reason}",
-            "servercopy_start": "[Копіювання на сервері] Копіювання {source} до {dest} на сервері"
+            "servercopy_start": "[Віддалене копіювання] Копіювання {source} до {dest}",
+            "servercopy_progress": "[Віддалене копіювання] Копіювання {source} до {dest} (об'єкти: {done}/{total})"
         },
         "protocol": {
             "selectProtocol": "Виберіть протокол...",

@@ -710,7 +710,7 @@
             "resumeConnectConfirm_one": "Повежи се на „{name}“ и настави {count} пренос?",
             "resumeConnectConfirm_many": "Повежи се на „{name}“ и настави преносе ({count})?",
             "badgeServerCopy": "КОПИЈА НА СЕРВЕРУ",
-            "serverCopyObjectsProgress": "{done}/{total} објеката"
+            "serverCopyObjectsProgress": "Објекти: {done}/{total}"
         },
         "settings": {
             "title": "Подешавања",
@@ -1983,7 +1983,8 @@
             "transfer_details": "({size} за {time})",
             "download_error_reason": "[Локално] Неуспешно преузимање {filename}: {reason}",
             "upload_error_reason": "[Удаљено] Неуспешно отпремање {filename}: {reason}",
-            "servercopy_start": "[Копија на серверу] Копирање {source} у {dest} на серверу"
+            "servercopy_start": "[Удаљена копија] Копирање {source} у {dest}",
+            "servercopy_progress": "[Удаљена копија] Копирање {source} у {dest} (објекти: {done}/{total})"
         },
         "protocol": {
             "selectProtocol": "Изабери протокол...",

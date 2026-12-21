@@ -710,7 +710,7 @@
             "resumeConnectConfirm_one": "Koble til \"{name}\" og gjenoppta {count} overføring?",
             "resumeConnectConfirm_many": "Koble til \"{name}\" og gjenoppta {count} overføringer?",
             "badgeServerCopy": "SERVERKOPI",
-            "serverCopyObjectsProgress": "{done}/{total} objekter"
+            "serverCopyObjectsProgress": "Objekter: {done}/{total}"
         },
         "settings": {
             "title": "Innstillinger",
@@ -1983,7 +1983,8 @@
             "transfer_details": "({size} på {time})",
             "download_error_reason": "Nedlasting av {filename} mislyktes: {reason}",
             "upload_error_reason": "Opplasting av {filename} mislyktes: {reason}",
-            "servercopy_start": "[Serverkopi] Kopierer {source} til {dest} på serveren"
+            "servercopy_start": "[Ekstern kopi] Kopierer {source} til {dest}",
+            "servercopy_progress": "[Ekstern kopi] Kopierer {source} til {dest} (objekter: {done}/{total})"
         },
         "protocol": {
             "selectProtocol": "Velg protokoll...",

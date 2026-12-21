@@ -710,7 +710,7 @@
             "resumeConnectConfirm_one": "Unganisha na \"{name}\" na uendelee na uhamishaji {count}?",
             "resumeConnectConfirm_many": "Unganisha na \"{name}\" na uendelee na uhamishaji {count}?",
             "badgeServerCopy": "NAKALA YA SEVA",
-            "serverCopyObjectsProgress": "vitu {done}/{total}"
+            "serverCopyObjectsProgress": "Vipengee: {done}/{total}"
         },
         "settings": {
             "title": "Mipangilio",
@@ -1983,7 +1983,8 @@
             "transfer_details": "({size} kwa {time})",
             "download_error_reason": "[Ndani] Imeshindikana kupakua {filename}: {reason}",
             "upload_error_reason": "[Mbali] Imeshindikana kupakia {filename}: {reason}",
-            "servercopy_start": "[Nakala ya seva] Inanakili {source} hadi {dest} kwenye seva"
+            "servercopy_start": "[Nakala ya mbali] Inanakili {source} hadi {dest}",
+            "servercopy_progress": "[Nakala ya mbali] Inanakili {source} hadi {dest} (vipengee: {done}/{total})"
         },
         "protocol": {
             "selectProtocol": "Chagua itifaki...",
