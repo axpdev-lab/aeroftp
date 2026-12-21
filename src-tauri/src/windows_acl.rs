@@ -109,7 +109,18 @@ pub fn restrict_to_owner(_path: &Path) {}
 /// the one the payload is written to.
 #[cfg(windows)]
 pub fn restrict_to_owner_checked(file: &std::fs::File, path: &Path) -> std::io::Result<()> {
-    win::restrict_owner_only_by_handle(file, path)
+    win::restrict_owner_only_by_handle(file, path, false)
+}
+
+/// [`restrict_to_owner_checked`] for a new, still empty folder at `path`:
+/// opened here, its DACL set and verified on that handle, and inherited by
+/// what is made in it, so another account that the parent grants
+/// inheritable access gets none in it. A folder whose access cannot be
+/// restricted this way is an error.
+#[cfg(windows)]
+pub fn restrict_new_folder_to_owner(path: &Path) -> std::io::Result<()> {
+    let folder = win::open_path_metadata(path, true)?;
+    win::restrict_owner_only_by_handle(&folder, path, true)
 }
 
 /// No-op on non-Windows platforms (Unix enforces `0600` on the open handle).
@@ -460,15 +471,22 @@ mod win {
 
     /// Open `path` for metadata/ACL rights only, share-all: those rights do
     /// not conflict with a live `FILE_SHARE_DELETE`-only staging handle.
-    fn open_path_metadata(path: &Path) -> std::io::Result<std::fs::File> {
+    /// `path` opened for its access list and attributes; a folder (`folder`)
+    /// needs FILE_FLAG_BACKUP_SEMANTICS to be opened at all.
+    pub(super) fn open_path_metadata(path: &Path, folder: bool) -> std::io::Result<std::fs::File> {
         use std::os::windows::fs::OpenOptionsExt;
         // READ_CONTROL (0x0002_0000) | WRITE_DAC (0x0004_0000) | FILE_READ_ATTRIBUTES (0x0080)
         const METADATA_ACL_ACCESS: u32 = 0x0006_0080;
         const SHARE_ALL: u32 = 0x0000_0007;
-        std::fs::OpenOptions::new()
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        let mut options = std::fs::OpenOptions::new();
+        options
             .access_mode(METADATA_ACL_ACCESS)
-            .share_mode(SHARE_ALL)
-            .open(path)
+            .share_mode(SHARE_ALL);
+        if folder {
+            options.custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
+        }
+        options.open(path)
     }
 
     /// Handle-based owner-only hardening for the staged export temp file.
@@ -482,6 +500,7 @@ mod win {
     pub(super) fn restrict_owner_only_by_handle(
         file: &std::fs::File,
         path: &Path,
+        is_dir: bool,
     ) -> std::io::Result<()> {
         use std::os::windows::io::AsRawHandle;
         let other = |e: String| std::io::Error::other(e);
@@ -490,7 +509,7 @@ mod win {
         let staging_handle = HANDLE(file.as_raw_handle());
         let staging = file_identity(staging_handle).map_err(other)?;
         let path_still_staged = || -> std::io::Result<()> {
-            let path_file = open_path_metadata(path)?;
+            let path_file = open_path_metadata(path, is_dir)?;
             let via_path = file_identity(HANDLE(path_file.as_raw_handle())).map_err(other)?;
             if via_path != staging {
                 return Err(denied("the staged path no longer refers to the open file"));
@@ -499,7 +518,7 @@ mod win {
         };
         // Identity first: harden only if the path is still our staged file.
         path_still_staged()?;
-        let acl = owner_only_acl(false).map_err(other)?;
+        let acl = owner_only_acl(is_dir).map_err(other)?;
         // SAFETY: staging_handle is the raw handle of the live staging File and
         // acl is the non-null owner-only ACL still owned by this scope.
         unsafe {

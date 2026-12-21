@@ -488,7 +488,9 @@ pub struct UnseenPath {
     pub rel_path: String,
     /// Why it was not seen: `depth_limit`, `list_error` or `unreadable`; or,
     /// for a folder a listing named that the walk did not list (see
-    /// [`WalkStep::reason`]), `loops_back`, `outside_root` or `already_listed`.
+    /// [`WalkStep::reason`]), `loops_back`, `outside_root` or `already_listed`;
+    /// or `download_stage`, a remote folder named like a download's private
+    /// stage, which the local scan leaves out.
     pub reason: &'static str,
     /// Whether the path stands where a directory does, for the same reason
     /// [`SkippedLink::is_dir`] carries it: only the walk knows, and a consumer
@@ -585,6 +587,8 @@ enum LocalPrefix {
     Present,
     Absent,
     Unreadable,
+    /// A download's private stage folder (`atomic_write::is_download_staging_name`).
+    Stage,
 }
 
 /// The refusal a run gets when a scan missed a part of the tree it cannot
@@ -681,6 +685,27 @@ impl ScanBound {
                                     is_dir,
                                 });
                                 LocalPrefix::Link
+                            }
+                            // A download's private stage folder: every
+                            // local walk leaves it out with what it holds,
+                            // so a remote entry at it or below it has no
+                            // counterpart here and would read as remote
+                            // only, which a mirror or a two-way sync deletes.
+                            // Both sides of it stay out, as they do for a
+                            // remote stage folder. A file of the same name,
+                            // or a stage name on no local stage, is compared.
+                            Ok(meta)
+                                if meta.is_dir()
+                                    && path.file_name().is_some_and(
+                                        crate::providers::atomic_write::is_download_staging_name,
+                                    ) =>
+                            {
+                                bound.add_unseen(UnseenPath {
+                                    rel_path: prefix.to_string(),
+                                    reason: "download_stage",
+                                    is_dir: Some(true),
+                                });
+                                LocalPrefix::Stage
                             }
                             Ok(_) => LocalPrefix::Present,
                             Err(error)
@@ -925,10 +950,10 @@ pub fn scan_local_tree_checked(
         };
         if walk_entry.depth() > 0
             && (excludes.is_excluded(&relative_of(walk_entry.path()))
-                || walk_entry
-                    .file_name()
-                    .to_str()
-                    .is_some_and(crate::providers::atomic_write::is_download_staging_dir_name))
+                || (walk_entry.file_type().is_dir()
+                    && crate::providers::atomic_write::is_download_staging_name(
+                        walk_entry.file_name(),
+                    )))
         {
             if walk_entry.file_type().is_dir() {
                 walk.skip_current_dir();
@@ -3589,6 +3614,53 @@ pub(crate) mod tests {
         assert!(!bound.covers("b/a/link/x.txt"));
     }
 
+    /// CodeRabbit on #1666 (review 6431368305): a local download stage
+    /// folder bounds the remote paths at it and below it, which the local
+    /// walks cannot match: a remote file of the stage's own name and a file
+    /// under it stay out on both sides instead of reading as remote only. A
+    /// local file of a stage-like name, a stage name with no local folder,
+    /// and a remote file merely sharing the prefix are compared as usual.
+    #[test]
+    fn a_local_stage_folder_bounds_the_remote_paths_at_it_and_below() {
+        let local = tempfile::tempdir().expect("tempdir");
+        let stage = ".aeroftp-fallback-dl-active";
+        std::fs::create_dir_all(local.path().join("d").join(stage)).unwrap();
+        std::fs::write(local.path().join(".aeroftp-fallback-dl-notes"), b"n").unwrap();
+        let at_stage = format!("d/{stage}");
+        let under_stage = format!("d/{stage}/partial");
+        let remote = [
+            at_stage.as_str(),
+            under_stage.as_str(),
+            ".aeroftp-fallback-dl-notes",
+            "e/.aeroftp-fallback-dl-elsewhere",
+            "d/.aeroftp-fallback-dl-activex",
+        ];
+        let bound = ScanBound::for_sync(
+            local.path().to_str().unwrap(),
+            std::iter::empty(),
+            remote.iter().copied(),
+            &ScanBoundaries::default(),
+            ScanBoundaries::default(),
+        );
+        assert!(bound.covers(&at_stage));
+        assert!(bound.covers(&under_stage));
+        assert!(!bound.covers(".aeroftp-fallback-dl-notes"), "a local file");
+        assert!(
+            !bound.covers("e/.aeroftp-fallback-dl-elsewhere"),
+            "no local stage"
+        );
+        assert!(!bound.covers("d/.aeroftp-fallback-dl-activex"), "a sibling");
+        assert!(!bound.covers("d"));
+        assert_eq!(
+            bound
+                .unseen()
+                .iter()
+                .map(|path| (path.rel_path.as_str(), path.reason))
+                .collect::<Vec<_>>(),
+            [(at_stage.as_str(), "download_stage")]
+        );
+    }
+
     /// The local side of the bound: a path only the remote holds, sitting under
     /// a local symlink the local walk skipped, reveals that link on disk. A
     /// remote-only path with no link above it adds nothing.
@@ -4621,6 +4693,24 @@ pub(crate) mod tests {
                 "the root stays a gap with no name (pool={pool})"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_walk_prunes_a_stage_with_a_non_utf8_suffix() {
+        use std::os::unix::ffi::OsStrExt;
+        let root = tempfile::tempdir().unwrap();
+        let stage = root
+            .path()
+            .join(std::ffi::OsStr::from_bytes(b".aeroftp-fallback-dl-\xff"));
+        std::fs::create_dir(&stage).unwrap();
+        std::fs::write(stage.join("partial"), b"pending").unwrap();
+        std::fs::write(root.path().join(".aeroftp-fallback-dl-note"), b"published").unwrap();
+        let (files, health, _) =
+            scan_local_tree_checked(root.path().to_str().unwrap(), &ScanOptions::default());
+        assert!(health.is_complete());
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].rel_path, ".aeroftp-fallback-dl-note");
     }
 
     /// A root that does not exist prints no "failed to list" warning: the
