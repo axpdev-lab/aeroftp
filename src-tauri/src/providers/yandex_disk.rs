@@ -1097,6 +1097,7 @@ impl StorageProvider for YandexDiskProvider {
     }
 
     async fn connect(&mut self) -> Result<(), ProviderError> {
+        self.connected = false;
         yd_log("Connecting: verifying token via GET /v1/disk/");
 
         self.authenticated_account = None;
