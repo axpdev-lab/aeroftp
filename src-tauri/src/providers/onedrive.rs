@@ -1847,14 +1847,15 @@ impl StorageProvider for OneDriveProvider {
     }
 
     async fn connect(&mut self) -> Result<(), ProviderError> {
+        self.connected = false;
+        self.account_id = None;
+        self.drive_id = None;
+        self.account_email = None;
         if !self.is_authenticated() {
             return Err(ProviderError::AuthenticationFailed(
                 "Not authenticated. Call start_auth() first.".to_string(),
             ));
         }
-        self.account_id = None;
-        self.drive_id = None;
-        self.account_email = None;
 
         // Validate by getting drive info
         let url = format!("{}/me/drive", self.graph_api());
@@ -3822,6 +3823,21 @@ mod tests {
         assert!(provider.drive_id.is_none());
         assert!(provider.account_email.is_none());
         assert!(provider.sync_namespace_identity().is_none());
+    }
+
+    #[tokio::test]
+    async fn onedrive_unauthenticated_reconnect_clears_identity() {
+        let mut provider = test_provider().with_profile_id("missing-onedrive-stable-identity");
+        connect_account_for_test(&mut provider, "user-a", "drive-a");
+        assert!(!provider.is_authenticated());
+
+        assert!(provider.connect().await.is_err());
+        assert!(!provider.is_connected());
+        assert!(provider.account_id.is_none());
+        assert!(provider.drive_id.is_none());
+        assert!(provider.account_email.is_none());
+        assert!(provider.sync_namespace_identity().is_none());
+        assert!(provider.resume_account().is_none());
     }
 
     /// A Graph double holding the files `/a.txt` (id `A`) and `/b.txt` (id
