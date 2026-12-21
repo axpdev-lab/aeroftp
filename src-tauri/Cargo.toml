@@ -236,7 +236,7 @@ ring = "0.17.14"
 
 # Box, pCloud, Azure, Filen providers (v1.4.1)
 pbkdf2 = "0.12"
-num-bigint-dig = "0.8"
+num-bigint-dig = { version = "0.8", features = ["zeroize"] }  # mega_native zeroizes RSA key parts; sigstore 0.16 no longer enables this transitively
 uuid = { version = "1", features = ["v4"] }
 mime_guess = "2"
 
