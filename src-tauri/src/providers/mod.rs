@@ -129,7 +129,7 @@ pub(crate) use proton_sign_in_hint;
 /// [`proton_sign_in_hint!`] for texts built at run time.
 pub const PROTON_SIGN_IN_HINT: &str = proton_sign_in_hint!();
 
-pub use server_copy_progress::{NoopServerCopyObserver, ServerCopyObserver};
+pub use server_copy_progress::{NoopServerCopyObserver, ServerCopyJob, ServerCopyObserver};
 pub use types::*;
 // GAP-A01: retry infrastructure ready: integration into providers deferred to v2.5.0
 pub use azure::AzureProvider;
@@ -4293,6 +4293,23 @@ pub trait StorageProvider: Send + Sync {
             return Err(ProviderError::Cancelled);
         }
         self.server_side_copy(from, to).await
+    }
+
+    /// [`Self::server_side_copy_observed`] up to the point where only a job
+    /// the server accepted is left to wait for: that job is returned, for the
+    /// caller to wait on without holding this provider. `None` means the copy
+    /// is complete.
+    ///
+    /// The default runs the whole copy. A provider whose copy goes on after
+    /// the server's answer overrides it (OneDrive, Azure).
+    async fn start_server_side_copy(
+        &mut self,
+        from: &str,
+        to: &str,
+        observer: &dyn ServerCopyObserver,
+    ) -> Result<Option<Box<dyn ServerCopyJob>>, ProviderError> {
+        self.server_side_copy_observed(from, to, observer).await?;
+        Ok(None)
     }
 
     /// Check if provider supports share links

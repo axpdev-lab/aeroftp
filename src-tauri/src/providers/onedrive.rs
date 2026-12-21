@@ -2743,15 +2743,28 @@ impl StorageProvider for OneDriveProvider {
             .await
     }
 
-    /// Graph copies asynchronously: the 202 carries a monitor URL, and the
-    /// copy is done only when the monitor says so. Returning at the 202 let
-    /// a refresh miss the copy and hid a copy the server then failed.
     async fn server_side_copy_observed(
         &mut self,
         from: &str,
         to: &str,
         observer: &dyn super::ServerCopyObserver,
     ) -> Result<(), ProviderError> {
+        if let Some(job) = self.start_server_side_copy(from, to, observer).await? {
+            job.wait(observer).await?;
+        }
+        info!("Copied {} to {}", from, to);
+        Ok(())
+    }
+
+    /// Graph copies asynchronously: the 202 carries a monitor URL, and the
+    /// copy is done only when the monitor says so. Returning at the 202 let
+    /// a refresh miss the copy and hid a copy the server then failed.
+    async fn start_server_side_copy(
+        &mut self,
+        from: &str,
+        to: &str,
+        observer: &dyn super::ServerCopyObserver,
+    ) -> Result<Option<Box<dyn super::ServerCopyJob>>, ProviderError> {
         let from_path = if from.starts_with('/') {
             from.to_string()
         } else {
@@ -2778,9 +2791,7 @@ impl StorageProvider for OneDriveProvider {
 
         // A Stop raised while the copy waited (a job slot, the provider lock,
         // the lookups above) ends it before Graph is asked: nothing starts.
-        if observer.should_stop() {
-            return Err(ProviderError::Cancelled);
-        }
+        super::server_copy_progress::stop_before_write(observer)?;
 
         let response = self
             .client
@@ -2806,20 +2817,12 @@ impl StorageProvider for OneDriveProvider {
             .and_then(|value| value.to_str().ok())
             .map(str::to_string);
         match monitor {
-            // Graph accepted the copy: whatever ends the wait from here, the
-            // job may have written the destination, so no failure is retried
-            // another way (a download and upload, or file by file).
-            Some(monitor) => wait_for_copy_monitor(&monitor, observer)
-                .await
-                .map_err(|error| match error {
-                    ProviderError::Cancelled => ProviderError::Cancelled,
-                    other => ProviderError::PartialCopy(other.to_string()),
-                })?,
-            None => warn!("Graph accepted the copy of {from} without a monitor URL: not awaited"),
+            Some(monitor) => Ok(Some(Box::new(GraphCopyJob { monitor }))),
+            None => {
+                warn!("Graph accepted the copy of {from} without a monitor URL: not awaited");
+                Ok(None)
+            }
         }
-
-        info!("Copied {} to {}", from, to);
-        Ok(())
     }
 
     fn supports_find(&self) -> bool {
@@ -3670,6 +3673,29 @@ const COPY_MONITOR_STALL: std::time::Duration = if cfg!(test) {
     std::time::Duration::from_secs(600)
 };
 
+/// A copy Graph accepted, known by its monitor URL.
+struct GraphCopyJob {
+    monitor: String,
+}
+
+#[async_trait]
+impl super::ServerCopyJob for GraphCopyJob {
+    /// Whatever ends the wait, the job may have written the destination, so
+    /// no failure is retried another way (a download and upload, or file by
+    /// file).
+    async fn wait(
+        self: Box<Self>,
+        observer: &dyn super::ServerCopyObserver,
+    ) -> Result<(), ProviderError> {
+        wait_for_copy_monitor(&self.monitor, observer)
+            .await
+            .map_err(|error| match error {
+                ProviderError::Cancelled => ProviderError::Cancelled,
+                other => ProviderError::PartialCopy(other.to_string()),
+            })
+    }
+}
+
 /// Wait until the Graph copy behind `monitor` ends. The monitor URL is
 /// pre-authenticated and may be on another host, so no token is sent to
 /// it; it is read without following redirects, because a finished copy may
@@ -4490,6 +4516,38 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("Stopped waiting for the copy"), "{error}");
+    }
+
+    /// CodeRabbit on #1752: while Graph runs the copy, the connection's
+    /// provider is free for a listing or a disconnect.
+    #[tokio::test]
+    async fn the_wait_for_graph_leaves_the_provider_free() {
+        use std::sync::atomic::Ordering;
+        let (p, reads, _) = copy_double(vec![(STALL_HEADERS, "")]).await;
+        let provider = std::sync::Arc::new(tokio::sync::Mutex::new(
+            Box::new(p) as Box<dyn StorageProvider>
+        ));
+        let copy = tokio::spawn(crate::transfer_dag_single_file::execute_copy_dag(
+            crate::transfer_dag_single_file::CopyProviderHandle::required(std::sync::Arc::clone(
+                &provider,
+            )),
+            "/a.txt".to_string(),
+            "/b.txt".to_string(),
+            std::sync::Arc::new(crate::transfer_dag::NoopDagObserver),
+        ));
+        while reads.load(Ordering::SeqCst) == 0 {
+            assert!(!copy.is_finished(), "the monitor was never read");
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        let free = provider.try_lock().is_ok();
+        assert!(!copy.is_finished(), "the copy is still waited for");
+        assert!(free, "the wait holds the provider");
+        // An unreadable monitor still ends the copy as a partial one.
+        let outcome = copy.await.unwrap();
+        assert!(
+            matches!(outcome, Err(ProviderError::PartialCopy(_))),
+            "{outcome:?}"
+        );
     }
 
     #[tokio::test]

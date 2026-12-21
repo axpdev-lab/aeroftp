@@ -261,7 +261,7 @@ fn onedrive_takes_the_current_folder_as_a_parent_only_where_allowed() {
             "patch_into_place",
             "stat",
             "create_share_link",
-            "server_side_copy_observed",
+            "start_server_side_copy",
             // Joins a relative file path to the current folder for the
             // downloads, the uploads and the upload sessions.
             "absolute_path",
@@ -272,7 +272,7 @@ fn onedrive_takes_the_current_folder_as_a_parent_only_where_allowed() {
         "onedrive.rs",
         source,
         "current_path",
-        &["list", "pwd", "cd", "mkdir", "server_side_copy_observed"],
+        &["list", "pwd", "cd", "mkdir", "start_server_side_copy"],
     );
     assert_confined(
         "onedrive.rs",

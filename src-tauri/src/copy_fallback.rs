@@ -110,6 +110,24 @@ pub async fn copy_via_download_upload(
     from: &str,
     to: &str,
 ) -> Result<(), ProviderError> {
+    copy_via_download_upload_observed(
+        provider,
+        from,
+        to,
+        &crate::providers::NoopServerCopyObserver,
+    )
+    .await
+}
+
+/// [`copy_via_download_upload`] that starts neither the download nor the
+/// upload once `observer` asks to stop, and ends as `Cancelled`.
+pub async fn copy_via_download_upload_observed(
+    provider: &mut dyn StorageProvider,
+    from: &str,
+    to: &str,
+    observer: &dyn crate::providers::ServerCopyObserver,
+) -> Result<(), ProviderError> {
+    use crate::providers::server_copy_progress::stop_before_write;
     // `Builder::tempfile()` returns a handle that auto-deletes on drop,
     // but the provider needs a stable on-disk path it can write to: take
     // the path and let the file go out of scope, then run the transfer,
@@ -122,9 +140,11 @@ pub async fn copy_via_download_upload(
     let temp_str = temp_path.to_string_lossy().into_owned();
 
     let result = async {
+        stop_before_write(observer)?;
         provider
             .download_checked(from, &temp_str, None, None)
             .await?;
+        stop_before_write(observer)?;
         provider.upload(&temp_str, to, None).await?;
         Ok::<(), ProviderError>(())
     }

@@ -9877,7 +9877,7 @@ async fn run_server_copy(
         transfer_id.unwrap_or_else(|| format!("server-copy-{}", uuid::Uuid::new_v4()));
     let stop = ServerCopyStopRegistration::new(state, &transfer_id);
 
-    let _target = state.pin_gui_target(expected_gui_target).await?;
+    let target = state.pin_gui_target(expected_gui_target).await?;
     // Fail-closed: a raw server-side copy while the overlay is unwrapped would
     // land a cleartext-named object in the encrypted store (the content stays
     // ciphertext but the name never gets encrypted), orphaning it from the
@@ -9899,7 +9899,7 @@ async fn run_server_copy(
     info!("Server copy: {} -> {}", from, to);
 
     let provider = Arc::clone(&state.provider);
-    let _op_guard = TransferOperationGuard::acquire(state);
+    let op_guard = TransferOperationGuard::acquire(state);
     drop(provider_lock);
 
     let events = Arc::new(crate::server_copy_events::ServerCopyEvents::new(
@@ -9917,13 +9917,25 @@ async fn run_server_copy(
     }
     let handle = crate::transfer_dag_single_file::CopyProviderHandle::optional(provider)
         .with_server_copy_observer(Arc::clone(&events) as _);
-    let result = crate::transfer_dag_single_file::execute_copy_dag(
+    let copy = crate::transfer_dag_single_file::execute_copy_dag(
         handle,
         from,
         to,
         Arc::new(crate::transfer_dag::NoopDagObserver),
-    )
-    .await
+    );
+    tokio::pin!(copy);
+    // A copy the server has accepted whole uses this connection no more: its
+    // target and the connection are given back, so a disconnect or a switch
+    // does not wait for a job that can run for minutes.
+    let result = tokio::select! {
+        biased;
+        result = &mut copy => result,
+        () = events.accepted_by_the_server() => {
+            drop(op_guard);
+            drop(target);
+            copy.await
+        }
+    }
     .map(|outcome| {
         info!(
             decision = ?outcome.decision,
@@ -19235,6 +19247,23 @@ mod tests {
         /// The first `cd` to an absolute folder (a reconnect's restore)
         /// signals here, then never returns.
         restore_waits: Option<Arc<Notify>>,
+        /// A server-side copy is accepted as a job that ends here:
+        /// (the wait began, let it end).
+        copy_job: Option<Arc<(Notify, Notify)>>,
+    }
+
+    struct WaitingCopyJob(Arc<(Notify, Notify)>);
+
+    #[async_trait::async_trait]
+    impl crate::providers::ServerCopyJob for WaitingCopyJob {
+        async fn wait(
+            self: Box<Self>,
+            _observer: &dyn crate::providers::ServerCopyObserver,
+        ) -> Result<(), ProviderError> {
+            self.0 .0.notify_one();
+            self.0 .1.notified().await;
+            Ok(())
+        }
     }
 
     impl Wanderer {
@@ -19249,6 +19278,7 @@ mod tests {
                     reports_folder: true,
                     hold: None,
                     restore_waits: None,
+                    copy_job: None,
                 },
                 log,
             )
@@ -19272,6 +19302,19 @@ mod tests {
         }
         fn display_name(&self) -> String {
             "wanderer".to_string()
+        }
+        fn supports_server_copy(&self) -> bool {
+            self.copy_job.is_some()
+        }
+        async fn start_server_side_copy(
+            &mut self,
+            from: &str,
+            to: &str,
+            _observer: &dyn crate::providers::ServerCopyObserver,
+        ) -> Result<Option<Box<dyn crate::providers::ServerCopyJob>>, ProviderError> {
+            self.log.note(format!("copy {from} to {to}"));
+            let gates = self.copy_job.clone().expect("a copy job");
+            Ok(Some(Box::new(WaitingCopyJob(gates))))
         }
         async fn connect(&mut self) -> Result<(), ProviderError> {
             self.log.dials.fetch_add(1, Ordering::SeqCst);
@@ -25861,6 +25904,49 @@ mod tests {
         );
         assert!(log.requests().is_empty(), "{:?}", log.requests());
         assert_eq!(*kinds.lock().unwrap(), ["start", "cancelled"]);
+    }
+
+    /// CodeRabbit on #1752: a pinned Paste whose copy the server accepted as
+    /// a job gives back its target, its in-flight count and the provider: a
+    /// disconnect goes through while the job runs, and the copy still ends
+    /// with the job's own outcome.
+    #[tokio::test]
+    async fn a_disconnect_does_not_wait_for_a_copy_the_server_accepted() {
+        struct Quiet;
+        impl TransferEventSink for Quiet {
+            fn emit_transfer_event(&self, _: crate::TransferEvent) {}
+        }
+        let (mut wanderer, log) = Wanderer::in_folder(ProviderType::OneDrive, "/work");
+        let gates = Arc::new((Notify::new(), Notify::new()));
+        wanderer.copy_job = Some(Arc::clone(&gates));
+        let state = ProviderState::new();
+        *state.provider.lock().await = Some(Box::new(wanderer));
+        let epoch = state.gui_target_epoch.load(Ordering::SeqCst);
+        let copy = run_server_copy(
+            &state,
+            Arc::new(Quiet),
+            "/work/a.txt".to_string(),
+            "/work/b.txt".to_string(),
+            Some("copy-accepted".to_string()),
+            Some(epoch),
+        );
+        let disconnect = async {
+            gates.0.notified().await;
+            let outcome = tokio::time::timeout(
+                Duration::from_secs(5),
+                provider_disconnect_inner(&state, None, |_| async {}),
+            )
+            .await;
+            gates.1.notify_one();
+            outcome
+        };
+        let (copied, disconnected) = tokio::join!(copy, disconnect);
+        disconnected
+            .expect("the disconnect waited for the server's job")
+            .expect("disconnect");
+        copied.expect("the copy ends with its job");
+        assert_eq!(log.disconnects.load(Ordering::SeqCst), 1);
+        assert!(state.provider.lock().await.is_none());
     }
 
     /// The two Stop levels reach different flags. The soft one must leave

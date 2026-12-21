@@ -41,10 +41,41 @@ pub trait ServerCopyObserver: Send + Sync {
     /// so the end of the copy must not say the writes stopped.
     fn server_job_continues(&self) {}
 
+    /// The server accepted the whole copy as a job of its own, and only the
+    /// wait for it is left: nothing more of this copy uses the connection, so
+    /// whoever keeps it for the copy may give it back.
+    fn server_job_accepted(&self) {}
+
     /// The server refused to copy one object, which went through this
     /// computer (a download and an upload) and was then counted done: the end
     /// of the copy must not say it all happened on the server.
     fn object_relayed(&self) {}
+}
+
+/// A copy the server accepted as a job of its own and still has to finish.
+///
+/// It holds what the wait needs and nothing of the provider, so the caller
+/// gives the provider back before waiting: a copy that runs for minutes does
+/// not keep listings, other transfers or a disconnect waiting.
+#[async_trait::async_trait]
+pub trait ServerCopyJob: Send {
+    /// Wait for the job to end. A Stop ends the wait, not the job, which is
+    /// told to `observer`. The job may have written the destination, so a
+    /// failure is a [`PartialCopy`](super::ProviderError::PartialCopy), which
+    /// is never retried another way.
+    async fn wait(
+        self: Box<Self>,
+        observer: &dyn ServerCopyObserver,
+    ) -> Result<(), super::ProviderError>;
+}
+
+/// Ends with `Cancelled` when the user asked to stop. Called after every wait
+/// that comes between the last look at the Stop and a write.
+pub fn stop_before_write(observer: &dyn ServerCopyObserver) -> Result<(), super::ProviderError> {
+    if observer.should_stop() {
+        return Err(super::ProviderError::Cancelled);
+    }
+    Ok(())
 }
 
 /// Whether an HTTP `status` that answered a write proves nothing was written.

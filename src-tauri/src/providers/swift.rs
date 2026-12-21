@@ -1183,6 +1183,12 @@ impl SwiftProvider {
             // writer put there during the walk is left untouched. Only a
             // write landing between this look and the PUT is not seen.
             let (may_be_written, outcome) = match self.object_exists(&target).await {
+                // A Stop pressed during the look ends the walk before this
+                // object is asked for.
+                Ok(false) if observer.should_stop() => {
+                    info!("Server copy of {from} stopped after {copied} of {total} objects");
+                    return Err(ProviderError::Cancelled);
+                }
                 Ok(false) => match self.copy_object(name, &target).await {
                     Ok(status) if status.is_success() => (true, Ok(())),
                     Ok(status) => (
@@ -2770,6 +2776,32 @@ mod tests {
             .filter(|r| r.0 == "PUT")
             .map(|r| (r.1.clone(), r.2.clone()))
             .collect()
+    }
+
+    /// CodeRabbit on #1752: a Stop pressed while the last target is looked
+    /// at sends no copy for it, and the walk ends as stopped, not copied.
+    #[tokio::test]
+    async fn a_stop_during_the_look_at_a_target_copies_nothing_more() {
+        struct StopAtHead(StorageLog, &'static str);
+        impl crate::providers::ServerCopyObserver for StopAtHead {
+            fn planned(&self, _: u64, _: Option<u64>) {}
+            fn object_done(&self, _: &str, _: Option<u64>) {}
+            fn should_stop(&self) -> bool {
+                let log = self.0.lock().unwrap();
+                log.iter().any(|r| r.0 == "HEAD" && r.1 == self.1)
+            }
+        }
+        let last = "/v1/AUTH_a/my%20box/e/sub/b.txt";
+        let (mut p, log) = provider_on_storage(&["/v1/AUTH_a/my%20box/d/"], folder_listing()).await;
+        let observer = StopAtHead(StorageLog::clone(&log), last);
+        let outcome = p.server_side_copy_observed("/d", "/e", &observer).await;
+        assert!(
+            matches!(outcome, Err(ProviderError::Cancelled)),
+            "{outcome:?}"
+        );
+        let copies = copies(&log);
+        assert_eq!(copies.len(), 2, "{copies:?}");
+        assert!(copies.iter().all(|copy| copy.0 != last), "{copies:?}");
     }
 
     /// #1633 follow-up: a folder is a prefix, so its copy is one PUT per

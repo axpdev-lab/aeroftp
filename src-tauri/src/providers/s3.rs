@@ -26,6 +26,7 @@ use tracing::{debug, info, warn};
 
 use super::s3_delta::{DeltaOperation, S3DeltaCompleted, S3DeltaError, S3DeltaOutcome};
 use super::s3_delta_baseline::{BaselineHasher, BaselineKey, BaselineStore};
+use super::server_copy_progress::stop_before_write;
 use super::sts;
 use super::{
     FileVersion, MultipartHandle, NoopServerCopyObserver, ProviderError,
@@ -2890,11 +2891,13 @@ impl S3Provider {
     /// `record_validation` binds the marker ETag only for rename/move flows,
     /// whose follow-up delete consumes the entry; a plain copy leaves the map
     /// untouched so a later rename is never bound to a stale validation.
+    /// A Stop asked of `observer` during the HEAD starts no copy.
     async fn copy_prepared_source(
         &mut self,
         from: &str,
         to: &str,
         record_validation: bool,
+        observer: &dyn ServerCopyObserver,
     ) -> Result<(), ProviderError> {
         // HEAD source up front so we know whether to take the single-PUT
         // CopyObject path or compose the copy as a multipart sequence of
@@ -2904,6 +2907,7 @@ impl S3Provider {
         // for the PUT to fail downstream. The caller has already waited for
         // write-back on the Filen Desktop preset. HEAD transfers headers only.
         let source_meta = self.stat(from).await?;
+        stop_before_write(observer)?;
         self.copy_with_source_meta(from, to, record_validation, source_meta)
             .await
     }
@@ -3072,7 +3076,7 @@ impl S3Provider {
             let source = format!("/{key}");
             let target = format!("/{target_key}");
             let step = match self
-                .server_side_copy_recorded(&source, &target, false)
+                .server_side_copy_recorded(&source, &target, false, observer)
                 .await
             {
                 // A copy refused for a capability reason: a marker carries no
@@ -3083,11 +3087,15 @@ impl S3Provider {
                     if (key.ends_with('/') || key == from_trimmed)
                         && self.key_names_zero_length(key).await
                     {
-                        self.put_folder_marker_as_copy(target_key).await
+                        match stop_before_write(observer) {
+                            Ok(()) => self.put_folder_marker_as_copy(target_key).await,
+                            stopped => stopped,
+                        }
                     } else {
-                        let relayed =
-                            crate::copy_fallback::copy_via_download_upload(self, &source, &target)
-                                .await;
+                        let relayed = crate::copy_fallback::copy_via_download_upload_observed(
+                            self, &source, &target, observer,
+                        )
+                        .await;
                         if relayed.is_ok() {
                             observer.object_relayed();
                         }
@@ -3096,6 +3104,11 @@ impl S3Provider {
                 }
                 other => other,
             };
+            // A Stop seen while this key was looked at or refused: like one
+            // seen between two keys, nothing of this key was written.
+            if matches!(step, Err(ProviderError::Cancelled)) {
+                return Err(ProviderError::Cancelled);
+            }
             if let Err(error) = step {
                 let sent = self.sent_secrets();
                 let shown_key = listed_key_text(key, &sent);
@@ -3182,6 +3195,7 @@ impl S3Provider {
         from: &str,
         to: &str,
         record_validation: bool,
+        observer: &dyn ServerCopyObserver,
     ) -> Result<(), ProviderError> {
         if !self.connected {
             return Err(ProviderError::NotConnected);
@@ -3190,7 +3204,8 @@ impl S3Provider {
         if self.config.filen_desktop_bridge {
             self.prepare_file_move(from).await?;
         }
-        self.copy_prepared_source(from, to, record_validation).await
+        self.copy_prepared_source(from, to, record_validation, observer)
+            .await
     }
 
     async fn verify_copy_target_exists(&self, to: &str) -> Result<(), ProviderError> {
@@ -3355,7 +3370,10 @@ impl S3Provider {
                 "[S3] Tigris rename copy failed, trying a plain copy: {}",
                 rename_failure.error
             );
-            if let Err(copy_error) = self.copy_prepared_source(from_key, to_key, true).await {
+            if let Err(copy_error) = self
+                .copy_prepared_source(from_key, to_key, true, &NoopServerCopyObserver)
+                .await
+            {
                 // The rename may have worked and only its response got lost:
                 // then the source is gone and the plain copy finds nothing.
                 // The destination settles it (the caller already listed the
@@ -3557,7 +3575,8 @@ impl S3Provider {
                 self.log_renamed_file(&format!("Tigris rename, {outcome:?}"), from, to);
                 return Ok(());
             }
-            self.copy_prepared_source(from, to, true).await?;
+            self.copy_prepared_source(from, to, true, &NoopServerCopyObserver)
+                .await?;
             self.verify_copy_target_exists(to).await?;
             self.delete_rename_source(from).await?;
             self.log_renamed_file("copy+delete", from, to);
@@ -3584,6 +3603,7 @@ impl S3Provider {
                         &format!("/{}", old_key),
                         &format!("/{}", new_key),
                         true,
+                        &NoopServerCopyObserver,
                     )
                     .await
                 };
@@ -6578,10 +6598,9 @@ impl S3Provider {
         observer: &dyn ServerCopyObserver,
     ) -> Result<(), ProviderError> {
         observer.planned(1, Some(0));
-        if observer.should_stop() {
-            return Err(ProviderError::Cancelled);
-        }
-        self.copy_empty_folder_marker(from, to, meta).await?;
+        stop_before_write(observer)?;
+        self.copy_empty_folder_marker(from, to, meta, observer)
+            .await?;
         let shown = shown_path(from.trim_start_matches('/'), &self.sent_secrets());
         observer.object_done(&shown, Some(0));
         Ok(())
@@ -6592,6 +6611,7 @@ impl S3Provider {
         marker: &str,
         to: &str,
         meta: RemoteEntry,
+        observer: &dyn ServerCopyObserver,
     ) -> Result<(), ProviderError> {
         let to_trimmed = to.trim_matches('/');
         let marker_trimmed = marker.trim_matches('/');
@@ -6610,6 +6630,8 @@ impl S3Provider {
                 shown_path(&format!("/{to_trimmed}"), &self.sent_secrets())
             )));
         }
+        // The listings above are waits: a Stop during them copies nothing.
+        stop_before_write(observer)?;
         match self.copy_with_source_meta(marker, to, false, meta).await {
             // A copy refused for a capability reason writes the marker the
             // way `mkdir` does, as the folder loop does, but only when a HEAD
@@ -6618,6 +6640,7 @@ impl S3Provider {
             // moves it with its data through download and upload.
             Err(error) if crate::copy_fallback::should_attempt_copy_fallback(&error) => {
                 if self.key_names_zero_length(marker.trim_matches('/')).await {
+                    stop_before_write(observer)?;
                     self.put_folder_marker_as_copy(to_trimmed).await
                 } else {
                     Err(error)
@@ -15416,6 +15439,7 @@ mod tests {
     /// prefix, CopyObject copies the stored bytes, and a GET returns them.
     /// `refuse_copy` maps a source key to the status and body its CopyObject
     /// answers instead.
+    #[derive(Clone)]
     struct FolderBucket {
         objects: std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, Vec<u8>>>>,
         log: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
@@ -16614,6 +16638,81 @@ mod tests {
                 bucket.get("dest/empty").is_none(),
                 "{from}: {:?}",
                 bucket.log()
+            );
+        }
+    }
+
+    /// Stops once the bucket has been asked `request`: the Stop arrives while
+    /// that request is being answered.
+    struct StopAtRequest(FolderBucket, &'static str);
+
+    impl ServerCopyObserver for StopAtRequest {
+        fn planned(&self, _: u64, _: Option<u64>) {}
+        fn object_done(&self, _: &str, _: Option<u64>) {}
+        fn should_stop(&self) -> bool {
+            self.0.log().iter().any(|request| request == self.1)
+        }
+    }
+
+    /// CodeRabbit on #1752: a Stop pressed while the destination of an empty
+    /// folder is being looked at copies no marker and is not a success.
+    #[tokio::test]
+    async fn a_stop_during_the_destination_check_copies_no_marker() {
+        for from in ["/empty", "/empty/"] {
+            let (mut provider, bucket) = folder_bucket_with(
+                &[("empty", b"")],
+                &[],
+                FolderBucketQuirks {
+                    directory_typed: vec!["empty".to_string()],
+                    ..FolderBucketQuirks::default()
+                },
+            )
+            .await;
+            let observer = StopAtRequest(bucket.clone(), "LIST dest/empty");
+            let outcome = provider
+                .server_side_copy_observed(from, "/dest/empty", &observer)
+                .await;
+            assert!(
+                matches!(outcome, Err(ProviderError::Cancelled)),
+                "{from}: {outcome:?}"
+            );
+            assert!(bucket.get("dest/empty").is_none(), "{:?}", bucket.log());
+        }
+    }
+
+    /// The same class inside the folder walk: a Stop during the HEAD of a
+    /// key, its refusal, or the download that replaces a refused copy writes
+    /// nothing of that key.
+    #[tokio::test]
+    async fn a_stop_while_a_key_is_handled_writes_nothing_of_it() {
+        let refused = (
+            "docs/sub/b.txt",
+            501,
+            "<Error><Code>NotImplemented</Code><Message>server-side copy not supported</Message></Error>",
+        );
+        let next = [
+            ("HEAD docs/sub/b.txt", "COPY docs/sub/b.txt"),
+            (
+                "COPY docs/sub/b.txt -> dest/docs/sub/b.txt",
+                "GET docs/sub/b.txt",
+            ),
+            ("GET docs/sub/b.txt", "PUT dest/docs/sub/b.txt"),
+        ];
+        for (stop_at, never) in next {
+            let (mut provider, bucket) = folder_bucket(SOURCE_FOLDER, &[refused]).await;
+            let observer = StopAtRequest(bucket.clone(), stop_at);
+            let outcome = provider
+                .server_side_copy_observed("/docs", "/dest/docs", &observer)
+                .await;
+            assert!(
+                matches!(outcome, Err(ProviderError::Cancelled)),
+                "{stop_at}: {outcome:?}"
+            );
+            let log = bucket.log();
+            assert!(log.iter().any(|r| r == stop_at), "{stop_at}: {log:?}");
+            assert!(
+                !log.iter().any(|r| r.starts_with(never)),
+                "{stop_at}: {log:?}"
             );
         }
     }

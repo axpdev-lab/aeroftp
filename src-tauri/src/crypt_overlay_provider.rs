@@ -2217,6 +2217,21 @@ impl StorageProvider for CryptOverlayProvider {
             .await
     }
 
+    async fn start_server_side_copy(
+        &mut self,
+        from: &str,
+        to: &str,
+        observer: &dyn crate::providers::ServerCopyObserver,
+    ) -> Result<Option<Box<dyn crate::providers::ServerCopyJob>>, ProviderError> {
+        self.settle_scope_alias().await?;
+        self.refuse_crossing_the_anchor("Server-side copy", from, to)?;
+        let enc_from = self.map(from, false, AccessKind::Write)?;
+        let enc_to = self.map(to, false, AccessKind::Write)?;
+        self.inner
+            .start_server_side_copy(&enc_from, &enc_to, observer)
+            .await
+    }
+
     async fn storage_info(&mut self) -> Result<crate::providers::StorageInfo, ProviderError> {
         // Byte totals are over ciphertext; surfaced as-is (the per-file overhead
         // is tiny relative to quota figures).
@@ -8896,6 +8911,7 @@ pub(crate) mod tests {
             "server_copy",
             "server_side_copy",
             "server_side_copy_observed",
+            "start_server_side_copy",
             "disk_usage",
             "list_versions",
             "download_version",
@@ -9029,6 +9045,15 @@ pub(crate) mod tests {
                             )
                             .await;
                     }
+                    "start_server_side_copy" => {
+                        let _ = p
+                            .start_server_side_copy(
+                                SECRET,
+                                "/srv/docs/copy.txt",
+                                &crate::providers::NoopServerCopyObserver,
+                            )
+                            .await;
+                    }
                     "disk_usage" => {
                         let _ = p.disk_usage("/srv/docs").await;
                     }
@@ -9115,6 +9140,14 @@ pub(crate) mod tests {
                 )
                 .await
             }
+            "start_server_side_copy" => p
+                .start_server_side_copy(
+                    SECRET,
+                    "/srv/docs/copy.txt",
+                    &crate::providers::NoopServerCopyObserver,
+                )
+                .await
+                .map(drop),
             "disk_usage" => p.disk_usage("/srv/docs").await.map(drop),
             "list_versions" => p.list_versions(SECRET).await.map(drop),
             "download_version" => p.download_version(SECRET, "v1", out).await,
@@ -9160,6 +9193,7 @@ pub(crate) mod tests {
             "server_copy",
             "server_side_copy",
             "server_side_copy_observed",
+            "start_server_side_copy",
             "disk_usage",
             "list_versions",
             "download_version",

@@ -83,6 +83,8 @@ pub struct ServerCopyEvents {
     job_continues: std::sync::atomic::AtomicBool,
     /// Objects the server would not copy, sent through this computer.
     relayed: AtomicU64,
+    /// Told once only the wait for a job on the server is left.
+    accepted: tokio::sync::Notify,
 }
 
 impl ServerCopyEvents {
@@ -106,7 +108,14 @@ impl ServerCopyEvents {
             copied: AtomicU64::new(0),
             job_continues: std::sync::atomic::AtomicBool::new(false),
             relayed: AtomicU64::new(0),
+            accepted: tokio::sync::Notify::new(),
         }
+    }
+
+    /// Resolves once the server has the whole copy as a job of its own, and
+    /// never for a copy that uses the connection to its end.
+    pub async fn accepted_by_the_server(&self) {
+        self.accepted.notified().await;
     }
 
     fn event(
@@ -229,6 +238,10 @@ impl ServerCopyObserver for ServerCopyEvents {
 
     fn server_job_continues(&self) {
         self.job_continues.store(true, Ordering::SeqCst);
+    }
+
+    fn server_job_accepted(&self) {
+        self.accepted.notify_one();
     }
 
     fn object_relayed(&self) {

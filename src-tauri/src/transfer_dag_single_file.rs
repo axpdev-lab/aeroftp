@@ -86,9 +86,10 @@ use std::sync::{Arc, Mutex as StdMutex};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
+use crate::providers::server_copy_progress::stop_before_write;
 use crate::providers::{
-    MultipartHandle, NoopServerCopyObserver, ProviderError, RemoteEntry, ServerCopyObserver,
-    StorageProvider, UploadedPart,
+    MultipartHandle, NoopServerCopyObserver, ProviderError, RemoteEntry, ServerCopyJob,
+    ServerCopyObserver, StorageProvider, UploadedPart,
 };
 use crate::transfer_dag::executor::{
     execute_dag_with_options, DagExecuteOptions, DagNodeRunner, NodeFuture, NodeOutcome,
@@ -438,22 +439,43 @@ impl CopyProviderHandle {
         }
     }
 
-    async fn server_side_copy(&self, from: &str, to: &str) -> Result<(), ProviderError> {
+    /// The native copy, up to a job the server accepted: the provider is
+    /// locked only until then, and [`Self::finish_server_job`] does the wait.
+    async fn start_server_side_copy(
+        &self,
+        from: &str,
+        to: &str,
+    ) -> Result<Option<Box<dyn ServerCopyJob>>, ProviderError> {
         let observer = self.server_copy_observer.as_ref();
         match &self.slot {
             CopyProviderSlot::Optional(provider) => {
                 let mut guard = provider.lock().await;
                 let provider = guard.as_mut().ok_or(ProviderError::NotConnected)?;
-                provider.server_side_copy_observed(from, to, observer).await
+                provider.start_server_side_copy(from, to, observer).await
             }
             CopyProviderSlot::Required(provider) => {
                 provider
                     .lock()
                     .await
-                    .server_side_copy_observed(from, to, observer)
+                    .start_server_side_copy(from, to, observer)
                     .await
             }
         }
+    }
+
+    /// Wait for a job [`Self::start_server_side_copy`] left with the server.
+    /// The caller has given back the provider and the job slot, and uses
+    /// neither for this copy afterwards.
+    async fn finish_server_job(
+        &self,
+        job: Option<Box<dyn ServerCopyJob>>,
+    ) -> Result<(), ProviderError> {
+        let Some(job) = job else {
+            return Ok(());
+        };
+        let observer = self.server_copy_observer.as_ref();
+        observer.server_job_accepted();
+        job.wait(observer).await
     }
 
     async fn stat(&self, path: &str) -> Result<RemoteEntry, ProviderError> {
@@ -478,14 +500,23 @@ impl CopyProviderHandle {
         }
     }
 
+    // Each of these waits for the provider lock, which another operation may
+    // hold for long: the Stop is looked at once the lock is held, right
+    // before the I/O starts.
+
     async fn mkdir(&self, path: &str) -> Result<(), ProviderError> {
         match &self.slot {
             CopyProviderSlot::Optional(provider) => {
                 let mut guard = provider.lock().await;
+                stop_before_write(self.server_copy_observer.as_ref())?;
                 let provider = guard.as_mut().ok_or(ProviderError::NotConnected)?;
                 provider.mkdir(path).await
             }
-            CopyProviderSlot::Required(provider) => provider.lock().await.mkdir(path).await,
+            CopyProviderSlot::Required(provider) => {
+                let mut provider = provider.lock().await;
+                stop_before_write(self.server_copy_observer.as_ref())?;
+                provider.mkdir(path).await
+            }
         }
     }
 
@@ -493,15 +524,14 @@ impl CopyProviderHandle {
         match &self.slot {
             CopyProviderSlot::Optional(provider) => {
                 let mut guard = provider.lock().await;
+                stop_before_write(self.server_copy_observer.as_ref())?;
                 let provider = guard.as_mut().ok_or(ProviderError::NotConnected)?;
                 provider.download_checked(remote, local, None, None).await
             }
             CopyProviderSlot::Required(provider) => {
-                provider
-                    .lock()
-                    .await
-                    .download_checked(remote, local, None, None)
-                    .await
+                let mut provider = provider.lock().await;
+                stop_before_write(self.server_copy_observer.as_ref())?;
+                provider.download_checked(remote, local, None, None).await
             }
         }
     }
@@ -510,11 +540,14 @@ impl CopyProviderHandle {
         match &self.slot {
             CopyProviderSlot::Optional(provider) => {
                 let mut guard = provider.lock().await;
+                stop_before_write(self.server_copy_observer.as_ref())?;
                 let provider = guard.as_mut().ok_or(ProviderError::NotConnected)?;
                 provider.upload(local, remote, None).await
             }
             CopyProviderSlot::Required(provider) => {
-                provider.lock().await.upload(local, remote, None).await
+                let mut provider = provider.lock().await;
+                stop_before_write(self.server_copy_observer.as_ref())?;
+                provider.upload(local, remote, None).await
             }
         }
     }
@@ -751,11 +784,13 @@ struct FolderCopyObserver {
 }
 
 impl FolderCopyObserver {
-    fn new(inner: Arc<dyn DagObserver>) -> Self {
+    /// `node_base` is the first node id the folder may use: past the nodes of
+    /// a native copy already reported to `inner`.
+    fn new(inner: Arc<dyn DagObserver>, node_base: usize) -> Self {
         Self {
             inner,
-            node_base: AtomicUsize::new(0),
-            node_next: AtomicUsize::new(0),
+            node_base: AtomicUsize::new(node_base),
+            node_next: AtomicUsize::new(node_base),
             done: StdMutex::new(TransferDagMetrics::default()),
         }
     }
@@ -815,9 +850,29 @@ pub async fn execute_copy_dag(
 ) -> Result<CopyDagOutcome, ProviderError> {
     // A stat the provider cannot answer (S3 has no object at a folder name)
     // keeps the file path, where such providers handle folders themselves.
-    let source_is_dir = matches!(provider.stat(&from).await, Ok(entry) if entry.is_dir);
-    if !source_is_dir {
-        return execute_copy_file_dag(provider, from, to, observer).await;
+    // When they do not, the source is looked at again before its bytes are
+    // moved as one file's.
+    let stat = provider.stat(&from).await;
+    if !matches!(&stat, Ok(entry) if entry.is_dir) {
+        let relay = match native_file_copy(&provider, &from, &to, &observer).await? {
+            FileCopyStep::Done(outcome) => return Ok(outcome),
+            FileCopyStep::Relay(relay) => relay,
+        };
+        if matches!(stat, Err(ProviderError::NotFound(_)))
+            && folder_without_an_object(&provider, &from).await?
+        {
+            folder_copy_preflight(&provider, &from, &to).await?;
+            return copy_folder_by_files(
+                provider,
+                &from,
+                &to,
+                observer,
+                relay.trigger,
+                relay.node_offset,
+            )
+            .await;
+        }
+        return relay_file_copy(provider, from, to, observer, relay).await;
     }
     folder_copy_preflight(&provider, &from, &to).await?;
     let caps = provider.transfer_capabilities().await?;
@@ -829,9 +884,12 @@ pub async fn execute_copy_dag(
         let job_lease = crate::transfer_dag::governor::global()
             .acquire_job(endpoint, TransferPriority::Foreground, Vec::new())
             .await;
-        let native = job_lease.scope(provider.server_side_copy(&from, &to)).await;
+        let native = job_lease
+            .scope(provider.start_server_side_copy(&from, &to))
+            .await;
         match native {
-            Ok(()) => {
+            Ok(job) => {
+                provider.finish_server_job(job).await?;
                 let metrics = TransferDagMetrics::default();
                 observer.on_metrics(&metrics);
                 return Ok(CopyDagOutcome {
@@ -855,7 +913,31 @@ pub async fn execute_copy_dag(
     } else {
         CopyFallbackTrigger::CapabilityUnavailable
     };
-    copy_folder_by_files(provider, &from, &to, observer, trigger).await
+    copy_folder_by_files(provider, &from, &to, observer, trigger, 0).await
+}
+
+/// Whether `from`, which has no object of its own (`stat` said `NotFound`),
+/// is a folder all the same: on an object store the objects under it make it
+/// one, or its marker (`from/`) when it is empty. Moved as one file it would
+/// fail as not found. A listing that cannot be read is an error, not a "no".
+async fn folder_without_an_object(
+    provider: &CopyProviderHandle,
+    from: &str,
+) -> Result<bool, ProviderError> {
+    let folder = from.trim_end_matches('/');
+    if folder.is_empty() {
+        return Ok(false);
+    }
+    match provider.list(folder).await {
+        Ok(entries) if !entries.is_empty() => return Ok(true),
+        Ok(_) | Err(ProviderError::NotFound(_)) => {}
+        Err(error) => return Err(error),
+    }
+    match provider.stat(&format!("{folder}/")).await {
+        Ok(_) => Ok(true),
+        Err(ProviderError::NotFound(_)) => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 /// Copy a folder as its files, after [`folder_copy_preflight`]: create `to`,
@@ -869,12 +951,13 @@ async fn copy_folder_by_files(
     to: &str,
     observer: Arc<dyn DagObserver>,
     trigger: CopyFallbackTrigger,
+    node_base: usize,
 ) -> Result<CopyDagOutcome, ProviderError> {
     // Children are joined with one `/`, so the roots lose a trailing one.
     let from_root = from.trim_end_matches('/');
     let to_root = to.trim_end_matches('/');
     let provider = provider.stop_only();
-    let folder_observer = Arc::new(FolderCopyObserver::new(Arc::clone(&observer)));
+    let folder_observer = Arc::new(FolderCopyObserver::new(Arc::clone(&observer), node_base));
     let mut metrics = TransferDagMetrics::default();
     let mut copied_files: u64 = 0;
     let mut root_created = false;
@@ -947,109 +1030,124 @@ async fn copy_folder_by_files(
 
 /// One file. A folder goes through [`execute_copy_dag`].
 ///
-/// Execute one production copy through [`TransferDagBuilder::shaped_copy`].
-///
-/// Capability-unavailable providers run the observable `DownloadFile` then
-/// `UploadFile` shape immediately. A recoverable rejection from a dispatched
-/// `ServerSideCopy` node is recorded as [`ObservedOutcome::Fallback`], then a
-/// second shaped graph with server copy disabled performs the two payload
-/// legs. Non-recoverable errors retain their typed file scope and never reach
-/// the fallback graph.
+/// Execute one production copy through [`TransferDagBuilder::shaped_copy`]:
+/// [`native_file_copy`], then [`relay_file_copy`] when the server cannot.
 async fn execute_copy_file_dag(
     provider: CopyProviderHandle,
     from: String,
     to: String,
     observer: Arc<dyn DagObserver>,
 ) -> Result<CopyDagOutcome, ProviderError> {
+    match native_file_copy(&provider, &from, &to, &observer).await? {
+        FileCopyStep::Done(outcome) => Ok(outcome),
+        FileCopyStep::Relay(relay) => relay_file_copy(provider, from, to, observer, relay).await,
+    }
+}
+
+/// Where a file copy stands after its native part.
+enum FileCopyStep {
+    /// The server copied the file.
+    Done(CopyDagOutcome),
+    /// The server cannot: nothing was written, and the bytes have to move.
+    Relay(FileCopyRelay),
+}
+
+/// What the download and upload legs need to know of the native part.
+struct FileCopyRelay {
+    trigger: CopyFallbackTrigger,
+    source_size: u64,
+    /// Nodes already reported, so the legs' node ids stay unique.
+    node_offset: usize,
+}
+
+/// The native part of a file copy. A provider without server-side copy skips
+/// it. A recoverable rejection from a dispatched `ServerSideCopy` node is
+/// recorded as [`ObservedOutcome::Fallback`] and answered as a relay.
+/// Non-recoverable errors retain their typed file scope and never reach the
+/// relay; neither does the end of a job the server accepted.
+async fn native_file_copy(
+    provider: &CopyProviderHandle,
+    from: &str,
+    to: &str,
+    observer: &Arc<dyn DagObserver>,
+) -> Result<FileCopyStep, ProviderError> {
     let caps = provider.transfer_capabilities().await?;
-    let initial = TransferDagBuilder::shaped_copy(&caps);
-    let source_size = provider.source_size(&from).await.unwrap_or(0);
-
-    if initial.server_side {
-        let fallback_trigger: Arc<StdMutex<Option<CopyFallbackTrigger>>> =
-            Arc::new(StdMutex::new(None));
-        run_copy_shape(
-            &initial,
-            provider.clone(),
-            Arc::from(from.as_str()),
-            Arc::from(to.as_str()),
-            None,
-            Arc::clone(&fallback_trigger),
-            Arc::new(CopyDagObserver {
-                inner: Arc::clone(&observer),
-                node_offset: 0,
-            }),
-        )
-        .await?;
-
-        let trigger = fallback_trigger
-            .lock()
-            .expect("copy fallback trigger poisoned")
-            .clone();
-        if let Some(trigger) = trigger {
-            provider.abandon_server_copy_count();
-            let fallback = TransferDagBuilder::shaped_copy(&TransferCapabilities::default());
-            let temp = copy_temp_path()?;
-            let fallback_result = run_copy_shape(
-                &fallback,
-                provider,
-                Arc::from(from.as_str()),
-                Arc::from(to.as_str()),
-                Some(Arc::clone(&temp)),
-                Arc::new(StdMutex::new(None)),
-                Arc::new(CopyDagObserver {
-                    inner: Arc::clone(&observer),
-                    node_offset: initial.dag.nodes().len(),
-                }),
-            )
-            .await;
-            let local_bytes = std::fs::metadata(&*temp)
-                .map(|meta| meta.len())
-                .unwrap_or(0);
-            let _ = std::fs::remove_file(&*temp);
-            fallback_result?;
-            let logical_bytes = source_size.max(local_bytes);
-            let metrics = TransferDagMetrics {
-                logical_bytes,
-                wire_bytes: local_bytes.saturating_mul(2),
-                local_payload_bytes: local_bytes,
-                bytes_transferred: logical_bytes,
-                copy_fallbacks: 1,
-                ..TransferDagMetrics::default()
-            };
-            observer.on_metrics(&metrics);
-            return Ok(CopyDagOutcome {
-                decision: CopyDecision::DownloadUpload { trigger },
-                metrics,
-            });
-        }
-
-        let metrics = TransferDagMetrics {
-            logical_bytes: source_size,
-            wire_bytes: 0,
-            local_payload_bytes: 0,
-            bytes_transferred: source_size,
-            ..TransferDagMetrics::default()
-        };
-        observer.on_metrics(&metrics);
-        return Ok(CopyDagOutcome {
-            decision: CopyDecision::ServerSide,
-            metrics,
-        });
+    let native = TransferDagBuilder::shaped_copy(&caps);
+    let source_size = provider.source_size(from).await.unwrap_or(0);
+    if !native.server_side {
+        return Ok(FileCopyStep::Relay(FileCopyRelay {
+            trigger: CopyFallbackTrigger::CapabilityUnavailable,
+            source_size,
+            node_offset: 0,
+        }));
     }
 
+    let answer = Arc::new(NativeCopyAnswer::default());
+    run_copy_shape(
+        &native,
+        provider.clone(),
+        Arc::from(from),
+        Arc::from(to),
+        None,
+        Arc::clone(&answer),
+        Arc::new(CopyDagObserver {
+            inner: Arc::clone(observer),
+            node_offset: 0,
+        }),
+    )
+    .await?;
+
+    let refused = answer
+        .refused
+        .lock()
+        .expect("copy fallback trigger poisoned")
+        .take();
+    if let Some(trigger) = refused {
+        provider.abandon_server_copy_count();
+        return Ok(FileCopyStep::Relay(FileCopyRelay {
+            trigger,
+            source_size,
+            node_offset: native.dag.nodes().len(),
+        }));
+    }
+    let job = answer.job.lock().expect("copy job slot poisoned").take();
+    provider.finish_server_job(job).await?;
+
+    let metrics = TransferDagMetrics {
+        logical_bytes: source_size,
+        wire_bytes: 0,
+        local_payload_bytes: 0,
+        bytes_transferred: source_size,
+        ..TransferDagMetrics::default()
+    };
+    observer.on_metrics(&metrics);
+    Ok(FileCopyStep::Done(CopyDagOutcome {
+        decision: CopyDecision::ServerSide,
+        metrics,
+    }))
+}
+
+/// Move a file's bytes through this computer: the observable `DownloadFile`
+/// then `UploadFile` shape. A Stop starts neither of them.
+async fn relay_file_copy(
+    provider: CopyProviderHandle,
+    from: String,
+    to: String,
+    observer: Arc<dyn DagObserver>,
+    relay: FileCopyRelay,
+) -> Result<CopyDagOutcome, ProviderError> {
+    let legs = TransferDagBuilder::shaped_copy(&TransferCapabilities::default());
     let temp = copy_temp_path()?;
-    let fallback_trigger = CopyFallbackTrigger::CapabilityUnavailable;
-    let fallback_result = run_copy_shape(
-        &initial,
+    let result = run_copy_shape(
+        &legs,
         provider,
         Arc::from(from.as_str()),
         Arc::from(to.as_str()),
         Some(Arc::clone(&temp)),
-        Arc::new(StdMutex::new(None)),
+        Arc::default(),
         Arc::new(CopyDagObserver {
             inner: Arc::clone(&observer),
-            node_offset: 0,
+            node_offset: relay.node_offset,
         }),
     )
     .await;
@@ -1057,8 +1155,8 @@ async fn execute_copy_file_dag(
         .map(|meta| meta.len())
         .unwrap_or(0);
     let _ = std::fs::remove_file(&*temp);
-    fallback_result?;
-    let logical_bytes = source_size.max(local_bytes);
+    result?;
+    let logical_bytes = relay.source_size.max(local_bytes);
     let metrics = TransferDagMetrics {
         logical_bytes,
         wire_bytes: local_bytes.saturating_mul(2),
@@ -1070,10 +1168,20 @@ async fn execute_copy_file_dag(
     observer.on_metrics(&metrics);
     Ok(CopyDagOutcome {
         decision: CopyDecision::DownloadUpload {
-            trigger: fallback_trigger,
+            trigger: relay.trigger,
         },
         metrics,
     })
+}
+
+/// What a `ServerSideCopy` node leaves for after its graph, when the job slot
+/// has been given back.
+#[derive(Default)]
+struct NativeCopyAnswer {
+    /// The server refused the copy at a capability boundary.
+    refused: StdMutex<Option<CopyFallbackTrigger>>,
+    /// The server accepted the copy as a job still to wait for.
+    job: StdMutex<Option<Box<dyn ServerCopyJob>>>,
 }
 
 fn copy_temp_path() -> Result<Arc<str>, ProviderError> {
@@ -1094,7 +1202,7 @@ async fn run_copy_shape(
     from: Arc<str>,
     to: Arc<str>,
     temp: Option<Arc<str>>,
-    fallback_trigger: Arc<StdMutex<Option<CopyFallbackTrigger>>>,
+    native_answer: Arc<NativeCopyAnswer>,
     observer: Arc<dyn DagObserver>,
 ) -> Result<(), ProviderError> {
     let endpoint = provider.endpoint_identity().await?;
@@ -1123,17 +1231,21 @@ async fn run_copy_shape(
             let to = Arc::clone(&to);
             let temp = temp.clone();
             let first_error = Arc::clone(&first_error);
-            let fallback_trigger = Arc::clone(&fallback_trigger);
+            let native_answer = Arc::clone(&native_answer);
             Box::pin(async move {
                 match node.kind {
                     TransferNodeKind::ServerSideCopy => {
-                        match provider.server_side_copy(&from, &to).await {
-                            Ok(()) => NodeOutcome::Completed,
+                        match provider.start_server_side_copy(&from, &to).await {
+                            Ok(job) => {
+                                *native_answer.job.lock().expect("copy job slot poisoned") = job;
+                                NodeOutcome::Completed
+                            }
                             Err(error)
                                 if crate::copy_fallback::should_attempt_copy_fallback(&error) =>
                             {
                                 let kind = TransferError::from_provider(&error).kind;
-                                *fallback_trigger
+                                *native_answer
+                                    .refused
                                     .lock()
                                     .expect("copy fallback trigger poisoned") =
                                     Some(CopyFallbackTrigger::ServerRejected { kind });
@@ -3775,6 +3887,115 @@ mod tests {
         );
         let dirs = state.dirs.lock().expect("copy mock dirs poisoned");
         assert!(!dirs.contains("/dst/sub"), "{dirs:?}");
+    }
+
+    /// CodeRabbit on #1752: a Stop pressed while the server refuses a file's
+    /// native copy moves none of its bytes through this computer, and one
+    /// pressed during the download uploads nothing.
+    #[tokio::test]
+    async fn a_stop_starts_no_further_leg_of_a_file_copy() {
+        struct StopAfter(Arc<CopyMockState>, fn(&CopyMockState) -> &AtomicU64);
+        impl ServerCopyObserver for StopAfter {
+            fn planned(&self, _: u64, _: Option<u64>) {}
+            fn object_done(&self, _: &str, _: Option<u64>) {}
+            fn should_stop(&self) -> bool {
+                (self.1)(&self.0).load(Ordering::SeqCst) > 0
+            }
+        }
+        type Counter = fn(&CopyMockState) -> &AtomicU64;
+        let after: [(Counter, u64); 2] = [
+            (|state| &state.server_copy_calls, 0),
+            (|state| &state.download_calls, 1),
+        ];
+        for (counter, downloads) in after {
+            let (provider, state) =
+                DagCopyMockProvider::new(true, Some(ProviderError::NotSupported("no".into())), 13);
+            let outcome = execute_copy_dag(
+                copy_handle(provider)
+                    .with_server_copy_observer(Arc::new(StopAfter(Arc::clone(&state), counter))),
+                "/src.bin".to_string(),
+                "/dst.bin".to_string(),
+                Arc::new(CollectingDagObserver::default()) as Arc<dyn DagObserver>,
+            )
+            .await;
+            assert!(
+                matches!(outcome, Err(ProviderError::Cancelled)),
+                "{outcome:?}"
+            );
+            assert_eq!(state.server_copy_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(state.download_calls.load(Ordering::SeqCst), downloads);
+            assert_eq!(state.upload_calls.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    /// CodeRabbit on #1752: a folder that is only a prefix, or only its
+    /// marker, has no object `stat` can answer for. Refused natively, or with
+    /// no native copy, it is copied as a folder. A missing source is still
+    /// not found, and an occupied destination is still refused.
+    #[tokio::test]
+    async fn a_folder_without_an_object_falls_back_as_a_folder() {
+        for native in [true, false] {
+            let refusal = || native.then(|| ProviderError::ServerError("HTTP 501".into()));
+            let copy = |provider, from: &str| {
+                execute_copy_dag(
+                    copy_handle(provider),
+                    from.to_string(),
+                    "/dst".to_string(),
+                    Arc::new(CollectingDagObserver::default()) as Arc<dyn DagObserver>,
+                )
+            };
+            let (provider, state) = DagCopyMockProvider::new(native, refusal(), 0);
+            state
+                .files
+                .lock()
+                .expect("copy mock files poisoned")
+                .insert("/src/a.txt".to_string(), b"alpha".to_vec());
+            copy(provider, "/src").await.expect("prefix-only folder");
+            assert_eq!(
+                state
+                    .files
+                    .lock()
+                    .expect("copy mock files poisoned")
+                    .get("/dst/a.txt")
+                    .map(Vec::as_slice),
+                Some(&b"alpha"[..])
+            );
+
+            let (provider, state) = DagCopyMockProvider::new(native, refusal(), 0);
+            state
+                .dirs
+                .lock()
+                .expect("copy mock dirs poisoned")
+                .insert("/src/".to_string());
+            copy(provider, "/src").await.expect("marker-only folder");
+            let made = state
+                .dirs
+                .lock()
+                .expect("copy mock dirs poisoned")
+                .contains("/dst");
+            assert!(made, "native: {native}");
+
+            let (provider, state) = DagCopyMockProvider::new(native, refusal(), 0);
+            let missing = copy(provider, "/nothing").await;
+            assert!(
+                matches!(missing, Err(ProviderError::NotFound(_))),
+                "{missing:?}"
+            );
+            assert_eq!(state.mkdir_calls.load(Ordering::SeqCst), 0);
+
+            let (provider, state) = DagCopyMockProvider::new(native, refusal(), 0);
+            {
+                let mut files = state.files.lock().expect("copy mock files poisoned");
+                files.insert("/src/a.txt".to_string(), b"alpha".to_vec());
+                files.insert("/dst/a.txt".to_string(), b"theirs".to_vec());
+            }
+            let occupied = copy(provider, "/src").await;
+            assert!(
+                matches!(occupied, Err(ProviderError::AlreadyExists(_))),
+                "{occupied:?}"
+            );
+            assert_eq!(state.upload_calls.load(Ordering::SeqCst), 0);
+        }
     }
 
     #[tokio::test]
