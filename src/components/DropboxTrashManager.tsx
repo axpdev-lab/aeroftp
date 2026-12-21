@@ -9,6 +9,7 @@ import { useDraggableModal } from '../hooks/useDraggableModal';
 import { useGuardedClose } from '../hooks/useGuardedClose';
 import { GuardedCloseConfirm } from './GuardedCloseConfirm';
 import { TrashTable, type TrashRow } from './Trash/TrashTable';
+import { TrashConfirmDialog } from './Trash/TrashConfirmDialog';
 import { useHumanizedLog } from '../hooks/useHumanizedLog';
 
 interface TrashEntry {
@@ -44,6 +45,9 @@ export function DropboxTrashManager({ onClose, onRefreshFiles, currentPath }: Dr
   const [accountType, setAccountType] = useState<string | null>(null);
   const canPurge = accountType === 'business';
   const [pendingDeleteConfirm, setPendingDeleteConfirm] = useState(false);
+  // A confirmation is about the selection it opened on: a selection that
+  // changes under it closes it, so a yes never acts on other rows.
+  useEffect(() => { setPendingDeleteConfirm(false); }, [selected]);
   const [pendingEmptyConfirm, setPendingEmptyConfirm] = useState(false);
   const selectedFolder = items.some(item => selected.has(item.path) && item.is_dir);
 
@@ -290,42 +294,22 @@ export function DropboxTrashManager({ onClose, onRefreshFiles, currentPath }: Dr
         </div>
       </div>
 
-      {/* Permanent delete confirm (selected items) */}
       {pendingDeleteConfirm && (
-        <div className="fixed inset-0 z-[10000] bg-black/50 flex items-center justify-center" role="dialog" aria-modal="true" onClick={() => setPendingDeleteConfirm(false)}>
-          <div className="bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-lg p-6 shadow-2xl max-w-sm animate-scale-in" onClick={e => e.stopPropagation()}>
-            <p className="text-gray-900 dark:text-gray-100 mb-4">
-              {t('contextMenu.permanentDeleteConfirm', { count: selected.size })}
-            </p>
-            <div className="flex justify-end gap-2">
-              <button onClick={() => setPendingDeleteConfirm(false)} className="px-3 py-1.5 text-sm rounded bg-gray-200 hover:bg-gray-300 dark:bg-gray-700 dark:hover:bg-gray-600 text-gray-900 dark:text-gray-100">
-                {t('common.cancel')}
-              </button>
-              <button onClick={confirmPermanentDelete} className="px-3 py-1.5 text-sm rounded bg-red-600 hover:bg-red-700 text-white">
-                {t('contextMenu.permanentDelete')}
-              </button>
-            </div>
-          </div>
-        </div>
+        <TrashConfirmDialog
+          message={t('contextMenu.permanentDeleteConfirm', { count: selected.size })}
+          confirmLabel={t('contextMenu.permanentDelete')}
+          onCancel={() => setPendingDeleteConfirm(false)}
+          onConfirm={confirmPermanentDelete}
+        />
       )}
 
-      {/* Empty Trash confirm (all items) */}
       {pendingEmptyConfirm && (
-        <div className="fixed inset-0 z-[10000] bg-black/50 flex items-center justify-center" role="dialog" aria-modal="true" onClick={() => setPendingEmptyConfirm(false)}>
-          <div className="bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-lg p-6 shadow-2xl max-w-sm animate-scale-in" onClick={e => e.stopPropagation()}>
-            <p className="text-gray-900 dark:text-gray-100 mb-4">
-              {t('contextMenu.emptyTrashConfirm')}
-            </p>
-            <div className="flex justify-end gap-2">
-              <button onClick={() => setPendingEmptyConfirm(false)} className="px-3 py-1.5 text-sm rounded bg-gray-200 hover:bg-gray-300 dark:bg-gray-700 dark:hover:bg-gray-600 text-gray-900 dark:text-gray-100">
-                {t('common.cancel')}
-              </button>
-              <button onClick={confirmEmptyTrash} className="px-3 py-1.5 text-sm rounded bg-red-600 hover:bg-red-700 text-white">
-                {t('contextMenu.emptyTrash')}
-              </button>
-            </div>
-          </div>
-        </div>
+        <TrashConfirmDialog
+          message={t('contextMenu.emptyTrashConfirm')}
+          confirmLabel={t('contextMenu.emptyTrash')}
+          onCancel={() => setPendingEmptyConfirm(false)}
+          onConfirm={confirmEmptyTrash}
+        />
       )}
       {guarded.confirmOpen && guarded.confirmKind && (
         <GuardedCloseConfirm kind={guarded.confirmKind} canAbort={guarded.canAbort} onKeep={guarded.cancelConfirm} onConfirm={guarded.confirmAndClose} />
