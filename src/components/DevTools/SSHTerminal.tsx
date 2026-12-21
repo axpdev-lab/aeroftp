@@ -475,6 +475,12 @@ interface SSHTerminalProps {
     onCheckHostKey?: (host: string, port: number) => Promise<boolean>;
 }
 
+/** Close a backend session of either kind, best effort. */
+const closeSession = (sessionId: string) => {
+    const command = sessionId.startsWith('ssh-shell-') ? 'ssh_shell_close' : 'pty_close';
+    invoke(command, { sessionId }).catch(() => {});
+};
+
 export const SSHTerminal: React.FC<SSHTerminalProps> = ({
     className = '',
     localPath = '~',
@@ -483,6 +489,8 @@ export const SSHTerminal: React.FC<SSHTerminalProps> = ({
     onCheckHostKey,
 }) => {
     const t = useTranslation();
+    // False once unmounted; set by the cleanup effect of each mount.
+    const mounted = useRef(false);
     // Settings
     const [settings, setSettings] = useState<TerminalSettings>(loadSettingsSync);
     // Hydrate from vault on mount and after unlock; the localStorage fallback
@@ -884,6 +892,13 @@ export const SSHTerminal: React.FC<SSHTerminalProps> = ({
                 sessionId = match ? match[1] : undefined;
             }
 
+            // The tab, or the whole panel, was closed while the shell opened:
+            // nobody is left to close the session later.
+            if (!mounted.current || !xtermInstances.current.has(tabId)) {
+                if (sessionId) closeSession(sessionId);
+                return;
+            }
+
             if (sessionId) {
                 ptySessionIds.current.set(tabId, sessionId);
             }
@@ -1047,7 +1062,9 @@ export const SSHTerminal: React.FC<SSHTerminalProps> = ({
 
     // Cleanup on unmount: dispose every tab
     useEffect(() => {
+        mounted.current = true;
         return () => {
+            mounted.current = false;
             xtermInstances.current.forEach((xterm, tabId) => {
                 disposeTabListeners(tabId);
                 disposeXtermHandlers(tabId);
@@ -1055,9 +1072,7 @@ export const SSHTerminal: React.FC<SSHTerminalProps> = ({
             });
             connectedTabs.current.forEach((tabId) => {
                 const sessionId = ptySessionIds.current.get(tabId);
-                if (sessionId) {
-                    invoke('pty_close', { sessionId }).catch(() => {});
-                }
+                if (sessionId) closeSession(sessionId);
             });
         };
     }, [disposeTabListeners, disposeXtermHandlers]);
