@@ -643,6 +643,48 @@ pub async fn hand_over_resumable_part(from: &Path, to: &Path) -> std::io::Result
         .map_err(std::io::Error::other)?
 }
 
+/// [`hand_over_resumable_part`] for a caller that owns `keep`, the owner of
+/// the folder `to` lives in, and gets it back with the result. `keep` goes
+/// with the blocking handover and comes back through a channel, and it must
+/// be the one that gives the part back: its `Drop` hands what is at `to`
+/// back to `from` before the folder goes, as [`hand_over_resumable_part_on_close`]
+/// does for a stage. When the caller's future is dropped while the
+/// handover runs, or after the worker gave `keep` to the channel and before
+/// the caller took it (CodeRabbit review 6434452413 on #1666), `keep` is
+/// dropped where it is, and its `Drop` is the one hand-back: the folder
+/// never goes with the part still in it, and nothing else gives it back. An
+/// `Err` says the handover's worker itself failed, and `keep` went with it.
+pub async fn hand_over_resumable_part_into<K: Send + 'static>(
+    from: &Path,
+    to: &Path,
+    keep: K,
+) -> std::io::Result<(std::io::Result<bool>, K)> {
+    match part_settlement::key(&AtomicFile::temp_path_for(from)).await {
+        Ok(key) => {
+            if part_settlement::wait(&key).await.is_err() {
+                return Ok((Ok(false), keep));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((Ok(false), keep)),
+        Err(e) => return Ok((Err(e), keep)),
+    }
+    let (from, to) = (from.to_path_buf(), to.to_path_buf());
+    let (sent, received) = tokio::sync::oneshot::channel();
+    tokio::task::spawn_blocking(move || {
+        let handed = hand_over_resumable_part_now(&from, &to);
+        #[cfg(test)]
+        hand_over_hook::after_the_worker(&to);
+        // A caller gone already gets nothing: `keep` comes back in the
+        // error and is dropped here, and its `Drop` gives the part back.
+        let delivered = sent.send((handed, keep)).is_ok();
+        #[cfg(test)]
+        hand_over_hook::after_the_send(&to, delivered);
+        #[cfg(not(test))]
+        let _ = delivered;
+    });
+    received.await.map_err(std::io::Error::other)
+}
+
 /// [`hand_over_resumable_part`] for an owner that closes in a `Drop` and
 /// cannot await; `keep` (the folder `from` lives in) is dropped after it.
 /// It runs here, unless the attempt that left the part was abandoned and has
@@ -1025,6 +1067,57 @@ mod hand_over_hook {
     pub(super) fn after_the_part() {
         if let Some(hook) = AFTER_THE_PART.with(|slot| slot.borrow_mut().take()) {
             hook();
+        }
+    }
+
+    type WorkerHooks =
+        std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, Box<dyn FnOnce() + Send>>>;
+
+    /// Keyed by the handover's `to`: the worker runs on a blocking thread,
+    /// where a thread-local hook set by the test is not seen.
+    static AFTER_THE_WORKER: std::sync::LazyLock<WorkerHooks> =
+        std::sync::LazyLock::new(Default::default);
+
+    /// Runs `hook` once, on the worker of the next blocking handover into
+    /// `to`, after its handover and before it gives its result back.
+    pub(super) fn set_after_the_worker(to: &std::path::Path, hook: impl FnOnce() + Send + 'static) {
+        AFTER_THE_WORKER
+            .lock()
+            .unwrap()
+            .insert(to.to_path_buf(), Box::new(hook));
+    }
+
+    pub(super) fn after_the_worker(to: &std::path::Path) {
+        let hook = AFTER_THE_WORKER.lock().unwrap().remove(to);
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    type SendHooks = std::sync::Mutex<
+        std::collections::HashMap<std::path::PathBuf, Box<dyn FnOnce(bool) + Send>>,
+    >;
+
+    static AFTER_THE_SEND: std::sync::LazyLock<SendHooks> =
+        std::sync::LazyLock::new(Default::default);
+
+    /// Runs `hook` once, on the worker of the next blocking handover into
+    /// `to`, once it gave its result to the channel: `true` when the caller
+    /// was still there to receive it.
+    pub(super) fn set_after_the_send(
+        to: &std::path::Path,
+        hook: impl FnOnce(bool) + Send + 'static,
+    ) {
+        AFTER_THE_SEND
+            .lock()
+            .unwrap()
+            .insert(to.to_path_buf(), Box::new(hook));
+    }
+
+    pub(super) fn after_the_send(to: &std::path::Path, delivered: bool) {
+        let hook = AFTER_THE_SEND.lock().unwrap().remove(to);
+        if let Some(hook) = hook {
+            hook(delivered);
         }
     }
 
@@ -4266,6 +4359,122 @@ mod tests {
             40,
             "the target still resumes from its part"
         );
+    }
+
+    /// What owns a stage in the tests below, as `ClassicFallbackStage`
+    /// does: it gives the part at `staged` back to `target` when it goes.
+    struct OwnedStage {
+        staged: PathBuf,
+        target: PathBuf,
+        dir: Option<tempfile::TempDir>,
+    }
+
+    impl Drop for OwnedStage {
+        fn drop(&mut self) {
+            hand_over_resumable_part_on_close(
+                self.staged.clone(),
+                self.target.clone(),
+                self.dir.take(),
+            );
+        }
+    }
+
+    /// CodeRabbit review 6434452413 on #1666: the handover into a stage ran
+    /// on a blocking worker with paths only, while its caller owned the
+    /// stage; a caller's future dropped once the part and its record were in
+    /// the stage removed the stage with them, and the resumable part was
+    /// lost. The stage's owner now goes with the worker and comes back
+    /// through a channel, and its `Drop` is the one hand-back. Both moments
+    /// a caller can go are made here, deterministically: while the worker
+    /// still holds the stage (the worker's send then finds no caller), and
+    /// after the worker gave it to the channel (the send succeeded, and the
+    /// future is dropped without being polled again). Each time the stage
+    /// goes, and the target has its part, the same record, and resumes from
+    /// it.
+    #[tokio::test]
+    async fn a_handover_whose_caller_goes_gives_the_part_back_before_the_stage_goes() {
+        if hand_over_refused_here().await {
+            return;
+        }
+        let waker = std::task::Waker::noop();
+        let mut context = std::task::Context::from_waker(waker);
+        let wait = std::time::Duration::from_secs(10);
+        for after_the_send in [false, true] {
+            let v1 = version(100, Some("\"v1\""), None);
+            let dir = tempfile::tempdir().unwrap();
+            let from = dir.path().join("f.bin");
+            leave_part(from.to_str().unwrap(), &v1, &[b'a'; 40]).await;
+            settle_part(&from).await;
+            let record = std::fs::read(part_record_path_for(&from)).unwrap();
+            let folder = tempfile::tempdir_in(dir.path()).unwrap();
+            let stage_path = folder.path().to_path_buf();
+            let to = stage_path.join("f.bin");
+            let stage = OwnedStage {
+                staged: to.clone(),
+                target: from.clone(),
+                dir: Some(folder),
+            };
+            let (reached, at_the_worker) = std::sync::mpsc::channel::<()>();
+            let (go, gate) = std::sync::mpsc::channel::<()>();
+            let (sent, send_done) = std::sync::mpsc::channel::<bool>();
+            let in_the_stage = part_record_path_for(&to);
+            hand_over_hook::set_after_the_worker(&to, move || {
+                assert!(
+                    in_the_stage.exists(),
+                    "the part and its record are in the stage"
+                );
+                let _ = reached.send(());
+                let _ = gate.recv();
+            });
+            hand_over_hook::set_after_the_send(&to, move |delivered| {
+                let _ = sent.send(delivered);
+            });
+            let mut handover = Box::pin(hand_over_resumable_part_into(&from, &to, stage));
+            // Polled by hand until the worker holds the stage.
+            let deadline = std::time::Instant::now() + wait;
+            while at_the_worker.try_recv().is_err() {
+                assert!(
+                    std::future::Future::poll(handover.as_mut(), &mut context).is_pending(),
+                    "the handover waits at the worker"
+                );
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the worker is reached"
+                );
+                tokio::task::yield_now().await;
+            }
+            if after_the_send {
+                go.send(()).unwrap();
+                assert!(
+                    send_done.recv_timeout(wait).unwrap(),
+                    "the worker gave the stage to a caller still there"
+                );
+                drop(handover);
+            } else {
+                drop(handover);
+                go.send(()).unwrap();
+                assert!(
+                    !send_done.recv_timeout(wait).unwrap(),
+                    "the worker found no caller"
+                );
+            }
+            let deadline = std::time::Instant::now() + wait;
+            while stage_path.exists() {
+                assert!(std::time::Instant::now() < deadline, "the stage goes");
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            assert_eq!(
+                std::fs::read(AtomicFile::temp_path_for(&from)).unwrap(),
+                [b'a'; 40],
+                "the target has its part back ({after_the_send})"
+            );
+            assert_eq!(
+                std::fs::read(part_record_path_for(&from)).unwrap(),
+                record,
+                "and its record ({after_the_send})"
+            );
+            assert_eq!(resumable_part_len(&from).await, 40, "and resumes from it");
+        }
     }
 
     /// Where the claims take no lock (every platform but Linux, and network

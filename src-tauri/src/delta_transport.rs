@@ -85,10 +85,22 @@ pub trait ClassicFallbackMetadata: Send + Sync + std::fmt::Debug {
     /// produced and has not published yet: a fresh native session reads the
     /// remote file at `remote_path` again and, with `staged` as the basis,
     /// replaces it atomically by the content, extended attributes and access
-    /// ACL of that one session. `Ok` carries the session's warnings. On
+    /// ACL of that one session. `Ok` carries the session's warnings and the
+    /// file bytes it carried ([`BoundMetadata`]). On
     /// `Err` (no session can bind, or the session failed) `staged` holds a
     /// complete file without the metadata.
-    async fn bind(&self, remote_path: &str, staged: &Path) -> Result<Vec<String>, RsyncError>;
+    async fn bind(&self, remote_path: &str, staged: &Path) -> Result<BoundMetadata, RsyncError>;
+}
+
+/// What a successful [`ClassicFallbackMetadata::bind`] reports.
+#[derive(Debug, Default)]
+pub struct BoundMetadata {
+    /// The session's warnings.
+    pub warnings: Vec<String>,
+    /// The file bytes the session carried as literal data: the transfer
+    /// work of its second read, beyond the blocks the staged file already
+    /// held (rsync's `literal_data`).
+    pub carried: u64,
 }
 
 /// Why a [`ClassicFallbackMetadata`] that cannot bind loses the metadata.

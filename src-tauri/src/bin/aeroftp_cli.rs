@@ -10846,26 +10846,6 @@ fn session_transfer_add(bytes: u64) -> u64 {
     SESSION_TRANSFERRED_BYTES.fetch_add(bytes, Ordering::Relaxed) + bytes
 }
 
-/// Counts `now` bytes for a file the session counted at `counted`, as when a
-/// staged download's bind replaced the file with one of another size.
-#[cfg(feature = "aerorsync")]
-fn session_transfer_recount(counted: u64, now: u64) {
-    recount_on(&SESSION_TRANSFERRED_BYTES, counted, now);
-}
-
-/// [`session_transfer_recount`] on `counter`: it moves by the difference,
-/// never below zero.
-#[cfg(feature = "aerorsync")]
-fn recount_on(counter: &AtomicU64, counted: u64, now: u64) {
-    if now >= counted {
-        counter.fetch_add(now - counted, Ordering::Relaxed);
-    } else {
-        let _ = counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
-            Some(v.saturating_sub(counted - now))
-        });
-    }
-}
-
 /// Truncate a batch file list to the remaining `--max-transfer` session
 /// budget, returning `(kept, skipped)`. File-granular, mirroring the
 /// legacy per-file `session_transfer_exceeded` check: a file is started
@@ -12122,22 +12102,22 @@ async fn download_staged_on(
         Some(cancelled),
     )
     .await?;
-    // What the classic download counted for --max-transfer: the bind may
-    // replace the stage by a fresh read of another size.
-    let counted = std::fs::metadata(&staged).map(|m| m.len()).unwrap_or(0);
     if let Some(refused) = refusal.and_then(BindRefusal::current) {
         return Err(TransferOnError::about_the_file(format!(
             "refused: {refused}"
         )));
     }
-    let warnings = stage
-        .commit_until(&remote_path, || cancelled.load(Ordering::Relaxed))
+    let (warnings, carried) = stage
+        .commit_counted_until(&remote_path, || cancelled.load(Ordering::Relaxed))
         .await
         .map_err(TransferOnError::bind_failed)?;
-    let committed = std::fs::metadata(&local_path)
-        .map(|m| m.len())
-        .unwrap_or(counted);
-    session_transfer_recount(counted, committed);
+    // The classic download counted what it read for --max-transfer; the
+    // bind is a second read of the remote file, and what it carried is
+    // counted on top (CodeRabbit review 6434452413 on #1666): the counter
+    // holds the transfer work of both reads, each byte once, so a bind that
+    // brings a new revision counts its new bytes and a bind that finds the
+    // staged file current counts none.
+    session_transfer_add(carried);
     Ok((sync_local_state(&local_path), warnings))
 }
 
@@ -111207,7 +111187,10 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
                 &self,
                 _remote_path: &str,
                 _staged: &Path,
-            ) -> Result<Vec<String>, ftp_client_gui_lib::rsync_over_ssh::RsyncError> {
+            ) -> Result<
+                ftp_client_gui_lib::delta_transport::BoundMetadata,
+                ftp_client_gui_lib::rsync_over_ssh::RsyncError,
+            > {
                 self.entered.notify_one();
                 std::future::pending().await
             }
@@ -111290,13 +111273,19 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
             &self,
             _remote_path: &str,
             staged: &Path,
-        ) -> Result<Vec<String>, ftp_client_gui_lib::rsync_over_ssh::RsyncError> {
+        ) -> Result<
+            ftp_client_gui_lib::delta_transport::BoundMetadata,
+            ftp_client_gui_lib::rsync_over_ssh::RsyncError,
+        > {
             self.ran.store(true, Ordering::Relaxed);
             if let Some(bytes) = self.writes {
                 std::fs::write(staged, bytes)
                     .map_err(ftp_client_gui_lib::rsync_over_ssh::RsyncError::Io)?;
             }
-            Ok(Vec::new())
+            Ok(ftp_client_gui_lib::delta_transport::BoundMetadata {
+                warnings: Vec::new(),
+                carried: self.writes.map_or(0, |bytes| bytes.len() as u64),
+            })
         }
     }
 
@@ -111430,28 +111419,10 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
         );
     }
 
-    /// CodeRabbit on #1666 (review 6431368305): the session counter takes a
-    /// file at its new size when a staged download's bind replaced it, in
-    /// either direction, and never wraps below zero.
-    #[cfg(feature = "aerorsync")]
-    #[test]
-    fn a_recount_moves_the_session_counter_to_the_new_size() {
-        // On a counter of its own: downloads in tests that do not take the
-        // session lock add to the global one while this runs.
-        let counter = AtomicU64::new(10);
-        recount_on(&counter, 10, 100);
-        assert_eq!(counter.load(Ordering::Relaxed), 100);
-        recount_on(&counter, 100, 40);
-        assert_eq!(counter.load(Ordering::Relaxed), 40);
-        recount_on(&counter, 90, 0);
-        assert_eq!(counter.load(Ordering::Relaxed), 0);
-        recount_on(&counter, 7, 7);
-        assert_eq!(counter.load(Ordering::Relaxed), 0);
-    }
-
     /// CodeRabbit on #1666 (review 6431368305): a 10-byte classic download
-    /// whose bind publishes 100 bytes counts the 100 for --max-transfer, so
-    /// a 50-byte budget refuses the next file. Downloads in tests that do
+    /// whose bind publishes 100 new bytes counts the 100 for --max-transfer
+    /// (on top of the 10 the classic read took, review 6434452413), so a
+    /// 50-byte budget refuses the next file. Downloads in tests that do
     /// not take the lock may add bytes meanwhile, never remove them, so the
     /// count is checked from below.
     #[cfg(feature = "aerorsync")]
@@ -111509,6 +111480,57 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
         .await
         .expect_err("the budget is spent");
         assert_eq!(next.message, "max-transfer limit reached");
+        SESSION_TRANSFERRED_BYTES.store(0, Ordering::Relaxed);
+    }
+
+    /// CodeRabbit review 6434452413 on #1666: the bind of a staged download
+    /// is a second read of the remote file, and what it carried never
+    /// reached the counter: the CLI took the published size in place of the
+    /// classic read's. The counter now holds both reads, each byte once: a
+    /// 10-byte classic read whose bind carries 4 new bytes counts 14, and a
+    /// bind that carries nothing adds nothing. Downloads in tests that do
+    /// not take the lock may add bytes meanwhile, never remove them, so the
+    /// counts are checked as a difference from below and the exact sum is
+    /// the classic read plus what the bind reported.
+    #[cfg(feature = "aerorsync")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_bind_counts_what_it_carried_on_top_of_the_classic_read() {
+        let _session = SESSION_TRANSFER_TEST_LOCK.lock().await;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let state = WorkerFake::state();
+        state
+            .lock()
+            .unwrap()
+            .files
+            .insert("/root/down.bin".to_string(), vec![1u8; 10]);
+        let cli = test_cli();
+        let mut conn = WorkerFake::held(&state);
+        let cancelled = AtomicBool::new(false);
+        for (writes, carried) in [(Some(&[2u8; 4][..]), 4), (None, 0)] {
+            SESSION_TRANSFERRED_BYTES.store(0, Ordering::Relaxed);
+            let owed: Arc<dyn ftp_client_gui_lib::delta_transport::ClassicFallbackMetadata> =
+                Arc::new(RecordedBind {
+                    writes,
+                    ..RecordedBind::default()
+                });
+            download_staged_on(
+                conn.as_mut(),
+                &owed,
+                "/root/down.bin".to_string(),
+                dir.path().join("down.bin").to_string_lossy().into_owned(),
+                None,
+                &cli,
+                None,
+                None,
+                None,
+                &cancelled,
+                None,
+            )
+            .await
+            .expect("the staged download publishes");
+            let counted = SESSION_TRANSFERRED_BYTES.load(Ordering::Relaxed);
+            assert!(counted >= 10 + carried, "both reads are counted: {counted}");
+        }
         SESSION_TRANSFERRED_BYTES.store(0, Ordering::Relaxed);
     }
 
@@ -111629,7 +111651,10 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
                 &self,
                 _remote_path: &str,
                 _staged: &Path,
-            ) -> Result<Vec<String>, ftp_client_gui_lib::rsync_over_ssh::RsyncError> {
+            ) -> Result<
+                ftp_client_gui_lib::delta_transport::BoundMetadata,
+                ftp_client_gui_lib::rsync_over_ssh::RsyncError,
+            > {
                 self.ran.store(true, Ordering::Relaxed);
                 Err(
                     ftp_client_gui_lib::rsync_over_ssh::RsyncError::HardRejection(

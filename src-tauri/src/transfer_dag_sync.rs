@@ -4272,7 +4272,7 @@ mod tests {
                 &self,
                 _remote_path: &str,
                 _staged: &std::path::Path,
-            ) -> Result<Vec<String>, RsyncError> {
+            ) -> Result<crate::delta_transport::BoundMetadata, RsyncError> {
                 Err(RsyncError::HardRejection(self.0.to_string()))
             }
         }

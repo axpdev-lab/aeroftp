@@ -383,25 +383,49 @@ impl ClassicFallbackStage {
                     target.display()
                 )
             })?;
+        // On Windows a new folder takes the access its parent hands down, so
+        // an account granted inheritable write next to the target could
+        // write in the stage and replace the staged file between the bind
+        // and the rename (CodeRabbit review 6434452413 on #1666). While the
+        // stage is still empty, before the classic writer starts, it gets a
+        // protected access list for this user, SYSTEM and Administrators
+        // only, set and read back on its handle, which what is made in it
+        // inherits; a stage that cannot be restricted is refused. The file
+        // gets the access of its destination before the rename
+        // ([`Self::commit_until`]).
+        #[cfg(windows)]
+        crate::windows_acl::restrict_new_folder_to_owner(dir.path()).map_err(|e| {
+            format!(
+                "stage the download of {}: the stage could not be kept private: {e}",
+                target.display()
+            )
+        })?;
         let staged = dir.path().join(name);
         // A part an earlier attempt left for the target goes on in the stage:
         // the stage's name is new at every attempt, so it would never be
         // found there otherwise. It goes back when the stage closes
         // unpublished (`Drop`).
-        if let Err(e) =
-            crate::providers::atomic_write::hand_over_resumable_part(target, &staged).await
-        {
+        // The stage is built first and goes with the handover, which gives
+        // it back: a caller dropped meanwhile, before or after the handover
+        // gave it to the channel, drops the stage where it is, and its
+        // `Drop` gives the part back to the target before the folder goes.
+        let stage = Self {
+            owed: Arc::clone(owed),
+            staged: staged.clone(),
+            target: target.to_path_buf(),
+            dir: Some(dir),
+        };
+        let (handed, stage) =
+            crate::providers::atomic_write::hand_over_resumable_part_into(target, &staged, stage)
+                .await
+                .map_err(|e| format!("stage the download of {}: {e}", target.display()))?;
+        if let Err(e) = handed {
             tracing::warn!(
                 "the partial download of {} could not be resumed in its stage: {e}",
                 target.display()
             );
         }
-        Ok(Self {
-            owed: Arc::clone(owed),
-            staged,
-            target: target.to_path_buf(),
-            dir: Some(dir),
-        })
+        Ok(stage)
     }
 
     /// The path the classic download writes.
@@ -435,6 +459,21 @@ impl ClassicFallbackStage {
         remote_path: &str,
         stopped: impl Fn() -> bool,
     ) -> Result<Vec<String>, String> {
+        self.commit_counted_until(remote_path, stopped)
+            .await
+            .map(|(warnings, _)| warnings)
+    }
+
+    /// [`Self::commit_until`] that also gives the file bytes the bind
+    /// carried ([`crate::delta_transport::BoundMetadata::carried`]), 0 when
+    /// no bind ran or it failed: the transfer work of the bind's second
+    /// read, for a caller that counts what it transferred (CodeRabbit
+    /// review 6434452413 on #1666).
+    pub async fn commit_counted_until(
+        self,
+        remote_path: &str,
+        stopped: impl Fn() -> bool,
+    ) -> Result<(Vec<String>, u64), String> {
         let cancelled = || Err(RsyncError::Cancelled.to_string());
         if stopped() {
             return cancelled();
@@ -458,13 +497,17 @@ impl ClassicFallbackStage {
             () = stop => return cancelled(),
             bound = bind => bound,
         };
-        let warnings = match bound {
+        let (warnings, carried) = match bound {
             // A soft loss's warnings can quote what the peer printed: the
             // same redaction as the refusals below.
-            Ok(warnings) => warnings
-                .iter()
-                .map(|warning| sanitize_rsync_message(warning))
-                .collect(),
+            Ok(bound) => (
+                bound
+                    .warnings
+                    .iter()
+                    .map(|warning| sanitize_rsync_message(warning))
+                    .collect(),
+                bound.carried,
+            ),
             Err(RsyncError::HardRejection(msg))
                 if !crate::rsync_over_ssh::is_transient_native_envelope(&msg) =>
             {
@@ -483,7 +526,7 @@ impl ClassicFallbackStage {
                 if self.owed.fail_on_metadata_loss() {
                     return Err(format!("{loss}; the loss is refused"));
                 }
-                vec![loss]
+                (vec![loss], 0)
             }
         };
         if stopped() {
@@ -491,9 +534,21 @@ impl ClassicFallbackStage {
         }
         #[cfg(target_os = "macos")]
         self.inherit_target_access()?;
+        // The staged file inherited the stage's owner-only list: it gets the
+        // one a new file next to the target has, with its inherited entries
+        // still marked inherited, read back before the rename.
+        #[cfg(windows)]
+        crate::windows_dacl::take_from_probe(&self.staged, false, false, &self.target).map_err(
+            |e| {
+                format!(
+                    "publish {}: the access a new file there gets could not be set: {e}",
+                    self.target.display()
+                )
+            },
+        )?;
         std::fs::rename(&self.staged, &self.target)
             .map_err(|e| format!("publish {}: {e}", self.target.display()))?;
-        Ok(warnings)
+        Ok((warnings, carried))
     }
 
     /// Give the staged file the ACL entries a new file next to the target
@@ -1438,7 +1493,11 @@ mod tests {
         fn fail_on_metadata_loss(&self) -> bool {
             self.strict
         }
-        async fn bind(&self, remote_path: &str, staged: &Path) -> Result<Vec<String>, RsyncError> {
+        async fn bind(
+            &self,
+            remote_path: &str,
+            staged: &Path,
+        ) -> Result<crate::delta_transport::BoundMetadata, RsyncError> {
             self.seen.lock().unwrap().push(BindCall {
                 remote_path: remote_path.to_string(),
                 staged: std::fs::read(staged).unwrap_or_default(),
@@ -1450,7 +1509,10 @@ mod tests {
             if let Some(bytes) = self.writes {
                 std::fs::write(staged, bytes).map_err(RsyncError::Io)?;
             }
-            Ok(vec![self.warns.unwrap_or("bound").to_string()])
+            Ok(crate::delta_transport::BoundMetadata {
+                warnings: vec![self.warns.unwrap_or("bound").to_string()],
+                carried: self.writes.map_or(0, |bytes| bytes.len() as u64),
+            })
         }
     }
 
@@ -1562,6 +1624,58 @@ mod tests {
                 .unwrap()
                 .contains("nobody"),
             "the inherited entry names the account"
+        );
+        assert_eq!(std::fs::read(&target).unwrap(), b"new");
+        assert!(!folder.exists(), "the stage is gone");
+    }
+
+    /// CodeRabbit review 6434452413 on #1666: on Windows a stage took the
+    /// access its parent hands down, so an account granted inheritable
+    /// write next to the target could write in it. The stage and the file
+    /// in it now hold an owner-only list (here: no entry for Guests, whom
+    /// the folder grants modify for inheritance), and the published file
+    /// reads as one made in the folder.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_windows_stage_holds_no_inherited_access_and_the_file_gets_it_back() {
+        // S-1-5-32-546, BUILTIN\Guests, as a SID's bytes.
+        const GUESTS: [u8; 16] = [1, 2, 0, 0, 0, 0, 0, 5, 0x20, 0, 0, 0, 0x22, 0x02, 0, 0];
+        let names_guests = |bytes: &[u8]| bytes.windows(GUESTS.len()).any(|w| w == GUESTS);
+        let dacl = |path: &Path| crate::windows_dacl::of(path, false).unwrap();
+        let owed = owed(false, false);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let granted = std::process::Command::new("icacls")
+            .arg(dir.path())
+            .args(["/grant", "*S-1-5-32-546:(OI)(CI)(M)"])
+            .output()
+            .expect("icacls runs");
+        assert!(
+            granted.status.success(),
+            "icacls refused: {}",
+            String::from_utf8_lossy(&granted.stderr)
+        );
+        let reference = dir.path().join("reference.bin");
+        std::fs::write(&reference, b"made here").unwrap();
+        assert!(
+            names_guests(&dacl(&reference)),
+            "a file made there grants Guests"
+        );
+        let target = dir.path().join("file.bin");
+        let stage = ClassicFallbackStage::open_owed(&owed, &target)
+            .await
+            .expect("a stage");
+        let folder = stage.path().parent().unwrap().to_path_buf();
+        assert!(
+            !names_guests(&dacl(&folder)),
+            "the stage grants Guests nothing"
+        );
+        std::fs::write(stage.path(), b"new").expect("classic writes the stage");
+        assert!(!names_guests(&dacl(stage.path())), "nor the file in it");
+        stage.commit("/remote/file.bin").await.expect("published");
+        assert_eq!(
+            dacl(&target),
+            dacl(&reference),
+            "the access of a file made there"
         );
         assert_eq!(std::fs::read(&target).unwrap(), b"new");
         assert!(!folder.exists(), "the stage is gone");
@@ -3594,14 +3708,18 @@ mod tests {
         fn fail_on_metadata_loss(&self) -> bool {
             true
         }
-        async fn bind(&self, _remote_path: &str, staged: &Path) -> Result<Vec<String>, RsyncError> {
+        async fn bind(
+            &self,
+            _remote_path: &str,
+            staged: &Path,
+        ) -> Result<crate::delta_transport::BoundMetadata, RsyncError> {
             self.entered.notify_one();
             self.release.notified().await;
             std::fs::write(staged, b"bound").map_err(RsyncError::Io)?;
             if let Some(stop) = &self.stop_on_return {
                 stop.store(true, std::sync::atomic::Ordering::SeqCst);
             }
-            Ok(Vec::new())
+            Ok(crate::delta_transport::BoundMetadata::default())
         }
     }
 

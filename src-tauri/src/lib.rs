@@ -10206,11 +10206,11 @@ fn give_destination_access(
     }
     #[cfg(target_os = "linux")]
     if !merged {
-        linux_acl::take_from_probe(&std::fs::File::open(staged)?, meta.is_dir(), probe_at)?;
+        linux_acl::take_from_probe(&open_staged(staged)?, meta.is_dir(), probe_at)?;
     }
     #[cfg(target_os = "macos")]
     if !merged {
-        let target = std::fs::File::open(staged)?;
+        let target = open_staged(staged)?;
         if meta.is_dir() {
             macos_acl::copy_from(
                 None,
@@ -10244,6 +10244,42 @@ fn give_destination_access(
         }
     }
     Ok(())
+}
+
+/// Opens the prepared entry `staged` for the access step. The copy keeps
+/// each file's source mode, so a file without its owner's read bit (a 0040
+/// file of another account, read through its group) is this account's own
+/// and refuses a read open, where the move worked before it took the access
+/// of its destination (CodeRabbit review 6434452413 on #1666). There, and
+/// only for an entry of this account, its owner's read bit is given for the
+/// open and taken back on the new descriptor before anything reads or sets
+/// its access: the access step runs as for any other file, and the mode it
+/// keeps is the source's. The entry is in the move's private folder
+/// (owner-only, and on macOS with no ACL entry), so no other account can
+/// reach it meanwhile, and nothing is published in between.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn open_staged(staged: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let refused = match std::fs::File::open(staged) {
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => e,
+        opened => return opened,
+    };
+    let meta = std::fs::symlink_metadata(staged)?;
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let mine = meta.uid() == unsafe { libc::geteuid() };
+    let mode = meta.permissions().mode() & 0o7777;
+    if !mine || !(meta.is_file() || meta.is_dir()) || mode & 0o400 != 0 {
+        return Err(refused);
+    }
+    std::fs::set_permissions(staged, std::fs::Permissions::from_mode(mode | 0o400))?;
+    let opened = std::fs::File::open(staged);
+    let taken_back = match &opened {
+        Ok(file) => file.set_permissions(std::fs::Permissions::from_mode(mode)),
+        Err(_) => std::fs::set_permissions(staged, std::fs::Permissions::from_mode(mode)),
+    };
+    let file = opened?;
+    taken_back?;
+    Ok(file)
 }
 
 /// Whether a prepared entry is merged into a folder already at `dest`
@@ -12088,6 +12124,17 @@ pub(crate) fn move_no_replace(from: &std::path::Path, to: &std::path::Path) -> s
     let linked = std::fs::hard_link(&aside, to);
     match linked {
         Ok(()) => {
+            // Said before anything acts on the link: a recovery drops the
+            // held name only for a record that says this move made it (a
+            // stop before the mark puts the source back, and the file then
+            // has both names: nothing is lost).
+            if let Err(e) = record.mark_linked() {
+                warn!(
+                    "Moved to {}, but the record of the source set aside at {} could not say so: {e}",
+                    to.display(),
+                    aside.display()
+                );
+            }
             #[cfg(test)]
             move_hook::at("after the link", from);
             #[cfg(test)]
@@ -12257,7 +12304,8 @@ fn private_folder_beside(parent: &std::path::Path) -> std::io::Result<PathBuf> {
 /// short has no last NUL): the identity of the private folder it was made
 /// in (device and inode on Unix), the name the entry came from relative to
 /// `parent`, and, for a move on one volume, the absolute name it is going
-/// to (empty otherwise). The first line, the number, the folder's identity
+/// to (empty otherwise); a fourth, `linked`, is appended once that move has
+/// linked the entry there ([`Self::mark_linked`]). The first line, the number, the folder's identity
 /// and the last NUL together tell a record from a user's file of that name
 /// in a move's prepared copy, which has the same prefix, or from one copied
 /// in from another folder; the origin is put back only below the folder the
@@ -12377,6 +12425,23 @@ impl SetAsideRecord {
         }
     }
 
+    /// What [`Self::mark_linked`] appends, the field and its NUL in one
+    /// write: the move on one volume linked the entry at its destination
+    /// itself.
+    const LINKED: &'static [u8] = b"linked\0";
+
+    /// The entry is now also at the destination the record names, by the
+    /// link this move made: said in the record, synced, before the entry
+    /// leaves the folder. Only a record that says so lets the recovery drop
+    /// the entry as a second name: a link to the same file made there by
+    /// someone else does not prove the move published it.
+    fn mark_linked(&self) -> std::io::Result<()> {
+        use std::io::Write;
+        let mut file = self.claim.file();
+        file.write_all(Self::LINKED)?;
+        file.sync_all()
+    }
+
     /// The entry left the folder: its record goes, while still claimed.
     fn discard(self) {
         let _ = std::fs::remove_file(&self.path);
@@ -12398,9 +12463,11 @@ impl SetAsideRecord {
 /// folders that are still folders (never a link put in their place). An
 /// entry goes back to its name only with the rename that refuses an
 /// existing one; one whose name was taken since stays with its record,
-/// warned. An entry that is a second name of the file at the absolute name
-/// it was going to (a move on one volume that stopped after its link) only
-/// loses that second name, and only while the file has another one. A
+/// warned. An entry whose record says the move linked it at the absolute
+/// name it was going to (a move on one volume that stopped after its link)
+/// only loses that second name, and only while the file still has that
+/// one; without the mark (a link there made by someone else) it goes back
+/// to its name like any other. A
 /// record that reads as one but does not hold (another folder, a name
 /// outside `parent`, a relative destination) is kept, warned, and nothing
 /// is moved for it. Where the claims take no lock (every platform but
@@ -12474,8 +12541,14 @@ fn restore_set_aside(parent: &std::path::Path) {
                     Some(fields) => fields.split(|byte| *byte == 0).collect(),
                     None => return kept("it is cut short"),
                 };
-                let [identity, origin, going_to] = fields.as_slice() else {
-                    return kept("it does not hold its three fields");
+                let (identity, origin, going_to, linked) = match fields.as_slice() {
+                    [identity, origin, going_to] => (identity, origin, going_to, false),
+                    [identity, origin, going_to, mark]
+                        if Some(*mark) == SetAsideRecord::LINKED.strip_suffix(&[0]) =>
+                    {
+                        (identity, origin, going_to, true)
+                    }
+                    _ => return kept("it does not hold its fields"),
                 };
                 if *identity != area_identity.as_slice() {
                     return kept("it was not made in this folder");
@@ -12518,9 +12591,11 @@ fn restore_set_aside(parent: &std::path::Path) {
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => return true,
                     Err(_) => return false,
                 };
-                // A second name only: the file has another, the one it was
-                // going to, which is not the entry held here.
-                let second_name = held_meta.nlink() >= 2
+                // A second name only: the move linked it at the name it was
+                // going to (said in the record), the file has that name,
+                // and it is not the entry held here.
+                let second_name = linked
+                    && held_meta.nlink() >= 2
                     && going_to.as_ref().is_some_and(|going_to| {
                         going_to != &held
                             && std::fs::symlink_metadata(going_to).is_ok_and(|there| {
@@ -15715,6 +15790,50 @@ mod local_link_tests {
         assert!(!only_name.exists());
     }
 
+    /// CodeRabbit review 6434452413 on #1666: a copy keeps its source's
+    /// mode, so the copy of another account's group-readable 0040 file is
+    /// this account's own with no owner read bit, and the access step's read
+    /// open of it was refused: the move stopped before its publication,
+    /// where it worked before. A source owned by another account needs root
+    /// to make; the hook gives the staged file the state such a copy has.
+    /// The move now publishes it, with its 0040 mode, and leaves nothing.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_moved_file_with_no_owner_read_bit_is_published() {
+        use std::os::unix::fs::PermissionsExt;
+        let _allow = AllowAll;
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            // Root reads any file: the case cannot be made. A CI job run as
+            // root must not pass by skipping it.
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "this test cannot run as root, and CI must not skip it"
+            );
+            eprintln!("SKIPPED: root reads any file");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (from, to) = (
+            dir.path().join("a.txt"),
+            dir.path().join("dest").join("a.txt"),
+        );
+        std::fs::create_dir(to.parent().unwrap()).unwrap();
+        std::fs::write(&from, b"source").unwrap();
+        super::move_hook::set("before the publication", |staged| {
+            std::fs::set_permissions(staged, std::fs::Permissions::from_mode(0o040)).unwrap();
+        });
+        copy_then_delete_local(&from, &to, crate::LocalPublish::Replace)
+            .await
+            .expect("published");
+        let mode = std::fs::metadata(&to).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode, 0o040, "the source's mode");
+        assert!(!from.exists());
+        std::fs::set_permissions(&to, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(std::fs::read(&to).unwrap(), b"source");
+        no_move_leftover(to.parent().unwrap());
+    }
+
     /// Review of #1666 (round 4): the probe that reads the access a new
     /// entry gets at the destination was removed by name also when its
     /// creation failed, so a file at that name, made first by someone else,
@@ -16456,6 +16575,69 @@ mod rename_local_exdev_tests {
             }
             no_move_folder_in(dir.path());
         }
+    }
+
+    /// CodeRabbit review 6434452413 on #1666: the recovery dropped the held
+    /// source as a second name whenever the name it was going to held the
+    /// same file, also when that link was made there by someone else after
+    /// the move's check, and the move stopped before its own link: the
+    /// source's name was lost though the move never published it. The
+    /// record now says "linked" only after this move's link: here another
+    /// link is made at the destination right after the set-aside and the
+    /// move stops; the retry puts the source back at its name, and the other
+    /// link stays (the destination taken, the retry is refused).
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_link_made_by_someone_else_is_no_proof_the_move_published() {
+        use std::os::unix::fs::MetadataExt;
+        let _seams = OnlyHardLinks::set();
+        let dir = tempfile::tempdir().unwrap();
+        let (from, to) = (dir.path().join("old"), dir.path().join("new"));
+        std::fs::write(&from, b"ok").unwrap();
+        {
+            let (dir, to) = (dir.path().to_path_buf(), to.clone());
+            super::move_hook::set("after the set-aside", move |_| {
+                let held = std::fs::read_dir(&dir)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().path())
+                    .find(|path| {
+                        path.file_name()
+                            .unwrap()
+                            .to_string_lossy()
+                            .starts_with(".aeroftp-move-")
+                    })
+                    .expect("the private folder")
+                    .join("1");
+                std::fs::hard_link(held, &to).unwrap();
+                panic!("the process stops here");
+            });
+        }
+        let (stopped_from, stopped_to) = (from.clone(), to.clone());
+        let stopped = tokio::spawn(async move {
+            rename_local_file_inner(
+                &stopped_from.to_string_lossy(),
+                &stopped_to.to_string_lossy(),
+                Some(false),
+            )
+            .await
+        })
+        .await;
+        super::move_hook::allow_all();
+        assert!(stopped.is_err_and(|e| e.is_panic()), "stopped");
+        assert!(!from.exists(), "the source is held aside");
+        let retried =
+            rename_local_file_inner(&from.to_string_lossy(), &to.to_string_lossy(), Some(false))
+                .await;
+        assert!(
+            retried
+                .as_ref()
+                .is_err_and(|e| e.starts_with(super::DEST_EXISTS_MARKER)),
+            "the other link holds the destination: {retried:?}"
+        );
+        assert_eq!(std::fs::read(&from).unwrap(), b"ok", "back at its name");
+        assert_eq!(std::fs::read(&to).unwrap(), b"ok", "the other link stays");
+        assert_eq!(std::fs::metadata(&from).unwrap().nlink(), 2);
+        no_move_folder_in(dir.path());
     }
 
     /// Review of the fix above: a link refused across volumes (EXDEV) puts
