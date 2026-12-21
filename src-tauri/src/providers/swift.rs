@@ -966,6 +966,111 @@ impl SwiftProvider {
     /// folder made a moment earlier was not in it yet (live on Blomp,
     /// 2026-09-27: a rename took the name of a folder just created). Then
     /// one listing of the prefix answers for a folder without a marker.
+    /// One server-side copy: a PUT on `to` with `X-Copy-From` naming `from`.
+    async fn copy_object(&mut self, from: &str, to: &str) -> Result<(), ProviderError> {
+        let dest_url = self.object_url(to)?;
+        let headers = vec![
+            ("X-Copy-From".to_string(), self.object_reference(from)),
+            ("Content-Length".to_string(), "0".to_string()),
+        ];
+        let resp = self
+            .swift_request(Method::PUT, &dest_url, Some(vec![]), &headers)
+            .await?;
+        if resp.status() == StatusCode::CREATED || resp.status().is_success() {
+            Ok(())
+        } else {
+            Err(ProviderError::ServerError(format!(
+                "Server copy failed: HTTP {}",
+                resp.status()
+            )))
+        }
+    }
+
+    /// Every object name under `prefix/`, all listing pages, in listing
+    /// order. A page must end past the marker, and every name must be under
+    /// the prefix, as for the recursive delete.
+    async fn names_under(&mut self, prefix: &str) -> Result<Vec<String>, ProviderError> {
+        let base = format!("{}/{}", self.storage_url()?, self.container);
+        let mut names = Vec::new();
+        let mut marker = String::new();
+        loop {
+            let mut url = format!(
+                "{base}?format=json&prefix={}/&limit=10000",
+                urlencoding::encode(prefix)
+            );
+            if !marker.is_empty() {
+                url.push_str(&format!("&marker={}", urlencoding::encode(&marker)));
+            }
+            let resp = self.swift_request(Method::GET, &url, None, &[]).await?;
+            let status = resp.status();
+            if !status.is_success() {
+                return Err(ProviderError::ServerError(format!(
+                    "Listing {prefix}/ failed: HTTP {status}"
+                )));
+            }
+            let body = resp.bytes().await.map_http_err(|e| {
+                ProviderError::ServerError(format!("Listing {prefix}/ failed: {e}"))
+            })?;
+            if status == StatusCode::NO_CONTENT || body.iter().all(u8::is_ascii_whitespace) {
+                break;
+            }
+            let entries: Vec<ObjectEntry> = serde_json::from_slice(&body)
+                .map_err(|e| ProviderError::ParseError(format!("Listing {prefix}/: {e}")))?;
+            if entries.is_empty() {
+                break;
+            }
+            let page = crate::sync_core::keys_under_prefix(
+                &format!("{prefix}/"),
+                entries.into_iter().filter_map(|entry| entry.name).collect(),
+                "copy",
+            )?;
+            let last = page.last().cloned().unwrap_or_default();
+            if last.as_str() <= marker.as_str() {
+                return Err(ProviderError::ServerError(format!(
+                    "Listing {prefix}/ did not move past {marker}: the copy was not started"
+                )));
+            }
+            names.extend(page);
+            marker = last;
+        }
+        Ok(names)
+    }
+
+    /// Copy every object under `from/` to the same name under `to/`, one PUT
+    /// each, after listing them all. Counted for the observer, and stopped
+    /// between objects; a stop or a failure leaves `from` unchanged and says
+    /// how many objects were copied.
+    async fn copy_folder_objects(
+        &mut self,
+        from: &str,
+        to: &str,
+        observer: &dyn super::ServerCopyObserver,
+    ) -> Result<(), ProviderError> {
+        if to == from || to.starts_with(&format!("{from}/")) {
+            return Err(ProviderError::InvalidPath(format!(
+                "Cannot copy {from} into itself ({to})"
+            )));
+        }
+        let names = self.names_under(from).await?;
+        let total = names.len();
+        observer.planned(total as u64, None);
+        for (copied, name) in names.iter().enumerate() {
+            if observer.should_stop() {
+                info!("Server copy of {from} stopped after {copied} of {total} objects");
+                return Err(ProviderError::Cancelled);
+            }
+            let rest = &name[from.len() + 1..];
+            let target = format!("{to}/{rest}");
+            if let Err(error) = self.copy_object(name, &target).await {
+                return Err(ProviderError::Other(format!(
+                    "Copied {copied} of {total} objects of {from} to {to}, then {name} failed: {error}. {from} is unchanged; remove {to} before copying again"
+                )));
+            }
+            observer.object_done(name, None);
+        }
+        Ok(())
+    }
+
     async fn is_a_folder(&mut self, name: &str) -> Result<bool, ProviderError> {
         let marker = self.object_url(&format!("{name}/"))?;
         let head = self.swift_request(Method::HEAD, &marker, None, &[]).await?;
@@ -2032,27 +2137,31 @@ impl StorageProvider for SwiftProvider {
     }
 
     async fn server_side_copy(&mut self, from: &str, to: &str) -> Result<(), ProviderError> {
+        self.server_side_copy_observed(from, to, &super::NoopServerCopyObserver)
+            .await
+    }
+
+    /// A folder is a prefix: its objects are copied one `X-Copy-From` PUT
+    /// each, counted and stoppable between objects. One PUT on the folder's
+    /// own name copied only its marker object (or failed 404) and reported
+    /// the folder copied, the defect #1633 fixed on S3.
+    async fn server_side_copy_observed(
+        &mut self,
+        from: &str,
+        to: &str,
+        observer: &dyn super::ServerCopyObserver,
+    ) -> Result<(), ProviderError> {
         let from_clean = Self::normalize_path(from);
         let to_clean = Self::normalize_path(to);
-        let dest_url = self.object_url(&to_clean)?;
-        let copy_from = self.object_reference(&from_clean);
-
-        let headers = vec![
-            ("X-Copy-From".to_string(), copy_from),
-            ("Content-Length".to_string(), "0".to_string()),
-        ];
-
-        let resp = self
-            .swift_request(Method::PUT, &dest_url, Some(vec![]), &headers)
-            .await?;
-        if resp.status() == StatusCode::CREATED || resp.status().is_success() {
-            Ok(())
-        } else {
-            Err(ProviderError::ServerError(format!(
-                "Server copy failed: HTTP {}",
-                resp.status()
-            )))
+        if !from_clean.is_empty() && self.is_a_folder(&from_clean).await? {
+            return self
+                .copy_folder_objects(&from_clean, &to_clean, observer)
+                .await;
         }
+        observer.planned(1, None);
+        self.copy_object(&from_clean, &to_clean).await?;
+        observer.object_done(&from_clean, None);
+        Ok(())
     }
 
     /// HEAD {storage_url} -> X-Account-Bytes-Used + X-Account-Meta-Quota-Bytes.
@@ -2433,6 +2542,105 @@ mod tests {
             .unwrap()
             .iter()
             .any(|r| r.0 == "PUT" || r.0 == "DELETE"));
+    }
+
+    /// Records what a server copy reports, and stops once `stop_after`
+    /// objects are done.
+    #[derive(Default)]
+    struct CopyRecorder {
+        planned: std::sync::Mutex<Vec<u64>>,
+        done: std::sync::Mutex<Vec<String>>,
+        stop_after: Option<usize>,
+    }
+
+    impl crate::providers::ServerCopyObserver for CopyRecorder {
+        fn planned(&self, objects: u64, _bytes: Option<u64>) {
+            self.planned.lock().unwrap().push(objects);
+        }
+        fn object_done(&self, key: &str, _bytes: Option<u64>) {
+            self.done.lock().unwrap().push(key.to_string());
+        }
+        fn should_stop(&self) -> bool {
+            self.stop_after
+                .is_some_and(|after| self.done.lock().unwrap().len() >= after)
+        }
+    }
+
+    fn folder_listing() -> serde_json::Value {
+        serde_json::json!([
+            { "name": "d/", "bytes": 0 },
+            { "name": "d/a.txt", "bytes": 1 },
+            { "name": "d/sub/b.txt", "bytes": 2 },
+        ])
+    }
+
+    fn copies(log: &StorageLog) -> Vec<(String, Option<String>)> {
+        log.lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.0 == "PUT")
+            .map(|r| (r.1.clone(), r.2.clone()))
+            .collect()
+    }
+
+    /// #1633 follow-up: a folder is a prefix, so its copy is one PUT per
+    /// object, counted; one PUT on the folder's name copied only its marker.
+    #[tokio::test]
+    async fn a_folder_copy_copies_every_object_under_it_and_counts_them() {
+        let (mut p, log) = provider_on_storage(&["/v1/AUTH_a/my%20box/d/"], folder_listing()).await;
+        let recorder = CopyRecorder::default();
+        p.server_side_copy_observed("/d", "/e", &recorder)
+            .await
+            .expect("copy");
+        assert_eq!(
+            copies(&log),
+            vec![
+                (
+                    "/v1/AUTH_a/my%20box/e/".to_string(),
+                    Some("/my%20box/d/".to_string())
+                ),
+                (
+                    "/v1/AUTH_a/my%20box/e/a.txt".to_string(),
+                    Some("/my%20box/d/a.txt".to_string())
+                ),
+                (
+                    "/v1/AUTH_a/my%20box/e/sub/b.txt".to_string(),
+                    Some("/my%20box/d/sub/b.txt".to_string())
+                ),
+            ]
+        );
+        assert_eq!(*recorder.planned.lock().unwrap(), vec![3]);
+        assert_eq!(
+            *recorder.done.lock().unwrap(),
+            vec!["d/", "d/a.txt", "d/sub/b.txt"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stop_halts_a_folder_copy_between_objects() {
+        let (mut p, log) = provider_on_storage(&["/v1/AUTH_a/my%20box/d/"], folder_listing()).await;
+        let recorder = CopyRecorder {
+            stop_after: Some(1),
+            ..Default::default()
+        };
+        let outcome = p.server_side_copy_observed("/d", "/e", &recorder).await;
+        assert!(
+            matches!(outcome, Err(ProviderError::Cancelled)),
+            "{outcome:?}"
+        );
+        assert_eq!(copies(&log).len(), 1);
+        assert!(!log.lock().unwrap().iter().any(|r| r.0 == "DELETE"));
+    }
+
+    #[tokio::test]
+    async fn a_folder_is_not_copied_into_itself() {
+        let (mut p, log) = provider_on_storage(&["/v1/AUTH_a/my%20box/d/"], folder_listing()).await;
+        let outcome = p.server_side_copy("/d", "/d/inner").await;
+        assert!(
+            matches!(outcome, Err(ProviderError::InvalidPath(_))),
+            "{outcome:?}"
+        );
+        assert!(copies(&log).is_empty());
     }
 
     #[tokio::test]
