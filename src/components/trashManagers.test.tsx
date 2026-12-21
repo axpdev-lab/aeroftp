@@ -296,13 +296,16 @@ describe.each(CONFIRM_CASES)('the $name confirmation', ({ Component, selectAll, 
         const open = dialogs();
         const confirmation = open[open.length - 1];
         expect(document.activeElement?.textContent?.trim()).toBe('common.cancel');
-        const tab = (shiftKey: boolean) => act(() => {
-            document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', shiftKey, bubbles: true, cancelable: true }));
-        });
-        for (const shift of [false, false, false, true, true]) {
-            tab(shift);
-            expect(confirmation.contains(document.activeElement)).toBe(true);
-        }
+        const buttons = [...confirmation.querySelectorAll('button')];
+        const tab = (shiftKey: boolean) => {
+            const event = new KeyboardEvent('keydown', { key: 'Tab', shiftKey, bubbles: true, cancelable: true });
+            act(() => { document.activeElement!.dispatchEvent(event); });
+            // A synthetic Tab moves nothing by itself: the dialog moves the
+            // focus and keeps the browser from doing it.
+            expect(event.defaultPrevented).toBe(true);
+            return buttons.indexOf(document.activeElement as HTMLButtonElement);
+        };
+        expect([false, false, false, true, true].map(tab)).toEqual([1, 0, 1, 0, 1]);
         escape();
         expect(document.activeElement).toBe(opener);
     });
@@ -468,5 +471,65 @@ describe('the Nextcloud trash manager log', () => {
         act(() => root.unmount());
         host.remove();
         vi.clearAllMocks();
+    });
+});
+
+/**
+ * Gral R2: the S3 empty-trash confirmation shows a dry-run summary, and the
+ * sweep it confirms runs with the scope that summary counted. The scope
+ * cannot change while the dry-run runs, and a change after it drops the
+ * summary, so a yes never deletes the noncurrent versions it did not count.
+ */
+describe('the S3 empty-trash confirmation', () => {
+    let host: HTMLDivElement;
+    let root: Root;
+    afterEach(() => {
+        act(() => root.unmount());
+        host.remove();
+        vi.clearAllMocks();
+    });
+
+    it('runs with the scope its dry-run counted', async () => {
+        host = document.createElement('div');
+        document.body.appendChild(host);
+        root = createRoot(host);
+        let release: (summary: unknown) => void = () => {};
+        tauri.invoke.mockImplementation((cmd: string, args?: { dryRun?: boolean }) => {
+            if (cmd === 's3_list_trash') return Promise.resolve([ENTRY]);
+            if (cmd === 's3_empty_trash' && args?.dryRun) return new Promise(resolve => { release = resolve; });
+            return Promise.resolve({ count: 1, bytes: 1 });
+        });
+        const flush = () => act(async () => { await Promise.resolve(); await Promise.resolve(); });
+        const button = (label: string) => [...host.querySelectorAll('button')].find(b =>
+            !b.disabled && b.textContent?.trim() === label) as HTMLButtonElement | undefined;
+        const scope = () => host.querySelector('input[type="checkbox"]') as HTMLInputElement;
+        const sweeps = () => tauri.invoke.mock.calls.filter(([cmd, args]) => cmd === 's3_empty_trash' && !args?.dryRun);
+        // The manager is a dialog too: the confirmation is the one above it.
+        const confirmation = () => {
+            const open = host.querySelectorAll('[role="dialog"]');
+            if (open.length < 2) return undefined;
+            return [...open[open.length - 1].querySelectorAll('button')].find(b => b.textContent === 'contextMenu.emptyTrash') as HTMLButtonElement | undefined;
+        };
+
+        act(() => root.render(<S3TrashManager onClose={vi.fn()} />));
+        await flush();
+        act(() => { button('contextMenu.emptyTrash')!.click(); });
+        await flush();
+        expect(scope().disabled).toBe(true);
+        await act(async () => { release({ count: 1, bytes: 1 }); });
+        await flush();
+        expect(confirmation()).toBeDefined();
+        act(() => { scope().click(); });
+        await flush();
+        expect(confirmation()).toBeUndefined();
+        expect(sweeps()).toEqual([]);
+
+        act(() => { button('contextMenu.emptyTrash')!.click(); });
+        await flush();
+        await act(async () => { release({ count: 2, bytes: 2 }); });
+        await flush();
+        act(() => { confirmation()!.click(); });
+        await flush();
+        expect(sweeps().map(([, args]) => args)).toEqual([{ prefix: '', includeNoncurrent: true, dryRun: false }]);
     });
 });
