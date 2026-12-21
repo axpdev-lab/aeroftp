@@ -1559,6 +1559,17 @@ describe('a Stop during a paste ends the paste, not only the command in flight',
         expect(f.notify.info).not.toHaveBeenCalledWith('toast.copyCompleted', expect.anything());
     });
 
+    // Quick F7: a Stop pressed while a copy fails for its own reason leaves
+    // that failure a failure: the error decides, not the Stop.
+    it('reports a copy that failed for its own reason as failed, even after a Stop', async () => {
+        const f = fixture({ folders: { [REMOTE]: names.map(n => remote(n)) } });
+        stopOnFirst(f, 'provider_server_copy', () => { throw new Error('Failed to copy: permission denied'); });
+        f.clipboardCopy(names.map(n => ({ name: n, path: `${REMOTE}/${n}`, is_dir: false })), true, REMOTE);
+        await f.clipboardPaste(true, INBOX);
+        expect(f.notify.error).toHaveBeenCalledWith('toast.copyFailed', expect.stringContaining('permission denied'));
+        expect(f.notify.warning).not.toHaveBeenCalledWith('toast.copyStopped', expect.anything());
+    });
+
     it('gives every server copy of a paste a distinct id', async () => {
         const f = fixture({ folders: { [REMOTE]: names.map(n => remote(n)) } });
         f.clipboardCopy(names.map(n => ({ name: n, path: `${REMOTE}/${n}`, is_dir: false })), true, REMOTE);

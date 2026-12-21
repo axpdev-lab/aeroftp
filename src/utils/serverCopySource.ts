@@ -16,3 +16,15 @@ export function serverCopySource(
   const trimmed = path.replace(/\/+$/, '');
   return trimmed === '' ? path : `${trimmed}/`;
 }
+
+/**
+ * Whether `error` is the backend's own Stop of a server copy
+ * (`stopped_copy_message` in `providers/server_copy_progress.rs`, always
+ * "Copy of <from> stopped..."). The error decides, not whether a Stop came
+ * during the paste: a Stop pressed while another copy fails for its own
+ * reason must not relabel that failure as a stop.
+ */
+export function isServerCopyStoppedError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return /^Copy of .+ stopped\b/s.test(message);
+}

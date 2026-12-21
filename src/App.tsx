@@ -590,7 +590,7 @@ import { noteSavedAccountStamp, savedAccountStamp } from './utils/savedAccountSt
 import { savedPasswordStaysInRust } from './utils/savedCredentialConnect';
 import { remoteFolderSizes, type RemoteFolderSizes, type RemoteSizeProgress } from './utils/remoteFolderSizes';
 import { probeAliveArgs, reusesOpenTab } from './utils/probeAliveArgs';
-import { serverCopySource } from './utils/serverCopySource';
+import { isServerCopyStoppedError, serverCopySource } from './utils/serverCopySource';
 import type { BackendMark, ConnectReceipt } from './utils/backendMark';
 import { connectLogHost, dnsLogHostname, DNS_LOG_TIMEOUT_MS, isLocalBridge, settleDnsLookup } from './utils/connectLogHost';
 import { connectEndpoint, liveProfileScanRoot, profileStartAndScope, resolveSavedKeepWritten, scanCaptureAfterReconnect, scanCaptureOf, providerRootsAtInitialPath, sameEndpoint, startAndScope, type ScanCapture } from './utils/legacyStartFolder';
@@ -15852,8 +15852,10 @@ const App: React.FC = () => {
               }
             } catch (e) {
               // A Stop ends the copy with a message that says how much was
-              // copied and that the source is unchanged: not a failure.
-              if (pasteStopped()) notify.warning(t('toast.copyStopped'), `${file.name}: ${String(e)}`);
+              // copied and that the source is unchanged: not a failure. The
+              // error itself says so; a Stop pressed during another failure
+              // leaves that failure a failure.
+              if (isServerCopyStoppedError(e)) notify.warning(t('toast.copyStopped'), `${file.name}: ${String(e)}`);
               else notify.error(t('toast.copyFailed'), `${file.name}: ${String(e)}`);
               anyFailed = true;
               if (isTargetChangedRefusal(e)) { retargetNotified = true; break; }
