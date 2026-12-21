@@ -1640,7 +1640,7 @@ mod tests {
     async fn a_windows_stage_holds_no_inherited_access_and_the_file_gets_it_back() {
         // S-1-5-32-546, BUILTIN\Guests, as a SID's bytes.
         const GUESTS: [u8; 16] = [1, 2, 0, 0, 0, 0, 0, 5, 0x20, 0, 0, 0, 0x22, 0x02, 0, 0];
-        let names_guests = |access: &(Option<Vec<u8>>, bool)| {
+        let names_guests = |access: &(Option<Vec<u8>>, bool, bool)| {
             access
                 .0
                 .as_deref()

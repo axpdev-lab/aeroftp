@@ -11116,8 +11116,8 @@ mod windows_dacl {
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::Security::{
         GetKernelObjectSecurity, GetSecurityDescriptorControl, GetSecurityDescriptorDacl,
-        SetKernelObjectSecurity, ACL, DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
-        SE_DACL_PROTECTED,
+        SetKernelObjectSecurity, SetSecurityDescriptorControl, ACL, DACL_SECURITY_INFORMATION,
+        PSECURITY_DESCRIPTOR, SE_DACL_AUTO_INHERITED, SE_DACL_AUTO_INHERIT_REQ, SE_DACL_PROTECTED,
     };
 
     const READ_CONTROL: u32 = 0x0002_0000;
@@ -11174,15 +11174,15 @@ mod windows_dacl {
         Ok((buffer, needed as usize))
     }
 
-    /// What decides the access an entry gives: its DACL as stored (its
-    /// entries in order, each with its inherited mark; `None` where it has
-    /// none, an empty `Some` for a null one) and whether it is protected
-    /// from what its folder hands down. The descriptor's other control
-    /// flags are left out: `SetKernelObjectSecurity` clears the
-    /// auto-inherited flag unless the request asks for propagation, and
-    /// that request rebuilds the inherited entries from the folder the
-    /// entry is in now, the one thing a probe must not decide.
-    type Access = (Option<Vec<u8>>, bool);
+    /// What decides the access an entry gives and hands down: its DACL as
+    /// stored (its entries in order, each with its inherited mark; `None`
+    /// where it has none, an empty `Some` for a null one), whether it is
+    /// protected from what its folder hands down, and whether it is marked
+    /// auto-inherited. That mark decides what a new entry made in a folder
+    /// inherits: without it, Windows gives the new entry copies of the
+    /// folder's inheritable entries as its own, not marked inherited (seen
+    /// on CI, #1666). The descriptor's other control bits are not compared.
+    type Access = (Option<Vec<u8>>, bool, bool);
 
     fn access(descriptor: &(Vec<u64>, usize)) -> std::io::Result<Access> {
         let held = PSECURITY_DESCRIPTOR(descriptor.0.as_ptr().cast_mut().cast());
@@ -11209,7 +11209,11 @@ mod windows_dacl {
             // SAFETY: as above: `size` bytes from `list` are in the buffer.
             Some(unsafe { std::slice::from_raw_parts(list.cast::<u8>(), size) }.to_vec())
         };
-        Ok((list, control & SE_DACL_PROTECTED.0 != 0))
+        Ok((
+            list,
+            control & SE_DACL_PROTECTED.0 != 0,
+            control & SE_DACL_AUTO_INHERITED.0 != 0,
+        ))
     }
 
     /// The access of `path` (a link itself where `link`), as [`Access`].
@@ -11224,8 +11228,13 @@ mod windows_dacl {
     /// which inherit as a link of that kind does) and removed at once.
     /// `SetKernelObjectSecurity` stores the list as given, its inherited
     /// entries still marked inherited, where `SetSecurityInfo` would compute
-    /// them again from the folder `staged` is in now. Read back: a list, or
-    /// a protection, that does not read as the probe's is an error, never
+    /// them again from the folder `staged` is in now. That set leaves the
+    /// list without its auto-inherited mark (an observed read-back, #1666),
+    /// so where the probe's has it the same list is set a second time with
+    /// the mark and the request for it: whether the system keeps the
+    /// inherited entries given or those the entry holds, after the first
+    /// set they are the same, the probe's. Read back: a list, a protection
+    /// or a mark that does not read as the probe's is an error, never
     /// published (see [`Access`] for what is compared).
     pub(super) fn take_from_probe(
         staged: &std::path::Path,
@@ -11267,7 +11276,31 @@ mod windows_dacl {
             )
         }
         .map_err(std::io::Error::from)?;
-        if access(&read(&target)?)? != access(&wanted)? {
+        let wanted_access = access(&wanted)?;
+        if wanted_access.2 {
+            let marked = SE_DACL_AUTO_INHERIT_REQ | SE_DACL_AUTO_INHERITED;
+            // SAFETY: `given` is the probe's self-relative descriptor, owned
+            // and writable here; only its control bits change.
+            unsafe {
+                SetSecurityDescriptorControl(
+                    PSECURITY_DESCRIPTOR(given.as_mut_ptr().cast()),
+                    marked,
+                    marked,
+                )
+            }
+            .map_err(std::io::Error::from)?;
+            // SAFETY: as for the first set: `given` is a valid self-relative
+            // descriptor and `target` is open with WRITE_DAC.
+            unsafe {
+                SetKernelObjectSecurity(
+                    HANDLE(target.as_raw_handle()),
+                    DACL_SECURITY_INFORMATION,
+                    PSECURITY_DESCRIPTOR(given.as_mut_ptr().cast()),
+                )
+            }
+            .map_err(std::io::Error::from)?;
+        }
+        if access(&read(&target)?)? != wanted_access {
             return Err(std::io::Error::other(
                 "its access list does not read back as the one an entry made at its destination has",
             ));
