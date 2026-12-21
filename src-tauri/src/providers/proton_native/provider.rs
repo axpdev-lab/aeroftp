@@ -119,6 +119,7 @@ impl NodeInfo {
 #[async_trait]
 pub trait DriveOps: Send + Sync {
     fn account_email(&self) -> Option<String>;
+    fn user_id(&self) -> Option<String>;
     async fn root(&self) -> Result<NodeInfo, ProtonError>;
     /// A node, from the client's cache when it has it.
     async fn node(&self, link_id: &str) -> Result<NodeInfo, ProtonError>;
@@ -185,6 +186,10 @@ where
             .address(&self.my_files.address_id)
             .ok()
             .map(|address| address.email.clone())
+    }
+
+    fn user_id(&self) -> Option<String> {
+        Some(self.account.user_id().to_string())
     }
 
     async fn root(&self) -> Result<NodeInfo, ProtonError> {
@@ -1042,6 +1047,15 @@ impl StorageProvider for ProtonNativeProvider {
         self.drive.as_ref().and_then(|drive| drive.account_email())
     }
 
+    fn sync_namespace_identity(&self) -> Option<String> {
+        let user_id = self
+            .drive
+            .as_ref()
+            .and_then(|drive| drive.user_id())
+            .filter(|user_id| !user_id.trim().is_empty())?;
+        Some(serde_json::json!(["proton", user_id]).to_string())
+    }
+
     /// Opens the profile's saved session. A saved profile that has none takes
     /// over the unbound one (a sign-in made before the profile was saved),
     /// once the account it unlocks is the one the profile names.
@@ -1635,6 +1649,10 @@ mod tests {
             Some("someone@example.com".into())
         }
 
+        fn user_id(&self) -> Option<String> {
+            Some("proton-user-a".into())
+        }
+
         async fn root(&self) -> Result<NodeInfo, ProtonError> {
             DriveOps::node(self, "root").await
         }
@@ -1839,6 +1857,20 @@ mod tests {
         let provider =
             ProtonNativeProvider::with_drive(config(), Arc::clone(&drive) as Arc<dyn DriveOps>);
         (provider, drive)
+    }
+
+    #[test]
+    fn proton_native_identity_uses_user_id_not_email() {
+        let unbound = ProtonNativeProvider::new(config());
+        assert!(unbound.sync_namespace_identity().is_none());
+
+        let (provider, _) = provider();
+        let stable = serde_json::json!(["proton", "proton-user-a"]).to_string();
+        assert_eq!(
+            provider.sync_namespace_identity().as_deref(),
+            Some(stable.as_str())
+        );
+        assert!(!stable.contains("someone@example.com"));
     }
 
     fn local_file_with(dir: &tempfile::TempDir, name: &str, content: &[u8]) -> String {
