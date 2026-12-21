@@ -63,6 +63,11 @@ describe('the Dosya trash manager', () => {
         await selectSecondRow();
         click(button('contextMenu.permanentDelete'));
         await flush();
+        expect(sent('dosya_permanently_delete_trash')).toEqual([]);
+        // The confirmation's own button, the last one, sends.
+        const confirm = [...host.querySelectorAll('[role="dialog"] button')].pop()!;
+        click(confirm);
+        await flush();
         expect(sent('dosya_permanently_delete_trash')).toEqual([{ id: 'file_2', isFolder: false }]);
     });
 
