@@ -3567,6 +3567,44 @@ mod tests {
     }
 
     #[test]
+    fn dropbox_identity_defines_missing_or_malformed_root_namespace() {
+        let bodies = [
+            serde_json::json!({
+                "account_id": "dbid:account-a",
+                "email": "shared@example.test"
+            }),
+            serde_json::json!({
+                "account_id": "dbid:account-a",
+                "email": "shared@example.test",
+                "root_info": null
+            }),
+            serde_json::json!({
+                "account_id": "dbid:account-a",
+                "email": "shared@example.test",
+                "root_info": {"root_namespace_id": 42}
+            }),
+        ];
+        let expected = serde_json::json!(["dbid:account-a", null]).to_string();
+
+        for body in bodies {
+            let mut provider = test_provider();
+            connect_account_for_test(&mut provider, body.clone());
+            assert_eq!(
+                provider.sync_namespace_identity().as_deref(),
+                Some(expected.as_str())
+            );
+            connect_account_for_test(&mut provider, body);
+            assert_eq!(
+                provider.sync_namespace_identity().as_deref(),
+                Some(expected.as_str())
+            );
+
+            connect_account_for_test(&mut provider, current_account("dbid:account-a", "root-a"));
+            assert_ne!(provider.sync_namespace_identity().unwrap(), expected);
+        }
+    }
+
+    #[test]
     fn dropbox_endpoint_identity_preserves_account_id_case() {
         let mut provider = test_provider();
         connect_account_for_test(&mut provider, current_account("dbid:Account-A", "root-a"));
