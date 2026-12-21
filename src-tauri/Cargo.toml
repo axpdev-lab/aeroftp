@@ -155,7 +155,7 @@ tauri-plugin-fs = "2"
 tauri-plugin-dialog = "2"
 tokio = { version = "1", features = ["full"] }
 tokio-util = { version = "0.7", features = ["io"] }
-suppaftp = { version = "=12.2.1", features = ["tokio", "tokio-rustls-aws-lc-rs", "deprecated"] }
+suppaftp = { version = "=13.1.0", features = ["tokio", "tokio-rustls-aws-lc-rs", "deprecated"] }
 rustls = { version = "0.23", features = ["aws-lc-rs"] }
 tokio-rustls = "0.26"
 rustls-pki-types = "1"
@@ -209,7 +209,7 @@ rand_010 = { package = "rand", version = "0.10" }
 tauri-plugin-shell = "2"
 tauri-plugin-notification = "2.4.0"
 semver = "1.0.28"
-sigstore = { version = "0.15", default-features = false, features = ["verify", "sigstore-trust-root", "native-tls"] }
+sigstore = { version = "0.16", default-features = false, features = ["verify", "sigstore-trust-root", "native-tls"] }
 
 # Secure Credential Storage (v1.3.2 hotfix)
 argon2 = "0.6"
@@ -236,7 +236,7 @@ ring = "0.17.14"
 
 # Box, pCloud, Azure, Filen providers (v1.4.1)
 pbkdf2 = "0.12"
-num-bigint-dig = "0.8"
+num-bigint-dig = { version = "0.8", features = ["zeroize"] }  # mega_native zeroizes RSA key parts; sigstore 0.16 no longer enables this transitively
 uuid = { version = "1", features = ["v4"] }
 mime_guess = "2"
 
@@ -266,7 +266,7 @@ russh-sftp = "4.0"
 ssh2 = { version = "0.9.5", features = ["vendored-openssl", "openssl-on-win32"] }
 
 # Archive Support with Encryption (v1.3.0+)
-sevenz-rust2 = { version = "0.27", features = ["aes256", "compress", "util"] }  # 7z with AES-256 + encrypted header (-mhe)
+sevenz-rust2 = { version = "0.28", features = ["aes256", "compress", "util"] }  # 7z with AES-256 + encrypted header (-mhe)
 unrar = "0.5"                                                          # RAR extraction
 trash = "5"                                                            # Cross-platform trash/recycle bin
 tar = "0.4.46"                                                        # TAR archives (CVE symlink chmod + PAX size fix)
@@ -638,23 +638,27 @@ unrar = { path = "vendor/unrar" }
 # vendor/proton-rpgp/AEROFTP-PATCH.md for the change list and removal condition.
 proton-rpgp = { path = "vendor/proton-rpgp" }
 n0-mainline = { git = "https://github.com/axpdev-lab/n0-mainline", rev = "25ee35e827f642635a1028606f0bbd4e9c530ae0" }
-# suppaftp: the v12.2.1 release commit plus ONE method,
+# suppaftp: the v13.1.0 release commit plus ONE method,
 # `ControlSocket::buffered_reply_bytes()`, on the tokio control guard, so the
 # data-channel watch in `providers/ftp.rs` can see a reply that the control
-# reader has already pulled off the socket. A server that sends `150` and the
-# final reply in one segment leaves the socket empty and the refusal inside
-# the BufReader, and a peek on the bare socket is blind to it: the transfer
-# then waits out the full data idle timeout for an answer that arrived with
-# the first one. The fork can be audited at a glance:
-# `git diff 18e0a88b 9aaa0002` (18e0a88b is upstream's v12.2.1 tag) shows
+# reader has already pulled off the socket. A server can send `150` and the
+# final reply close together, and the read that collects the `150` can pull
+# the refusal into the BufReader too, leaving the socket empty: a peek on the
+# bare socket is then blind to it, and the transfer would wait out the full
+# data idle timeout for an answer that arrived with the first one. The fork
+# can be audited at a glance:
+# `git diff 6238c84d 69b103b5` (6238c84d is upstream's v13.1.0 tag) shows
 # only that method, its two tests and a doc note.
 #
-# WHERE THE PIN LIVES: commit 9aaa0002 on branch `aeroftp/v12.2.1` of
+# WHERE THE PIN LIVES: commit 69b103b5 on branch `aeroftp/v13.1.0` of
 # axpdev-lab/suppaftp and, because a branch can move and a rev it no longer
 # reaches stops resolving for every uncached build, under the annotated tag
-# `aeroftp-v12.2.1-buffered-reply-bytes-9aaa0002`. The previous v12.1.0 pin
-# remains under `aeroftp-v12.1.0-buffered-reply-bytes-8d7c78f6`; the 4.2.0 pin
-# has `aeroftp-v10.0.2-buffered-reply-bytes-2d39fad`.
+# `aeroftp-v13.1.0-buffered-reply-bytes-69b103b5`. The previous pins remain
+# under `aeroftp-v12.2.1-buffered-reply-bytes-9aaa0002` (v12.2.1, which lacked
+# upstream's #205 flush of each async control command, so an FTPS session
+# could hang with the command still in the rustls buffer),
+# `aeroftp-v12.1.0-buffered-reply-bytes-8d7c78f6` and, for 4.2.0,
+# `aeroftp-v10.0.2-buffered-reply-bytes-2d39fad`.
 # Nothing on the fork stops a tag or a branch from moving yet: a ruleset on
 # `refs/tags/aeroftp-*` and the `aeroftp/*` branches is the owner's call; an
 # upstream pull request starts from a new branch, never by rewriting these.
@@ -665,35 +669,34 @@ n0-mainline = { git = "https://github.com/axpdev-lab/n0-mainline", rev = "25ee35
 # above.
 #
 # UPSTREAM: feature request https://github.com/veeso/suppaftp/issues/206,
-# filed 2026-10-22. No upstream API PR has been opened; wait for maintainer
-# feedback as CONTRIBUTING.md requests. A future PR requires tests and a local
-# `just check_code`. The tests exist now (two tokio tests in `control.rs`,
-# seen red under a mutation of the method); `just check_code` has not been
-# run, because its tools (just, dprint, cargo-deny) are not installed where
-# the branch was built. It also has a binding AI_POLICY.md: disclosure is
-# mandatory and must go through their PR template, and the contributor has to
-# be a person who understands the change and answers review in their own
-# words. The issue text, disclosure agreement and validation evidence are in
-# the local suppaftp strategy/handoff under `docs/dev`, outside the public tree.
+# filed 2026-10-22, no maintainer reply as of 2026-12-21. Upstream API PR
+# https://github.com/veeso/suppaftp/pull/213, opened 2026-12-21 from branch
+# `feat/buffered-reply-bytes` of axpdev-lab/suppaftp: the same method on the
+# sync, tokio and smol clients, with tests and `just check_code` passing, so
+# its rustdoc is more precise than the fork's tokio copy. Upstream's
+# AI_POLICY.md is binding: disclosure is mandatory and goes through their PR
+# template, and the contributor has to be a person who understands the change
+# and answers review in their own words. The issue text, PR draft and
+# validation evidence are under `docs/dev`, outside the public tree.
 #
 # COST OF STAYING FORKED, stated because it is easy to forget once it builds:
 # `cargo audit` matches advisories by crate name and version against the
 # crates.io index, and a git source is not that. So for as long as this entry
 # exists, suppaftp is outside the advisory scanning the released version would
 # get, and a RUSTSEC advisory landing on it may not turn the audit lane red.
-# The pin is v12.2.1 plus one method, so the exposure is that of v12.2.1, but
+# The pin is v13.1.0 plus one method, so the exposure is that of v13.1.0, but
 # nothing here will TELL us if that changes. That is a reason to file upstream
 # rather than to keep the fork comfortable.
 #
-# When an upstream API PR is opened, update the UPSTREAM note above: add the
-# PR's URL and the date it was opened next to issue 206, and drop "No upstream
-# API PR has been opened". That is the whole point of writing the state here:
+# When PR 213 is merged, closed or reshaped, update the UPSTREAM note above
+# with the outcome and its date, and when a release carries the method, follow
+# the EXIT CONDITION. That is the whole point of writing the state here:
 # "we will upstream it" is a sentence nobody can check six months later,
-# while "not opened as of a date" and a link are both things a reader can
-# verify in a second. A fork does not become permanent because the exit
-# condition is missing; it becomes permanent because the exit condition is
-# written in a form nobody can verify.
-suppaftp = { git = "https://github.com/axpdev-lab/suppaftp", rev = "9aaa000273cac54762855424d1274e17e02f8fa6" }
+# while "opened on a date" and a link are both things a reader can verify in
+# a second. A fork does not become permanent because the exit condition is
+# missing; it becomes permanent because the exit condition is written in a
+# form nobody can verify.
+suppaftp = { git = "https://github.com/axpdev-lab/suppaftp", rev = "69b103b57f1ef76ede1260707e735911783001bf" }
 
 # Argon2id at the audited cost (128 MiB, t=4) takes seconds per derivation in
 # an unoptimized build, and the CLI tests that init and bind encrypted folders
