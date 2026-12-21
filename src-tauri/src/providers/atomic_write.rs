@@ -746,16 +746,38 @@ fn hand_over_resumable_part_now(from: &Path, to: &Path) -> std::io::Result<bool>
     // something that ignores the claims, and stays its own.
     if let Err(e) = create_record(&record_to, &record) {
         let back = match part {
-            // `from` still names the part: only the new name goes.
+            // `from` still names the part: its new name goes if it is still
+            // there (a second try after a failed one), and only then is the
+            // way back decided, from the names and not from what a removal
+            // returned: the record comes back once `to` names the part no
+            // more and `from` does, also when `to` went with its folder (a
+            // stage removed before a removal, or during it). A new name
+            // that stays after both tries keeps the record away: the part
+            // would have a second name with no record of its own.
             NewName::Linked => {
-                names_the_claimed(&claim, &temp_to) && std::fs::remove_file(&temp_to).is_ok()
+                if names_the_claimed(&claim, &temp_to) {
+                    #[cfg(test)]
+                    hand_over_hook::before_the_new_name_removal();
+                    #[cfg(test)]
+                    let first = if hand_over_hook::new_name_removal_fails() {
+                        Err(std::io::Error::other("the removal is refused by the test"))
+                    } else {
+                        std::fs::remove_file(&temp_to)
+                    };
+                    #[cfg(not(test))]
+                    let first = std::fs::remove_file(&temp_to);
+                    if first.is_err() && names_the_claimed(&claim, &temp_to) {
+                        let _ = std::fs::remove_file(&temp_to);
+                    }
+                }
+                !names_the_claimed(&claim, &temp_to) && names_the_claimed(&claim, &temp_from)
             }
             // `from` was vacated, and a download may have taken it since.
             NewName::Moved => crate::rename_no_replace(&temp_to, &temp_from).is_ok(),
         };
         if back {
             restore_record();
-        } else if names_the_claimed(&claim, &temp_to) {
+        } else if part == NewName::Moved && names_the_claimed(&claim, &temp_to) {
             // A part that cannot go back is dropped, rather than left at
             // `to` beside a record that is not its own.
             let _ = std::fs::remove_file(&temp_to);
@@ -942,6 +964,20 @@ mod hand_over_hook {
         RECORD_WRITE_FAILS.with(|flag| flag.replace(false))
     }
 
+    thread_local! {
+        static NEW_NAME_REMOVAL_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// The next first removal of a hand-in's new name fails on this
+    /// thread, as a transient error would, leaving the name.
+    pub(super) fn fail_the_next_new_name_removal() {
+        NEW_NAME_REMOVAL_FAILS.with(|flag| flag.set(true));
+    }
+
+    pub(super) fn new_name_removal_fails() -> bool {
+        NEW_NAME_REMOVAL_FAILS.with(|flag| flag.replace(false))
+    }
+
     /// The filesystem under the test has no hard links, on this thread,
     /// until set back.
     pub(super) fn set_no_hard_links(none: bool) {
@@ -988,6 +1024,24 @@ mod hand_over_hook {
 
     pub(super) fn after_the_part() {
         if let Some(hook) = AFTER_THE_PART.with(|slot| slot.borrow_mut().take()) {
+            hook();
+        }
+    }
+
+    thread_local! {
+        static BEFORE_THE_NEW_NAME_REMOVAL: RefCell<Option<Box<dyn FnOnce()>>> =
+            const { RefCell::new(None) };
+    }
+
+    /// Runs `hook` once, on this thread, when the next hand-in whose record
+    /// could not be written has found its part at the new name, before it
+    /// removes that name.
+    pub(super) fn set_before_the_new_name_removal(hook: impl FnOnce() + 'static) {
+        BEFORE_THE_NEW_NAME_REMOVAL.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    }
+
+    pub(super) fn before_the_new_name_removal() {
+        if let Some(hook) = BEFORE_THE_NEW_NAME_REMOVAL.with(|slot| slot.borrow_mut().take()) {
             hook();
         }
     }
@@ -1067,9 +1121,9 @@ pub(crate) mod temp_claim {
             }
         }
 
-        /// The claimed file. Only Unix code reads it: elsewhere the claim
-        /// takes no lock, and nothing is done through it.
-        #[cfg(unix)]
+        /// The claimed file: where the claim took a lock, the one it holds;
+        /// on every platform, the file a holder writes its content through
+        /// (a set-aside record).
         pub(crate) fn file(&self) -> &std::fs::File {
             self.file.as_ref().expect("a claim keeps its file")
         }
@@ -1198,6 +1252,36 @@ pub(crate) mod temp_claim {
                 }
             }
             Err(gone) if gone.kind() == ErrorKind::NotFound => Ok(true),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// [`remove_unless_live_or_keep`] for a file whose holder may still be
+    /// working on what it names, so that nothing is done on a guess:
+    /// `before_removal` runs only while this call holds the lock of a file
+    /// nothing else holds (its holder is gone), and decides whether it goes
+    /// (`Some(true)` when it went, `Some(false)` when kept). `None`, with
+    /// nothing run, while a holder has it, where this filesystem cannot say
+    /// (the locks are not used there), and for anything but a regular file.
+    #[cfg(unix)]
+    pub(crate) fn remove_if_abandoned_or_keep(
+        path: &Path,
+        before_removal: impl FnOnce() -> bool,
+    ) -> Result<Option<bool>> {
+        if !std::fs::symlink_metadata(path)?.file_type().is_file() {
+            return Ok(None);
+        }
+        let mut before_removal = Some(before_removal);
+        let mut before = || {
+            before_removal
+                .take()
+                .is_none_or(|before_removal| before_removal())
+        };
+        match take_if_stale(path, try_lock, &mut before) {
+            Ok(Found::Stale) => Ok(Some(true)),
+            Ok(Found::Kept) => Ok(Some(false)),
+            Ok(Found::Live | Found::Unknown) => Ok(None),
+            Err(gone) if gone.kind() == ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e),
         }
     }
@@ -4033,6 +4117,155 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Review of #1666 (outside the diff): a stage dropped while its part
+    /// is handed in, its folder gone between the part's link and the
+    /// record's write. The record of the target's part had gone before the
+    /// part was linked, and came back only when the link at the stage could
+    /// be removed: with the folder gone there was none, and the target kept
+    /// a part with no record, which the next measurement discarded. The
+    /// record now comes back while the target still names the part.
+    #[tokio::test]
+    async fn a_hand_in_whose_stage_goes_keeps_the_record_of_the_part() {
+        if hand_over_refused_here().await {
+            return;
+        }
+        let v1 = version(100, Some("\"v1\""), None);
+        let dir = tempfile::tempdir().unwrap();
+        let from = dir.path().join("f.bin");
+        let stage = dir.path().join("stage");
+        std::fs::create_dir(&stage).unwrap();
+        let to = stage.join("f.bin");
+        leave_part(from.to_str().unwrap(), &v1, &[b'a'; 40]).await;
+        settle_part(&from).await;
+        let record = std::fs::read(part_record_path_for(&from)).unwrap();
+        {
+            let stage = stage.clone();
+            hand_over_hook::set_after_the_part(move || {
+                std::fs::remove_dir_all(&stage).unwrap();
+            });
+        }
+        let handed = hand_over_resumable_part_now(&from, &to);
+        assert!(
+            !handed.as_ref().is_ok_and(|moved| *moved),
+            "the hand-in does not report a part at a stage that is gone: {handed:?}"
+        );
+        assert!(!stage.exists());
+        assert_eq!(
+            std::fs::read(AtomicFile::temp_path_for(&from)).unwrap(),
+            [b'a'; 40],
+            "the target keeps its part"
+        );
+        assert_eq!(
+            std::fs::read(part_record_path_for(&from)).unwrap(),
+            record,
+            "and its record"
+        );
+        assert_eq!(
+            resumable_part_len(&from).await,
+            40,
+            "the target still resumes from its part"
+        );
+    }
+
+    /// Review of #1666 (round 4): a hand-in whose record cannot be written
+    /// removes the part's new name, and a stage that went between the check
+    /// of that name and its removal made the removal fail (the name was
+    /// already gone) and skipped the record's way back, while `from` still
+    /// named the part. The way back is now read from the names: the target
+    /// keeps its part, its record and its offset.
+    #[tokio::test]
+    async fn a_hand_in_whose_stage_goes_as_its_part_leaves_keeps_the_record_of_the_part() {
+        if hand_over_refused_here().await {
+            return;
+        }
+        let v1 = version(100, Some("\"v1\""), None);
+        let dir = tempfile::tempdir().unwrap();
+        let from = dir.path().join("f.bin");
+        let stage = dir.path().join("stage");
+        std::fs::create_dir(&stage).unwrap();
+        let to = stage.join("f.bin");
+        leave_part(from.to_str().unwrap(), &v1, &[b'a'; 40]).await;
+        settle_part(&from).await;
+        let record = std::fs::read(part_record_path_for(&from)).unwrap();
+        hand_over_hook::fail_the_next_record_write();
+        {
+            let stage = stage.clone();
+            hand_over_hook::set_before_the_new_name_removal(move || {
+                std::fs::remove_dir_all(&stage).unwrap();
+            });
+        }
+        let handed = hand_over_resumable_part_now(&from, &to);
+        assert!(
+            !handed.as_ref().is_ok_and(|moved| *moved),
+            "the hand-in does not report a part at a stage that is gone: {handed:?}"
+        );
+        assert!(!stage.exists(), "the stage went where the test put it");
+        assert_eq!(
+            std::fs::read(AtomicFile::temp_path_for(&from)).unwrap(),
+            [b'a'; 40],
+            "the target keeps its part"
+        );
+        assert_eq!(
+            std::fs::read(part_record_path_for(&from)).unwrap(),
+            record,
+            "and its record"
+        );
+        assert_eq!(
+            resumable_part_len(&from).await,
+            40,
+            "the target still resumes from its part"
+        );
+    }
+
+    /// Review of #1666 (round 4 bis): the way back was decided after the
+    /// first removal of the new name, so one that failed and left the name,
+    /// followed by a second removal that worked, skipped the record's way
+    /// back: the target kept its bytes with no record, which the next
+    /// measurement drops. It is now decided after the last try: the new
+    /// name is gone, and the target keeps its part, its record and its
+    /// offset.
+    #[tokio::test]
+    async fn a_hand_in_whose_first_removal_of_the_new_name_fails_keeps_the_record_of_the_part() {
+        if hand_over_refused_here().await {
+            return;
+        }
+        let v1 = version(100, Some("\"v1\""), None);
+        let dir = tempfile::tempdir().unwrap();
+        let from = dir.path().join("f.bin");
+        let stage = dir.path().join("stage");
+        std::fs::create_dir(&stage).unwrap();
+        let to = stage.join("f.bin");
+        leave_part(from.to_str().unwrap(), &v1, &[b'a'; 40]).await;
+        settle_part(&from).await;
+        let record = std::fs::read(part_record_path_for(&from)).unwrap();
+        hand_over_hook::fail_the_next_record_write();
+        hand_over_hook::fail_the_next_new_name_removal();
+        let handed = hand_over_resumable_part_now(&from, &to);
+        assert!(
+            !handed.as_ref().is_ok_and(|moved| *moved),
+            "the hand-in reports no part at the stage: {handed:?}"
+        );
+        assert!(
+            !AtomicFile::temp_path_for(&to).exists(),
+            "the new name went at the second try"
+        );
+        assert_eq!(
+            std::fs::read(AtomicFile::temp_path_for(&from)).unwrap(),
+            [b'a'; 40],
+            "the target keeps its part"
+        );
+        assert_eq!(
+            std::fs::read(part_record_path_for(&from)).unwrap(),
+            record,
+            "and its record"
+        );
+        assert_eq!(
+            resumable_part_len(&from).await,
+            40,
+            "the target still resumes from its part"
+        );
     }
 
     /// Where the claims take no lock (every platform but Linux, and network

@@ -9953,6 +9953,9 @@ async fn copy_then_delete_local(
     to: &std::path::Path,
     publish: LocalPublish,
 ) -> Result<(), String> {
+    // What an earlier move of an entry of this folder set aside and left
+    // when it stopped goes back first ([`SetAsideRecord`]).
+    restore_set_aside(&folder_of(from));
     // A move refuses a folder that holds a download stage, before anything
     // changes at either end. A stage made after this walk stops the copy
     // into the private folder, still before anything changes at `to`.
@@ -9998,8 +10001,8 @@ async fn copy_then_delete_local(
     }
     #[cfg(test)]
     move_hook::at("before the publication", &staged);
-    #[cfg(target_os = "macos")]
-    give_destination_access(from, &staged, to, to, publish, true, 0).map_err(|e| {
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    give_destination_access(&staged, to, to, publish, true, 0).map_err(|e| {
         format!(
             "Failed to publish the move to {}: the access its destination gives could not be set on the copy, so nothing was published: {e}",
             to.display()
@@ -10123,13 +10126,32 @@ impl MovePreparation {
     }
 }
 
-/// macOS: gives each entry of the copy `staged` the access list it would
-/// have had made at its destination `dest`, as the copy did before it was
-/// prepared in a folder that holds no ACL entry ([`MovePreparation`]): a
+/// Gives each entry of the copy `staged` the access list it would have had
+/// made at its destination `dest`, as the copy did before it was prepared
+/// in a folder of its own ([`MovePreparation`]), whose entries are renamed
+/// into folders already at the destination and keep what they inherited
+/// where they were made.
+///
+/// Linux: the POSIX ACL a new entry takes from the default ACL of the folder
+/// it is made in ([`linux_acl::take_from_probe`]): a file the access list a
+/// new file has there, its mode then set back to the one the copy gave it,
+/// as `std::fs::copy` sets it on a file made there; a folder the access and
+/// default lists and the mode a new folder has there, as `create_dir` gives.
+///
+/// Windows: the DACL a new entry inherits in the folder it is made in
+/// ([`windows_dacl::take_from_probe`]), its inherited entries marked as
+/// such, as a rename on the volume keeps the DACL an entry had where it was
+/// made. A link too, which has a DACL of its own there.
+///
+/// macOS: the copy was prepared in a folder that holds no ACL entry: a
 /// file the source's own entries and those a new file inherits where it
 /// will be published, as `fcopyfile` with `COPYFILE_ALL` gives
 /// ([`macos_acl::copy_from`]), a folder only those a new folder inherits
-/// there, as `create_dir` gives. What it inherits is read from a probe made
+/// there, as `create_dir` gives. The source's own entries are read from the
+/// copy, never from the source's name again: the copy took them from the
+/// descriptor its bytes came from, in a folder with none to inherit, so they
+/// are those of the file whose bytes it holds, even when another file has
+/// taken the source's name since (a download published over it). What it inherits is read from a probe made
 /// beside `probe_at`: in the folder at the destination where the entry goes
 /// into one already there (a merge, or the top of the move), otherwise in
 /// the prepared folder above it, which already holds what it will have, so
@@ -10144,10 +10166,12 @@ impl MovePreparation {
 /// A probe is made and removed for each entry: one whose removal fails is
 /// the one thing a refused move leaves at the destination. Declared: a
 /// destination folder replaced or removed while the move publishes is not
-/// read again.
-#[cfg(target_os = "macos")]
+/// read again; on macOS the group is the one the copy gave (the source's,
+/// where this account may set it, as `copyfile` tries), so only a file whose
+/// source group this account may not set keeps the prepared folder's group,
+/// not the destination folder's.
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 fn give_destination_access(
-    source: &std::path::Path,
     staged: &std::path::Path,
     dest: &std::path::Path,
     probe_at: &std::path::Path,
@@ -10161,10 +10185,30 @@ fn give_destination_access(
         ));
     }
     let meta = std::fs::symlink_metadata(staged)?;
+    #[cfg(windows)]
+    if meta.file_type().is_symlink() {
+        use std::os::windows::fs::FileTypeExt;
+        return windows_dacl::take_from_probe(
+            staged,
+            true,
+            meta.file_type().is_symlink_dir(),
+            probe_at,
+        );
+    }
+    #[cfg(not(windows))]
     if meta.file_type().is_symlink() {
         return Ok(());
     }
     let merged = merges_into(publish, meta.is_dir(), dest, may_merge);
+    #[cfg(windows)]
+    if !merged {
+        windows_dacl::take_from_probe(staged, false, meta.is_dir(), probe_at)?;
+    }
+    #[cfg(target_os = "linux")]
+    if !merged {
+        linux_acl::take_from_probe(&std::fs::File::open(staged)?, meta.is_dir(), probe_at)?;
+    }
+    #[cfg(target_os = "macos")]
     if !merged {
         let target = std::fs::File::open(staged)?;
         if meta.is_dir() {
@@ -10174,9 +10218,8 @@ fn give_destination_access(
                 macos_acl::inherited_by_a_new_folder(probe_at)?,
             )?;
         } else {
-            let own = std::fs::File::open(source)?;
             macos_acl::copy_from(
-                Some(&own),
+                Some(&target),
                 &target,
                 macos_acl::inherited_by_a_new_file(probe_at)?,
             )?;
@@ -10191,7 +10234,6 @@ fn give_destination_access(
                 staged.join(&name)
             };
             give_destination_access(
-                &source.join(&name),
                 &staged.join(&name),
                 &dest.join(&name),
                 &probe_at,
@@ -10210,7 +10252,7 @@ fn give_destination_access(
 /// merged too (`may_merge`; true for the top of the move). Below a folder
 /// that is new nothing at the destination is read: `dest` may run through
 /// a link there that the publication replaces.
-#[cfg(any(target_os = "macos", all(test, unix)))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows, all(test, unix)))]
 fn merges_into(
     publish: LocalPublish,
     staged_is_dir: bool,
@@ -10421,6 +10463,17 @@ async fn merge_moved(
 /// The private folder is never removed recursively: only with `remove_dir`
 /// once it is empty, when the taker is dropped, so an error later in the
 /// removal, or a cancelled move, keeps what it holds.
+///
+/// Each take is recorded before the entry moves ([`SetAsideRecord`]): a
+/// process that stops while it holds an entry (between the take and the
+/// removal or the way back) leaves it with its record, and the next move
+/// from the source's folder puts it back at its name before it copies
+/// anything ([`restore_set_aside`]), the entry the copy read as well as one
+/// published over it since: nothing is lost, and the move goes on from
+/// there. Declared limit: where the claims take no lock (every platform but
+/// Linux, and network shares on Linux) that is not done, and the record
+/// names the entry's origin for whoever moves it back by hand. A record
+/// that cannot be written keeps the entry, as an entry that cannot be taken.
 struct SourceTaker {
     parent: PathBuf,
     area: Option<PathBuf>,
@@ -10480,6 +10533,12 @@ impl SourceTaker {
             self.untaken += 1;
             return Ok(false);
         };
+        // Written before the entry moves: a process that stops while it
+        // holds the entry leaves it with the name it came from.
+        let Ok(record) = SetAsideRecord::write(&aside, &self.parent, path, None) else {
+            self.untaken += 1;
+            return Ok(false);
+        };
         #[cfg(test)]
         let taken = if move_hook::denied("the take") {
             Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
@@ -10490,8 +10549,12 @@ impl SourceTaker {
         let taken = std::fs::rename(path, &aside);
         match taken {
             Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                record.discard();
+                return Ok(true);
+            }
             Err(_) => {
+                record.discard();
                 self.untaken += 1;
                 return Ok(false);
             }
@@ -10503,6 +10566,9 @@ impl SourceTaker {
         if !same {
             if rename_no_replace(&aside, path).is_err() {
                 self.kept.push(aside);
+                record.keep();
+            } else {
+                record.discard();
             }
             return Ok(false);
         }
@@ -10514,10 +10580,15 @@ impl SourceTaker {
         };
         #[cfg(not(test))]
         let removed = remove_local_file_or_link(&aside).await;
-        removed.map_err(|e| {
-            self.kept.push(aside.clone());
-            format!("Failed to remove source after cross-device move: {}", e)
-        })?;
+        if let Err(e) = removed {
+            self.kept.push(aside);
+            record.keep();
+            return Err(format!(
+                "Failed to remove source after cross-device move: {}",
+                e
+            ));
+        }
+        record.discard();
         Ok(true)
     }
 }
@@ -10592,6 +10663,14 @@ async fn rename_local_file(
     Ok(())
 }
 
+/// The folder `path` is in: `.` for a bare name.
+fn folder_of(path: &std::path::Path) -> PathBuf {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+        _ => PathBuf::from("."),
+    }
+}
+
 async fn rename_local_file_inner(
     from: &str,
     to: &str,
@@ -10625,6 +10704,12 @@ async fn rename_local_file_admitted(
         }
     }
 
+    // What an earlier move from this folder set aside and left when it
+    // stopped goes back before anything reads `from` or `to`: a move
+    // retried after one that stopped finds its source at its name again
+    // ([`SetAsideRecord`]).
+    restore_set_aside(&folder_of(std::path::Path::new(&from)));
+
     // `tokio::fs::rename` overwrites an existing destination atomically and
     // irreversibly (no trash). When the caller explicitly opts out of clobbering
     // (cross-panel move, inline/batch rename), refuse if `to` already exists so
@@ -10649,7 +10734,15 @@ async fn rename_local_file_admitted(
             other => other,
         }
     } else {
-        tokio::fs::rename(&from, &to).await
+        #[cfg(test)]
+        let renamed = if move_hook::denied("the rename") {
+            Err(std::io::Error::from(std::io::ErrorKind::CrossesDevices))
+        } else {
+            tokio::fs::rename(&from, &to).await
+        };
+        #[cfg(not(test))]
+        let renamed = tokio::fs::rename(&from, &to).await;
+        renamed
     };
     match renamed {
         Ok(()) => Ok(()),
@@ -10975,6 +11068,300 @@ fn open_local_copy_temp(
 type InheritedAccess = Option<macos_acl::Acl>;
 #[cfg(not(target_os = "macos"))]
 type InheritedAccess = ();
+
+/// The DACL of a file, a folder or a link on Windows, read and written whole
+/// through a handle as the self-relative security descriptor the kernel
+/// returns, never parsed.
+#[cfg(windows)]
+mod windows_dacl {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Security::{
+        GetKernelObjectSecurity, SetKernelObjectSecurity, DACL_SECURITY_INFORMATION,
+        PSECURITY_DESCRIPTOR,
+    };
+
+    const READ_CONTROL: u32 = 0x0002_0000;
+    const WRITE_DAC: u32 = 0x0004_0000;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    /// Opens a folder as well as a file.
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    /// Opens a link itself, never what it points to.
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+    fn open(path: &std::path::Path, access: u32, link: bool) -> std::io::Result<std::fs::File> {
+        let mut flags = FILE_FLAG_BACKUP_SEMANTICS;
+        if link {
+            flags |= FILE_FLAG_OPEN_REPARSE_POINT;
+        }
+        std::fs::OpenOptions::new()
+            .access_mode(access)
+            .custom_flags(flags)
+            .open(path)
+    }
+
+    /// The security descriptor of `file` with its DACL only, in a buffer
+    /// aligned for it (`u64`), and its length in bytes.
+    fn read(file: &std::fs::File) -> std::io::Result<(Vec<u64>, usize)> {
+        let handle = HANDLE(file.as_raw_handle());
+        let mut needed = 0u32;
+        // SAFETY: a size query: no buffer, length 0; `needed` is writable.
+        // It fails with ERROR_INSUFFICIENT_BUFFER and sets `needed`.
+        let _ = unsafe {
+            GetKernelObjectSecurity(
+                handle,
+                DACL_SECURITY_INFORMATION.0,
+                PSECURITY_DESCRIPTOR(std::ptr::null_mut()),
+                0,
+                &mut needed,
+            )
+        };
+        if needed == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut buffer = vec![0u64; (needed as usize).div_ceil(8)];
+        // SAFETY: `buffer` is writable for at least `needed` bytes and
+        // aligned for a security descriptor; `handle` is open for the call.
+        unsafe {
+            GetKernelObjectSecurity(
+                handle,
+                DACL_SECURITY_INFORMATION.0,
+                PSECURITY_DESCRIPTOR(buffer.as_mut_ptr().cast()),
+                needed,
+                &mut needed,
+            )
+        }
+        .map_err(std::io::Error::from)?;
+        Ok((buffer, needed as usize))
+    }
+
+    fn bytes(descriptor: &(Vec<u64>, usize)) -> &[u8] {
+        // SAFETY: the buffer holds at least `descriptor.1` initialized bytes.
+        unsafe { std::slice::from_raw_parts(descriptor.0.as_ptr().cast::<u8>(), descriptor.1) }
+    }
+
+    /// The DACL of `path` (a link itself where `link`), as its bytes.
+    #[cfg(test)]
+    pub(super) fn of(path: &std::path::Path, link: bool) -> std::io::Result<Vec<u8>> {
+        Ok(bytes(&read(&open(path, READ_CONTROL, link)?)?).to_vec())
+    }
+
+    /// Gives `staged` (a link itself where `link`, a folder or a link to one
+    /// where `container`) the DACL a new entry of its kind made next to
+    /// `probe_at` has, read from a probe made there (a file or a folder,
+    /// which inherit as a link of that kind does) and removed at once.
+    /// `SetKernelObjectSecurity` stores the list as given, its inherited
+    /// entries still marked inherited, where `SetSecurityInfo` would compute
+    /// them again from the folder `staged` is in now. Read back: a list that
+    /// does not read as the probe's is an error, never published.
+    pub(super) fn take_from_probe(
+        staged: &std::path::Path,
+        link: bool,
+        container: bool,
+        probe_at: &std::path::Path,
+    ) -> std::io::Result<()> {
+        let probe = super::local_copy_temp(probe_at);
+        let wanted = if container {
+            std::fs::create_dir(&probe)?;
+            let read = open(&probe, READ_CONTROL, false).and_then(|folder| read(&folder));
+            let removed = std::fs::remove_dir(&probe);
+            let read = read?;
+            removed?;
+            read
+        } else {
+            // Removed only once made here: a name taken first is not ours.
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .access_mode(GENERIC_WRITE | READ_CONTROL)
+                .open(&probe)?;
+            let read = read(&file);
+            drop(file);
+            let removed = std::fs::remove_file(&probe);
+            let read = read?;
+            removed?;
+            read
+        };
+        let target = open(staged, READ_CONTROL | WRITE_DAC, link)?;
+        let mut given = wanted.0.clone();
+        // SAFETY: `given` holds the self-relative descriptor the kernel
+        // returned for the probe; `target` is open with WRITE_DAC.
+        unsafe {
+            SetKernelObjectSecurity(
+                HANDLE(target.as_raw_handle()),
+                DACL_SECURITY_INFORMATION,
+                PSECURITY_DESCRIPTOR(given.as_mut_ptr().cast()),
+            )
+        }
+        .map_err(std::io::Error::from)?;
+        let held = read(&target)?;
+        if bytes(&held) != bytes(&wanted) {
+            return Err(std::io::Error::other(
+                "its access list does not read back as the one an entry made at its destination has",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// The POSIX ACLs of a file or folder on Linux, read and written whole as
+/// the extended attributes the kernel keeps them in, never parsed: the
+/// lists a new entry takes where it is made are read from a probe made
+/// there, and given as they are.
+#[cfg(target_os = "linux")]
+mod linux_acl {
+    use std::ffi::CStr;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::PermissionsExt;
+
+    const ACCESS: &CStr = c"system.posix_acl_access";
+    const DEFAULT: &CStr = c"system.posix_acl_default";
+
+    /// The list `name` of `file`, `None` when it has none or its file
+    /// system keeps none.
+    fn get(file: &std::fs::File, name: &CStr) -> std::io::Result<Option<Vec<u8>>> {
+        let absent = |error: &std::io::Error| {
+            matches!(error.raw_os_error(), Some(libc::ENODATA | libc::EOPNOTSUPP))
+        };
+        loop {
+            // SAFETY: `file` owns the descriptor and `name` is NUL-terminated;
+            // a null buffer of size 0 asks only for the size.
+            let size = unsafe {
+                libc::fgetxattr(file.as_raw_fd(), name.as_ptr(), std::ptr::null_mut(), 0)
+            };
+            if size < 0 {
+                let error = std::io::Error::last_os_error();
+                return if absent(&error) { Ok(None) } else { Err(error) };
+            }
+            let mut value = vec![0u8; size as usize];
+            // SAFETY: as above, with a writable buffer of `value.len()` bytes.
+            let read = unsafe {
+                libc::fgetxattr(
+                    file.as_raw_fd(),
+                    name.as_ptr(),
+                    value.as_mut_ptr().cast(),
+                    value.len(),
+                )
+            };
+            if read < 0 {
+                let error = std::io::Error::last_os_error();
+                match error.raw_os_error() {
+                    // Grown since its size was read: asked again.
+                    Some(libc::ERANGE) => continue,
+                    _ if absent(&error) => return Ok(None),
+                    _ => return Err(error),
+                }
+            }
+            value.truncate(read as usize);
+            return Ok(Some(value));
+        }
+    }
+
+    /// Gives `file` the list `name` as `value`, or none: `false` when there
+    /// was nothing to remove (none there, or a file system that keeps none),
+    /// so nothing changed.
+    fn put(file: &std::fs::File, name: &CStr, value: Option<&[u8]>) -> std::io::Result<bool> {
+        let done = match value {
+            // SAFETY: `file` owns the descriptor, `name` is NUL-terminated,
+            // and `value` is a readable buffer of its length.
+            Some(value) => unsafe {
+                libc::fsetxattr(
+                    file.as_raw_fd(),
+                    name.as_ptr(),
+                    value.as_ptr().cast(),
+                    value.len(),
+                    0,
+                )
+            },
+            // SAFETY: `file` owns the descriptor and `name` is NUL-terminated.
+            None => unsafe { libc::fremovexattr(file.as_raw_fd(), name.as_ptr()) },
+        };
+        if done == 0 {
+            return Ok(true);
+        }
+        let error = std::io::Error::last_os_error();
+        match (value, error.raw_os_error()) {
+            (None, Some(libc::ENODATA | libc::EOPNOTSUPP)) => Ok(false),
+            _ => Err(error),
+        }
+    }
+
+    /// Gives `target`, a file or a folder of a move's copy, what a new one
+    /// made next to `probe_at` has there, read from a probe made there and
+    /// removed at once: a file its access list, made as the copy makes its
+    /// temporary (new, 0600), then its own mode again (the one the copy set,
+    /// which sets the list's owner, mask and other entries, as `fchmod` does
+    /// on a file made there); a folder its access and default lists and its
+    /// mode, made as `create_dir` makes one (0777, masked there). Both also
+    /// the group a new entry gets there (a setgid folder's own), which the
+    /// copy never sets; one that cannot be given is an error. The mode is
+    /// set only where the group or a list changed or a folder's differs:
+    /// where the file system keeps no ACL (FAT, most FUSE mounts) nothing
+    /// is changed.
+    pub(super) fn take_from_probe(
+        target: &std::fs::File,
+        is_dir: bool,
+        probe_at: &std::path::Path,
+    ) -> std::io::Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let probe = super::local_copy_temp(probe_at);
+        // The group goes first: a change of group clears the set-id bits,
+        // which the mode set after it gives back.
+        let regroup = |gid: u32| -> std::io::Result<bool> {
+            if target.metadata()?.gid() == gid {
+                return Ok(false);
+            }
+            std::os::unix::fs::fchown(target, None, Some(gid))?;
+            Ok(true)
+        };
+        if is_dir {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new().mode(0o777).create(&probe)?;
+            let read = std::fs::File::open(&probe).and_then(|folder| {
+                let meta = folder.metadata()?;
+                Ok((
+                    get(&folder, ACCESS)?,
+                    get(&folder, DEFAULT)?,
+                    meta.permissions().mode() & 0o7777,
+                    meta.gid(),
+                ))
+            });
+            let removed = std::fs::remove_dir(&probe);
+            let (access, default, mode, gid) = read?;
+            removed?;
+            let current = target.metadata()?.permissions().mode() & 0o7777;
+            let regrouped = regroup(gid)?;
+            let changed = put(target, ACCESS, access.as_deref())? || regrouped;
+            let changed = put(target, DEFAULT, default.as_deref())? || changed;
+            if changed || current != mode {
+                target.set_permissions(std::fs::Permissions::from_mode(mode))?;
+            }
+            Ok(())
+        } else {
+            use std::os::unix::fs::OpenOptionsExt;
+            let mode = target.metadata()?.permissions().mode() & 0o7777;
+            #[cfg(test)]
+            super::move_hook::at("before the probe", &probe);
+            // Removed only once made here: a name taken first is not ours.
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&probe)?;
+            let read = get(&file, ACCESS).and_then(|access| Ok((access, file.metadata()?.gid())));
+            drop(file);
+            let removed = std::fs::remove_file(&probe);
+            let (access, gid) = read?;
+            removed?;
+            let regrouped = regroup(gid)?;
+            if put(target, ACCESS, access.as_deref())? || regrouped {
+                target.set_permissions(std::fs::Permissions::from_mode(mode))?;
+            }
+            Ok(())
+        }
+    }
+}
 
 /// The extended ACL of a file (`<sys/acl.h>`; not in the `libc` crate).
 #[cfg(target_os = "macos")]
@@ -11654,9 +12041,15 @@ const fn no_hard_links() -> bool {
 /// probe link beside the source, and the caller's check alone stays, as
 /// before: the plain rename, with no private folder and no extra rename
 /// (which a folder without write permission, or a FUSE mount without
-/// renames across folders, would refuse). Declared limit: a process killed
-/// between the set-aside and the link leaves the file in the private
-/// folder, which the scans skip, until it is moved back by hand.
+/// renames across folders, would refuse). The set-aside is recorded first
+/// ([`SetAsideRecord`]): a process killed between the set-aside and the
+/// unlink leaves the file in the private folder with its record, and the
+/// next move from that folder (`rename_local_file`, before it reads `from`)
+/// puts it back, or only drops its second name once it is linked at `to`
+/// ([`restore_set_aside`]). Declared limit:
+/// where the claims take no lock (every platform but Linux, and network
+/// shares on Linux) that is not done, and the record names the file's
+/// origin for whoever moves it back by hand.
 #[cfg(not(windows))]
 pub(crate) fn move_no_replace(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
     if let Some(renamed) = native_rename_no_replace(from, to) {
@@ -11671,7 +12064,15 @@ pub(crate) fn move_no_replace(from: &std::path::Path, to: &std::path::Path) -> s
     }
     let folder = private_folder_beside(parent)?;
     let aside = folder.join("1");
+    let record = match SetAsideRecord::write(&aside, parent, from, Some(to)) {
+        Ok(record) => record,
+        Err(e) => {
+            let _ = std::fs::remove_dir(&folder);
+            return Err(e);
+        }
+    };
     if let Err(e) = std::fs::rename(from, &aside) {
+        record.discard();
         let _ = std::fs::remove_dir(&folder);
         return Err(e);
     }
@@ -11699,14 +12100,18 @@ pub(crate) fn move_no_replace(from: &std::path::Path, to: &std::path::Path) -> s
             let unlinked = std::fs::remove_file(&aside);
             match unlinked {
                 Ok(()) => {
+                    record.discard();
                     let _ = std::fs::remove_dir(&folder);
                 }
-                Err(e) => warn!(
-                    "Moved to {}, but a second name of the file is left at {}: {}",
-                    to.display(),
-                    aside.display(),
-                    e
-                ),
+                Err(e) => {
+                    record.keep();
+                    warn!(
+                        "Moved to {}, but a second name of the file is left at {}: {}",
+                        to.display(),
+                        aside.display(),
+                        e
+                    )
+                }
             }
             Ok(())
         }
@@ -11718,13 +12123,17 @@ pub(crate) fn move_no_replace(from: &std::path::Path, to: &std::path::Path) -> s
         // at `from` now).
         Err(refused) => match rename_no_replace(&aside, from) {
             Ok(()) => {
+                record.discard();
                 let _ = std::fs::remove_dir(&folder);
                 Err(refused)
             }
-            Err(_) => Err(std::io::Error::other(SourceSetAside {
-                refused,
-                kept: aside,
-            })),
+            Err(_) => {
+                record.keep();
+                Err(std::io::Error::other(SourceSetAside {
+                    refused,
+                    kept: aside,
+                }))
+            }
         },
     }
 }
@@ -11840,6 +12249,319 @@ fn private_folder_beside(parent: &std::path::Path) -> std::io::Result<PathBuf> {
     }
     Ok(folder)
 }
+
+/// The record of an entry a move sets aside at `aside` in its private folder
+/// ([`private_folder_beside`] of `parent`), whose name is a number: `aside`
+/// with `.origin` added, holding a fixed first line ([`Self::MAGIC`]), then
+/// three fields each ended by a NUL (no path holds one, and a record cut
+/// short has no last NUL): the identity of the private folder it was made
+/// in (device and inode on Unix), the name the entry came from relative to
+/// `parent`, and, for a move on one volume, the absolute name it is going
+/// to (empty otherwise). The first line, the number, the folder's identity
+/// and the last NUL together tell a record from a user's file of that name
+/// in a move's prepared copy, which has the same prefix, or from one copied
+/// in from another folder; the origin is put back only below the folder the
+/// record was found beside, never at a name read whole from the file. It is
+/// made, synced and named before the entry moves, and claimed by the move
+/// for as long as it handles the entry ([`temp_claim`]); it goes once the
+/// entry has left the folder. A process that stops in between (killed, a
+/// crash) leaves the entry with its record, no longer claimed, and the next
+/// move from the same folder puts the entry back at its name
+/// ([`restore_set_aside`]). The tests stop the process with a panic; what a
+/// power cut leaves depends on the file system, and is not claimed here.
+struct SetAsideRecord {
+    path: PathBuf,
+    claim: crate::providers::atomic_write::temp_claim::Claimed,
+}
+
+impl SetAsideRecord {
+    const SUFFIX: &'static str = ".origin";
+    const MAGIC: &'static [u8] = b"aeroftp set-aside record 2\n";
+
+    fn path_for(aside: &std::path::Path) -> PathBuf {
+        let mut name = aside.as_os_str().to_os_string();
+        name.push(Self::SUFFIX);
+        PathBuf::from(name)
+    }
+
+    /// The identity of the private folder `area`, as a record holds it.
+    fn area_identity(area: &std::path::Path) -> std::io::Result<Vec<u8>> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let meta = std::fs::symlink_metadata(area)?;
+            Ok(format!("{}:{}", meta.dev(), meta.ino()).into_bytes())
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = area;
+            Ok(Vec::new())
+        }
+    }
+
+    /// `origin` relative to `parent`, as only plain names: anything else
+    /// (a `..`, a root) cannot be recorded, and the entry is not set aside.
+    fn origin_below(
+        parent: &std::path::Path,
+        origin: &std::path::Path,
+    ) -> std::io::Result<PathBuf> {
+        let relative = match origin.strip_prefix(parent) {
+            Ok(relative) => relative,
+            Err(_) if parent == std::path::Path::new(".") && origin.is_relative() => origin,
+            Err(_) => {
+                return Err(std::io::Error::other(format!(
+                    "{} is not below {}",
+                    origin.display(),
+                    parent.display()
+                )))
+            }
+        };
+        let plain = relative.components().count() > 0
+            && relative
+                .components()
+                .all(|part| matches!(part, std::path::Component::Normal(_)));
+        if !plain {
+            return Err(std::io::Error::other(format!(
+                "{} is not a plain name below {}",
+                origin.display(),
+                parent.display()
+            )));
+        }
+        Ok(relative.to_path_buf())
+    }
+
+    fn write(
+        aside: &std::path::Path,
+        parent: &std::path::Path,
+        origin: &std::path::Path,
+        going_to: Option<&std::path::Path>,
+    ) -> std::io::Result<Self> {
+        use std::io::Write;
+        let area = aside
+            .parent()
+            .ok_or_else(|| std::io::Error::other("a set-aside name has a folder"))?;
+        let mut bytes = Self::MAGIC.to_vec();
+        bytes.extend_from_slice(&Self::area_identity(area)?);
+        bytes.push(0);
+        bytes.extend_from_slice(
+            Self::origin_below(parent, origin)?
+                .as_os_str()
+                .as_encoded_bytes(),
+        );
+        bytes.push(0);
+        if let Some(going_to) = going_to {
+            bytes.extend_from_slice(
+                std::path::absolute(going_to)?
+                    .as_os_str()
+                    .as_encoded_bytes(),
+            );
+        }
+        bytes.push(0);
+        let path = Self::path_for(aside);
+        let claim = crate::providers::atomic_write::temp_claim::create(&path)?;
+        let written = (|| {
+            let mut file = claim.file();
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            #[cfg(unix)]
+            std::fs::File::open(area)?.sync_all()?;
+            Ok(())
+        })();
+        let record = Self { path, claim };
+        match written {
+            Ok(()) => Ok(record),
+            Err(e) => {
+                record.discard();
+                Err(e)
+            }
+        }
+    }
+
+    /// The entry left the folder: its record goes, while still claimed.
+    fn discard(self) {
+        let _ = std::fs::remove_file(&self.path);
+        drop(self.claim);
+    }
+
+    /// The entry stays in the folder: its record stays beside it, no longer
+    /// claimed, so a later move from that folder may put it back.
+    fn keep(self) {
+        drop(self.claim);
+    }
+}
+
+/// Puts back the entries a move set aside beside `parent` and left behind
+/// when it stopped before handling them: each one whose record
+/// ([`SetAsideRecord`]) no process still claims. Only a private folder of
+/// this account (owner-only, not a link) is read, and only a record that
+/// names that very folder; the origin is rebuilt below `parent`, through
+/// folders that are still folders (never a link put in their place). An
+/// entry goes back to its name only with the rename that refuses an
+/// existing one; one whose name was taken since stays with its record,
+/// warned. An entry that is a second name of the file at the absolute name
+/// it was going to (a move on one volume that stopped after its link) only
+/// loses that second name, and only while the file has another one. A
+/// record that reads as one but does not hold (another folder, a name
+/// outside `parent`, a relative destination) is kept, warned, and nothing
+/// is moved for it. Where the claims take no lock (every platform but
+/// Linux, and network shares on Linux) nothing can tell a record left
+/// behind from one in use, and nothing is done: the record still names
+/// where its entry came from.
+#[cfg(unix)]
+fn restore_set_aside(parent: &std::path::Path) {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let me = unsafe { libc::geteuid() };
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let area = entry.path();
+        if !entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(MovePreparation::DIR_PREFIX)
+        {
+            continue;
+        }
+        let Ok(area_meta) = std::fs::symlink_metadata(&area) else {
+            continue;
+        };
+        let private = area_meta.is_dir()
+            && area_meta.uid() == me
+            && area_meta.permissions().mode() & 0o077 == 0;
+        if !private {
+            continue;
+        }
+        let area_identity = format!("{}:{}", area_meta.dev(), area_meta.ino()).into_bytes();
+        let Ok(records) = std::fs::read_dir(&area) else {
+            continue;
+        };
+        let mut restored = false;
+        for record in records.flatten() {
+            let name = record.file_name();
+            let Some(number) = name
+                .as_bytes()
+                .strip_suffix(SetAsideRecord::SUFFIX.as_bytes())
+                .filter(|number| !number.is_empty() && number.iter().all(u8::is_ascii_digit))
+            else {
+                continue;
+            };
+            let held = area.join(std::ffi::OsStr::from_bytes(number));
+            let record = record.path();
+            let put_back = || {
+                let ours = std::fs::symlink_metadata(&record)
+                    .is_ok_and(|meta| meta.is_file() && meta.uid() == me);
+                if !ours {
+                    return false;
+                }
+                let Ok(bytes) = std::fs::read(&record) else {
+                    return false;
+                };
+                let Some(fields) = bytes.strip_prefix(SetAsideRecord::MAGIC) else {
+                    // Not a record: a file of that name.
+                    return false;
+                };
+                let kept = |why: &str| {
+                    warn!(
+                        "{} reads as the record of an entry a move set aside, but {why}: it is kept, and nothing is moved for it",
+                        record.display()
+                    );
+                    false
+                };
+                let fields: Vec<&[u8]> = match fields.strip_suffix(&[0]) {
+                    Some(fields) => fields.split(|byte| *byte == 0).collect(),
+                    None => return kept("it is cut short"),
+                };
+                let [identity, origin, going_to] = fields.as_slice() else {
+                    return kept("it does not hold its three fields");
+                };
+                if *identity != area_identity.as_slice() {
+                    return kept("it was not made in this folder");
+                }
+                let origin = std::path::Path::new(std::ffi::OsStr::from_bytes(origin));
+                let plain = origin.components().count() > 0
+                    && origin
+                        .components()
+                        .all(|part| matches!(part, std::path::Component::Normal(_)));
+                if !plain {
+                    return kept("its origin is not a name below the folder it is in");
+                }
+                let origin = parent.join(origin);
+                // The folders down to the origin are still folders: one
+                // replaced by a link since would put the entry elsewhere.
+                let mut folder = parent.to_path_buf();
+                if let Some(within) = origin.strip_prefix(parent).ok().and_then(|o| o.parent()) {
+                    for part in within.components() {
+                        folder.push(part);
+                        let still = std::fs::symlink_metadata(&folder)
+                            .is_ok_and(|meta| meta.file_type().is_dir());
+                        if !still {
+                            return kept("a folder on the way to its origin is no longer one");
+                        }
+                    }
+                }
+                let going_to = match going_to {
+                    [] => None,
+                    going_to => {
+                        let going_to = PathBuf::from(std::ffi::OsStr::from_bytes(going_to));
+                        if !going_to.is_absolute() {
+                            return kept("the name it was going to is not absolute");
+                        }
+                        Some(going_to)
+                    }
+                };
+                let held_meta = match std::fs::symlink_metadata(&held) {
+                    Ok(meta) => meta,
+                    // The entry left before its record: only the record is left.
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return true,
+                    Err(_) => return false,
+                };
+                // A second name only: the file has another, the one it was
+                // going to, which is not the entry held here.
+                let second_name = held_meta.nlink() >= 2
+                    && going_to.as_ref().is_some_and(|going_to| {
+                        going_to != &held
+                            && std::fs::symlink_metadata(going_to).is_ok_and(|there| {
+                                there.dev() == held_meta.dev() && there.ino() == held_meta.ino()
+                            })
+                    });
+                let done = if second_name {
+                    std::fs::remove_file(&held)
+                } else {
+                    rename_no_replace(&held, &origin)
+                };
+                match done {
+                    Ok(()) => true,
+                    Err(e) => {
+                        warn!(
+                            "{} was set aside by a move that stopped, and could not go back to {}: {e}",
+                            held.display(),
+                            origin.display()
+                        );
+                        false
+                    }
+                }
+            };
+            if let Ok(Some(true)) =
+                crate::providers::atomic_write::temp_claim::remove_if_abandoned_or_keep(
+                    &record, put_back,
+                )
+            {
+                restored = true;
+            }
+        }
+        if restored {
+            // Only once empty: a move that is still running, or what could
+            // not go back, keeps it.
+            let _ = std::fs::remove_dir(&area);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn restore_set_aside(_parent: &std::path::Path) {}
 
 /// What a copy that must not overwrite meets on a volume with neither atomic
 /// step of [`rename_no_replace`]: the only publication left there is a rename
@@ -14598,6 +15320,237 @@ mod local_link_tests {
         );
     }
 
+    /// Greptile review 6433872665 on #1666: a cross-device move prepares
+    /// its copy in a folder beside the destination, and merges it into a
+    /// folder already there by renames: on Linux what it published had the
+    /// default ACL of the folders it was made in, not of the folder it was
+    /// published into, where the merge base made it (here a folder whose
+    /// default ACL keeps another account out, below one with none; then the
+    /// reverse, a parent whose default ACL that folder does not have). Each
+    /// new entry now has, before the publication, what one made there has:
+    /// a new file, a new folder, and a file in it read the same as a file and
+    /// a folder made in that folder, lists and mode.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_merged_move_takes_the_default_acl_of_the_folder_it_lands_in() {
+        use std::os::unix::fs::PermissionsExt;
+        fn listed(path: &std::path::Path) -> String {
+            let out = std::process::Command::new("getfacl")
+                .env("LC_ALL", "C")
+                .args(["--omit-header", "--"])
+                .arg(path)
+                .output()
+                .expect("getfacl runs");
+            assert!(out.status.success(), "getfacl {}", path.display());
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        }
+        fn setfacl(args: &[&str], path: &std::path::Path) -> bool {
+            std::process::Command::new("setfacl")
+                .args(args)
+                .arg(path)
+                .output()
+                .is_ok_and(|out| out.status.success())
+        }
+        let mode = |path: &std::path::Path| {
+            std::fs::symlink_metadata(path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777
+        };
+        for case in ["the folder keeps out", "the parent keeps out"] {
+            let dir = tempfile::tempdir().unwrap();
+            let dest = dir.path().join("dest");
+            let sub = dest.join("sub");
+            let set = if case == "the folder keeps out" {
+                std::fs::create_dir_all(&sub).unwrap();
+                setfacl(&["-d", "-m", "u:nobody:---"], &sub)
+            } else {
+                let set = setfacl(&["-d", "-m", "u:nobody:r"], dir.path());
+                std::fs::create_dir_all(&sub).unwrap();
+                set && setfacl(&["-k"], &sub)
+            };
+            if !set {
+                // A CI runner has setfacl: there a skip would be a green
+                // that proved nothing.
+                assert!(
+                    std::env::var_os("CI").is_none(),
+                    "setfacl could not give a folder a default ACL on CI"
+                );
+                eprintln!("SKIPPED: setfacl could not give a folder a default ACL");
+                return;
+            }
+            let reference = sub.join("reference");
+            std::fs::create_dir(&reference).unwrap();
+            for file in [sub.join("reference.txt"), reference.join("h.txt")] {
+                std::fs::write(&file, b"made here").unwrap();
+                std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+            }
+            let source = dir.path().join("source");
+            std::fs::create_dir_all(source.join("sub/new")).unwrap();
+            for file in ["sub/new.txt", "sub/new/h.txt"] {
+                std::fs::write(source.join(file), b"moved").unwrap();
+                std::fs::set_permissions(source.join(file), std::fs::Permissions::from_mode(0o644))
+                    .unwrap();
+            }
+            copy_then_delete_local(&source, &dest, crate::LocalPublish::Replace)
+                .await
+                .unwrap();
+            assert!(!source.exists(), "{case}");
+            if case == "the folder keeps out" {
+                assert!(
+                    listed(&sub.join("new.txt")).contains("user:nobody:---"),
+                    "{case}: the folder's default ACL reached the file: {}",
+                    listed(&sub.join("new.txt"))
+                );
+            } else {
+                assert!(
+                    !listed(&sub.join("new.txt")).contains("nobody"),
+                    "{case}: the parent's default ACL is not the folder's: {}",
+                    listed(&sub.join("new.txt"))
+                );
+            }
+            for (moved, made) in [
+                ("new.txt", "reference.txt"),
+                ("new", "reference"),
+                ("new/h.txt", "reference/h.txt"),
+            ] {
+                let (moved, made) = (sub.join(moved), sub.join(made));
+                assert_eq!(listed(&moved), listed(&made), "{case}: {}", moved.display());
+                assert_eq!(mode(&moved), mode(&made), "{case}: {}", moved.display());
+            }
+            no_move_leftover(&dest);
+            no_move_leftover(&sub);
+        }
+    }
+
+    /// Review of #1666, same class as Greptile 6433872665: a setgid folder
+    /// gives what is made in it its group, and the copy never sets the
+    /// group, so an entry merged into such a folder kept the group of the
+    /// folder it was prepared in, where the merge base had the folder's. A
+    /// merged new file, new folder and file in it now have the folder's
+    /// group (and the new folder its setgid bit), as entries made there.
+    /// Needs a second group for this account; on CI it has one.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_merged_move_takes_the_group_of_a_setgid_folder_it_lands_in() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        // SAFETY: getegid has no preconditions.
+        let egid = unsafe { libc::getegid() };
+        let mut groups = vec![0 as libc::gid_t; 256];
+        // SAFETY: `groups` is writable for its length.
+        let count = unsafe { libc::getgroups(groups.len() as libc::c_int, groups.as_mut_ptr()) };
+        assert!(count >= 0, "getgroups");
+        groups.truncate(count as usize);
+        let Some(other) = groups.into_iter().find(|gid| *gid != egid) else {
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "no second group for this account on CI"
+            );
+            eprintln!("SKIPPED: this account has one group");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("dest");
+        let sub = dest.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::os::unix::fs::chown(&sub, None, Some(other)).unwrap();
+        let mode = std::fs::metadata(&sub).unwrap().permissions().mode();
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(mode | 0o2000)).unwrap();
+        std::fs::create_dir(sub.join("reference")).unwrap();
+        let source = dir.path().join("source");
+        std::fs::create_dir_all(source.join("sub/new")).unwrap();
+        std::fs::write(source.join("sub/new.txt"), b"moved").unwrap();
+        std::fs::write(source.join("sub/new/h.txt"), b"moved").unwrap();
+        copy_then_delete_local(&source, &dest, crate::LocalPublish::Replace)
+            .await
+            .unwrap();
+        for entry in ["new.txt", "new", "new/h.txt"] {
+            assert_eq!(
+                std::fs::symlink_metadata(sub.join(entry)).unwrap().gid(),
+                other,
+                "{entry}"
+            );
+        }
+        assert_eq!(
+            std::fs::metadata(sub.join("new"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            std::fs::metadata(sub.join("reference"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            "the new folder's mode, its setgid bit with it"
+        );
+    }
+
+    /// CodeRabbit review 6433827324 on #1666: the access list a moved file
+    /// is published with took the source's own entries from the source's
+    /// name, read again after the copy: a file a download published over
+    /// that name meanwhile gave its entries (here none, where the copied
+    /// file denies another account) to the bytes of the file the copy read.
+    /// They are now read from the copy, which took them from the descriptor
+    /// its bytes came from: the published file keeps the deny of the file
+    /// it holds the bytes of, and the successor stays at the source. For a
+    /// file moved on its own and for one in a moved folder.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn a_moved_file_keeps_the_access_of_the_bytes_it_holds() {
+        let _allow = AllowAll;
+        for folder in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let source = dir.path().join("source");
+            let file = if folder {
+                std::fs::create_dir(&source).unwrap();
+                source.join("g.txt")
+            } else {
+                source.clone()
+            };
+            std::fs::write(&file, b"moved").unwrap();
+            let denied = std::process::Command::new("/bin/chmod")
+                .args(["+a", "user:nobody deny read"])
+                .arg(&file)
+                .output()
+                .expect("chmod runs");
+            assert!(
+                denied.status.success(),
+                "chmod +a refused: {}",
+                String::from_utf8_lossy(&denied.stderr)
+            );
+            let acl = |path: &std::path::Path| {
+                crate::macos_acl::read(&std::fs::File::open(path).unwrap())
+                    .unwrap()
+                    .map(|acl| crate::macos_acl::text(&acl).unwrap())
+            };
+            let want = acl(&file);
+            assert!(want.is_some(), "folder {folder}: the source denies");
+            {
+                let file = file.clone();
+                super::move_hook::set("before the publication", move |_| {
+                    publish_over(&file, b"newer")
+                });
+            }
+            let moved = dir.path().join("moved");
+            let result =
+                copy_then_delete_local(&source, &moved, crate::LocalPublish::Replace).await;
+            super::move_hook::allow_all();
+            let error = result.unwrap_err();
+            assert!(error.starts_with("Copied to"), "folder {folder}: {error}");
+            let published = if folder {
+                moved.join("g.txt")
+            } else {
+                moved.clone()
+            };
+            assert_eq!(std::fs::read(&published).unwrap(), b"moved");
+            assert_eq!(acl(&published), want, "folder {folder}");
+            assert_eq!(std::fs::read(&file).unwrap(), b"newer", "folder {folder}");
+            assert_eq!(acl(&file), None, "folder {folder}: the successor has none");
+        }
+    }
+
     /// Review of #1666 (F15b): a source entry that cannot be set aside on
     /// its volume (the private folder cannot be made there, or the rename
     /// into it is refused) is kept, never removed by name after a last look,
@@ -14639,6 +15592,219 @@ mod local_link_tests {
                 no_move_leftover(dir.path());
             }
         }
+    }
+
+    /// Review of #1666 (round 4): the recovery ran only inside the move's
+    /// removal step and in the hard-link path after `from` was read, so the
+    /// same move retried after a stop found no source and failed before
+    /// anything put it back. It now runs first, at the entry of the move:
+    /// the same cross-device move, retried, finds the newer file the
+    /// stopped one held aside back at its name, and moves it.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn the_same_move_retried_after_a_stop_finds_its_source_back() {
+        let _allow = AllowAll;
+        let dir = tempfile::tempdir().unwrap();
+        let (from, to) = (dir.path().join("a.txt"), dir.path().join("moved.txt"));
+        std::fs::write(&from, b"old").unwrap();
+        super::move_hook::deny("the rename");
+        super::move_hook::set("before the take", |path| publish_over(path, b"new"));
+        super::move_hook::set("after the take", |_| panic!("the process stops here"));
+        let (stopped_from, stopped_to) = (from.clone(), to.clone());
+        let stopped = tokio::spawn(async move {
+            super::rename_local_file_inner(
+                &stopped_from.to_string_lossy(),
+                &stopped_to.to_string_lossy(),
+                None,
+            )
+            .await
+        })
+        .await;
+        super::move_hook::allow_all();
+        assert!(stopped.is_err_and(|e| e.is_panic()), "the move stopped");
+        assert!(!from.exists(), "the newer file is held aside");
+        assert_eq!(std::fs::read(&to).unwrap(), b"old");
+        super::move_hook::deny("the rename");
+        super::rename_local_file_inner(&from.to_string_lossy(), &to.to_string_lossy(), None)
+            .await
+            .expect("the same move, retried");
+        assert_eq!(
+            std::fs::read(&to).unwrap(),
+            b"new",
+            "the newer file went back to its name, and the retried move moved it"
+        );
+        assert!(!from.exists());
+        no_move_leftover(dir.path());
+    }
+
+    /// Review of #1666 (round 4): the recovery read any folder with the
+    /// move prefix and put an entry back at the path its record named. A
+    /// record now holds the identity of the folder it was made in and an
+    /// origin below the folder it is found beside: a record copied from
+    /// another folder, an origin with `..`, one reached through a link put
+    /// in place of a folder, or a destination that is not absolute keeps
+    /// its entry where it is and moves nothing. A record that holds, whose
+    /// destination is the held entry itself (its only name), puts it back
+    /// rather than removing it.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_record_that_does_not_hold_moves_nothing() {
+        use std::os::unix::fs::PermissionsExt;
+        let _allow = AllowAll;
+        let top = tempfile::tempdir().unwrap();
+        let dir = top.path().join("dir");
+        let outside = top.path().join("outside");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join("sub")).unwrap();
+        let area = |name: &str| {
+            let area = dir.join(format!(".aeroftp-move-{name}"));
+            std::fs::create_dir(&area).unwrap();
+            std::fs::set_permissions(&area, std::fs::Permissions::from_mode(0o700)).unwrap();
+            area
+        };
+        let (a, b) = (area("a"), area("b"));
+        let identity = super::SetAsideRecord::area_identity(&a).unwrap();
+        let record = |area: &std::path::Path, number: &str, origin: &[u8], going_to: &[u8]| {
+            std::fs::write(area.join(number), number.as_bytes()).unwrap();
+            let mut bytes = super::SetAsideRecord::MAGIC.to_vec();
+            for field in [identity.as_slice(), origin, going_to] {
+                bytes.extend_from_slice(field);
+                bytes.push(0);
+            }
+            std::fs::write(area.join(format!("{number}.origin")), bytes).unwrap();
+        };
+        record(&a, "1", b"../escape.txt", b"");
+        record(&a, "2", b"x.txt", b"relative/name");
+        let only_name = a.join("3");
+        record(
+            &a,
+            "3",
+            b"three.txt",
+            only_name.as_os_str().as_encoded_bytes(),
+        );
+        record(&a, "4", b"sub/f.txt", b"");
+        record(&b, "1", b"b.txt", b"");
+        std::fs::write(dir.join("other.txt"), b"other").unwrap();
+        copy_then_delete_local(
+            &dir.join("other.txt"),
+            &dir.join("other-moved.txt"),
+            crate::LocalPublish::Replace,
+        )
+        .await
+        .unwrap();
+        for (held, origin) in [
+            (a.join("1"), top.path().join("escape.txt")),
+            (a.join("2"), dir.join("x.txt")),
+            (a.join("4"), outside.join("f.txt")),
+            (b.join("1"), dir.join("b.txt")),
+        ] {
+            assert!(held.exists(), "{} is kept", held.display());
+            assert!(
+                std::path::Path::new(&format!("{}.origin", held.display())).exists(),
+                "with its record: {}",
+                held.display()
+            );
+            assert!(!origin.exists(), "nothing at {}", origin.display());
+        }
+        assert_eq!(
+            std::fs::read(dir.join("three.txt")).unwrap(),
+            b"3",
+            "the entry that was its only name went back, not away"
+        );
+        assert!(!only_name.exists());
+    }
+
+    /// Review of #1666 (round 4): the probe that reads the access a new
+    /// entry gets at the destination was removed by name also when its
+    /// creation failed, so a file at that name, made first by someone else,
+    /// was removed. The probe is now removed only once made: the move stops
+    /// before its publication, and the file at that name is left as it is.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_probe_name_taken_first_is_left_as_it_is() {
+        let _allow = AllowAll;
+        let dir = tempfile::tempdir().unwrap();
+        let (from, to) = (
+            dir.path().join("a.txt"),
+            dir.path().join("dest").join("a.txt"),
+        );
+        std::fs::create_dir(to.parent().unwrap()).unwrap();
+        std::fs::write(&from, b"source").unwrap();
+        let taken = std::rc::Rc::new(std::cell::RefCell::new(None));
+        {
+            let taken = taken.clone();
+            super::move_hook::set("before the probe", move |probe| {
+                std::fs::write(probe, b"theirs").unwrap();
+                *taken.borrow_mut() = Some(probe.to_path_buf());
+            });
+        }
+        let moved = copy_then_delete_local(&from, &to, crate::LocalPublish::Replace).await;
+        assert!(moved.is_err(), "the move stops: {moved:?}");
+        let probe = taken.borrow().clone().expect("the probe was made");
+        assert_eq!(std::fs::read(&probe).unwrap(), b"theirs", "left as it is");
+        assert_eq!(std::fs::read(&from).unwrap(), b"source", "the source stays");
+        assert!(!to.exists(), "nothing is published");
+    }
+
+    /// CodeRabbit review 6433827324 on #1666: a download publishes over a
+    /// source file of a cross-device move after the removal's last look,
+    /// before the take, and the process stops once the take has moved that
+    /// newer file into the private folder beside the source, before it was
+    /// compared and put back. The destination had the older copy, the
+    /// source's name was empty, and the newer file stayed under a prefix the
+    /// scans skip, with nothing to say where it came from: moving again did
+    /// not bring it back. The take now records it first: the next move from
+    /// that folder puts it back at its name before it copies, and moves it.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn an_entry_a_stopped_move_set_aside_goes_back_at_the_next_move() {
+        let _allow = AllowAll;
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::write(source.join("a.txt"), b"old").unwrap();
+        let moved = dir.path().join("moved");
+        super::move_hook::set("before the take", |path| publish_over(path, b"new"));
+        super::move_hook::set("after the take", |_| panic!("the process stops here"));
+        let (from, to) = (source.clone(), moved.clone());
+        let stopped = tokio::spawn(async move {
+            copy_then_delete_local(&from, &to, crate::LocalPublish::Replace).await
+        })
+        .await;
+        super::move_hook::allow_all();
+        assert!(stopped.is_err_and(|e| e.is_panic()), "the move stopped");
+        assert_eq!(std::fs::read(moved.join("a.txt")).unwrap(), b"old");
+        assert!(
+            !source.join("a.txt").exists(),
+            "the newer file is held aside"
+        );
+        let held: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with(".aeroftp-move-")
+            })
+            .flat_map(|area| {
+                std::fs::read_dir(area)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().path())
+            })
+            .collect();
+        assert_eq!(held.len(), 2, "the newer file and its record: {held:?}");
+        copy_then_delete_local(&source, &moved, crate::LocalPublish::Replace)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read(moved.join("a.txt")).unwrap(),
+            b"new",
+            "the newer file went back to its name, and the next move moved it"
+        );
+        assert!(!source.exists());
+        no_move_leftover(dir.path());
     }
 
     /// Review of #1666 (F15b): an entry that changed and lost its name stays
@@ -14944,6 +16110,88 @@ mod rename_local_exdev_tests {
     use super::{copy_then_delete_local, is_cross_device_rename_error, rename_local_file_inner};
     use std::io::{Error, ErrorKind};
 
+    /// Greptile review 6433872665 on #1666 found it on Linux; the same on
+    /// Windows: a cross-device move prepares its copy in a folder beside the
+    /// destination, and an entry made there inherits that folder's DACL; a
+    /// rename on the volume keeps it, so what was merged into a folder
+    /// already there missed what that folder hands down (here a read for
+    /// Guests), where the merge base made it in that folder. Each new entry
+    /// now has, before the publication, the DACL one made there has: a new
+    /// file, a new folder, a file in it and a link read the same as a file,
+    /// a folder and a link made in that folder.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_merged_move_takes_the_inherited_access_of_the_folder_it_lands_in() {
+        let dacl =
+            |path: &std::path::Path, link: bool| super::windows_dacl::of(path, link).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("dest");
+        let sub = dest.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let granted = std::process::Command::new("icacls")
+            .arg(&sub)
+            .args(["/grant", "*S-1-5-32-546:(OI)(CI)(R)"])
+            .output()
+            .expect("icacls runs");
+        assert!(
+            granted.status.success(),
+            "icacls refused: {}",
+            String::from_utf8_lossy(&granted.stderr)
+        );
+        let reference = sub.join("reference");
+        std::fs::create_dir(&reference).unwrap();
+        std::fs::write(sub.join("reference.txt"), b"made here").unwrap();
+        std::fs::write(reference.join("h.txt"), b"made here").unwrap();
+        std::fs::write(dest.join("control.txt"), b"made above").unwrap();
+        assert_ne!(
+            dacl(&dest.join("control.txt"), false),
+            dacl(&sub.join("reference.txt"), false),
+            "the folder hands down an entry its parent does not"
+        );
+        let source = dir.path().join("source");
+        std::fs::create_dir_all(source.join("sub/new")).unwrap();
+        std::fs::write(source.join("sub/new.txt"), b"moved").unwrap();
+        std::fs::write(source.join("sub/new/h.txt"), b"moved").unwrap();
+        // A link has a DACL of its own. Making one needs the privilege a CI
+        // runner's account has: there a skip would be a green that proved
+        // nothing.
+        let links = match std::os::windows::fs::symlink_file("new.txt", source.join("sub/link.txt"))
+        {
+            Ok(()) => {
+                std::os::windows::fs::symlink_file("reference.txt", sub.join("reference-link.txt"))
+                    .unwrap();
+                true
+            }
+            Err(e) => {
+                assert!(std::env::var_os("CI").is_none(), "no link on CI: {e}");
+                eprintln!("SKIPPED the link: {e}");
+                false
+            }
+        };
+        copy_then_delete_local(&source, &dest, crate::LocalPublish::Replace)
+            .await
+            .unwrap();
+        assert!(!source.exists());
+        for (moved, made) in [
+            ("new.txt", "reference.txt"),
+            ("new", "reference"),
+            ("new/h.txt", "reference/h.txt"),
+        ] {
+            assert_eq!(
+                dacl(&sub.join(moved), false),
+                dacl(&sub.join(made), false),
+                "{moved}"
+            );
+        }
+        if links {
+            assert_eq!(
+                dacl(&sub.join("link.txt"), true),
+                dacl(&sub.join("reference-link.txt"), true),
+                "link.txt"
+            );
+        }
+    }
+
     #[test]
     fn detects_crosses_devices_kind() {
         let err = Error::new(ErrorKind::CrossesDevices, "Invalid cross-device link");
@@ -15145,6 +16393,66 @@ mod rename_local_exdev_tests {
                 assert_eq!(std::fs::read(to.join("f.txt")).unwrap(), b"in");
             } else {
                 assert_eq!(std::fs::read(&to).unwrap(), b"ok");
+            }
+            no_move_folder_in(dir.path());
+        }
+    }
+
+    /// CodeRabbit review 6433827324 on #1666, the same set-aside in a move
+    /// on one volume with only hard links: a process that stopped after the
+    /// set-aside left the source in the private folder until it was moved
+    /// back by hand (a declared limit), and one that stopped after the link
+    /// left it a second name there. The set-aside is now recorded first, and
+    /// the same move retried puts the source back at its name before it
+    /// reads `from` (and moves it), or only drops the second name of a file
+    /// already at its destination (and refuses, the destination taken).
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_source_a_stopped_move_set_aside_goes_back_at_the_next_move() {
+        use std::os::unix::fs::MetadataExt;
+        for point in ["after the set-aside", "after the link"] {
+            let _seams = OnlyHardLinks::set();
+            let dir = tempfile::tempdir().unwrap();
+            let (from, to) = (dir.path().join("old"), dir.path().join("new"));
+            std::fs::write(&from, b"ok").unwrap();
+            super::move_hook::set(point, |_| panic!("the process stops here"));
+            let (stopped_from, stopped_to) = (from.clone(), to.clone());
+            let stopped = tokio::spawn(async move {
+                rename_local_file_inner(
+                    &stopped_from.to_string_lossy(),
+                    &stopped_to.to_string_lossy(),
+                    Some(false),
+                )
+                .await
+            })
+            .await;
+            super::move_hook::allow_all();
+            assert!(stopped.is_err_and(|e| e.is_panic()), "{point}: stopped");
+            assert!(!from.exists(), "{point}: the source is held aside");
+            let retried = rename_local_file_inner(
+                &from.to_string_lossy(),
+                &to.to_string_lossy(),
+                Some(false),
+            )
+            .await;
+            assert!(!from.exists(), "{point}: it was moved");
+            if point == "after the set-aside" {
+                retried.expect("the same move, retried, moves the source put back");
+                assert_eq!(std::fs::read(&to).unwrap(), b"ok", "{point}");
+                assert_eq!(std::fs::metadata(&to).unwrap().nlink(), 1, "{point}");
+            } else {
+                assert!(
+                    retried
+                        .as_ref()
+                        .is_err_and(|e| e.starts_with(super::DEST_EXISTS_MARKER)),
+                    "{point}: the file is at its destination already: {retried:?}"
+                );
+                assert_eq!(std::fs::read(&to).unwrap(), b"ok", "{point}");
+                assert_eq!(
+                    std::fs::metadata(&to).unwrap().nlink(),
+                    1,
+                    "{point}: its second name is gone"
+                );
             }
             no_move_folder_in(dir.path());
         }
