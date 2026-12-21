@@ -12542,16 +12542,18 @@ impl SetAsideRecord {
 /// outside `parent`, a relative destination) is kept, warned, and nothing
 /// is moved for it. Where the claims take no lock (every platform but
 /// Linux, and network shares on Linux) nothing can tell a record left
-/// behind from one in use, and nothing is done: the record still names
-/// where its entry came from.
+/// behind from one in use, and nothing is moved: each such entry is
+/// warned, with its record, its origin and the safe way back
+/// ([`set_aside_notice`]); the notices are also returned.
 #[cfg(unix)]
-fn restore_set_aside(parent: &std::path::Path) {
+fn restore_set_aside(parent: &std::path::Path) -> Vec<String> {
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     // SAFETY: geteuid has no preconditions and cannot fail.
     let me = unsafe { libc::geteuid() };
+    let mut notices = Vec::new();
     let Ok(entries) = std::fs::read_dir(parent) else {
-        return;
+        return notices;
     };
     for entry in entries.flatten() {
         let area = entry.path();
@@ -12689,12 +12691,17 @@ fn restore_set_aside(parent: &std::path::Path) {
                     }
                 }
             };
-            if let Ok(Some(true)) =
-                crate::providers::atomic_write::temp_claim::remove_if_abandoned_or_keep(
-                    &record, put_back,
-                )
-            {
-                restored = true;
+            use crate::providers::atomic_write::temp_claim::{
+                remove_if_abandoned_or_keep, Abandoned,
+            };
+            match remove_if_abandoned_or_keep(&record, put_back) {
+                Ok(Abandoned::Removed) => restored = true,
+                Ok(Abandoned::CannotTell) if std::fs::symlink_metadata(&held).is_ok() => {
+                    let notice = set_aside_notice(&held, &record, parent);
+                    warn!("{notice}");
+                    notices.push(notice);
+                }
+                _ => {}
             }
         }
         if restored {
@@ -12703,10 +12710,88 @@ fn restore_set_aside(parent: &std::path::Path) {
             let _ = std::fs::remove_dir(&area);
         }
     }
+    notices
 }
 
+/// Windows claims take no lock a later move could test, so nothing can
+/// tell an entry a stopped move left from one a running move holds, and
+/// nothing is put back: each entry beside `parent` that a record names
+/// is warned, with its record, its origin and the safe way back
+/// ([`set_aside_notice`]); the notices are also returned.
 #[cfg(not(unix))]
-fn restore_set_aside(_parent: &std::path::Path) {}
+fn restore_set_aside(parent: &std::path::Path) -> Vec<String> {
+    let mut notices = Vec::new();
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return notices;
+    };
+    for entry in entries.flatten() {
+        let area = entry.path();
+        let named = entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(MovePreparation::DIR_PREFIX);
+        if !named || !std::fs::symlink_metadata(&area).is_ok_and(|meta| meta.is_dir()) {
+            continue;
+        }
+        let Ok(records) = std::fs::read_dir(&area) else {
+            continue;
+        };
+        for record in records.flatten() {
+            let name = record.file_name();
+            let name = name.to_string_lossy();
+            let Some(number) = name
+                .strip_suffix(SetAsideRecord::SUFFIX)
+                .filter(|number| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
+            else {
+                continue;
+            };
+            let held = area.join(number);
+            let record = record.path();
+            let is_record =
+                std::fs::read(&record).is_ok_and(|bytes| bytes.starts_with(SetAsideRecord::MAGIC));
+            if is_record && std::fs::symlink_metadata(&held).is_ok() {
+                let notice = set_aside_notice(&held, &record, parent);
+                warn!("{notice}");
+                notices.push(notice);
+            }
+        }
+    }
+    notices
+}
+
+/// What the next move from `parent` says about an entry a move set aside
+/// and that is not put back there, because nothing can tell whether the
+/// move that set it aside is still running: the entry, its record, the
+/// origin the record names (read for this message only, nothing is moved
+/// on it), and the safe manual way back, which never overwrites what now
+/// holds the origin.
+fn set_aside_notice(
+    held: &std::path::Path,
+    record: &std::path::Path,
+    parent: &std::path::Path,
+) -> String {
+    let origin = std::fs::read(record)
+        .ok()
+        .and_then(|bytes| {
+            let fields = bytes
+                .strip_prefix(SetAsideRecord::MAGIC)?
+                .strip_suffix(&[0])?;
+            let origin = fields.split(|byte| *byte == 0).nth(1)?;
+            Some(
+                parent
+                    .join(&*String::from_utf8_lossy(origin))
+                    .display()
+                    .to_string(),
+            )
+        })
+        .unwrap_or_else(|| "the name its record holds".to_string());
+    format!(
+        "{} was set aside by a move that did not finish, and is not put back here, because this system cannot tell whether that move is still running. Its record {} names where it came from: {origin}. To recover it once no move from {} is running: if {origin} is free, move the entry back there; if something is there now, keep both and compare them, never overwriting it; then delete the record, and its folder once empty.",
+        held.display(),
+        record.display(),
+        parent.display()
+    )
+}
 
 /// What a copy that must not overwrite meets on a volume with neither atomic
 /// step of [`rename_no_replace`]: the only publication left there is a rename
@@ -15945,6 +16030,65 @@ mod local_link_tests {
     /// scans skip, with nothing to say where it came from: moving again did
     /// not bring it back. The take now records it first: the next move from
     /// that folder puts it back at its name before it copies, and moves it.
+    /// Where the claims take no lock, nothing can tell a record left behind
+    /// from one a running move holds, and the entry is not put back
+    /// (CodeRabbit on #1666): the next move from that folder moves nothing
+    /// for it, and says where it is held, what its record names and how to
+    /// bring it back without overwriting what holds the origin now.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn an_entry_set_aside_where_nothing_can_tell_is_named_with_its_way_back() {
+        let _allow = AllowAll;
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::write(source.join("a.txt"), b"old").unwrap();
+        let moved = dir.path().join("moved");
+        super::move_hook::set("before the take", |path| publish_over(path, b"new"));
+        super::move_hook::set("after the take", |_| panic!("the process stops here"));
+        let (from, to) = (source.clone(), moved.clone());
+        let stopped = tokio::spawn(async move {
+            copy_then_delete_local(&from, &to, crate::LocalPublish::Replace).await
+        })
+        .await;
+        super::move_hook::allow_all();
+        assert!(stopped.is_err_and(|e| e.is_panic()), "the move stopped");
+        let held: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with(".aeroftp-move-")
+            })
+            .flat_map(|area| {
+                std::fs::read_dir(area)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().path())
+            })
+            .filter(|path| !path.to_string_lossy().ends_with(".origin"))
+            .collect();
+        assert_eq!(held.len(), 1, "the newer file is held aside: {held:?}");
+        crate::providers::atomic_write::temp_claim::set_cannot_tell(true);
+        let notices = super::restore_set_aside(dir.path());
+        crate::providers::atomic_write::temp_claim::set_cannot_tell(false);
+        assert_eq!(
+            notices.len(),
+            1,
+            "one notice for the held entry: {notices:?}"
+        );
+        let notice = &notices[0];
+        assert!(notice.contains(&held[0].display().to_string()), "{notice}");
+        assert!(
+            notice.contains(&source.join("a.txt").display().to_string()),
+            "the origin its record names: {notice}"
+        );
+        assert!(notice.contains("never overwriting"), "{notice}");
+        assert_eq!(std::fs::read(&held[0]).unwrap(), b"new", "still held");
+        assert!(!source.join("a.txt").exists(), "nothing was moved");
+    }
+
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn an_entry_a_stopped_move_set_aside_goes_back_at_the_next_move() {

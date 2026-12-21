@@ -1349,20 +1349,36 @@ pub(crate) mod temp_claim {
         }
     }
 
+    /// What [`remove_if_abandoned_or_keep`] found at its name.
+    #[cfg(unix)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum Abandoned {
+        /// Nothing held it, and `before_removal` let it go: removed.
+        Removed,
+        /// Nothing held it, and `before_removal` kept it.
+        Kept,
+        /// A holder has it: nothing was run.
+        Held,
+        /// This filesystem cannot say whether a holder has it (its locks
+        /// are not used there): nothing was run.
+        CannotTell,
+        /// Not a regular file, or gone: nothing was run.
+        NotAFile,
+    }
+
     /// [`remove_unless_live_or_keep`] for a file whose holder may still be
     /// working on what it names, so that nothing is done on a guess:
     /// `before_removal` runs only while this call holds the lock of a file
     /// nothing else holds (its holder is gone), and decides whether it goes
-    /// (`Some(true)` when it went, `Some(false)` when kept). `None`, with
-    /// nothing run, while a holder has it, where this filesystem cannot say
-    /// (the locks are not used there), and for anything but a regular file.
+    /// ([`Abandoned::Removed`] or [`Abandoned::Kept`]). Otherwise nothing
+    /// is run, and the answer says why.
     #[cfg(unix)]
     pub(crate) fn remove_if_abandoned_or_keep(
         path: &Path,
         before_removal: impl FnOnce() -> bool,
-    ) -> Result<Option<bool>> {
+    ) -> Result<Abandoned> {
         if !std::fs::symlink_metadata(path)?.file_type().is_file() {
-            return Ok(None);
+            return Ok(Abandoned::NotAFile);
         }
         let mut before_removal = Some(before_removal);
         let mut before = || {
@@ -1371,10 +1387,11 @@ pub(crate) mod temp_claim {
                 .is_none_or(|before_removal| before_removal())
         };
         match take_if_stale(path, try_lock, &mut before) {
-            Ok(Found::Stale) => Ok(Some(true)),
-            Ok(Found::Kept) => Ok(Some(false)),
-            Ok(Found::Live | Found::Unknown) => Ok(None),
-            Err(gone) if gone.kind() == ErrorKind::NotFound => Ok(None),
+            Ok(Found::Stale) => Ok(Abandoned::Removed),
+            Ok(Found::Kept) => Ok(Abandoned::Kept),
+            Ok(Found::Live) => Ok(Abandoned::Held),
+            Ok(Found::Unknown) => Ok(Abandoned::CannotTell),
+            Err(gone) if gone.kind() == ErrorKind::NotFound => Ok(Abandoned::NotAFile),
             Err(e) => Err(e),
         }
     }
@@ -1601,7 +1618,7 @@ pub(crate) mod temp_claim {
         lock: impl Fn(&std::fs::File) -> std::result::Result<(), std::fs::TryLockError>,
         before_removal: &mut dyn FnMut() -> bool,
     ) -> Result<Found> {
-        if !locks_usable(temp) {
+        if !locks_usable(temp) || cannot_tell_for_a_test() {
             return Ok(Found::Unknown);
         }
         let meta = std::fs::symlink_metadata(temp)?;
@@ -1640,6 +1657,25 @@ pub(crate) mod temp_claim {
             Err(std::fs::TryLockError::WouldBlock) => Ok(Found::Live),
             Err(std::fs::TryLockError::Error(_)) => Ok(Found::Unknown),
         }
+    }
+
+    #[cfg(test)]
+    thread_local! {
+        static CANNOT_TELL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// Makes this thread's claims answer as on a filesystem whose locks are
+    /// not used, until set back.
+    #[cfg(test)]
+    pub(crate) fn set_cannot_tell(cannot: bool) {
+        CANNOT_TELL.with(|cell| cell.set(cannot));
+    }
+
+    fn cannot_tell_for_a_test() -> bool {
+        #[cfg(test)]
+        return CANNOT_TELL.with(std::cell::Cell::get);
+        #[cfg(not(test))]
+        false
     }
 
     #[cfg(test)]
