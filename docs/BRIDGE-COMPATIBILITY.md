@@ -14,7 +14,7 @@ that tool's own config format can express it.
 ## At a glance
 
 - The five broadly shared bridge protocols are **FTP, FTPS, SFTP, WebDAV and S3**.
-  AeroFTP itself has eight transport protocols and 26 native provider integrations;
+  AeroFTP itself has eight transport protocols and 27 native provider integrations;
   Azure Blob and OpenStack Swift have rclone bridges in the table below. See the
   generated [provider inventory](PROVIDER-INVENTORY.json) for product counts.
 - **15 external tools** have an import/export bridge.
@@ -46,7 +46,7 @@ recognized on import from that token or from a `.object.fastlystorage.app`
 endpoint. Coritan Object Storage has no rclone token: it exports as
 `provider = Other` with its endpoint (port 7337 included) and its stored
 region, on rclone's path-style default, and is recognized on import from a
-`coritan.com` endpoint, whose region label fills a missing region. Murena
+`coritan.com` endpoint, whose region label fills a missing region. Dosya, STRG, Telnyx Cloud Storage, Edge Storage and Altare U3 have no rclone token either: they export as `provider = Other` with their endpoint, region and `force_path_style = true`, plus `no_check_bucket = true` for Dosya, STRG and Altare U3 and `sign_accept_encoding = false` for Dosya, and are recognized on import from their endpoint host. Telnyx takes the account API key as its access key id and ignores the secret: AeroFTP keeps the key as the profile secret and a label as the user name, so an import moves the key out of the source's access key field, and an export with credentials writes it back as `access_key_id` with the placeholder secret `telnyx` (without credentials the access key is left empty). Scaleway exports as `provider = Scaleway`. The GMX, mail.com and Dosya WebDAV presets export as `vendor = other` and are recognized on import from their server host (Dosya only under `/webdav`). Murena
 Workspace exports as `vendor = nextcloud`, like the other Nextcloud-based
 presets. WebDAV vendors (Nextcloud, ownCloud, and custom WebDAV for
 SharePoint / Fastmail / Koofr-dav) likewise ride WebDAV.

@@ -343,7 +343,12 @@
                 "megacmdSetupFirst": "Sediakan MEGAcmd dahulu",
                 "megacmdFetchUrlTitle": "Jalankan {cmd} dan isi URL secara automatik",
                 "fetchUrl": "Dapatkan URL",
-                "megacmdWebdavHint": "Nama pengguna dan kata laluan sengaja ditinggalkan. AeroFTP menjalankan \"{cmd}\" sendiri semasa menyambung untuk memulakan jambatan dan membaca alamat ini: boleh dibiarkan kosong. Dapatkan URL ialah muat semula manual pilihan; tukar port di sini jika MEGAcmd menggunakan port tersuai."
+                "megacmdWebdavHint": "Nama pengguna dan kata laluan sengaja ditinggalkan. AeroFTP menjalankan \"{cmd}\" sendiri semasa menyambung untuk memulakan jambatan dan membaca alamat ini: boleh dibiarkan kosong. Dapatkan URL ialah muat semula manual pilihan; tukar port di sini jika MEGAcmd menggunakan port tersuai.",
+                "dosyaApiKey": "Kunci API",
+                "dosyaApiKeyHint": "Profil > Kunci API di dosya.dev. Kunci yang ditambat pada folder hanya berfungsi melalui WebDAV atau S3.",
+                "dosyaWorkspace": "ID ruang kerja (pilihan)",
+                "dosyaWorkspacePlaceholder": "ws_...",
+                "dosyaWorkspaceHint": "Hanya diperlukan apabila kunci mencapai lebih daripada satu ruang kerja. Biarkan kosong untuk menggunakan satu-satunya ruang kerja."
             },
             "manualStorageUnitLabel": "Unit {label}",
             "protonSwitch": {
@@ -549,7 +554,8 @@
             "makeAllPrivate": "Jadikan semua peribadi",
             "dropboxRestoreLimit": "AeroFTP boleh memulihkan versi fail yang masih boleh dipulihkan. Pulihkan folder daripada Fail dipadam di dropbox.com. Tanda soal bermaksud Dropbox tidak mengenal pasti jenis item.",
             "openWithDefaultApp": "Buka dengan apl lalai",
-            "extractHereUncheckedConfirm": "Nama di dalam {name} tidak boleh dibaca sebelum pengekstrakan, jadi AeroFTP tidak dapat menyemak apa yang akan ditulis ganti oleh “Ekstrak Di Sini” dalam folder ini. “Ekstrak ke Folder” tidak pernah menulis ganti apa-apa."
+            "extractHereUncheckedConfirm": "Nama di dalam {name} tidak boleh dibaca sebelum pengekstrakan, jadi AeroFTP tidak dapat menyemak apa yang akan ditulis ganti oleh “Ekstrak Di Sini” dalam folder ini. “Ekstrak ke Folder” tidak pernah menulis ganti apa-apa.",
+            "dosyaTrashTitle": "Tong Sampah Dosya"
         },
         "transfer": {
             "transferring": "Memindahkan...",
@@ -2288,7 +2294,20 @@
             "discoverMegacmdWebdav": "Jambatan WebDAV tempatan ke MEGA melalui CLI rasmi MEGAcmd. Tanpa nama, berjalan pada 127.0.0.1.",
             "discoverOpenDriveWebdav": "Storan awan OpenDrive melalui WebDAV",
             "discoverS3Drive": "Awan serasi S3 yang dibina atas Storj (12 GB percuma). Kuota storan tidak didedahkan oleh API S3 standard.",
-            "discoverYandexDiskWebdav": "Storan awan Yandex Disk melalui WebDAV (5 GB percuma)"
+            "discoverYandexDiskWebdav": "Storan awan Yandex Disk melalui WebDAV (5 GB percuma)",
+            "discoverDosya": "Dosya: storan serasi S3 pada satu titik akhir global, ruang kerja ialah bucket (5 GB percuma, tanpa kad)",
+            "discoverStrg": "STRG: storan serasi S3 di Amsterdam dan Virginia (10 GB percuma, kad diperlukan)",
+            "discoverTelnyx": "Telnyx Cloud Storage: storan serasi S3 di 6 wilayah (10 GB percuma di wilayah US)",
+            "discoverEdgeStorage": "Edge Storage: storan serasi S3 pada satu titik akhir (5 GB percuma)",
+            "discoverAltareU3": "Altare U3: storan serasi S3 di US, EU dan Asia, egress percuma (10 GB percuma, tanpa kad)",
+            "discoverScaleway": "Scaleway Object Storage: storan serasi S3 di Paris, Amsterdam, Warsaw dan Milan (percubaan 90 hari)",
+            "discoverDosyaWebdav": "Dosya melalui WebDAV dengan kunci API (5 GB percuma, tanpa kad)",
+            "discoverGmxWebdav": "Storan awan GMX melalui WebDAV dengan kata laluan aplikasi (2 GB percuma)",
+            "discoverMailcomWebdav": "Storan awan mail.com melalui WebDAV dengan kata laluan aplikasi (2 GB percuma)",
+            "discoverDosyaSftp": "Dosya melalui SFTP dengan kunci API (5 GB percuma, tanpa kad)",
+            "dosyaDesc": "Storan awan dengan tong sampah, versi dan pautan kongsi (5 GB percuma, tanpa kad)",
+            "dosyaTooltip": "API asli Dosya: sambung dengan kunci API dos_ daripada Profil > Kunci API",
+            "discoverDosyaApi": "Dosya melalui API aslinya dengan kunci API: tong sampah, versi dan pautan kongsi (5 GB percuma, tanpa kad)"
         },
         "shortcuts": {
             "title": "Pintasan Papan Kekunci",
@@ -4979,7 +4998,8 @@
                 "sharedAlbum": "Pautan album dikongsi",
                 "megaPresignedS4": "Pautan kongsi / URL pratandatangan (maks. 7 hari untuk S4)",
                 "autoPasswordExpiry": "Kata laluan (dijana automatik) + tamat tempoh",
-                "presigned": "URL pratandatangan (maks. 7 hari)"
+                "presigned": "URL pratandatangan (maks. 7 hari)",
+                "passwordExpiry": "Kata laluan + tamat tempoh"
             }
         },
         "healthCheck": {
@@ -6609,6 +6629,12 @@
                     "apiDescription": "API MEGA asli dengan e-mel + kata laluan (+ TOTP pilihan). Ciri lengkap: penyulitan sisi klien, kuota storan, pautan kongsi, imej kecil.",
                     "webdavDescription": "Jambatan WebDAV setempat yang disediakan oleh CLI rasmi MEGAcmd, tanpa nama pada 127.0.0.1. AeroFTP menjalankan \"mega-webdav /\" untuk anda semasa menyambung, jadi tiada langkah manual.",
                     "s4Description": "Storan objek MEGA S4, serasi S3 (rantau EU/CA). Kunci akses + kunci rahsia + baldi. Memerlukan pelan Pro."
+                },
+                "dosya": {
+                    "apiDescription": "API asli dengan kunci API dos_ anda: tong sampah, versi, pautan kongsi dan salinan sisi pelayan",
+                    "s3Description": "Get laluan S3 dengan pasangan kunci akses, untuk alat S3 dan bucket",
+                    "webdavDescription": "WebDAV dengan e-mel akaun anda dan kunci API sebagai kata laluan",
+                    "sftpDescription": "SFTP dengan e-mel akaun anda dan kunci API sebagai kata laluan"
                 }
             }
         },

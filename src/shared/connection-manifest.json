@@ -474,6 +474,20 @@
       "defaultHost": "api.uploadcare.com"
     },
     {
+      "token": "dosya",
+      "backend": "dosya",
+      "aliases": [],
+      "credentialKind": "server",
+      "defaultPort": 443,
+      "creation": "profile",
+      "frontend": true,
+      "defaultOptions": {},
+      "requiredOptions": [],
+      "nativeProviderId": "dosya",
+      "devOnly": false,
+      "defaultHost": "api.dosya.dev"
+    },
+    {
       "token": "backblaze",
       "backend": "backblaze",
       "aliases": [
@@ -774,6 +788,82 @@
       "firstRegion": "fra"
     },
     {
+      "id": "dosya-s3",
+      "protocol": "s3",
+      "generic": false,
+      "defaults": {
+        "pathStyle": true,
+        "region": "us-east-1",
+        "endpoint": "https://api.dosya.dev/s3"
+      },
+      "firstRegion": null
+    },
+    {
+      "id": "dosya",
+      "protocol": "dosya",
+      "generic": false,
+      "defaults": {
+        "server": "api.dosya.dev",
+        "port": 443
+      },
+      "firstRegion": null
+    },
+    {
+      "id": "strg",
+      "protocol": "s3",
+      "generic": false,
+      "defaults": {
+        "pathStyle": true,
+        "region": "eu-central-1",
+        "endpointTemplate": "https://s3.{region}.strg.net"
+      },
+      "firstRegion": "eu-central-1"
+    },
+    {
+      "id": "telnyx",
+      "protocol": "s3",
+      "generic": false,
+      "defaults": {
+        "pathStyle": true,
+        "region": "us-central-1",
+        "endpointTemplate": "https://{region}.telnyxcloudstorage.com"
+      },
+      "firstRegion": "us-central-1"
+    },
+    {
+      "id": "edge-storage",
+      "protocol": "s3",
+      "generic": false,
+      "defaults": {
+        "pathStyle": true,
+        "region": "us-east-1",
+        "endpoint": "https://storage.edge.network"
+      },
+      "firstRegion": null
+    },
+    {
+      "id": "altare-u3",
+      "protocol": "s3",
+      "generic": false,
+      "defaults": {
+        "pathStyle": true,
+        "region": "auto",
+        "endpoint": "https://u3.altare.global"
+      },
+      "firstRegion": null
+    },
+    {
+      "id": "scaleway",
+      "protocol": "s3",
+      "generic": false,
+      "defaults": {
+        "pathStyle": true,
+        "region": "fr-par",
+        "endpointTemplate": "https://s3.{region}.scw.cloud"
+      },
+      "firstRegion": "fr-par"
+    },
+    {
       "id": "storj",
       "protocol": "s3",
       "generic": false,
@@ -971,6 +1061,39 @@
       "firstRegion": null
     },
     {
+      "id": "dosya-webdav",
+      "protocol": "webdav",
+      "generic": false,
+      "defaults": {
+        "server": "https://api.dosya.dev/webdav/",
+        "port": 443,
+        "basePath": "/"
+      },
+      "firstRegion": null
+    },
+    {
+      "id": "gmx-webdav",
+      "protocol": "webdav",
+      "generic": false,
+      "defaults": {
+        "server": "https://storage-file-eu.gmx.com",
+        "port": 443,
+        "basePath": "/"
+      },
+      "firstRegion": null
+    },
+    {
+      "id": "mailcom-webdav",
+      "protocol": "webdav",
+      "generic": false,
+      "defaults": {
+        "server": "https://storage-file-us.mail.com",
+        "port": 443,
+        "basePath": "/"
+      },
+      "firstRegion": null
+    },
+    {
       "id": "koofr",
       "protocol": "webdav",
       "generic": false,
@@ -1075,6 +1198,16 @@
       "generic": false,
       "defaults": {
         "port": 23
+      },
+      "firstRegion": null
+    },
+    {
+      "id": "dosya-sftp",
+      "protocol": "sftp",
+      "generic": false,
+      "defaults": {
+        "server": "sftp.dosya.dev",
+        "port": 2222
       },
       "firstRegion": null
     },

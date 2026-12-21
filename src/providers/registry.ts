@@ -1011,6 +1011,213 @@ export const PROVIDERS: ProviderConfig[] = [
         signupUrl: 'https://www.coritan.com/storage/object-storage',
     },
     {
+        id: 'dosya-s3',
+        name: 'Dosya',
+        description: 'S3-compatible object storage on one global endpoint (5 GB free, no card)',
+        protocol: 's3',
+        category: 's3',
+        icon: 'Cloud',
+        color: '#16A34A',
+        stable: true,
+        fields: [
+            { ...COMMON_FIELDS.accessKeyId, helpText: 'Dosya → Profile → API keys → enable S3 credentials → Access key ID (starts with DOSYA)' },
+            { ...COMMON_FIELDS.secretAccessKey, helpText: 'Shown once when S3 credentials are enabled; it is not the dos_ API token' },
+            { ...COMMON_FIELDS.bucket, helpText: 'Workspace id (ws_...) from Integrations → S3. Buckets cannot be created over S3' },
+        ],
+        features: {
+            // Dosya does not document presigned URLs.
+            shareLink: false,
+            sync: true,
+        },
+        healthCheckUrl: 'https://api.dosya.dev',
+        helpUrl: 'https://dosya.dev/developer/s3/',
+        signupUrl: 'https://dosya.dev',
+    },
+    {
+        id: 'strg',
+        name: 'STRG',
+        description: 'S3-compatible object storage in Amsterdam and Virginia (10 GB free, card required)',
+        protocol: 's3',
+        category: 's3',
+        icon: 'Cloud',
+        color: '#5B4FE0',
+        stable: true,
+        fields: [
+            { ...COMMON_FIELDS.accessKeyId, helpText: 'STRG dashboard → Access keys' },
+            { ...COMMON_FIELDS.secretAccessKey, helpText: 'Shown once when the key is created' },
+            { ...COMMON_FIELDS.bucket, helpText: 'A bucket answers only at the endpoint of its own region: pick the region it was created in. A verified card is needed before the first bucket' },
+            {
+                key: 'region',
+                label: 'Region',
+                type: 'select',
+                required: true,
+                // The two regions STRG publishes; strgRegions.test.ts pins the list.
+                options: [
+                    { value: 'eu-central-1', label: 'EU Central (Amsterdam)' },
+                    { value: 'us-east-1', label: 'US East (Virginia)' },
+                ],
+                group: 'server',
+            },
+        ],
+        features: {
+            shareLink: true,
+            sync: true,
+        },
+        healthCheckUrl: 'https://s3.eu-central-1.strg.net',
+        helpUrl: 'https://docs.strg.com/s3-api/overview',
+        signupUrl: 'https://app.strg.com',
+    },
+    {
+        id: 'telnyx',
+        name: 'Telnyx Cloud Storage',
+        description: 'S3-compatible object storage in 6 regions (10 GB free in the US regions)',
+        protocol: 's3',
+        category: 's3',
+        icon: 'Cloud',
+        color: '#00C08B',
+        stable: true,
+        fields: [
+            // Telnyx checks only the access key id, which is the account API key.
+            // The key is stored as the profile secret; `username` holds a label
+            // that lists, search and exports may show.
+            {
+                ...COMMON_FIELDS.accessKeyId,
+                label: 'Profile label',
+                type: 'text',
+                helpText: 'Any name to tell this account apart in lists, for example its email. Never the API key',
+                // A live warning, not a block: a value shaped like a Telnyx API key
+                // (`KEY` and a long run of letters and digits) in the label would be
+                // shown in lists. The shape is the documented example, not a contract.
+                pattern: '^(?!KEY[0-9A-Za-z_-]{16,}$)',
+            },
+            {
+                ...COMMON_FIELDS.secretAccessKey,
+                label: 'Telnyx API Key',
+                helpText: 'Mission Control Portal → Account → API Keys. It controls your whole Telnyx account: a key scoped to storage is safer. Kept as a secret, never shown in lists',
+            },
+            { ...COMMON_FIELDS.bucket, helpText: 'A bucket answers only in its home region. The free tier covers the US regions only' },
+            {
+                key: 'region',
+                label: 'Region',
+                type: 'select',
+                required: true,
+                // The six regions Telnyx publishes; telnyxRegions.test.ts pins the list.
+                options: [
+                    { value: 'us-central-1', label: 'US Central (free tier)' },
+                    { value: 'us-east-1', label: 'US East (free tier)' },
+                    { value: 'us-west-1', label: 'US West (free tier)' },
+                    { value: 'eu-central-1', label: 'Europe' },
+                    { value: 'ap-southeast-1', label: 'Australia' },
+                    { value: 'ca-central-1', label: 'Canada' },
+                ],
+                group: 'server',
+            },
+        ],
+        features: {
+            // A SigV4 presigned link would carry the account-wide API key.
+            shareLink: false,
+            sync: true,
+        },
+        healthCheckUrl: 'https://us-central-1.telnyxcloudstorage.com',
+        helpUrl: 'https://developers.telnyx.com/docs/cloud-storage/get-started',
+        signupUrl: 'https://telnyx.com/sign-up',
+    },
+    {
+        id: 'edge-storage',
+        name: 'Edge Storage',
+        description: 'S3-compatible object storage on one endpoint (5 GB free)',
+        protocol: 's3',
+        category: 's3',
+        icon: 'Cloud',
+        color: '#0F9D58',
+        stable: true,
+        fields: [
+            { ...COMMON_FIELDS.accessKeyId, helpText: 'Edge account → Storage → Access keys' },
+            { ...COMMON_FIELDS.secretAccessKey, helpText: 'Shown once when the key is created' },
+            { ...COMMON_FIELDS.bucket, helpText: 'Bucket names cannot contain dots or underscores' },
+        ],
+        features: {
+            shareLink: true,
+            sync: true,
+        },
+        healthCheckUrl: 'https://storage.edge.network',
+        helpUrl: 'https://wiki.edge.network/storage',
+        signupUrl: 'https://edge.network/storage',
+    },
+    {
+        id: 'altare-u3',
+        name: 'Altare U3',
+        description: 'S3-compatible object storage in the US, EU and Asia, free egress (10 GB free, no card)',
+        protocol: 's3',
+        category: 's3',
+        icon: 'Cloud',
+        color: '#111111',
+        stable: true,
+        fields: [
+            { ...COMMON_FIELDS.accessKeyId, helpText: 'Altare console → U3 → Keys → Access Key ID (starts with GK)' },
+            { ...COMMON_FIELDS.secretAccessKey, helpText: 'Shown once when the key is created' },
+            { ...COMMON_FIELDS.bucket, helpText: 'Create the bucket in the Altare console first: access keys cannot create buckets. One endpoint serves every location' },
+        ],
+        features: {
+            shareLink: true,
+            sync: true,
+        },
+        healthCheckUrl: 'https://u3.altare.global',
+        helpUrl: 'https://docs.altare.gg/u3',
+        signupUrl: 'https://altare.gg',
+    },
+    {
+        id: 'scaleway',
+        name: 'Scaleway Object Storage',
+        description: 'S3-compatible object storage in Paris, Amsterdam, Warsaw and Milan (90-day trial)',
+        protocol: 's3',
+        category: 's3',
+        icon: 'Cloud',
+        color: '#4F0799',
+        stable: true,
+        fields: [
+            { ...COMMON_FIELDS.accessKeyId, helpText: 'Scaleway console → IAM → API keys → Access key' },
+            { ...COMMON_FIELDS.secretAccessKey, helpText: 'Shown once when the API key is created' },
+            { ...COMMON_FIELDS.bucket, helpText: 'ListBuckets shows only the buckets of the key\'s preferred project and region' },
+            {
+                key: 'region',
+                label: 'Region',
+                type: 'select',
+                required: true,
+                // The four regions Scaleway publishes; scalewayRegions.test.ts pins the list.
+                options: [
+                    { value: 'fr-par', label: 'Paris (fr-par)' },
+                    { value: 'nl-ams', label: 'Amsterdam (nl-ams)' },
+                    { value: 'pl-waw', label: 'Warsaw (pl-waw)' },
+                    { value: 'it-mil', label: 'Milan (it-mil)' },
+                ],
+                group: 'server',
+            },
+            {
+                key: 'storage_class',
+                label: 'Storage Class',
+                type: 'select',
+                required: false,
+                group: 'advanced',
+                // The classes Scaleway lists for its S3 API (checked 2026-12-20).
+                options: [
+                    { value: '', label: 'Default (Standard)' },
+                    { value: 'STANDARD', label: 'Standard (Multi-AZ)' },
+                    { value: 'ONEZONE_IA', label: 'One Zone-IA' },
+                    { value: 'GLACIER', label: 'Glacier' },
+                ],
+                helpText: 'Glacier is available in Paris and Amsterdam; a Glacier object must be restored in the Scaleway console before it can be downloaded',
+            },
+        ],
+        features: {
+            shareLink: true,
+            sync: true,
+        },
+        healthCheckUrl: 'https://s3.fr-par.scw.cloud',
+        helpUrl: 'https://www.scaleway.com/en/docs/object-storage/',
+        signupUrl: 'https://console.scaleway.com/register',
+    },
+    {
         id: 'storj',
         name: 'Storj',
         description: 'Decentralized S3-compatible cloud storage',
@@ -1594,6 +1801,98 @@ export const PROVIDERS: ProviderConfig[] = [
         ],
     },
     {
+        id: 'dosya-webdav',
+        name: 'Dosya (WebDAV)',
+        description: 'Dosya cloud storage over WebDAV with an API key (5 GB free, no card)',
+        protocol: 'webdav',
+        category: 'webdav',
+        icon: 'Cloud',
+        color: '#16A34A',
+        stable: true,
+        fields: [
+            { ...COMMON_FIELDS.username, label: 'Email', placeholder: 'name@example.com' },
+            {
+                ...COMMON_FIELDS.password,
+                label: 'API key',
+                helpText: 'A dos_ API key with WebDAV enabled (Profile → API keys), not your account password',
+            },
+            {
+                key: 'basePath',
+                label: 'Base Path',
+                type: 'text',
+                required: false,
+                placeholder: '/webdav/ws_.../',
+                helpText: 'Your workspace as /<workspace id>/ (ws_... from Integrations, or the workspace name)',
+                group: 'advanced',
+            },
+        ],
+        features: {
+            shareLink: false,
+            sync: true,
+        },
+        healthCheckUrl: 'https://api.dosya.dev',
+        helpUrl: 'https://dosya.dev/developer/webdav/',
+        signupUrl: 'https://dosya.dev',
+    },
+    {
+        id: 'gmx-webdav',
+        name: 'GMX (WebDAV)',
+        description: 'GMX cloud storage over WebDAV with an app password (2 GB free)',
+        protocol: 'webdav',
+        category: 'webdav',
+        icon: 'Cloud',
+        color: '#1C449B',
+        // Not verified live: 1&1 refused every signup we tried (2026-12-21).
+        stable: false,
+        fields: [
+            { ...COMMON_FIELDS.username, label: 'Email', placeholder: 'name@gmx.com' },
+            {
+                ...COMMON_FIELDS.password,
+                label: 'App password',
+                helpText: 'Security Options → Manage application-specific passwords. Not your mailbox password',
+            },
+        ],
+        features: {
+            shareLink: false,
+            sync: true,
+        },
+        healthCheckUrl: 'https://storage-file-eu.gmx.com',
+        helpUrl: 'https://support.gmx.com/cloud/network-drive/index.html',
+        signupUrl: 'https://signup.gmx.com',
+        setupInstructions: [
+            'Use the full email address and an application-specific password. Log in on the web at least every six months: free accounts can lose files after six months without a login',
+        ],
+    },
+    {
+        id: 'mailcom-webdav',
+        name: 'mail.com (WebDAV)',
+        description: 'mail.com cloud storage over WebDAV with an app password (2 GB free)',
+        protocol: 'webdav',
+        category: 'webdav',
+        icon: 'Cloud',
+        color: '#004788',
+        // Not verified live: 1&1 refused every signup we tried (2026-12-21).
+        stable: false,
+        fields: [
+            { ...COMMON_FIELDS.username, label: 'Email', placeholder: 'name@mail.com' },
+            {
+                ...COMMON_FIELDS.password,
+                label: 'App password',
+                helpText: 'Security Options → Manage application-specific passwords. Not your mailbox password',
+            },
+        ],
+        features: {
+            shareLink: false,
+            sync: true,
+        },
+        healthCheckUrl: 'https://storage-file-us.mail.com',
+        helpUrl: 'https://support.mail.com/cloud/network-drive/mac.html',
+        signupUrl: 'https://signup.mail.com',
+        setupInstructions: [
+            'Use the full email address and an application-specific password. Log in on the web at least every six months: free accounts can lose files after six months without a login',
+        ],
+    },
+    {
         id: 'lifetimecloud',
         name: 'LifetimeCloud',
         description: 'LifetimeCloud storage via WebDAV (1 GB free, no card)',
@@ -1908,6 +2207,49 @@ export const PROVIDERS: ProviderConfig[] = [
         signupUrl: 'https://accounts.hetzner.com/login',
     },
     {
+        // sftp.dosya.dev:2222 from the connection manifest. Password login
+        // only: the gateway has no SSH key login, and 5 failed logins from one
+        // IP within a minute ban that IP for 15 minutes.
+        id: 'dosya-sftp',
+        name: 'Dosya (SFTP)',
+        description: 'Dosya cloud storage over SFTP with an API key (5 GB free, no card)',
+        protocol: 'sftp',
+        category: 'ftp',
+        icon: 'Cloud',
+        color: '#16A34A',
+        // Not verified live yet (Tier 0 pending).
+        stable: false,
+        fields: [
+            {
+                ...COMMON_FIELDS.username,
+                label: 'Account email',
+                placeholder: 'name@example.com',
+                helpText: 'The email of your Dosya account, with the same capital letters',
+                pattern: '^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$',
+                patternMessageKey: 'connection.fieldExpectsEmail',
+            },
+            {
+                ...COMMON_FIELDS.password,
+                label: 'API Key',
+                helpText: 'A dos_ API key with SFTP allowed (Profile > API keys). Not your account password',
+            },
+        ],
+        features: {
+            shareLink: false,
+            sync: true,
+        },
+        helpUrl: 'https://help.dosya.dev/integrations/sftp-connect',
+        signupUrl: 'https://dosya.dev',
+        setupInstructions: [
+            'Use your Dosya account email as the username, with the same capital letters',
+            'Use a dos_ API key as the password: Read-only or Full scope, SFTP allowed, not anchored to a folder and with no IP allowlist (such keys are refused over SFTP)',
+            'The server key is ED25519 SHA256:on10rX3hp/rGeg5i9oZ6OUb5+mPgMKmvT/oH1U1k5Mw: compare it with the fingerprint shown when you first connect',
+            'The root lists your workspaces; files go inside /<workspace>/',
+            'One upload can be at most 352 MiB and cannot be resumed; use the Dosya API or S3 method for larger files',
+            'Five failed logins from one IP within a minute block that IP for 15 minutes',
+        ],
+    },
+    {
         id: 'sourceforge',
         name: 'SourceForge',
         description: 'Upload releases to SourceForge File Release System via SFTP',
@@ -2164,7 +2506,7 @@ export const PROVIDERS: ProviderConfig[] = [
         color: '#7C3AED',
         // Live-verified: Blomp forbids the account (container) listing by design
         // (403), but the per-account Swift container named after the login email
-        // works fully. swift.rs falls back to it — see discover_container().
+        // works fully. swift.rs falls back to it; see discover_container().
         stable: true,
         fields: [
             {
@@ -2244,6 +2586,47 @@ export const PROVIDERS: ProviderConfig[] = [
         healthCheckUrl: 'https://g.api.mega.co.nz',
         helpUrl: 'https://mega.io/help',
         signupUrl: 'https://mega.nz/register',
+    },
+
+    // =========================================================================
+    // DOSYA: Native REST API (the S3, WebDAV and SFTP presets are above)
+    // =========================================================================
+    {
+        id: 'dosya',
+        name: 'Dosya',
+        description: 'Cloud storage over its native REST API, with trash, versions and share links (5 GB free, no card)',
+        protocol: 'dosya',
+        category: 'oauth',
+        icon: 'Cloud',
+        color: '#16A34A',
+        // Not verified live yet (Tier 0 pending).
+        stable: false,
+        fields: [
+            {
+                key: 'password',
+                label: 'API Key',
+                type: 'password',
+                required: true,
+                placeholder: 'dos_...',
+                helpText: 'Dosya → Profile → API keys → Create (a key anchored at a folder works only over WebDAV or S3)',
+                group: 'credentials',
+            },
+            {
+                key: 'workspace_id',
+                label: 'Workspace ID',
+                type: 'text',
+                required: false,
+                placeholder: 'ws_... (optional)',
+                helpText: 'Needed only when the key reaches more than one workspace',
+                group: 'advanced',
+            },
+        ],
+        // The trash is the Dosya trash manager's (Tools > Trash): the
+        // registry `trash` flag stands for the Nextcloud one (featureClaims.test.ts).
+        features: { shareLink: true, sync: true, versioning: true },
+        healthCheckUrl: 'https://api.dosya.dev',
+        helpUrl: 'https://dosya.dev/developer/api/',
+        signupUrl: 'https://dosya.dev',
     },
 
     // =========================================================================

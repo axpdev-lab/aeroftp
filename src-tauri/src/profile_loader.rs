@@ -1861,6 +1861,146 @@ mod tests {
     }
 
     #[test]
+    fn strg_preset_resolves_region_path_style_and_endpoint() {
+        // STRG: `https://s3.{region}.strg.net`, path-style, eu-central-1 by
+        // default. A profile that stores only the endpoint signs for the
+        // region its host names.
+        let mut extra = HashMap::new();
+        let endpoint = apply_s3_profile_defaults(&mut extra, Some("strg"), "");
+        assert_eq!(
+            endpoint.as_deref(),
+            Some("https://s3.eu-central-1.strg.net")
+        );
+        assert_eq!(
+            extra.get("region").map(String::as_str),
+            Some("eu-central-1")
+        );
+        assert_eq!(extra.get("path_style").map(String::as_str), Some("true"));
+
+        let mut explicit = HashMap::new();
+        explicit.insert("region".to_string(), "us-east-1".to_string());
+        let endpoint = apply_s3_profile_defaults(&mut explicit, Some("strg"), "");
+        assert_eq!(endpoint.as_deref(), Some("https://s3.us-east-1.strg.net"));
+
+        let mut imported = HashMap::new();
+        apply_s3_profile_defaults(&mut imported, Some("strg"), "https://s3.us-east-1.strg.net");
+        assert_eq!(
+            imported.get("region").map(String::as_str),
+            Some("us-east-1")
+        );
+        assert_eq!(
+            imported.get(S3_REGION_SOURCE_META_KEY).map(String::as_str),
+            Some("endpoint")
+        );
+    }
+
+    #[test]
+    fn telnyx_preset_resolves_region_path_style_and_endpoint() {
+        // Telnyx: `https://{region}.telnyxcloudstorage.com`, path-style,
+        // us-central-1 by default.
+        let mut extra = HashMap::new();
+        let endpoint = apply_s3_profile_defaults(&mut extra, Some("telnyx"), "");
+        assert_eq!(
+            endpoint.as_deref(),
+            Some("https://us-central-1.telnyxcloudstorage.com")
+        );
+        assert_eq!(
+            extra.get("region").map(String::as_str),
+            Some("us-central-1")
+        );
+        assert_eq!(extra.get("path_style").map(String::as_str), Some("true"));
+
+        let mut explicit = HashMap::new();
+        explicit.insert("region".to_string(), "eu-central-1".to_string());
+        let endpoint = apply_s3_profile_defaults(&mut explicit, Some("telnyx"), "");
+        assert_eq!(
+            endpoint.as_deref(),
+            Some("https://eu-central-1.telnyxcloudstorage.com")
+        );
+
+        let mut imported = HashMap::new();
+        apply_s3_profile_defaults(
+            &mut imported,
+            Some("telnyx"),
+            "https://ap-southeast-1.telnyxcloudstorage.com",
+        );
+        assert_eq!(
+            imported.get("region").map(String::as_str),
+            Some("ap-southeast-1")
+        );
+        assert_eq!(
+            imported.get(S3_REGION_SOURCE_META_KEY).map(String::as_str),
+            Some("endpoint")
+        );
+    }
+
+    #[test]
+    fn scaleway_preset_resolves_region_path_style_and_endpoint() {
+        // Scaleway: `https://s3.{region}.scw.cloud`, path-style, fr-par by
+        // default.
+        let mut extra = HashMap::new();
+        let endpoint = apply_s3_profile_defaults(&mut extra, Some("scaleway"), "");
+        assert_eq!(endpoint.as_deref(), Some("https://s3.fr-par.scw.cloud"));
+        assert_eq!(extra.get("region").map(String::as_str), Some("fr-par"));
+        assert_eq!(extra.get("path_style").map(String::as_str), Some("true"));
+
+        let mut explicit = HashMap::new();
+        explicit.insert("region".to_string(), "nl-ams".to_string());
+        let endpoint = apply_s3_profile_defaults(&mut explicit, Some("scaleway"), "");
+        assert_eq!(endpoint.as_deref(), Some("https://s3.nl-ams.scw.cloud"));
+
+        let mut imported = HashMap::new();
+        apply_s3_profile_defaults(
+            &mut imported,
+            Some("scaleway"),
+            "https://s3.pl-waw.scw.cloud",
+        );
+        assert_eq!(imported.get("region").map(String::as_str), Some("pl-waw"));
+        assert_eq!(
+            imported.get(S3_REGION_SOURCE_META_KEY).map(String::as_str),
+            Some("endpoint")
+        );
+    }
+
+    #[test]
+    fn dosya_preset_resolves_static_endpoint_region_and_path_style() {
+        // Dosya: one static endpoint `https://api.dosya.dev/s3`, region
+        // us-east-1, path-style. No template, so no region is read back
+        // from an endpoint.
+        let mut extra = HashMap::new();
+        let endpoint = apply_s3_profile_defaults(&mut extra, Some("dosya-s3"), "");
+        assert_eq!(endpoint.as_deref(), Some("https://api.dosya.dev/s3"));
+        assert_eq!(extra.get("region").map(String::as_str), Some("us-east-1"));
+        assert_eq!(extra.get("path_style").map(String::as_str), Some("true"));
+        assert_eq!(
+            extra.get(S3_ENDPOINT_SOURCE_META_KEY).map(String::as_str),
+            Some("preset")
+        );
+    }
+
+    #[test]
+    fn edge_storage_preset_resolves_static_endpoint_region_and_path_style() {
+        // Edge Storage: one static endpoint `https://storage.edge.network`,
+        // region us-east-1, path-style.
+        let mut extra = HashMap::new();
+        let endpoint = apply_s3_profile_defaults(&mut extra, Some("edge-storage"), "");
+        assert_eq!(endpoint.as_deref(), Some("https://storage.edge.network"));
+        assert_eq!(extra.get("region").map(String::as_str), Some("us-east-1"));
+        assert_eq!(extra.get("path_style").map(String::as_str), Some("true"));
+    }
+
+    #[test]
+    fn altare_u3_preset_resolves_static_endpoint_auto_region_and_path_style() {
+        // Altare U3: one static endpoint `https://u3.altare.global`, the
+        // fixed region `auto`, path-style.
+        let mut extra = HashMap::new();
+        let endpoint = apply_s3_profile_defaults(&mut extra, Some("altare-u3"), "");
+        assert_eq!(endpoint.as_deref(), Some("https://u3.altare.global"));
+        assert_eq!(extra.get("region").map(String::as_str), Some("auto"));
+        assert_eq!(extra.get("path_style").map(String::as_str), Some("true"));
+    }
+
+    #[test]
     fn tigris_preset_resolves_static_endpoint_auto_region_and_virtual_host() {
         // Static endpoint, no template: the manifest default is the only
         // source, region is the fixed `auto`, addressing is virtual-host.
@@ -2109,6 +2249,37 @@ mod tests {
             // Same table as the TS side: a Kelvin sign is not ASCII and does
             // not fold to `k`.
             ("coritan", "https://s3.fra\u{212a}.coritan.com:7337", None),
+            // Bundle B-1 template presets: the region is the host label, and
+            // a bucket subdomain is not a region.
+            (
+                "strg",
+                "https://s3.eu-central-1.strg.net",
+                Some("eu-central-1"),
+            ),
+            ("strg", "https://S3.US-EAST-1.STRG.NET", Some("us-east-1")),
+            ("strg", "https://bucket.s3.eu-central-1.strg.net", None),
+            (
+                "telnyx",
+                "https://us-central-1.telnyxcloudstorage.com",
+                Some("us-central-1"),
+            ),
+            (
+                "telnyx",
+                "https://ap-southeast-1.telnyxcloudstorage.com",
+                Some("ap-southeast-1"),
+            ),
+            (
+                "telnyx",
+                "https://bucket.us-central-1.telnyxcloudstorage.com",
+                None,
+            ),
+            ("scaleway", "https://s3.fr-par.scw.cloud", Some("fr-par")),
+            ("scaleway", "s3.nl-ams.scw.cloud/bucket", Some("nl-ams")),
+            ("scaleway", "https://bucket.s3.fr-par.scw.cloud", None),
+            // Static presets have no template: nothing to read back.
+            ("dosya-s3", "https://api.dosya.dev/s3", None),
+            ("edge-storage", "https://storage.edge.network", None),
+            ("altare-u3", "https://u3.altare.global", None),
         ] {
             assert_eq!(
                 s3_region_from_endpoint(preset, endpoint).as_deref(),

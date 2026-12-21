@@ -343,7 +343,12 @@
                 "megacmdSetupFirst": "Najprej nastavite MEGAcmd",
                 "megacmdFetchUrlTitle": "Zaženi {cmd} in samodejno izpolni URL",
                 "fetchUrl": "Pridobi URL",
-                "megacmdWebdavHint": "Uporabniško ime in geslo sta namenoma izpuščena. AeroFTP ob povezovanju sam zažene »{cmd}«, da zažene most in prebere ta naslov: polje lahko ostane prazno. »Pridobi URL« je neobvezna ročna osvežitev; tukaj spremenite vrata, če MEGAcmd uporablja svoja."
+                "megacmdWebdavHint": "Uporabniško ime in geslo sta namenoma izpuščena. AeroFTP ob povezovanju sam zažene »{cmd}«, da zažene most in prebere ta naslov: polje lahko ostane prazno. »Pridobi URL« je neobvezna ročna osvežitev; tukaj spremenite vrata, če MEGAcmd uporablja svoja.",
+                "dosyaApiKey": "Ključ API",
+                "dosyaApiKeyHint": "Profil > Ključi API na dosya.dev. Ključ, zasidran v mapo, deluje samo prek WebDAV ali S3.",
+                "dosyaWorkspace": "ID delovnega prostora (neobvezno)",
+                "dosyaWorkspacePlaceholder": "ws_...",
+                "dosyaWorkspaceHint": "Potrebno samo, ko ključ seže do več kot enega delovnega prostora. Pustite prazno za uporabo edinega."
             },
             "manualStorageUnitLabel": "Enota {label}",
             "protonSwitch": {
@@ -549,7 +554,8 @@
             "makeAllPrivate": "Nastavi vse kot zasebno",
             "dropboxRestoreLimit": "AeroFTP lahko obnovi obnovljive različice datotek. Mape obnovite v razdelku Izbrisane datoteke na dropbox.com. Vprašaj pomeni, da Dropbox ni prepoznal vrste elementa.",
             "openWithDefaultApp": "Odpri s privzeto aplikacijo",
-            "extractHereUncheckedConfirm": "Imen znotraj {name} ni mogoče prebrati pred razširjanjem, zato AeroFTP ne more preveriti, kaj bi „Razširi sem“ prepisalo v tej mapi. „Razširi v mapo“ nikoli ničesar ne prepiše."
+            "extractHereUncheckedConfirm": "Imen znotraj {name} ni mogoče prebrati pred razširjanjem, zato AeroFTP ne more preveriti, kaj bi „Razširi sem“ prepisalo v tej mapi. „Razširi v mapo“ nikoli ničesar ne prepiše.",
+            "dosyaTrashTitle": "Koš Dosya"
         },
         "transfer": {
             "transferring": "Prenašanje...",
@@ -2288,7 +2294,20 @@
             "discoverMegacmdWebdav": "Lokalni WebDAV most do MEGA prek uradnega MEGAcmd CLI. Anonimen, deluje na 127.0.0.1.",
             "discoverOpenDriveWebdav": "Shramba v oblaku OpenDrive prek WebDAV",
             "discoverS3Drive": "Oblak, združljiv s S3, zgrajen na Storj (12 GB brezplačno). Standardni S3 API ne razkrije kvote shrambe.",
-            "discoverYandexDiskWebdav": "Shramba v oblaku Yandex Disk prek WebDAV (5 GB brezplačno)"
+            "discoverYandexDiskWebdav": "Shramba v oblaku Yandex Disk prek WebDAV (5 GB brezplačno)",
+            "discoverDosya": "Dosya: shramba, združljiva z S3, na eni globalni končni točki, delovni prostor je bucket (5 GB brezplačno, brez kartice)",
+            "discoverStrg": "STRG: shramba, združljiva z S3, v Amsterdamu in Virginiji (10 GB brezplačno, potrebna kartica)",
+            "discoverTelnyx": "Telnyx Cloud Storage: shramba, združljiva z S3, v 6 regijah (10 GB brezplačno v regijah US)",
+            "discoverEdgeStorage": "Edge Storage: shramba, združljiva z S3, na eni končni točki (5 GB brezplačno)",
+            "discoverAltareU3": "Altare U3: shramba, združljiva z S3, v US, EU in Aziji, brezplačen izhodni prenos (10 GB brezplačno, brez kartice)",
+            "discoverScaleway": "Scaleway Object Storage: shramba, združljiva z S3, v Parizu, Amsterdamu, Varšavi in Milanu (90-dnevno preskusno obdobje)",
+            "discoverDosyaWebdav": "Dosya prek WebDAV s ključem API (5 GB brezplačno, brez kartice)",
+            "discoverGmxWebdav": "Shramba v oblaku GMX prek WebDAV z geslom aplikacije (2 GB brezplačno)",
+            "discoverMailcomWebdav": "Shramba v oblaku mail.com prek WebDAV z geslom aplikacije (2 GB brezplačno)",
+            "discoverDosyaSftp": "Dosya prek SFTP s ključem API (5 GB brezplačno, brez kartice)",
+            "dosyaDesc": "Shramba v oblaku s košem, različicami in povezavami za skupno rabo (5 GB brezplačno, brez kartice)",
+            "dosyaTooltip": "Izvorni API Dosya: povežite se s ključem API dos_ iz Profil > Ključi API",
+            "discoverDosyaApi": "Dosya prek izvornega API-ja s ključem API: koš, različice in povezave za skupno rabo (5 GB brezplačno, brez kartice)"
         },
         "shortcuts": {
             "title": "Bližnjice na tipkovnici",
@@ -4979,7 +4998,8 @@
                 "sharedAlbum": "Povezava do skupnega albuma",
                 "megaPresignedS4": "Povezava za skupno rabo / vnaprej podpisan URL (največ 7 dni za S4)",
                 "autoPasswordExpiry": "Geslo (samodejno ustvarjeno) + potek",
-                "presigned": "Vnaprej podpisan URL (največ 7 dni)"
+                "presigned": "Vnaprej podpisan URL (največ 7 dni)",
+                "passwordExpiry": "Geslo + potek"
             }
         },
         "healthCheck": {
@@ -6609,6 +6629,12 @@
                     "apiDescription": "Izvorni API MEGA z e-pošto + geslom (+ izbirni TOTP). Vse funkcije: šifriranje na strani odjemalca, kvota shrambe, povezave za deljenje, sličice.",
                     "webdavDescription": "Lokalni most WebDAV, ki ga streže uradni CLI MEGAcmd, anonimen na 127.0.0.1. AeroFTP ob povezavi zažene \"mega-webdav /\" namesto vas, zato ni nobenega ročnega koraka.",
                     "s4Description": "Objektna shramba MEGA S4, združljiva s S3 (regiji EU/CA). Dostopni ključ + skrivni ključ + vedro. Zahteva paket Pro."
+                },
+                "dosya": {
+                    "apiDescription": "Izvorni API z vašim ključem API dos_: koš, različice, povezave za skupno rabo in kopiranje na strani strežnika",
+                    "s3Description": "Prehod S3 s parom dostopnih ključev, za orodja S3 in buckete",
+                    "webdavDescription": "WebDAV z e-poštnim naslovom vašega računa in ključem API kot geslom",
+                    "sftpDescription": "SFTP z e-poštnim naslovom vašega računa in ključem API kot geslom"
                 }
             }
         },

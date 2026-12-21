@@ -391,6 +391,14 @@ pub fn capabilities_for_protocol(protocol: &str) -> Vec<&'static str> {
         "swift" => vec!["server_copy", "checksum"],
         "immich" => vec!["thumbnails"],
         "twake" => vec!["server_copy", "checksum"],
+        "dosya" => vec![
+            "resume",
+            "server_copy",
+            "checksum",
+            "find",
+            "share_links",
+            "versions",
+        ],
         "github" | "gitlab" => vec!["share_links", "versions"],
         _ => vec![],
     }
@@ -434,6 +442,7 @@ pub fn provider_type_for_transfer_capabilities(protocol: &str) -> Option<Provide
         "uploadcare" | "upload_care" => Some(ProviderType::Uploadcare),
         "backblaze" | "b2" | "backblazeb2" | "backblaze_b2" => Some(ProviderType::Backblaze),
         "cloudinary" => Some(ProviderType::Cloudinary),
+        "dosya" => Some(ProviderType::Dosya),
         "local" => Some(ProviderType::Local),
         _ => None,
     }
@@ -646,6 +655,16 @@ pub fn default_transfer_optimization_hints_for_provider(
             supports_range_download: true,
             ..Default::default()
         },
+        // Dosya splits an upload into the parts its server chooses, inside
+        // the provider: the engine sees one whole-file upload. The digest is
+        // the SHA-256 of a file sent in one request (none for parts).
+        ProviderType::Dosya => TransferOptimizationHints {
+            supports_resume_download: true,
+            supports_range_download: true,
+            supports_server_checksum: true,
+            preferred_checksum_algo: Some("sha256".to_string()),
+            ..Default::default()
+        },
         ProviderType::GooglePhotos
         | ProviderType::FileLu
         | ProviderType::FourShared
@@ -697,6 +716,7 @@ fn provider_supports_server_side_copy_baseline(provider_type: ProviderType) -> b
             | ProviderType::OpenDrive
             | ProviderType::ImageKit
             | ProviderType::Twake
+            | ProviderType::Dosya
     )
 }
 
@@ -716,6 +736,8 @@ fn static_http_clone_pool_slots(provider_type: ProviderType) -> Option<(u16, u16
         ProviderType::DrimeCloud | ProviderType::Uploadcare => Some((4, 1)),
         // Twake: clone workers share the client and the access token.
         ProviderType::Twake => Some((4, 1)),
+        // Dosya: clone workers share the client and the path cache snapshot.
+        ProviderType::Dosya => Some((4, 1)),
         // DAG-P1-05B: Dropbox + Box multipart part workers, ceiling 4;
         // list remains locked-single.
         ProviderType::Dropbox | ProviderType::Box => Some((4, 1)),

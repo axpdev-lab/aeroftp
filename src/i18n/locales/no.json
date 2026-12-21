@@ -343,7 +343,12 @@
                 "megacmdSetupFirst": "Sett opp MEGAcmd først",
                 "megacmdFetchUrlTitle": "Kjør {cmd} og fyll ut URL-en automatisk",
                 "fetchUrl": "Hent URL",
-                "megacmdWebdavHint": "Brukernavn og passord er utelatt med vilje. AeroFTP kjører selv \"{cmd}\" ved tilkobling for å starte broen og lese denne adressen: feltet kan stå tomt. Hent URL er en valgfri manuell oppdatering; endre porten her hvis MEGAcmd bruker en egendefinert port."
+                "megacmdWebdavHint": "Brukernavn og passord er utelatt med vilje. AeroFTP kjører selv \"{cmd}\" ved tilkobling for å starte broen og lese denne adressen: feltet kan stå tomt. Hent URL er en valgfri manuell oppdatering; endre porten her hvis MEGAcmd bruker en egendefinert port.",
+                "dosyaApiKey": "API-nøkkel",
+                "dosyaApiKeyHint": "Profil > API-nøkler på dosya.dev. En nøkkel forankret til en mappe fungerer bare via WebDAV eller S3.",
+                "dosyaWorkspace": "Arbeidsområde-ID (valgfritt)",
+                "dosyaWorkspacePlaceholder": "ws_...",
+                "dosyaWorkspaceHint": "Bare nødvendig når nøkkelen når mer enn ett arbeidsområde. La feltet stå tomt for å bruke det eneste."
             },
             "manualStorageUnitLabel": "{label}-enhet",
             "protonSwitch": {
@@ -549,7 +554,8 @@
             "makeAllPrivate": "Gjør alle private",
             "dropboxRestoreLimit": "AeroFTP kan gjenopprette filversjoner som kan gjenopprettes. Gjenopprett mapper fra Slettede filer på dropbox.com. Et spørsmålstegn betyr at Dropbox ikke har identifisert elementtypen.",
             "openWithDefaultApp": "Åpne med standardapp",
-            "extractHereUncheckedConfirm": "Navnene inni {name} kan ikke leses før utpakking, så AeroFTP kan ikke sjekke hva «Pakk ut her» ville overskrive i denne mappen. «Pakk ut til mappe» overskriver aldri noe."
+            "extractHereUncheckedConfirm": "Navnene inni {name} kan ikke leses før utpakking, så AeroFTP kan ikke sjekke hva «Pakk ut her» ville overskrive i denne mappen. «Pakk ut til mappe» overskriver aldri noe.",
+            "dosyaTrashTitle": "Dosya papirkurv"
         },
         "transfer": {
             "transferring": "Overfører...",
@@ -2288,7 +2294,20 @@
             "discoverMegacmdWebdav": "Lokal WebDAV-bro til MEGA via den offisielle MEGAcmd CLI. Anonym, kjører på 127.0.0.1.",
             "discoverOpenDriveWebdav": "OpenDrive skylagring via WebDAV",
             "discoverS3Drive": "S3-kompatibel sky bygget på Storj (12 GB gratis). Lagringskvoten eksponeres ikke av standard S3 API.",
-            "discoverYandexDiskWebdav": "Yandex Disk skylagring via WebDAV (5 GB gratis)"
+            "discoverYandexDiskWebdav": "Yandex Disk skylagring via WebDAV (5 GB gratis)",
+            "discoverDosya": "Dosya: S3-kompatibel lagring på ett globalt endepunkt, arbeidsområdet er bucketen (5 GB gratis, uten kort)",
+            "discoverStrg": "STRG: S3-kompatibel lagring i Amsterdam og Virginia (10 GB gratis, kort kreves)",
+            "discoverTelnyx": "Telnyx Cloud Storage: S3-kompatibel lagring i 6 regioner (10 GB gratis i US-regionene)",
+            "discoverEdgeStorage": "Edge Storage: S3-kompatibel lagring på ett endepunkt (5 GB gratis)",
+            "discoverAltareU3": "Altare U3: S3-kompatibel lagring i US, EU og Asia, gratis utgående trafikk (10 GB gratis, uten kort)",
+            "discoverScaleway": "Scaleway Object Storage: S3-kompatibel lagring i Paris, Amsterdam, Warszawa og Milano (90 dagers prøveperiode)",
+            "discoverDosyaWebdav": "Dosya via WebDAV med en API-nøkkel (5 GB gratis, uten kort)",
+            "discoverGmxWebdav": "GMX-skylagring via WebDAV med et app-passord (2 GB gratis)",
+            "discoverMailcomWebdav": "mail.com-skylagring via WebDAV med et app-passord (2 GB gratis)",
+            "discoverDosyaSftp": "Dosya via SFTP med en API-nøkkel (5 GB gratis, uten kort)",
+            "dosyaDesc": "Skylagring med papirkurv, versjoner og delingslenker (5 GB gratis, uten kort)",
+            "dosyaTooltip": "Dosyas innebygde API: koble til med en dos_ API-nøkkel fra Profil > API-nøkler",
+            "discoverDosyaApi": "Dosya via det innebygde API-et med en API-nøkkel: papirkurv, versjoner og delingslenker (5 GB gratis, uten kort)"
         },
         "shortcuts": {
             "title": "Tastatursnarveier",
@@ -4998,7 +5017,8 @@
                 "sharedAlbum": "Lenke til delt album",
                 "megaPresignedS4": "Delingslenke / forhåndssignert URL (maks. 7 dager for S4)",
                 "autoPasswordExpiry": "Passord (autogenerert) + utløp",
-                "presigned": "Forhåndssignert URL (maks. 7 dager)"
+                "presigned": "Forhåndssignert URL (maks. 7 dager)",
+                "passwordExpiry": "Passord + utløp"
             }
         },
         "healthCheck": {
@@ -6628,6 +6648,12 @@
                     "apiDescription": "Native MEGA-API med e-post + passord (+ valgfri TOTP). Alle funksjoner: kryptering på klientsiden, lagringskvote, delingslenker, miniatyrbilder.",
                     "webdavDescription": "Lokal WebDAV-bro levert av den offisielle MEGAcmd-CLI-en, anonym på 127.0.0.1. AeroFTP kjører \"mega-webdav /\" for deg ved tilkobling, så det er ikke noe manuelt trinn.",
                     "s4Description": "MEGA S4-objektlagring, S3-kompatibel (regionene EU/CA). Tilgangsnøkkel + hemmelig nøkkel + bøtte. Krever et Pro-abonnement."
+                },
+                "dosya": {
+                    "apiDescription": "Innebygd API med din dos_ API-nøkkel: papirkurv, versjoner, delingslenker og kopiering på serversiden",
+                    "s3Description": "S3-gateway med et tilgangsnøkkelpar, for S3-verktøy og buckets",
+                    "webdavDescription": "WebDAV med e-postadressen til kontoen din og en API-nøkkel som passord",
+                    "sftpDescription": "SFTP med e-postadressen til kontoen din og en API-nøkkel som passord"
                 }
             }
         },

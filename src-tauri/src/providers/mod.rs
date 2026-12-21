@@ -31,6 +31,7 @@ pub mod checksum_matrix;
 pub mod cloudinary;
 pub mod content_check;
 pub mod directory;
+pub mod dosya;
 pub mod drime_cloud;
 pub mod dropbox;
 pub mod filelu;
@@ -135,6 +136,7 @@ pub use azure::AzureProvider;
 pub use b2::B2Provider;
 pub use box_provider::BoxProvider;
 pub use cloudinary::CloudinaryProvider;
+pub use dosya::DosyaProvider;
 pub use drime_cloud::DrimeCloudProvider;
 pub use dropbox::DropboxProvider;
 pub use filelu::FileLuProvider;
@@ -2829,6 +2831,14 @@ pub fn documented_file_limits(provider: ProviderType) -> DocumentedFileLimits {
             max_name_chars: Some(255),
             ..Default::default()
         },
+        // No plan caps a single file, total storage does; "1-255 characters
+        // after trimming" for a file name (folder segments: 100).
+        // https://dosya.dev/developer/api/
+        // https://help.dosya.dev/developers/api-rename-file
+        ProviderType::Dosya => DocumentedFileLimits {
+            max_name_chars: Some(255),
+            ..Default::default()
+        },
         // No limit to warn about, each for a stated reason. The match has no
         // wildcard on purpose: a new provider type does not compile until
         // someone answers for it.
@@ -3237,6 +3247,9 @@ pub fn declared_mtime_precision(provider: ProviderType) -> Option<std::time::Dur
         ProviderType::Backblaze => MILLI,
         // `created_at`, whole seconds.
         ProviderType::Cloudinary => SECOND,
+        // `updated_at`, Unix seconds: the source time an upload sent in
+        // `X-Dosya-Source-Mtime`, which cannot be changed afterwards.
+        ProviderType::Dosya => SECOND,
         // Vault entries carry no date.
         ProviderType::AeroVaultMount => None,
         // The peer's own file mtime, RFC 3339 with nanoseconds.
@@ -6280,6 +6293,10 @@ impl ProviderFactory {
                 let cloudinary_config = cloudinary::CloudinaryConfig::from_provider_config(config)?;
                 Ok(Box::new(CloudinaryProvider::new(cloudinary_config)))
             }
+            ProviderType::Dosya => {
+                let dosya_config = dosya::DosyaConfig::from_provider_config(config)?;
+                Ok(Box::new(DosyaProvider::new(dosya_config)))
+            }
             // AeroMount's unlocked-vault provider is constructed directly from an
             // in-memory `ReadableVault`, never from a persisted profile config.
             ProviderType::AeroVaultMount => Err(ProviderError::InvalidConfig(
@@ -6342,6 +6359,7 @@ impl ProviderFactory {
             ProviderType::Uploadcare,
             ProviderType::Backblaze,
             ProviderType::Cloudinary,
+            ProviderType::Dosya,
             ProviderType::Peer,
         ]
     }

@@ -2292,6 +2292,7 @@ fn fixed_api_host(provider_type: ProviderType) -> Option<&'static str> {
         ProviderType::ImageKit => "api.imagekit.io",
         ProviderType::Uploadcare => "api.uploadcare.com",
         ProviderType::Cloudinary => "api.cloudinary.com",
+        ProviderType::Dosya => crate::providers::dosya::DOSYA_API_HOST,
         _ => return None,
     })
 }
@@ -2389,6 +2390,7 @@ impl ProviderConnectionParams {
             "imagekit" | "image_kit" => ProviderType::ImageKit,
             "uploadcare" | "upload_care" => ProviderType::Uploadcare,
             "cloudinary" => ProviderType::Cloudinary,
+            "dosya" => ProviderType::Dosya,
             "b2" | "backblaze" | "backblazeb2" => ProviderType::Backblaze,
             "peer" | "aeroshare" => ProviderType::Peer,
             other => return Err(format!("Unknown protocol: {}", other)),
@@ -2567,6 +2569,19 @@ impl ProviderConnectionParams {
                 })
                 .ok_or_else(|| "Cloudinary requires the cloud name".to_string())?;
             extra.insert("cloud_name".to_string(), cloud_name);
+        }
+
+        // Dosya: the form keeps the optional workspace id in the bucket
+        // field (the workspace is the S3 bucket of the same account).
+        if provider_type == ProviderType::Dosya {
+            if let Some(workspace) = self
+                .bucket
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                extra.insert("workspace_id".to_string(), workspace.to_string());
+            }
         }
 
         if provider_type == ProviderType::WebDav && self.anonymous.unwrap_or(false) {
@@ -18566,6 +18581,78 @@ pub async fn kdrive_empty_trash(state: State<'_, ProviderState>) -> Result<(), S
     kdrive.empty_trash().await.map_err(|e| e.to_string())
 }
 
+// ============ Dosya Trash Commands ============
+
+/// The connected Dosya provider, behind any overlay.
+fn dosya_provider(
+    provider: &mut Box<dyn crate::providers::StorageProvider>,
+) -> Result<&mut crate::providers::dosya::DosyaProvider, String> {
+    if provider.provider_type() != ProviderType::Dosya {
+        return Err("Only available for Dosya".into());
+    }
+    crate::crypt_overlay_provider::concrete_provider_mut(&mut **provider)
+        .as_any_mut()
+        .downcast_mut::<crate::providers::dosya::DosyaProvider>()
+        .ok_or_else(|| "Failed to access Dosya provider".to_string())
+}
+
+/// List what was deleted in the Dosya workspace (the trash roots). Each
+/// entry carries its `id` and its `kind` (`file` or `folder`) in metadata.
+#[tauri::command]
+pub async fn dosya_list_trash(
+    state: State<'_, ProviderState>,
+) -> Result<Vec<crate::providers::RemoteEntry>, String> {
+    let mut guard = state.provider.lock().await;
+    let provider = guard.as_mut().ok_or("Not connected")?;
+    let mut entries = dosya_provider(provider)?
+        .list_trash()
+        .await
+        .map_err(|e| e.to_string())?;
+    crate::crypt_overlay_provider::decode_overlay_trash_names(&mut **provider, &mut entries);
+    Ok(entries)
+}
+
+/// Put one trashed Dosya item back where it was.
+#[tauri::command]
+pub async fn dosya_restore_from_trash(
+    state: State<'_, ProviderState>,
+    id: String,
+    is_folder: bool,
+) -> Result<(), String> {
+    let mut guard = state.provider.lock().await;
+    let provider = guard.as_mut().ok_or("Not connected")?;
+    dosya_provider(provider)?
+        .restore_from_trash(&id, is_folder)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Purge one trashed Dosya item for good.
+#[tauri::command]
+pub async fn dosya_permanently_delete_trash(
+    state: State<'_, ProviderState>,
+    id: String,
+    is_folder: bool,
+) -> Result<(), String> {
+    let mut guard = state.provider.lock().await;
+    let provider = guard.as_mut().ok_or("Not connected")?;
+    dosya_provider(provider)?
+        .permanently_delete_trash(&id, is_folder)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Purge every item of the Dosya trash, one by one. Returns how many.
+#[tauri::command]
+pub async fn dosya_empty_trash(state: State<'_, ProviderState>) -> Result<u64, String> {
+    let mut guard = state.provider.lock().await;
+    let provider = guard.as_mut().ok_or("Not connected")?;
+    dosya_provider(provider)?
+        .empty_trash()
+        .await
+        .map_err(|e| e.to_string())
+}
+
 // ─── Backblaze B2 native: hide / restore / permanent-delete ────────────────
 //
 // `delete()` on B2 native creates a hide marker: the file is invisible in
@@ -28384,6 +28471,67 @@ mod tests {
             let s3 = crate::providers::S3Config::from_provider_config(&config).unwrap();
             assert_eq!(s3.region, signing);
             assert!(s3.path_style, "{region:?}");
+        }
+    }
+
+    #[test]
+    fn test_s3_provider_params_b1_presets_fetch_resolves_endpoint_region_and_path_style() {
+        // A Fetch with no endpoint gets the preset's endpoint (static, or
+        // the region template filled with the picked region), that region
+        // as the signing region, and path-style addressing.
+        let fetch = |preset: &str, region: Option<&str>| {
+            let mut params = s3_params(None);
+            params.server = String::new();
+            params.port = None;
+            params.provider_id = Some(preset.to_string());
+            params.region = region.map(String::from);
+            params.endpoint = None;
+            params.to_provider_config().unwrap()
+        };
+        for (preset, region, endpoint, signing) in [
+            (
+                "strg",
+                None,
+                "https://s3.eu-central-1.strg.net",
+                "eu-central-1",
+            ),
+            (
+                "strg",
+                Some("us-east-1"),
+                "https://s3.us-east-1.strg.net",
+                "us-east-1",
+            ),
+            (
+                "telnyx",
+                None,
+                "https://us-central-1.telnyxcloudstorage.com",
+                "us-central-1",
+            ),
+            (
+                "telnyx",
+                Some("eu-central-1"),
+                "https://eu-central-1.telnyxcloudstorage.com",
+                "eu-central-1",
+            ),
+            ("scaleway", None, "https://s3.fr-par.scw.cloud", "fr-par"),
+            (
+                "scaleway",
+                Some("nl-ams"),
+                "https://s3.nl-ams.scw.cloud",
+                "nl-ams",
+            ),
+            ("altare-u3", None, "https://u3.altare.global", "auto"),
+            ("dosya-s3", None, "https://api.dosya.dev/s3", "us-east-1"),
+        ] {
+            let config = fetch(preset, region);
+            assert_eq!(
+                config.extra.get("endpoint").map(String::as_str),
+                Some(endpoint),
+                "{preset} {region:?}"
+            );
+            let s3 = crate::providers::S3Config::from_provider_config(&config).unwrap();
+            assert_eq!(s3.region, signing, "{preset} {region:?}");
+            assert!(s3.path_style, "{preset} {region:?}");
         }
     }
 

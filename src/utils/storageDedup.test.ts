@@ -81,6 +81,37 @@ describe('storageDedup', () => {
         expect(getStorageDedupKey(profiles[0])).toBe(getStorageDedupKey(profiles[1]));
     });
 
+    it('Dosya WebDAV and SFTP of one email are one drive, Dosya S3 stays apart', () => {
+        // Both sign in with the account email (SFTP reads its letter case,
+        // the key does not); S3 signs in with an access key (Rust twin
+        // `dosya_webdav_and_sftp_of_one_email_are_one_drive_and_s3_stays_apart`).
+        const dav = make({
+            id: 'dw', protocol: 'webdav', providerId: 'dosya-webdav',
+            host: 'https://api.dosya.dev/webdav/', port: 443, username: 'alice@example.com',
+            used: 1_000, total: 5_000,
+        });
+        const sftp = make({
+            id: 'ds', protocol: 'sftp', providerId: 'dosya-sftp',
+            host: 'sftp.dosya.dev', port: 2222, username: 'Alice@Example.com',
+            used: 1_000, total: 5_000,
+        });
+        const s3 = make({
+            id: 'd3', protocol: 's3', providerId: 'dosya-s3',
+            host: 'https://api.dosya.dev/s3', port: 443, username: 'DOSYAKEY0123456789',
+        });
+        const other = make({
+            id: 'ds2', protocol: 'sftp', providerId: 'dosya-sftp',
+            host: 'sftp.dosya.dev', port: 2222, username: 'bob@example.com',
+        });
+        expect(getStorageDedupKey(dav)).toBe('family:dosya:alice@example.com');
+        expect(getStorageDedupKey(sftp)).toBe(getStorageDedupKey(dav));
+        expect(getStorageDedupKey(s3)).toMatch(/^s3:dosya-s3:/);
+        expect(getStorageDedupKey(other)).not.toBe(getStorageDedupKey(sftp));
+        const summary = aggregateByDedupKey([dav, sftp]);
+        expect(summary.uniqueCount).toBe(1);
+        expect(summary.totalUsed).toBe(1_000);
+    });
+
     it('Proton profiles of one account are one drive, in either mode', () => {
         const cli = make({ id: 'c', protocol: 'proton', username: 'Someone@Proton.me' });
         const native = make({ id: 'n', protocol: 'proton', username: 'someone@proton.me' });
@@ -1049,6 +1080,49 @@ describe('storageDedup', () => {
         ];
         expect(aggregateByDedupKey(profiles).uniqueCount).toBe(1);
         expect(getStorageDedupKey(profiles[0]).startsWith('s3:coritan:')).toBe(true);
+        expect(getStorageDedupKey(profiles[0])).toBe(getStorageDedupKey(profiles[1]));
+    });
+
+    it('case 4e3: STRG same access key in two regions counts one drive', () => {
+        // A STRG access key is account-wide; the region is only the host label.
+        const profiles = [
+            make({
+                id: 's1', protocol: 's3', providerId: 'strg',
+                host: 'https://s3.eu-central-1.strg.net', port: 443,
+                username: 'STRGEXAMPLEKEY',
+                used: 1_000_000_000, total: 10_000_000_000,
+            }),
+            make({
+                id: 's2', protocol: 's3', providerId: 'strg',
+                host: 'https://s3.us-east-1.strg.net', port: 443,
+                username: 'STRGEXAMPLEKEY',
+                used: 2_000_000_000, total: 10_000_000_000,
+            }),
+        ];
+        expect(aggregateByDedupKey(profiles).uniqueCount).toBe(1);
+        expect(getStorageDedupKey(profiles[0]).startsWith('s3:strg:')).toBe(true);
+        expect(getStorageDedupKey(profiles[0])).toBe(getStorageDedupKey(profiles[1]));
+    });
+
+    it('case 4e4: GMX WebDAV same email on two profiles counts one drive', () => {
+        // A GMX app password belongs to the mailbox, not to the profile: two
+        // profiles of the same account are one drive.
+        const profiles = [
+            make({
+                id: 'g1', protocol: 'webdav', providerId: 'gmx-webdav',
+                host: 'https://storage-file-eu.gmx.com', port: 443,
+                username: 'name@gmx.com',
+                used: 1_000_000_000, total: 2_000_000_000,
+            }),
+            make({
+                id: 'g2', protocol: 'webdav', providerId: 'gmx-webdav',
+                host: 'https://storage-file-eu.gmx.com', port: 443,
+                username: 'name@gmx.com',
+                used: 1_000_000_000, total: 2_000_000_000,
+            }),
+        ];
+        expect(aggregateByDedupKey(profiles).uniqueCount).toBe(1);
+        expect(getStorageDedupKey(profiles[0])).toBe('webdav:gmx-webdav:name@gmx.com');
         expect(getStorageDedupKey(profiles[0])).toBe(getStorageDedupKey(profiles[1]));
     });
 

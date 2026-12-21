@@ -55,6 +55,7 @@ const NATIVE_API_PROTOCOLS: ReadonlyArray<ProviderType> = [
     'jottacloud',
     'github',
     'gitlab',
+    'dosya',
 ];
 
 const WEBDAV_PRESET_IDS = new Set<string>([
@@ -73,6 +74,9 @@ const WEBDAV_PRESET_IDS = new Set<string>([
     'puter-webdav',
     'lifetimecloud',
     'murena',
+    'dosya-webdav',
+    'gmx-webdav',
+    'mailcom-webdav',
     // Hosted Nextcloud presets on one fixed server: the account is the user
     // name, so the port a profile writes never splits it (Rust `is_webdav_preset`).
     'felicloud',
@@ -105,6 +109,12 @@ const S3_PRESET_IDS = new Set<string>([
     'fastly',
     'neon-s3',
     'coritan',
+    'dosya-s3',
+    'strg',
+    'telnyx',
+    'edge-storage',
+    'altare-u3',
+    'scaleway',
 ]);
 
 /** Lowercase, trim, strip scheme, userinfo, www., path, query and fragment. */
@@ -192,6 +202,9 @@ const dedupFamily = (
     if (protocol === 'yandexdisk') return 'yandex';
     if (providerId === 'filelu-webdav' || providerId === 'filelu') return 'filelu';
     if (protocol === 'filelu') return 'filelu';
+    // Dosya WebDAV and SFTP sign in with the account email: one drive. Dosya
+    // S3 is keyed by its access key and stays out (Rust `dedup_family`).
+    if (providerId === 'dosya-webdav' || providerId === 'dosya-sftp') return 'dosya';
     return undefined;
 };
 
@@ -743,6 +756,18 @@ const webDavPortLabel = (ports: Array<number | undefined>): string | undefined =
  * the per-category formula. The fallback is `id:<profileId>` so distinct
  * profiles never collapse by mistake.
  */
+/** The workspace a native Dosya profile reads: `workspace_id` or `workspace`
+ *  (CLI options, launch URLs), or `bucket` (the connection form and the
+ *  rclone import). Mirrors the Rust `dosya_workspace`. */
+const dosyaWorkspace = (options: ServerProfile['options']): string | undefined => {
+    const saved = (options ?? {}) as Record<string, unknown>;
+    for (const key of ['workspace_id', 'workspace', 'bucket']) {
+        const value = saved[key];
+        if (typeof value === 'string' && value.trim()) return value.trim().toLowerCase();
+    }
+    return undefined;
+};
+
 export const getStorageDedupKey = (server: ServerProfile): string => {
     const proto = (server.protocol || 'ftp') as ProviderType;
     // A stored alias (`fastly-object-storage`) keys like its preset, or one
@@ -834,6 +859,13 @@ export const getStorageDedupKey = (server: ServerProfile): string => {
 
     if (proto === 'aerocloud') {
         return `aerocloud:${server.id}`;
+    }
+
+    // Native Dosya: keyed by the workspace (the key is in the vault, and the
+    // profile holds no user). Mirrors the Rust `dedup_key`.
+    if (proto === 'dosya') {
+        const workspace = dosyaWorkspace(server.options);
+        return workspace ? `api:dosya:${workspace}` : `id:${server.id}`;
     }
 
     if (NATIVE_API_PROTOCOLS.includes(proto)) {

@@ -283,6 +283,11 @@ pub fn is_webdav_preset(provider_id: Option<&str>) -> bool {
                 // the user name, so the port a profile writes never splits it.
                 | "felicloud"
                 | "tabdigital"
+                // Plain WebDAV presets on one fixed server (Dosya, GMX,
+                // Mail.com): same account-per-user-name shape.
+                | "dosya-webdav"
+                | "gmx-webdav"
+                | "mailcom-webdav"
         )
     )
 }
@@ -311,6 +316,12 @@ pub fn is_s3_preset(provider_id: Option<&str>) -> bool {
                 | "fastly"
                 | "neon-s3"
                 | "coritan"
+                | "dosya-s3"
+                | "strg"
+                | "telnyx"
+                | "edge-storage"
+                | "altare-u3"
+                | "scaleway"
         )
     )
 }
@@ -334,6 +345,10 @@ fn dedup_family(provider_id: Option<&str>, protocol: &str) -> Option<&'static st
         (_, "yandexdisk") => Some("yandex"),
         (Some("filelu-webdav") | Some("filelu"), _) => Some("filelu"),
         (_, "filelu") => Some("filelu"),
+        // Dosya WebDAV and SFTP sign in with the account email and a dos_
+        // API key: one account, one drive. Dosya S3 is keyed by its access
+        // key and stays out, as FileLu S3 does below.
+        (Some("dosya-webdav") | Some("dosya-sftp"), _) => Some("dosya"),
         // FileLu S3 deliberately omitted: its access-key-based dedup cannot
         // reconcile with username-based WebDAV/REST without leaking the key.
         _ => None,
@@ -364,14 +379,27 @@ const NATIVE_API_PROTOCOLS: &[&str] = &[
     "jottacloud",
     "github",
     "gitlab",
+    "dosya",
 ];
+
+/// The workspace a native Dosya profile reads: `workspace_id` or `workspace`
+/// (CLI options, launch URLs), or `bucket` (the connection form and the rclone
+/// import). Workspace ids are global (`ws_...`).
+fn dosya_workspace(options: Option<&serde_json::Value>) -> Option<String> {
+    let options = options?.as_object()?;
+    ["workspace_id", "workspace", "bucket"]
+        .iter()
+        .filter_map(|key| options.get(*key)?.as_str())
+        .map(|w| w.trim().to_ascii_lowercase())
+        .find(|w| !w.is_empty())
+}
 
 /// True when `proto` is a provider's native REST API protocol (Koofr, kDrive,
 /// MEGA, Filen, …) rather than a generic transport (webdav / s3 / ftp / sftp) or
 /// an OAuth provider. Single source of truth for the "is this the REST API
 /// mode?" question, mirroring the frontend's `isNativeApiProtocol`. The CLI
 /// connection banner uses it to print a consistent `REST API` transport token
-/// instead of the raw provider name — e.g. Koofr-over-API reads
+/// instead of the raw provider name, e.g. Koofr-over-API reads
 /// `(REST API -> …)` to match Koofr-over-WebDAV's `(WEBDAV -> …)` (Ehud #277).
 pub fn is_native_api_protocol(proto: &str) -> bool {
     NATIVE_API_PROTOCOLS.contains(&proto)
@@ -393,7 +421,7 @@ pub fn is_native_api_protocol(proto: &str) -> bool {
 /// identity for cross-user Copy/Move is `relocate_identity_surface` plus the
 /// credential fingerprint in `user_partitions` (EF-19 Baton-1 / F4). The
 /// cross-user soft-warning path also filters empty-key S3 *before* tagging
-/// (F5, EF-19(a)) — see `cross_user_dedup_matches`.
+/// (F5, EF-19(a)), see `cross_user_dedup_matches`.
 /// Provider ids older profiles of a hosted Nextcloud preset carry, with the
 /// preset they name. Mirrors the TS `LEGACY_HOSTED_NEXTCLOUD_IDS`.
 const LEGACY_HOSTED_NEXTCLOUD_IDS: &[(&str, &str)] = &[
@@ -892,6 +920,20 @@ pub fn dedup_key(profile: &ProfileView<'_>) -> String {
         return format!("aerocloud:{}", profile.id);
     }
 
+    // Native Dosya signs in with a dos_ API key alone: the profile holds no
+    // user, and the key is in the vault, out of a profile's reach. The
+    // workspace is what the quota belongs to, so two profiles on one
+    // workspace (two keys of it) are one drive; with none saved the key
+    // picks the only workspace it reaches, which a profile cannot tell, so
+    // it stays its own. Not the email family of WebDAV and SFTP: a native
+    // profile has no email to join it on.
+    if proto == "dosya" {
+        return match dosya_workspace(profile.options) {
+            Some(workspace) => format!("api:dosya:{workspace}"),
+            None => format!("id:{}", profile.id),
+        };
+    }
+
     if NATIVE_API_PROTOCOLS.contains(&proto) {
         let pid = profile.provider_id.unwrap_or(proto);
         return format!("api:{}:{}", pid, user_or_id());
@@ -1099,6 +1141,9 @@ mod tests {
             "puter-webdav",
             "lifetimecloud",
             "murena",
+            "dosya-webdav",
+            "gmx-webdav",
+            "mailcom-webdav",
         ] {
             assert!(
                 is_webdav_preset(Some(preset)),
@@ -1131,6 +1176,12 @@ mod tests {
             "fastly",
             "neon-s3",
             "coritan",
+            "dosya-s3",
+            "strg",
+            "telnyx",
+            "edge-storage",
+            "altare-u3",
+            "scaleway",
         ] {
             assert!(is_s3_preset(Some(preset)), "{preset} must be an S3 preset");
         }
@@ -1230,6 +1281,64 @@ mod tests {
             !is_native_api_protocol("proton"),
             "the CLI banner keeps its token"
         );
+    }
+
+    #[test]
+    fn dosya_webdav_and_sftp_of_one_email_are_one_drive_and_s3_stays_apart() {
+        // WebDAV and SFTP both sign in with the account email (SFTP reads its
+        // letter case, the key does not), so they are one drive. The S3
+        // preset signs in with an access key that cannot be tied to the
+        // email, so it keeps its own key.
+        let profiles = [
+            p(
+                "dw",
+                "webdav",
+                Some("dosya-webdav"),
+                "https://api.dosya.dev/webdav/",
+                443,
+                "alice@example.com",
+                Some(1_000),
+                Some(5_000),
+            ),
+            p(
+                "ds",
+                "sftp",
+                Some("dosya-sftp"),
+                "sftp.dosya.dev",
+                2222,
+                "Alice@Example.com",
+                Some(1_000),
+                Some(5_000),
+            ),
+            p(
+                "d3",
+                "s3",
+                Some("dosya-s3"),
+                "https://api.dosya.dev/s3",
+                443,
+                "DOSYAKEY0123456789",
+                None,
+                None,
+            ),
+        ];
+        assert_eq!(dedup_key(&profiles[0]), "family:dosya:alice@example.com");
+        assert_eq!(dedup_key(&profiles[0]), dedup_key(&profiles[1]));
+        assert!(dedup_key(&profiles[2]).starts_with("s3:dosya-s3:"));
+        let summary = aggregate(&profiles[..2]);
+        assert_eq!(summary.unique_count, 1);
+        assert_eq!(summary.total_used, 1_000);
+        // Another account on the same gateway is another drive.
+        let other = p(
+            "ds2",
+            "sftp",
+            Some("dosya-sftp"),
+            "sftp.dosya.dev",
+            2222,
+            "bob@example.com",
+            None,
+            None,
+        );
+        assert_ne!(dedup_key(&other), dedup_key(&profiles[1]));
     }
 
     #[test]

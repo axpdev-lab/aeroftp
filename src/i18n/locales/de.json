@@ -343,7 +343,12 @@
                 "megacmdSetupFirst": "Zuerst MEGAcmd einrichten",
                 "megacmdFetchUrlTitle": "{cmd} ausführen und die URL automatisch eintragen",
                 "fetchUrl": "URL abrufen",
-                "megacmdWebdavHint": "Benutzername und Passwort werden absichtlich weggelassen. AeroFTP führt beim Verbinden selbst „{cmd}“ aus, um die Brücke zu starten und diese Adresse zu lesen: Das Feld darf leer bleiben. „URL abrufen“ ist eine optionale manuelle Aktualisierung; ändern Sie hier den Port, falls MEGAcmd einen eigenen verwendet."
+                "megacmdWebdavHint": "Benutzername und Passwort werden absichtlich weggelassen. AeroFTP führt beim Verbinden selbst „{cmd}“ aus, um die Brücke zu starten und diese Adresse zu lesen: Das Feld darf leer bleiben. „URL abrufen“ ist eine optionale manuelle Aktualisierung; ändern Sie hier den Port, falls MEGAcmd einen eigenen verwendet.",
+                "dosyaApiKey": "API-Schlüssel",
+                "dosyaApiKeyHint": "Profil > API-Schlüssel auf dosya.dev. Ein an einen Ordner gebundener Schlüssel funktioniert nur über WebDAV oder S3.",
+                "dosyaWorkspace": "Workspace-ID (optional)",
+                "dosyaWorkspacePlaceholder": "ws_...",
+                "dosyaWorkspaceHint": "Nur erforderlich, wenn der Schlüssel mehr als einen Workspace erreicht. Leer lassen, um den einzigen zu verwenden."
             },
             "manualStorageUnitLabel": "{label}-Einheit",
             "protonSwitch": {
@@ -549,7 +554,8 @@
             "makeAllPrivate": "Alle auf privat setzen",
             "dropboxRestoreLimit": "AeroFTP kann wiederherstellbare Dateiversionen wiederherstellen. Stellen Sie Ordner unter „Gelöschte Dateien“ auf dropbox.com wieder her. Ein Fragezeichen bedeutet, dass Dropbox den Elementtyp nicht erkannt hat.",
             "openWithDefaultApp": "Mit Standard-App öffnen",
-            "extractHereUncheckedConfirm": "Die Namen in {name} können vor dem Entpacken nicht gelesen werden, daher kann AeroFTP nicht prüfen, was „Hier entpacken“ in diesem Ordner überschreiben würde. „In Ordner entpacken“ überschreibt nie etwas."
+            "extractHereUncheckedConfirm": "Die Namen in {name} können vor dem Entpacken nicht gelesen werden, daher kann AeroFTP nicht prüfen, was „Hier entpacken“ in diesem Ordner überschreiben würde. „In Ordner entpacken“ überschreibt nie etwas.",
+            "dosyaTrashTitle": "Dosya Papierkorb"
         },
         "transfer": {
             "transferring": "Übertragung...",
@@ -2288,7 +2294,20 @@
             "discoverMegacmdWebdav": "Lokale WebDAV-Brücke zu MEGA über die offizielle MEGAcmd CLI. Anonym, läuft auf 127.0.0.1.",
             "discoverOpenDriveWebdav": "OpenDrive Cloud-Speicher über WebDAV",
             "discoverS3Drive": "S3-kompatible Cloud auf Basis von Storj (12 GB kostenlos). Das Speicherkontingent wird von der Standard-S3-API nicht bereitgestellt.",
-            "discoverYandexDiskWebdav": "Yandex Disk Cloud-Speicher über WebDAV (5 GB kostenlos)"
+            "discoverYandexDiskWebdav": "Yandex Disk Cloud-Speicher über WebDAV (5 GB kostenlos)",
+            "discoverDosya": "Dosya: S3-kompatibler Speicher an einem globalen Endpunkt, der Workspace ist der Bucket (5 GB kostenlos, keine Karte erforderlich)",
+            "discoverStrg": "STRG: S3-kompatibler Speicher in Amsterdam und Virginia (10 GB kostenlos, Karte erforderlich)",
+            "discoverTelnyx": "Telnyx Cloud Storage: S3-kompatibler Speicher in 6 Regionen (10 GB kostenlos in den US-Regionen)",
+            "discoverEdgeStorage": "Edge Storage: S3-kompatibler Speicher an einem Endpunkt (5 GB kostenlos)",
+            "discoverAltareU3": "Altare U3: S3-kompatibler Speicher in US, EU und Asien, kostenloser ausgehender Datenverkehr (10 GB kostenlos, keine Karte erforderlich)",
+            "discoverScaleway": "Scaleway Object Storage: S3-kompatibler Speicher in Paris, Amsterdam, Warschau und Mailand (90-tägige Testphase)",
+            "discoverDosyaWebdav": "Dosya über WebDAV mit einem API-Schlüssel (5 GB kostenlos, keine Karte erforderlich)",
+            "discoverGmxWebdav": "GMX-Cloudspeicher über WebDAV mit einem App-Passwort (2 GB kostenlos)",
+            "discoverMailcomWebdav": "mail.com-Cloudspeicher über WebDAV mit einem App-Passwort (2 GB kostenlos)",
+            "discoverDosyaSftp": "Dosya über SFTP mit einem API-Schlüssel (5 GB kostenlos, keine Karte erforderlich)",
+            "dosyaDesc": "Cloud-Speicher mit Papierkorb, Versionen und Freigabelinks (5 GB kostenlos, keine Karte erforderlich)",
+            "dosyaTooltip": "Native Dosya-API: Verbindung mit einem dos_-API-Schlüssel aus Profil > API-Schlüssel",
+            "discoverDosyaApi": "Dosya über die native API mit einem API-Schlüssel: Papierkorb, Versionen und Freigabelinks (5 GB kostenlos, keine Karte erforderlich)"
         },
         "shortcuts": {
             "title": "Tastenkombinationen",
@@ -4979,7 +4998,8 @@
                 "sharedAlbum": "Link zum geteilten Album",
                 "megaPresignedS4": "Freigabelink / vorsignierte URL (max. 7 Tage für S4)",
                 "autoPasswordExpiry": "Passwort (automatisch erzeugt) + Ablauf",
-                "presigned": "Vorsignierte URL (max. 7 Tage)"
+                "presigned": "Vorsignierte URL (max. 7 Tage)",
+                "passwordExpiry": "Passwort + Ablauf"
             }
         },
         "healthCheck": {
@@ -6609,6 +6629,12 @@
                     "apiDescription": "Native MEGA-API mit E-Mail + Passwort (+ optional TOTP). Voller Funktionsumfang: clientseitige Verschlüsselung, Speicherkontingent, Freigabelinks, Vorschaubilder.",
                     "webdavDescription": "Lokale WebDAV-Brücke der offiziellen MEGAcmd-CLI, anonym auf 127.0.0.1. AeroFTP führt beim Verbinden \"mega-webdav /\" für Sie aus, ein manueller Schritt entfällt also.",
                     "s4Description": "MEGA-S4-Objektspeicher, S3-kompatibel (Regionen EU/CA). Zugriffsschlüssel + geheimer Schlüssel + Bucket. Erfordert einen Pro-Tarif."
+                },
+                "dosya": {
+                    "apiDescription": "Native API mit Ihrem dos_-API-Schlüssel: Papierkorb, Versionen, Freigabelinks und serverseitiges Kopieren",
+                    "s3Description": "S3-Gateway mit einem Zugriffsschlüsselpaar, für S3-Tools und Buckets",
+                    "webdavDescription": "WebDAV mit der E-Mail-Adresse Ihres Kontos und einem API-Schlüssel als Passwort",
+                    "sftpDescription": "SFTP mit der E-Mail-Adresse Ihres Kontos und einem API-Schlüssel als Passwort"
                 }
             }
         },

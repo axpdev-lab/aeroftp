@@ -1861,7 +1861,12 @@
                 "megacmdSetupFirst": "Setup MEGAcmd first",
                 "megacmdFetchUrlTitle": "Run {cmd} and fill the URL automatically",
                 "fetchUrl": "Fetch URL",
-                "megacmdWebdavHint": "Username and Password are intentionally omitted. AeroFTP runs \"{cmd}\" itself on connect to start the bridge and read this address: leaving it blank is fine. Fetch URL is an optional manual refresh; change the port here if MEGAcmd uses a custom one."
+                "megacmdWebdavHint": "Username and Password are intentionally omitted. AeroFTP runs \"{cmd}\" itself on connect to start the bridge and read this address: leaving it blank is fine. Fetch URL is an optional manual refresh; change the port here if MEGAcmd uses a custom one.",
+                "dosyaApiKey": "API Key",
+                "dosyaApiKeyHint": "Profile > API keys on dosya.dev. A key anchored at a folder works only over WebDAV or S3.",
+                "dosyaWorkspace": "Workspace ID (optional)",
+                "dosyaWorkspacePlaceholder": "ws_...",
+                "dosyaWorkspaceHint": "Needed only when the key reaches more than one workspace. Leave it empty to use the only one."
             },
             "manualStorageUnitLabel": "{label} unit",
             "protonSwitch": {
@@ -2039,7 +2044,8 @@
             "setAsPrivate": "Set as Private",
             "setAsPublic": "Set as Public",
             "makeAllPrivate": "Make all private",
-            "openWithDefaultApp": "Open with default app"
+            "openWithDefaultApp": "Open with default app",
+            "dosyaTrashTitle": "Dosya Trash"
         },
         "aerocrypt": {
             "title": "Rclone Crypt overlay",
@@ -3408,6 +3414,12 @@
             "discoverTigris": "Tigris: globally distributed S3-compatible storage, no egress fees (5 GB free)",
             "discoverFastly": "Fastly Object Storage: S3-compatible storage in 12 regions (5 GB free, card required)",
             "discoverCoritan": "Coritan Object Storage: S3-compatible storage in 6 regions (10 GB free, no card)",
+            "discoverDosya": "Dosya: S3-compatible storage on one global endpoint, the workspace is the bucket (5 GB free, no card)",
+            "discoverStrg": "STRG: S3-compatible storage in Amsterdam and Virginia (10 GB free, card required)",
+            "discoverTelnyx": "Telnyx Cloud Storage: S3-compatible storage in 6 regions (10 GB free in the US regions)",
+            "discoverEdgeStorage": "Edge Storage: S3-compatible storage on one endpoint (5 GB free)",
+            "discoverAltareU3": "Altare U3: S3-compatible storage in the US, EU and Asia, free egress (10 GB free, no card)",
+            "discoverScaleway": "Scaleway Object Storage: S3-compatible storage in Paris, Amsterdam, Warsaw and Milan (90-day trial)",
             "discoverWasabi": "Hot cloud storage, no egress fees",
             "discoverStorj": "Decentralized S3-compatible cloud storage",
             "discoverAlibabaOSS": "S3-compatible object storage (China & global)",
@@ -3467,6 +3479,10 @@
             "discoverFilenDesktopWebdav": "Local WebDAV bridge to a logged-in Filen Desktop instance. Default port 1900, runs on 127.0.0.1 via local.webdav.filen.io.",
             "discoverIbmCos": "S3-compatible object storage (IBM Cloud free tier)",
             "discoverMailruCloud": "Russian cloud storage with WebDAV (8 GB free)",
+            "discoverDosyaWebdav": "Dosya over WebDAV with an API key (5 GB free, no card)",
+            "discoverDosyaSftp": "Dosya over SFTP with an API key (5 GB free, no card)",
+            "discoverGmxWebdav": "GMX cloud storage over WebDAV with an app password (2 GB free)",
+            "discoverMailcomWebdav": "mail.com cloud storage over WebDAV with an app password (2 GB free)",
             "discoverMegacmdWebdav": "Local WebDAV bridge to MEGA via the official MEGAcmd CLI. Anonymous, runs on 127.0.0.1.",
             "discoverOpenDriveWebdav": "OpenDrive cloud storage via WebDAV",
             "discoverS3Drive": "S3-compatible cloud built on Storj (12 GB free). Storage quota is not exposed by the standard S3 API.",
@@ -3521,7 +3537,10 @@
             "cloudinaryDesc": "Media CDN (25 credits/month free)",
             "backblazeDesc": "Backblaze B2 native API v4",
             "discoverNeon": "Neon Object Storage: S3-compatible storage per project branch (5 GB free per project)",
-            "discoverPuter": "Puter cloud storage via WebDAV (200 MB free, no card)"
+            "discoverPuter": "Puter cloud storage via WebDAV (200 MB free, no card)",
+            "dosyaDesc": "Cloud storage with trash, versions and share links (5 GB free, no card)",
+            "dosyaTooltip": "Dosya native API: connect with a dos_ API key from Profile > API keys",
+            "discoverDosyaApi": "Dosya over its native API with an API key: trash, versions and share links (5 GB free, no card)"
         },
         "quickLook": {
             "noPreview": "No preview available",
@@ -5940,7 +5959,8 @@
                 "sharedAlbum": "Shared album link",
                 "megaPresignedS4": "Share link / Pre-signed URL (max 7 days for S4)",
                 "autoPasswordExpiry": "Password (auto-gen) + expiry",
-                "presigned": "Pre-signed URL (max 7 days)"
+                "presigned": "Pre-signed URL (max 7 days)",
+                "passwordExpiry": "Password + expiry"
             }
         },
         "filenNotes": {
@@ -6637,6 +6657,12 @@
                     "apiDescription": "Native MEGA API with email + password (+ optional TOTP). Full feature set: client-side encryption, storage quota, share links, thumbnails.",
                     "webdavDescription": "Local WebDAV bridge served by the official MEGAcmd CLI, anonymous on 127.0.0.1. AeroFTP runs \"mega-webdav /\" for you on connect, so there is no manual step.",
                     "s4Description": "MEGA S4 object storage, S3-compatible (EU/CA regions). Access key + secret key + bucket. Requires a Pro plan."
+                },
+                "dosya": {
+                    "apiDescription": "Native API with your dos_ API key: trash, versions, share links and server-side copy",
+                    "s3Description": "S3 gateway with an access key pair, for S3 tools and buckets",
+                    "webdavDescription": "WebDAV with your account email and an API key as the password",
+                    "sftpDescription": "SFTP with your account email and an API key as the password"
                 }
             }
         },

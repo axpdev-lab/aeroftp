@@ -231,6 +231,8 @@ impl TransferCapabilities {
             | ProviderType::DrimeCloud
             | ProviderType::FileLu
             | ProviderType::OpenDrive
+            // Dosya: 600 requests a minute per key, 429 with Retry-After.
+            | ProviderType::Dosya
             // Filen gateway/ingest: KE-E3 maps 429/503 + Retry-After into typed
             // congestion (DAG-P1-05D).
             | ProviderType::Filen => {

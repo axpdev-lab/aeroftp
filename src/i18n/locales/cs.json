@@ -343,7 +343,12 @@
                 "megacmdSetupFirst": "Nejprve nastavte MEGAcmd",
                 "megacmdFetchUrlTitle": "Spustit {cmd} a vyplnit URL automaticky",
                 "fetchUrl": "Načíst URL",
-                "megacmdWebdavHint": "Uživatelské jméno a heslo jsou záměrně vynechány. AeroFTP při připojení sám spustí „{cmd}“, aby nastartoval most a načetl tuto adresu: pole může zůstat prázdné. „Načíst URL“ je volitelné ruční obnovení; pokud MEGAcmd používá vlastní port, změňte ho zde."
+                "megacmdWebdavHint": "Uživatelské jméno a heslo jsou záměrně vynechány. AeroFTP při připojení sám spustí „{cmd}“, aby nastartoval most a načetl tuto adresu: pole může zůstat prázdné. „Načíst URL“ je volitelné ruční obnovení; pokud MEGAcmd používá vlastní port, změňte ho zde.",
+                "dosyaApiKey": "API klíč",
+                "dosyaApiKeyHint": "Profil > API klíče na dosya.dev. Klíč ukotvený ke složce funguje pouze přes WebDAV nebo S3.",
+                "dosyaWorkspace": "ID pracovního prostoru (volitelné)",
+                "dosyaWorkspacePlaceholder": "ws_...",
+                "dosyaWorkspaceHint": "Potřebné pouze tehdy, když má klíč přístup k více než jednomu pracovnímu prostoru. Ponechte prázdné pro použití jediného."
             },
             "manualStorageUnitLabel": "Jednotka {label}",
             "protonSwitch": {
@@ -549,7 +554,8 @@
             "makeAllPrivate": "Nastavit vše jako soukromé",
             "dropboxRestoreLimit": "AeroFTP může obnovit obnovitelné verze souborů. Složky obnovte v části Smazané soubory na dropbox.com. Otazník znamená, že Dropbox nerozpoznal typ položky.",
             "openWithDefaultApp": "Otevřít ve výchozí aplikaci",
-            "extractHereUncheckedConfirm": "Názvy souborů uvnitř {name} nelze před rozbalením přečíst, takže AeroFTP nemůže zkontrolovat, co by „Rozbalit zde“ v této složce přepsalo. „Rozbalit do složky“ nikdy nic nepřepisuje."
+            "extractHereUncheckedConfirm": "Názvy souborů uvnitř {name} nelze před rozbalením přečíst, takže AeroFTP nemůže zkontrolovat, co by „Rozbalit zde“ v této složce přepsalo. „Rozbalit do složky“ nikdy nic nepřepisuje.",
+            "dosyaTrashTitle": "Koš Dosya"
         },
         "transfer": {
             "transferring": "Přenášení...",
@@ -2288,7 +2294,20 @@
             "discoverMegacmdWebdav": "Místní WebDAV most k MEGA přes oficiální MEGAcmd CLI. Anonymní, běží na 127.0.0.1.",
             "discoverOpenDriveWebdav": "Cloudové úložiště OpenDrive přes WebDAV",
             "discoverS3Drive": "Cloud kompatibilní s S3 postavený na Storj (12 GB zdarma). Kvóta úložiště není přes standardní S3 API dostupná.",
-            "discoverYandexDiskWebdav": "Cloudové úložiště Yandex Disk přes WebDAV (5 GB zdarma)"
+            "discoverYandexDiskWebdav": "Cloudové úložiště Yandex Disk přes WebDAV (5 GB zdarma)",
+            "discoverDosya": "Dosya: úložiště kompatibilní s S3 na jednom globálním endpointu, pracovní prostor je bucket (5 GB zdarma, bez karty)",
+            "discoverStrg": "STRG: úložiště kompatibilní s S3 v Amsterdamu a Virginii (10 GB zdarma, vyžaduje kartu)",
+            "discoverTelnyx": "Telnyx Cloud Storage: úložiště kompatibilní s S3 v 6 regionech (10 GB zdarma v regionech US)",
+            "discoverEdgeStorage": "Edge Storage: úložiště kompatibilní s S3 na jednom endpointu (5 GB zdarma)",
+            "discoverAltareU3": "Altare U3: úložiště kompatibilní s S3 v US, EU a Asii, odchozí data zdarma (10 GB zdarma, bez karty)",
+            "discoverScaleway": "Scaleway Object Storage: úložiště kompatibilní s S3 v Paříži, Amsterdamu, Varšavě a Miláně (90denní zkušební období)",
+            "discoverDosyaWebdav": "Dosya přes WebDAV s API klíčem (5 GB zdarma, bez karty)",
+            "discoverGmxWebdav": "Cloudové úložiště GMX přes WebDAV s heslem aplikace (2 GB zdarma)",
+            "discoverMailcomWebdav": "Cloudové úložiště mail.com přes WebDAV s heslem aplikace (2 GB zdarma)",
+            "discoverDosyaSftp": "Dosya přes SFTP s API klíčem (5 GB zdarma, bez karty)",
+            "dosyaDesc": "Cloudové úložiště s košem, verzemi a odkazy ke sdílení (5 GB zdarma, bez karty)",
+            "dosyaTooltip": "Nativní API Dosya: připojte se pomocí API klíče dos_ z Profil > API klíče",
+            "discoverDosyaApi": "Dosya přes nativní API s API klíčem: koš, verze a odkazy ke sdílení (5 GB zdarma, bez karty)"
         },
         "shortcuts": {
             "title": "Klávesové zkratky",
@@ -4979,7 +4998,8 @@
                 "sharedAlbum": "Odkaz na sdílené album",
                 "megaPresignedS4": "Odkaz ke sdílení / předem podepsaná URL (max. 7 dní pro S4)",
                 "autoPasswordExpiry": "Heslo (automaticky generované) + platnost",
-                "presigned": "Předem podepsaná URL (max. 7 dní)"
+                "presigned": "Předem podepsaná URL (max. 7 dní)",
+                "passwordExpiry": "Heslo + platnost"
             }
         },
         "healthCheck": {
@@ -6609,6 +6629,12 @@
                     "apiDescription": "Nativní API MEGA s e-mailem + heslem (+ volitelně TOTP). Kompletní funkce: šifrování na straně klienta, kvóta úložiště, odkazy ke sdílení, miniatury.",
                     "webdavDescription": "Místní most WebDAV poskytovaný oficiálním CLI MEGAcmd, anonymní na 127.0.0.1. AeroFTP při připojení spustí \"mega-webdav /\" za vás, takže není potřeba žádný ruční krok.",
                     "s4Description": "Objektové úložiště MEGA S4, kompatibilní s S3 (regiony EU/CA). Přístupový klíč + tajný klíč + bucket. Vyžaduje tarif Pro."
+                },
+                "dosya": {
+                    "apiDescription": "Nativní API s vaším API klíčem dos_: koš, verze, odkazy ke sdílení a kopírování na straně serveru",
+                    "s3Description": "S3 brána s párem přístupových klíčů, pro nástroje S3 a buckety",
+                    "webdavDescription": "WebDAV s e-mailem vašeho účtu a API klíčem jako heslem",
+                    "sftpDescription": "SFTP s e-mailem vašeho účtu a API klíčem jako heslem"
                 }
             }
         },

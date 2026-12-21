@@ -60,6 +60,7 @@ export type ProviderType =
   | "uploadcare"
   | "backblaze"
   | "cloudinary"
+  | "dosya"
   | "peer"
   /**
    * Portable device over MTP/WPD. Session from PLACES discovery, or a saved
@@ -144,7 +145,7 @@ export const getE2EBits = (type: ProviderType): 128 | 256 | null => {
 export const NATIVE_PROVIDER_PROTOCOLS: ReadonlySet<string> = new Set([
   "mega", "proton", "box", "pcloud", "azure", "filen", "internxt", "kdrive", "drime",
   "filelu", "koofr", "opendrive", "yandexdisk", "googledrive", "dropbox", "onedrive",
-  "fourshared", "zohoworkdrive", "github", "gitlab", "immich", "twake",
+  "fourshared", "zohoworkdrive", "github", "gitlab", "immich", "twake", "dosya",
 ]);
 
 // Check if a provider uses non-FTP backend (provider_* Tauri commands)
@@ -182,6 +183,7 @@ export const isNonFtpProvider = (type: ProviderType): boolean => {
     "uploadcare",
     "backblaze",
     "cloudinary",
+    "dosya",
     // AeroShare peer drives browse a local replica through the provider_*
     // command surface (protocol "peer"), so they dispatch like any non-FTP
     // provider. The replica is read-only in Phase 1.
@@ -254,7 +256,7 @@ const NATIVE_API_PROTOCOLS: ReadonlySet<string> = new Set([
   "mega", "proton", "box", "pcloud", "azure", "filen", "internxt", "kdrive", "drime",
   "filelu", "koofr", "opendrive", "yandexdisk", "googledrive", "dropbox",
   "onedrive", "fourshared", "zohoworkdrive", "github", "gitlab", "immich",
-  "jottacloud", "swift", "twake",
+  "jottacloud", "swift", "twake", "dosya",
 ]);
 
 export const isNativeApiProtocol = (protocol?: string | null): boolean => {
@@ -339,6 +341,7 @@ export const supportsStorageQuota = (type: ProviderType): boolean => {
     "cloudinary",
     "backblaze",
     "twake",
+    "dosya",
   ].includes(type);
 };
 
@@ -379,9 +382,36 @@ export const s3PresetOffersObjectTags = (providerId?: string | null): boolean =>
   return !preset || !S3_PRESETS_WITHOUT_OBJECT_TAGS.has(preset);
 };
 
+/**
+ * Telnyx's access key id is the account API key, and a SigV4 presigned URL
+ * carries it in `X-Amz-Credential`, so the backend refuses its share links.
+ * The menu hides the entry for the preset and for any profile whose endpoint
+ * is a Telnyx host (a Custom S3 profile carries no preset id): the same
+ * domain-boundary match as `s3_vendor_limits.rs`.
+ */
+const isTelnyxEndpoint = (server?: string | null): boolean => {
+  const raw = (server ?? '').trim().toLowerCase();
+  if (!raw) return false;
+  const host = raw.replace(/^[a-z][a-z0-9+.-]*:\/\//, '').split(/[/:?#]/)[0].replace(/\.$/, '');
+  return host === 'telnyxcloudstorage.com' || host.endsWith('.telnyxcloudstorage.com');
+};
+
+export const s3OffersShareLinks = (providerId?: string | null, server?: string | null): boolean =>
+  canonicalPresetId(providerId) !== 'telnyx' && !isTelnyxEndpoint(server);
+
 /** Fastly has no object versions, so it has no version-based trash view. */
 export const s3PresetOffersTrash = (providerId?: string | null): boolean =>
   canonicalPresetId(providerId) !== "fastly";
+
+// Providers whose Delete moves the item to the provider's trash (the
+// backend's `delete` is a soft delete; purging stays in the trash manager),
+// so the file menu names it "Move to Trash".
+const DELETE_MOVES_TO_TRASH = new Set<string>([
+  "zohoworkdrive", "opendrive", "jottacloud", "googledrive", "mega", "dosya",
+]);
+
+export const deleteMovesToTrash = (type?: ProviderType | null): boolean =>
+  !!type && DELETE_MOVES_TO_TRASH.has(type);
 
 // Whether a native share link can be made for a folder row. An object store
 // signs a link for one object: its folders are key prefixes, so a link made
@@ -415,6 +445,7 @@ export const supportsNativeShareLink = (type: ProviderType): boolean => {
     "uploadcare",
     "cloudinary",
     "backblaze",
+    "dosya",
   ].includes(type);
 };
 

@@ -495,7 +495,12 @@
                 "megacmdSetupFirst": "Configura prima MEGAcmd",
                 "megacmdFetchUrlTitle": "Esegui {cmd} e compila l'URL automaticamente",
                 "fetchUrl": "Recupera URL",
-                "megacmdWebdavHint": "Nome utente e password sono omessi di proposito. AeroFTP esegue da solo \"{cmd}\" alla connessione per avviare il bridge e leggere questo indirizzo: puoi lasciarlo vuoto. Recupera URL è un aggiornamento manuale facoltativo; cambia qui la porta se MEGAcmd ne usa una personalizzata."
+                "megacmdWebdavHint": "Nome utente e password sono omessi di proposito. AeroFTP esegue da solo \"{cmd}\" alla connessione per avviare il bridge e leggere questo indirizzo: puoi lasciarlo vuoto. Recupera URL è un aggiornamento manuale facoltativo; cambia qui la porta se MEGAcmd ne usa una personalizzata.",
+                "dosyaApiKey": "Chiave API",
+                "dosyaApiKeyHint": "Profilo > Chiavi API su dosya.dev. Una chiave legata a una cartella funziona solo via WebDAV o S3.",
+                "dosyaWorkspace": "ID workspace (facoltativo)",
+                "dosyaWorkspacePlaceholder": "ws_...",
+                "dosyaWorkspaceHint": "Serve solo se la chiave raggiunge più di un workspace. Lascialo vuoto per usare l'unico."
             },
             "manualStorageUnitLabel": "Unità {label}",
             "protonSwitch": {
@@ -850,7 +855,20 @@
             "discoverMegacmdWebdav": "Bridge WebDAV locale verso MEGA tramite la CLI ufficiale MEGAcmd. Anonimo, in esecuzione su 127.0.0.1.",
             "discoverOpenDriveWebdav": "Archiviazione cloud OpenDrive tramite WebDAV",
             "discoverS3Drive": "Cloud compatibile S3 basato su Storj (12 GB gratuiti). La quota di archiviazione non è esposta dall'API S3 standard.",
-            "discoverYandexDiskWebdav": "Archiviazione cloud Yandex Disk tramite WebDAV (5 GB gratuiti)"
+            "discoverYandexDiskWebdav": "Archiviazione cloud Yandex Disk tramite WebDAV (5 GB gratuiti)",
+            "discoverDosya": "Dosya: storage compatibile S3 su un unico endpoint globale, il workspace è il bucket (5 GB gratis, senza carta)",
+            "discoverStrg": "STRG: storage compatibile S3 ad Amsterdam e in Virginia (10 GB gratis, carta richiesta)",
+            "discoverTelnyx": "Telnyx Cloud Storage: storage compatibile S3 in 6 regioni (10 GB gratis nelle regioni USA)",
+            "discoverEdgeStorage": "Edge Storage: storage compatibile S3 su un unico endpoint (5 GB gratis)",
+            "discoverAltareU3": "Altare U3: storage compatibile S3 in USA, UE e Asia, traffico in uscita gratuito (10 GB gratis, senza carta)",
+            "discoverScaleway": "Scaleway Object Storage: storage compatibile S3 a Parigi, Amsterdam, Varsavia e Milano (prova di 90 giorni)",
+            "discoverDosyaWebdav": "Dosya via WebDAV con una chiave API (5 GB gratis, senza carta)",
+            "discoverGmxWebdav": "Cloud storage GMX via WebDAV con una password per le app (2 GB gratis)",
+            "discoverMailcomWebdav": "Cloud storage mail.com via WebDAV con una password per le app (2 GB gratis)",
+            "discoverDosyaSftp": "Dosya via SFTP con una chiave API (5 GB gratis, senza carta)",
+            "dosyaDesc": "Archiviazione cloud con cestino, versioni e link di condivisione (5 GB gratis, senza carta)",
+            "dosyaTooltip": "API nativa di Dosya: connettiti con una chiave API dos_ da Profilo > Chiavi API",
+            "discoverDosyaApi": "Dosya tramite la sua API nativa con una chiave API: cestino, versioni e link di condivisione (5 GB gratis, senza carta)"
         },
         "browser": {
             "remote": "Remoto",
@@ -1041,7 +1059,8 @@
             "makeAllPrivate": "Rendi tutto privato",
             "dropboxRestoreLimit": "AeroFTP può ripristinare le versioni recuperabili dei file. Ripristina le cartelle da File eliminati su dropbox.com. Un punto interrogativo indica che Dropbox non ha identificato il tipo di elemento.",
             "openWithDefaultApp": "Apri con l'app predefinita",
-            "extractHereUncheckedConfirm": "I nomi dentro {name} non si possono leggere prima dell'estrazione, quindi AeroFTP non può verificare cosa sovrascriverebbe Estrai qui in questa cartella. Estrai nella cartella non sovrascrive mai."
+            "extractHereUncheckedConfirm": "I nomi dentro {name} non si possono leggere prima dell'estrazione, quindi AeroFTP non può verificare cosa sovrascriverebbe Estrai qui in questa cartella. Estrai nella cartella non sovrascrive mai.",
+            "dosyaTrashTitle": "Cestino Dosya"
         },
         "transfer": {
             "transferring": "Trasferimento in corso...",
@@ -5334,7 +5353,8 @@
                 "sharedAlbum": "Link ad album condiviso",
                 "megaPresignedS4": "Link di condivisione / URL prefirmato (max 7 giorni per S4)",
                 "autoPasswordExpiry": "Password (generata automaticamente) + scadenza",
-                "presigned": "URL prefirmato (max 7 giorni)"
+                "presigned": "URL prefirmato (max 7 giorni)",
+                "passwordExpiry": "Password + scadenza"
             }
         },
         "healthCheck": {
@@ -6609,6 +6629,12 @@
                     "apiDescription": "API MEGA nativa con email + password (+ TOTP facoltativo). Funzionalità complete: crittografia lato client, quota di archiviazione, link di condivisione, miniature.",
                     "webdavDescription": "Ponte WebDAV locale servito dalla CLI ufficiale MEGAcmd, anonimo su 127.0.0.1. AeroFTP esegue \"mega-webdav /\" per te alla connessione, quindi non serve alcun passaggio manuale.",
                     "s4Description": "Archiviazione a oggetti MEGA S4, compatibile S3 (regioni EU/CA). Chiave di accesso + chiave segreta + bucket. Richiede un piano Pro."
+                },
+                "dosya": {
+                    "apiDescription": "API nativa con la tua chiave API dos_: cestino, versioni, link di condivisione e copia lato server",
+                    "s3Description": "Gateway S3 con una coppia di chiavi di accesso, per strumenti e bucket S3",
+                    "webdavDescription": "WebDAV con l'email del tuo account e una chiave API come password",
+                    "sftpDescription": "SFTP con l'email del tuo account e una chiave API come password"
                 }
             }
         },

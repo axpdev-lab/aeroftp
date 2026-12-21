@@ -229,6 +229,43 @@ pub(crate) fn is_hosted_nextcloud_preset(provider_id: &str) -> bool {
         .any(|(_, id)| *id == provider_id)
 }
 
+/// The plain (non-Nextcloud) WebDAV preset a URL belongs to, on a domain
+/// boundary. rclone names them all `vendor = other`, which names no preset,
+/// so an import reads the preset back from the url: without it a mailru-cloud
+/// profile came back as `custom-webdav` and its drive counted twice next to
+/// the original. The scheme is optional and read in any case, and the host
+/// must equal the preset's domain or end with `.` + it, never a substring, so
+/// a lookalike (`gmail.com`, `storage-file-us.mail.com.evil.net`) names
+/// nothing. Dosya serves S3 and WebDAV on one host, so its preset is named
+/// only when the path starts with `/webdav` (`/s3` is the S3 endpoint).
+pub(crate) fn map_webdav_provider_from_url(url: &str) -> Option<&'static str> {
+    let parts = split_endpoint(url.trim())?;
+    let host = parts
+        .host_port
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    let on_domain = |domain: &str| host == domain || host.ends_with(&format!(".{domain}"));
+    // Same domain boundaries as `deriveProviderId` in serverListFilter.ts:
+    // the two mappers must name the same preset for the same url.
+    if on_domain("mail.ru") {
+        return Some("mailru-cloud");
+    }
+    if on_domain("gmx.com") {
+        return Some("gmx-webdav");
+    }
+    if on_domain("mail.com") {
+        return Some("mailcom-webdav");
+    }
+    let path = parts.path.to_ascii_lowercase();
+    if host == "api.dosya.dev" && (path == "/webdav" || path.starts_with("/webdav/")) {
+        return Some("dosya-webdav");
+    }
+    None
+}
+
 // ============ URL / host helpers ============
 
 /// The parts of an endpoint an importer may keep: scheme, `host[:port]` and
@@ -1233,6 +1270,7 @@ pub fn bridge_supported_protocols(src: &str) -> &'static [&'static str] {
             "cloudinary",
             "imagekit",
             "proton",
+            "dosya",
         ],
         "winscp" => &["ftp", "ftps", "sftp", "webdav", "s3"],
         "filezilla" => &["ftp", "ftps", "sftp", "s3"],
@@ -1948,6 +1986,129 @@ impl ExportReport for crate::rclone_import::RcloneExportOutcome {
     }
 }
 
+// ============ Telnyx Cloud Storage credentials ============
+//
+// Telnyx authenticates S3 requests with the account API key as the access key
+// id and checks neither the secret nor the signature. A saved Telnyx profile
+// keeps the key only in its secret (`server_<id>` in the vault, `credential`
+// in an import) and a non-secret label in `username`, because `username` is
+// shown in lists, search, MCP and exports without credentials. Third-party
+// tools hold the key as their access key id, so imports move it into the
+// secret and exports move it back.
+
+const TELNYX_PROVIDER_ID: &str = "telnyx";
+const TELNYX_LABEL_PREFIX: &str = "telnyx-";
+
+/// The non-secret `username` an imported Telnyx profile is saved with:
+/// `telnyx-` and the first 12 hex characters of SHA-256 of the key. Not
+/// reversible, and distinct per key, so dedup and import identity still tell
+/// two accounts apart.
+pub fn telnyx_profile_label(api_key: &str) -> String {
+    format!(
+        "{TELNYX_LABEL_PREFIX}{}",
+        crate::storage_dedup::access_key_hash(api_key)
+    )
+}
+
+/// Whether `username` has the shape [`telnyx_profile_label`] produces.
+fn is_telnyx_profile_label(username: &str) -> bool {
+    username
+        .strip_prefix(TELNYX_LABEL_PREFIX)
+        .is_some_and(|hex| {
+            hex.len() == 12
+                && hex
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        })
+}
+
+/// Whether a profile is the Telnyx S3 preset.
+pub fn is_telnyx_s3_profile(provider_id: Option<&str>, protocol: Option<&str>) -> bool {
+    provider_id.map(str::trim) == Some(TELNYX_PROVIDER_ID)
+        && protocol.is_some_and(|p| p.trim().eq_ignore_ascii_case("s3"))
+}
+
+/// Moves an imported Telnyx API key from `username` (where the source tool
+/// keeps it as the access key id) into `credential`, and puts the label in
+/// `username`. A credential the source carried is Telnyx's ignored
+/// placeholder and is dropped. An empty username, or one that is already a
+/// label, is left as it is. Returns whether the profile changed.
+fn move_telnyx_key_into_credential(username: &mut String, credential: &mut Option<String>) -> bool {
+    let key = username.trim();
+    if key.is_empty() || is_telnyx_profile_label(key) {
+        return false;
+    }
+    let key = key.to_string();
+    *username = telnyx_profile_label(&key);
+    *credential = Some(key);
+    true
+}
+
+/// [`move_telnyx_key_into_credential`] for a typed import record; other
+/// profiles are untouched. Returns whether the profile changed.
+pub fn normalize_telnyx_import(server: &mut crate::profile_export::ServerProfileExport) -> bool {
+    if !is_telnyx_s3_profile(server.provider_id.as_deref(), server.protocol.as_deref()) {
+        return false;
+    }
+    move_telnyx_key_into_credential(&mut server.username, &mut server.credential)
+}
+
+/// [`normalize_telnyx_import`] for an import record in its camelCase JSON
+/// shape (`username`, `credential`, `providerId`, `protocol`).
+pub fn normalize_telnyx_import_json(server: &mut serde_json::Value) -> bool {
+    let is_telnyx = is_telnyx_s3_profile(
+        server.get("providerId").and_then(serde_json::Value::as_str),
+        server.get("protocol").and_then(serde_json::Value::as_str),
+    );
+    let Some(object) = server.as_object_mut().filter(|_| is_telnyx) else {
+        return false;
+    };
+    let mut username = object
+        .get("username")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let mut credential = object
+        .get("credential")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string);
+    if !move_telnyx_key_into_credential(&mut username, &mut credential) {
+        return false;
+    }
+    object.insert("username".into(), serde_json::Value::String(username));
+    object.insert(
+        "credential".into(),
+        credential.map_or(serde_json::Value::Null, serde_json::Value::String),
+    );
+    true
+}
+
+/// The access key id and secret a third-party export writes for a Telnyx S3
+/// profile, or `None` for any other profile. With credentials and the API key
+/// from the vault, the access key is the API key and the secret is the
+/// placeholder Telnyx ignores. Otherwise the access key is empty: the label
+/// is not an access key, and the key is a credential.
+pub fn telnyx_export_credentials(
+    provider_id: Option<&str>,
+    protocol: Option<&str>,
+    include_credentials: bool,
+    vault_secret: Option<&str>,
+) -> Option<(String, Option<String>)> {
+    if !is_telnyx_s3_profile(provider_id, protocol) {
+        return None;
+    }
+    let api_key = vault_secret
+        .map(str::trim)
+        .filter(|key| include_credentials && !key.is_empty());
+    Some(match api_key {
+        Some(key) => (
+            key.to_string(),
+            Some(crate::providers::TELNYX_PLACEHOLDER_SECRET.to_string()),
+        ),
+        None => (String::new(), None),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2440,6 +2601,96 @@ mod tests {
                 "coritan",
                 "{endpoint}"
             );
+        }
+    }
+
+    #[test]
+    fn s3_provider_from_endpoint_b1_presets_keep_a_domain_boundary() {
+        // The six S3 presets of bundle B-1: a scheme, upper case, a path and
+        // a bucket subdomain do not hide the host, and a lookalike domain
+        // names nothing.
+        for (endpoint, preset) in [
+            ("https://api.dosya.dev/s3", "dosya-s3"),
+            ("HTTPS://API.DOSYA.DEV/S3", "dosya-s3"),
+            ("https://bucket.api.dosya.dev/s3", "dosya-s3"),
+            ("https://s3.eu-central-1.strg.net", "strg"),
+            ("https://S3.US-EAST-1.STRG.NET", "strg"),
+            ("https://bucket.s3.eu-central-1.strg.net", "strg"),
+            ("https://us-central-1.telnyxcloudstorage.com", "telnyx"),
+            ("https://EU-CENTRAL-1.TELNYXCLOUDSTORAGE.COM", "telnyx"),
+            (
+                "https://bucket.us-central-1.telnyxcloudstorage.com",
+                "telnyx",
+            ),
+            ("https://storage.edge.network", "edge-storage"),
+            ("https://u3.altare.global", "altare-u3"),
+            ("https://s3.fr-par.scw.cloud", "scaleway"),
+            ("s3.nl-ams.scw.cloud/bucket", "scaleway"),
+        ] {
+            assert_eq!(
+                map_s3_provider_from_endpoint(endpoint),
+                preset,
+                "{endpoint}"
+            );
+        }
+        // A lookalike is no preset at all: not this one, and not another.
+        for endpoint in [
+            "https://api.dosya.dev.example",
+            "https://notstrg.net",
+            "https://telnyxcloudstorage.com.evil.net/x",
+            "https://u3.altare.global.example",
+            "https://storage.edge.network.example",
+        ] {
+            assert_eq!(
+                map_s3_provider_from_endpoint(endpoint),
+                "custom-s3",
+                "{endpoint}"
+            );
+        }
+    }
+
+    #[test]
+    fn webdav_provider_from_url_names_the_plain_presets_on_a_domain_boundary() {
+        // Positives: scheme optional and in any case, a port and a path do
+        // not hide the host, and each preset answers on its whole domain, as
+        // `deriveProviderId` in serverListFilter.ts does.
+        for (url, preset) in [
+            ("https://webdav.cloud.mail.ru", "mailru-cloud"),
+            ("https://webdav.cloud.mail.ru/", "mailru-cloud"),
+            ("webdav.cloud.mail.ru", "mailru-cloud"),
+            ("HTTPS://WEBDAV.CLOUD.MAIL.RU", "mailru-cloud"),
+            ("https://cloud.mail.ru", "mailru-cloud"),
+            ("https://user@webdav.cloud.mail.ru/dav", "mailru-cloud"),
+            ("https://storage-file-eu.gmx.com", "gmx-webdav"),
+            ("https://storage-file-eu.gmx.com:443/", "gmx-webdav"),
+            ("https://storage-file-us.mail.com", "mailcom-webdav"),
+            ("https://webdav.mail.com/dav/", "mailcom-webdav"),
+            ("https://webdav.mail.ru/", "mailru-cloud"),
+            ("https://webdav.gmx.com", "gmx-webdav"),
+            ("https://api.dosya.dev/WebDAV/ws_123/", "dosya-webdav"),
+            ("https://api.dosya.dev/webdav/", "dosya-webdav"),
+            ("https://api.dosya.dev/webdav", "dosya-webdav"),
+            ("api.dosya.dev/webdav/", "dosya-webdav"),
+        ] {
+            assert_eq!(map_webdav_provider_from_url(url), Some(preset), "{url}");
+        }
+        // Lookalikes and non-matches: a substring never names a preset, the
+        // Dosya host without its /webdav path is the S3 side, and a
+        // backslash in the authority is refused like every other mapper.
+        for url in [
+            "https://gmail.com",
+            "https://hotmail.com",
+            "https://storage-file-us.mail.com.evil.net",
+            "https://evilmail.com",
+            "https://gmail.ru",
+            "https://notgmx.com",
+            "https://webdav.cloud.mail.ru.example",
+            "https://api.dosya.dev/s3",
+            "https://api.dosya.dev/webdavfoo",
+            "https://api.dosya.dev",
+            "https://evil.example\\@webdav.cloud.mail.ru/",
+        ] {
+            assert_eq!(map_webdav_provider_from_url(url), None, "{url}");
         }
     }
 
@@ -2944,6 +3195,109 @@ mod tests {
         assert_eq!(
             endpoint_without_secrets("objects.example.test/base?token=SECRET#fragment").as_deref(),
             Some("objects.example.test/base")
+        );
+    }
+
+    fn telnyx_import(
+        username: &str,
+        credential: Option<&str>,
+    ) -> crate::profile_export::ServerProfileExport {
+        crate::profile_export::ServerProfileExport {
+            id: "t".into(),
+            name: "telnyx".into(),
+            username: username.into(),
+            protocol: Some("s3".into()),
+            provider_id: Some("telnyx".into()),
+            credential: credential.map(str::to_string),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn telnyx_label_is_stable_per_key_and_never_the_key() {
+        let label = telnyx_profile_label("KEY123");
+        assert_eq!(label, telnyx_profile_label(" KEY123 "));
+        assert_ne!(label, telnyx_profile_label("KEY124"));
+        assert!(label.starts_with("telnyx-") && label.len() == "telnyx-".len() + 12);
+        assert!(!label.contains("KEY123"));
+        assert!(is_telnyx_profile_label(&label));
+        assert!(!is_telnyx_profile_label("telnyx-KEY123"));
+        assert!(!is_telnyx_profile_label("me@example.com"));
+    }
+
+    #[test]
+    fn an_imported_telnyx_key_moves_into_the_credential() {
+        let mut server = telnyx_import("KEY123", Some("telnyx"));
+        assert!(normalize_telnyx_import(&mut server));
+        assert_eq!(server.credential.as_deref(), Some("KEY123"));
+        assert_eq!(server.username, telnyx_profile_label("KEY123"));
+        // A source without the ignored secret still gets the key stored.
+        let mut server = telnyx_import("KEY123", None);
+        assert!(normalize_telnyx_import(&mut server));
+        assert_eq!(server.credential.as_deref(), Some("KEY123"));
+    }
+
+    #[test]
+    fn telnyx_import_normalization_leaves_other_profiles_alone() {
+        // Already a label: nothing moves, the credential stays the key.
+        let label = telnyx_profile_label("KEY123");
+        let mut server = telnyx_import(&label, Some("KEY123"));
+        assert!(!normalize_telnyx_import(&mut server));
+        assert_eq!(server.username, label);
+        assert_eq!(server.credential.as_deref(), Some("KEY123"));
+        // No key to move.
+        let mut server = telnyx_import("", Some("x"));
+        assert!(!normalize_telnyx_import(&mut server));
+        assert_eq!(server.credential.as_deref(), Some("x"));
+        // Another preset, or Telnyx over another protocol.
+        let mut server = telnyx_import("AKID", Some("secret"));
+        server.provider_id = Some("wasabi".into());
+        assert!(!normalize_telnyx_import(&mut server));
+        assert_eq!(server.username, "AKID");
+        let mut server = telnyx_import("AKID", Some("secret"));
+        server.protocol = Some("webdav".into());
+        assert!(!normalize_telnyx_import(&mut server));
+        assert_eq!(server.credential.as_deref(), Some("secret"));
+    }
+
+    #[test]
+    fn telnyx_json_import_normalization_matches_the_typed_one() {
+        let mut server = serde_json::json!({
+            "id": "t", "username": "KEY123", "credential": "telnyx",
+            "protocol": "S3", "providerId": "telnyx"
+        });
+        assert!(normalize_telnyx_import_json(&mut server));
+        assert_eq!(server["credential"], "KEY123");
+        assert_eq!(server["username"], telnyx_profile_label("KEY123"));
+        // Normalized already: untouched.
+        let before = server.clone();
+        assert!(!normalize_telnyx_import_json(&mut server));
+        assert_eq!(server, before);
+        let mut other = serde_json::json!({
+            "id": "w", "username": "AKID", "credential": "secret",
+            "protocol": "s3", "providerId": "wasabi"
+        });
+        let before = other.clone();
+        assert!(!normalize_telnyx_import_json(&mut other));
+        assert_eq!(other, before);
+    }
+
+    #[test]
+    fn telnyx_export_writes_the_key_as_access_key_only_with_credentials() {
+        assert_eq!(
+            telnyx_export_credentials(Some("telnyx"), Some("s3"), true, Some("KEY123")),
+            Some(("KEY123".to_string(), Some("telnyx".to_string())))
+        );
+        for (include, secret) in [(false, Some("KEY123")), (true, None), (true, Some("  "))] {
+            assert_eq!(
+                telnyx_export_credentials(Some("telnyx"), Some("s3"), include, secret),
+                Some((String::new(), None)),
+                "{include} {secret:?}"
+            );
+        }
+        assert_eq!(
+            telnyx_export_credentials(Some("wasabi"), Some("s3"), true, Some("secret")),
+            None
         );
     }
 }

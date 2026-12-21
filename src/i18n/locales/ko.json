@@ -343,7 +343,12 @@
                 "megacmdSetupFirst": "먼저 MEGAcmd를 설정하세요",
                 "megacmdFetchUrlTitle": "{cmd} 실행 후 URL 자동 입력",
                 "fetchUrl": "URL 가져오기",
-                "megacmdWebdavHint": "사용자 이름과 비밀번호는 의도적으로 생략되었습니다. AeroFTP는 연결 시 직접 \"{cmd}\"를 실행해 브리지를 시작하고 이 주소를 읽습니다. 비워 두어도 됩니다. \"URL 가져오기\"는 선택적 수동 새로 고침입니다. MEGAcmd가 사용자 지정 포트를 사용하면 여기서 포트를 변경하세요."
+                "megacmdWebdavHint": "사용자 이름과 비밀번호는 의도적으로 생략되었습니다. AeroFTP는 연결 시 직접 \"{cmd}\"를 실행해 브리지를 시작하고 이 주소를 읽습니다. 비워 두어도 됩니다. \"URL 가져오기\"는 선택적 수동 새로 고침입니다. MEGAcmd가 사용자 지정 포트를 사용하면 여기서 포트를 변경하세요.",
+                "dosyaApiKey": "API 키",
+                "dosyaApiKeyHint": "dosya.dev의 프로필 > API 키. 폴더에 고정된 키는 WebDAV 또는 S3에서만 작동합니다.",
+                "dosyaWorkspace": "워크스페이스 ID (선택 사항)",
+                "dosyaWorkspacePlaceholder": "ws_...",
+                "dosyaWorkspaceHint": "키가 둘 이상의 워크스페이스에 접근할 때만 필요합니다. 유일한 워크스페이스를 사용하려면 비워 두세요."
             },
             "manualStorageUnitLabel": "{label} 단위",
             "protonSwitch": {
@@ -549,7 +554,8 @@
             "makeAllPrivate": "모두 비공개로 설정",
             "dropboxRestoreLimit": "AeroFTP는 복구 가능한 파일 버전을 복원할 수 있습니다. 폴더는 dropbox.com의 삭제된 파일에서 복원하세요. 물음표는 Dropbox가 항목 유형을 식별하지 못했음을 의미합니다.",
             "openWithDefaultApp": "기본 앱으로 열기",
-            "extractHereUncheckedConfirm": "{name} 안의 이름은 압축을 풀기 전에는 읽을 수 없으므로, AeroFTP는 “여기에 압축 해제”가 이 폴더에서 무엇을 덮어쓸지 확인할 수 없습니다. “폴더에 압축 해제”는 아무것도 덮어쓰지 않습니다."
+            "extractHereUncheckedConfirm": "{name} 안의 이름은 압축을 풀기 전에는 읽을 수 없으므로, AeroFTP는 “여기에 압축 해제”가 이 폴더에서 무엇을 덮어쓸지 확인할 수 없습니다. “폴더에 압축 해제”는 아무것도 덮어쓰지 않습니다.",
+            "dosyaTrashTitle": "Dosya 휴지통"
         },
         "transfer": {
             "transferring": "전송 중...",
@@ -2288,7 +2294,20 @@
             "discoverMegacmdWebdav": "공식 MEGAcmd CLI를 통한 MEGA 로컬 WebDAV 브리지입니다. 익명, 127.0.0.1에서 실행됩니다.",
             "discoverOpenDriveWebdav": "WebDAV를 통한 OpenDrive 클라우드 스토리지",
             "discoverS3Drive": "Storj 기반 S3 호환 클라우드 (12 GB 무료). 저장 용량 할당량은 표준 S3 API로 제공되지 않습니다.",
-            "discoverYandexDiskWebdav": "WebDAV를 통한 Yandex Disk 클라우드 스토리지 (5 GB 무료)"
+            "discoverYandexDiskWebdav": "WebDAV를 통한 Yandex Disk 클라우드 스토리지 (5 GB 무료)",
+            "discoverDosya": "Dosya: 단일 글로벌 엔드포인트의 S3 호환 스토리지, 워크스페이스가 버킷 역할 (5 GB 무료, 카드 불필요)",
+            "discoverStrg": "STRG: 암스테르담과 버지니아의 S3 호환 스토리지 (10 GB 무료, 카드 필요)",
+            "discoverTelnyx": "Telnyx Cloud Storage: 6개 리전의 S3 호환 스토리지 (US 리전에서 10 GB 무료)",
+            "discoverEdgeStorage": "Edge Storage: 단일 엔드포인트의 S3 호환 스토리지 (5 GB 무료)",
+            "discoverAltareU3": "Altare U3: US, EU 및 아시아의 S3 호환 스토리지, 송신 데이터 무료 (10 GB 무료, 카드 불필요)",
+            "discoverScaleway": "Scaleway Object Storage: 파리, 암스테르담, 바르샤바, 밀라노의 S3 호환 스토리지 (90일 체험)",
+            "discoverDosyaWebdav": "API 키로 WebDAV를 통해 연결하는 Dosya (5 GB 무료, 카드 불필요)",
+            "discoverGmxWebdav": "앱 비밀번호로 WebDAV를 통해 연결하는 GMX 클라우드 스토리지 (2 GB 무료)",
+            "discoverMailcomWebdav": "앱 비밀번호로 WebDAV를 통해 연결하는 mail.com 클라우드 스토리지 (2 GB 무료)",
+            "discoverDosyaSftp": "API 키로 SFTP를 통해 연결하는 Dosya (5 GB 무료, 카드 불필요)",
+            "dosyaDesc": "휴지통, 버전, 공유 링크를 지원하는 클라우드 스토리지 (5 GB 무료, 카드 불필요)",
+            "dosyaTooltip": "Dosya 네이티브 API: 프로필 > API 키에서 받은 dos_ API 키로 연결",
+            "discoverDosyaApi": "API 키로 네이티브 API를 통해 연결하는 Dosya: 휴지통, 버전, 공유 링크 (5 GB 무료, 카드 불필요)"
         },
         "shortcuts": {
             "title": "단축키",
@@ -4979,7 +4998,8 @@
                 "sharedAlbum": "공유 앨범 링크",
                 "megaPresignedS4": "공유 링크 / 사전 서명된 URL (S4는 최대 7일)",
                 "autoPasswordExpiry": "비밀번호 (자동 생성) + 만료",
-                "presigned": "사전 서명된 URL (최대 7일)"
+                "presigned": "사전 서명된 URL (최대 7일)",
+                "passwordExpiry": "비밀번호 + 만료"
             }
         },
         "healthCheck": {
@@ -6609,6 +6629,12 @@
                     "apiDescription": "이메일 + 비밀번호 (+ 선택적 TOTP)를 사용하는 기본 MEGA API. 전체 기능: 클라이언트 측 암호화, 저장 공간 할당량, 공유 링크, 썸네일.",
                     "webdavDescription": "공식 MEGAcmd CLI가 제공하는 로컬 WebDAV 브리지로, 127.0.0.1에서 익명으로 동작합니다. 연결 시 AeroFTP가 \"mega-webdav /\"를 대신 실행하므로 수동 단계가 없습니다.",
                     "s4Description": "MEGA S4 객체 스토리지, S3 호환 (EU/CA 리전). 액세스 키 + 비밀 키 + 버킷. Pro 요금제가 필요합니다."
+                },
+                "dosya": {
+                    "apiDescription": "dos_ API 키를 사용하는 네이티브 API: 휴지통, 버전, 공유 링크, 서버 측 복사",
+                    "s3Description": "액세스 키 쌍을 사용하는 S3 게이트웨이, S3 도구와 버킷용",
+                    "webdavDescription": "계정 이메일과 비밀번호로 API 키를 사용하는 WebDAV",
+                    "sftpDescription": "계정 이메일과 비밀번호로 API 키를 사용하는 SFTP"
                 }
             }
         },
