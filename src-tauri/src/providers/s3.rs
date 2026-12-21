@@ -57,6 +57,39 @@ fn shown_path(path: &str, sent: &SentSecrets) -> String {
 /// `text` with this session's sent values removed, or `what` withheld when
 /// a value cannot be cut out (too short to redact, or a retired token that
 /// is no longer known).
+/// What the answer to the DELETE of a rename source says. Only a 412
+/// confirms the source was kept. A 5xx, a 408 or a 429 that outlived the
+/// retries may come after a gateway passed the DELETE on, so like an
+/// unanswered request it is reported as unconfirmed, never as kept.
+fn rename_source_delete_outcome(
+    status: StatusCode,
+    shown: String,
+    validation: &SourceValidation,
+) -> Result<(), ProviderError> {
+    match status {
+        StatusCode::OK | StatusCode::NO_CONTENT | StatusCode::ACCEPTED => Ok(()),
+        StatusCode::PRECONDITION_FAILED => Err(ProviderError::Other(format!(
+            "rename source {shown} changed {}",
+            validation.changed_after()
+        ))),
+        StatusCode::NOT_FOUND => Err(ProviderError::NotFound(shown)),
+        status
+            if status.is_server_error()
+                || status == StatusCode::REQUEST_TIMEOUT
+                || status == StatusCode::TOO_MANY_REQUESTS =>
+        {
+            Err(ProviderError::Other(format!(
+                "deleting {shown} is unconfirmed: the server answered {status}, so it may \
+                 already have deleted it; inspect both folders before retrying"
+            )))
+        }
+        status => Err(ProviderError::ServerError(format!(
+            "Delete failed with status: {}",
+            status
+        ))),
+    }
+}
+
 /// The MD5 of a local file, read in chunks.
 async fn file_md5(path: &str) -> Result<String, ProviderError> {
     use md5::{Digest, Md5};
@@ -2984,14 +3017,15 @@ impl S3Provider {
         // session's token: the errors name the key without it.
         let sent = self.sent_secrets();
         let shown = listed_key_text(key, &sent);
+        // A copy by CopyObject was checked by a fresh read just before, and
+        // its DELETE goes without `If-Match`, which some servers refuse.
+        let condition = [("if-match", validation.etag())];
+        let headers: &[(&str, &str)] = match validation {
+            SourceValidation::Copied(_) => &[],
+            _ => &condition,
+        };
         let response = self
-            .s3_request_ext(
-                Method::DELETE,
-                key,
-                None,
-                None,
-                &[("if-match", validation.etag())],
-            )
+            .s3_request_ext(Method::DELETE, key, None, None, headers)
             .await
             .map_err(|e| {
                 let e = listed_key_cause_text(&e, &sent);
@@ -3002,25 +3036,7 @@ impl S3Provider {
                 ))
             })?;
 
-        match response.status() {
-            StatusCode::OK | StatusCode::NO_CONTENT | StatusCode::ACCEPTED => Ok(()),
-            StatusCode::PRECONDITION_FAILED => Err(ProviderError::Other(format!(
-                "rename source {shown} changed {}",
-                validation.changed_after()
-            ))),
-            StatusCode::NOT_FOUND => Err(ProviderError::NotFound(shown)),
-            // Like an unanswered request, a 5xx may already have deleted the
-            // object server-side: only the 412 confirms preservation, so a
-            // server error is reported as unconfirmed, never as "kept".
-            status if status.is_server_error() => Err(ProviderError::Other(format!(
-                "deleting {shown} is unconfirmed: the server answered {status}, so it may \
-                 already have deleted it; inspect both folders before retrying"
-            ))),
-            status => Err(ProviderError::ServerError(format!(
-                "Delete failed with status: {}",
-                status
-            ))),
-        }
+        rename_source_delete_outcome(response.status(), shown, validation)
     }
 
     /// The delete a rename runs on its source: bound to the validated ETag
@@ -3081,12 +3097,7 @@ impl S3Provider {
                 Err(e) => return Err(unverified(listed_key_cause_text(&e, &sent))),
             }
         }
-        let deleted = match validation {
-            // Checked by the HEAD above, deleted without `If-Match`.
-            SourceValidation::Copied(_) => self.delete(&format!("/{key}")).await,
-            _ => self.delete_if_match(key, validation).await,
-        };
-        match deleted {
+        match self.delete_if_match(key, validation).await {
             // Removed between that HEAD and the DELETE: the same as above.
             Err(ProviderError::NotFound(_)) if validation.is_copy() => Ok(()),
             other => other,
@@ -4059,6 +4070,24 @@ impl S3Provider {
         from_key: &str,
         to_key: &str,
     ) -> Result<TigrisRename, ProviderError> {
+        // Until the header is known to be honored, a gateway may ignore it
+        // and copy: the source is then deleted by the caller, so that delete
+        // is bound to the ETag read before this copy, as for CopyObject.
+        let before = if self.tigris_rename_state.load(Ordering::Relaxed) == TIGRIS_RENAME_HONORED {
+            None
+        } else {
+            match self.s3_request(Method::HEAD, from_key, None, None).await {
+                Ok(resp) if resp.status() == StatusCode::OK => single_strong_etag(resp.headers()),
+                _ => None,
+            }
+        };
+        let bind_copy = |provider: &mut Self| {
+            if let Some(etag) = before.clone() {
+                provider
+                    .marker_source_validations
+                    .insert(from_key.to_string(), SourceValidation::Copied(etag));
+            }
+        };
         if let Err(rename_failure) = self
             .copy_object_single_detailed(from_key, to_key, true)
             .await
@@ -4105,11 +4134,15 @@ impl S3Provider {
             Ok(resp) if resp.status() == StatusCode::OK => {
                 self.tigris_rename_state
                     .store(TIGRIS_RENAME_REFUSED, Ordering::Relaxed);
+                bind_copy(self);
                 Ok(TigrisRename::Copied)
             }
             // Cannot tell: leave the state and let the caller delete the
             // source, which is idempotent if the rename did remove it.
-            _ => Ok(TigrisRename::Copied),
+            _ => {
+                bind_copy(self);
+                Ok(TigrisRename::Copied)
+            }
         }
     }
 
@@ -4327,12 +4360,12 @@ impl S3Provider {
             // after the validating HEAD is still refused (412) and kept.
             //
             // A key copied by CopyObject is checked against one fresh listing
-            // of the source, taken before any delete: the keys it shows with
-            // the ETag read before their copy go in the batch, those it shows
-            // with another ETag or none are read again by HEAD (a server may
-            // list a tag in another form), and those it no longer shows were
-            // removed by another client after their copy, which is the rename
-            // done for them. A version written during the copy is kept.
+            // of the source, taken after the markers and right before the
+            // batch, so nothing runs between the check and the delete: the
+            // keys it shows with the ETag read before their copy go in the
+            // batch, the others (another ETag, none, or not shown) are read
+            // again by HEAD, each right before its own delete, after the
+            // batch. A version written during the copy is kept.
             if !to_delete.is_empty() {
                 let mut originals: Vec<(String, Option<String>)> =
                     Vec::with_capacity(to_delete.len());
@@ -4347,16 +4380,30 @@ impl S3Provider {
                         None => originals.push((key.clone(), None)),
                     }
                 }
+                let (markers, mut validated): (Vec<_>, Vec<_>) = validated
+                    .into_iter()
+                    .partition(|(_, v)| matches!(v, SourceValidation::EmptyMarker(_)));
+                let markers_deleted = markers.len();
+                self.delete_rename_sources(markers, to_delete.len(), to)
+                    .await?;
                 if !copied.is_empty() {
                     let listed: HashMap<String, Option<String>> = self
                         .list_tagged_keys_with_prefix(&prefix)
                         .await
                         .map_err(|e| {
                             let sent = self.sent_secrets();
+                            // The empty markers above may already be gone:
+                            // the message says so, never "nothing".
+                            let deleted = match markers_deleted {
+                                0 => "nothing was deleted".to_string(),
+                                1 => "only its empty folder marker was deleted".to_string(),
+                                n => format!("only its {n} empty folder markers were deleted"),
+                            };
                             ProviderError::Other(format!(
                                 "rename copied {} objects to {}, but listing {} again before \
-                                 deleting the originals failed, so nothing was deleted and the \
-                                 folder now exists under both names: {}",
+                                 deleting the originals failed, so {deleted}: every other \
+                                 original is still there and the folder now exists under both \
+                                 names: {}",
                                 to_delete.len(),
                                 shown_path(to, &sent),
                                 shown_path(from, &sent),
@@ -4376,21 +4423,6 @@ impl S3Provider {
                         }
                     }
                 }
-                for (key, validation) in validated {
-                    let shown = listed_key_text(&key, &self.sent_secrets());
-                    let shown_to = shown_path(to, &self.sent_secrets());
-                    self.delete_validated_source(&key, &validation)
-                        .await
-                        .map_err(|e| {
-                            ProviderError::Other(format!(
-                                "rename copied {} objects to {}, but deleting the validated \
-                                 source {} failed, so the rename is incomplete: {e}",
-                                to_delete.len(),
-                                shown_to,
-                                shown
-                            ))
-                        })?;
-                }
                 if !originals.is_empty() {
                     let sent = self.sent_secrets();
                     self.batch_delete_objects(&originals).await.map_err(|e| {
@@ -4404,11 +4436,37 @@ impl S3Provider {
                         ))
                     })?;
                 }
+                self.delete_rename_sources(validated, to_delete.len(), to)
+                    .await?;
             }
 
             self.log_renamed_folder(moved, to_delete.len(), from, to);
         }
 
+        Ok(())
+    }
+
+    /// Delete each validated source of a folder rename on its own check, in
+    /// order; the first that fails stops the rename, so a kept source is
+    /// never followed by deletes the user was not told about.
+    async fn delete_rename_sources(
+        &mut self,
+        sources: Vec<(String, SourceValidation)>,
+        copied: usize,
+        to: &str,
+    ) -> Result<(), ProviderError> {
+        for (key, validation) in sources {
+            let shown = listed_key_text(&key, &self.sent_secrets());
+            let shown_to = shown_path(to, &self.sent_secrets());
+            self.delete_validated_source(&key, &validation)
+                .await
+                .map_err(|e| {
+                    ProviderError::Other(format!(
+                        "rename copied {copied} objects to {shown_to}, but deleting the validated \
+                         source {shown} failed, so the rename is incomplete: {e}"
+                    ))
+                })?;
+        }
         Ok(())
     }
 
@@ -18650,6 +18708,11 @@ mod tests {
         /// A DELETE that carries `If-Match` is refused with 501, as on a
         /// server without conditional deletes.
         refuse_conditional_delete: bool,
+        /// CopyObject from this key answers 501, so it is copied by transfer.
+        refuse_copy_of: Option<&'static str>,
+        /// The DELETE of the first key writes the bytes to the second, as
+        /// another client would while the rename is still deleting.
+        on_delete_write: Option<(&'static str, &'static str, &'static [u8])>,
     }
 
     #[derive(Clone, Copy)]
@@ -18676,6 +18739,8 @@ mod tests {
                 copies: false,
                 listed_etag: None,
                 refuse_conditional_delete: false,
+                refuse_copy_of: None,
+                on_delete_write: None,
             }
         }
     }
@@ -18751,9 +18816,11 @@ mod tests {
                         return reply(500).body(axum::body::Body::empty()).unwrap();
                     }
                     let mut objects = store.lock().unwrap();
-                    if let (Some(late), true, Some(source)) =
-                        (late.as_ref().as_ref().filter(|l| l.copies), method == Method::PUT, copy_from.as_ref())
-                    {
+                    if let (Some(late), true, Some(source)) = (
+                        late.as_ref().as_ref().filter(|l| l.copies && l.refuse_copy_of != copy_from.as_deref()),
+                        method == Method::PUT,
+                        copy_from.as_ref(),
+                    ) {
                         let Some(data) = objects.get(source).cloned() else {
                             return reply(404)
                                 .body(axum::body::Body::from("<Error><Code>NoSuchKey</Code></Error>"))
@@ -18805,6 +18872,10 @@ mod tests {
                             .unwrap();
                     }
                     if method == Method::GET && (query.contains_key("prefix") || query.contains_key("list-type")) {
+                        // A test sets this key to make every later listing fail.
+                        if objects.contains_key("__fail_listing__") {
+                            return reply(403).body(axum::body::Body::from("<Error><Code>AccessDenied</Code></Error>")).unwrap();
+                        }
                         let prefix = query.get("prefix").cloned().unwrap_or_default();
                         let delimiter = query.get("delimiter").cloned().filter(|d| !d.is_empty());
                         let mut contents = String::new();
@@ -18837,6 +18908,11 @@ mod tests {
                             .unwrap();
                     }
                     if method == Method::DELETE {
+                        if let Some((_, target, data)) =
+                            late.as_ref().as_ref().and_then(|l| l.on_delete_write).filter(|(on, _, _)| *on == key)
+                        {
+                            objects.insert(target.to_string(), data.to_vec());
+                        }
                         if if_match.is_some() && late.as_ref().as_ref().is_some_and(|l| l.refuse_conditional_delete) {
                             return reply(501)
                                 .body(axum::body::Body::from("<Error><Code>NotImplemented</Code></Error>"))
@@ -19111,6 +19187,8 @@ mod tests {
             copies: false,
             listed_etag: None,
             refuse_conditional_delete: false,
+            refuse_copy_of: None,
+            on_delete_write: None,
         }))
         .await;
         let mut provider = no_copy_provider(&endpoint, &objects, &[("src.txt", b"v1v1")]).await;
@@ -19157,6 +19235,8 @@ mod tests {
             copies: false,
             listed_etag: None,
             refuse_conditional_delete: false,
+            refuse_copy_of: None,
+            on_delete_write: None,
         }))
         .await;
         let mut provider = no_copy_provider(&endpoint, &objects, &[("src.txt", b"v1v1")]).await;
@@ -19186,6 +19266,8 @@ mod tests {
             copies: false,
             listed_etag: None,
             refuse_conditional_delete: false,
+            refuse_copy_of: None,
+            on_delete_write: None,
         }))
         .await;
         let mut provider = no_copy_provider(&endpoint, &objects, &[("src.txt", b"v1v1")]).await;
@@ -19227,6 +19309,8 @@ mod tests {
             copies: false,
             listed_etag: None,
             refuse_conditional_delete: false,
+            refuse_copy_of: None,
+            on_delete_write: None,
         }))
         .await;
         let mut provider = no_copy_provider(
@@ -19269,6 +19353,8 @@ mod tests {
             copies: false,
             listed_etag: None,
             refuse_conditional_delete: false,
+            refuse_copy_of: None,
+            on_delete_write: None,
         }))
         .await;
         let mut provider = no_copy_provider(&endpoint, &objects, &[("src.txt", b"v1v1")]).await;
@@ -19309,6 +19395,8 @@ mod tests {
             copies: false,
             listed_etag: None,
             refuse_conditional_delete: false,
+            refuse_copy_of: None,
+            on_delete_write: None,
         }))
         .await;
         let mut provider = no_copy_provider(&endpoint, &objects, &[("src.txt", b"v1v1")]).await;
@@ -19356,6 +19444,8 @@ mod tests {
             copies: false,
             listed_etag: None,
             refuse_conditional_delete: false,
+            refuse_copy_of: None,
+            on_delete_write: None,
         }))
         .await;
         let mut provider = no_copy_provider(
@@ -19436,6 +19526,8 @@ mod tests {
         LateWrite {
             copies: true,
             refuse_conditional_delete: true,
+            refuse_copy_of: None,
+            on_delete_write: None,
             ..LateWrite::on_put(upload, source, data)
         }
     }
@@ -19502,6 +19594,156 @@ mod tests {
         assert!(message.contains("changed after it was copied"), "{message}");
     }
 
+    /// Review S3-1: in a folder rename the keys a fresh listing confirmed
+    /// are deleted right after it, before the keys that each need their own
+    /// check: a write landing on a confirmed key while those run is a write
+    /// after the rename, and it stays.
+    #[tokio::test]
+    async fn a_write_during_the_per_key_deletes_is_not_lost_to_the_batch() {
+        let (endpoint, objects, _refused, server) = spawn_no_copy_s3_with(Some(LateWrite {
+            refuse_conditional_delete: false,
+            refuse_copy_of: Some("src/d/a.txt"),
+            on_delete_write: Some(("src/d/a.txt", "src/d/b.txt", b"v2v2")),
+            ..copying("", "", b"")
+        }))
+        .await;
+        let mut provider = no_copy_provider(
+            &endpoint,
+            &objects,
+            &[("src/d/a.txt", b"a"), ("src/d/b.txt", b"v1v1")],
+        )
+        .await;
+        provider.rename("/src/d", "/moved").await.unwrap();
+        server.abort();
+        let store = objects.lock().unwrap().clone();
+        assert_eq!(store["moved/a.txt"], b"a");
+        assert_eq!(store["moved/b.txt"], b"v1v1");
+        assert!(!store.contains_key("src/d/a.txt"), "{store:?}");
+        assert_eq!(
+            store.get("src/d/b.txt").map(Vec::as_slice),
+            Some(b"v2v2".as_slice()),
+            "the write after the batch is kept: {store:?}"
+        );
+    }
+
+    /// The empty markers of a folder rename are deleted before the fresh
+    /// listing, not after it: a write that lands while they are deleted is
+    /// seen by the listing, and the changed key is kept.
+    #[tokio::test]
+    async fn a_write_while_the_markers_are_deleted_is_seen_by_the_listing() {
+        let (endpoint, objects, _refused, server) = spawn_no_copy_s3_with(Some(LateWrite {
+            refuse_conditional_delete: false,
+            refuse_copy_of: Some("src/d/"),
+            on_delete_write: Some(("src/d/", "src/d/b.txt", b"v2v2")),
+            ..copying("", "", b"")
+        }))
+        .await;
+        let mut provider = no_copy_provider(
+            &endpoint,
+            &objects,
+            &[("src/d/", b""), ("src/d/b.txt", b"v1v1")],
+        )
+        .await;
+        let renamed = provider.rename("/src/d", "/moved").await;
+        server.abort();
+        let store = objects.lock().unwrap().clone();
+        assert_eq!(
+            store.get("src/d/b.txt").map(Vec::as_slice),
+            Some(b"v2v2".as_slice()),
+            "{store:?}"
+        );
+        assert_eq!(store["moved/b.txt"], b"v1v1");
+        let message = renamed.unwrap_err().to_string();
+        assert!(message.contains("changed after it was copied"), "{message}");
+    }
+
+    /// A listing that fails after the empty markers were deleted says the
+    /// markers are gone, not that nothing was deleted.
+    #[tokio::test]
+    async fn a_failed_listing_after_the_markers_names_what_was_deleted() {
+        let (endpoint, objects, _refused, server) = spawn_no_copy_s3_with(Some(LateWrite {
+            refuse_conditional_delete: false,
+            refuse_copy_of: Some("src/d/"),
+            on_delete_write: Some(("src/d/", "__fail_listing__", b"")),
+            ..copying("", "", b"")
+        }))
+        .await;
+        let mut provider = no_copy_provider(
+            &endpoint,
+            &objects,
+            &[("src/d/", b""), ("src/d/b.txt", b"b")],
+        )
+        .await;
+        let message = provider
+            .rename("/src/d", "/moved")
+            .await
+            .unwrap_err()
+            .to_string();
+        server.abort();
+        let store = objects.lock().unwrap().clone();
+        assert!(!store.contains_key("src/d/"), "{store:?}");
+        assert_eq!(store["src/d/b.txt"], b"b");
+        assert!(
+            message.contains("only its empty folder marker was deleted"),
+            "{message}"
+        );
+        assert!(
+            message.contains("every other original is still there"),
+            "{message}"
+        );
+        assert!(!message.contains("nothing was deleted"), "{message}");
+    }
+
+    /// Review S3-2: a 408 or 429 that outlived the retries on the delete of
+    /// a rename source may come after a gateway passed the DELETE on, so it
+    /// is reported as unconfirmed like a 5xx, never as a plain failure.
+    #[test]
+    fn a_delete_answered_408_or_429_is_unconfirmed() {
+        for validation in [
+            SourceValidation::Copied("\"e\"".into()),
+            SourceValidation::Transferred("\"e\"".into()),
+        ] {
+            for status in [
+                StatusCode::REQUEST_TIMEOUT,
+                StatusCode::TOO_MANY_REQUESTS,
+                StatusCode::SERVICE_UNAVAILABLE,
+            ] {
+                let message = rename_source_delete_outcome(status, "src.txt".into(), &validation)
+                    .unwrap_err()
+                    .to_string();
+                assert!(message.contains("unconfirmed"), "{status}: {message}");
+                assert!(
+                    message.contains("inspect both folders"),
+                    "{status}: {message}"
+                );
+            }
+            let refused =
+                rename_source_delete_outcome(StatusCode::FORBIDDEN, "src.txt".into(), &validation)
+                    .unwrap_err()
+                    .to_string();
+            assert!(!refused.contains("unconfirmed"), "{refused}");
+        }
+    }
+
+    /// The first Tigris rename of a session probes the rename header; a
+    /// gateway that ignores it copies, and the caller deletes the source.
+    /// That delete is bound to the ETag read before the copy, so a version
+    /// written after it is kept.
+    #[tokio::test]
+    async fn a_tigris_rename_ignored_by_the_gateway_keeps_a_later_write() {
+        let (endpoint, objects, _refused, server) =
+            spawn_no_copy_s3_with(Some(copying("dst.txt", "src.txt", b"v2v2"))).await;
+        let mut provider = no_copy_provider(&endpoint, &objects, &[("src.txt", b"v1v1")]).await;
+        provider.force_tigris = true;
+        let renamed = provider.rename("/src.txt", "/dst.txt").await;
+        server.abort();
+        let store = objects.lock().unwrap().clone();
+        assert_eq!(store["src.txt"], b"v2v2", "the later version is kept");
+        assert_eq!(store["dst.txt"], b"v1v1");
+        let message = renamed.unwrap_err().to_string();
+        assert!(message.contains("changed after it was copied"), "{message}");
+    }
+
     /// A server that lists ETags in another form than HEAD sends them does
     /// not stop a folder rename: the keys the listing cannot confirm are
     /// read again by HEAD, and deleted when unchanged.
@@ -19545,6 +19787,8 @@ mod tests {
             copies: false,
             listed_etag: None,
             refuse_conditional_delete: false,
+            refuse_copy_of: None,
+            on_delete_write: None,
         }))
         .await;
         let mut provider = no_copy_provider(&endpoint, &objects, &[("src.txt", b"v1v1")]).await;
@@ -19591,6 +19835,8 @@ mod tests {
             copies: false,
             listed_etag: None,
             refuse_conditional_delete: false,
+            refuse_copy_of: None,
+            on_delete_write: None,
         }))
         .await;
         let mut provider = no_copy_provider(&endpoint, &objects, &[("src.txt", b"v1v1")]).await;
