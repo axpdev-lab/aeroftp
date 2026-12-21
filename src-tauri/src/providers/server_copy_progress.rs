@@ -21,12 +21,20 @@ pub trait ServerCopyObserver: Send + Sync {
     /// first object.
     fn planned(&self, objects: u64, bytes: Option<u64>);
 
-    /// The server confirmed the copy of `key`, of `bytes` when known.
+    /// The server confirmed the copy of `key`, of `bytes` when known. `key`
+    /// is the object as a message may show it: a listed name can repeat a
+    /// value this session sent (a session token), which the provider has
+    /// already withheld.
     fn object_done(&self, key: &str, bytes: Option<u64>);
 
     /// Whether the copy must stop before its next object. An object already
     /// sent to the server is not interrupted.
     fn should_stop(&self) -> bool;
+
+    /// The server refused to finish the copy, and it goes on another way (a
+    /// download and upload, or file by file) whose objects are not counted:
+    /// what was planned and done so far no longer describes the copy.
+    fn count_abandoned(&self) {}
 }
 
 /// The observer of a copy nobody watches: the CLI, MCP, the WebDAV bridge and

@@ -3112,7 +3112,7 @@ impl S3Provider {
                     },
                 );
             }
-            observer.object_done(key, None);
+            observer.object_done(&listed_key_text(key, &self.sent_secrets()), None);
         }
         self.log_copied_folder(from, to, total);
         Ok(true)
@@ -6568,6 +6568,21 @@ impl S3Provider {
     /// An empty folder kept as a slashless marker is copied as that marker,
     /// with the refusal a full folder gets: an object or folder already at
     /// the destination is not overwritten.
+    /// [`Self::copy_empty_folder_marker`] reported as the one object it is.
+    async fn copy_empty_folder_marker_observed(
+        &mut self,
+        from: &str,
+        to: &str,
+        meta: RemoteEntry,
+        observer: &dyn ServerCopyObserver,
+    ) -> Result<(), ProviderError> {
+        observer.planned(1, Some(0));
+        self.copy_empty_folder_marker(from, to, meta).await?;
+        let shown = shown_path(from.trim_start_matches('/'), &self.sent_secrets());
+        observer.object_done(&shown, Some(0));
+        Ok(())
+    }
+
     async fn copy_empty_folder_marker(
         &mut self,
         marker: &str,
@@ -8545,7 +8560,9 @@ impl StorageProvider for S3Provider {
                 let marker = format!("/{from_trimmed}");
                 let target = format!("/{}", to.trim_matches('/'));
                 let meta = self.stat(&marker).await?;
-                return self.copy_empty_folder_marker(&marker, &target, meta).await;
+                return self
+                    .copy_empty_folder_marker_observed(&marker, &target, meta, observer)
+                    .await;
             }
             return Err(ProviderError::NotFound(from.to_string()));
         }
@@ -8569,14 +8586,16 @@ impl StorageProvider for S3Provider {
                 if self.copy_folder_keys(from, to, true, observer).await? {
                     Ok(())
                 } else {
-                    self.copy_empty_folder_marker(from, to, meta).await
+                    self.copy_empty_folder_marker_observed(from, to, meta, observer)
+                        .await
                 }
             }
             Ok(meta) => {
                 let size = meta.size;
                 observer.planned(1, Some(size));
                 self.copy_with_source_meta(from, to, false, meta).await?;
-                observer.object_done(from.trim_start_matches('/'), Some(size));
+                let shown = shown_path(from.trim_start_matches('/'), &self.sent_secrets());
+                observer.object_done(&shown, Some(size));
                 Ok(())
             }
             // No object has this key. A folder has none either: it is the
@@ -16313,6 +16332,7 @@ mod tests {
     struct RecordingCopyObserver {
         planned: std::sync::Mutex<Vec<(u64, Option<u64>)>>,
         done: std::sync::Mutex<Vec<(String, Option<u64>)>>,
+        abandoned: std::sync::atomic::AtomicUsize,
         stop_after: Option<usize>,
     }
 
@@ -16347,6 +16367,114 @@ mod tests {
             self.stop_after
                 .is_some_and(|objects| self.done.lock().unwrap().len() >= objects)
         }
+        fn count_abandoned(&self) {
+            self.abandoned
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// A key the server refuses to copy for a capability reason goes through
+    /// download and upload inside the folder copy: still one object of the
+    /// plan, counted once, and the count is never withdrawn.
+    #[tokio::test]
+    async fn a_per_key_fallback_inside_a_folder_copy_counts_each_key_once() {
+        let (mut provider, bucket) = folder_bucket(
+            SOURCE_FOLDER,
+            &[(
+                "docs/sub/b.txt",
+                501,
+                "<Error><Code>NotImplemented</Code><Message>server-side copy not supported</Message></Error>",
+            )],
+        )
+        .await;
+        let observer = RecordingCopyObserver::default();
+        provider
+            .server_side_copy_observed("/docs", "/dest/docs", &observer)
+            .await
+            .expect("folder copy with one fallback");
+        assert_eq!(observer.planned(), [(3, None)], "{:?}", bucket.log());
+        assert_eq!(
+            observer.done_keys(),
+            ["docs/", "docs/a.txt", "docs/sub/b.txt"]
+        );
+        assert_eq!(
+            observer.abandoned.load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+    }
+
+    /// External review F3: a folder that is only a gateway's zero-byte marker
+    /// is one object, by either spelling of its name.
+    #[tokio::test]
+    async fn an_empty_folder_marker_copy_reports_one_object() {
+        for (from, to) in [("/empty", "/dest/empty"), ("/empty/", "/dest/empty/")] {
+            let (mut provider, bucket) = folder_bucket_with(
+                &[("empty", b"")],
+                &[],
+                FolderBucketQuirks {
+                    directory_typed: vec!["empty".to_string()],
+                    ..FolderBucketQuirks::default()
+                },
+            )
+            .await;
+            let observer = RecordingCopyObserver::default();
+            provider
+                .server_side_copy_observed(from, to, &observer)
+                .await
+                .expect("marker copy");
+            assert!(
+                bucket.get("dest/empty").is_some(),
+                "{from}: {:?}",
+                bucket.log()
+            );
+            assert_eq!(observer.planned(), [(1, Some(0))], "{from}");
+            assert_eq!(observer.done_keys(), ["empty"], "{from}");
+        }
+    }
+
+    /// External review F2: a file the server refuses to copy goes through
+    /// download and upload in the copy DAG. The count the native attempt
+    /// planned is withdrawn, so the GUI does not show 0 of 1 at the end.
+    #[tokio::test]
+    async fn the_copy_dag_withdraws_the_count_when_it_falls_back_to_a_local_copy() {
+        let (provider, bucket) = folder_bucket(
+            SOURCE_FOLDER,
+            &[(
+                "docs/a.txt",
+                501,
+                "<Error><Code>NotImplemented</Code><Message>server-side copy not supported</Message></Error>",
+            )],
+        )
+        .await;
+        let observer = std::sync::Arc::new(RecordingCopyObserver::default());
+        let handle =
+            crate::transfer_dag_single_file::CopyProviderHandle::required(std::sync::Arc::new(
+                tokio::sync::Mutex::new(Box::new(provider) as Box<dyn StorageProvider>),
+            ))
+            .with_server_copy_observer(std::sync::Arc::clone(&observer) as _);
+        let outcome = crate::transfer_dag_single_file::execute_copy_dag(
+            handle,
+            "/docs/a.txt".to_string(),
+            "/dest/a.txt".to_string(),
+            std::sync::Arc::new(crate::transfer_dag::NoopDagObserver),
+        )
+        .await
+        .expect("copy through download and upload");
+        assert!(
+            matches!(
+                outcome.decision,
+                crate::transfer_dag_single_file::CopyDecision::DownloadUpload { .. }
+            ),
+            "{:?}",
+            outcome.decision
+        );
+        assert_eq!(bucket.get("dest/a.txt").as_deref(), Some(&b"alpha"[..]));
+        assert_eq!(observer.planned(), [(1, Some(5))]);
+        assert!(observer.done_keys().is_empty());
+        assert_eq!(
+            observer.abandoned.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
     }
 
     /// #1633 follow-up: a folder copy announces its keys once, then reports

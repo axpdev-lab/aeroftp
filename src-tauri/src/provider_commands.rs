@@ -246,6 +246,11 @@ pub struct ProviderState {
     /// and the token. Kept apart from `cancel_flag` because the single-file
     /// commands read that one as "abort the file in flight now" (issue #332).
     pub batch_stop_flag: Arc<AtomicBool>,
+    /// The Stop flag of each server-side copy in flight, by `transfer_id`.
+    /// A copy starts from its own clear flag instead of clearing the shared
+    /// ones, which another transfer may still be honouring; the GUI's Stop
+    /// and hard cancel raise every flag here as they raise the shared ones.
+    server_copy_stops: std::sync::Mutex<HashMap<String, Arc<AtomicBool>>>,
     /// Cancellation token cloned into async retry waits so user cancel wakes them immediately.
     cancel_token: Mutex<CancellationToken>,
     /// Held GitHub App installation token: never crosses IPC.
@@ -307,6 +312,7 @@ impl ProviderState {
             config: Arc::new(Mutex::new(None)),
             cancel_flag: Arc::new(AtomicBool::new(false)),
             batch_stop_flag: Arc::new(AtomicBool::new(false)),
+            server_copy_stops: std::sync::Mutex::new(HashMap::new()),
             cancel_token: Mutex::new(CancellationToken::new()),
             held_github_app_token: Mutex::new(None),
             in_flight_transfers: Arc::new(AtomicUsize::new(0)),
@@ -1074,6 +1080,7 @@ impl ProviderState {
     pub async fn request_cancel(&self) {
         self.cancel_flag.store(true, Ordering::Relaxed);
         self.batch_stop_flag.store(true, Ordering::Relaxed);
+        self.stop_server_copies();
         self.cancel_token.lock().await.cancel();
     }
 
@@ -1081,6 +1088,42 @@ impl ProviderState {
     /// finish. See [`Self::batch_stop_flag`].
     pub fn request_batch_stop(&self) {
         self.batch_stop_flag.store(true, Ordering::Relaxed);
+        self.stop_server_copies();
+    }
+
+    /// A clear Stop flag for the server copy `transfer_id`, raised by the
+    /// next Stop or cancel and by nothing else. A server copy stops between
+    /// two objects, so the soft Stop and the hard cancel mean the same to it.
+    fn register_server_copy(&self, transfer_id: &str) -> Arc<AtomicBool> {
+        let flag = Arc::new(AtomicBool::new(false));
+        self.server_copy_stops
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(transfer_id.to_string(), Arc::clone(&flag));
+        flag
+    }
+
+    /// Forget the flag of `transfer_id` once its copy has ended.
+    fn unregister_server_copy(&self, transfer_id: &str, flag: &Arc<AtomicBool>) {
+        let mut stops = self
+            .server_copy_stops
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // A later copy that reused the id owns the entry now.
+        if stops.get(transfer_id).is_some_and(|f| Arc::ptr_eq(f, flag)) {
+            stops.remove(transfer_id);
+        }
+    }
+
+    fn stop_server_copies(&self) {
+        for flag in self
+            .server_copy_stops
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .values()
+        {
+            flag.store(true, Ordering::Relaxed);
+        }
     }
 
     /// Fail-closed guard against a raw write into a crypt-bound session.
@@ -9829,17 +9872,18 @@ pub async fn provider_server_copy(
     let _op_guard = TransferOperationGuard::acquire(&state);
     drop(provider_lock);
 
-    // A Stop left from an earlier transfer must not stop this copy at its
-    // first object: every GUI transfer command starts from clear flags.
-    let _ = state.reset_cancel_state().await;
+    // The copy's own Stop flag: a Stop left from an earlier transfer does not
+    // stop it, and starting it does not clear the shared flags another
+    // transfer on this connection may still be honouring.
     let transfer_id =
         transfer_id.unwrap_or_else(|| format!("server-copy-{}", uuid::Uuid::new_v4()));
+    let _stop = ServerCopyStopRegistration::new(&state, &transfer_id);
     let events = Arc::new(crate::server_copy_events::ServerCopyEvents::new(
         Arc::new(AppHandleSink::new(app)),
         transfer_id,
         &from,
         &to,
-        state.batch_stop_flag.clone(),
+        Arc::clone(&_stop.flag),
     ));
     events.started();
     let handle = crate::transfer_dag_single_file::CopyProviderHandle::optional(provider)
@@ -9859,8 +9903,34 @@ pub async fn provider_server_copy(
             local_payload_bytes = outcome.metrics.local_payload_bytes,
             "Copy DAG completed"
         );
+        outcome.decision
     });
     events.finished(result)
+}
+
+/// A server copy's entry in [`ProviderState::server_copy_stops`], removed on
+/// every exit of the command.
+struct ServerCopyStopRegistration<'a> {
+    state: &'a ProviderState,
+    transfer_id: String,
+    flag: Arc<AtomicBool>,
+}
+
+impl<'a> ServerCopyStopRegistration<'a> {
+    fn new(state: &'a ProviderState, transfer_id: &str) -> Self {
+        Self {
+            state,
+            transfer_id: transfer_id.to_string(),
+            flag: state.register_server_copy(transfer_id),
+        }
+    }
+}
+
+impl Drop for ServerCopyStopRegistration<'_> {
+    fn drop(&mut self) {
+        self.state
+            .unregister_server_copy(&self.transfer_id, &self.flag);
+    }
 }
 
 /// Which digests this connection can produce for `path` without downloading
@@ -25684,6 +25754,43 @@ mod tests {
         for index in &outcome.succeeded {
             assert!(dir.path().join(format!("f{index}.bin")).exists());
         }
+    }
+
+    /// #1633 follow-up: a server copy starts from its own clear Stop flag, so
+    /// it neither inherits a Stop left from an earlier transfer nor clears
+    /// one another transfer is still honouring; the GUI's soft Stop and hard
+    /// cancel, which are global, reach it; its entry goes with it.
+    #[tokio::test]
+    async fn a_server_copy_has_its_own_stop_flag_that_the_global_stop_raises() {
+        let state = ProviderState::new();
+        state.request_batch_stop();
+        {
+            let copy = ServerCopyStopRegistration::new(&state, "copy-a");
+            assert!(!copy.flag.load(Ordering::SeqCst), "no inherited Stop");
+            assert!(
+                state.batch_stop_flag.load(Ordering::SeqCst),
+                "starting a copy must not clear another transfer's Stop"
+            );
+            state.request_batch_stop();
+            assert!(copy.flag.load(Ordering::SeqCst), "the soft Stop reaches it");
+        }
+        assert!(state.server_copy_stops.lock().unwrap().is_empty());
+
+        let _ = state.reset_cancel_state().await;
+        let copy = ServerCopyStopRegistration::new(&state, "copy-b");
+        let _ = state.reset_cancel_state().await;
+        state.request_cancel().await;
+        assert!(
+            copy.flag.load(Ordering::SeqCst),
+            "the hard cancel reaches it"
+        );
+
+        // An id reused while the first copy runs: the first one's end must
+        // not drop the second one's flag.
+        let again = ServerCopyStopRegistration::new(&state, "copy-b");
+        drop(copy);
+        state.request_batch_stop();
+        assert!(again.flag.load(Ordering::SeqCst));
     }
 
     /// The two Stop levels reach different flags. The soft one must leave

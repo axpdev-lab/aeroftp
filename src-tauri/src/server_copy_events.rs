@@ -13,13 +13,16 @@
 //! `progress` at all, and the GUI shows a copy without a count.
 //!
 //! A `progress` of this direction always carries `total_files`, so
-//! `transferred` and `total` are object counts, never bytes.
+//! `transferred` and `total` are object counts, never bytes. A `progress`
+//! whose total is 0 withdraws the count: the server refused to finish the
+//! copy and it goes on another way, so from there the copy has no count.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use crate::providers::server_copy_progress::stopped_copy_message;
 use crate::providers::{ProviderError, ServerCopyObserver};
+use crate::transfer_dag_single_file::CopyDecision;
 use crate::transfer_event_sink::TransferEventSink;
 use crate::{TransferEvent, TransferProgress};
 
@@ -139,16 +142,22 @@ impl ServerCopyEvents {
     }
 
     /// Send the terminal event of `result` and return what the command
-    /// answers: a stop is reported with what it left behind.
-    pub fn finished(&self, result: Result<(), ProviderError>) -> Result<(), String> {
+    /// answers: a stop is reported with what it left behind, and a copy the
+    /// server refused says that its data went through this computer.
+    pub fn finished(&self, result: Result<CopyDecision, ProviderError>) -> Result<(), String> {
         let copied = self.copied.load(Ordering::SeqCst);
         let total = self.total.load(Ordering::SeqCst);
         match result {
-            Ok(()) => {
-                let message = if total > 0 {
-                    format!("Copied {copied} of {total} objects server-side")
-                } else {
-                    "Copied server-side".to_string()
+            Ok(decision) => {
+                let message = match decision {
+                    CopyDecision::DownloadUpload { .. } => {
+                        "Copied through this computer: the server did not copy it itself"
+                            .to_string()
+                    }
+                    CopyDecision::ServerSide if total > 0 => {
+                        format!("Copied {copied} of {total} objects server-side")
+                    }
+                    CopyDecision::ServerSide => "Copied server-side".to_string(),
                 };
                 self.sink
                     .emit_transfer_event(self.event("complete", Some(message), None));
@@ -192,6 +201,12 @@ impl ServerCopyObserver for ServerCopyEvents {
 
     fn should_stop(&self) -> bool {
         self.stop.load(Ordering::Relaxed)
+    }
+
+    fn count_abandoned(&self) {
+        self.total.store(0, Ordering::SeqCst);
+        self.copied.store(0, Ordering::SeqCst);
+        self.emit_progress();
     }
 }
 
@@ -263,7 +278,7 @@ mod tests {
         events.planned(2, None);
         events.object_done("docs/a", None);
         events.object_done("docs/b", None);
-        assert_eq!(events.finished(Ok(())), Ok(()));
+        assert_eq!(events.finished(Ok(CopyDecision::ServerSide)), Ok(()));
         assert_eq!(
             shape(&sink),
             vec![
@@ -281,13 +296,46 @@ mod tests {
         );
     }
 
+    /// #1633 follow-up (external review F2): the server refused to finish a
+    /// counted copy and it went on through this computer. The count is
+    /// withdrawn with a progress of total 0, so a later count cannot add up
+    /// to the abandoned one, and the end says where the data went.
+    #[test]
+    fn an_abandoned_count_is_withdrawn_and_the_end_names_the_local_copy() {
+        let (sink, events) = events_for(false);
+        events.started();
+        events.planned(10, None);
+        events.object_done("docs/a", None);
+        events.count_abandoned();
+        let fallback = CopyDecision::DownloadUpload {
+            trigger: crate::transfer_dag_single_file::CopyFallbackTrigger::CapabilityUnavailable,
+        };
+        assert_eq!(events.finished(Ok(fallback)), Ok(()));
+        assert_eq!(
+            shape(&sink),
+            vec![
+                ("start".to_string(), None),
+                ("progress".to_string(), Some((0, 10, Some(10)))),
+                ("progress".to_string(), Some((1, 10, Some(10)))),
+                ("progress".to_string(), Some((0, 0, Some(0)))),
+                ("complete".to_string(), None),
+            ]
+        );
+        let last = sink.events.lock().unwrap().last().unwrap().clone();
+        let message = last.message.unwrap_or_default();
+        assert!(
+            message.starts_with("Copied through this computer"),
+            "{message}"
+        );
+    }
+
     /// A provider that copies in one request reports nothing between start
     /// and end: no progress with a made-up total.
     #[test]
     fn an_opaque_copy_sends_no_progress() {
         let (sink, events) = events_for(false);
         events.started();
-        assert_eq!(events.finished(Ok(())), Ok(()));
+        assert_eq!(events.finished(Ok(CopyDecision::ServerSide)), Ok(()));
         assert_eq!(
             shape(&sink),
             vec![("start".to_string(), None), ("complete".to_string(), None)]

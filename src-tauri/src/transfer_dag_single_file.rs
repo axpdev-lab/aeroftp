@@ -361,6 +361,39 @@ impl CopyProviderHandle {
         self.server_copy_observer.should_stop()
     }
 
+    /// The native copy was refused and the copy goes on another way: what it
+    /// counted no longer stands.
+    fn abandon_server_copy_count(&self) {
+        self.server_copy_observer.count_abandoned();
+    }
+
+    /// The handle a file-by-file folder copy gives each file: it keeps the
+    /// Stop, and drops each file's count, which would add up to a folder
+    /// total nobody planned.
+    fn stop_only(&self) -> Self {
+        Self {
+            slot: self.slot.clone(),
+            server_copy_observer: Arc::new(StopOnlyObserver(Arc::clone(
+                &self.server_copy_observer,
+            ))),
+        }
+    }
+}
+
+/// Forwards only [`ServerCopyObserver::should_stop`].
+struct StopOnlyObserver(Arc<dyn ServerCopyObserver>);
+
+impl ServerCopyObserver for StopOnlyObserver {
+    fn planned(&self, _objects: u64, _bytes: Option<u64>) {}
+
+    fn object_done(&self, _key: &str, _bytes: Option<u64>) {}
+
+    fn should_stop(&self) -> bool {
+        self.0.should_stop()
+    }
+}
+
+impl CopyProviderHandle {
     async fn transfer_capabilities(&self) -> Result<TransferCapabilities, ProviderError> {
         match &self.slot {
             CopyProviderSlot::Optional(provider) => provider
@@ -806,6 +839,7 @@ pub async fn execute_copy_dag(
                     error = %error,
                     "folder server copy refused, copying its files one by one"
                 );
+                provider.abandon_server_copy_count();
                 CopyFallbackTrigger::ServerRejected {
                     kind: TransferError::from_provider(&error).kind,
                 }
@@ -833,6 +867,7 @@ async fn copy_folder_by_files(
     // Children are joined with one `/`, so the roots lose a trailing one.
     let from_root = from.trim_end_matches('/');
     let to_root = to.trim_end_matches('/');
+    let provider = provider.stop_only();
     let folder_observer = Arc::new(FolderCopyObserver::new(Arc::clone(&observer)));
     let mut metrics = TransferDagMetrics::default();
     let mut copied_files: u64 = 0;
@@ -941,6 +976,7 @@ async fn execute_copy_file_dag(
             .expect("copy fallback trigger poisoned")
             .clone();
         if let Some(trigger) = trigger {
+            provider.abandon_server_copy_count();
             let fallback = TransferDagBuilder::shaped_copy(&TransferCapabilities::default());
             let temp = copy_temp_path()?;
             let fallback_result = run_copy_shape(
