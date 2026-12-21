@@ -3947,6 +3947,17 @@ impl ZohoWorkdriveProvider {
     }
 }
 
+impl ZohoWorkdriveProvider {
+    fn resume_account(&self) -> Option<String> {
+        self.sync_namespace_identity()
+            .or_else(|| self.account_email.clone())
+    }
+
+    fn resume_account_for_team_user(&self) -> Option<String> {
+        self.team_user_id.clone().or_else(|| self.resume_account())
+    }
+}
+
 #[async_trait]
 impl StorageProvider for ZohoWorkdriveProvider {
     fn sync_owner_identity(&self) -> Result<Option<zeroize::Zeroizing<String>>, ProviderError> {
@@ -3977,6 +3988,19 @@ impl StorageProvider for ZohoWorkdriveProvider {
 
     fn account_email(&self) -> Option<String> {
         self.account_email.clone()
+    }
+
+    fn sync_namespace_identity(&self) -> Option<String> {
+        let account_id = self
+            .account_id
+            .as_deref()
+            .filter(|account_id| !account_id.trim().is_empty())?;
+        let team_id = self
+            .team_id
+            .as_deref()
+            .filter(|team_id| !team_id.trim().is_empty())?;
+        self.connected
+            .then(|| serde_json::json!(["zohoworkdrive", account_id, team_id]).to_string())
     }
 
     async fn connect(&mut self) -> Result<(), ProviderError> {
@@ -4297,18 +4321,14 @@ impl StorageProvider for ZohoWorkdriveProvider {
             file.id
         );
         let this: &Self = self;
+        let account = self.resume_account_for_team_user();
         super::resume_http_download(
             local_path,
             local_path,
             &super::atomic_write::ResumeSource::new(
                 "zohoworkdrive",
                 self.config.api_domain(),
-                &super::atomic_write::ResumeSource::account(
-                    &self.profile_id,
-                    self.team_user_id
-                        .as_deref()
-                        .or(self.account_email.as_deref()),
-                ),
+                &super::atomic_write::ResumeSource::account(&self.profile_id, account.as_deref()),
                 &file.id,
             ),
             // Each request, the restart after a resume too, takes its own
@@ -9370,6 +9390,56 @@ mod tests {
             let docs = p.resolve_path("/Docs").await;
             assert!(matches!(docs, Err(ProviderError::NotConnected)), "{docs:?}");
         }
+    }
+
+    #[test]
+    fn zoho_identity_uses_account_and_team_ids_and_resume_prefers_team_user() {
+        let mut p = ZohoWorkdriveProvider::new(config("com"));
+        assert!(p.sync_namespace_identity().is_none());
+        p.connected = true;
+        p.account_id = Some("user-a".into());
+        p.team_id = Some("team-a".into());
+        p.account_email = Some("shared@example.test".into());
+        let stable = serde_json::json!(["zohoworkdrive", "user-a", "team-a"]).to_string();
+        assert_eq!(
+            p.sync_namespace_identity().as_deref(),
+            Some(stable.as_str())
+        );
+        assert_eq!(p.resume_account().as_deref(), Some(stable.as_str()));
+        assert!(!stable.contains("shared@example.test"));
+
+        p.team_user_id = Some("team-user".into());
+        assert_eq!(
+            p.resume_account_for_team_user().as_deref(),
+            Some("team-user")
+        );
+        p.team_user_id = None;
+        p.account_email = Some("renamed@example.test".into());
+        assert_eq!(
+            p.resume_account_for_team_user().as_deref(),
+            Some(stable.as_str())
+        );
+
+        p.account_id = Some("user-b".into());
+        assert_ne!(
+            p.sync_namespace_identity().as_deref(),
+            Some(stable.as_str())
+        );
+        p.account_id = Some("user-a".into());
+        p.team_id = Some("team-b".into());
+        assert_ne!(
+            p.sync_namespace_identity().as_deref(),
+            Some(stable.as_str())
+        );
+
+        p.account_id = None;
+        assert!(p.sync_namespace_identity().is_none());
+        assert_eq!(p.resume_account().as_deref(), Some("renamed@example.test"));
+        p.forget_connection();
+        assert!(p.account_id.is_none());
+        assert!(p.team_id.is_none());
+        assert!(p.account_email.is_none());
+        assert!(p.sync_namespace_identity().is_none());
     }
 
     /// A team folder trashed since connect is scanned by the trash listing
