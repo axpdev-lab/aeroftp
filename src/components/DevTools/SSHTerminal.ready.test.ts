@@ -11,10 +11,12 @@ const backend = vi.hoisted(() => ({
     steps: [] as string[],
     registered: [] as Array<() => void>,
     refuse: false,
+    opening: null as Promise<void> | null,
 }));
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(async (command: string) => {
     if (command.startsWith('ssh_shell_')) backend.steps.push(command);
     if (command === 'ssh_shell_open') {
+        await backend.opening;
         if (backend.refuse) throw 'The server refused to open a shell';
         return 'SSH shell opened [session:ssh-shell-7]';
     }
@@ -52,6 +54,7 @@ beforeEach(() => {
     backend.steps = [];
     backend.registered = [];
     backend.refuse = false;
+    backend.opening = null;
     host = document.createElement('div');
     document.body.append(host);
     root = createRoot(host);
@@ -98,4 +101,26 @@ it('shows a refused shell as an error and offers to start again', async () => {
     expect(backend.steps[backend.steps.length - 1]).toContain('The server refused to open a shell');
     expect(backend.steps).not.toContain('ssh_shell_ready');
     expect(host.querySelector<HTMLButtonElement>('button[title="devtools.terminalPanel.start"]')!.disabled).toBe(false);
+});
+
+it('closes the SSH session of a connected tab when the panel goes away', async () => {
+    await openSshShell();
+    await act(async () => root.render(null));
+    expect(backend.steps.filter(step => step === 'ssh_shell_close')).toHaveLength(1);
+});
+
+it.each(['tab', 'panel'])('closes a session whose %s was closed while it was opening', async (closed) => {
+    let opened = () => {};
+    backend.opening = new Promise(resolve => { opened = resolve; });
+    await openSshShell();
+    expect(backend.steps).toEqual(['ssh_shell_open']);
+    if (closed === 'tab') {
+        // The X of the last tab, the SSH one.
+        const closers = host.querySelectorAll<SVGElement>('svg.lucide-x');
+        await act(async () => closers[closers.length - 1].closest('button')!.click());
+    } else {
+        await act(async () => root.render(null));
+    }
+    await act(async () => opened());
+    expect(backend.steps).toEqual(['ssh_shell_open', 'ssh_shell_close']);
 });
