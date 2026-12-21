@@ -173,6 +173,51 @@ export const PROVIDER_MODE_GROUPS: ProviderModeGroup[] = [
         },
     },
     {
+        // Four surfaces of one Dosya account with three credential sets: the
+        // dos_ API key (API, and the password of WebDAV and SFTP, whose user
+        // is the account email) and the S3 key pair. Not shared.
+        id: 'dosya',
+        headerLabel: (t) => t('provider.modes.header', { name: 'Dosya' }),
+        headerProviderId: 'dosya',
+        headerName: 'Dosya',
+        headerDescription: (t) => t('protocol.dosyaDesc'),
+        modes: [
+            {
+                // Matched by protocol, like the other native modes.
+                protocol: 'dosya',
+                icon: methodIcon('API', { size: 14 }),
+                activeColor: 'text-sky-500',
+                label: 'API',
+                labelText: (t) => t('provider.modes.nativeApi'),
+                description: (t) => t('provider.modes.dosya.apiDescription'),
+            },
+            {
+                providerId: 'dosya-s3',
+                protocol: 's3',
+                icon: methodIcon('S3', { size: 14 }),
+                activeColor: 'text-amber-500',
+                label: 'S3',
+                description: (t) => t('provider.modes.dosya.s3Description'),
+            },
+            {
+                providerId: 'dosya-webdav',
+                protocol: 'webdav',
+                icon: methodIcon('WebDAV', { size: 14 }),
+                activeColor: 'text-emerald-500',
+                label: 'WebDAV',
+                description: (t) => t('provider.modes.dosya.webdavDescription'),
+            },
+            {
+                providerId: 'dosya-sftp',
+                protocol: 'sftp',
+                icon: methodIcon('SFTP', { size: 14 }),
+                activeColor: 'text-blue-500',
+                label: 'SFTP',
+                description: (t) => t('provider.modes.dosya.sftpDescription'),
+            },
+        ],
+    },
+    {
         id: 'filen',
         headerLabel: (t) => t('provider.modes.header', { name: 'Filen' }),
         headerProviderId: 'filen',

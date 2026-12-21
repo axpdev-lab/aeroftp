@@ -34888,6 +34888,11 @@ pub fn run() {
             provider_commands::kdrive_restore_from_trash,
             provider_commands::kdrive_permanently_delete_trash,
             provider_commands::kdrive_empty_trash,
+            // Dosya Trash
+            provider_commands::dosya_list_trash,
+            provider_commands::dosya_restore_from_trash,
+            provider_commands::dosya_permanently_delete_trash,
+            provider_commands::dosya_empty_trash,
             // Backblaze B2 native: hide / restore / permanent-delete
             provider_commands::b2_list_hidden,
             provider_commands::b2_restore_hidden,

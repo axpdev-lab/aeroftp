@@ -1270,6 +1270,7 @@ pub fn bridge_supported_protocols(src: &str) -> &'static [&'static str] {
             "cloudinary",
             "imagekit",
             "proton",
+            "dosya",
         ],
         "winscp" => &["ftp", "ftps", "sftp", "webdav", "s3"],
         "filezilla" => &["ftp", "ftps", "sftp", "s3"],

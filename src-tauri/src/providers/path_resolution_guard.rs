@@ -937,6 +937,7 @@ const SERVER_URL_SITES: &[(&str, &str, &str)] = &[
     ("b2.rs", "upload_url", "b2_get_upload_url hands each upload its URL with an upload token valid for that URL only, not the account token"),
     ("cloudinary.rs", "download_url", "built from the configured cloud, checked by validate_download_url, fetched without the API secret"),
     ("cloudinary.rs", "upload_url", "built from the configured API base, never read from an answer"),
+    ("dosya.rs", "header::LOCATION", "the presigned storage URL of a download grant: https only (http on loopback for the test double), fetched with no Authorization and no workspace hint, by a client that follows no redirect"),
     ("filelu.rs", "upload_url", "the upload server FileLu names, sent the upload session id the same answer issued, never the API key"),
     ("google_drive.rs", "nextpage", "nextPageToken is asked for in fields: a token sent back to the configured API as pageToken, never a URL"),
     ("google_drive.rs", "next_page", "next_page_token is sent back to the configured API as pageToken, never a URL"),

@@ -47,6 +47,7 @@ pub(super) fn manages_upload_retries_for(provider: super::ProviderType) -> bool 
             | ProviderType::Koofr
             | ProviderType::Internxt
             | ProviderType::Twake
+            | ProviderType::Dosya
             | ProviderType::GitLab
             | ProviderType::Filen
             | ProviderType::ZohoWorkdrive
