@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
-import { useState, useEffect, useCallback, useMemo } from 'react';
+import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { Trash2, AlertTriangle, X, RefreshCw, Loader2, Undo2, CornerUpLeft } from 'lucide-react';
 import { useTranslation } from '../i18n';
@@ -50,8 +50,16 @@ export function S3TrashManager({ onClose, onRefreshFiles }: S3TrashManagerProps)
   // Row currently running an operation, keyed by version_id, plus the mode.
   const [actionKey, setActionKey] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  // Empty-trash: null (idle), 'previewing' (dry-run in flight), or a summary to confirm.
-  const [emptyPreview, setEmptyPreview] = useState<EmptyTrashSummary | null>(null);
+  // Empty-trash: null (idle) or the dry-run summary to confirm, with the
+  // parameters it was computed for: the sweep runs with those, never with
+  // what the checkbox says by the time the user confirms.
+  const [emptyPreview, setEmptyPreview] = useState<{ summary: EmptyTrashSummary; includeNoncurrent: boolean } | null>(null);
+  const includeNoncurrentNow = useRef(includeNoncurrent);
+  // A summary is about the versions it counted: a change of scope drops it.
+  useEffect(() => {
+    includeNoncurrentNow.current = includeNoncurrent;
+    setEmptyPreview(null);
+  }, [includeNoncurrent]);
   const [emptyLoading, setEmptyLoading] = useState(false);
   // Per-version purge confirmation (irreversible).
   const [pendingPurge, setPendingPurge] = useState<TrashEntry | null>(null);
@@ -127,13 +135,16 @@ export function S3TrashManager({ onClose, onRefreshFiles }: S3TrashManagerProps)
   const previewEmptyTrash = async () => {
     setEmptyLoading(true);
     setError(null);
+    const asked = includeNoncurrent;
     try {
       const summary = await invoke<EmptyTrashSummary>('s3_empty_trash', {
         prefix: '',
-        includeNoncurrent,
+        includeNoncurrent: asked,
         dryRun: true,
       });
-      setEmptyPreview(summary);
+      // The scope changed while the dry-run ran: its count is not the one
+      // a confirmation would act on.
+      if (includeNoncurrentNow.current === asked) setEmptyPreview({ summary, includeNoncurrent: asked });
     } catch (err) {
       setError(String(err));
     } finally {
@@ -143,14 +154,16 @@ export function S3TrashManager({ onClose, onRefreshFiles }: S3TrashManagerProps)
 
   // Step 2: execute the sweep for real once the user approves.
   const confirmEmptyTrash = async () => {
+    const preview = emptyPreview;
     setEmptyPreview(null);
+    if (!preview) return;
     const logId = humanLog.logRaw('activity.trash_empty_start', 'INFO', { provider: 'S3', count: 0 });
     setEmptyLoading(true);
     setError(null);
     try {
       const summary = await invoke<EmptyTrashSummary>('s3_empty_trash', {
         prefix: '',
-        includeNoncurrent,
+        includeNoncurrent: preview.includeNoncurrent,
         dryRun: false,
       });
       humanLog.updateEntry(logId, { status: 'success', message: t(summary.count === 1 ? 'activity.trash_empty_objects_one' : 'activity.trash_empty_objects_many', { provider: 'S3', count: summary.count }) });
@@ -304,6 +317,7 @@ export function S3TrashManager({ onClose, onRefreshFiles }: S3TrashManagerProps)
             <input
               type="checkbox"
               checked={includeNoncurrent}
+              disabled={emptyLoading}
               onChange={e => setIncludeNoncurrent(e.target.checked)}
               className="accent-sky-500"
             />
@@ -372,13 +386,13 @@ export function S3TrashManager({ onClose, onRefreshFiles }: S3TrashManagerProps)
               <AlertTriangle size={18} className="text-amber-500 shrink-0 mt-0.5" />
               <p>
                 {(t('contextMenu.s3TrashEmptySummary') || 'This will permanently delete {count} object(s) ({bytes}). This cannot be undone.')
-                  .replace('{count}', String(emptyPreview.count))
-                  .replace('{bytes}', formatSize(emptyPreview.bytes))}
+                  .replace('{count}', String(emptyPreview.summary.count))
+                  .replace('{bytes}', formatSize(emptyPreview.summary.bytes))}
               </p>
             </div>
           }
           confirmLabel={t('contextMenu.emptyTrash')}
-          confirmDisabled={emptyPreview.count === 0}
+          confirmDisabled={emptyPreview.summary.count === 0}
           onCancel={() => setEmptyPreview(null)}
           onConfirm={confirmEmptyTrash}
         />
