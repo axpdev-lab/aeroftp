@@ -56,6 +56,7 @@ const CLOUD_SERVICES: DiscoverItem[] = [
     { id: 'filelu', name: 'FileLu', description: 'Multi-protocol cloud storage with API, FTP, WebDAV, S3 and Rsync (1 GB free)', protocol: 'filelu', badge: 'API', signupUrl: 'https://filelu.com', healthCheckUrl: 'https://filelu.com/api/', source: 'protocol' },
     { id: 'zohoworkdrive', name: 'Zoho WorkDrive', description: 'Team collaboration and storage (5 GB free)', protocol: 'zohoworkdrive', badge: 'OAuth', signupUrl: 'https://www.zoho.com/workdrive/', healthCheckUrl: 'https://www.zohoapis.com', source: 'protocol' },
     { id: 'drime', name: 'Drime', description: 'Cloud storage with API access (20 GB free)', protocol: 'drime', badge: 'API', signupUrl: 'https://drime.cloud', healthCheckUrl: 'https://app.drime.cloud', source: 'protocol' },
+    { id: 'dosya', name: 'Dosya', description: 'Cloud storage over its REST API, with trash, versions and share links (5 GB free)', protocol: 'dosya', badge: 'API', signupUrl: 'https://dosya.dev', healthCheckUrl: 'https://api.dosya.dev', helpUrl: 'https://dosya.dev/developer/api/', source: 'protocol', searchAliases: ['dosya', 'dosya.dev'] },
     { id: 'blomp', name: 'Blomp', description: 'Blomp (40 GB free, OpenStack Swift)', protocol: 'swift', providerId: 'blomp', badge: 'Swift', signupUrl: 'https://dashboard.blomp.com/register', healthCheckUrl: 'https://authenticate.blomp.com', helpUrl: 'https://support.blomp.com/viewforum.php?f=8', source: 'registry', searchAliases: ['swift', 'openstack', 'blomp'] },
     { id: 'twake', name: 'Twake Drive', description: 'Linagora Twake Workplace drive, now home of Cozy Cloud (5 GB free, EU)', protocol: 'twake', badge: 'OAuth', signupUrl: 'https://twake.app', source: 'protocol' },
     { id: 'jottacloud', name: 'Jottacloud', description: 'Norwegian cloud storage (5 GB free)', protocol: 'jottacloud', badge: 'API', signupUrl: 'https://www.jottacloud.com', healthCheckUrl: 'https://jottacloud.com', source: 'protocol' },
@@ -147,6 +148,7 @@ export const PROVIDER_HEALTH_URLS: Partial<Record<ProviderType, string>> = {
     imagekit: 'https://api.imagekit.io',
     uploadcare: 'https://api.uploadcare.com',
     cloudinary: 'https://api.cloudinary.com',
+    dosya: 'https://api.dosya.dev',
 };
 
 /** Maps provider/item IDs to i18n keys for translated descriptions */
@@ -234,6 +236,7 @@ export const DISCOVER_DESC_KEYS: Record<string, string> = {
     's3drive': 'protocol.discoverS3Drive',
     'yandexdisk-webdav': 'protocol.discoverYandexDiskWebdav',
     'drime': 'protocol.discoverDrimeCloud',
+    'dosya': 'protocol.discoverDosyaApi',
     'jottacloud': 'protocol.discoverJottacloud',
     'fourshared': 'protocol.discoverFourShared',
     'opendrive': 'protocol.discoverOpenDrive',

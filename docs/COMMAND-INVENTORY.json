@@ -574,7 +574,7 @@
     "mcp_tools_aliases": 38,
     "mcp_tools_primary": 40,
     "mcp_tools_total": 78,
-    "tauri_commands": 834
+    "tauri_commands": 838
   },
   "mcp": {
     "count": 78,
@@ -2049,6 +2049,10 @@
       "kdrive_restore_from_trash",
       "kdrive_permanently_delete_trash",
       "kdrive_empty_trash",
+      "dosya_list_trash",
+      "dosya_restore_from_trash",
+      "dosya_permanently_delete_trash",
+      "dosya_empty_trash",
       "b2_list_hidden",
       "b2_restore_hidden",
       "b2_permanent_delete",
@@ -2173,6 +2177,6 @@
       "checkpoint_endpoints",
       "checkpoint_forget_endpoint"
     ],
-    "count": 834
+    "count": 838
   }
 }

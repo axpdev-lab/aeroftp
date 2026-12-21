@@ -16,6 +16,7 @@ vi.mock('../hooks/useHumanizedLog', () => ({
 
 import { AzureTrashManager } from './AzureTrashManager';
 import { BoxTrashManager } from './BoxTrashManager';
+import { DosyaTrashManager } from './DosyaTrashManager';
 import { DropboxTrashManager } from './DropboxTrashManager';
 import { FileLuTrashManager } from './FileLuTrashManager';
 import { GoogleDriveTrashManager } from './GoogleDriveTrashManager';
@@ -80,6 +81,7 @@ const bulk = { selectAll: 'contextMenu.trashSelectAll', restoreButton: 'contextM
 const CASES: Case[] = [
     { name: 'Azure', Component: AzureTrashManager, restore: 'azure_undelete_blob', ...bulk },
     { name: 'Box', Component: BoxTrashManager, restore: 'box_restore_from_trash', ...bulk },
+    { name: 'Dosya', Component: DosyaTrashManager, restore: 'dosya_restore_from_trash', ...bulk },
     { name: 'Dropbox', Component: withPath(DropboxTrashManager, { currentPath: '/' }), restore: 'dropbox_restore_from_trash', ...bulk },
     { name: 'FileLu', Component: FileLuTrashManager, restore: 'filelu_restore_file', selectAll: 'common.selectAll', restoreButton: 'filelu.restoreSelected', xOnly: true },
     { name: 'Google Drive', Component: GoogleDriveTrashManager, restore: 'google_drive_restore_from_trash', ...bulk },
@@ -204,6 +206,7 @@ const del = { selectAll: 'contextMenu.trashSelectAll', opens: 'contextMenu.perma
 const empty = { opens: 'contextMenu.emptyTrash' };
 const CONFIRM_CASES: ConfirmCase[] = [
     { name: 'Box', Component: BoxTrashManager, ...del },
+    { name: 'Dosya', Component: DosyaTrashManager, ...empty },
     { name: 'Dropbox', Component: withPath(DropboxTrashManager, { currentPath: '/' }), ...del },
     { name: 'Google Drive', Component: GoogleDriveTrashManager, ...del },
     { name: 'Jottacloud', Component: JottacloudTrashManager, ...del },

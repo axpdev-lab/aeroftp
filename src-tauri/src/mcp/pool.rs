@@ -1162,7 +1162,7 @@ async fn create_provider_from_vault_with_reader(
                  Supported: FTP, FTPS, SFTP, WebDAV, S3, GitHub, GitLab, MEGA, Azure, \
                  Filen, Internxt, kDrive, Jottacloud, DrimeCloud, FileLu, Koofr, \
                  OpenDrive, YandexDisk, Swift, Immich, Twake Drive, ImageKit, Uploadcare, \
-                 Cloudinary, Backblaze B2. OAuth2 providers (Google Drive, Dropbox, \
+                 Cloudinary, Backblaze B2, Dosya. OAuth2 providers (Google Drive, Dropbox, \
                  OneDrive, Box, pCloud, Zoho) require valid tokens in vault.",
                 protocol, profile_name
             ));
@@ -1968,6 +1968,8 @@ mod tests {
             ("upload_care", ProviderType::Uploadcare),
             ("Upload-Care", ProviderType::Uploadcare),
             ("cloudinary", ProviderType::Cloudinary),
+            ("dosya", ProviderType::Dosya),
+            ("Dosya", ProviderType::Dosya),
             ("b2", ProviderType::Backblaze),
             ("backblaze", ProviderType::Backblaze),
             ("backblazeb2", ProviderType::Backblaze),

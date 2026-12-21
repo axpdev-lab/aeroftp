@@ -383,6 +383,7 @@ import { YandexTrashManager } from './components/YandexTrashManager';
 import { PCloudTrashManager } from './components/PCloudTrashManager';
 import { S3TrashManager } from './components/S3TrashManager';
 import { KDriveTrashManager } from './components/KDriveTrashManager';
+import { DosyaTrashManager } from './components/DosyaTrashManager';
 import { AzureTrashManager } from './components/AzureTrashManager';
 import { FilenNotesPanel } from './components/FilenNotesPanel';
 import { CompressDialog, CompressOptions } from './components/CompressDialog';
@@ -1652,6 +1653,7 @@ const App: React.FC = () => {
   const [showPCloudTrash, setShowPCloudTrash] = useState(false);
   const [showS3Trash, setShowS3Trash] = useState(false);
   const [showKDriveTrash, setShowKDriveTrash] = useState(false);
+  const [showDosyaTrash, setShowDosyaTrash] = useState(false);
   const [showAzureTrash, setShowAzureTrash] = useState(false);
   const [showNextcloudTrash, setShowNextcloudTrash] = useState(false);
   // The session and the backend connection generation the Nextcloud trash was
@@ -8069,9 +8071,9 @@ const App: React.FC = () => {
   });
 
   // --- Connection step logging helpers ---
-  const CLOUD_API_PROTOCOLS = ['mega', 'proton', 'googledrive', 'dropbox', 'onedrive', 'box', 'pcloud', 'fourshared', 'filen', 'internxt', 'kdrive', 'jottacloud', 'drime', 'zohoworkdrive', 'azure', 'filelu', 'koofr', 'opendrive', 'yandexdisk', 'github', 'gitlab'];
+  const CLOUD_API_PROTOCOLS = ['mega', 'proton', 'googledrive', 'dropbox', 'onedrive', 'box', 'pcloud', 'fourshared', 'filen', 'internxt', 'kdrive', 'jottacloud', 'drime', 'zohoworkdrive', 'azure', 'filelu', 'koofr', 'opendrive', 'yandexdisk', 'github', 'gitlab', 'dosya'];
   // Providers that support server-side copy (for context menu)
-  const SERVER_COPY_PROVIDERS = ['googledrive', 'dropbox', 'onedrive', 'box', 'pcloud', 's3', 'webdav', 'zohoworkdrive', 'mega', 'proton', 'kdrive', 'jottacloud', 'drime', 'koofr', 'yandexdisk'];
+  const SERVER_COPY_PROVIDERS = ['googledrive', 'dropbox', 'onedrive', 'box', 'pcloud', 's3', 'webdav', 'zohoworkdrive', 'mega', 'proton', 'kdrive', 'jottacloud', 'drime', 'koofr', 'yandexdisk', 'dosya'];
 
   const getProviderHostFallback = (protocol?: string, username?: string): string => {
     switch (protocol) {
@@ -8103,6 +8105,8 @@ const App: React.FC = () => {
         return 'api.imagekit.io';
       case 'uploadcare':
         return 'api.uploadcare.com';
+      case 'dosya':
+        return 'api.dosya.dev';
       case 'github':
         return 'api.github.com';
       default:
@@ -8145,6 +8149,16 @@ const App: React.FC = () => {
         server: params.server || 'api.uploadcare.com',
         port: params.port || 443,
         providerId: params.providerId || 'uploadcare',
+      };
+    }
+    if (protocol === 'dosya') {
+      // The API host is fixed: the key is the password, the user a placeholder.
+      return {
+        ...params,
+        server: 'api.dosya.dev',
+        port: 443,
+        username: params.username || 'api-key',
+        providerId: params.providerId || 'dosya',
       };
     }
     if (protocol === 'koofr') {
@@ -9620,6 +9634,8 @@ const App: React.FC = () => {
             ? 'ImageKit'
           : protocol === 'uploadcare'
             ? 'Uploadcare'
+          : protocol === 'dosya'
+            ? `Dosya ${effectiveParams.options?.bucket || ''}`.trim()
           : protocol === 'koofr'
             ? `Koofr ${effectiveParams.username}`
           : protocol === 'opendrive'
@@ -18752,6 +18768,7 @@ const App: React.FC = () => {
               case 'webdav': return 'Nextcloud';
               case 'kdrive': return 'kDrive';
               case 'drime': return 'Drime';
+              case 'dosya': return 'Dosya';
               case 'azure': return 'Azure Blob';
               case 's3': return 'S3';
               default: return currentProtocol?.toUpperCase() || 'Provider';
@@ -22818,6 +22835,12 @@ const App: React.FC = () => {
             onRefreshFiles={() => loadRemoteFiles(undefined, true)}
           />
         )}
+        {showDosyaTrash && (
+          <DosyaTrashManager
+            onClose={() => setShowDosyaTrash(false)}
+            onRefreshFiles={() => loadRemoteFiles(undefined, true)}
+          />
+        )}
         {showAzureTrash && (
           <AzureTrashManager
             onClose={() => setShowAzureTrash(false)}
@@ -23194,6 +23217,8 @@ const App: React.FC = () => {
                         ? 'ImageKit'
                       : normalizedParams.protocol === 'uploadcare'
                         ? 'Uploadcare'
+                      : normalizedParams.protocol === 'dosya'
+                        ? `Dosya ${normalizedParams.options?.bucket || ''}`.trim()
                         : normalizedParams.protocol === 'koofr'
                           ? `Koofr ${normalizedParams.username}`
                         : normalizedParams.protocol === 'opendrive'
@@ -24176,6 +24201,7 @@ const App: React.FC = () => {
                         opendrive: () => setShowOpenDriveTrash(true),
                         yandexdisk: () => setShowYandexTrash(true),
                         kdrive: () => setShowKDriveTrash(true),
+                        dosya: () => setShowDosyaTrash(true),
                         // pcloud: disabled: pCloud refuses its trash endpoints to OAuth
                         // access tokens. Verified live against a real account: listfolder
                         // returns result 0 while trash_list returns result 1000 "Log in

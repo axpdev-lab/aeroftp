@@ -293,6 +293,7 @@ fn capabilities() -> Value {
         proto_cap("Uploadcare", ProviderType::Uploadcare),
         proto_cap("Backblaze B2", ProviderType::Backblaze),
         proto_cap("Cloudinary", ProviderType::Cloudinary),
+        proto_cap("Dosya", ProviderType::Dosya),
     ];
 
     json!({
@@ -356,6 +357,7 @@ fn protocol_feature_key(pt: ProviderType) -> &'static str {
         ProviderType::Uploadcare => "uploadcare",
         ProviderType::Backblaze => "backblaze",
         ProviderType::Cloudinary => "cloudinary",
+        ProviderType::Dosya => "dosya",
         // Synthetic local mount provider; never reaches the MCP protocol table.
         ProviderType::AeroVaultMount => "aerovaultmount",
         ProviderType::Peer => "peer",

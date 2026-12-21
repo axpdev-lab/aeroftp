@@ -8,7 +8,7 @@ import { X, Plus, Loader2, Wifi, WifiOff, Cloud, CloudOff, Server, Lock, ShieldC
 import { Bucket } from './connectionMethodIcons';
 import { FtpSession, SessionStatus, ProviderType } from '../types';
 import type { LocalTab } from '../types/aerofile';
-import { MegaLogo, BoxLogo, PCloudLogo, AzureLogo, FilenLogo, FourSharedLogo, ZohoWorkDriveLogo, InternxtLogo, KDriveLogo, JottacloudLogo, DrimeCloudLogo, FileLuLogo, KoofrLogo, OpenDriveLogo, YandexDiskLogo, GitHubLogo, GitLabLogo, ImmichLogo, TwakeLogo, PROVIDER_LOGOS } from './ProviderLogos';
+import { MegaLogo, BoxLogo, PCloudLogo, AzureLogo, FilenLogo, FourSharedLogo, ZohoWorkDriveLogo, InternxtLogo, KDriveLogo, JottacloudLogo, DrimeCloudLogo, FileLuLogo, KoofrLogo, OpenDriveLogo, YandexDiskLogo, GitHubLogo, GitLabLogo, ImmichLogo, TwakeLogo, DosyaLogo, PROVIDER_LOGOS } from './ProviderLogos';
 import { useTranslation } from '../i18n';
 import { middleClickClose } from '../utils/middleClick';
 
@@ -158,6 +158,8 @@ const ProviderIcon: React.FC<{
             return <span className={opacityClass}><ImmichLogo size={size} /></span>;
         case 'twake':
             return <span className={opacityClass}><TwakeLogo size={size} /></span>;
+        case 'dosya':
+            return <span className={opacityClass}><DosyaLogo size={size} /></span>;
         case 'backblaze':
             return <Flame size={size} className={`${combinedClass} text-red-600`} />;
         case 'sftp':
@@ -197,6 +199,7 @@ const getProviderColor = (protocol: ProviderType | undefined): string => {
         case 'gitlab': return 'text-orange-500';
         case 'immich': return 'text-indigo-500';
         case 'twake': return 'text-sky-500';
+        case 'dosya': return 'text-green-600';
         case 'backblaze': return 'text-red-600';
         case 'sftp':
         case 'scp': return 'text-emerald-500';   // SFTP/SCP - emerald (lock)

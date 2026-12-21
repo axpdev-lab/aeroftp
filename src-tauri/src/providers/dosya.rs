@@ -1,0 +1,4653 @@
+//! Dosya Storage Provider: the native REST API of dosya.dev
+//!
+//! Auth: `Authorization: Bearer dos_...`, the API key created in Profile >
+//! API keys, stored as the profile password. One profile reads and writes one
+//! workspace: the `workspace_id` option, or the only workspace the key
+//! reaches. The API is addressed by id (`fld_...`, `file_...`); the
+//! workspace root has no folder id. Paths resolve through a path to folder id
+//! cache primed from `GET /api/folders/tree` and filled by listings; files are
+//! found by listing their folder.
+//!
+//! Reference: <https://dosya.dev/developer/api/> and the rclone `dosya`
+//! backend Dosya wrote (rclone v1.76). The behaviour below follows both:
+//!
+//! - Upload: `POST /api/upload/init`, then one `PUT /api/upload/<session>`
+//!   when the server answers no `resumable` layout (up to 50 MiB), else the
+//!   parts of the layout the server chose (part 1 alone first: the server
+//!   opens the storage upload on it), then `POST .../complete`. A failed
+//!   upload releases its session (`DELETE /api/upload/<session>`), and an
+//!   init refused with `concurrent_upload_limit` waits for a free slot.
+//! - Download: `GET /api/files/<id>/download` answers 302 to a presigned
+//!   storage URL, which is fetched WITHOUT the `Authorization` header (the
+//!   storage refuses a request that carries both, and the key must not leave
+//!   the API). The client follows no redirect at all.
+//! - Delete: always with an explicit flag, `trash_only=1` by default and
+//!   `permanent=1` for a purge. A bare `DELETE` purges an item that is
+//!   already in the trash, so it is never sent.
+
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
+
+use crate::providers::HttpResultExt;
+use async_trait::async_trait;
+use bytes::Bytes;
+use reqwest::header::{HeaderValue, AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE};
+use reqwest::{Method, StatusCode};
+use secrecy::{ExposeSecret, SecretString};
+use serde::{Deserialize, Deserializer};
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::Duration;
+
+use super::{
+    response_bytes_with_limit, sanitize_api_error, FileVersion, HttpRetryConfig, ProviderConfig,
+    ProviderError, ProviderTransferExecutorKind, ProviderType, RemoteEntry, ShareLinkCapabilities,
+    ShareLinkInfo, ShareLinkOptions, ShareLinkResult, StorageInfo, StorageProvider,
+    TransferOptimizationHints, AEROFTP_USER_AGENT, MAX_DOWNLOAD_TO_BYTES,
+};
+
+/// The documented API base. Fixed: tests point a provider at a local double
+/// through `api_base` directly.
+pub const DOSYA_API_BASE: &str = "https://api.dosya.dev/api";
+
+/// The host of [`DOSYA_API_BASE`], for the surfaces that show a host.
+pub const DOSYA_API_HOST: &str = "api.dosya.dev";
+
+/// Files asked per listing page: the largest the API serves.
+const LIST_PER_PAGE: u32 = 500;
+/// A listing that still names pages past this is an error, not a shorter one.
+const LIST_MAX_PAGES: u32 = 10_000;
+/// The largest file the API takes in one PUT: above it the init answers a
+/// part layout. Also the most an upload holds in memory for that PUT.
+const SINGLE_PUT_MAX: u64 = 52_428_800;
+/// The largest part a layout may ask for before it is refused: every part
+/// is held in memory while it is sent (the documented size is 10 MiB).
+const PART_MAX: u64 = 64 * 1024 * 1024;
+/// Parts of one file in flight after part 1 (rclone's default).
+const PART_CONCURRENCY: usize = 4;
+/// Wait between two inits refused with `concurrent_upload_limit`.
+const UPLOAD_SLOT_WAIT: Duration = Duration::from_secs(5);
+/// How long an upload waits for a free slot: the server retires an idle
+/// session after 10 minutes, so a slot frees up within that.
+const UPLOAD_SLOT_MAX_WAIT: Duration = Duration::from_secs(600);
+/// A release of an upload session is best effort and bounded.
+const SESSION_RELEASE_TIMEOUT: Duration = Duration::from_secs(10);
+/// A folder purge answers 202 with `complete:false` while it works in
+/// bounded passes; it is sent again at most this many times.
+const FOLDER_DELETE_MAX_PASSES: u32 = 1_000;
+/// Search results asked per page (the API's maximum).
+const SEARCH_PER_PAGE: u32 = 100;
+/// Search pages read before a search stops with the results it has.
+const SEARCH_MAX_PAGES: u32 = 50;
+/// The shortest password a share link accepts.
+const SHARE_PASSWORD_MIN_CHARS: usize = 8;
+/// Longest file name, in characters, after the server trims it.
+const FILE_NAME_MAX_CHARS: usize = 255;
+/// Longest folder name segment, in characters.
+const FOLDER_NAME_MAX_CHARS: usize = 100;
+/// Parallel transfer workers (clones sharing the client and the caches).
+const DOSYA_TRANSFER_MAX_SESSIONS: u16 = 4;
+/// The header that tells the API which workspace an id written a moment ago
+/// lives in (its id index lags about a second behind a write).
+const WORKSPACE_HINT: &str = "x-dosya-workspace";
+/// The source modification time an upload stores, Unix seconds.
+const SOURCE_MTIME: &str = "x-dosya-source-mtime";
+/// The SHA-256 a single PUT is checked against by the server.
+const SHA256_HEADER: &str = "x-dosya-sha256";
+
+#[cfg(debug_assertions)]
+fn dosya_log(msg: &str) {
+    eprintln!("[dosya] {}", msg);
+}
+
+#[cfg(not(debug_assertions))]
+fn dosya_log(_msg: &str) {}
+
+// ─── Config ───
+
+/// What a Dosya profile holds: the API key and, optionally, the workspace.
+#[derive(Clone)]
+pub struct DosyaConfig {
+    pub api_key: SecretString,
+    /// `ws_...`; `None` adopts the only workspace the key reaches.
+    pub workspace_id: Option<String>,
+    pub initial_path: Option<String>,
+}
+
+impl std::fmt::Debug for DosyaConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DosyaConfig")
+            .field("api_key", &"<redacted>")
+            .field("workspace_id", &self.workspace_id)
+            .field("initial_path", &self.initial_path)
+            .finish()
+    }
+}
+
+impl DosyaConfig {
+    /// The API key from the profile password (the username is not used), and
+    /// the workspace from the `workspace_id` option.
+    pub fn from_provider_config(config: &ProviderConfig) -> Result<Self, ProviderError> {
+        let key = config
+            .password
+            .as_deref()
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+            .ok_or_else(|| {
+                ProviderError::InvalidConfig(
+                    "Dosya API key is required (Profile > API keys on dosya.dev, starts with dos_)"
+                        .into(),
+                )
+            })?;
+        if HeaderValue::from_str(&format!("Bearer {key}")).is_err() {
+            return Err(ProviderError::InvalidConfig(
+                "The Dosya API key holds characters an HTTP header cannot carry".into(),
+            ));
+        }
+        // `workspace_id` from the CLI, rclone and launch URLs; `bucket` from
+        // the connection form, which keeps it where the S3 mode of the same
+        // account keeps its workspace.
+        let workspace_id = ["workspace_id", "workspace", "bucket"]
+            .iter()
+            .filter_map(|key| config.extra.get(*key))
+            .map(|w| w.trim())
+            .find(|w| !w.is_empty())
+            .map(str::to_string);
+        Ok(Self {
+            api_key: SecretString::from(key.to_string()),
+            workspace_id,
+            initial_path: config.initial_path.clone(),
+        })
+    }
+}
+
+// ─── API shapes ───
+
+/// A timestamp the API sends as Unix seconds, integer or fractional; also
+/// read from a numeric string. Anything else is no time.
+fn de_unix<'de, D: Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error> {
+    let value = Option::<serde_json::Value>::deserialize(d)?;
+    Ok(match value {
+        Some(serde_json::Value::Number(n)) => n.as_f64(),
+        Some(serde_json::Value::String(s)) => s.trim().parse().ok(),
+        _ => None,
+    })
+}
+
+/// A flag the API sends as `true`/`false` or `1`/`0`.
+fn de_flag<'de, D: Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+    let value = Option::<serde_json::Value>::deserialize(d)?;
+    Ok(match value {
+        Some(serde_json::Value::Bool(b)) => b,
+        Some(serde_json::Value::Number(n)) => n.as_i64().unwrap_or(0) != 0,
+        _ => false,
+    })
+}
+
+/// A size the API sends as a number or a numeric string.
+fn de_u64<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
+    let value = Option::<serde_json::Value>::deserialize(d)?;
+    Ok(match value {
+        Some(serde_json::Value::Number(n)) => n.as_u64().unwrap_or(0),
+        Some(serde_json::Value::String(s)) => s.trim().parse().unwrap_or(0),
+        _ => 0,
+    })
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ApiError {
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    error_code: Option<String>,
+    #[serde(default)]
+    max_concurrent_uploads: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Envelope {
+    #[serde(default)]
+    ok: Option<bool>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct Workspace {
+    id: String,
+    #[serde(default)]
+    name: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct WorkspacesResponse {
+    #[serde(default)]
+    workspaces: Vec<Workspace>,
+    #[serde(default)]
+    user_email: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct Storage {
+    #[serde(default, deserialize_with = "de_u64")]
+    used: u64,
+    #[serde(default, deserialize_with = "de_u64")]
+    total: u64,
+    #[serde(default)]
+    free: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WorkspaceResponse {
+    #[serde(default)]
+    storage: Storage,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct FolderRow {
+    id: String,
+    name: String,
+    #[serde(default)]
+    parent_id: Option<String>,
+    #[serde(default, deserialize_with = "de_unix")]
+    created_at: Option<f64>,
+    #[serde(default, deserialize_with = "de_unix")]
+    updated_at: Option<f64>,
+    #[serde(default, deserialize_with = "de_unix")]
+    deleted_at: Option<f64>,
+    #[serde(default, deserialize_with = "de_flag")]
+    is_trash_root: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct FileRow {
+    id: String,
+    name: String,
+    #[serde(default, deserialize_with = "de_u64")]
+    size_bytes: u64,
+    #[serde(default)]
+    mime_type: Option<String>,
+    #[serde(default, deserialize_with = "de_unix")]
+    created_at: Option<f64>,
+    #[serde(default, deserialize_with = "de_unix")]
+    updated_at: Option<f64>,
+    #[serde(default, deserialize_with = "de_unix")]
+    deleted_at: Option<f64>,
+    #[serde(default)]
+    folder_id: Option<String>,
+    #[serde(default)]
+    content_hash: Option<String>,
+    #[serde(default)]
+    current_version: Option<u64>,
+    #[serde(default, deserialize_with = "de_flag")]
+    is_trash_root: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct Pagination {
+    #[serde(default)]
+    total_pages: Option<u32>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ListResponse {
+    #[serde(default)]
+    folders: Vec<FolderRow>,
+    #[serde(default)]
+    files: Vec<FileRow>,
+    #[serde(default)]
+    pagination: Option<Pagination>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TreeResponse {
+    #[serde(default)]
+    folders: Vec<FolderRow>,
+}
+
+#[derive(Debug, Deserialize)]
+struct FolderCreated {
+    folder: FolderRef,
+    #[serde(default)]
+    created_count: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct FolderRef {
+    id: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct NameReply {
+    #[serde(default)]
+    name: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CopyReply {
+    file_id: String,
+    #[serde(default)]
+    name: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DeleteReply {
+    #[serde(default)]
+    permanent: Option<bool>,
+    #[serde(default)]
+    complete: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Resumable {
+    #[serde(default, deserialize_with = "de_u64")]
+    part_size: u64,
+    #[serde(default, deserialize_with = "de_u64")]
+    total_parts: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct InitResponse {
+    session_id: String,
+    #[serde(default)]
+    file_name: Option<String>,
+    #[serde(default)]
+    resumable: Option<Resumable>,
+}
+
+#[derive(Debug, Deserialize)]
+struct UploadedFile {
+    #[serde(default, deserialize_with = "de_u64")]
+    size_bytes: u64,
+    #[serde(default)]
+    content_hash: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct UploadDone {
+    file: UploadedFile,
+}
+
+#[derive(Debug, Deserialize)]
+struct SessionStatus {
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    file_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct VersionRow {
+    #[serde(default, deserialize_with = "de_u64")]
+    version_number: u64,
+    #[serde(default, deserialize_with = "de_u64")]
+    size_bytes: u64,
+    #[serde(default, deserialize_with = "de_unix")]
+    created_at: Option<f64>,
+    #[serde(default)]
+    uploader_name: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct VersionsResponse {
+    #[serde(default)]
+    current_version: Option<u64>,
+    #[serde(default)]
+    versions: Vec<VersionRow>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RestoreReply {
+    #[serde(default)]
+    version: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ShareLink {
+    #[serde(default, alias = "link_id")]
+    id: Option<String>,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default, deserialize_with = "de_unix")]
+    created_at: Option<f64>,
+    #[serde(default, deserialize_with = "de_unix")]
+    expires_at: Option<f64>,
+    #[serde(default, deserialize_with = "de_flag")]
+    is_password_protected: bool,
+    #[serde(default, deserialize_with = "de_flag")]
+    is_revoked: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct ShareCreated {
+    link: ShareLink,
+}
+
+#[derive(Debug, Deserialize)]
+struct ShareList {
+    #[serde(default)]
+    links: Vec<ShareLink>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SearchPagination {
+    #[serde(default, deserialize_with = "de_flag")]
+    has_more: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct SearchResponse {
+    #[serde(default)]
+    files: Vec<FileRow>,
+    #[serde(default)]
+    folders: Vec<FolderRow>,
+    #[serde(default)]
+    pagination: Option<SearchPagination>,
+}
+
+/// What a path names on the server.
+#[derive(Debug, Clone)]
+enum Item {
+    Root,
+    Folder(FolderRow),
+    File(FileRow),
+}
+
+/// One folder's listing, every page read, each id once.
+#[derive(Debug, Default)]
+struct Listing {
+    folders: Vec<FolderRow>,
+    files: Vec<FileRow>,
+}
+
+// ─── Helpers ───
+
+/// RFC 3339 of a Unix time in seconds, to the second.
+fn rfc3339(secs: Option<f64>) -> Option<String> {
+    let secs = secs?;
+    if !secs.is_finite() || secs <= 0.0 {
+        return None;
+    }
+    chrono::DateTime::from_timestamp(secs.trunc() as i64, 0)
+        .map(|d| d.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+}
+
+/// The SHA-256 a file row carries, lowercase hex, when it is one.
+fn sha256_of(row: &FileRow) -> Option<String> {
+    let hash = row.content_hash.as_deref()?.trim().to_ascii_lowercase();
+    (hash.len() == 64 && hash.chars().all(|c| c.is_ascii_hexdigit())).then_some(hash)
+}
+
+/// Whether a name the server listed can be a path segment here.
+fn listable_name(name: &str) -> bool {
+    !name.is_empty() && name != "." && name != ".." && !name.contains('/')
+}
+
+/// Why a name cannot be stored under exactly that name, or `None`. The server
+/// strips path separators and control characters before it stores a name, so
+/// a name holding one would land under another name than the path asks for.
+fn name_refusal(name: &str, folder: bool) -> Option<String> {
+    let max = if folder {
+        FOLDER_NAME_MAX_CHARS
+    } else {
+        FILE_NAME_MAX_CHARS
+    };
+    if name.is_empty() || name == "." || name == ".." {
+        return Some(format!("'{name}' is not a name Dosya can store"));
+    }
+    if name.chars().count() > max {
+        return Some(format!(
+            "Dosya {} names hold at most {max} characters",
+            if folder { "folder" } else { "file" }
+        ));
+    }
+    if name.contains(['/', '\\']) || name.chars().any(char::is_control) {
+        return Some(format!(
+            "'{}' holds a path separator or a control character, which Dosya removes from names",
+            name.escape_debug()
+        ));
+    }
+    if name.trim() != name {
+        return Some(format!(
+            "'{name}' starts or ends with a space, which Dosya trims from names"
+        ));
+    }
+    None
+}
+
+/// Whether a presigned download URL may be fetched: https, or http on a
+/// loopback host (a local test double).
+fn fetchable_grant(url: &reqwest::Url) -> bool {
+    match url.scheme() {
+        "https" => url.host_str().is_some(),
+        "http" => matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]")),
+        _ => false,
+    }
+}
+
+fn unix_mtime(time: Option<std::time::SystemTime>) -> Option<u64> {
+    time?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_secs())
+        .filter(|s| *s > 0)
+}
+
+// ─── Provider ───
+
+/// The native Dosya backend. See the module documentation.
+pub struct DosyaProvider {
+    config: DosyaConfig,
+    client: reqwest::Client,
+    api_base: String,
+    connected: bool,
+    current_path: String,
+    workspace_id: String,
+    workspace_name: String,
+    account_email: Option<String>,
+    /// Absolute folder path (never `/`) to its `fld_` id.
+    folder_ids: HashMap<String, String>,
+    tree_primed: bool,
+    retry: HttpRetryConfig,
+    slot_wait: Duration,
+    slot_max_wait: Duration,
+}
+
+impl DosyaProvider {
+    /// Build the provider and its HTTP client, with the limits of
+    /// [`crate::providers::http_limits`]. Nothing is sent until `connect`.
+    ///
+    /// The client follows no redirect: the only one the API answers is the
+    /// download grant, read by hand and fetched without the key.
+    pub fn new(config: DosyaConfig) -> Self {
+        let client = reqwest::Client::builder()
+            .user_agent(AEROFTP_USER_AGENT)
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(crate::providers::http_limits::limit(Duration::from_secs(
+                30,
+            )))
+            .read_timeout(crate::providers::http_limits::limit(
+                crate::providers::http_limits::READ_TIMEOUT,
+            ))
+            .build()
+            .unwrap_or_default();
+        Self {
+            config,
+            client,
+            api_base: DOSYA_API_BASE.to_string(),
+            connected: false,
+            current_path: "/".into(),
+            workspace_id: String::new(),
+            workspace_name: String::new(),
+            account_email: None,
+            folder_ids: HashMap::new(),
+            tree_primed: false,
+            retry: HttpRetryConfig::default(),
+            slot_wait: UPLOAD_SLOT_WAIT,
+            slot_max_wait: UPLOAD_SLOT_MAX_WAIT,
+        }
+    }
+
+    fn clone_worker(&self) -> Self {
+        Self {
+            config: self.config.clone(),
+            client: self.client.clone(),
+            api_base: self.api_base.clone(),
+            connected: self.connected,
+            current_path: self.current_path.clone(),
+            workspace_id: self.workspace_id.clone(),
+            workspace_name: self.workspace_name.clone(),
+            account_email: self.account_email.clone(),
+            folder_ids: self.folder_ids.clone(),
+            tree_primed: self.tree_primed,
+            retry: self.retry.clone(),
+            slot_wait: self.slot_wait,
+            slot_max_wait: self.slot_max_wait,
+        }
+    }
+
+    /// The workspace this session reads and writes (empty before `connect`).
+    pub fn workspace_id(&self) -> &str {
+        &self.workspace_id
+    }
+
+    fn url(&self, path_and_query: &str) -> String {
+        format!("{}{}", self.api_base, path_and_query)
+    }
+
+    fn bearer(&self) -> Result<HeaderValue, ProviderError> {
+        let mut value =
+            HeaderValue::from_str(&format!("Bearer {}", self.config.api_key.expose_secret()))
+                .map_err(|_| ProviderError::AuthenticationFailed("Invalid Dosya API key".into()))?;
+        value.set_sensitive(true);
+        Ok(value)
+    }
+
+    fn ws(&self) -> String {
+        urlencoding::encode(&self.workspace_id).into_owned()
+    }
+
+    /// Send one API request: the key on it, the workspace hint on a by-id
+    /// route, a JSON body when given. A refusal (429) is retried after its
+    /// `Retry-After`; a 5xx only when `safe` (a read, or a write that is
+    /// harmless to repeat); a 409 or any other answer never.
+    async fn send(
+        &self,
+        method: Method,
+        path_and_query: &str,
+        body: Option<&serde_json::Value>,
+        by_id: bool,
+        safe: bool,
+    ) -> Result<reqwest::Response, ProviderError> {
+        let url = self.url(path_and_query);
+        let bearer = self.bearer()?;
+        let hint = HeaderValue::from_str(&self.workspace_id).ok();
+        let body = body.map(|b| b.to_string());
+        let config = if safe {
+            self.retry.clone().for_safe_operation()
+        } else {
+            self.retry.clone()
+        };
+        let resp = super::send_with_retry_replayable(
+            &self.client,
+            || {
+                let mut req = self
+                    .client
+                    .request(method.clone(), &url)
+                    .header(AUTHORIZATION, bearer.clone());
+                if by_id {
+                    if let Some(hint) = &hint {
+                        req = req.header(WORKSPACE_HINT, hint.clone());
+                    }
+                }
+                if let Some(body) = &body {
+                    req = req
+                        .header(CONTENT_TYPE, "application/json")
+                        .body(body.clone());
+                }
+                req
+            },
+            &config,
+        )
+        .await
+        .map_http_err(|e| {
+            ProviderError::NetworkError(format!("Dosya request failed: {}", e.without_url()))
+        })?;
+        dosya_log(&format!(
+            "{} {} -> {}",
+            method,
+            path_and_query.split('?').next().unwrap_or(""),
+            resp.status().as_u16()
+        ));
+        Ok(resp)
+    }
+
+    /// A successful answer as `T`, after checking the `ok` field of its
+    /// envelope; any other answer through [`Self::classify`].
+    async fn json<T: serde::de::DeserializeOwned>(
+        resp: reqwest::Response,
+        what: &str,
+    ) -> Result<T, ProviderError> {
+        let status = resp.status();
+        let body = response_bytes_with_limit(resp, 16 * 1024 * 1024).await?;
+        if !status.is_success() {
+            return Err(Self::classify(
+                status.as_u16(),
+                &String::from_utf8_lossy(&body),
+                what,
+            ));
+        }
+        if let Ok(Envelope { ok: Some(false) }) = serde_json::from_slice::<Envelope>(&body) {
+            return Err(Self::classify(400, &String::from_utf8_lossy(&body), what));
+        }
+        serde_json::from_slice(&body).map_err(|e| {
+            ProviderError::ParseError(format!(
+                "{what}: unexpected Dosya answer ({})",
+                super::json_parse_error(&e)
+            ))
+        })
+    }
+
+    /// A successful answer whose body is not needed, after the same checks.
+    async fn expect_ok(resp: reqwest::Response, what: &str) -> Result<(), ProviderError> {
+        Self::json::<serde_json::Value>(resp, what)
+            .await
+            .map(|_| ())
+    }
+
+    async fn error_from(resp: reqwest::Response, what: &str) -> ProviderError {
+        let status = resp.status().as_u16();
+        let body = super::error_body_excerpt(resp, 16 * 1024).await;
+        Self::classify(status, &body, what)
+    }
+
+    /// The error of a refused request, by HTTP status and `error_code`. The
+    /// body is `{ok:false, error, error_code}` from the API, or plain text
+    /// from the edge in front of it (`error code: 1015`).
+    fn classify(status: u16, body: &str, what: &str) -> ProviderError {
+        let parsed = serde_json::from_str::<ApiError>(body).unwrap_or_default();
+        let detail = parsed
+            .error
+            .as_deref()
+            .map(sanitize_api_error)
+            .filter(|m| !m.trim().is_empty())
+            .unwrap_or_else(|| sanitize_api_error(body));
+        let code = parsed.error_code.as_deref().unwrap_or("");
+        let lower = detail.to_ascii_lowercase();
+        match (status, code) {
+            (_, "concurrent_upload_limit") => ProviderError::ServerError(format!(
+                "{what}: Dosya allows {} uploads in flight per user and they are all taken ({detail})",
+                parsed
+                    .max_concurrent_uploads
+                    .map(|n| n.to_string())
+                    .unwrap_or_else(|| "a fixed number of".into())
+            )),
+            (_, "hash_mismatch") | (_, "upload_declared_size_mismatch") => {
+                ProviderError::TransferFailed(format!(
+                    "{what}: Dosya received other bytes than were sent ({detail})"
+                ))
+            }
+            (_, "version_conflict") => {
+                ProviderError::AlreadyExists(format!("{what}: {detail}"))
+            }
+            (401, _) => ProviderError::AuthenticationFailed(format!(
+                "Dosya refused the API key ({detail}): check that it is current and not revoked"
+            )),
+            (403, _) if lower.contains("anchored") => ProviderError::PermissionDenied(format!(
+                "{what}: this Dosya API key is anchored at a folder, and such a key works only over WebDAV or the S3 gateway: use one of those, or a key reaching the whole workspace ({detail})"
+            )),
+            (403, _) if lower.contains("surface") => ProviderError::PermissionDenied(format!(
+                "{what}: this Dosya API key does not allow the REST API: enable it for the key or use a protocol it allows ({detail})"
+            )),
+            (403, _) => ProviderError::PermissionDenied(format!("{what}: {detail}")),
+            (404, _) => ProviderError::NotFound(what.to_string()),
+            (409, _) => ProviderError::AlreadyExists(format!("{what}: {detail}")),
+            (411, _) => ProviderError::TransferFailed(format!("{what}: {detail}")),
+            (413, _) => ProviderError::FileTooLarge(format!("{what}: {detail}")),
+            (400, _)
+                if lower.contains("storage")
+                    || lower.contains("quota")
+                    || lower.contains("not enough space") =>
+            {
+                ProviderError::QuotaExceeded(format!("{what}: {detail}"))
+            }
+            (400, _) if lower.contains("size limit") || lower.contains("too large") => {
+                ProviderError::FileTooLarge(format!("{what}: {detail}"))
+            }
+            (429, _) => ProviderError::ServerError(format!(
+                "{what}: rate limited by Dosya, try again later ({detail})"
+            )),
+            (500..=599, _) => {
+                ProviderError::ServerError(format!("{what}: Dosya answered HTTP {status} ({detail})"))
+            }
+            _ => ProviderError::Other(format!("{what}: Dosya answered HTTP {status}: {detail}")),
+        }
+    }
+
+    // ─── Paths ───
+
+    fn normalize_path(path: &str) -> String {
+        // Spaces are part of a name: ` a` and `a ` are not `a`.
+        let mut parts: Vec<&str> = Vec::new();
+        for seg in path.split('/') {
+            match seg {
+                "" | "." => {}
+                ".." => {
+                    parts.pop();
+                }
+                s => parts.push(s),
+            }
+        }
+        if parts.is_empty() {
+            "/".into()
+        } else {
+            format!("/{}", parts.join("/"))
+        }
+    }
+
+    fn resolve_path(&self, path: &str) -> String {
+        if path.is_empty() || path == "." {
+            return self.current_path.clone();
+        }
+        if path.starts_with('/') {
+            Self::normalize_path(path)
+        } else {
+            Self::normalize_path(&format!("{}/{}", self.current_path, path))
+        }
+    }
+
+    /// Split "/a/b/file.txt" -> ("/a/b", "file.txt").
+    fn split_path(path: &str) -> (String, String) {
+        match path.rfind('/') {
+            Some(0) => ("/".into(), path[1..].to_string()),
+            Some(pos) => (path[..pos].to_string(), path[pos + 1..].to_string()),
+            None => ("/".into(), path.to_string()),
+        }
+    }
+
+    fn join_path(parent: &str, name: &str) -> String {
+        if parent == "/" {
+            format!("/{name}")
+        } else {
+            format!("{}/{name}", parent.trim_end_matches('/'))
+        }
+    }
+
+    /// The paths of every folder in `rows` (a flat tree), by id. A folder
+    /// whose chain of parents does not reach the root (an id missing, a
+    /// cycle) gets no path.
+    fn tree_paths(rows: &[FolderRow]) -> HashMap<String, String> {
+        let by_id: HashMap<&str, &FolderRow> = rows.iter().map(|r| (r.id.as_str(), r)).collect();
+        let mut paths = HashMap::new();
+        for row in rows {
+            let mut names = Vec::new();
+            let mut seen = HashSet::new();
+            let mut cursor = Some(row);
+            let mut rooted = false;
+            while let Some(folder) = cursor {
+                if !seen.insert(folder.id.as_str()) || !listable_name(&folder.name) {
+                    break;
+                }
+                names.push(folder.name.as_str());
+                match folder.parent_id.as_deref().filter(|p| !p.is_empty()) {
+                    None => {
+                        rooted = true;
+                        break;
+                    }
+                    Some(parent) => cursor = by_id.get(parent).copied(),
+                }
+            }
+            if rooted {
+                names.reverse();
+                paths.insert(row.id.clone(), format!("/{}", names.join("/")));
+            }
+        }
+        paths
+    }
+
+    /// Every live folder of the workspace, in one call.
+    async fn folder_tree(&self) -> Result<Vec<FolderRow>, ProviderError> {
+        let resp = self
+            .send(
+                Method::GET,
+                &format!("/folders/tree?workspace_id={}", self.ws()),
+                None,
+                false,
+                true,
+            )
+            .await?;
+        Ok(Self::json::<TreeResponse>(resp, "Folder tree")
+            .await?
+            .folders)
+    }
+
+    /// Seed the path cache from the folder tree, once per session. A server
+    /// without the route leaves the cache to the listings.
+    async fn prime_tree(&mut self) -> Result<(), ProviderError> {
+        if self.tree_primed {
+            return Ok(());
+        }
+        self.tree_primed = true;
+        match self.folder_tree().await {
+            Ok(rows) => {
+                for (id, path) in Self::tree_paths(&rows) {
+                    self.folder_ids.insert(path, id);
+                }
+                Ok(())
+            }
+            Err(ProviderError::NotFound(_)) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Forget the cached ids of `path` and of everything under it.
+    fn forget_folder(&mut self, path: &str) {
+        super::forget_cached_subtree(&mut self.folder_ids, path);
+    }
+
+    /// One folder's listing (`None` = the workspace root), every page read.
+    /// Files are paged; the folders come whole on every page, so both are
+    /// kept once by id. `name` narrows the listing to names holding it.
+    async fn list_folder(
+        &self,
+        folder_id: Option<&str>,
+        name: Option<&str>,
+        trash: bool,
+    ) -> Result<Listing, ProviderError> {
+        let mut listing = Listing::default();
+        let mut seen_folders = HashSet::new();
+        let mut seen_files = HashSet::new();
+        let mut page = 1u32;
+        loop {
+            if page > LIST_MAX_PAGES {
+                return Err(ProviderError::ServerError(
+                    "Dosya listing did not end".into(),
+                ));
+            }
+            let mut query = format!(
+                "/files?workspace_id={}&per_page={LIST_PER_PAGE}&sort=name&dir=asc&page={page}",
+                self.ws()
+            );
+            if let Some(id) = folder_id {
+                if trash {
+                    query.push_str(&format!("&folder={}", urlencoding::encode(id)));
+                } else {
+                    query.push_str(&format!("&folder_id={}", urlencoding::encode(id)));
+                }
+            }
+            if trash {
+                query.push_str("&deleted=1");
+            }
+            if let Some(name) = name {
+                query.push_str(&format!("&q={}", urlencoding::encode(name)));
+            }
+            let resp = self.send(Method::GET, &query, None, false, true).await?;
+            let what = folder_id.unwrap_or("the workspace root");
+            let page_rows: ListResponse = Self::json(resp, what).await?;
+            let files_on_page = page_rows.files.len();
+            for folder in page_rows.folders {
+                if seen_folders.insert(folder.id.clone()) {
+                    listing.folders.push(folder);
+                }
+            }
+            for file in page_rows.files {
+                if seen_files.insert(file.id.clone()) {
+                    listing.files.push(file);
+                }
+            }
+            let total = page_rows
+                .pagination
+                .and_then(|p| p.total_pages)
+                .unwrap_or(1)
+                .max(1);
+            if page >= total || files_on_page == 0 {
+                break;
+            }
+            page += 1;
+        }
+        Ok(listing)
+    }
+
+    /// The folder id of an absolute path (`None` for the root): the cache,
+    /// then the folder tree, then a walk of the listings from the deepest
+    /// folder known.
+    async fn folder_id(&mut self, abs: &str) -> Result<Option<String>, ProviderError> {
+        if abs == "/" {
+            return Ok(None);
+        }
+        if let Some(id) = self.folder_ids.get(abs) {
+            return Ok(Some(id.clone()));
+        }
+        self.prime_tree().await?;
+        if let Some(id) = self.folder_ids.get(abs) {
+            return Ok(Some(id.clone()));
+        }
+        let mut current: Option<String> = None;
+        let mut walked = String::from("/");
+        for segment in abs.trim_start_matches('/').split('/') {
+            let path = Self::join_path(&walked, segment);
+            if let Some(id) = self.folder_ids.get(&path) {
+                current = Some(id.clone());
+                walked = path;
+                continue;
+            }
+            match self.child(current.as_deref(), segment).await? {
+                Some(Item::Folder(folder)) => {
+                    self.folder_ids.insert(path.clone(), folder.id.clone());
+                    current = Some(folder.id);
+                }
+                Some(_) => {
+                    return Err(ProviderError::InvalidPath(format!(
+                        "'{path}' is not a folder"
+                    )))
+                }
+                None => return Err(ProviderError::NotFound(path)),
+            }
+            walked = path;
+        }
+        Ok(current)
+    }
+
+    /// The item called exactly `name` in a folder, if there is one.
+    async fn child(
+        &self,
+        folder_id: Option<&str>,
+        name: &str,
+    ) -> Result<Option<Item>, ProviderError> {
+        let listing = self.list_folder(folder_id, Some(name), false).await?;
+        if let Some(folder) = listing.folders.into_iter().find(|f| f.name == name) {
+            return Ok(Some(Item::Folder(folder)));
+        }
+        Ok(listing
+            .files
+            .into_iter()
+            .find(|f| f.name == name)
+            .map(Item::File))
+    }
+
+    /// What an absolute path names.
+    async fn lookup(&mut self, abs: &str) -> Result<Item, ProviderError> {
+        if abs == "/" {
+            return Ok(Item::Root);
+        }
+        let (parent, name) = Self::split_path(abs);
+        let parent_id = self.folder_id(&parent).await?;
+        match self.child(parent_id.as_deref(), &name).await? {
+            Some(Item::Folder(folder)) => {
+                self.folder_ids.insert(abs.to_string(), folder.id.clone());
+                Ok(Item::Folder(folder))
+            }
+            Some(item) => Ok(item),
+            None => {
+                // A folder cached under this path is gone or moved.
+                self.forget_folder(abs);
+                Err(ProviderError::NotFound(abs.to_string()))
+            }
+        }
+    }
+
+    async fn lookup_file(&mut self, abs: &str) -> Result<FileRow, ProviderError> {
+        match self.lookup(abs).await? {
+            Item::File(file) => Ok(file),
+            _ => Err(ProviderError::InvalidPath(format!("'{abs}' is a folder"))),
+        }
+    }
+
+    fn folder_entry(row: &FolderRow, path: String) -> RemoteEntry {
+        let mut entry = RemoteEntry::directory(row.name.clone(), path);
+        entry.modified = rfc3339(row.updated_at.or(row.created_at));
+        entry.metadata.insert("id".into(), row.id.clone());
+        if let Some(deleted) = rfc3339(row.deleted_at) {
+            entry.metadata.insert("deleted_at".into(), deleted);
+        }
+        entry
+    }
+
+    fn file_entry(row: &FileRow, path: String) -> RemoteEntry {
+        let mut metadata = HashMap::new();
+        metadata.insert("id".to_string(), row.id.clone());
+        if let Some(hash) = sha256_of(row) {
+            metadata.insert("sha256".to_string(), hash);
+        }
+        if let Some(version) = row.current_version {
+            metadata.insert("version".to_string(), version.to_string());
+        }
+        if let Some(deleted) = rfc3339(row.deleted_at) {
+            metadata.insert("deleted_at".to_string(), deleted);
+        }
+        RemoteEntry {
+            name: row.name.clone(),
+            path,
+            is_dir: false,
+            size: row.size_bytes,
+            modified: rfc3339(row.updated_at.or(row.created_at)),
+            permissions: None,
+            owner: None,
+            group: None,
+            is_symlink: false,
+            link_target: None,
+            mime_type: row.mime_type.clone(),
+            metadata,
+        }
+    }
+
+    // ─── Deletes ───
+
+    /// `DELETE /files/<id>` with the flag that says what it does: never bare.
+    async fn delete_file_id(&self, id: &str, permanent: bool) -> Result<(), ProviderError> {
+        let flag = if permanent {
+            "permanent=1"
+        } else {
+            "trash_only=1"
+        };
+        let path = format!("/files/{}?{flag}", urlencoding::encode(id));
+        // A trash is safe to repeat; a purge is not sent twice on a 5xx.
+        let resp = self
+            .send(Method::DELETE, &path, None, true, !permanent)
+            .await?;
+        let reply: DeleteReply = Self::json(resp, id).await?;
+        if permanent && reply.permanent == Some(false) {
+            // A server that ignored the flag only trashed the file: the same
+            // flagged request on a trashed file purges it.
+            let resp = self.send(Method::DELETE, &path, None, true, false).await?;
+            let again: DeleteReply = Self::json(resp, id).await?;
+            if again.permanent == Some(false) {
+                return Err(ProviderError::ServerError(format!(
+                    "Dosya trashed {id} but did not purge it"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// `DELETE /folders/<id>` with its flag, sent again while the server
+    /// answers 202 with `complete:false` (a large tree goes in passes).
+    async fn delete_folder_id(&self, id: &str, permanent: bool) -> Result<(), ProviderError> {
+        let flag = if permanent {
+            "permanent=1"
+        } else {
+            "trash_only=1"
+        };
+        let path = format!("/folders/{}?{flag}", urlencoding::encode(id));
+        for _ in 0..FOLDER_DELETE_MAX_PASSES {
+            let resp = self
+                .send(Method::DELETE, &path, None, true, !permanent)
+                .await?;
+            let accepted = resp.status() == StatusCode::ACCEPTED;
+            let reply: DeleteReply = Self::json(resp, id).await?;
+            let complete = reply.complete.unwrap_or(!accepted);
+            if complete {
+                return Ok(());
+            }
+        }
+        Err(ProviderError::ServerError(format!(
+            "Dosya did not finish deleting folder {id} within {FOLDER_DELETE_MAX_PASSES} passes"
+        )))
+    }
+
+    // ─── Trash ───
+
+    /// The trash roots of the workspace: what was deleted, each with its id
+    /// and kind in the metadata (`id`, `kind` = `file` or `folder`).
+    pub async fn list_trash(&mut self) -> Result<Vec<RemoteEntry>, ProviderError> {
+        if !self.connected {
+            return Err(ProviderError::NotConnected);
+        }
+        let listing = self.list_folder(None, None, true).await?;
+        let mut out = Vec::new();
+        for folder in listing.folders.iter().filter(|f| f.is_trash_root) {
+            let mut entry = Self::folder_entry(folder, format!("/{}", folder.name));
+            entry.metadata.insert("kind".into(), "folder".into());
+            out.push(entry);
+        }
+        for file in listing.files.iter().filter(|f| f.is_trash_root) {
+            let mut entry = Self::file_entry(file, format!("/{}", file.name));
+            entry.metadata.insert("kind".into(), "file".into());
+            out.push(entry);
+        }
+        Ok(out)
+    }
+
+    /// Put a trashed item back. A file whose folder is still in the trash is
+    /// refused by the server (409): its folder is restored first.
+    pub async fn restore_from_trash(
+        &mut self,
+        id: &str,
+        is_folder: bool,
+    ) -> Result<(), ProviderError> {
+        if !self.connected {
+            return Err(ProviderError::NotConnected);
+        }
+        let route = if is_folder { "folders" } else { "files" };
+        let resp = self
+            .send(
+                Method::PUT,
+                &format!("/{route}/{}", urlencoding::encode(id)),
+                None,
+                true,
+                true,
+            )
+            .await?;
+        if resp.status() == StatusCode::CONFLICT && !is_folder {
+            let detail = Self::error_from(resp, id).await;
+            return Err(ProviderError::AlreadyExists(format!(
+                "Restore the folder this file was in first ({detail})"
+            )));
+        }
+        Self::expect_ok(resp, id).await?;
+        // A restored folder lands at its old place or at the root, renamed on
+        // a collision: what the cache holds may no longer be true.
+        self.folder_ids.clear();
+        self.tree_primed = false;
+        Ok(())
+    }
+
+    /// Purge one trashed item for good.
+    pub async fn permanently_delete_trash(
+        &mut self,
+        id: &str,
+        is_folder: bool,
+    ) -> Result<(), ProviderError> {
+        if !self.connected {
+            return Err(ProviderError::NotConnected);
+        }
+        if is_folder {
+            self.delete_folder_id(id, true).await
+        } else {
+            self.delete_file_id(id, true).await
+        }
+    }
+
+    /// Purge every trash root, one by one: the API has no bulk purge.
+    pub async fn empty_trash(&mut self) -> Result<u64, ProviderError> {
+        let items = self.list_trash().await?;
+        let mut purged = 0;
+        for item in &items {
+            let id = item.metadata.get("id").cloned().unwrap_or_default();
+            self.permanently_delete_trash(&id, item.is_dir).await?;
+            purged += 1;
+        }
+        Ok(purged)
+    }
+
+    // ─── Downloads ───
+
+    /// The presigned URL of a file (a version of it when given): the 302 of
+    /// `/download`, read by hand, never followed with the key.
+    async fn download_grant(
+        &self,
+        file_id: &str,
+        version: Option<&str>,
+        what: &str,
+    ) -> Result<reqwest::Url, ProviderError> {
+        let mut path = format!("/files/{}/download", urlencoding::encode(file_id));
+        if let Some(version) = version {
+            path.push_str(&format!("?version={}", urlencoding::encode(version)));
+        }
+        let resp = self.send(Method::GET, &path, None, true, true).await?;
+        if !resp.status().is_redirection() {
+            if resp.status().is_success() {
+                return Err(ProviderError::ServerError(format!(
+                    "{what}: Dosya answered the download without a redirect"
+                )));
+            }
+            return Err(Self::error_from(resp, what).await);
+        }
+        let location = resp
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .ok_or_else(|| {
+                ProviderError::ServerError(format!(
+                    "{what}: Dosya redirected the download without a target"
+                ))
+            })?;
+        let url = reqwest::Url::parse(location)
+            .or_else(|_| reqwest::Url::parse(&self.api_base).and_then(|b| b.join(location)))
+            .map_err(|_| {
+                ProviderError::ServerError(format!(
+                    "{what}: Dosya redirected the download to an address that does not parse"
+                ))
+            })?;
+        if !fetchable_grant(&url) {
+            return Err(ProviderError::ServerError(format!(
+                "{what}: Dosya redirected the download to a non-https address, which was not fetched"
+            )));
+        }
+        Ok(url)
+    }
+
+    /// Fetch a presigned URL: a plain request, no `Authorization`, no
+    /// workspace hint. The grant is the only credential it needs.
+    async fn fetch_grant(
+        &self,
+        url: &reqwest::Url,
+        range: Option<&str>,
+    ) -> Result<reqwest::Response, ProviderError> {
+        let mut req = self.client.get(url.clone());
+        if let Some(range) = range {
+            req = req.header(reqwest::header::RANGE, range);
+        }
+        req.send().await.map_http_err(|e| {
+            ProviderError::NetworkError(format!(
+                "Dosya storage download failed: {}",
+                e.without_url()
+            ))
+        })
+    }
+
+    /// Stream a presigned download to `local_path`, checking its length.
+    async fn fetch_to_file(
+        &self,
+        url: &reqwest::Url,
+        local_path: &str,
+        expected: u64,
+        what: &str,
+        on_progress: Option<Box<dyn Fn(u64, u64) + Send>>,
+    ) -> Result<(), ProviderError> {
+        use futures_util::StreamExt;
+        let resp = self.fetch_grant(url, None).await?;
+        if resp.status() != StatusCode::OK {
+            return Err(ProviderError::TransferFailed(format!(
+                "{what}: Dosya storage answered HTTP {}",
+                resp.status().as_u16()
+            )));
+        }
+        let total = resp.content_length().unwrap_or(expected);
+        let mut stream = Box::pin(crate::transfer_dag::throttle::throttle_stream(
+            resp.bytes_stream(),
+            crate::transfer_dag::governor::TransferDirection::Download,
+        ));
+        let mut atomic = super::atomic_write::AtomicFile::new(local_path)
+            .await
+            .map_err(|e| ProviderError::TransferFailed(format!("Create file failed: {e}")))?;
+        let mut written: u64 = 0;
+        if let Some(cb) = &on_progress {
+            cb(0, total);
+        }
+        while let Some(chunk) = stream.next().await {
+            let chunk =
+                chunk.map_http_err(|e| ProviderError::TransferFailed(format!("{what}: {e}")))?;
+            atomic
+                .write_all(&chunk)
+                .await
+                .map_err(|e| ProviderError::TransferFailed(format!("Write error: {e}")))?;
+            written += chunk.len() as u64;
+            if let Some(cb) = &on_progress {
+                cb(written, total);
+            }
+        }
+        if written != total {
+            return Err(ProviderError::TransferFailed(format!(
+                "{what}: cut short, received {written} of {total} bytes"
+            )));
+        }
+        atomic
+            .commit()
+            .await
+            .map_err(|e| ProviderError::TransferFailed(format!("Failed to finalize download: {e}")))
+    }
+
+    // ─── Uploads ───
+
+    /// Open an upload session, waiting for a free slot while the server
+    /// answers `concurrent_upload_limit` (bounded by `slot_max_wait`).
+    async fn init_upload(
+        &self,
+        body: &serde_json::Value,
+        what: &str,
+    ) -> Result<InitResponse, ProviderError> {
+        let started = tokio::time::Instant::now();
+        loop {
+            // Not replayed on a 5xx: an init that reached the server opened a
+            // session, and a second one would hold a second slot.
+            let resp = self
+                .send(Method::POST, "/upload/init", Some(body), false, false)
+                .await?;
+            let status = resp.status();
+            if status.is_success() {
+                return Self::json(resp, what).await;
+            }
+            let text = super::error_body_excerpt(resp, 16 * 1024).await;
+            let busy = serde_json::from_str::<ApiError>(&text)
+                .ok()
+                .and_then(|e| e.error_code)
+                .is_some_and(|c| c == "concurrent_upload_limit");
+            if busy && started.elapsed() + self.slot_wait <= self.slot_max_wait {
+                dosya_log("every upload slot is taken, waiting for one");
+                tokio::time::sleep(self.slot_wait).await;
+                continue;
+            }
+            return Err(Self::classify(status.as_u16(), &text, what));
+        }
+    }
+
+    /// Release an upload session that will not complete, so it does not hold
+    /// one of the user's upload slots. Best effort, bounded, detached from a
+    /// cancelled caller.
+    async fn release_session(&self, session: &str) {
+        let url = self.url(&format!("/upload/{}", urlencoding::encode(session)));
+        let Ok(bearer) = self.bearer() else {
+            return;
+        };
+        let client = self.client.clone();
+        let task = tokio::spawn(async move {
+            let _ = tokio::time::timeout(
+                SESSION_RELEASE_TIMEOUT,
+                client.delete(&url).header(AUTHORIZATION, bearer).send(),
+            )
+            .await;
+        });
+        let _ = task.await;
+    }
+
+    /// Whether a session is complete, for an answer that was lost (a 5xx or
+    /// a dropped connection after the bytes went out).
+    async fn session_completed(&self, session: &str) -> bool {
+        let path = format!("/upload/{}/status", urlencoding::encode(session));
+        let Ok(resp) = self.send(Method::GET, &path, None, false, true).await else {
+            return false;
+        };
+        match Self::json::<SessionStatus>(resp, "upload status").await {
+            Ok(status) => status.status.as_deref() == Some("complete") && status.file_id.is_some(),
+            Err(_) => false,
+        }
+    }
+
+    /// The single PUT of a file of at most [`SINGLE_PUT_MAX`] bytes, with
+    /// its SHA-256 for the server to check. Only a refusal (429) or a refused
+    /// connection is sent again; after a 5xx the session status says whether
+    /// it landed, since a second PUT would store a second version.
+    async fn put_whole(
+        &self,
+        session: &str,
+        data: Bytes,
+        mtime: Option<u64>,
+        progress: &super::upload_progress::UploadProgress,
+        what: &str,
+    ) -> Result<(), ProviderError> {
+        use sha2::{Digest, Sha256};
+        let sent_hash = hex::encode(Sha256::digest(&data));
+        let url = self.url(&format!("/upload/{}", urlencoding::encode(session)));
+        let bearer = self.bearer()?;
+        let len = data.len() as u64;
+        let client = self.client.clone();
+        let result = super::http_retry::send_rebuilt_async(
+            || {
+                let mut req = client
+                    .put(&url)
+                    .header(AUTHORIZATION, bearer.clone())
+                    .header(CONTENT_TYPE, "application/octet-stream")
+                    .header(CONTENT_LENGTH, len)
+                    .header(SHA256_HEADER, sent_hash.as_str());
+                if let Some(mtime) = mtime {
+                    req = req.header(SOURCE_MTIME, mtime.to_string());
+                }
+                let body = progress.bytes_body(data.clone());
+                std::future::ready(Ok::<_, ProviderError>(req.body(body)))
+            },
+            &self.retry,
+            |e| {
+                super::http_send_error(e, |e| {
+                    ProviderError::TransferFailed(format!("{what}: {}", e.without_url()))
+                })
+            },
+            true,
+        )
+        .await;
+        let resp = match result {
+            Ok(resp) if resp.status().is_server_error() => {
+                if self.session_completed(session).await {
+                    return Ok(());
+                }
+                return Err(Self::error_from(resp, what).await);
+            }
+            Ok(resp) => resp,
+            Err(e) => {
+                if self.session_completed(session).await {
+                    return Ok(());
+                }
+                return Err(e);
+            }
+        };
+        let done: UploadDone = Self::json(resp, what).await?;
+        if done.file.size_bytes != len {
+            return Err(ProviderError::TransferFailed(format!(
+                "{what}: Dosya stored {} bytes of {len}",
+                done.file.size_bytes
+            )));
+        }
+        if let Some(stored) = done.file.content_hash.filter(|h| !h.is_empty()) {
+            if !stored.eq_ignore_ascii_case(&sent_hash) {
+                return Err(ProviderError::TransferFailed(format!(
+                    "{what}: checksum mismatch, sent sha256 {sent_hash}, Dosya stored {stored}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// The parts of the layout the server chose: part 1 alone, then the rest
+    /// a few at a time, each read from the file and sent again on a refusal
+    /// or a 5xx (a part is idempotent per number), then `complete`.
+    #[allow(clippy::too_many_arguments)]
+    async fn put_parts(
+        &self,
+        session: &str,
+        local_path: &str,
+        size: u64,
+        part_size: u64,
+        total_parts: u64,
+        mtime: Option<u64>,
+        progress: &super::upload_progress::UploadProgress,
+        what: &str,
+    ) -> Result<(), ProviderError> {
+        use futures_util::StreamExt;
+        let sent = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let part = |n: u64| {
+            let sent = Arc::clone(&sent);
+            async move {
+                let offset = (n - 1) * part_size;
+                let len = part_size.min(size - offset);
+                let data = read_part(local_path, offset, len).await?;
+                let path = format!("/upload/{}/part/{n}", urlencoding::encode(session));
+                let resp = self
+                    .send_bytes(Method::PUT, &path, data, &format!("{what} (part {n})"))
+                    .await?;
+                if !resp.status().is_success() {
+                    return Err(Self::error_from(resp, &format!("{what} (part {n})")).await);
+                }
+                Self::expect_ok(resp, what).await?;
+                let done = sent.fetch_add(len, std::sync::atomic::Ordering::Relaxed) + len;
+                progress.report(done);
+                Ok::<(), ProviderError>(())
+            }
+        };
+        // The server opens the storage upload on part 1: any part sent
+        // before it would open an upload of its own.
+        part(1).await?;
+        let mut rest = futures_util::stream::iter(2..=total_parts)
+            .map(part)
+            .buffer_unordered(PART_CONCURRENCY);
+        while let Some(result) = rest.next().await {
+            result?;
+        }
+        drop(rest);
+
+        let path = format!("/upload/{}/complete", urlencoding::encode(session));
+        let url = self.url(&path);
+        let bearer = self.bearer()?;
+        let mut req = self.client.post(&url).header(AUTHORIZATION, bearer);
+        if let Some(mtime) = mtime {
+            req = req.header(SOURCE_MTIME, mtime.to_string());
+        }
+        // `complete` is not sent twice: a lost answer is read from the status.
+        let resp = match req.send().await {
+            Ok(resp)
+                if resp.status().is_server_error() || resp.status() == StatusCode::CONFLICT =>
+            {
+                if self.session_completed(session).await {
+                    return Ok(());
+                }
+                return Err(Self::error_from(resp, what).await);
+            }
+            Ok(resp) => resp,
+            Err(e) => {
+                if self.session_completed(session).await {
+                    return Ok(());
+                }
+                return Err(super::http_send_error(e, |e| {
+                    ProviderError::TransferFailed(format!("{what}: {}", e.without_url()))
+                }));
+            }
+        };
+        let done: UploadDone = Self::json(resp, what).await?;
+        if done.file.size_bytes != size {
+            return Err(ProviderError::TransferFailed(format!(
+                "{what}: Dosya stored {} bytes of {size}",
+                done.file.size_bytes
+            )));
+        }
+        Ok(())
+    }
+
+    /// A raw body to the API, sent again on a refusal, a 5xx or a refused
+    /// connection: for the idempotent writes only (an upload part).
+    async fn send_bytes(
+        &self,
+        method: Method,
+        path: &str,
+        data: Bytes,
+        what: &str,
+    ) -> Result<reqwest::Response, ProviderError> {
+        let url = self.url(path);
+        let bearer = self.bearer()?;
+        let len = data.len() as u64;
+        super::send_with_retry_replayable(
+            &self.client,
+            || {
+                self.client
+                    .request(method.clone(), &url)
+                    .header(AUTHORIZATION, bearer.clone())
+                    .header(CONTENT_TYPE, "application/octet-stream")
+                    .header(CONTENT_LENGTH, len)
+                    .body(data.clone())
+            },
+            &self.retry.clone().for_safe_operation(),
+        )
+        .await
+        .map_http_err(|e| ProviderError::TransferFailed(format!("{what}: {}", e.without_url())))
+    }
+
+    /// Copy a file by id into a folder under a name, renaming the copy when
+    /// a server that ignores `name` gave it another one.
+    async fn copy_file_id(
+        &self,
+        id: &str,
+        folder: Option<&str>,
+        name: &str,
+        what: &str,
+    ) -> Result<String, ProviderError> {
+        let body = serde_json::json!({ "folder_id": folder, "name": name });
+        let resp = self
+            .send(
+                Method::POST,
+                &format!("/files/{}/copy", urlencoding::encode(id)),
+                Some(&body),
+                true,
+                false,
+            )
+            .await?;
+        let reply: CopyReply = Self::json(resp, what).await?;
+        if reply.name.as_deref().is_some_and(|n| n != name) {
+            self.rename_file_id(&reply.file_id, name, what).await?;
+        }
+        Ok(reply.file_id)
+    }
+
+    async fn rename_file_id(&self, id: &str, name: &str, what: &str) -> Result<(), ProviderError> {
+        let body = serde_json::json!({ "name": name });
+        let resp = self
+            .send(
+                Method::PUT,
+                &format!("/files/{}/rename", urlencoding::encode(id)),
+                Some(&body),
+                true,
+                false,
+            )
+            .await?;
+        Self::expect_ok(resp, what).await
+    }
+
+    /// The live links of an item, newest first as the server lists them.
+    async fn item_links(&mut self, abs: &str) -> Result<Vec<ShareLink>, ProviderError> {
+        let (route, id) = match self.lookup(abs).await? {
+            Item::File(f) => ("files", f.id),
+            Item::Folder(f) => ("folders", f.id),
+            Item::Root => {
+                return Err(ProviderError::InvalidPath(
+                    "The workspace root has no share links".into(),
+                ))
+            }
+        };
+        let resp = self
+            .send(
+                Method::GET,
+                &format!("/{route}/{}/share", urlencoding::encode(&id)),
+                None,
+                true,
+                true,
+            )
+            .await?;
+        let list: ShareList = Self::json(resp, abs).await?;
+        Ok(list.links.into_iter().filter(|l| !l.is_revoked).collect())
+    }
+
+    async fn revoke_link(&self, link_id: &str, what: &str) -> Result<(), ProviderError> {
+        if !super::is_link_id(link_id) {
+            return Err(ProviderError::InvalidConfig(format!(
+                "'{link_id}' is not a Dosya share link id"
+            )));
+        }
+        let resp = self
+            .send(
+                Method::POST,
+                &format!("/shares/{link_id}/revoke"),
+                None,
+                false,
+                true,
+            )
+            .await?;
+        if resp.status() == StatusCode::CONFLICT {
+            // Already revoked: the link is gone, as asked.
+            return Ok(());
+        }
+        Self::expect_ok(resp, what).await
+    }
+
+    /// The file id a version action of `path` acts on, read from the
+    /// listing now (never from a cache), and the label of `version_id`.
+    async fn version_target(
+        &mut self,
+        path: &str,
+        version_id: &str,
+    ) -> Result<(String, String, FileRow), ProviderError> {
+        let abs = self.resolve_path(path);
+        let (parent, _) = Self::split_path(&abs);
+        // A folder id cached before another client moved the folder would
+        // answer the old folder: walk the way again.
+        super::forget_cached_ancestors(&mut self.folder_ids, &parent);
+        self.forget_folder(&parent);
+        let file = self.lookup_file(&abs).await?;
+        let label = super::version_label_of_file(version_id, &file.id, &abs)?.to_string();
+        Ok((abs, label, file))
+    }
+}
+
+/// Read `len` bytes at `offset` of a local file, for one upload part.
+async fn read_part(local_path: &str, offset: u64, len: u64) -> Result<Bytes, ProviderError> {
+    use tokio::io::{AsyncReadExt, AsyncSeekExt};
+    let mut file = tokio::fs::File::open(local_path)
+        .await
+        .map_err(ProviderError::IoError)?;
+    file.seek(std::io::SeekFrom::Start(offset))
+        .await
+        .map_err(ProviderError::IoError)?;
+    let mut buf = vec![0u8; len as usize];
+    file.read_exact(&mut buf).await.map_err(|e| {
+        ProviderError::TransferFailed(format!(
+            "The local file became shorter while it was being uploaded: {e}"
+        ))
+    })?;
+    Ok(Bytes::from(buf))
+}
+
+#[async_trait]
+impl StorageProvider for DosyaProvider {
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+
+    fn provider_type(&self) -> ProviderType {
+        ProviderType::Dosya
+    }
+
+    fn display_name(&self) -> String {
+        if self.workspace_name.is_empty() {
+            "Dosya".to_string()
+        } else {
+            format!("Dosya ({})", self.workspace_name)
+        }
+    }
+
+    fn account_email(&self) -> Option<String> {
+        self.account_email.clone()
+    }
+
+    fn sync_namespace_identity(&self) -> Option<String> {
+        (self.connected && !self.workspace_id.is_empty())
+            .then(|| serde_json::json!(["dosya", self.workspace_id]).to_string())
+    }
+
+    async fn connect(&mut self) -> Result<(), ProviderError> {
+        let resp = self
+            .send(Method::GET, "/workspaces", None, false, true)
+            .await
+            .map_err(|e| match e {
+                ProviderError::NetworkError(m) => ProviderError::ConnectionFailed(m),
+                other => other,
+            })?;
+        let answer: WorkspacesResponse = Self::json(resp, "Dosya workspaces").await?;
+        let choices = || {
+            answer
+                .workspaces
+                .iter()
+                .map(|w| format!("{} ({})", w.id, w.name))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let workspace = match &self.config.workspace_id {
+            Some(wanted) => answer
+                .workspaces
+                .iter()
+                .find(|w| &w.id == wanted)
+                .cloned()
+                .ok_or_else(|| {
+                    ProviderError::InvalidConfig(format!(
+                        "This Dosya API key does not reach workspace {wanted}; it reaches: {}",
+                        choices()
+                    ))
+                })?,
+            None => match answer.workspaces.as_slice() {
+                [only] => only.clone(),
+                [] => {
+                    return Err(ProviderError::PermissionDenied(
+                        "This Dosya API key reaches no workspace".into(),
+                    ))
+                }
+                _ => {
+                    return Err(ProviderError::InvalidConfig(format!(
+                        "This Dosya API key reaches several workspaces: set the Workspace ID of the profile to one of {}",
+                        choices()
+                    )))
+                }
+            },
+        };
+        self.workspace_id = workspace.id;
+        self.workspace_name = workspace.name;
+        self.account_email = answer.user_email.filter(|e| !e.is_empty());
+        self.folder_ids.clear();
+        self.tree_primed = false;
+        self.connected = true;
+        self.current_path = "/".into();
+        if let Some(initial) = self.config.initial_path.clone() {
+            // As given: a name of spaces is a folder too.
+            if !initial.is_empty() && initial != "/" {
+                self.cd(&initial).await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn disconnect(&mut self) -> Result<(), ProviderError> {
+        self.connected = false;
+        self.folder_ids.clear();
+        self.tree_primed = false;
+        Ok(())
+    }
+
+    fn is_connected(&self) -> bool {
+        self.connected
+    }
+
+    async fn list(&mut self, path: &str) -> Result<Vec<RemoteEntry>, ProviderError> {
+        if !self.connected {
+            return Err(ProviderError::NotConnected);
+        }
+        let abs = self.resolve_path(path);
+        let folder = self.folder_id(&abs).await?;
+        let listing = match self.list_folder(folder.as_deref(), None, false).await {
+            Err(ProviderError::NotFound(_)) => {
+                // The cached id is gone: forget it and walk once more.
+                self.forget_folder(&abs);
+                let folder = self.folder_id(&abs).await?;
+                self.list_folder(folder.as_deref(), None, false).await?
+            }
+            other => other?,
+        };
+        let mut entries = Vec::with_capacity(listing.folders.len() + listing.files.len());
+        for row in &listing.folders {
+            if !listable_name(&row.name) {
+                continue;
+            }
+            let child = Self::join_path(&abs, &row.name);
+            self.folder_ids.insert(child.clone(), row.id.clone());
+            entries.push(Self::folder_entry(row, child));
+        }
+        for row in &listing.files {
+            if listable_name(&row.name) {
+                entries.push(Self::file_entry(row, Self::join_path(&abs, &row.name)));
+            }
+        }
+        Ok(entries)
+    }
+
+    async fn pwd(&mut self) -> Result<String, ProviderError> {
+        Ok(self.current_path.clone())
+    }
+
+    async fn cd(&mut self, path: &str) -> Result<(), ProviderError> {
+        if !self.connected {
+            return Err(ProviderError::NotConnected);
+        }
+        let abs = self.resolve_path(path);
+        self.folder_id(&abs).await?;
+        self.current_path = abs;
+        Ok(())
+    }
+
+    async fn cd_up(&mut self) -> Result<(), ProviderError> {
+        if self.current_path != "/" {
+            self.current_path = Self::split_path(&self.current_path).0;
+        }
+        Ok(())
+    }
+
+    async fn download(
+        &mut self,
+        remote_path: &str,
+        local_path: &str,
+        on_progress: Option<Box<dyn Fn(u64, u64) + Send>>,
+    ) -> Result<(), ProviderError> {
+        if !self.connected {
+            return Err(ProviderError::NotConnected);
+        }
+        let abs = self.resolve_path(remote_path);
+        let file = self.lookup_file(&abs).await?;
+        let url = self.download_grant(&file.id, None, &abs).await?;
+        self.fetch_to_file(&url, local_path, file.size_bytes, &abs, on_progress)
+            .await
+    }
+
+    async fn download_to_bytes(&mut self, remote_path: &str) -> Result<Vec<u8>, ProviderError> {
+        if !self.connected {
+            return Err(ProviderError::NotConnected);
+        }
+        let abs = self.resolve_path(remote_path);
+        let file = self.lookup_file(&abs).await?;
+        if file.size_bytes > MAX_DOWNLOAD_TO_BYTES {
+            return Err(ProviderError::TransferFailed(format!(
+                "File too large ({:.1} MB) for in-memory download",
+                file.size_bytes as f64 / 1_048_576.0
+            )));
+        }
+        let url = self.download_grant(&file.id, None, &abs).await?;
+        let resp = self.fetch_grant(&url, None).await?;
+        if resp.status() != StatusCode::OK {
+            return Err(ProviderError::TransferFailed(format!(
+                "{abs}: Dosya storage answered HTTP {}",
+                resp.status().as_u16()
+            )));
+        }
+        response_bytes_with_limit(resp, MAX_DOWNLOAD_TO_BYTES).await
+    }
+
+    fn supports_resume(&self) -> bool {
+        true
+    }
+
+    async fn resume_download(
+        &mut self,
+        remote_path: &str,
+        local_path: &str,
+        _offset: u64,
+        on_progress: Option<Box<dyn Fn(u64, u64) + Send>>,
+    ) -> Result<(), ProviderError> {
+        if !self.connected {
+            return Err(ProviderError::NotConnected);
+        }
+        let abs = self.resolve_path(remote_path);
+        let file = self.lookup_file(&abs).await?;
+        let url = self.download_grant(&file.id, None, &abs).await?;
+        super::http_resumable_download(
+            local_path,
+            &super::atomic_write::ResumeSource::new(
+                "dosya",
+                &self.api_base,
+                &self.workspace_id,
+                &file.id,
+            ),
+            |range| {
+                // The presigned URL alone: no key, no workspace hint.
+                let mut req = self.client.get(url.clone());
+                if let Some(range) = range {
+                    req = req.header(reqwest::header::RANGE, range);
+                }
+                req
+            },
+            on_progress,
+        )
+        .await
+    }
+
+    async fn upload(
+        &mut self,
+        local_path: &str,
+        remote_path: &str,
+        on_progress: Option<Box<dyn Fn(u64, u64) + Send>>,
+    ) -> Result<(), ProviderError> {
+        use tokio::io::AsyncReadExt;
+        if !self.connected {
+            return Err(ProviderError::NotConnected);
+        }
+        let abs = self.resolve_path(remote_path);
+        let (parent, name) = Self::split_path(&abs);
+        if let Some(refusal) = name_refusal(&name, false) {
+            return Err(ProviderError::InvalidPath(refusal));
+        }
+        let (source, mut file) =
+            super::upload_source::UploadSource::observe_open(local_path).await?;
+        let size = source.size();
+        if size == 0 {
+            return Err(ProviderError::NotSupported(format!(
+                "Dosya does not store empty files, so '{name}' (0 bytes) was not uploaded"
+            )));
+        }
+        let folder = self.folder_id(&parent).await?;
+        let mtime = unix_mtime(source.modified());
+        let mime = mime_guess::from_path(&name)
+            .first_or_octet_stream()
+            .essence_str()
+            .to_string();
+        let init_body = serde_json::json!({
+            "workspace_id": self.workspace_id,
+            "file_name": name,
+            "file_size": size,
+            "mime_type": mime,
+            "folder_id": folder,
+        });
+        let init = self.init_upload(&init_body, &abs).await?;
+        let session = init.session_id.clone();
+        let progress = super::upload_progress::UploadProgress::new(on_progress, size);
+        progress.start();
+
+        let result: Result<(), ProviderError> = async {
+            if let Some(stored) = init.file_name.as_deref().filter(|n| *n != name) {
+                return Err(ProviderError::InvalidPath(format!(
+                    "Dosya would store '{name}' as '{stored}', so it was not uploaded"
+                )));
+            }
+            match &init.resumable {
+                None => {
+                    if size > SINGLE_PUT_MAX {
+                        return Err(ProviderError::ServerError(format!(
+                            "{abs}: Dosya offered one request for {size} bytes, above its own 50 MiB limit"
+                        )));
+                    }
+                    let mut data = Vec::with_capacity(size as usize);
+                    (&mut file)
+                        .take(size + 1)
+                        .read_to_end(&mut data)
+                        .await
+                        .map_err(ProviderError::IoError)?;
+                    source.ensure_size(data.len() as u64, &abs)?;
+                    source.ensure_handle_unchanged(&file, &abs).await?;
+                    self.put_whole(&session, Bytes::from(data), mtime, &progress, &abs)
+                        .await
+                }
+                Some(layout) => {
+                    let (part_size, total_parts) = (layout.part_size, layout.total_parts);
+                    if part_size == 0
+                        || total_parts == 0
+                        || part_size > PART_MAX
+                        || part_size.saturating_mul(total_parts - 1) >= size
+                        || size > part_size.saturating_mul(total_parts)
+                    {
+                        return Err(ProviderError::ServerError(format!(
+                            "{abs}: Dosya proposed {total_parts} parts of {part_size} bytes for {size} bytes, which was not used"
+                        )));
+                    }
+                    self.put_parts(
+                        &session,
+                        local_path,
+                        size,
+                        part_size,
+                        total_parts,
+                        mtime,
+                        &progress,
+                        &abs,
+                    )
+                    .await?;
+                    source.ensure_unchanged(&abs).await
+                }
+            }
+        }
+        .await;
+        match result {
+            Ok(()) => {
+                progress.complete();
+                Ok(())
+            }
+            Err(e) => {
+                self.release_session(&session).await;
+                Err(e)
+            }
+        }
+    }
+
+    async fn mkdir(&mut self, path: &str) -> Result<(), ProviderError> {
+        if !self.connected {
+            return Err(ProviderError::NotConnected);
+        }
+        let abs = self.resolve_path(path);
+        if abs == "/" {
+            return Err(ProviderError::AlreadyExists("/".into()));
+        }
+        let (parent, name) = Self::split_path(&abs);
+        if let Some(refusal) = name_refusal(&name, true) {
+            return Err(ProviderError::InvalidPath(refusal));
+        }
+        let parent_id = self.folder_id(&parent).await?;
+        let body = serde_json::json!({
+            "workspace_id": self.workspace_id,
+            "parent_id": parent_id,
+            "name": name,
+        });
+        let resp = self
+            .send(Method::POST, "/folders", Some(&body), false, false)
+            .await?;
+        if resp.status() == StatusCode::CONFLICT {
+            // Created by someone else between the two: adopt it.
+            if let Ok(Item::Folder(_)) = self.lookup(&abs).await {
+                return Err(ProviderError::AlreadyExists(abs));
+            }
+            return Err(Self::error_from(resp, &abs).await);
+        }
+        let created: FolderCreated = Self::json(resp, &abs).await?;
+        self.folder_ids.insert(abs.clone(), created.folder.id);
+        if created.created_count == Some(0) {
+            return Err(ProviderError::AlreadyExists(abs));
+        }
+        Ok(())
+    }
+
+    async fn delete(&mut self, path: &str) -> Result<(), ProviderError> {
+        if !self.connected {
+            return Err(ProviderError::NotConnected);
+        }
+        let abs = self.resolve_path(path);
+        let file = self.lookup_file(&abs).await?;
+        self.delete_file_id(&file.id, false).await
+    }
+
+    fn purges_live_path(&self) -> bool {
+        true
+    }
+
+    /// Trash and purge in one request (`permanent=1`), for a file or a
+    /// folder. A path already sent to the trash is looked up among the trash
+    /// roots of its parent folder.
+    async fn delete_permanent(&mut self, path: &str) -> Result<bool, ProviderError> {
+        if !self.connected {
+            return Err(ProviderError::NotConnected);
+        }
+        let abs = self.resolve_path(path);
+        match self.lookup(&abs).await {
+            Ok(Item::File(file)) => {
+                self.delete_file_id(&file.id, true).await?;
+                Ok(true)
+            }
+            Ok(Item::Folder(folder)) => {
+                self.delete_folder_id(&folder.id, true).await?;
+                self.forget_folder(&abs);
+                Ok(true)
+            }
+            Ok(Item::Root) => Err(ProviderError::PermissionDenied(
+                "The Dosya workspace root cannot be deleted".into(),
+            )),
+            Err(ProviderError::NotFound(_)) => {
+                let (parent, name) = Self::split_path(&abs);
+                let parent_id = match self.folder_id(&parent).await {
+                    Ok(id) => id,
+                    Err(ProviderError::NotFound(_)) => None,
+                    Err(e) => return Err(e),
+                };
+                let trash = self.list_folder(None, Some(&name), true).await?;
+                let file = trash
+                    .files
+                    .iter()
+                    .find(|f| f.name == name && f.is_trash_root && f.folder_id == parent_id);
+                let folder = trash
+                    .folders
+                    .iter()
+                    .find(|f| f.name == name && f.is_trash_root && f.parent_id == parent_id);
+                match (file, folder) {
+                    (Some(file), None) => self.delete_file_id(&file.id, true).await?,
+                    (None, Some(folder)) => self.delete_folder_id(&folder.id, true).await?,
+                    _ => return Ok(false),
+                }
+                Ok(true)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn rmdir(&mut self, path: &str) -> Result<(), ProviderError> {
+        if !self.connected {
+            return Err(ProviderError::NotConnected);
+        }
+        let abs = self.resolve_path(path);
+        let Item::Folder(folder) = self.lookup(&abs).await? else {
+            return Err(ProviderError::InvalidPath(format!(
+                "'{abs}' is not a folder"
+            )));
+        };
+        self.refuse_non_empty_dir(&abs).await?;
+        self.delete_folder_id(&folder.id, false).await?;
+        self.forget_folder(&abs);
+        Ok(())
+    }
+
+    async fn rmdir_recursive(&mut self, path: &str) -> Result<(), ProviderError> {
+        if !self.connected {
+            return Err(ProviderError::NotConnected);
+        }
+        let abs = self.resolve_path(path);
+        let Item::Folder(folder) = self.lookup(&abs).await? else {
+            return Err(ProviderError::InvalidPath(format!(
+                "'{abs}' is not a folder"
+            )));
+        };
+        // The folder goes to the trash with everything under it.
+        self.delete_folder_id(&folder.id, false).await?;
+        self.forget_folder(&abs);
+        Ok(())
+    }
+
+    /// One request for a rename, a move, or both: the server allows one live
+    /// name per folder, so a move then a rename could collide on the current
+    /// name. A taken destination is refused (409), never replaced.
+    async fn rename(&mut self, from: &str, to: &str) -> Result<(), ProviderError> {
+        if !self.connected {
+            return Err(ProviderError::NotConnected);
+        }
+        let from_abs = self.resolve_path(from);
+        let to_abs = self.resolve_path(to);
+        if from_abs == "/" {
+            return Err(ProviderError::PermissionDenied(
+                "The Dosya workspace root cannot be renamed".into(),
+            ));
+        }
+        if from_abs == to_abs {
+            return Ok(());
+        }
+        let (from_parent, _) = Self::split_path(&from_abs);
+        let (to_parent, to_name) = Self::split_path(&to_abs);
+        let item = self.lookup(&from_abs).await?;
+        let folder = matches!(item, Item::Folder(_));
+        if let Some(refusal) = name_refusal(&to_name, folder) {
+            return Err(ProviderError::InvalidPath(refusal));
+        }
+        let same_parent = from_parent == to_parent;
+        let to_parent_id = if same_parent {
+            None
+        } else {
+            self.folder_id(&to_parent).await?
+        };
+        match item {
+            Item::File(file) => {
+                let id = urlencoding::encode(&file.id).into_owned();
+                let resp = if same_parent {
+                    let body = serde_json::json!({ "name": to_name });
+                    self.send(
+                        Method::PUT,
+                        &format!("/files/{id}/rename"),
+                        Some(&body),
+                        true,
+                        false,
+                    )
+                    .await?
+                } else {
+                    let body = serde_json::json!({ "folder_id": to_parent_id, "name": to_name });
+                    self.send(
+                        Method::PUT,
+                        &format!("/files/{id}/move"),
+                        Some(&body),
+                        true,
+                        false,
+                    )
+                    .await?
+                };
+                Self::expect_ok(resp, &to_abs).await
+            }
+            Item::Folder(row) => {
+                let id = urlencoding::encode(&row.id).into_owned();
+                if same_parent {
+                    let body = serde_json::json!({ "name": to_name });
+                    let resp = self
+                        .send(
+                            Method::PUT,
+                            &format!("/folders/{id}/rename"),
+                            Some(&body),
+                            true,
+                            false,
+                        )
+                        .await?;
+                    Self::expect_ok(resp, &to_abs).await?;
+                } else {
+                    let body = serde_json::json!({ "parent_id": to_parent_id, "name": to_name });
+                    let resp = self
+                        .send(
+                            Method::PUT,
+                            &format!("/folders/{id}/move"),
+                            Some(&body),
+                            true,
+                            false,
+                        )
+                        .await?;
+                    let reply: NameReply = Self::json(resp, &to_abs).await?;
+                    if reply.name.as_deref() != Some(to_name.as_str()) {
+                        // A server that ignores `name` on a move kept the old one.
+                        let body = serde_json::json!({ "name": to_name });
+                        let resp = self
+                            .send(
+                                Method::PUT,
+                                &format!("/folders/{id}/rename"),
+                                Some(&body),
+                                true,
+                                false,
+                            )
+                            .await?;
+                        Self::expect_ok(resp, &to_abs).await?;
+                    }
+                }
+                self.forget_folder(&from_abs);
+                self.forget_folder(&to_abs);
+                self.folder_ids.insert(to_abs, row.id);
+                Ok(())
+            }
+            Item::Root => unreachable!("the root was refused above"),
+        }
+    }
+
+    async fn stat(&mut self, path: &str) -> Result<RemoteEntry, ProviderError> {
+        if !self.connected {
+            return Err(ProviderError::NotConnected);
+        }
+        let abs = self.resolve_path(path);
+        match self.lookup(&abs).await? {
+            Item::Root => Ok(RemoteEntry::directory("/".into(), "/".into())),
+            Item::Folder(row) => Ok(Self::folder_entry(&row, abs)),
+            Item::File(row) => Ok(Self::file_entry(&row, abs)),
+        }
+    }
+
+    async fn size(&mut self, path: &str) -> Result<u64, ProviderError> {
+        Ok(self.stat(path).await?.size)
+    }
+
+    async fn exists(&mut self, path: &str) -> Result<bool, ProviderError> {
+        match self.stat(path).await {
+            Ok(_) => Ok(true),
+            Err(ProviderError::NotFound(_)) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn keep_alive(&mut self) -> Result<(), ProviderError> {
+        if !self.connected {
+            return Err(ProviderError::NotConnected);
+        }
+        let resp = self
+            .send(
+                Method::GET,
+                &format!("/workspaces/{}", self.ws()),
+                None,
+                false,
+                true,
+            )
+            .await?;
+        Self::expect_ok(resp, "Dosya workspace").await
+    }
+
+    async fn server_info(&mut self) -> Result<String, ProviderError> {
+        Ok(format!(
+            "Dosya REST API ({}), workspace {} ({})",
+            DOSYA_API_HOST, self.workspace_name, self.workspace_id
+        ))
+    }
+
+    fn supports_server_copy(&self) -> bool {
+        true
+    }
+
+    /// A server-side copy of one file (the API copies files, not folders).
+    /// Onto a taken name the copy lands under a temporary name, the old file
+    /// goes to the trash, and the copy takes its name: a failed copy leaves
+    /// the old file where it was.
+    async fn server_copy(&mut self, from: &str, to: &str) -> Result<(), ProviderError> {
+        if !self.connected {
+            return Err(ProviderError::NotConnected);
+        }
+        let from_abs = self.resolve_path(from);
+        let to_abs = self.resolve_path(to);
+        let source = match self.lookup(&from_abs).await? {
+            Item::File(file) => file,
+            _ => {
+                return Err(ProviderError::NotSupported(
+                    "Dosya copies files server-side, not folders".into(),
+                ))
+            }
+        };
+        let (to_parent, to_name) = Self::split_path(&to_abs);
+        if let Some(refusal) = name_refusal(&to_name, false) {
+            return Err(ProviderError::InvalidPath(refusal));
+        }
+        let parent_id = self.folder_id(&to_parent).await?;
+        let existing = match self.child(parent_id.as_deref(), &to_name).await? {
+            Some(Item::Folder(_)) => {
+                return Err(ProviderError::AlreadyExists(format!(
+                    "'{to_abs}' is a folder"
+                )))
+            }
+            Some(Item::File(file)) => Some(file),
+            _ => None,
+        };
+        match existing {
+            None => {
+                self.copy_file_id(&source.id, parent_id.as_deref(), &to_name, &to_abs)
+                    .await?;
+            }
+            Some(old) => {
+                let temp = format!(
+                    "{to_name}.aeroftp-copy-{}",
+                    &uuid::Uuid::new_v4().simple().to_string()[..8]
+                );
+                let copy = self
+                    .copy_file_id(&source.id, parent_id.as_deref(), &temp, &to_abs)
+                    .await?;
+                self.delete_file_id(&old.id, false).await?;
+                self.rename_file_id(&copy, &to_name, &to_abs).await?;
+            }
+        }
+        Ok(())
+    }
+
+    fn transfer_executor_kind(&self) -> ProviderTransferExecutorKind {
+        ProviderTransferExecutorKind::HttpClonePool
+    }
+
+    fn transfer_executor_max_sessions(&self) -> u16 {
+        DOSYA_TRANSFER_MAX_SESSIONS
+    }
+
+    fn clone_for_transfer(&self) -> Result<Box<dyn StorageProvider>, ProviderError> {
+        if !self.connected {
+            return Err(ProviderError::NotConnected);
+        }
+        Ok(Box::new(self.clone_worker()))
+    }
+
+    /// The same hints as the static table in `agent_session`: the parts of
+    /// an upload are the server's layout, sent inside `upload`, so no
+    /// multipart is offered to the transfer engine.
+    fn transfer_optimization_hints(&self) -> TransferOptimizationHints {
+        crate::agent_session::default_transfer_optimization_hints_for_provider(ProviderType::Dosya)
+    }
+
+    async fn storage_info(&mut self) -> Result<StorageInfo, ProviderError> {
+        if !self.connected {
+            return Err(ProviderError::NotConnected);
+        }
+        let resp = self
+            .send(
+                Method::GET,
+                &format!("/workspaces/{}", self.ws()),
+                None,
+                false,
+                true,
+            )
+            .await?;
+        let answer: WorkspaceResponse = Self::json(resp, "Dosya quota").await?;
+        let storage = answer.storage;
+        let free = storage
+            .free
+            .as_ref()
+            .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
+            .unwrap_or_else(|| storage.total.saturating_sub(storage.used));
+        Ok(StorageInfo {
+            used: storage.used,
+            total: storage.total,
+            free,
+            versioning_bytes: None,
+        })
+    }
+
+    fn supports_checksum(&self) -> bool {
+        true
+    }
+
+    /// The SHA-256 Dosya stored for a file uploaded in one request; nothing
+    /// for a file uploaded in parts, which has none.
+    async fn checksum(&mut self, path: &str) -> Result<HashMap<String, String>, ProviderError> {
+        let entry = self.stat(path).await?;
+        let mut out = HashMap::new();
+        if let Some(hash) = entry.metadata.get("sha256") {
+            out.insert("sha256".to_string(), hash.clone());
+        }
+        Ok(out)
+    }
+
+    fn supports_find(&self) -> bool {
+        true
+    }
+
+    /// The workspace search (`GET /api/search`, a name substring), kept to
+    /// what is under `path` and matches `pattern`. A glob with no literal
+    /// part to search for walks the listings instead.
+    async fn find(&mut self, path: &str, pattern: &str) -> Result<Vec<RemoteEntry>, ProviderError> {
+        if !self.connected {
+            return Err(ProviderError::NotConnected);
+        }
+        let literal = pattern
+            .split(['*', '?', '[', ']'])
+            .max_by_key(|part| part.chars().count())
+            .unwrap_or("")
+            .to_string();
+        if literal.is_empty() {
+            return super::find_by_walk(self, path, pattern).await;
+        }
+        let root = self.resolve_path(path);
+        let folder_paths = Self::tree_paths(&self.folder_tree().await?);
+        let under = |p: &str| root == "/" || p.starts_with(&format!("{root}/"));
+        let parent_path = |id: Option<&str>| match id.filter(|i| !i.is_empty()) {
+            None => Some("/".to_string()),
+            Some(id) => folder_paths.get(id).cloned(),
+        };
+        let mut found = Vec::new();
+        for page in 1..=SEARCH_MAX_PAGES {
+            let query = format!(
+                "/search?workspace_id={}&q={}&page={page}&per_page={SEARCH_PER_PAGE}",
+                self.ws(),
+                urlencoding::encode(&literal)
+            );
+            let resp = self.send(Method::GET, &query, None, false, true).await?;
+            let results: SearchResponse = Self::json(resp, "Dosya search").await?;
+            for row in &results.folders {
+                if let Some(parent) = parent_path(row.parent_id.as_deref()) {
+                    let p = Self::join_path(&parent, &row.name);
+                    if listable_name(&row.name)
+                        && under(&p)
+                        && super::matches_find_pattern(&row.name, pattern)
+                    {
+                        found.push(Self::folder_entry(row, p));
+                    }
+                }
+            }
+            for row in &results.files {
+                if let Some(parent) = parent_path(row.folder_id.as_deref()) {
+                    let p = Self::join_path(&parent, &row.name);
+                    if listable_name(&row.name)
+                        && under(&p)
+                        && super::matches_find_pattern(&row.name, pattern)
+                    {
+                        found.push(Self::file_entry(row, p));
+                    }
+                }
+            }
+            if found.len() >= super::FIND_RESULT_LIMIT
+                || !results.pagination.is_some_and(|p| p.has_more)
+            {
+                break;
+            }
+        }
+        found.truncate(super::FIND_RESULT_LIMIT);
+        Ok(found)
+    }
+
+    fn supports_share_links(&self) -> bool {
+        true
+    }
+
+    fn share_link_capabilities(&self) -> ShareLinkCapabilities {
+        ShareLinkCapabilities {
+            supports_expiration: true,
+            supports_password: true,
+            supports_permissions: false,
+            available_permissions: Vec::new(),
+            supports_list_links: true,
+            supports_revoke: true,
+            max_expiration_secs: None,
+        }
+    }
+
+    /// A link to a file or a folder, with the expiry and the password asked.
+    /// The workspace may cap the expiry: the date returned is the one the
+    /// server set, not the one asked.
+    async fn create_share_link(
+        &mut self,
+        path: &str,
+        options: ShareLinkOptions,
+    ) -> Result<ShareLinkResult, ProviderError> {
+        if !self.connected {
+            return Err(ProviderError::NotConnected);
+        }
+        let options = options.checked(&self.share_link_capabilities())?;
+        if let Some(password) = &options.password {
+            if password.chars().count() < SHARE_PASSWORD_MIN_CHARS {
+                return Err(ProviderError::InvalidConfig(format!(
+                    "A Dosya share link password holds at least {SHARE_PASSWORD_MIN_CHARS} characters"
+                )));
+            }
+        }
+        let abs = self.resolve_path(path);
+        let (route, id) = match self.lookup(&abs).await? {
+            Item::File(f) => ("files", f.id),
+            Item::Folder(f) => ("folders", f.id),
+            Item::Root => {
+                return Err(ProviderError::InvalidPath(
+                    "The workspace root cannot be shared".into(),
+                ))
+            }
+        };
+        let mut body = serde_json::Map::new();
+        if let Some(secs) = options.expires_in_secs {
+            let at = super::share_link_deadline(chrono::Utc::now(), secs)?;
+            body.insert("expires_at".into(), at.timestamp().into());
+        }
+        if let Some(password) = &options.password {
+            body.insert("password".into(), password.clone().into());
+        }
+        let body = serde_json::Value::Object(body);
+        let resp = self
+            .send(
+                Method::POST,
+                &format!("/{route}/{}/share", urlencoding::encode(&id)),
+                Some(&body),
+                true,
+                false,
+            )
+            .await?;
+        let created: ShareCreated = Self::json(resp, &abs).await?;
+        let url = created.link.url.filter(|u| !u.is_empty()).ok_or_else(|| {
+            ProviderError::ServerError(format!("{abs}: Dosya made a share link without a URL"))
+        })?;
+        Ok(ShareLinkResult {
+            url,
+            password: None,
+            expires_at: rfc3339(created.link.expires_at),
+        })
+    }
+
+    async fn list_share_links(&mut self, path: &str) -> Result<Vec<ShareLinkInfo>, ProviderError> {
+        if !self.connected {
+            return Err(ProviderError::NotConnected);
+        }
+        let abs = self.resolve_path(path);
+        Ok(self
+            .item_links(&abs)
+            .await?
+            .into_iter()
+            .filter_map(|link| {
+                Some(ShareLinkInfo {
+                    id: link.id?,
+                    url: link.url.unwrap_or_default(),
+                    created_at: rfc3339(link.created_at),
+                    expires_at: rfc3339(link.expires_at),
+                    password_protected: link.is_password_protected,
+                    permissions: Some("view".into()),
+                })
+            })
+            .collect())
+    }
+
+    /// Revoke every live link of the item.
+    async fn remove_share_link(&mut self, path: &str) -> Result<(), ProviderError> {
+        if !self.connected {
+            return Err(ProviderError::NotConnected);
+        }
+        let abs = self.resolve_path(path);
+        for link in self.item_links(&abs).await? {
+            if let Some(id) = link.id {
+                self.revoke_link(&id, &abs).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Revoke one link, after checking it belongs to the item at `path`.
+    async fn remove_share_link_by_id(
+        &mut self,
+        path: &str,
+        link_id: &str,
+    ) -> Result<(), ProviderError> {
+        if !self.connected {
+            return Err(ProviderError::NotConnected);
+        }
+        let abs = self.resolve_path(path);
+        let links = self.item_links(&abs).await?;
+        if !links.iter().any(|l| l.id.as_deref() == Some(link_id)) {
+            return Err(ProviderError::NotFound(format!(
+                "Share link {link_id} is not a live link of {abs}"
+            )));
+        }
+        self.revoke_link(link_id, &abs).await
+    }
+
+    fn supports_versions(&self) -> bool {
+        true
+    }
+
+    /// The versions Dosya keeps of a file (10 by default), the current one
+    /// first. Ids are bound to the file (`<file id>:<version number>`).
+    async fn list_versions(&mut self, path: &str) -> Result<Vec<FileVersion>, ProviderError> {
+        if !self.connected {
+            return Err(ProviderError::NotConnected);
+        }
+        let abs = self.resolve_path(path);
+        let (parent, _) = Self::split_path(&abs);
+        super::forget_cached_ancestors(&mut self.folder_ids, &parent);
+        self.forget_folder(&parent);
+        let file = self.lookup_file(&abs).await?;
+        let resp = self
+            .send(
+                Method::GET,
+                &format!("/files/{}/versions", urlencoding::encode(&file.id)),
+                None,
+                true,
+                true,
+            )
+            .await?;
+        if !resp.status().is_success() {
+            return Err(Self::error_from(resp, &abs).await);
+        }
+        let text = super::version_listing_text(resp).await?;
+        let listed: VersionsResponse = serde_json::from_str(&text).map_err(|e| {
+            ProviderError::ParseError(format!(
+                "{abs}: unexpected Dosya version listing ({})",
+                super::json_parse_error(&e)
+            ))
+        })?;
+        let current = listed.current_version.or(file.current_version);
+        let current_id = current.map(|n| super::bind_version_to_file(&file.id, &n.to_string()));
+        let rows: Vec<FileVersion> = listed
+            .versions
+            .iter()
+            .filter(|v| v.version_number > 0)
+            .map(|v| FileVersion {
+                id: super::bind_version_to_file(&file.id, &v.version_number.to_string()),
+                modified: rfc3339(v.created_at),
+                size: v.size_bytes,
+                modified_by: v.uploader_name.clone(),
+                deleted: false,
+            })
+            .collect();
+        let entry = Self::file_entry(&file, abs.clone());
+        super::versions_current_first(
+            rows,
+            |v| Some(&v.id) == current_id.as_ref(),
+            || Some(super::current_version_of(&entry)),
+            |v| super::version_time_millis(v.modified.as_deref()),
+        )
+    }
+
+    async fn download_version(
+        &mut self,
+        path: &str,
+        version_id: &str,
+        local_path: &str,
+    ) -> Result<(), ProviderError> {
+        if !self.connected {
+            return Err(ProviderError::NotConnected);
+        }
+        if version_id == super::CURRENT_VERSION_ID {
+            return self.download(path, local_path, None).await;
+        }
+        let (abs, label, file) = self.version_target(path, version_id).await?;
+        let url = self.download_grant(&file.id, Some(&label), &abs).await?;
+        let resp = self.fetch_grant(&url, None).await?;
+        let what = format!("Version {label} of {abs}");
+        super::require_whole_version_body(&resp, &what)?;
+        super::save_version_body(resp, local_path, &what).await
+    }
+
+    /// The version is copied forward as a new current version. The answer
+    /// names the version it made, and the listing read again must show it.
+    async fn restore_version(&mut self, path: &str, version_id: &str) -> Result<(), ProviderError> {
+        if !self.connected {
+            return Err(ProviderError::NotConnected);
+        }
+        if version_id == super::CURRENT_VERSION_ID {
+            return Err(ProviderError::NotSupported(
+                "This is the current version: it is the file itself".into(),
+            ));
+        }
+        let selected = super::refuse_a_restore_that_changes_nothing(self, path, version_id).await?;
+        let (abs, label, file) = self.version_target(path, version_id).await?;
+        let number: u64 = label.parse().map_err(|_| {
+            ProviderError::InvalidPath(format!(
+                "{version_id} is not a version id listed for {abs}: list its versions again"
+            ))
+        })?;
+        let body = serde_json::json!({ "version_number": number });
+        let resp = self
+            .send(
+                Method::POST,
+                &format!("/files/{}/versions/restore", urlencoding::encode(&file.id)),
+                Some(&body),
+                true,
+                false,
+            )
+            .await
+            .map_err(|e| super::sent_change_unconfirmed(e, &format!("the restore of {abs}")))?;
+        if let Some(unknown) =
+            super::gateway_left_unknown(resp.status(), &format!("the restore of {abs}"))
+        {
+            return Err(unknown);
+        }
+        let reply: RestoreReply = Self::json(resp, &abs).await?;
+        let made = reply
+            .version
+            .map(|v| super::bind_version_to_file(&file.id, &v.to_string()));
+        let preflight = selected.made_current(made);
+        super::confirm_version_restored(self, &abs, Some(&preflight)).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Bytes as AxBytes;
+    use axum::extract::{Path as AxPath, State};
+    use axum::http::Uri;
+    use axum::http::{HeaderMap, StatusCode as AxStatus};
+    use axum::response::{IntoResponse, Response};
+    use axum::routing::{delete, get, post, put};
+    use axum::Json;
+    use std::sync::Mutex;
+
+    // ─── The double: an in-memory Dosya on 127.0.0.1:0, and a second origin
+    // standing for the presigned storage. ───
+
+    #[derive(Clone)]
+    struct Folder {
+        id: String,
+        name: String,
+        parent: Option<String>,
+        deleted: bool,
+    }
+
+    #[derive(Clone)]
+    struct File {
+        id: String,
+        name: String,
+        folder: Option<String>,
+        data: Vec<u8>,
+        hash: Option<String>,
+        deleted: bool,
+        version: u64,
+        versions: Vec<(u64, Vec<u8>)>,
+        mtime: Option<String>,
+    }
+
+    #[derive(Clone)]
+    struct Session {
+        name: String,
+        folder: Option<String>,
+        size: u64,
+        multipart: bool,
+        parts: std::collections::BTreeMap<u64, Vec<u8>>,
+        complete: bool,
+    }
+
+    #[derive(Default)]
+    struct Fs {
+        workspaces: Vec<(String, String)>,
+        folders: Vec<Folder>,
+        files: Vec<File>,
+        sessions: HashMap<String, Session>,
+        next: u64,
+        /// Every request, as `METHOD /path?query`.
+        log: Vec<String>,
+        /// Files per listing page.
+        per_page: usize,
+        /// Above this an init answers a part layout.
+        single_max: u64,
+        part_size: u64,
+        /// Inits answered `concurrent_upload_limit` before one goes through.
+        busy_inits: u32,
+        /// Requests answered 429 `Retry-After: 1` before the next one passes.
+        throttle: u32,
+        /// Answers 503 before the next one passes.
+        unavailable: u32,
+        /// Passes a folder purge answers 202 `complete:false`.
+        purge_passes: u32,
+        /// The storage origin saw an `Authorization` header.
+        storage_saw_auth: bool,
+        /// The storage origin saw the workspace hint.
+        storage_saw_hint: bool,
+        storage_hits: u32,
+        storage_base: String,
+        /// Every Range header the storage origin saw.
+        ranges: Vec<Option<String>>,
+        /// The mtime header of each completed upload.
+        mtimes: Vec<Option<String>>,
+        /// Requests to the API without the bearer key.
+        unauthenticated: u32,
+        /// A broken server: answers part 2 before part 1 is stored.
+        links: Vec<(String, String, bool)>,
+    }
+
+    type Shared = Arc<Mutex<Fs>>;
+
+    fn reply(status: u16, body: serde_json::Value) -> Response {
+        (AxStatus::from_u16(status).unwrap(), Json(body)).into_response()
+    }
+
+    fn refused(status: u16, error: &str) -> Response {
+        reply(status, serde_json::json!({ "ok": false, "error": error }))
+    }
+
+    impl Fs {
+        fn id(&mut self, prefix: &str) -> String {
+            self.next += 1;
+            format!("{prefix}_{}", self.next)
+        }
+        fn folder_json(f: &Folder) -> serde_json::Value {
+            serde_json::json!({ "id": f.id, "name": f.name, "parent_id": f.parent,
+                "created_at": 1_700_000_000, "is_trash_root": f.deleted })
+        }
+        fn file_json(f: &File) -> serde_json::Value {
+            serde_json::json!({ "id": f.id, "name": f.name, "size_bytes": f.data.len(),
+                "folder_id": f.folder, "content_hash": f.hash, "current_version": f.version,
+                "updated_at": 1_700_000_100.0, "mime_type": "application/octet-stream",
+                "is_trash_root": f.deleted })
+        }
+        fn live_file(&self, id: &str) -> Option<usize> {
+            self.files.iter().position(|f| f.id == id)
+        }
+        /// The gate every API request passes: the key, then the scripted
+        /// refusals.
+        fn gate(&mut self, line: String, headers: &HeaderMap) -> Option<Response> {
+            self.log.push(line);
+            if headers.get("authorization").and_then(|v| v.to_str().ok()) != Some("Bearer dos_test")
+            {
+                self.unauthenticated += 1;
+                return Some(refused(401, "Invalid or expired API key"));
+            }
+            if self.throttle > 0 {
+                self.throttle -= 1;
+                return Some(
+                    (
+                        AxStatus::TOO_MANY_REQUESTS,
+                        [("retry-after", "1")],
+                        Json(serde_json::json!({"ok": false, "error": "Too many requests"})),
+                    )
+                        .into_response(),
+                );
+            }
+            if self.unavailable > 0 {
+                self.unavailable -= 1;
+                return Some(refused(503, "Service unavailable"));
+            }
+            None
+        }
+        fn store(
+            &mut self,
+            session: &Session,
+            data: Vec<u8>,
+            hash: Option<String>,
+            mtime: Option<String>,
+        ) {
+            self.mtimes.push(mtime.clone());
+            if let Some(file) = self
+                .files
+                .iter_mut()
+                .find(|f| !f.deleted && f.name == session.name && f.folder == session.folder)
+            {
+                let old = std::mem::replace(&mut file.data, data);
+                file.versions.push((file.version, old));
+                file.version += 1;
+                file.hash = hash;
+                file.mtime = mtime;
+                return;
+            }
+            let id = self.id("file");
+            self.files.push(File {
+                id,
+                name: session.name.clone(),
+                folder: session.folder.clone(),
+                data,
+                hash,
+                deleted: false,
+                version: 1,
+                versions: Vec::new(),
+                mtime,
+            });
+        }
+    }
+
+    /// The query of a request, decoded (the `query` feature of axum is off).
+    fn query(uri: &Uri) -> HashMap<String, String> {
+        reqwest::Url::parse(&format!("http://double{uri}"))
+            .map(|u| u.query_pairs().into_owned().collect())
+            .unwrap_or_default()
+    }
+
+    fn line(method: &str, path: &str, q: &HashMap<String, String>) -> String {
+        let mut keys: Vec<_> = q.iter().map(|(k, v)| format!("{k}={v}")).collect();
+        keys.sort();
+        if keys.is_empty() {
+            format!("{method} {path}")
+        } else {
+            format!("{method} {path}?{}", keys.join("&"))
+        }
+    }
+
+    async fn workspaces(State(s): State<Shared>, h: HeaderMap) -> Response {
+        let mut fs = s.lock().unwrap();
+        if let Some(r) = fs.gate("GET /api/workspaces".into(), &h) {
+            return r;
+        }
+        let list: Vec<_> = fs
+            .workspaces
+            .iter()
+            .map(|(id, name)| serde_json::json!({ "id": id, "name": name }))
+            .collect();
+        reply(
+            200,
+            serde_json::json!({ "ok": true, "workspaces": list, "user_email": "me@example.com" }),
+        )
+    }
+
+    async fn workspace(
+        State(s): State<Shared>,
+        h: HeaderMap,
+        AxPath(id): AxPath<String>,
+    ) -> Response {
+        let mut fs = s.lock().unwrap();
+        if let Some(r) = fs.gate(format!("GET /api/workspaces/{id}"), &h) {
+            return r;
+        }
+        reply(
+            200,
+            serde_json::json!({ "ok": true,
+            "storage": { "used": 1024, "total": 5_368_709_120u64, "free": 5_368_708_096u64 } }),
+        )
+    }
+
+    async fn tree(State(s): State<Shared>, h: HeaderMap, uri: Uri) -> Response {
+        let q = query(&uri);
+        let mut fs = s.lock().unwrap();
+        if let Some(r) = fs.gate(line("GET", "/api/folders/tree", &q), &h) {
+            return r;
+        }
+        let rows: Vec<_> = fs
+            .folders
+            .iter()
+            .filter(|f| !f.deleted)
+            .map(Fs::folder_json)
+            .collect();
+        reply(200, serde_json::json!({ "ok": true, "folders": rows }))
+    }
+
+    async fn list(State(s): State<Shared>, h: HeaderMap, uri: Uri) -> Response {
+        let q = query(&uri);
+        let mut fs = s.lock().unwrap();
+        if let Some(r) = fs.gate(line("GET", "/api/files", &q), &h) {
+            return r;
+        }
+        let trash = q.get("deleted").is_some_and(|d| d == "1");
+        let folder = q.get(if trash { "folder" } else { "folder_id" }).cloned();
+        let name = q.get("q").map(|n| n.to_lowercase());
+        let matches = |n: &str| name.as_ref().is_none_or(|q| n.to_lowercase().contains(q));
+        let folders: Vec<_> = fs
+            .folders
+            .iter()
+            .filter(|f| f.deleted == trash && (trash && folder.is_none() || f.parent == folder))
+            .filter(|f| matches(&f.name))
+            .map(Fs::folder_json)
+            .collect();
+        let files: Vec<_> = fs
+            .files
+            .iter()
+            .filter(|f| f.deleted == trash && (trash && folder.is_none() || f.folder == folder))
+            .filter(|f| matches(&f.name))
+            .collect();
+        let per = fs.per_page.max(1);
+        let page: usize = q.get("page").and_then(|p| p.parse().ok()).unwrap_or(1);
+        let total_pages = files.len().div_ceil(per).max(1);
+        let rows: Vec<_> = files
+            .iter()
+            .skip((page - 1) * per)
+            .take(per)
+            .map(|f| Fs::file_json(f))
+            .collect();
+        // Folders come whole on every page, as the API sends them.
+        reply(
+            200,
+            serde_json::json!({ "ok": true, "folders": folders, "files": rows,
+            "pagination": { "page": page, "per_page": per, "total_files": files.len(), "total_pages": total_pages } }),
+        )
+    }
+
+    async fn create_folder(
+        State(s): State<Shared>,
+        h: HeaderMap,
+        Json(b): Json<serde_json::Value>,
+    ) -> Response {
+        let mut fs = s.lock().unwrap();
+        if let Some(r) = fs.gate("POST /api/folders".into(), &h) {
+            return r;
+        }
+        let name = b["name"].as_str().unwrap().to_string();
+        let parent = b["parent_id"].as_str().map(str::to_string);
+        if let Some(f) = fs
+            .folders
+            .iter()
+            .find(|f| !f.deleted && f.name == name && f.parent == parent)
+        {
+            return reply(
+                201,
+                serde_json::json!({ "ok": true, "folder": { "id": f.id }, "created_count": 0 }),
+            );
+        }
+        let id = fs.id("fld");
+        fs.folders.push(Folder {
+            id: id.clone(),
+            name,
+            parent,
+            deleted: false,
+        });
+        reply(
+            201,
+            serde_json::json!({ "ok": true, "folder": { "id": id }, "created_count": 1 }),
+        )
+    }
+
+    async fn init(
+        State(s): State<Shared>,
+        h: HeaderMap,
+        Json(b): Json<serde_json::Value>,
+    ) -> Response {
+        let mut fs = s.lock().unwrap();
+        if let Some(r) = fs.gate("POST /api/upload/init".into(), &h) {
+            return r;
+        }
+        if fs.busy_inits > 0 {
+            fs.busy_inits -= 1;
+            return reply(
+                400,
+                serde_json::json!({ "ok": false,
+                "error": "You have 5 uploads in progress. Wait for them to finish before starting more.",
+                "error_code": "concurrent_upload_limit", "max_concurrent_uploads": 5 }),
+            );
+        }
+        let size = b["file_size"].as_u64().unwrap_or(0);
+        if size == 0 {
+            return refused(400, "Empty files cannot be uploaded");
+        }
+        let sid = fs.id("upl");
+        let multipart = size > fs.single_max;
+        let part = fs.part_size;
+        fs.sessions.insert(
+            sid.clone(),
+            Session {
+                name: b["file_name"].as_str().unwrap().to_string(),
+                folder: b["folder_id"].as_str().map(str::to_string),
+                size,
+                multipart,
+                parts: Default::default(),
+                complete: false,
+            },
+        );
+        let resumable = multipart
+            .then(|| serde_json::json!({ "part_size": part, "total_parts": size.div_ceil(part) }));
+        reply(
+            201,
+            serde_json::json!({ "ok": true, "session_id": sid,
+            "file_name": b["file_name"], "resumable": resumable }),
+        )
+    }
+
+    async fn put_single(
+        State(s): State<Shared>,
+        h: HeaderMap,
+        AxPath(sid): AxPath<String>,
+        body: AxBytes,
+    ) -> Response {
+        let mut fs = s.lock().unwrap();
+        if let Some(r) = fs.gate(format!("PUT /api/upload/{sid}"), &h) {
+            return r;
+        }
+        let Some(session) = fs.sessions.get(&sid).cloned() else {
+            return refused(404, "Upload session not found");
+        };
+        use sha2::{Digest, Sha256};
+        let hash = hex::encode(Sha256::digest(&body));
+        if h.get(SHA256_HEADER).and_then(|v| v.to_str().ok()) != Some(hash.as_str()) {
+            return reply(
+                400,
+                serde_json::json!({ "ok": false, "error": "hash mismatch", "error_code": "hash_mismatch" }),
+            );
+        }
+        let mtime = h
+            .get(SOURCE_MTIME)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        fs.store(&session, body.to_vec(), Some(hash.clone()), mtime);
+        fs.sessions.get_mut(&sid).unwrap().complete = true;
+        reply(
+            201,
+            serde_json::json!({ "ok": true, "file": { "size_bytes": body.len(), "content_hash": hash } }),
+        )
+    }
+
+    async fn put_part(
+        State(s): State<Shared>,
+        h: HeaderMap,
+        AxPath((sid, n)): AxPath<(String, u64)>,
+        body: AxBytes,
+    ) -> Response {
+        let mut fs = s.lock().unwrap();
+        if let Some(r) = fs.gate(format!("PUT /api/upload/{sid}/part/{n}"), &h) {
+            return r;
+        }
+        let part_size = fs.part_size;
+        let Some(session) = fs.sessions.get_mut(&sid) else {
+            return refused(404, "Upload session not found");
+        };
+        if n > 1 && !session.parts.contains_key(&1) {
+            return refused(400, "Part 1 must be uploaded first");
+        }
+        if body.len() as u64 > part_size {
+            return refused(413, "Part exceeds the 10 MB part size");
+        }
+        session.parts.insert(n, body.to_vec());
+        reply(200, serde_json::json!({ "ok": true, "part_number": n }))
+    }
+
+    async fn complete(
+        State(s): State<Shared>,
+        h: HeaderMap,
+        AxPath(sid): AxPath<String>,
+    ) -> Response {
+        let mut fs = s.lock().unwrap();
+        if let Some(r) = fs.gate(format!("POST /api/upload/{sid}/complete"), &h) {
+            return r;
+        }
+        let Some(session) = fs.sessions.get(&sid).cloned() else {
+            return refused(404, "Upload session not found");
+        };
+        let data: Vec<u8> = session.parts.values().flatten().copied().collect();
+        if data.len() as u64 != session.size || !session.multipart {
+            return refused(
+                400,
+                "Only some parts uploaded. Upload remaining parts before completing.",
+            );
+        }
+        let mtime = h
+            .get(SOURCE_MTIME)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        fs.store(&session, data, None, mtime);
+        fs.sessions.get_mut(&sid).unwrap().complete = true;
+        reply(
+            201,
+            serde_json::json!({ "ok": true, "file": { "size_bytes": session.size, "content_hash": null } }),
+        )
+    }
+
+    async fn abort(State(s): State<Shared>, h: HeaderMap, AxPath(sid): AxPath<String>) -> Response {
+        let mut fs = s.lock().unwrap();
+        if let Some(r) = fs.gate(format!("DELETE /api/upload/{sid}"), &h) {
+            return r;
+        }
+        fs.sessions.remove(&sid);
+        reply(200, serde_json::json!({ "ok": true }))
+    }
+
+    async fn status(
+        State(s): State<Shared>,
+        h: HeaderMap,
+        AxPath(sid): AxPath<String>,
+    ) -> Response {
+        let mut fs = s.lock().unwrap();
+        if let Some(r) = fs.gate(format!("GET /api/upload/{sid}/status"), &h) {
+            return r;
+        }
+        let complete = fs.sessions.get(&sid).is_some_and(|s| s.complete);
+        reply(
+            200,
+            serde_json::json!({ "ok": true, "status": if complete { "complete" } else { "uploading" },
+            "file_id": complete.then_some("file_x") }),
+        )
+    }
+
+    async fn download(
+        State(s): State<Shared>,
+        h: HeaderMap,
+        AxPath(id): AxPath<String>,
+        uri: Uri,
+    ) -> Response {
+        let q = query(&uri);
+        let mut fs = s.lock().unwrap();
+        if let Some(r) = fs.gate(line("GET", &format!("/api/files/{id}/download"), &q), &h) {
+            return r;
+        }
+        if fs.live_file(&id).is_none() {
+            return refused(404, "File not found");
+        }
+        let version = q
+            .get("version")
+            .map(|v| format!("&version={v}"))
+            .unwrap_or_default();
+        let target = format!("{}/r2/{id}?X-Amz-Signature=abc{version}", fs.storage_base);
+        (AxStatus::FOUND, [("location", target)]).into_response()
+    }
+
+    async fn storage(
+        State(s): State<Shared>,
+        h: HeaderMap,
+        AxPath(id): AxPath<String>,
+        uri: Uri,
+    ) -> Response {
+        let q = query(&uri);
+        let mut fs = s.lock().unwrap();
+        fs.storage_hits += 1;
+        if h.contains_key("authorization") {
+            fs.storage_saw_auth = true;
+            // R2 refuses a request that carries both a signature and a key.
+            return (AxStatus::BAD_REQUEST, "both a signature and Authorization").into_response();
+        }
+        if h.contains_key(WORKSPACE_HINT) {
+            fs.storage_saw_hint = true;
+        }
+        let range = h
+            .get("range")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        fs.ranges.push(range.clone());
+        let Some(i) = fs.live_file(&id) else {
+            return (AxStatus::NOT_FOUND, "no such key").into_response();
+        };
+        let file = &fs.files[i];
+        let data = match q.get("version").and_then(|v| v.parse::<u64>().ok()) {
+            Some(v) if v != file.version => match file.versions.iter().find(|(n, _)| *n == v) {
+                Some((_, d)) => d.clone(),
+                None => return (AxStatus::NOT_FOUND, "no such version").into_response(),
+            },
+            _ => file.data.clone(),
+        };
+        if let Some(start) = range.as_deref().and_then(|r| {
+            r.strip_prefix("bytes=")?
+                .strip_suffix('-')?
+                .parse::<usize>()
+                .ok()
+        }) {
+            let len = data.len();
+            return (
+                AxStatus::PARTIAL_CONTENT,
+                [("content-range", format!("bytes {start}-{}/{len}", len - 1))],
+                data[start..].to_vec(),
+            )
+                .into_response();
+        }
+        (AxStatus::OK, data).into_response()
+    }
+
+    async fn delete_file(
+        State(s): State<Shared>,
+        h: HeaderMap,
+        AxPath(id): AxPath<String>,
+        uri: Uri,
+    ) -> Response {
+        let q = query(&uri);
+        let mut fs = s.lock().unwrap();
+        if let Some(r) = fs.gate(line("DELETE", &format!("/api/files/{id}"), &q), &h) {
+            return r;
+        }
+        let Some(i) = fs.live_file(&id) else {
+            return refused(404, "File not found");
+        };
+        let permanent = q.get("permanent").is_some_and(|v| v == "1");
+        let trash_only = q.get("trash_only").is_some_and(|v| v == "1");
+        let purge = permanent || (!trash_only && fs.files[i].deleted);
+        if purge {
+            fs.files.remove(i);
+        } else {
+            fs.files[i].deleted = true;
+        }
+        reply(200, serde_json::json!({ "ok": true, "permanent": purge }))
+    }
+
+    async fn delete_folder(
+        State(s): State<Shared>,
+        h: HeaderMap,
+        AxPath(id): AxPath<String>,
+        uri: Uri,
+    ) -> Response {
+        let q = query(&uri);
+        let mut fs = s.lock().unwrap();
+        if let Some(r) = fs.gate(line("DELETE", &format!("/api/folders/{id}"), &q), &h) {
+            return r;
+        }
+        let Some(i) = fs.folders.iter().position(|f| f.id == id) else {
+            return refused(404, "Folder not found");
+        };
+        let permanent = q.get("permanent").is_some_and(|v| v == "1");
+        if permanent && fs.purge_passes > 0 {
+            fs.purge_passes -= 1;
+            return reply(
+                202,
+                serde_json::json!({ "ok": true, "permanent": true, "complete": false, "remaining": 10 }),
+            );
+        }
+        if permanent {
+            fs.folders.remove(i);
+            fs.files
+                .retain(|f| f.folder.as_deref() != Some(id.as_str()));
+        } else {
+            fs.folders[i].deleted = true;
+        }
+        reply(
+            200,
+            serde_json::json!({ "ok": true, "permanent": permanent, "complete": true }),
+        )
+    }
+
+    async fn file_action(
+        State(s): State<Shared>,
+        h: HeaderMap,
+        AxPath((id, action)): AxPath<(String, String)>,
+        Json(b): Json<serde_json::Value>,
+    ) -> Response {
+        let mut fs = s.lock().unwrap();
+        if let Some(r) = fs.gate(format!("PUT /api/files/{id}/{action}"), &h) {
+            return r;
+        }
+        let Some(i) = fs.live_file(&id) else {
+            return refused(404, "File not found");
+        };
+        let folder = match action.as_str() {
+            "move" => b["folder_id"].as_str().map(str::to_string),
+            _ => fs.files[i].folder.clone(),
+        };
+        let name = b["name"].as_str().unwrap_or(&fs.files[i].name).to_string();
+        if fs
+            .files
+            .iter()
+            .any(|f| !f.deleted && f.id != id && f.name == name && f.folder == folder)
+        {
+            return refused(
+                409,
+                "A file with this name already exists in the target folder",
+            );
+        }
+        fs.files[i].folder = folder;
+        fs.files[i].name = name.clone();
+        reply(200, serde_json::json!({ "ok": true, "name": name }))
+    }
+
+    async fn folder_action(
+        State(s): State<Shared>,
+        h: HeaderMap,
+        AxPath((id, action)): AxPath<(String, String)>,
+        Json(b): Json<serde_json::Value>,
+    ) -> Response {
+        let mut fs = s.lock().unwrap();
+        if let Some(r) = fs.gate(format!("PUT /api/folders/{id}/{action}"), &h) {
+            return r;
+        }
+        let Some(i) = fs.folders.iter().position(|f| f.id == id && !f.deleted) else {
+            return refused(404, "Folder not found");
+        };
+        let parent = match action.as_str() {
+            "move" => b["parent_id"].as_str().map(str::to_string),
+            _ => fs.folders[i].parent.clone(),
+        };
+        let name = b["name"]
+            .as_str()
+            .unwrap_or(&fs.folders[i].name)
+            .to_string();
+        if fs
+            .folders
+            .iter()
+            .any(|f| !f.deleted && f.id != id && f.name == name && f.parent == parent)
+        {
+            return refused(409, "A folder with this name already exists");
+        }
+        fs.folders[i].parent = parent;
+        fs.folders[i].name = name.clone();
+        reply(200, serde_json::json!({ "ok": true, "name": name }))
+    }
+
+    async fn file_share(
+        s: State<Shared>,
+        h: HeaderMap,
+        AxPath((id, action)): AxPath<(String, String)>,
+        body: AxBytes,
+    ) -> Response {
+        if action != "share" {
+            return refused(404, "Not found");
+        }
+        share(s, h, AxPath(("files".to_string(), id)), body).await
+    }
+
+    async fn folder_share(
+        s: State<Shared>,
+        h: HeaderMap,
+        AxPath((id, action)): AxPath<(String, String)>,
+        body: AxBytes,
+    ) -> Response {
+        if action != "share" {
+            return refused(404, "Not found");
+        }
+        share(s, h, AxPath(("folders".to_string(), id)), body).await
+    }
+
+    async fn copy(
+        State(s): State<Shared>,
+        h: HeaderMap,
+        AxPath(id): AxPath<String>,
+        Json(b): Json<serde_json::Value>,
+    ) -> Response {
+        let mut fs = s.lock().unwrap();
+        if let Some(r) = fs.gate(format!("POST /api/files/{id}/copy"), &h) {
+            return r;
+        }
+        let Some(i) = fs.live_file(&id) else {
+            return refused(404, "File not found");
+        };
+        let mut copy = fs.files[i].clone();
+        copy.id = fs.id("file");
+        copy.folder = b["folder_id"].as_str().map(str::to_string);
+        copy.name = b["name"].as_str().unwrap().to_string();
+        let (cid, cname) = (copy.id.clone(), copy.name.clone());
+        fs.files.push(copy);
+        reply(
+            201,
+            serde_json::json!({ "ok": true, "file_id": cid, "name": cname }),
+        )
+    }
+
+    async fn restore(
+        State(s): State<Shared>,
+        h: HeaderMap,
+        AxPath((route, id)): AxPath<(String, String)>,
+    ) -> Response {
+        let mut fs = s.lock().unwrap();
+        if let Some(r) = fs.gate(format!("PUT /api/{route}/{id}"), &h) {
+            return r;
+        }
+        if route == "files" {
+            let Some(i) = fs.live_file(&id) else {
+                return refused(404, "File not found");
+            };
+            let parent = fs.files[i].folder.clone();
+            if fs
+                .folders
+                .iter()
+                .any(|f| Some(&f.id) == parent.as_ref() && f.deleted)
+            {
+                return refused(409, "Restore the folder first");
+            }
+            fs.files[i].deleted = false;
+        } else if let Some(f) = fs.folders.iter_mut().find(|f| f.id == id) {
+            f.deleted = false;
+        }
+        reply(200, serde_json::json!({ "ok": true }))
+    }
+
+    async fn versions(
+        State(s): State<Shared>,
+        h: HeaderMap,
+        AxPath(id): AxPath<String>,
+    ) -> Response {
+        let mut fs = s.lock().unwrap();
+        if let Some(r) = fs.gate(format!("GET /api/files/{id}/versions"), &h) {
+            return r;
+        }
+        let Some(i) = fs.live_file(&id) else {
+            return refused(404, "File not found");
+        };
+        let f = &fs.files[i];
+        let mut rows = vec![
+            serde_json::json!({ "version_number": f.version, "size_bytes": f.data.len(),
+            "created_at": 1_700_000_000 + f.version * 10 }),
+        ];
+        for (n, d) in &f.versions {
+            rows.push(serde_json::json!({ "version_number": n, "size_bytes": d.len(), "created_at": 1_700_000_000 + n * 10 }));
+        }
+        reply(
+            200,
+            serde_json::json!({ "ok": true, "current_version": f.version, "versions": rows }),
+        )
+    }
+
+    async fn restore_version(
+        State(s): State<Shared>,
+        h: HeaderMap,
+        AxPath(id): AxPath<String>,
+        Json(b): Json<serde_json::Value>,
+    ) -> Response {
+        let mut fs = s.lock().unwrap();
+        if let Some(r) = fs.gate(format!("POST /api/files/{id}/versions/restore"), &h) {
+            return r;
+        }
+        let n = b["version_number"].as_u64().unwrap();
+        let Some(i) = fs.live_file(&id) else {
+            return refused(404, "File not found");
+        };
+        let Some(data) = fs.files[i]
+            .versions
+            .iter()
+            .find(|(v, _)| *v == n)
+            .map(|(_, d)| d.clone())
+        else {
+            return refused(404, "Version not found");
+        };
+        let f = &mut fs.files[i];
+        let old = std::mem::replace(&mut f.data, data);
+        f.versions.push((f.version, old));
+        f.version += 1;
+        let made = f.version;
+        reply(
+            200,
+            serde_json::json!({ "ok": true, "version": made, "restored_from": n }),
+        )
+    }
+
+    async fn share(
+        State(s): State<Shared>,
+        h: HeaderMap,
+        AxPath((route, id)): AxPath<(String, String)>,
+        body: AxBytes,
+    ) -> Response {
+        let mut fs = s.lock().unwrap();
+        let method = if body.is_empty() { "GET" } else { "POST" };
+        if let Some(r) = fs.gate(format!("{method} /api/{route}/{id}/share"), &h) {
+            return r;
+        }
+        if method == "GET" {
+            let links: Vec<_> = fs
+                .links
+                .iter()
+                .filter(|(_, item, revoked)| item == &id && !revoked)
+                .map(|(l, _, _)| serde_json::json!({ "id": l, "url": format!("https://dosya.dev/s/{l}") }))
+                .collect();
+            return reply(200, serde_json::json!({ "ok": true, "links": links }));
+        }
+        let b: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let link = fs.id("sl");
+        fs.links.push((link.clone(), id, false));
+        reply(
+            201,
+            serde_json::json!({ "ok": true, "link": { "id": link,
+            "url": format!("https://dosya.dev/s/{link}"), "expires_at": b["expires_at"] } }),
+        )
+    }
+
+    async fn revoke(
+        State(s): State<Shared>,
+        h: HeaderMap,
+        AxPath(link): AxPath<String>,
+    ) -> Response {
+        let mut fs = s.lock().unwrap();
+        if let Some(r) = fs.gate(format!("POST /api/shares/{link}/revoke"), &h) {
+            return r;
+        }
+        match fs.links.iter_mut().find(|(l, _, _)| *l == link) {
+            Some(l) if l.2 => refused(409, "Already revoked"),
+            Some(l) => {
+                l.2 = true;
+                reply(200, serde_json::json!({ "ok": true }))
+            }
+            None => refused(404, "Not found"),
+        }
+    }
+
+    async fn search(State(s): State<Shared>, h: HeaderMap, uri: Uri) -> Response {
+        let q = query(&uri);
+        let mut fs = s.lock().unwrap();
+        if let Some(r) = fs.gate(line("GET", "/api/search", &q), &h) {
+            return r;
+        }
+        let term = q.get("q").cloned().unwrap_or_default().to_lowercase();
+        let files: Vec<_> = fs
+            .files
+            .iter()
+            .filter(|f| !f.deleted && f.name.to_lowercase().contains(&term))
+            .map(Fs::file_json)
+            .collect();
+        let folders: Vec<_> = fs
+            .folders
+            .iter()
+            .filter(|f| !f.deleted && f.name.to_lowercase().contains(&term))
+            .map(Fs::folder_json)
+            .collect();
+        reply(
+            200,
+            serde_json::json!({ "ok": true, "files": files, "folders": folders, "pagination": { "has_more": false } }),
+        )
+    }
+
+    /// The double with one workspace and the API's own thresholds scaled
+    /// down: parts of 400 bytes above 1000 bytes.
+    async fn double() -> (Shared, DosyaProvider) {
+        double_with(vec![("ws_1".into(), "Main".into())], None).await
+    }
+
+    async fn double_with(
+        ws_list: Vec<(String, String)>,
+        workspace_id: Option<&str>,
+    ) -> (Shared, DosyaProvider) {
+        let state: Shared = Arc::new(Mutex::new(Fs {
+            workspaces: ws_list,
+            per_page: 500,
+            single_max: 1000,
+            part_size: 400,
+            ..Default::default()
+        }));
+        let storage_app = axum::Router::new()
+            .route("/r2/{id}", get(storage))
+            .with_state(state.clone());
+        let storage_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        state.lock().unwrap().storage_base =
+            format!("http://{}", storage_listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            axum::serve(storage_listener, storage_app).await.ok();
+        });
+        let api = axum::Router::new()
+            .route("/api/workspaces", get(workspaces))
+            .route("/api/workspaces/{id}", get(workspace))
+            .route("/api/folders/tree", get(tree))
+            .route("/api/files", get(list))
+            .route("/api/folders", post(create_folder))
+            .route("/api/upload/init", post(init))
+            .route("/api/upload/{sid}", put(put_single).delete(abort))
+            .route("/api/upload/{sid}/part/{n}", put(put_part))
+            .route("/api/upload/{sid}/complete", post(complete))
+            .route("/api/upload/{sid}/status", get(status))
+            .route("/api/files/{id}/download", get(download))
+            // The router matches a literal segment before a parameter, so
+            // each resource names every method it answers on one route.
+            .route(
+                "/api/files/{id}",
+                delete(delete_file).put(
+                    |s: State<Shared>, h: HeaderMap, AxPath(id): AxPath<String>| {
+                        restore(s, h, AxPath(("files".to_string(), id)))
+                    },
+                ),
+            )
+            .route(
+                "/api/folders/{id}",
+                delete(delete_folder).put(
+                    |s: State<Shared>, h: HeaderMap, AxPath(id): AxPath<String>| {
+                        restore(s, h, AxPath(("folders".to_string(), id)))
+                    },
+                ),
+            )
+            .route("/api/files/{id}/copy", post(copy))
+            .route("/api/files/{id}/versions", get(versions))
+            .route("/api/files/{id}/versions/restore", post(restore_version))
+            .route(
+                "/api/files/{id}/{action}",
+                put(file_action).get(file_share).post(file_share),
+            )
+            .route(
+                "/api/folders/{id}/{action}",
+                put(folder_action).get(folder_share).post(folder_share),
+            )
+            .route("/api/shares/{link}/revoke", post(revoke))
+            .route("/api/search", get(search))
+            .with_state(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, api).await.ok();
+        });
+        let mut provider = DosyaProvider::new(DosyaConfig {
+            api_key: SecretString::from("dos_test".to_string()),
+            workspace_id: workspace_id.map(str::to_string),
+            initial_path: None,
+        });
+        provider.api_base = format!("http://{addr}/api");
+        provider.retry.base_delay_ms = 10;
+        provider.retry.max_delay_ms = 50;
+        provider.slot_wait = Duration::from_millis(20);
+        provider.slot_max_wait = Duration::from_secs(5);
+        (state, provider)
+    }
+
+    async fn connected() -> (Shared, DosyaProvider) {
+        let (state, mut provider) = double().await;
+        provider.connect().await.unwrap();
+        (state, provider)
+    }
+
+    fn add_folder(state: &Shared, name: &str, parent: Option<&str>) -> String {
+        let mut fs = state.lock().unwrap();
+        let id = fs.id("fld");
+        fs.folders.push(Folder {
+            id: id.clone(),
+            name: name.into(),
+            parent: parent.map(str::to_string),
+            deleted: false,
+        });
+        id
+    }
+
+    fn add_file(state: &Shared, name: &str, folder: Option<&str>, data: &[u8]) -> String {
+        use sha2::{Digest, Sha256};
+        let mut fs = state.lock().unwrap();
+        let id = fs.id("file");
+        fs.files.push(File {
+            id: id.clone(),
+            name: name.into(),
+            folder: folder.map(str::to_string),
+            data: data.to_vec(),
+            hash: Some(hex::encode(Sha256::digest(data))),
+            deleted: false,
+            version: 1,
+            versions: Vec::new(),
+            mtime: None,
+        });
+        id
+    }
+
+    fn log_of(state: &Shared) -> Vec<String> {
+        state.lock().unwrap().log.clone()
+    }
+
+    fn temp_with(data: &[u8]) -> tempfile::NamedTempFile {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), data).unwrap();
+        file
+    }
+
+    // ─── Config and connect ───
+
+    #[test]
+    fn config_takes_the_key_from_the_password_and_the_workspace_from_the_options() {
+        let mut extra = HashMap::new();
+        extra.insert("workspace_id".to_string(), " ws_9 ".to_string());
+        let config = ProviderConfig {
+            name: "d".into(),
+            provider_type: ProviderType::Dosya,
+            host: String::new(),
+            port: None,
+            username: Some("ignored@example.com".into()),
+            password: Some(" dos_abc \n".into()),
+            initial_path: Some(" spaced ".into()),
+            extra,
+        };
+        let c = DosyaConfig::from_provider_config(&config).unwrap();
+        assert_eq!(c.api_key.expose_secret(), "dos_abc");
+        assert_eq!(c.workspace_id.as_deref(), Some("ws_9"));
+        assert_eq!(c.initial_path.as_deref(), Some(" spaced "));
+        assert!(!format!("{c:?}").contains("dos_abc"));
+        let missing = ProviderConfig {
+            password: None,
+            ..config
+        };
+        assert!(matches!(
+            DosyaConfig::from_provider_config(&missing),
+            Err(ProviderError::InvalidConfig(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn connect_adopts_the_only_workspace_the_key_reaches() {
+        let (_state, mut provider) = double().await;
+        provider.connect().await.unwrap();
+        assert_eq!(provider.workspace_id(), "ws_1");
+        assert_eq!(provider.display_name(), "Dosya (Main)");
+        assert_eq!(provider.account_email().as_deref(), Some("me@example.com"));
+    }
+
+    #[tokio::test]
+    async fn connect_with_several_workspaces_and_none_chosen_lists_them() {
+        let (_state, mut provider) = double_with(
+            vec![
+                ("ws_1".into(), "Main".into()),
+                ("ws_2".into(), "Work".into()),
+            ],
+            None,
+        )
+        .await;
+        match provider.connect().await {
+            Err(ProviderError::InvalidConfig(m)) => {
+                assert!(
+                    m.contains("ws_1 (Main)") && m.contains("ws_2 (Work)"),
+                    "{m}"
+                );
+            }
+            other => panic!("expected the choices, got {other:?}"),
+        }
+        assert!(!provider.is_connected());
+    }
+
+    #[tokio::test]
+    async fn connect_uses_the_chosen_workspace_and_refuses_one_the_key_does_not_reach() {
+        let two = vec![
+            ("ws_1".into(), "Main".into()),
+            ("ws_2".into(), "Work".into()),
+        ];
+        let (_state, mut provider) = double_with(two.clone(), Some("ws_2")).await;
+        provider.connect().await.unwrap();
+        assert_eq!(provider.workspace_id(), "ws_2");
+        let (_state, mut provider) = double_with(two, Some("ws_3")).await;
+        assert!(matches!(
+            provider.connect().await,
+            Err(ProviderError::InvalidConfig(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn connect_with_a_key_that_reaches_no_workspace_is_refused() {
+        let (_state, mut provider) = double_with(Vec::new(), None).await;
+        assert!(matches!(
+            provider.connect().await,
+            Err(ProviderError::PermissionDenied(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_wrong_key_is_an_authentication_failure_and_is_sent_once() {
+        let (state, mut provider) = double().await;
+        provider.config.api_key = SecretString::from("dos_wrong".to_string());
+        assert!(matches!(
+            provider.connect().await,
+            Err(ProviderError::AuthenticationFailed(_))
+        ));
+        assert_eq!(
+            state.lock().unwrap().unauthenticated,
+            1,
+            "a 401 is not retried"
+        );
+    }
+
+    // ─── Listing ───
+
+    #[tokio::test]
+    async fn a_paged_listing_reads_every_page_and_keeps_each_folder_once() {
+        let (state, mut provider) = connected().await;
+        state.lock().unwrap().per_page = 2;
+        add_folder(&state, "a", None);
+        add_folder(&state, "b", None);
+        for i in 0..5 {
+            add_file(&state, &format!("f{i}.txt"), None, b"x");
+        }
+        let entries = provider.list("/").await.unwrap();
+        let dirs: Vec<_> = entries
+            .iter()
+            .filter(|e| e.is_dir)
+            .map(|e| e.name.as_str())
+            .collect();
+        let files: Vec<_> = entries
+            .iter()
+            .filter(|e| !e.is_dir)
+            .map(|e| e.name.as_str())
+            .collect();
+        assert_eq!(
+            dirs,
+            ["a", "b"],
+            "a folder repeated on every page is listed once"
+        );
+        assert_eq!(files.len(), 5, "every page of files is read: {files:?}");
+        let pages = log_of(&state)
+            .iter()
+            .filter(|l| l.starts_with("GET /api/files?"))
+            .count();
+        assert_eq!(pages, 3);
+    }
+
+    #[tokio::test]
+    async fn a_nested_path_resolves_through_the_folder_tree_and_lists_its_files() {
+        let (state, mut provider) = connected().await;
+        let docs = add_folder(&state, "docs", None);
+        let sub = add_folder(&state, "sub", Some(&docs));
+        add_file(&state, "deep.txt", Some(&sub), b"deep");
+        let entries = provider.list("/docs/sub").await.unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].path, "/docs/sub/deep.txt");
+        assert_eq!(entries[0].size, 4);
+        assert!(entries[0].metadata.contains_key("sha256"));
+        let log = log_of(&state);
+        assert_eq!(
+            log.iter()
+                .filter(|l| l.starts_with("GET /api/folders/tree"))
+                .count(),
+            1
+        );
+        assert!(log.iter().any(|l| l.contains(&format!("folder_id={sub}"))));
+        assert!(matches!(
+            provider.list("/nope").await,
+            Err(ProviderError::NotFound(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn root_requests_carry_no_folder_id() {
+        let (state, mut provider) = connected().await;
+        provider.list("/").await.unwrap();
+        let log = log_of(&state);
+        let root = log
+            .iter()
+            .find(|l| l.starts_with("GET /api/files?"))
+            .unwrap();
+        assert!(!root.contains("folder_id"), "{root}");
+    }
+
+    // ─── Upload ───
+
+    #[tokio::test]
+    async fn a_small_file_goes_in_one_put_with_its_hash_and_mtime() {
+        let (state, mut provider) = connected().await;
+        // Above one body window (256 KiB), so the bar has a step to show,
+        // and below the single-request ceiling this double answers.
+        const LEN: usize = 300 * 1024;
+        state.lock().unwrap().single_max = LEN as u64;
+        let local = temp_with(&vec![7u8; LEN]);
+        let (cb, updates) = crate::providers::upload_progress::fixture::recorder();
+        provider
+            .upload(local.path().to_str().unwrap(), "/small.bin", Some(cb))
+            .await
+            .unwrap();
+        let fs = state.lock().unwrap();
+        assert_eq!(fs.files.len(), 1);
+        assert_eq!(fs.files[0].data.len(), LEN);
+        assert!(fs.files[0].hash.is_some());
+        assert!(
+            fs.mtimes[0]
+                .as_deref()
+                .is_some_and(|m| m.parse::<u64>().is_ok()),
+            "mtime header sent"
+        );
+        assert!(!fs.log.iter().any(|l| l.contains("/part/")));
+        assert!(!fs.log.iter().any(|l| l.starts_with("DELETE /api/upload/")));
+        crate::providers::upload_progress::fixture::assert_real_progress(
+            &updates.lock().unwrap(),
+            LEN as u64,
+            true,
+        );
+    }
+
+    #[tokio::test]
+    async fn a_large_file_goes_in_parts_with_part_one_alone_first() {
+        let (state, mut provider) = connected().await;
+        let data: Vec<u8> = (0..2_300u32).map(|i| (i % 251) as u8).collect();
+        let local = temp_with(&data);
+        let (cb, updates) = crate::providers::upload_progress::fixture::recorder();
+        provider
+            .upload(local.path().to_str().unwrap(), "/large.bin", Some(cb))
+            .await
+            .unwrap();
+        let fs = state.lock().unwrap();
+        assert_eq!(fs.files.len(), 1);
+        assert_eq!(fs.files[0].data, data, "the parts join to the file");
+        let parts: Vec<_> = fs
+            .log
+            .iter()
+            .filter(|l| l.contains("/part/"))
+            .cloned()
+            .collect();
+        assert_eq!(parts.len(), 6);
+        assert!(
+            parts[0].ends_with("/part/1"),
+            "part 1 goes first: {parts:?}"
+        );
+        let complete = fs
+            .log
+            .iter()
+            .position(|l| l.ends_with("/complete"))
+            .unwrap();
+        let last_part = fs.log.iter().rposition(|l| l.contains("/part/")).unwrap();
+        assert!(complete > last_part, "complete after every part");
+        assert!(fs.mtimes[0].is_some(), "the mtime rides on complete");
+        crate::providers::upload_progress::fixture::assert_real_progress(
+            &updates.lock().unwrap(),
+            2_300,
+            true,
+        );
+    }
+
+    #[tokio::test]
+    async fn an_empty_file_is_refused_before_any_request() {
+        let (state, mut provider) = connected().await;
+        let local = temp_with(b"");
+        let before = log_of(&state).len();
+        match provider
+            .upload(local.path().to_str().unwrap(), "/empty.txt", None)
+            .await
+        {
+            Err(ProviderError::NotSupported(m)) => assert!(m.contains("empty"), "{m}"),
+            other => panic!("expected NotSupported, got {other:?}"),
+        }
+        assert_eq!(log_of(&state).len(), before, "nothing was sent");
+    }
+
+    #[tokio::test]
+    async fn a_busy_upload_slot_is_waited_for() {
+        let (state, mut provider) = connected().await;
+        state.lock().unwrap().busy_inits = 2;
+        let local = temp_with(b"hello");
+        provider
+            .upload(local.path().to_str().unwrap(), "/hello.txt", None)
+            .await
+            .unwrap();
+        let inits = log_of(&state)
+            .iter()
+            .filter(|l| *l == "POST /api/upload/init")
+            .count();
+        assert_eq!(inits, 3);
+        assert_eq!(state.lock().unwrap().files.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_slot_that_never_frees_ends_in_an_error_within_the_bound() {
+        let (state, mut provider) = connected().await;
+        state.lock().unwrap().busy_inits = u32::MAX;
+        provider.slot_max_wait = Duration::from_millis(100);
+        let local = temp_with(b"hello");
+        let err = provider
+            .upload(local.path().to_str().unwrap(), "/hello.txt", None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ProviderError::ServerError(ref m) if m.contains("uploads in flight")),
+            "{err:?}"
+        );
+        let inits = log_of(&state)
+            .iter()
+            .filter(|l| *l == "POST /api/upload/init")
+            .count();
+        assert!(inits <= 7, "bounded: {inits}");
+    }
+
+    #[tokio::test]
+    async fn a_failed_upload_releases_its_session() {
+        let (state, mut provider) = connected().await;
+        // A layout the provider refuses: more parts than the file holds.
+        state.lock().unwrap().part_size = 100_000_000;
+        let data = vec![1u8; 2_000];
+        let local = temp_with(&data);
+        assert!(provider
+            .upload(local.path().to_str().unwrap(), "/x.bin", None)
+            .await
+            .is_err());
+        let log = log_of(&state);
+        assert!(
+            log.iter().any(|l| l.starts_with("DELETE /api/upload/upl_")),
+            "{log:?}"
+        );
+        assert!(state.lock().unwrap().sessions.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_upload_into_a_folder_sends_its_id() {
+        let (state, mut provider) = connected().await;
+        let docs = add_folder(&state, "docs", None);
+        let local = temp_with(b"abc");
+        provider
+            .upload(local.path().to_str().unwrap(), "/docs/a.txt", None)
+            .await
+            .unwrap();
+        assert_eq!(
+            state.lock().unwrap().files[0].folder.as_deref(),
+            Some(docs.as_str())
+        );
+    }
+
+    // ─── Download ───
+
+    #[tokio::test]
+    async fn a_download_follows_the_grant_without_the_key() {
+        let (state, mut provider) = connected().await;
+        add_file(&state, "a.txt", None, b"hello world");
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("a.txt");
+        provider
+            .download("/a.txt", out.to_str().unwrap(), None)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&out).unwrap(), b"hello world");
+        let fs = state.lock().unwrap();
+        assert_eq!(fs.storage_hits, 1);
+        assert!(
+            !fs.storage_saw_auth,
+            "the API key reached the storage origin"
+        );
+        assert!(
+            !fs.storage_saw_hint,
+            "the workspace hint reached the storage origin"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_client_follows_no_redirect_with_the_key() {
+        let fx = crate::providers::redirect_policy::fixture::spawn("authorization").await;
+        let provider = DosyaProvider::new(DosyaConfig {
+            api_key: SecretString::from("dos_test".to_string()),
+            workspace_id: None,
+            initial_path: None,
+        });
+        let resp = provider
+            .client
+            .get(&fx.cross)
+            .header(AUTHORIZATION, provider.bearer().unwrap())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FOUND);
+        assert!(!fx.other_origin_reached());
+        assert!(!fx.secret_leaked());
+    }
+
+    #[tokio::test]
+    async fn a_resumed_download_asks_the_storage_for_the_rest() {
+        let (state, mut provider) = connected().await;
+        let data: Vec<u8> = (0..1000u32).map(|i| (i % 251) as u8).collect();
+        add_file(&state, "r.bin", None, &data);
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("r.bin");
+        provider
+            .download("/r.bin", out.to_str().unwrap(), None)
+            .await
+            .unwrap();
+        assert_eq!(state.lock().unwrap().ranges, vec![None]);
+        let bytes = provider.download_to_bytes("/r.bin").await.unwrap();
+        assert_eq!(bytes, data);
+        assert!(!state.lock().unwrap().storage_saw_auth);
+    }
+
+    // ─── Delete ───
+
+    #[tokio::test]
+    async fn a_delete_sends_trash_only_and_never_a_bare_delete() {
+        let (state, mut provider) = connected().await;
+        let id = add_file(&state, "a.txt", None, b"a");
+        let dir = add_folder(&state, "d", None);
+        provider.delete("/a.txt").await.unwrap();
+        provider.rmdir("/d").await.unwrap();
+        let log = log_of(&state);
+        let deletes: Vec<_> = log
+            .iter()
+            .filter(|l| l.starts_with("DELETE /api/"))
+            .collect();
+        assert_eq!(
+            deletes,
+            [
+                &format!("DELETE /api/files/{id}?trash_only=1"),
+                &format!("DELETE /api/folders/{dir}?trash_only=1")
+            ]
+        );
+        let fs = state.lock().unwrap();
+        assert!(fs.files[0].deleted, "the file is in the trash, not purged");
+    }
+
+    #[tokio::test]
+    async fn rmdir_refuses_a_folder_that_holds_anything() {
+        let (state, mut provider) = connected().await;
+        let dir = add_folder(&state, "d", None);
+        add_file(&state, "in.txt", Some(&dir), b"x");
+        assert!(matches!(
+            provider.rmdir("/d").await,
+            Err(ProviderError::DirectoryNotEmpty(_))
+        ));
+        assert!(!log_of(&state).iter().any(|l| l.starts_with("DELETE")));
+    }
+
+    #[tokio::test]
+    async fn a_permanent_delete_sends_permanent_and_a_folder_purge_repeats_while_incomplete() {
+        let (state, mut provider) = connected().await;
+        let id = add_file(&state, "a.txt", None, b"a");
+        let dir = add_folder(&state, "big", None);
+        state.lock().unwrap().purge_passes = 3;
+        assert!(provider.delete_permanent("/a.txt").await.unwrap());
+        assert!(provider.delete_permanent("/big").await.unwrap());
+        let log = log_of(&state);
+        assert!(log.contains(&format!("DELETE /api/files/{id}?permanent=1")));
+        let passes = log
+            .iter()
+            .filter(|l| **l == format!("DELETE /api/folders/{dir}?permanent=1"))
+            .count();
+        assert_eq!(passes, 4, "three 202 passes, then the complete one");
+        let fs = state.lock().unwrap();
+        assert!(fs.files.is_empty() && fs.folders.is_empty());
+        assert!(!log
+            .iter()
+            .any(|l| l.starts_with("DELETE /api/files/") && !l.contains('?')));
+    }
+
+    #[tokio::test]
+    async fn a_permanent_delete_after_a_delete_purges_the_trashed_item() {
+        let (state, mut provider) = connected().await;
+        add_file(&state, "a.txt", None, b"a");
+        provider.delete("/a.txt").await.unwrap();
+        assert!(provider.delete_permanent("/a.txt").await.unwrap());
+        assert!(state.lock().unwrap().files.is_empty());
+        assert!(
+            !provider.delete_permanent("/a.txt").await.unwrap(),
+            "nothing left to purge"
+        );
+    }
+
+    // ─── Trash ───
+
+    #[tokio::test]
+    async fn the_trash_lists_restores_and_purges_its_roots() {
+        let (state, mut provider) = connected().await;
+        let id = add_file(&state, "a.txt", None, b"a");
+        add_file(&state, "b.txt", None, b"b");
+        provider.delete("/a.txt").await.unwrap();
+        provider.delete("/b.txt").await.unwrap();
+        let trash = provider.list_trash().await.unwrap();
+        assert_eq!(trash.len(), 2);
+        assert_eq!(
+            trash[0].metadata.get("kind").map(String::as_str),
+            Some("file")
+        );
+        provider.restore_from_trash(&id, false).await.unwrap();
+        assert!(provider.exists("/a.txt").await.unwrap());
+        assert_eq!(provider.empty_trash().await.unwrap(), 1);
+        assert_eq!(state.lock().unwrap().files.len(), 1);
+        assert!(log_of(&state).contains(&format!("PUT /api/files/{id}")));
+    }
+
+    // ─── Rename, move, copy, mkdir ───
+
+    #[tokio::test]
+    async fn a_move_with_a_new_name_is_one_request_and_a_taken_name_is_refused() {
+        let (state, mut provider) = connected().await;
+        let id = add_file(&state, "a.txt", None, b"a");
+        let docs = add_folder(&state, "docs", None);
+        provider.rename("/a.txt", "/docs/b.txt").await.unwrap();
+        let log = log_of(&state);
+        assert_eq!(
+            log.iter()
+                .filter(|l| l.starts_with("PUT /api/files/"))
+                .count(),
+            1
+        );
+        {
+            let fs = state.lock().unwrap();
+            assert_eq!(fs.files[0].folder.as_deref(), Some(docs.as_str()));
+            assert_eq!(fs.files[0].name, "b.txt");
+        }
+        add_file(&state, "c.txt", Some(&docs), b"c");
+        match provider.rename("/docs/c.txt", "/docs/b.txt").await {
+            Err(ProviderError::AlreadyExists(_)) => {}
+            other => panic!("a taken name must be refused: {other:?}"),
+        }
+        let renames = log_of(&state)
+            .iter()
+            .filter(|l| l.ends_with("/rename"))
+            .count();
+        assert_eq!(renames, 1, "a 409 is not retried");
+        assert_eq!(
+            state
+                .lock()
+                .unwrap()
+                .files
+                .iter()
+                .find(|f| f.id == id)
+                .unwrap()
+                .name,
+            "b.txt"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_server_copy_onto_a_taken_name_trashes_the_old_file_only_after_the_copy() {
+        let (state, mut provider) = connected().await;
+        add_file(&state, "src.txt", None, b"new");
+        let old = add_file(&state, "dst.txt", None, b"old");
+        provider.server_copy("/src.txt", "/dst.txt").await.unwrap();
+        let fs = state.lock().unwrap();
+        let live: Vec<_> = fs
+            .files
+            .iter()
+            .filter(|f| !f.deleted && f.name == "dst.txt")
+            .collect();
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].data, b"new");
+        assert!(
+            fs.files.iter().any(|f| f.id == old && f.deleted),
+            "the old one is in the trash"
+        );
+        let copy = fs.log.iter().position(|l| l.ends_with("/copy")).unwrap();
+        let trash = fs
+            .log
+            .iter()
+            .position(|l| l.contains("trash_only=1"))
+            .unwrap();
+        assert!(copy < trash);
+    }
+
+    #[tokio::test]
+    async fn mkdir_creates_under_its_parent_and_reports_an_existing_folder() {
+        let (state, mut provider) = connected().await;
+        provider.mkdir("/a").await.unwrap();
+        provider.mkdir("/a/b").await.unwrap();
+        assert!(matches!(
+            provider.mkdir("/a").await,
+            Err(ProviderError::AlreadyExists(_))
+        ));
+        {
+            let fs = state.lock().unwrap();
+            let a = fs.folders.iter().find(|f| f.name == "a").unwrap();
+            let b = fs.folders.iter().find(|f| f.name == "b").unwrap();
+            assert_eq!(b.parent.as_deref(), Some(a.id.as_str()));
+        }
+        assert!(matches!(
+            provider.mkdir("/a\\b").await,
+            Err(ProviderError::InvalidPath(_))
+        ));
+    }
+
+    // ─── Retries and errors ───
+
+    #[tokio::test]
+    async fn a_429_is_retried_after_its_retry_after() {
+        let (state, mut provider) = connected().await;
+        state.lock().unwrap().throttle = 1;
+        let started = std::time::Instant::now();
+        provider.list("/").await.unwrap();
+        assert!(
+            started.elapsed() >= Duration::from_millis(900),
+            "Retry-After: 1 was honoured"
+        );
+        let lists = log_of(&state)
+            .iter()
+            .filter(|l| l.starts_with("GET /api/files?"))
+            .count();
+        assert_eq!(lists, 2);
+    }
+
+    #[tokio::test]
+    async fn a_503_on_a_read_is_retried_and_on_a_rename_is_not() {
+        let (state, mut provider) = connected().await;
+        add_file(&state, "a.txt", None, b"a");
+        state.lock().unwrap().unavailable = 1;
+        provider.list("/").await.unwrap();
+        provider.stat("/a.txt").await.unwrap();
+        let before = log_of(&state).len();
+        state.lock().unwrap().unavailable = 1;
+        let body = serde_json::json!({ "name": "b.txt" });
+        let id = state.lock().unwrap().files[0].id.clone();
+        let resp = provider
+            .send(
+                Method::PUT,
+                &format!("/files/{id}/rename"),
+                Some(&body),
+                true,
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            log_of(&state).len(),
+            before + 1,
+            "a write is not sent twice after a 5xx"
+        );
+    }
+
+    #[test]
+    fn errors_map_on_status_and_error_code() {
+        let c = DosyaProvider::classify;
+        assert!(matches!(
+            c(
+                401,
+                r#"{"ok":false,"error":"Invalid or expired API key"}"#,
+                "x"
+            ),
+            ProviderError::AuthenticationFailed(_)
+        ));
+        assert!(
+            matches!(c(403, r#"{"ok":false,"error":"This API key is anchored at a folder and can only be used over WebDAV or the S3 gateway"}"#, "x"), ProviderError::PermissionDenied(m) if m.contains("WebDAV"))
+        );
+        assert!(matches!(c(404, "{}", "x"), ProviderError::NotFound(_)));
+        assert!(matches!(
+            c(
+                409,
+                r#"{"ok":false,"error":"A folder with this name already exists"}"#,
+                "x"
+            ),
+            ProviderError::AlreadyExists(_)
+        ));
+        assert!(matches!(
+            c(413, r#"{"ok":false,"error":"too big"}"#, "x"),
+            ProviderError::FileTooLarge(_)
+        ));
+        assert!(matches!(
+            c(
+                400,
+                r#"{"ok":false,"error":"Not enough storage left"}"#,
+                "x"
+            ),
+            ProviderError::QuotaExceeded(_)
+        ));
+        assert!(
+            matches!(c(400, r#"{"ok":false,"error":"busy","error_code":"concurrent_upload_limit","max_concurrent_uploads":5}"#, "x"), ProviderError::ServerError(m) if m.contains('5'))
+        );
+        assert!(matches!(
+            c(
+                400,
+                r#"{"ok":false,"error":"x","error_code":"hash_mismatch"}"#,
+                "x"
+            ),
+            ProviderError::TransferFailed(_)
+        ));
+        assert!(
+            matches!(c(429, "error code: 1015", "x"), ProviderError::ServerError(m) if m.contains("1015"))
+        );
+        assert!(matches!(
+            c(502, "<html>bad gateway</html>", "x"),
+            ProviderError::ServerError(_)
+        ));
+        assert!(matches!(
+            c(400, r#"{"ok":false,"error":"Folder is already here"}"#, "x"),
+            ProviderError::Other(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn an_ok_false_envelope_on_a_2xx_is_an_error() {
+        let resp = reqwest::Response::from(
+            axum::http::Response::builder()
+                .status(200)
+                .body(r#"{"ok":false,"error":"Nope"}"#.to_string())
+                .unwrap(),
+        );
+        assert!(DosyaProvider::json::<serde_json::Value>(resp, "x")
+            .await
+            .is_err());
+    }
+
+    // ─── Quota, share links, versions, search, hash ───
+
+    #[tokio::test]
+    async fn the_quota_is_the_workspace_storage() {
+        let (_state, mut provider) = connected().await;
+        let info = provider.storage_info().await.unwrap();
+        assert_eq!(info.used, 1024);
+        assert_eq!(info.total, 5_368_709_120);
+        assert_eq!(info.free, 5_368_708_096);
+    }
+
+    #[tokio::test]
+    async fn a_share_link_carries_its_expiry_and_password_and_can_be_listed_and_revoked() {
+        let (state, mut provider) = connected().await;
+        add_file(&state, "a.txt", None, b"a");
+        let made = provider
+            .create_share_link(
+                "/a.txt",
+                ShareLinkOptions {
+                    expires_in_secs: Some(3600),
+                    password: Some("secret-pass".into()),
+                    permissions: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(made.url.starts_with("https://dosya.dev/s/"));
+        assert!(made.expires_at.is_some(), "the server's expiry comes back");
+        let short = provider
+            .create_share_link(
+                "/a.txt",
+                ShareLinkOptions {
+                    password: Some("short".into()),
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(matches!(short, Err(ProviderError::InvalidConfig(_))));
+        let links = provider.list_share_links("/a.txt").await.unwrap();
+        assert_eq!(links.len(), 1);
+        provider
+            .remove_share_link_by_id("/a.txt", &links[0].id)
+            .await
+            .unwrap();
+        assert!(provider
+            .list_share_links("/a.txt")
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(matches!(
+            provider.remove_share_link_by_id("/a.txt", "sl_999").await,
+            Err(ProviderError::NotFound(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn versions_list_current_first_download_and_restore() {
+        let (state, mut provider) = connected().await;
+        let local = temp_with(b"first");
+        provider
+            .upload(local.path().to_str().unwrap(), "/v.txt", None)
+            .await
+            .unwrap();
+        let local = temp_with(b"second!");
+        provider
+            .upload(local.path().to_str().unwrap(), "/v.txt", None)
+            .await
+            .unwrap();
+        let versions = provider.list_versions("/v.txt").await.unwrap();
+        assert_eq!(versions.len(), 2);
+        let id = state.lock().unwrap().files[0].id.clone();
+        assert_eq!(
+            versions[0].id,
+            format!("{id}:2"),
+            "the current version is row 0"
+        );
+        assert_eq!(versions[1].id, format!("{id}:1"));
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("old.txt");
+        provider
+            .download_version("/v.txt", &versions[1].id, out.to_str().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&out).unwrap(), b"first");
+        assert!(!state.lock().unwrap().storage_saw_auth);
+        provider
+            .restore_version("/v.txt", &versions[1].id)
+            .await
+            .unwrap();
+        assert_eq!(state.lock().unwrap().files[0].data, b"first");
+        assert!(
+            matches!(
+                provider.restore_version("/v.txt", &format!("{id}:3")).await,
+                Err(ProviderError::NotSupported(_))
+            ),
+            "the current version is the file itself"
+        );
+    }
+
+    #[tokio::test]
+    async fn find_searches_the_workspace_and_keeps_what_is_under_the_path() {
+        let (state, mut provider) = connected().await;
+        let docs = add_folder(&state, "docs", None);
+        let other = add_folder(&state, "other", None);
+        add_file(&state, "report.pdf", Some(&docs), b"1");
+        add_file(&state, "report.txt", Some(&other), b"2");
+        let found = provider.find("/docs", "report").await.unwrap();
+        let paths: Vec<_> = found.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(paths, ["/docs/report.pdf"]);
+        let found = provider.find("/", "*.txt").await.unwrap();
+        let paths: Vec<_> = found.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(paths, ["/other/report.txt"]);
+        assert!(log_of(&state)
+            .iter()
+            .any(|l| l.starts_with("GET /api/search?")));
+    }
+
+    #[tokio::test]
+    async fn the_checksum_is_the_stored_sha256_and_nothing_for_a_multipart_file() {
+        let (state, mut provider) = connected().await;
+        add_file(&state, "small.txt", None, b"abc");
+        let sums = provider.checksum("/small.txt").await.unwrap();
+        assert_eq!(
+            sums.get("sha256").map(String::as_str),
+            Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        );
+        let local = temp_with(&[3u8; 1500]);
+        provider
+            .upload(local.path().to_str().unwrap(), "/big.bin", None)
+            .await
+            .unwrap();
+        assert!(provider.checksum("/big.bin").await.unwrap().is_empty());
+    }
+
+    #[test]
+    fn names_the_server_would_change_are_refused() {
+        assert!(name_refusal("ok.txt", false).is_none());
+        assert!(name_refusal(" lead.txt", false).is_some());
+        assert!(name_refusal("a\\b", true).is_some());
+        assert!(name_refusal("tab\there", false).is_some());
+        assert!(name_refusal(&"x".repeat(256), false).is_some());
+        assert!(name_refusal(&"x".repeat(101), true).is_some());
+        assert!(name_refusal(&"x".repeat(101), false).is_none());
+    }
+
+    #[test]
+    fn tree_paths_follow_parents_and_drop_a_cycle() {
+        let row = |id: &str, name: &str, parent: Option<&str>| FolderRow {
+            id: id.into(),
+            name: name.into(),
+            parent_id: parent.map(str::to_string),
+            created_at: None,
+            updated_at: None,
+            deleted_at: None,
+            is_trash_root: false,
+        };
+        let paths = DosyaProvider::tree_paths(&[
+            row("1", "a", None),
+            row("2", "b", Some("1")),
+            row("3", "x", Some("4")),
+            row("4", "y", Some("3")),
+        ]);
+        assert_eq!(paths.get("2").map(String::as_str), Some("/a/b"));
+        assert!(!paths.contains_key("3"));
+    }
+}

@@ -2292,6 +2292,7 @@ fn fixed_api_host(provider_type: ProviderType) -> Option<&'static str> {
         ProviderType::ImageKit => "api.imagekit.io",
         ProviderType::Uploadcare => "api.uploadcare.com",
         ProviderType::Cloudinary => "api.cloudinary.com",
+        ProviderType::Dosya => crate::providers::dosya::DOSYA_API_HOST,
         _ => return None,
     })
 }
@@ -2389,6 +2390,7 @@ impl ProviderConnectionParams {
             "imagekit" | "image_kit" => ProviderType::ImageKit,
             "uploadcare" | "upload_care" => ProviderType::Uploadcare,
             "cloudinary" => ProviderType::Cloudinary,
+            "dosya" => ProviderType::Dosya,
             "b2" | "backblaze" | "backblazeb2" => ProviderType::Backblaze,
             "peer" | "aeroshare" => ProviderType::Peer,
             other => return Err(format!("Unknown protocol: {}", other)),
@@ -2567,6 +2569,19 @@ impl ProviderConnectionParams {
                 })
                 .ok_or_else(|| "Cloudinary requires the cloud name".to_string())?;
             extra.insert("cloud_name".to_string(), cloud_name);
+        }
+
+        // Dosya: the form keeps the optional workspace id in the bucket
+        // field (the workspace is the S3 bucket of the same account).
+        if provider_type == ProviderType::Dosya {
+            if let Some(workspace) = self
+                .bucket
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                extra.insert("workspace_id".to_string(), workspace.to_string());
+            }
         }
 
         if provider_type == ProviderType::WebDav && self.anonymous.unwrap_or(false) {
@@ -18578,6 +18593,78 @@ pub async fn kdrive_empty_trash(state: State<'_, ProviderState>) -> Result<(), S
         .downcast_mut::<crate::providers::kdrive::KDriveProvider>()
         .ok_or("Failed to access kDrive provider")?;
     kdrive.empty_trash().await.map_err(|e| e.to_string())
+}
+
+// ============ Dosya Trash Commands ============
+
+/// The connected Dosya provider, behind any overlay.
+fn dosya_provider(
+    provider: &mut Box<dyn crate::providers::StorageProvider>,
+) -> Result<&mut crate::providers::dosya::DosyaProvider, String> {
+    if provider.provider_type() != ProviderType::Dosya {
+        return Err("Only available for Dosya".into());
+    }
+    crate::crypt_overlay_provider::concrete_provider_mut(&mut **provider)
+        .as_any_mut()
+        .downcast_mut::<crate::providers::dosya::DosyaProvider>()
+        .ok_or_else(|| "Failed to access Dosya provider".to_string())
+}
+
+/// List what was deleted in the Dosya workspace (the trash roots). Each
+/// entry carries its `id` and its `kind` (`file` or `folder`) in metadata.
+#[tauri::command]
+pub async fn dosya_list_trash(
+    state: State<'_, ProviderState>,
+) -> Result<Vec<crate::providers::RemoteEntry>, String> {
+    let mut guard = state.provider.lock().await;
+    let provider = guard.as_mut().ok_or("Not connected")?;
+    let mut entries = dosya_provider(provider)?
+        .list_trash()
+        .await
+        .map_err(|e| e.to_string())?;
+    crate::crypt_overlay_provider::decode_overlay_trash_names(&mut **provider, &mut entries);
+    Ok(entries)
+}
+
+/// Put one trashed Dosya item back where it was.
+#[tauri::command]
+pub async fn dosya_restore_from_trash(
+    state: State<'_, ProviderState>,
+    id: String,
+    is_folder: bool,
+) -> Result<(), String> {
+    let mut guard = state.provider.lock().await;
+    let provider = guard.as_mut().ok_or("Not connected")?;
+    dosya_provider(provider)?
+        .restore_from_trash(&id, is_folder)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Purge one trashed Dosya item for good.
+#[tauri::command]
+pub async fn dosya_permanently_delete_trash(
+    state: State<'_, ProviderState>,
+    id: String,
+    is_folder: bool,
+) -> Result<(), String> {
+    let mut guard = state.provider.lock().await;
+    let provider = guard.as_mut().ok_or("Not connected")?;
+    dosya_provider(provider)?
+        .permanently_delete_trash(&id, is_folder)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Purge every item of the Dosya trash, one by one. Returns how many.
+#[tauri::command]
+pub async fn dosya_empty_trash(state: State<'_, ProviderState>) -> Result<u64, String> {
+    let mut guard = state.provider.lock().await;
+    let provider = guard.as_mut().ok_or("Not connected")?;
+    dosya_provider(provider)?
+        .empty_trash()
+        .await
+        .map_err(|e| e.to_string())
 }
 
 // ─── Backblaze B2 native: hide / restore / permanent-delete ────────────────

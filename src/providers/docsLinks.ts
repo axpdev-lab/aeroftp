@@ -112,6 +112,7 @@ const PROTOCOL_TO_SLUG: Record<string, string> = {
     github: 'github',
     gitlab: 'gitlab',
     twake: 'twake',
+    dosya: 'dosya',
     immich: 'immich',
     imagekit: 'imagekit',
     uploadcare: 'uploadcare',
