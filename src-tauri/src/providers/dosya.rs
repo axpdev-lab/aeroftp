@@ -306,20 +306,66 @@ struct FileRow {
 
 /// What `GET /files/<id>` or `GET /folders/<id>` says of an item's place:
 /// a trashed item carries `deleted_at` (a folder also `is_deleted`).
-#[derive(Debug, Default, Deserialize)]
-struct ItemState {
-    #[serde(default, deserialize_with = "de_unix")]
-    deleted_at: Option<f64>,
-    #[serde(default, deserialize_with = "de_flag")]
-    is_deleted: bool,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TrashState {
+    Trashed,
+    /// The answer says it is not deleted: restored since the trash list.
+    Live,
+    /// The answer does not say: no item object, or neither field.
+    Unknown,
 }
 
-#[derive(Debug, Deserialize)]
-struct ItemStateReply {
-    #[serde(default)]
-    file: Option<ItemState>,
-    #[serde(default)]
-    folder: Option<ItemState>,
+fn trash_state(item: Option<&serde_json::Value>) -> TrashState {
+    let Some(item) = item.and_then(serde_json::Value::as_object) else {
+        return TrashState::Unknown;
+    };
+    let deleted_at = item.get("deleted_at");
+    let is_deleted = item.get("is_deleted");
+    // Each field in its own format; `None` for a value that is neither, so
+    // a word the parser does not know never reads as "deleted".
+    let when = |v: &serde_json::Value| match v {
+        serde_json::Value::Null => Some(false),
+        serde_json::Value::Number(n) => n.as_f64().map(|n| n > 0.0),
+        serde_json::Value::String(s) => {
+            let s = s.trim();
+            if s.is_empty() {
+                Some(false)
+            } else if s.parse::<f64>().is_ok_and(|n| n > 0.0)
+                || chrono::DateTime::parse_from_rfc3339(s).is_ok()
+            {
+                Some(true)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+    let flag = |v: &serde_json::Value| match v {
+        serde_json::Value::Bool(b) => Some(*b),
+        serde_json::Value::Number(n) => match n.as_i64() {
+            Some(0) => Some(false),
+            Some(1) => Some(true),
+            _ => None,
+        },
+        serde_json::Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+            "0" | "false" => Some(false),
+            "1" | "true" => Some(true),
+            _ => None,
+        },
+        serde_json::Value::Null => Some(false),
+        _ => None,
+    };
+    let fields = [deleted_at.map(when), is_deleted.map(flag)];
+    if fields.iter().any(|f| matches!(f, Some(None))) {
+        return TrashState::Unknown;
+    }
+    if fields.contains(&Some(Some(true))) {
+        TrashState::Trashed
+    } else if fields.contains(&Some(Some(false))) {
+        TrashState::Live
+    } else {
+        TrashState::Unknown
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -1410,6 +1456,9 @@ impl DosyaProvider {
         }
         // `permanent=1` purges a live item too: a list read before another
         // client restored the item must not purge it from where it is now.
+        // The API has no conditional purge, so this covers a restore that
+        // lands before this read; one between the read and the DELETE is
+        // not seen.
         let route = if is_folder { "folders" } else { "files" };
         let resp = self
             .send(
@@ -1420,13 +1469,19 @@ impl DosyaProvider {
                 true,
             )
             .await?;
-        let reply: ItemStateReply = Self::json(resp, id).await?;
-        let state = if is_folder { reply.folder } else { reply.file };
-        let in_trash = state.is_some_and(|s| s.is_deleted || rfc3339(s.deleted_at).is_some());
-        if !in_trash {
-            return Err(ProviderError::Other(format!(
-                "'{id}' is no longer in the Dosya trash (restored since the trash was listed), so it was not purged: refresh the trash"
-            )));
+        let reply: serde_json::Value = Self::json(resp, id).await?;
+        match trash_state(reply.get(if is_folder { "folder" } else { "file" })) {
+            TrashState::Trashed => {}
+            TrashState::Live => {
+                return Err(ProviderError::Other(format!(
+                    "'{id}' is no longer in the Dosya trash (restored since the trash was listed), so it was not purged: refresh the trash"
+                )))
+            }
+            TrashState::Unknown => {
+                return Err(ProviderError::Other(format!(
+                    "Dosya's answer for '{id}' does not say whether it is still in the trash, so it was not purged: nothing was deleted"
+                )))
+            }
         }
         if is_folder {
             self.delete_folder_id(id, true).await
@@ -1456,7 +1511,7 @@ impl DosyaProvider {
     /// the path's parent as its own: a parent that is not found, a row that
     /// does not say where it was, or two candidates, purge nothing. A trash
     /// root is read again before its purge, so a restore after the trash was
-    /// listed keeps it.
+    /// listed and before that read keeps it.
     async fn purge_path(
         &mut self,
         path: &str,
@@ -2593,8 +2648,9 @@ impl StorageProvider for DosyaProvider {
         out
     }
 
-    /// With an identity, purges the item with that id and the path's name,
-    /// live or in the trash, and nothing else.
+    /// With an identity, purges only the trash root with that id and the
+    /// path's name. The call comes after the delete that trashed it, so an
+    /// item with that id found live was restored since, and it is kept.
     async fn delete_permanent_with_identity(
         &mut self,
         path: &str,
@@ -3384,6 +3440,9 @@ mod tests {
         /// Runs as each API request arrives, before it is answered: a second
         /// client (or a late answer to a worker) acting meanwhile.
         on_request: Option<RequestHook>,
+        /// `GET /files/<id>` and `/folders/<id>` answer the item without
+        /// `deleted_at` / `is_deleted`, as an answer that does not say.
+        bare_item_state: bool,
     }
 
     type RequestHook = Arc<dyn Fn(&str, &mut Fs) + Send + Sync>;
@@ -4083,6 +4142,9 @@ mod tests {
         };
         let deleted_at = deleted.then_some(1_700_000_200);
         let key = if route == "files" { "file" } else { "folder" };
+        if fs.bare_item_state {
+            return reply(200, serde_json::json!({ "ok": true, key: { "id": id } }));
+        }
         reply(
             200,
             serde_json::json!({ "ok": true, key: { "id": id, "deleted_at": deleted_at,
@@ -5900,6 +5962,79 @@ mod tests {
         let fs = state.lock().unwrap();
         assert_eq!(fs.files.len(), 1);
         assert_eq!(fs.folders.len(), 1);
+        assert!(
+            !fs.log.iter().any(|l| l.contains("permanent=1")),
+            "{:?}",
+            fs.log
+        );
+    }
+
+    /// Gral R5: only an answer that says the item is not deleted reads as a
+    /// restore; one that does not say either way is reported as unknown.
+    /// Both purge nothing.
+    #[test]
+    fn the_trash_state_of_an_answer_is_read_only_from_what_it_says() {
+        use serde_json::json;
+        let state = |v: serde_json::Value| trash_state(Some(&v));
+        assert_eq!(
+            state(json!({ "deleted_at": 1_700_000_000 })),
+            TrashState::Trashed
+        );
+        assert_eq!(
+            state(json!({ "deleted_at": "2026-12-21T03:00:00Z" })),
+            TrashState::Trashed
+        );
+        assert_eq!(
+            state(json!({ "is_deleted": 1, "deleted_at": null })),
+            TrashState::Trashed
+        );
+        assert_eq!(state(json!({ "deleted_at": null })), TrashState::Live);
+        assert_eq!(state(json!({ "is_deleted": false })), TrashState::Live);
+        assert_eq!(
+            state(json!({ "id": "file_x", "name": "a.txt" })),
+            TrashState::Unknown
+        );
+        // A word the parser does not know is not a deletion, and a false
+        // flag written as a string is false.
+        assert_eq!(
+            state(json!({ "deleted_at": null, "is_deleted": "false" })),
+            TrashState::Live
+        );
+        assert_eq!(
+            state(json!({ "deleted_at": "unknown" })),
+            TrashState::Unknown
+        );
+        assert_eq!(state(json!({ "is_deleted": "yes" })), TrashState::Unknown);
+        assert_eq!(
+            state(json!({ "deleted_at": 1_700_000_000, "is_deleted": "maybe" })),
+            TrashState::Unknown
+        );
+        assert_eq!(state(json!({ "is_deleted": "1" })), TrashState::Trashed);
+        assert_eq!(state(json!("file_x")), TrashState::Unknown);
+        assert_eq!(trash_state(None), TrashState::Unknown);
+    }
+
+    /// Gral R5: a purge whose state check gets an answer that does not say
+    /// whether the item is deleted purges nothing and says the state is
+    /// unknown, not that the item was restored.
+    #[tokio::test]
+    async fn an_answer_that_does_not_say_is_not_reported_as_a_restore() {
+        let (state, mut provider) = connected().await;
+        let file = add_file(&state, "a.txt", None, b"a");
+        let folder = add_folder(&state, "docs", None);
+        provider.delete("/a.txt").await.unwrap();
+        provider.rmdir_recursive("/docs").await.unwrap();
+        state.lock().unwrap().bare_item_state = true;
+        for (id, is_folder) in [(file.as_str(), false), (folder.as_str(), true)] {
+            let message = provider
+                .permanently_delete_trash(id, is_folder)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(!message.contains("restored"), "{message}");
+            assert!(message.contains("does not say"), "{message}");
+        }
+        let fs = state.lock().unwrap();
         assert!(
             !fs.log.iter().any(|l| l.contains("permanent=1")),
             "{:?}",
