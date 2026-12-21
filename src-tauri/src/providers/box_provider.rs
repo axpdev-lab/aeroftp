@@ -572,6 +572,7 @@ pub struct BoxProvider {
     id_cache: HashMap<String, String>,
     /// Authenticated user email
     account_email: Option<String>,
+    account_id: Option<String>,
     /// Server profile identifier owning these OAuth tokens. Empty when the
     /// caller has not bound a profile (legacy singleton key path). Issue #214.
     profile_id: String,
@@ -607,6 +608,7 @@ impl BoxProvider {
             current_path: "/".to_string(),
             current_folder_id: "0".to_string(),
             account_email: None,
+            account_id: None,
             id_cache: {
                 let mut m = HashMap::new();
                 m.insert("/".to_string(), "0".to_string());
@@ -649,6 +651,7 @@ impl BoxProvider {
             current_folder_id: self.current_folder_id.clone(),
             id_cache,
             account_email: self.account_email.clone(),
+            account_id: self.account_id.clone(),
             profile_id: self.profile_id.clone(),
             #[cfg(test)]
             upload_base_override: self.upload_base_override.clone(),
@@ -2013,6 +2016,20 @@ impl BoxProvider {
     }
 }
 
+impl BoxProvider {
+    fn apply_user_response(&mut self, body: &serde_json::Value) {
+        if let Some(login) = body["login"].as_str() {
+            self.account_email = Some(login.to_string());
+        }
+        self.account_id = body["id"].as_str().map(str::to_string);
+    }
+
+    fn resume_account(&self) -> Option<String> {
+        self.sync_namespace_identity()
+            .or_else(|| self.account_email.clone())
+    }
+}
+
 #[async_trait]
 impl StorageProvider for BoxProvider {
     fn sync_owner_identity(&self) -> Result<Option<zeroize::Zeroizing<String>>, ProviderError> {
@@ -2040,11 +2057,22 @@ impl StorageProvider for BoxProvider {
         self.account_email.clone()
     }
 
+    fn sync_namespace_identity(&self) -> Option<String> {
+        let account_id = self
+            .account_id
+            .as_deref()
+            .filter(|account_id| !account_id.trim().is_empty())?;
+        self.connected
+            .then(|| serde_json::json!(["box", account_id]).to_string())
+    }
+
     fn is_connected(&self) -> bool {
         self.connected
     }
 
     async fn connect(&mut self) -> Result<(), ProviderError> {
+        self.account_id = None;
+        self.account_email = None;
         // Verify token works
         let token = self.get_token().await?;
 
@@ -2062,11 +2090,9 @@ impl StorageProvider for BoxProvider {
             ));
         }
 
-        // Parse email from user info
+        // Parse account identity from user info
         if let Ok(body) = resp.json::<serde_json::Value>().await {
-            if let Some(login) = body["login"].as_str() {
-                self.account_email = Some(login.to_string());
-            }
+            self.apply_user_response(&body);
         }
 
         self.connected = true;
@@ -2080,6 +2106,8 @@ impl StorageProvider for BoxProvider {
         self.connected = false;
         self.id_cache.clear();
         self.id_cache.insert("/".to_string(), "0".to_string());
+        self.account_id = None;
+        self.account_email = None;
         Ok(())
     }
 
@@ -2303,16 +2331,14 @@ impl StorageProvider for BoxProvider {
         let token = self.get_token().await?;
         let url = format!("{}/files/{}/content", self.api_base(), file_id);
         let auth = Self::bearer_header(&token)?;
+        let account = self.resume_account();
 
         super::http_resumable_download(
             local_path,
             &super::atomic_write::ResumeSource::new(
                 "box",
                 self.api_base(),
-                &super::atomic_write::ResumeSource::account(
-                    &self.profile_id,
-                    self.account_email.as_deref(),
-                ),
+                &super::atomic_write::ResumeSource::account(&self.profile_id, account.as_deref()),
                 &file_id,
             ),
             |range_header| {
@@ -3858,6 +3884,57 @@ mod tests {
 
     use super::*;
     use secrecy::{ExposeSecret, SecretString};
+
+    fn connect_account_for_test(provider: &mut BoxProvider, account_id: &str) {
+        provider.connected = true;
+        provider.apply_user_response(&serde_json::json!({
+            "id": account_id,
+            "login": "shared@example.test"
+        }));
+    }
+
+    #[tokio::test]
+    async fn box_identity_uses_user_id_and_resume_falls_back_to_login() {
+        let mut provider = BoxProvider::new(demo_cfg());
+        assert!(provider.sync_namespace_identity().is_none());
+
+        connect_account_for_test(&mut provider, "user-a");
+        let stable = serde_json::json!(["box", "user-a"]).to_string();
+        assert_eq!(
+            provider.sync_namespace_identity().as_deref(),
+            Some(stable.as_str())
+        );
+        assert_eq!(provider.resume_account().as_deref(), Some(stable.as_str()));
+        assert!(!stable.contains("shared@example.test"));
+
+        connect_account_for_test(&mut provider, "user-a");
+        assert_eq!(
+            provider.sync_namespace_identity().as_deref(),
+            Some(stable.as_str())
+        );
+        provider.account_email = Some("renamed@example.test".to_string());
+        assert_eq!(provider.resume_account().as_deref(), Some(stable.as_str()));
+
+        connect_account_for_test(&mut provider, "user-b");
+        assert_ne!(
+            provider.sync_namespace_identity().as_deref(),
+            Some(stable.as_str())
+        );
+
+        provider.apply_user_response(&serde_json::json!({
+            "login": "fallback@example.test"
+        }));
+        assert!(provider.sync_namespace_identity().is_none());
+        assert_eq!(
+            provider.resume_account().as_deref(),
+            Some("fallback@example.test")
+        );
+
+        provider.disconnect().await.unwrap();
+        assert!(provider.account_id.is_none());
+        assert!(provider.account_email.is_none());
+        assert!(provider.sync_namespace_identity().is_none());
+    }
 
     /// Box refuses a rename onto a taken name and its move has no overwrite, so
     /// there is no one-step replace. The answer is no, so the callers that need
