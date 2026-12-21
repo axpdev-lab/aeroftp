@@ -4976,7 +4976,7 @@ impl StorageProvider for ZohoWorkdriveProvider {
             if let Err(error) = self.rename_file_in_place(&copy_id, to_name, to).await {
                 self.forget_folder(to);
                 return Err(ProviderError::PartialCopy(format!(
-                    "Copied {file_name} into the destination folder as item {copy_id}, but naming it {to_name} failed: {error}. The copy is there under the name {file_name}; rename item {copy_id} to {to_name} instead of copying again"
+                    "Copied {file_name} into the destination folder as item {copy_id}, but whether it was named {to_name} is unknown ({error}): the server may have renamed it and lost its answer. Look at item {copy_id} in the destination folder (named {file_name} or {to_name}) and rename it there if needed, instead of copying again"
                 )));
             }
             self.forget_folder(to);
@@ -8060,10 +8060,6 @@ mod tests {
         );
     }
 
-    /// A move under a new name is two calls. When the move went through and
-    /// the rename then failed before any answer (the connection dropped), the
-    /// error returned past the cache cleanup, which ran only on an HTTP error
-    /// status: `/a` still resolved to the folder now in `/d`.
     /// A WorkDrive double for a copy of `/a.txt` (id F) in the root: the copy
     /// answers `copy_answer`, and every PATCH (a rename) is recorded as
     /// "<id>:<name>".
@@ -8099,6 +8095,11 @@ mod tests {
                             .unwrap_or_default()
                             .to_string();
                         seen.lock().unwrap().push(format!("{id}:{name}"));
+                        // The item `DROPPED` is renamed, but the connection
+                        // closes before any answer.
+                        if id == "DROPPED" {
+                            panic!("the server renamed DROPPED and dropped its answer");
+                        }
                         // The item `REFUSED` cannot be renamed.
                         let status = if id == "REFUSED" {
                             axum::http::StatusCode::INTERNAL_SERVER_ERROR
@@ -8166,6 +8167,7 @@ mod tests {
             (r#"{"data":{}}"#, 0),
             (r#"{"data":[{"id":"F"}]}"#, 0),
             (r#"{"data":[{"id":"REFUSED"}]}"#, 1usize),
+            (r#"{"data":[{"id":"DROPPED"}]}"#, 1usize),
         ] {
             let (mut p, renames) = copy_double(answer).await;
             let outcome = crate::copy_fallback::server_side_copy_with_fallback(
@@ -8182,13 +8184,21 @@ mod tests {
             if renamed == 0 {
                 assert!(renames.is_empty(), "{answer}: {renames:?}");
             } else {
-                // The refused rename may be retried, always on the copy.
+                // The failed rename may be retried, always on the copy.
+                let id = if answer.contains("DROPPED") {
+                    "DROPPED"
+                } else {
+                    "REFUSED"
+                };
                 assert!(!renames.is_empty(), "{answer}");
                 assert!(
-                    renames.iter().all(|r| r.starts_with("REFUSED:")),
+                    renames.iter().all(|r| r.starts_with(&format!("{id}:"))),
                     "{renames:?}"
                 );
-                assert!(message.contains("item REFUSED"), "{message}");
+                // The server may have applied it: no name is asserted.
+                assert!(message.contains(&format!("Look at item {id}")), "{message}");
+                assert!(message.contains("is unknown"), "{message}");
+                assert!(!message.contains("is there under the name"), "{message}");
             }
         }
     }
@@ -8217,6 +8227,10 @@ mod tests {
         assert!(renames.lock().unwrap().is_empty());
     }
 
+    /// A move under a new name is two calls. When the move went through and
+    /// the rename then failed before any answer (the connection dropped), the
+    /// error returned past the cache cleanup, which ran only on an HTTP error
+    /// status: `/a` still resolved to the folder now in `/d`.
     #[tokio::test]
     async fn a_move_whose_rename_fails_in_transport_still_forgets_the_cache() {
         use std::sync::atomic::{AtomicBool, Ordering};

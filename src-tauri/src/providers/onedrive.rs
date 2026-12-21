@@ -4172,8 +4172,8 @@ mod tests {
         assert!(!message.contains("remove "), "{message}");
     }
 
-    /// CodeRabbit on #1752: only Graph's redirect to the copied item ends the
-    /// wait as complete; a redirect anywhere else reads as unreadable.
+    /// CodeRabbit on #1752: Graph can end a finished copy with a 303 whose
+    /// body says `completed`, wherever its `Location` points.
     #[tokio::test]
     async fn a_redirect_whose_body_says_completed_completes_the_copy() {
         let (mut p, reads, _) = copy_double(vec![(303, r#"{"status":"completed"}"#)]).await;
@@ -4205,21 +4205,32 @@ mod tests {
     /// copy at all.
     #[tokio::test]
     async fn a_stop_before_the_copy_request_starts_nothing() {
-        struct Stopped;
+        // A copy Graph accepted reports that its job goes on: the monitor
+        // reads alone would not tell, the wait checks the Stop before them.
+        #[derive(Default)]
+        struct Stopped(std::sync::atomic::AtomicBool);
         impl crate::providers::ServerCopyObserver for Stopped {
             fn planned(&self, _: u64, _: Option<u64>) {}
             fn object_done(&self, _: &str, _: Option<u64>) {}
             fn should_stop(&self) -> bool {
                 true
             }
+            fn server_job_continues(&self) {
+                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
         }
+        let observer = Stopped::default();
         let (mut p, reads, _) = copy_double(vec![IN_PROGRESS]).await;
         let outcome = p
-            .server_side_copy_observed("/a.txt", "/b.txt", &Stopped)
+            .server_side_copy_observed("/a.txt", "/b.txt", &observer)
             .await;
         assert!(
             matches!(outcome, Err(ProviderError::Cancelled)),
             "{outcome:?}"
+        );
+        assert!(
+            !observer.0.load(std::sync::atomic::Ordering::SeqCst),
+            "Graph was asked and accepted the copy"
         );
         assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
