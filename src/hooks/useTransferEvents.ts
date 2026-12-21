@@ -588,6 +588,82 @@ export function useTransferEvents(options: UseTransferEventsOptions) {
         return;
       }
 
+      // A server-side copy (#1633) shows the floating card: objects copied of
+      // objects planned when the provider walks them (S3 folders), otherwise
+      // an indeterminate card from start to end. A progress of total 0 means
+      // the count was withdrawn (the copy went on through this computer).
+      if (data.direction === 'server-copy') {
+        const showCard = (summary: TransferProgress) => {
+          toastSummaryRef.current = summary;
+          setActiveTransfer(summary);
+          dispatchTransferToast({ summary });
+        };
+        if (data.event_type === 'start') {
+          optRef.current.onTransferStart?.();
+          if (clearToastTimer.current) {
+            clearTimeout(clearToastTimer.current);
+            clearToastTimer.current = null;
+          }
+          const src = data.message?.split(' -> ')[0] || data.path || data.filename;
+          const dst = data.message?.split(' -> ')[1] || '';
+          const logId = humanLog.logRaw(
+            'activity.servercopy_start',
+            'INFO',
+            { source: src, dest: dst },
+            'running',
+          );
+          transferIdToLogId.current.set(data.transfer_id, logId);
+          activeToastBatchId.current = data.transfer_id;
+          toastLaneAssignments.current.clear();
+          toastLanesRef.current.clear();
+          toastReservedLaneSlots.current = 0;
+          for (const timer of toastLaneCleanupTimers.current.values()) clearTimeout(timer);
+          toastLaneCleanupTimers.current.clear();
+          resetToastSpeedProfile();
+          toastBatchBytesRef.current = null;
+          optRef.current.onBatchProgress?.(null);
+          showCard({
+            transfer_id: data.transfer_id,
+            filename: data.filename,
+            transferred: 0,
+            total: 0,
+            percentage: 0,
+            speed_bps: 0,
+            eta_seconds: 0,
+            direction: 'server-copy',
+            path: data.path || data.filename,
+          });
+        } else if (data.event_type === 'progress' && data.progress) {
+          if (activeToastBatchId.current !== data.transfer_id) return;
+          const counted = (data.progress.total_files ?? 0) > 0;
+          showCard({
+            ...data.progress,
+            direction: 'server-copy',
+            total_files: counted ? data.progress.total_files : undefined,
+            transferred: counted ? data.progress.transferred : 0,
+            total: counted ? data.progress.total : 0,
+            percentage: counted ? data.progress.percentage : 0,
+            path: toastSummaryRef.current?.path || data.progress.path || data.path,
+          });
+        } else if (data.event_type === 'complete' || data.event_type === 'cancelled' || data.event_type === 'error') {
+          const logId = transferIdToLogId.current.get(data.transfer_id);
+          if (logId) {
+            activityLog.updateEntry(logId, {
+              status: data.event_type === 'complete' ? 'success' : 'error',
+              message: data.message || '',
+            });
+            transferIdToLogId.current.delete(data.transfer_id);
+          }
+          if (activeToastBatchId.current === data.transfer_id) {
+            activeToastBatchId.current = null;
+            toastSummaryRef.current = null;
+            setActiveTransfer(null);
+            dispatchTransferToast(null);
+          }
+        }
+        return;
+      }
+
       // ========== TRANSFER EVENTS (download/upload) ==========
       if (data.event_type === 'start') {
         // Auto-open activity log on transfer start

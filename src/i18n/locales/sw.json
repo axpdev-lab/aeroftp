@@ -708,7 +708,9 @@
             "queuedOverlayChanged": "Haijaanza: tabaka lililosimbwa ambalo uhamishaji huu uliwekwa kwenye foleni chini yake limefungwa au halifuniki tena folda hii. Lifungue kwenye seva hiyo, kisha jaribu tena.",
             "pasteFromAnotherServer": "Haijabandikwa: faili hizi zilikatwa au kunakiliwa kwenye seva, akaunti au tabaka lililosimbwa ambalo halitumiki sasa. Rudi kwenye kichupo chake, kisha bandika tena.",
             "resumeConnectConfirm_one": "Unganisha na \"{name}\" na uendelee na uhamishaji {count}?",
-            "resumeConnectConfirm_many": "Unganisha na \"{name}\" na uendelee na uhamishaji {count}?"
+            "resumeConnectConfirm_many": "Unganisha na \"{name}\" na uendelee na uhamishaji {count}?",
+            "badgeServerCopy": "NAKALA YA SEVA",
+            "serverCopyObjectsProgress": "vitu {done}/{total}"
         },
         "settings": {
             "title": "Mipangilio",
@@ -1666,7 +1668,8 @@
             "saveOnAnotherServer": "Haijahifadhiwa: faili hii ilifunguliwa kutoka kwa seva, akaunti au tabaka lililosimbwa ambalo halitumiki sasa. Rudi kwenye kichupo chake, kisha hifadhi tena.",
             "openedOnAnotherServer": "Haikufunguliwa: seva ilibadilika wakati faili ilikuwa ikisomwa. Ifungue tena.",
             "remoteTargetChanged": "Hakuna kilichobadilishwa: seva, akaunti au safu iliyosimbwa imebadilika tangu kitendo kianze, au bado inaunganisha upya. Jaribu tena kwenye muunganisho wa sasa.",
-            "connectEarlierNotStopped": "Jaribio la awali la kuunganisha halikuweza kusimamishwa na bado linaendelea, kwa hiyo muunganisho huu haukuanzishwa. Jaribu tena likimalizika."
+            "connectEarlierNotStopped": "Jaribio la awali la kuunganisha halikuweza kusimamishwa na bado linaendelea, kwa hiyo muunganisho huu haukuanzishwa. Jaribu tena likimalizika.",
+            "copyStopped": "Kunakili kumesimamishwa"
         },
         "about": {
             "tagline": "Zaidi ya FTP. Zana kamili za msanidi.",
@@ -1979,7 +1982,8 @@
             "download_details": "({size} kwa sekunde {seconds})",
             "transfer_details": "({size} kwa {time})",
             "download_error_reason": "[Ndani] Imeshindikana kupakua {filename}: {reason}",
-            "upload_error_reason": "[Mbali] Imeshindikana kupakia {filename}: {reason}"
+            "upload_error_reason": "[Mbali] Imeshindikana kupakia {filename}: {reason}",
+            "servercopy_start": "[Nakala ya seva] Inanakili {source} hadi {dest} kwenye seva"
         },
         "protocol": {
             "selectProtocol": "Chagua itifaki...",

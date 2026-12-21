@@ -23,6 +23,7 @@ import { connectionNumberOf, isSameConnection, savedProfileIdOf } from '../utils
 import type { ConnectionParams } from '../types';
 import { withTransferRun } from '../utils/transferRun';
 import { isTargetChangedRefusal } from '../utils/targetChanged';
+import { serverCopySource } from '../utils/serverCopySource';
 import {
   cancelTransfer as cancelTransferRow,
   createFileBatchDispatcher,
@@ -335,7 +336,7 @@ export function fixture(options: Options = {}) {
     getActiveLocalState: (id: 'local' | 'local2' = 'local') => panels[id],
     focusedLocalPanelId: 'local',
     sessions: [{ id: 'A', connectionParams: liveConnectionParams }], activeSessionId: 'A', connectionParams: { protocol },
-    liveConnectionParams, aeroVaultOverlaySession: vaultSession, aeroVaultSessionRef: { current: vaultSession }, withOverlayBusyLock: async <T,>(sessionId: string, run: () => Promise<T>) => { await invoke('aerovault_overlay_busy_acquire', { sessionId }); try { return await run(); } finally { await invoke('aerovault_overlay_busy_release', { sessionId }); } }, isConnected: true, isSameConnection, isTargetChangedRefusal, savedProfileIdOf, isOAuthProvider, isFourSharedProvider, connectionNumberOf, ACCOUNT_KEY_OPTIONS, oauthLoginCount, oauthLoginKey, savedAccountStamp,
+    liveConnectionParams, aeroVaultOverlaySession: vaultSession, aeroVaultSessionRef: { current: vaultSession }, withOverlayBusyLock: async <T,>(sessionId: string, run: () => Promise<T>) => { await invoke('aerovault_overlay_busy_acquire', { sessionId }); try { return await run(); } finally { await invoke('aerovault_overlay_busy_release', { sessionId }); } }, isConnected: true, isSameConnection, isTargetChangedRefusal, serverCopySource, isCryptOverlayActive: () => false, savedProfileIdOf, isOAuthProvider, isFourSharedProvider, connectionNumberOf, ACCOUNT_KEY_OPTIONS, oauthLoginCount, oauthLoginKey, savedAccountStamp,
     currentRemotePath: REMOTE, currentLocalPath: LOCAL, localFiles, localFiles2, sortedLocalFiles: localFiles, sortedLocalFiles2: localFiles2, remoteFiles,
     selectedRemoteFiles: new Set<string>(), setSelectedRemoteFiles: vi.fn(),
     humanLog, pendingFileLogIds: { current: new Map() }, pendingFileTargetPaths: { current: new Map() }, batchCancelledRef, stopCountRef, deleteGesturesRef, isDeletionCancelled, cancelLevelRef,

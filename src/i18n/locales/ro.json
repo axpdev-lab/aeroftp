@@ -708,7 +708,9 @@
             "queuedOverlayChanged": "Nepornit: overlay-ul criptat sub care a fost pus în coadă acest transfer este blocat sau nu mai acoperă acest folder. Deblochează-l pe acel server, apoi încearcă din nou.",
             "pasteFromAnotherServer": "Nu a fost lipit: aceste fișiere au fost decupate sau copiate pe un server, cont sau strat criptat care nu este activ acum. Reveniți la fila lui, apoi lipiți din nou.",
             "resumeConnectConfirm_one": "Conectează-te la \"{name}\" și reia {count} transfer?",
-            "resumeConnectConfirm_many": "Conectează-te la \"{name}\" și reia transferurile ({count})?"
+            "resumeConnectConfirm_many": "Conectează-te la \"{name}\" și reia transferurile ({count})?",
+            "badgeServerCopy": "COPIERE PE SERVER",
+            "serverCopyObjectsProgress": "{done}/{total} obiecte"
         },
         "settings": {
             "title": "Setări",
@@ -1666,7 +1668,8 @@
             "saveOnAnotherServer": "Nu a fost salvat: acest fișier a fost deschis dintr-un server, cont sau strat criptat care nu este activ acum. Reveniți la fila lui, apoi salvați din nou.",
             "openedOnAnotherServer": "Nedeschis: serverul s-a schimbat în timpul citirii fișierului. Deschide-l din nou.",
             "remoteTargetChanged": "Nu s-a modificat nimic: serverul, contul sau stratul criptat s-a schimbat de când a început acțiunea sau se reconectează încă. Încearcă din nou pe conexiunea curentă.",
-            "connectEarlierNotStopped": "O încercare de conectare anterioară nu a putut fi oprită și încă rulează, așa că această conexiune nu a fost pornită. Încercați din nou după ce se termină."
+            "connectEarlierNotStopped": "O încercare de conectare anterioară nu a putut fi oprită și încă rulează, așa că această conexiune nu a fost pornită. Încercați din nou după ce se termină.",
+            "copyStopped": "Copierea a fost oprită"
         },
         "about": {
             "tagline": "Mai mult decât FTP. Un set complet de instrumente pentru dezvoltatori.",
@@ -1979,7 +1982,8 @@
             "download_details": "({size} în {seconds} s)",
             "transfer_details": "({size} în {time})",
             "download_error_reason": "Descărcarea {filename} a eșuat: {reason}",
-            "upload_error_reason": "Încărcarea {filename} a eșuat: {reason}"
+            "upload_error_reason": "Încărcarea {filename} a eșuat: {reason}",
+            "servercopy_start": "[Copiere pe server] Se copiază {source} în {dest} pe server"
         },
         "protocol": {
             "selectProtocol": "Selectare protocol...",

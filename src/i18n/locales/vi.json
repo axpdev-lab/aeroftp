@@ -708,7 +708,9 @@
             "queuedOverlayChanged": "Chưa bắt đầu: overlay được mã hóa mà lượt truyền này được xếp hàng đợi bên dưới đang bị khóa hoặc không còn bao phủ thư mục này. Hãy mở khóa nó trên máy chủ đó, rồi thử lại.",
             "pasteFromAnotherServer": "Chưa dán: các tệp này đã được cắt hoặc sao chép trên máy chủ, tài khoản hoặc lớp phủ mã hóa hiện không hoạt động. Hãy quay lại tab của nó, rồi dán lại.",
             "resumeConnectConfirm_one": "Kết nối tới \"{name}\" và tiếp tục {count} lần truyền?",
-            "resumeConnectConfirm_many": "Kết nối tới \"{name}\" và tiếp tục {count} lần truyền?"
+            "resumeConnectConfirm_many": "Kết nối tới \"{name}\" và tiếp tục {count} lần truyền?",
+            "badgeServerCopy": "SAO CHÉP MÁY CHỦ",
+            "serverCopyObjectsProgress": "{done}/{total} đối tượng"
         },
         "settings": {
             "title": "Cài đặt",
@@ -1666,7 +1668,8 @@
             "saveOnAnotherServer": "Chưa lưu: tệp này đã được mở từ máy chủ, tài khoản hoặc lớp phủ mã hóa hiện không hoạt động. Hãy quay lại tab của nó, rồi lưu lại.",
             "openedOnAnotherServer": "Chưa mở: máy chủ đã thay đổi trong khi đọc tệp. Hãy mở lại.",
             "remoteTargetChanged": "Không có gì được thay đổi: máy chủ, tài khoản hoặc lớp mã hóa đã thay đổi kể từ khi thao tác bắt đầu, hoặc vẫn đang kết nối lại. Hãy thử lại trên kết nối hiện tại.",
-            "connectEarlierNotStopped": "Không thể dừng một lần thử kết nối trước đó và nó vẫn đang chạy, nên kết nối này chưa được bắt đầu. Hãy thử lại sau khi nó kết thúc."
+            "connectEarlierNotStopped": "Không thể dừng một lần thử kết nối trước đó và nó vẫn đang chạy, nên kết nối này chưa được bắt đầu. Hãy thử lại sau khi nó kết thúc.",
+            "copyStopped": "Đã dừng sao chép"
         },
         "about": {
             "tagline": "Hơn cả FTP. Bộ công cụ hoàn chỉnh cho nhà phát triển.",
@@ -1979,7 +1982,8 @@
             "download_details": "({size} trong {seconds} giây)",
             "transfer_details": "({size} trong {time})",
             "download_error_reason": "Tải xuống {filename} thất bại: {reason}",
-            "upload_error_reason": "Tải lên {filename} thất bại: {reason}"
+            "upload_error_reason": "Tải lên {filename} thất bại: {reason}",
+            "servercopy_start": "[Sao chép trên máy chủ] Đang sao chép {source} sang {dest} trên máy chủ"
         },
         "protocol": {
             "selectProtocol": "Chọn giao thức...",

@@ -708,7 +708,9 @@
             "queuedOverlayChanged": "Ni zagnano: šifrirani overlay, pod katerim je bil ta prenos postavljen v čakalno vrsto, je zaklenjen ali te mape ne pokriva več. Odklenite ga na tem strežniku in poskusite znova.",
             "pasteFromAnotherServer": "Ni prilepljeno: te datoteke so bile izrezane ali kopirane na strežniku, računu ali šifriranem sloju, ki trenutno ni aktiven. Vrnite se na njegov zavihek in prilepite znova.",
             "resumeConnectConfirm_one": "Poveži se z \"{name}\" in nadaljuj {count} prenos?",
-            "resumeConnectConfirm_many": "Poveži se z \"{name}\" in nadaljuj prenose ({count})?"
+            "resumeConnectConfirm_many": "Poveži se z \"{name}\" in nadaljuj prenose ({count})?",
+            "badgeServerCopy": "KOPIJA NA STREŽNIKU",
+            "serverCopyObjectsProgress": "{done}/{total} objektov"
         },
         "settings": {
             "title": "Nastavitve",
@@ -1666,7 +1668,8 @@
             "saveOnAnotherServer": "Ni shranjeno: ta datoteka je bila odprta s strežnika, računa ali šifriranega sloja, ki trenutno ni aktiven. Vrnite se na njegov zavihek in shranite znova.",
             "openedOnAnotherServer": "Ni odprto: strežnik se je spremenil med branjem datoteke. Odprite jo znova.",
             "remoteTargetChanged": "Nič ni bilo spremenjeno: strežnik, račun ali šifrirana plast so se od začetka dejanja spremenili ali se še ponovno povezujejo. Poskusite znova na trenutni povezavi.",
-            "connectEarlierNotStopped": "Prejšnjega poskusa povezave ni bilo mogoče ustaviti in se še izvaja, zato ta povezava ni bila zagnana. Poskusite znova, ko se konča."
+            "connectEarlierNotStopped": "Prejšnjega poskusa povezave ni bilo mogoče ustaviti in se še izvaja, zato ta povezava ni bila zagnana. Poskusite znova, ko se konča.",
+            "copyStopped": "Kopiranje ustavljeno"
         },
         "about": {
             "tagline": "Več kot FTP. Popolno razvojno orodje.",
@@ -1979,7 +1982,8 @@
             "download_details": "({size} v {seconds} s)",
             "transfer_details": "({size} v {time})",
             "download_error_reason": "Prenos {filename} ni uspel: {reason}",
-            "upload_error_reason": "Nalaganje {filename} ni uspelo: {reason}"
+            "upload_error_reason": "Nalaganje {filename} ni uspelo: {reason}",
+            "servercopy_start": "[Kopija na strežniku] Kopiranje {source} v {dest} na strežniku"
         },
         "protocol": {
             "selectProtocol": "Izberi protokol...",

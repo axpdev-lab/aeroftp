@@ -640,7 +640,7 @@ export interface TransferProgress {
   percentage: number;
   speed_bps: number;
   eta_seconds: number;
-  direction: "download" | "upload";
+  direction: "download" | "upload" | "server-copy";
   total_files?: number; // When set, transferred/total are file counts (folder transfer)
   path?: string; // Full path for context
 }
@@ -692,7 +692,7 @@ export interface TransferEvent {
     | "delete_dir_complete";
   transfer_id: string;
   filename: string;
-  direction: "download" | "upload" | "local" | "remote" | "cross-profile" | "delete";
+  direction: "download" | "upload" | "local" | "remote" | "cross-profile" | "delete" | "server-copy";
   message?: string;
   progress?: TransferProgress;
   path?: string; // Full path for context (file or folder)

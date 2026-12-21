@@ -15841,14 +15841,20 @@ const App: React.FC = () => {
                   break;
                 }
               } else {
+                // The backend gives each copy its own Stop flag, which the
+                // global Stop raises: no shared flag is reset here (#1633).
                 await invoke('provider_server_copy', {
                   from: serverCopySource(from, !!file.is_dir, liveConnectionParams.protocol, isCryptOverlayActive()),
                   to: finalDest,
                   expectedGuiTarget,
+                  transferId: `server-copy-${crypto.randomUUID()}`,
                 });
               }
             } catch (e) {
-              notify.error(t('toast.copyFailed'), `${file.name}: ${String(e)}`);
+              // A Stop ends the copy with a message that says how much was
+              // copied and that the source is unchanged: not a failure.
+              if (pasteStopped()) notify.warning(t('toast.copyStopped'), `${file.name}: ${String(e)}`);
+              else notify.error(t('toast.copyFailed'), `${file.name}: ${String(e)}`);
               anyFailed = true;
               if (isTargetChangedRefusal(e)) { retargetNotified = true; break; }
             }

@@ -708,7 +708,9 @@
             "queuedOverlayChanged": "Nem indult el: a titkosított overlay, amely alatt ezt az átvitelt sorba állították, zárolva van, vagy már nem fedi le ezt a mappát. Oldja fel azon a szerveren, majd próbálja újra.",
             "pasteFromAnotherServer": "Nincs beillesztve: ezeket a fájlokat egy most nem aktív szerveren, fiókban vagy titkosított rétegen vágták ki vagy másolták. Váltson vissza a lapjára, majd illessze be újra.",
             "resumeConnectConfirm_one": "Csatlakozás a következőhöz: \"{name}\", és {count} átvitel folytatása?",
-            "resumeConnectConfirm_many": "Csatlakozás a következőhöz: \"{name}\", és {count} átvitel folytatása?"
+            "resumeConnectConfirm_many": "Csatlakozás a következőhöz: \"{name}\", és {count} átvitel folytatása?",
+            "badgeServerCopy": "SZERVERMÁSOLÁS",
+            "serverCopyObjectsProgress": "{done}/{total} objektum"
         },
         "settings": {
             "title": "Beállítások",
@@ -1666,7 +1668,8 @@
             "saveOnAnotherServer": "Nincs mentve: ezt a fájlt egy most nem aktív szerverről, fiókból vagy titkosított rétegből nyitották meg. Váltson vissza a lapjára, majd mentse újra.",
             "openedOnAnotherServer": "Nincs megnyitva: a szerver megváltozott a fájl olvasása közben. Nyissa meg újra.",
             "remoteTargetChanged": "Nem történt módosítás: a szerver, a fiók vagy a titkosított réteg megváltozott a művelet indítása óta, vagy még újracsatlakozik. Próbálja újra az aktuális kapcsolaton.",
-            "connectEarlierNotStopped": "Egy korábbi csatlakozási kísérletet nem sikerült leállítani, és még fut, ezért ez a kapcsolat nem indult el. Próbálja újra, amint befejeződött."
+            "connectEarlierNotStopped": "Egy korábbi csatlakozási kísérletet nem sikerült leállítani, és még fut, ezért ez a kapcsolat nem indult el. Próbálja újra, amint befejeződött.",
+            "copyStopped": "Másolás leállítva"
         },
         "about": {
             "tagline": "Több mint FTP. Teljes fejlesztői eszközkészlet.",
@@ -1979,7 +1982,8 @@
             "download_details": "({size}, {seconds} mp alatt)",
             "transfer_details": "({size}, {time} alatt)",
             "download_error_reason": "{filename} letöltése sikertelen: {reason}",
-            "upload_error_reason": "{filename} feltöltése sikertelen: {reason}"
+            "upload_error_reason": "{filename} feltöltése sikertelen: {reason}",
+            "servercopy_start": "[Szerveroldali másolás] {source} másolása ide: {dest} a szerveren"
         },
         "protocol": {
             "selectProtocol": "Protokoll kiválasztása...",

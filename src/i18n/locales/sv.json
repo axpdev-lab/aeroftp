@@ -708,7 +708,9 @@
             "queuedOverlayChanged": "Inte startad: det krypterade overlayet som den här överföringen köades under är låst eller täcker inte längre den här mappen. Lås upp det på den servern och försök igen.",
             "pasteFromAnotherServer": "Inte inklistrad: de här filerna klipptes ut eller kopierades på en server, ett konto eller ett krypterat överlägg som inte är aktivt nu. Växla tillbaka till dess flik och klistra in igen.",
             "resumeConnectConfirm_one": "Anslut till \"{name}\" och återuppta {count} överföring?",
-            "resumeConnectConfirm_many": "Anslut till \"{name}\" och återuppta {count} överföringar?"
+            "resumeConnectConfirm_many": "Anslut till \"{name}\" och återuppta {count} överföringar?",
+            "badgeServerCopy": "SERVERKOPIA",
+            "serverCopyObjectsProgress": "{done}/{total} objekt"
         },
         "settings": {
             "title": "Inställningar",
@@ -1666,7 +1668,8 @@
             "saveOnAnotherServer": "Inte sparad: den här filen öppnades från en server, ett konto eller ett krypterat överlägg som inte är aktivt nu. Växla tillbaka till dess flik och spara igen.",
             "openedOnAnotherServer": "Inte öppnad: servern ändrades medan filen lästes. Öppna den igen.",
             "remoteTargetChanged": "Ingenting ändrades: servern, kontot eller det krypterade lagret har ändrats sedan åtgärden startade, eller ansluter fortfarande på nytt. Försök igen på den aktuella anslutningen.",
-            "connectEarlierNotStopped": "Ett tidigare anslutningsförsök kunde inte stoppas och pågår fortfarande, så den här anslutningen startades inte. Försök igen när det har avslutats."
+            "connectEarlierNotStopped": "Ett tidigare anslutningsförsök kunde inte stoppas och pågår fortfarande, så den här anslutningen startades inte. Försök igen när det har avslutats.",
+            "copyStopped": "Kopieringen stoppad"
         },
         "about": {
             "tagline": "Mer än FTP. En komplett utvecklarverktygslåda.",
@@ -1979,7 +1982,8 @@
             "download_details": "({size} på {seconds} s)",
             "transfer_details": "({size} på {time})",
             "download_error_reason": "Nedladdning av {filename} misslyckades: {reason}",
-            "upload_error_reason": "Uppladdning av {filename} misslyckades: {reason}"
+            "upload_error_reason": "Uppladdning av {filename} misslyckades: {reason}",
+            "servercopy_start": "[Serverkopia] Kopierar {source} till {dest} på servern"
         },
         "protocol": {
             "selectProtocol": "Välj protokoll...",

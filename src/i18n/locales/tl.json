@@ -708,7 +708,9 @@
             "queuedOverlayChanged": "Hindi nasimulan: ang naka-encrypt na overlay kung saan na-queue ang paglilipat na ito ay naka-lock o hindi na sumasaklaw sa folder na ito. I-unlock ito sa server na iyon, pagkatapos ay subukan muli.",
             "pasteFromAnotherServer": "Hindi na-paste: ang mga file na ito ay na-cut o nakopya sa isang server, account o naka-encrypt na overlay na hindi aktibo ngayon. Bumalik sa tab nito, pagkatapos mag-paste muli.",
             "resumeConnectConfirm_one": "Kumonekta sa \"{name}\" at ipagpatuloy ang {count} paglilipat?",
-            "resumeConnectConfirm_many": "Kumonekta sa \"{name}\" at ipagpatuloy ang {count} paglilipat?"
+            "resumeConnectConfirm_many": "Kumonekta sa \"{name}\" at ipagpatuloy ang {count} paglilipat?",
+            "badgeServerCopy": "KOPYA SA SERVER",
+            "serverCopyObjectsProgress": "{done}/{total} object"
         },
         "settings": {
             "title": "Mga Setting",
@@ -1666,7 +1668,8 @@
             "saveOnAnotherServer": "Hindi na-save: ang file na ito ay binuksan mula sa isang server, account o naka-encrypt na overlay na hindi aktibo ngayon. Bumalik sa tab nito, pagkatapos mag-save muli.",
             "openedOnAnotherServer": "Hindi nabuksan: nagbago ang server habang binabasa ang file. Buksan itong muli.",
             "remoteTargetChanged": "Walang binago: nagbago ang server, account o naka-encrypt na overlay mula nang magsimula ang aksyon, o muling kumokonekta pa rin. Subukan muli sa kasalukuyang koneksyon.",
-            "connectEarlierNotStopped": "Hindi naihinto ang naunang pagtatangkang kumonekta at tumatakbo pa rin ito, kaya hindi sinimulan ang koneksyong ito. Subukang muli kapag natapos na ito."
+            "connectEarlierNotStopped": "Hindi naihinto ang naunang pagtatangkang kumonekta at tumatakbo pa rin ito, kaya hindi sinimulan ang koneksyong ito. Subukang muli kapag natapos na ito.",
+            "copyStopped": "Itinigil ang pagkopya"
         },
         "about": {
             "tagline": "Higit pa sa FTP. Isang kumpletong developer toolkit.",
@@ -1979,7 +1982,8 @@
             "download_details": "({size} sa loob ng {seconds} seg)",
             "transfer_details": "({size} sa loob ng {time})",
             "download_error_reason": "Hindi na-download ang {filename}: {reason}",
-            "upload_error_reason": "Hindi na-upload ang {filename}: {reason}"
+            "upload_error_reason": "Hindi na-upload ang {filename}: {reason}",
+            "servercopy_start": "[Kopya sa server] Kinokopya ang {source} papunta sa {dest} sa server"
         },
         "protocol": {
             "selectProtocol": "Pumili ng protocol...",

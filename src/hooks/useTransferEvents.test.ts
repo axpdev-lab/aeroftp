@@ -147,6 +147,76 @@ describe('cross-profile terminal events', () => {
     });
 });
 
+// #1633: a server-side copy shows the floating card. The backend counts
+// objects when the provider walks them (S3 folders) and sends nothing between
+// start and end otherwise; a progress of total 0 withdraws the count.
+describe('server-copy events', () => {
+    type CardSummary = { transfer_id: string; transferred: number; total: number; total_files?: number; direction: string; path?: string };
+    const summaries = () => toastStates
+        .map((state) => (state as { summary?: CardSummary } | null)?.summary ?? null);
+    const lastSummary = () => summaries()[summaries().length - 1];
+    const copy = { transfer_id: 'server-copy-1', filename: 'docs', direction: 'server-copy', path: '/bucket/docs' };
+    const progress = (transferred: number, total: number) => ({
+        ...copy, event_type: 'progress',
+        progress: {
+            transfer_id: copy.transfer_id, filename: 'docs', transferred, total,
+            percentage: total ? Math.round((transferred * 100) / total) : 0,
+            speed_bps: 0, eta_seconds: 0, direction: 'server-copy', total_files: total, path: '/bucket/docs',
+        },
+    });
+
+    beforeEach(() => { toastStates.length = 0; });
+
+    it('opens an indeterminate card on start and logs the copy', async () => {
+        const logRaw = vi.fn(() => 'copy-log');
+        const options = await mount(queueWith({ id: 'q1', filename: 'x', status: 'pending' }));
+        (options.humanLog as unknown as { logRaw: typeof logRaw }).logRaw = logRaw;
+        await emit({ ...copy, event_type: 'start', message: '/bucket/docs -> /bucket/backup/docs' });
+        expect(logRaw).toHaveBeenCalledWith('activity.servercopy_start', 'INFO',
+            { source: '/bucket/docs', dest: '/bucket/backup/docs' }, 'running');
+        expect(lastSummary()).toMatchObject({ direction: 'server-copy', total: 0, transferred: 0 });
+        expect(lastSummary()?.total_files).toBeUndefined();
+        expect(options.transferQueue.startTransfer).not.toHaveBeenCalled();
+    });
+
+    it('counts objects, then withdraws the count when it falls to 0', async () => {
+        await mount(queueWith({ id: 'q1', filename: 'x', status: 'pending' }));
+        await emit({ ...copy, event_type: 'start', message: 'a -> b' });
+        await emit(progress(3, 10));
+        expect(lastSummary()).toMatchObject({ transferred: 3, total: 10, total_files: 10, path: '/bucket/docs' });
+        await emit(progress(0, 0));
+        expect(lastSummary()).toMatchObject({ transferred: 0, total: 0 });
+        expect(lastSummary()?.total_files).toBeUndefined();
+    });
+
+    it.each([
+        ['complete', 'success'],
+        ['cancelled', 'error'],
+        ['error', 'error'],
+    ])('closes the card and the activity on %s', async (eventType, status) => {
+        const options = await mount(queueWith({ id: 'q1', filename: 'x', status: 'pending' }));
+        await emit({ ...copy, event_type: 'start', message: 'a -> b' });
+        await emit(progress(2, 10));
+        await emit({ ...copy, event_type: eventType, message: 'Copy of a stopped after 2 of 10 objects' });
+        expect(toastStates[toastStates.length - 1]).toBeNull();
+        expect(options.activityLog.updateEntry).toHaveBeenCalledExactlyOnceWith('log', {
+            status, message: 'Copy of a stopped after 2 of 10 objects',
+        });
+        // A late duplicate updates nothing.
+        await emit({ ...copy, event_type: 'complete' });
+        expect(options.activityLog.updateEntry).toHaveBeenCalledTimes(1);
+    });
+
+    it('ignores the progress of a copy whose card is no longer shown', async () => {
+        await mount(queueWith({ id: 'q1', filename: 'x', status: 'pending' }));
+        await emit({ ...copy, event_type: 'start', message: 'a -> b' });
+        await emit({ ...copy, event_type: 'complete' });
+        const shown = toastStates.length;
+        await emit(progress(5, 10));
+        expect(toastStates.length).toBe(shown);
+    });
+});
+
 // CodeRabbit on #1561: a folder child's own id (`<folder>-<n>`) holds
 // `-folder-`, so its skip after its own file_start was read as the folder's:
 // the row settled by its path key, but its bare mapping and its toast lane

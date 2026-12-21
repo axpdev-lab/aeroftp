@@ -708,7 +708,9 @@
             "queuedOverlayChanged": "Ekki hafið: dulkóðaða yfirlagið sem þessi flutningur var settur í biðröð undir er læst eða nær ekki lengur yfir þessa möppu. Aflæstu því á þeim netþjóni og reyndu aftur.",
             "pasteFromAnotherServer": "Ekki límt: þessar skrár voru klipptar eða afritaðar á netþjóni, reikningi eða dulkóðuðu yfirlagi sem er ekki virkt núna. Farðu aftur á flipa þess og límdu aftur.",
             "resumeConnectConfirm_one": "Tengjast \"{name}\" og halda áfram {count} flutningi?",
-            "resumeConnectConfirm_many": "Tengjast \"{name}\" og halda áfram flutningum ({count})?"
+            "resumeConnectConfirm_many": "Tengjast \"{name}\" og halda áfram flutningum ({count})?",
+            "badgeServerCopy": "AFRITUN Á NETÞJÓNI",
+            "serverCopyObjectsProgress": "{done}/{total} hlutir"
         },
         "settings": {
             "title": "Stillingar",
@@ -1666,7 +1668,8 @@
             "saveOnAnotherServer": "Ekki vistað: þessi skrá var opnuð frá netþjóni, reikningi eða dulkóðuðu yfirlagi sem er ekki virkt núna. Farðu aftur á flipa þess og vistaðu aftur.",
             "openedOnAnotherServer": "Ekki opnað: þjóninum var breytt meðan skráin var lesin. Opnaðu hana aftur.",
             "remoteTargetChanged": "Engu var breytt: þjónninn, reikningurinn eða dulkóðaða lagið hefur breyst frá því aðgerðin hófst, eða er enn að tengjast aftur. Reyndu aftur á núverandi tengingu.",
-            "connectEarlierNotStopped": "Ekki tókst að stöðva fyrri tengingartilraun og hún er enn í gangi, því var þessi tenging ekki ræst. Reyndu aftur þegar henni lýkur."
+            "connectEarlierNotStopped": "Ekki tókst að stöðva fyrri tengingartilraun og hún er enn í gangi, því var þessi tenging ekki ræst. Reyndu aftur þegar henni lýkur.",
+            "copyStopped": "Afritun stöðvuð"
         },
         "about": {
             "tagline": "Meira en FTP. Heildarverkfærapakki fyrir þróunaraðila.",
@@ -1979,7 +1982,8 @@
             "download_details": "({size} á {seconds} sek.)",
             "transfer_details": "({size} á {time})",
             "download_error_reason": "[Staðbundinn] Niðurhal {filename} mistókst: {reason}",
-            "upload_error_reason": "[Fjartengdur] Upphleðsla {filename} mistókst: {reason}"
+            "upload_error_reason": "[Fjartengdur] Upphleðsla {filename} mistókst: {reason}",
+            "servercopy_start": "[Afritun á netþjóni] Afrita {source} í {dest} á netþjóninum"
         },
         "protocol": {
             "selectProtocol": "Veldu samskiptareglu...",

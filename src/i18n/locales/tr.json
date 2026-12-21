@@ -708,7 +708,9 @@
             "queuedOverlayChanged": "Başlatılmadı: bu aktarımın kuyruğa alındığı şifreli overlay kilitli veya artık bu klasörü kapsamıyor. Onu o sunucuda kilidini açın, ardından tekrar deneyin.",
             "pasteFromAnotherServer": "Yapıştırılmadı: bu dosyalar şu anda etkin olmayan bir sunucuda, hesapta veya şifreli katmanda kesildi ya da kopyalandı. Sekmesine geri dönün, ardından yeniden yapıştırın.",
             "resumeConnectConfirm_one": "\"{name}\" adresine bağlan ve {count} aktarımı sürdür?",
-            "resumeConnectConfirm_many": "\"{name}\" adresine bağlan ve {count} aktarımı sürdür?"
+            "resumeConnectConfirm_many": "\"{name}\" adresine bağlan ve {count} aktarımı sürdür?",
+            "badgeServerCopy": "SUNUCU KOPYASI",
+            "serverCopyObjectsProgress": "{done}/{total} nesne"
         },
         "settings": {
             "title": "Ayarlar",
@@ -1666,7 +1668,8 @@
             "saveOnAnotherServer": "Kaydedilmedi: bu dosya şu anda etkin olmayan bir sunucudan, hesaptan veya şifreli katmandan açıldı. Sekmesine geri dönün, ardından yeniden kaydedin.",
             "openedOnAnotherServer": "Açılmadı: dosya okunurken sunucu değişti. Tekrar açın.",
             "remoteTargetChanged": "Hiçbir şey değiştirilmedi: sunucu, hesap veya şifreli katman işlem başladığından beri değişti ya da hâlâ yeniden bağlanıyor. Geçerli bağlantıda tekrar deneyin.",
-            "connectEarlierNotStopped": "Önceki bir bağlantı denemesi durdurulamadı ve hâlâ çalışıyor, bu nedenle bu bağlantı başlatılmadı. Sona erdiğinde tekrar deneyin."
+            "connectEarlierNotStopped": "Önceki bir bağlantı denemesi durdurulamadı ve hâlâ çalışıyor, bu nedenle bu bağlantı başlatılmadı. Sona erdiğinde tekrar deneyin.",
+            "copyStopped": "Kopyalama durduruldu"
         },
         "about": {
             "tagline": "FTP'den fazlası. Tam bir geliştirici araç seti.",
@@ -1979,7 +1982,8 @@
             "download_details": "({size}, {seconds} sn'de)",
             "transfer_details": "({time} içinde {size})",
             "download_error_reason": "{filename} indirilemedi: {reason}",
-            "upload_error_reason": "{filename} yüklenemedi: {reason}"
+            "upload_error_reason": "{filename} yüklenemedi: {reason}",
+            "servercopy_start": "[Sunucu kopyası] {source}, sunucuda {dest} konumuna kopyalanıyor"
         },
         "protocol": {
             "selectProtocol": "Protokol seç...",
