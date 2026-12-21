@@ -988,6 +988,94 @@ impl SwiftProvider {
         }
     }
 
+    /// `text` with this session's token and storage URL withheld. A remote
+    /// name can hold any bytes, a reflected token included, and copy
+    /// diagnostics reach the Activity Log and the webview.
+    fn withhold_session(&self, text: &str) -> String {
+        let mut shown = text.to_string();
+        if let Some(auth) = &self.auth {
+            let token = auth.token.expose_secret();
+            if token.len() >= 8 {
+                shown = shown.replace(token, "[redacted]");
+            }
+            if !auth.storage_url.is_empty() {
+                shown = shown.replace(auth.storage_url.as_str(), "[storage]");
+            }
+        }
+        shown
+    }
+
+    /// [`Self::withhold_session`] over the text an error carries.
+    fn withhold_session_in(&self, error: ProviderError) -> ProviderError {
+        use ProviderError::*;
+        match error {
+            ServerError(m) => ServerError(self.withhold_session(&m)),
+            Other(m) => Other(self.withhold_session(&m)),
+            InvalidPath(m) => InvalidPath(self.withhold_session(&m)),
+            ParseError(m) => ParseError(self.withhold_session(&m)),
+            NotFound(m) => NotFound(self.withhold_session(&m)),
+            AlreadyExists(m) => AlreadyExists(self.withhold_session(&m)),
+            PartialCopy(m) => PartialCopy(self.withhold_session(&m)),
+            other => other,
+        }
+    }
+
+    /// Whether the object `name` exists: a HEAD that succeeds. A 404 is
+    /// "no"; any other answer is an error, not a guess.
+    async fn object_exists(&mut self, name: &str) -> Result<bool, ProviderError> {
+        let url = self.object_url(name)?;
+        let head = self.swift_request(Method::HEAD, &url, None, &[]).await?;
+        match head.status() {
+            status if status.is_success() => Ok(true),
+            StatusCode::NOT_FOUND => Ok(false),
+            status => Err(ProviderError::ServerError(format!(
+                "Checking {} failed: HTTP {status}",
+                self.withhold_session(name)
+            ))),
+        }
+    }
+
+    /// Whether anything is at `to`: an object of that name, its folder
+    /// marker, or an object under `to/`. A folder copy onto it would merge
+    /// the two and overwrite what they share. A server that ignores the
+    /// listing prefix answers names outside it, which are not counted.
+    async fn destination_is_occupied(&mut self, to: &str) -> Result<bool, ProviderError> {
+        if self.object_exists(to).await? || self.object_exists(&format!("{to}/")).await? {
+            return Ok(true);
+        }
+        let url = format!(
+            "{}/{}?format=json&prefix={}/&limit=1",
+            self.storage_url()?,
+            self.container,
+            urlencoding::encode(to)
+        );
+        let resp = self.swift_request(Method::GET, &url, None, &[]).await?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(ProviderError::ServerError(format!(
+                "Listing {}/ failed: HTTP {status}",
+                self.withhold_session(to)
+            )));
+        }
+        let body = resp.bytes().await.map_http_err(|e| {
+            ProviderError::ServerError(format!(
+                "Listing {}/ failed: {e}",
+                self.withhold_session(to)
+            ))
+        })?;
+        if status == StatusCode::NO_CONTENT || body.iter().all(u8::is_ascii_whitespace) {
+            return Ok(false);
+        }
+        let entries: Vec<ObjectEntry> = serde_json::from_slice(&body).map_err(|e| {
+            ProviderError::ParseError(format!("Listing {}/: {e}", self.withhold_session(to)))
+        })?;
+        let prefix = format!("{to}/");
+        Ok(entries
+            .iter()
+            .filter_map(|entry| entry.name.as_deref())
+            .any(|name| name.starts_with(&prefix)))
+    }
+
     /// Every object name under `prefix/`, all listing pages, in listing
     /// order. A page must end past the marker, and every name must be under
     /// the prefix, as for the recursive delete.
@@ -1049,18 +1137,41 @@ impl SwiftProvider {
         observer: &dyn super::ServerCopyObserver,
     ) -> Result<(), ProviderError> {
         if to == from || to.starts_with(&format!("{from}/")) {
-            return Err(ProviderError::InvalidPath(format!(
+            return Err(ProviderError::InvalidPath(self.withhold_session(&format!(
                 "Cannot copy {from} into itself ({to})"
-            )));
+            ))));
         }
-        let names = self.names_under(from).await?;
+        if self
+            .destination_is_occupied(to)
+            .await
+            .map_err(|e| self.withhold_session_in(e))?
+        {
+            return Err(ProviderError::AlreadyExists(self.withhold_session(&format!(
+                "{to} already exists, and copying a folder into it would merge the two: nothing was copied"
+            ))));
+        }
+        let mut names = self
+            .names_under(from)
+            .await
+            .map_err(|e| self.withhold_session_in(e))?;
+        if names.is_empty() {
+            // A folder whose marker answers while its listing is still empty
+            // (an eventually consistent listing) is copied as that marker, so
+            // the destination folder exists.
+            let marker = format!("{from}/");
+            if self.object_exists(&marker).await? {
+                names.push(marker);
+            } else {
+                return Err(ProviderError::NotFound(self.withhold_session(from)));
+            }
+        }
         // A `.` or `..` segment in a name is removed by URL parsing, so the
         // copy's PUT would write outside `to` (`d/../keep` copied to `e`
         // lands on `keep`). Every target is checked before the first copy.
         for name in &names {
-            self.validate_request_target(
-                &self.object_url(&format!("{to}/{}", &name[from.len() + 1..]))?,
-            )?;
+            let target = self.object_url(&format!("{to}/{}", &name[from.len() + 1..]))?;
+            self.validate_request_target(&target)
+                .map_err(|e| self.withhold_session_in(e))?;
         }
         let total = names.len();
         observer.planned(total as u64, None);
@@ -1072,9 +1183,10 @@ impl SwiftProvider {
             let rest = &name[from.len() + 1..];
             let target = format!("{to}/{rest}");
             if let Err(error) = self.copy_object(name, &target).await {
-                return Err(ProviderError::Other(format!(
+                // The destination has changed: never retried another way.
+                return Err(ProviderError::PartialCopy(self.withhold_session(&format!(
                     "Copied {copied} of {total} objects of {from} to {to}, then {name} failed: {error}. {from} is unchanged; remove {to} before copying again"
-                )));
+                ))));
             }
             observer.object_done(name, None);
         }
@@ -2161,14 +2273,24 @@ impl StorageProvider for SwiftProvider {
         to: &str,
         observer: &dyn super::ServerCopyObserver,
     ) -> Result<(), ProviderError> {
+        // A trailing slash names the folder. Without it, an object of exactly
+        // that name is the file even when a folder shares the name.
+        let names_a_folder = from.len() > 1 && from.ends_with('/');
         let from_clean = Self::normalize_path(from);
         let to_clean = Self::normalize_path(to);
-        if !from_clean.is_empty() && self.is_a_folder(&from_clean).await? {
+        if !from_clean.is_empty()
+            && (names_a_folder
+                || (!self.object_exists(&from_clean).await?
+                    && self.is_a_folder(&from_clean).await?))
+        {
             return self
                 .copy_folder_objects(&from_clean, &to_clean, observer)
                 .await;
         }
         observer.planned(1, None);
+        if observer.should_stop() {
+            return Err(ProviderError::Cancelled);
+        }
         self.copy_object(&from_clean, &to_clean).await?;
         observer.object_done(&from_clean, None);
         Ok(())
@@ -2669,6 +2791,98 @@ mod tests {
             "{outcome:?}"
         );
         assert!(copies(&log).is_empty());
+    }
+
+    /// CodeRabbit on #1752: an object and a folder that share a name. Without
+    /// a slash the object is copied; with it, the folder.
+    #[tokio::test]
+    async fn an_object_beside_a_same_named_folder_is_copied_as_the_file() {
+        let existing: &[&str] = &["/v1/AUTH_a/my%20box/d", "/v1/AUTH_a/my%20box/d/"];
+        let (mut p, log) = provider_on_storage(existing, folder_listing()).await;
+        p.server_side_copy("/d", "/e").await.expect("file copy");
+        assert_eq!(
+            copies(&log),
+            vec![(
+                "/v1/AUTH_a/my%20box/e".to_string(),
+                Some("/my%20box/d".to_string())
+            )]
+        );
+        let (mut p, log) = provider_on_storage(existing, folder_listing()).await;
+        p.server_side_copy("/d/", "/e").await.expect("folder copy");
+        assert_eq!(copies(&log).len(), 3, "{:?}", copies(&log));
+    }
+
+    /// CodeRabbit on #1752: a folder whose marker answers while its listing
+    /// is still empty is copied as its marker.
+    #[tokio::test]
+    async fn a_folder_with_an_empty_listing_is_copied_as_its_marker() {
+        let (mut p, log) =
+            provider_on_storage(&["/v1/AUTH_a/my%20box/d/"], serde_json::json!([])).await;
+        p.server_side_copy("/d", "/e").await.expect("marker copy");
+        assert_eq!(
+            copies(&log),
+            vec![(
+                "/v1/AUTH_a/my%20box/e/".to_string(),
+                Some("/my%20box/d/".to_string())
+            )]
+        );
+    }
+
+    /// CodeRabbit on #1752: a folder copy onto an occupied destination is
+    /// refused before any object is copied, whether the destination is an
+    /// object or holds objects under it.
+    #[tokio::test]
+    async fn a_folder_copy_onto_an_occupied_destination_copies_nothing() {
+        let (mut p, log) = provider_on_storage(
+            &["/v1/AUTH_a/my%20box/d/", "/v1/AUTH_a/my%20box/e"],
+            folder_listing(),
+        )
+        .await;
+        let outcome = p.server_side_copy("/d", "/e").await;
+        assert!(
+            matches!(outcome, Err(ProviderError::AlreadyExists(_))),
+            "{outcome:?}"
+        );
+        assert!(copies(&log).is_empty());
+
+        let listing = serde_json::json!([
+            { "name": "d/a.txt", "bytes": 1 },
+            { "name": "e/kept.txt", "bytes": 1 },
+        ]);
+        let (mut p, log) = provider_on_storage(&["/v1/AUTH_a/my%20box/d/"], listing).await;
+        let outcome = p.server_side_copy("/d/", "/e").await;
+        assert!(
+            matches!(outcome, Err(ProviderError::AlreadyExists(_))),
+            "{outcome:?}"
+        );
+        assert!(copies(&log).is_empty());
+    }
+
+    /// CodeRabbit on #1752: a failure after some objects were copied is a
+    /// partial copy (never retried another way), and a session token a
+    /// remote name reflects is withheld from its message.
+    #[tokio::test]
+    async fn a_failed_folder_copy_is_partial_and_withholds_the_session_token() {
+        let listing = serde_json::json!([
+            { "name": "d/a.txt", "bytes": 1 },
+            { "name": "d/tok-SECRET-123456", "bytes": 1 },
+        ]);
+        let (mut p, _) = provider_on_storage_without(
+            &["/v1/AUTH_a/my%20box/d/"],
+            listing,
+            &["/my%20box/d/tok-SECRET-123456"],
+        )
+        .await;
+        p.auth.as_mut().unwrap().token = SecretString::from("tok-SECRET-123456".to_string());
+        let outcome = p.server_side_copy("/d", "/e").await;
+        let Err(ProviderError::PartialCopy(message)) = outcome else {
+            panic!("{outcome:?}");
+        };
+        assert!(message.contains("Copied 1 of 2"), "{message}");
+        assert!(!message.contains("tok-SECRET-123456"), "{message}");
+        assert!(!crate::copy_fallback::should_attempt_copy_fallback(
+            &ProviderError::PartialCopy(message)
+        ));
     }
 
     #[tokio::test]

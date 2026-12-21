@@ -3103,14 +3103,7 @@ impl S3Provider {
                 // The copy pipeline answers a capability error with a
                 // download and upload of the source, which for a folder
                 // would only fail again as "not found" and lose this message.
-                let error = ProviderError::Other(message.clone());
-                return Err(
-                    if crate::copy_fallback::should_attempt_copy_fallback(&error) {
-                        ProviderError::Unknown(message)
-                    } else {
-                        error
-                    },
-                );
+                return Err(ProviderError::PartialCopy(message));
             }
             observer.object_done(&listed_key_text(key, &self.sent_secrets()), None);
         }
@@ -6577,6 +6570,9 @@ impl S3Provider {
         observer: &dyn ServerCopyObserver,
     ) -> Result<(), ProviderError> {
         observer.planned(1, Some(0));
+        if observer.should_stop() {
+            return Err(ProviderError::Cancelled);
+        }
         self.copy_empty_folder_marker(from, to, meta).await?;
         let shown = shown_path(from.trim_start_matches('/'), &self.sent_secrets());
         observer.object_done(&shown, Some(0));
@@ -8593,6 +8589,9 @@ impl StorageProvider for S3Provider {
             Ok(meta) => {
                 let size = meta.size;
                 observer.planned(1, Some(size));
+                if observer.should_stop() {
+                    return Err(ProviderError::Cancelled);
+                }
                 self.copy_with_source_meta(from, to, false, meta).await?;
                 let shown = shown_path(from.trim_start_matches('/'), &self.sent_secrets());
                 observer.object_done(&shown, Some(size));
@@ -16556,6 +16555,48 @@ mod tests {
             "{:?}",
             bucket.log()
         );
+    }
+
+    /// CodeRabbit on #1752: a Stop raised before a one-object copy starts
+    /// copies nothing, for a file and for an empty folder marker by either
+    /// spelling (slashless directory object, trailing-slash folder path).
+    #[tokio::test]
+    async fn a_stop_before_a_file_or_marker_copy_copies_nothing() {
+        let (mut provider, bucket) = folder_bucket(SOURCE_FOLDER, &[]).await;
+        let observer = RecordingCopyObserver::stopping_after(0);
+        let err = provider
+            .server_side_copy_observed("/docs/a.txt", "/dest/a.txt", &observer)
+            .await
+            .expect_err("stopped file copy");
+        assert!(matches!(err, ProviderError::Cancelled), "{err:?}");
+        assert!(
+            !bucket.log().iter().any(|r| r.starts_with("COPY")),
+            "{:?}",
+            bucket.log()
+        );
+
+        for from in ["/empty", "/empty/"] {
+            let (mut provider, bucket) = folder_bucket_with(
+                &[("empty", b"")],
+                &[],
+                FolderBucketQuirks {
+                    directory_typed: vec!["empty".to_string()],
+                    ..FolderBucketQuirks::default()
+                },
+            )
+            .await;
+            let observer = RecordingCopyObserver::stopping_after(0);
+            let err = provider
+                .server_side_copy_observed(from, "/dest/empty", &observer)
+                .await
+                .expect_err("stopped marker copy");
+            assert!(matches!(err, ProviderError::Cancelled), "{from}: {err:?}");
+            assert!(
+                bucket.get("dest/empty").is_none(),
+                "{from}: {:?}",
+                bucket.log()
+            );
+        }
     }
 
     /// A file is one object of its HEAD size.

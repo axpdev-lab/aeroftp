@@ -8092,6 +8092,7 @@ fn provider_error_to_exit_code(err: &ProviderError) -> i32 {
         ProviderError::TransferFailed(_)
         | ProviderError::ParallelRefused(_)
         | ProviderError::PinRefused(_)
+        | ProviderError::PartialCopy(_)
         | ProviderError::Cancelled => 4,
         ProviderError::InvalidConfig(_)
         | ProviderError::InvalidPath(_)

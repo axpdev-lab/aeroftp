@@ -229,6 +229,9 @@ impl TransferError {
             }
             ProviderError::NotSupported(_) => TransferErrorKind::RemoteIo,
             ProviderError::ParseError(_) => TransferErrorKind::RemoteIo,
+            // The destination already changed: never retried, whatever its
+            // text says (it names the cause of the object that failed).
+            ProviderError::PartialCopy(_) => TransferErrorKind::RemoteIo,
             ProviderError::IoError(_) => TransferErrorKind::LocalIo,
             ProviderError::ConnectionLost(_) => TransferErrorKind::ConnectionReset,
             ProviderError::NetworkError(s) => classify_network_message(s),

@@ -12522,7 +12522,9 @@ mod tests {
                 | PE::Unknown(_) => true,
                 // Renders the payload with no label; the leading-status check
                 // in `mentions_ftp_status` is what recognises this one.
-                PE::Other(_) | PE::ParallelRefused(_) | PE::PinRefused(_) => true,
+                PE::Other(_) | PE::ParallelRefused(_) | PE::PinRefused(_) | PE::PartialCopy(_) => {
+                    true
+                }
                 PE::NotConnected | PE::TargetChanged | PE::Cancelled | PE::Timeout => false,
                 // The status alone, typed: no reply text behind it.
                 PE::FtpRefused { .. } => false,

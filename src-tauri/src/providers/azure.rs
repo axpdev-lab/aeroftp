@@ -237,6 +237,29 @@ impl Clone for AzureProvider {
     }
 }
 
+/// A folder copy that wrote to its destination, then failed at `name`:
+/// never retried another way, and it says what is left to do.
+fn partial_blob_copy(
+    copied: usize,
+    total: usize,
+    source: &str,
+    target: &str,
+    name: &str,
+    error: &ProviderError,
+) -> ProviderError {
+    ProviderError::PartialCopy(format!(
+        "Copied {copied} of {total} blobs of {source} to {target}, then {name} failed: {error}. {source} is unchanged; remove {target} before copying again"
+    ))
+}
+
+/// The `x-ms-copy-id` a Copy Blob answer or a blob HEAD names.
+fn copy_id_of(resp: &reqwest::Response) -> Option<String> {
+    resp.headers()
+        .get("x-ms-copy-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string)
+}
+
 /// `ResourceType` wins, then `hdi_isfolder=true`. Same order as `stat`.
 /// An empty element is absent. Size is not consulted.
 fn blob_lists_as_directory(resource_type: Option<&str>, hdi_isfolder: Option<bool>) -> bool {
@@ -730,7 +753,8 @@ impl AzureProvider {
 
         if copy_status == "pending" {
             debug!("Azure copy is async (pending), polling for completion");
-            self.poll_copy_status(&dest_url).await?;
+            let copy_id = copy_id_of(&resp);
+            self.poll_copy_status(&dest_url, copy_id.as_deref()).await?;
         } else if copy_status == "failed" {
             let desc = resp
                 .headers()
@@ -1375,7 +1399,8 @@ impl AzureProvider {
                 .and_then(|v| v.to_str().ok())
                 .is_some_and(|status| status.eq_ignore_ascii_case("pending"));
             if pending {
-                self.poll_copy_status(&dest_url).await?;
+                let copy_id = copy_id_of(&resp);
+                self.poll_copy_status(&dest_url, copy_id.as_deref()).await?;
             }
             Ok(())
         } else {
@@ -1399,6 +1424,53 @@ impl AzureProvider {
         to: &str,
         observer: &dyn super::ServerCopyObserver,
     ) -> Result<(), ProviderError> {
+        self.copy_folder_blobs_unwithheld(from, to, observer)
+            .await
+            .map_err(|e| self.withhold_session_in(e))
+    }
+
+    /// `text` with this session's SAS token and account key withheld. A blob
+    /// name can hold any bytes, a reflected token included, and copy
+    /// diagnostics reach the Activity Log and the webview.
+    fn withhold_session(&self, text: &str) -> String {
+        let mut shown = text.to_string();
+        let secrets = [
+            self.config
+                .sas_token
+                .as_ref()
+                .map(|t| t.expose_secret().to_string()),
+            Some(self.config.access_key.expose_secret().to_string()),
+        ];
+        for secret in secrets.into_iter().flatten() {
+            let secret = secret.trim_start_matches('?');
+            if secret.len() >= 8 {
+                shown = shown.replace(secret, "[redacted]");
+            }
+        }
+        shown
+    }
+
+    /// [`Self::withhold_session`] over the text an error carries.
+    fn withhold_session_in(&self, error: ProviderError) -> ProviderError {
+        use ProviderError::*;
+        match error {
+            ServerError(m) => ServerError(self.withhold_session(&m)),
+            Other(m) => Other(self.withhold_session(&m)),
+            InvalidPath(m) => InvalidPath(self.withhold_session(&m)),
+            ParseError(m) => ParseError(self.withhold_session(&m)),
+            NotFound(m) => NotFound(self.withhold_session(&m)),
+            AlreadyExists(m) => AlreadyExists(self.withhold_session(&m)),
+            PartialCopy(m) => PartialCopy(self.withhold_session(&m)),
+            other => other,
+        }
+    }
+
+    async fn copy_folder_blobs_unwithheld(
+        &mut self,
+        from: &str,
+        to: &str,
+        observer: &dyn super::ServerCopyObserver,
+    ) -> Result<(), ProviderError> {
         let source = self.resolve_blob_path(from).trim_matches('/').to_string();
         let target = self.resolve_blob_path(to).trim_matches('/').to_string();
         if source.is_empty() {
@@ -1409,6 +1481,16 @@ impl AzureProvider {
         if target == source || target.starts_with(&format!("{source}/")) {
             return Err(ProviderError::InvalidPath(format!(
                 "Cannot copy {source} into itself ({target})"
+            )));
+        }
+        // A copy onto an existing blob, folder marker or folder would merge
+        // the two and overwrite what they share: refused before any write.
+        if self.exists(&format!("/{target}")).await?
+            || self.exists(&format!("/{target}/")).await?
+            || !self.list(&format!("/{target}")).await?.is_empty()
+        {
+            return Err(ProviderError::AlreadyExists(format!(
+                "{target} already exists, and copying a folder into it would merge the two: nothing was copied"
             )));
         }
         let mut folders = vec![String::new()];
@@ -1441,20 +1523,35 @@ impl AzureProvider {
                 }
             }
         }
-        if blobs.is_empty() && folders.len() == 1 && !self.exists(&format!("/{source}")).await? {
+        // Nothing listed: the folder is its `<source>/` marker or its
+        // directory stub, or it does not exist.
+        if blobs.is_empty()
+            && folders.len() == 1
+            && !self.exists(&format!("/{source}")).await?
+            && !self.exists(&format!("/{source}/")).await?
+        {
             return Err(ProviderError::NotFound(from.to_string()));
         }
+        let total = blobs.len();
+        observer.planned(total as u64, Some(blobs.iter().map(|(_, size)| size).sum()));
+        let mut copied = 0;
         for folder in &folders {
+            if observer.should_stop() {
+                info!("Server copy of {source} stopped before its folders were all created");
+                return Err(ProviderError::Cancelled);
+            }
             let path = if folder.is_empty() {
                 format!("/{target}")
             } else {
                 format!("/{target}/{folder}")
             };
-            self.mkdir(&path).await?;
+            if let Err(error) = self.mkdir(&path).await {
+                return Err(partial_blob_copy(
+                    copied, total, &source, &target, &path, &error,
+                ));
+            }
         }
-        let total = blobs.len();
-        observer.planned(total as u64, Some(blobs.iter().map(|(_, size)| size).sum()));
-        for (copied, (inside, size)) in blobs.iter().enumerate() {
+        for (inside, size) in &blobs {
             if observer.should_stop() {
                 info!("Server copy of {source} stopped after {copied} of {total} blobs");
                 return Err(ProviderError::Cancelled);
@@ -1464,18 +1561,26 @@ impl AzureProvider {
                 .copy_blob(&format!("/{name}"), &format!("/{target}/{inside}"))
                 .await
             {
-                return Err(ProviderError::Other(format!(
-                    "Copied {copied} of {total} blobs of {source} to {target}, then {name} failed: {error}. {source} is unchanged; remove {target} before copying again"
-                )));
+                return Err(partial_blob_copy(
+                    copied, total, &source, &target, &name, &error,
+                ));
             }
+            copied += 1;
             observer.object_done(&name, Some(*size));
         }
         Ok(())
     }
 
-    /// AZ-016: Poll copy status until completion or timeout.
+    /// AZ-016: Poll copy status until completion or timeout. `copy_id` is the
+    /// `x-ms-copy-id` the Copy Blob answer named: the destination must still
+    /// be that copy, so a blob another writer put there in between, or one
+    /// that carries no copy status at all, does not confirm it.
     /// Azure Copy Blob can be async for large blobs: must confirm completion before deleting source.
-    async fn poll_copy_status(&self, dest_url: &str) -> Result<(), ProviderError> {
+    async fn poll_copy_status(
+        &self,
+        dest_url: &str,
+        copy_id: Option<&str>,
+    ) -> Result<(), ProviderError> {
         let start = std::time::Instant::now();
         let timeout = std::time::Duration::from_secs(COPY_POLL_TIMEOUT_SECS);
 
@@ -1509,6 +1614,15 @@ impl AzureProvider {
                 )));
             }
 
+            if let Some(expected) = copy_id {
+                let seen = copy_id_of(&resp);
+                let status_named = resp.headers().contains_key("x-ms-copy-status");
+                if seen.as_deref() != Some(expected) || !status_named {
+                    return Err(ProviderError::Other(
+                        "The copy could not be confirmed: the destination blob is no longer the copy that was started (another write replaced it)".to_string(),
+                    ));
+                }
+            }
             let copy_status = resp
                 .headers()
                 .get("x-ms-copy-status")
@@ -2415,6 +2529,9 @@ impl StorageProvider for AzureProvider {
         match self.stat(from).await {
             Ok(entry) if !entry.is_dir => {
                 observer.planned(1, Some(entry.size));
+                if observer.should_stop() {
+                    return Err(ProviderError::Cancelled);
+                }
                 self.copy_blob(from, to).await?;
                 observer.object_done(from.trim_start_matches('/'), Some(entry.size));
                 Ok(())
@@ -3424,6 +3541,18 @@ mod tests {
     async fn provider_on_copy_listings(
         listings: &'static [(&'static str, &'static [&'static str])],
     ) -> (AzureProvider, CopyLog) {
+        provider_on_copy_storage(listings, &[], None).await
+    }
+
+    /// [`provider_on_copy_listings`] where a HEAD of a blob path in
+    /// `existing` answers 200, a copy whose source holds `failing` answers
+    /// 500, and the provider signs with `sas` when given.
+    async fn provider_on_copy_storage(
+        listings: &'static [(&'static str, &'static [&'static str])],
+        existing: &'static [&'static str],
+        sas: Option<&'static str>,
+    ) -> (AzureProvider, CopyLog) {
+        let failing = "FAILS";
         use std::sync::Arc;
         let puts: CopyLog = Arc::default();
         let seen = Arc::clone(&puts);
@@ -3474,9 +3603,15 @@ mod tests {
                                 .headers()
                                 .get("x-ms-copy-source")
                                 .map(|v| v.to_str().unwrap().to_string());
+                            let fails = source.as_deref().is_some_and(|s| s.contains(failing));
                             seen.lock().unwrap().push((path, source));
-                            reply(if source_is_copy(&seen) { 202 } else { 201 }, String::new())
+                            if fails {
+                                reply(500, String::new())
+                            } else {
+                                reply(if source_is_copy(&seen) { 202 } else { 201 }, String::new())
+                            }
                         }
+                        "HEAD" if existing.contains(&path.as_str()) => reply(200, String::new()),
                         _ => reply(404, String::new()),
                     }
                 }
@@ -3491,6 +3626,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.ok() });
         let mut config = test_config();
+        config.sas_token = sas.map(|t| secrecy::SecretString::from(t.to_string()));
         config.endpoint = Some(format!("http://{addr}"));
         let mut provider = AzureProvider::new(config);
         provider.connected = true;
@@ -3576,6 +3712,123 @@ mod tests {
         let outcome = provider.server_side_copy("/d", "/e").await;
         assert!(outcome.is_err(), "{outcome:?}");
         assert!(puts.lock().unwrap().is_empty());
+    }
+
+    /// CodeRabbit on #1752: a folder copy onto an occupied destination (a
+    /// blob, a marker, or blobs under it) is refused before any write.
+    #[tokio::test]
+    async fn a_folder_copy_onto_an_occupied_destination_writes_nothing() {
+        for existing in [&["/mycontainer/e"][..], &["/mycontainer/e/"][..]] {
+            let existing: &'static [&'static str] = Box::leak(existing.to_vec().into_boxed_slice());
+            let (mut provider, puts) = provider_on_copy_storage(FOLDER, existing, None).await;
+            let outcome = provider.server_side_copy("/d", "/e").await;
+            assert!(
+                matches!(outcome, Err(ProviderError::AlreadyExists(_))),
+                "{outcome:?}"
+            );
+            assert!(puts.lock().unwrap().is_empty());
+        }
+        let (mut provider, puts) =
+            provider_on_copy_storage(&[("d/", &["d/a.txt"]), ("e/", &["e/kept.txt"])], &[], None)
+                .await;
+        let outcome = provider.server_side_copy("/d", "/e").await;
+        assert!(
+            matches!(outcome, Err(ProviderError::AlreadyExists(_))),
+            "{outcome:?}"
+        );
+        assert!(puts.lock().unwrap().is_empty());
+    }
+
+    /// CodeRabbit on #1752: a folder that is only its `<path>/` marker is
+    /// copied as an empty folder, not reported as not found.
+    #[tokio::test]
+    async fn a_marker_only_folder_is_copied_as_its_marker() {
+        let (mut provider, puts) = provider_on_copy_storage(&[], &["/mycontainer/d/"], None).await;
+        provider
+            .server_side_copy("/d", "/e")
+            .await
+            .expect("marker copy");
+        let puts = puts.lock().unwrap().clone();
+        assert_eq!(puts, vec![("/mycontainer/e/".to_string(), None)]);
+    }
+
+    /// CodeRabbit on #1752: a Stop raised before the folders are created
+    /// writes no marker and copies nothing.
+    #[tokio::test]
+    async fn a_stop_before_the_markers_writes_nothing() {
+        let (mut provider, puts) = provider_on_copy_listings(FOLDER).await;
+        let recorder = CopyRecorder {
+            stop_after: Some(0),
+            ..Default::default()
+        };
+        let outcome = provider
+            .server_side_copy_observed("/d", "/e", &recorder)
+            .await;
+        assert!(
+            matches!(outcome, Err(ProviderError::Cancelled)),
+            "{outcome:?}"
+        );
+        assert!(
+            puts.lock().unwrap().is_empty(),
+            "{:?}",
+            puts.lock().unwrap()
+        );
+    }
+
+    /// CodeRabbit on #1752: a failure after the destination changed is a
+    /// partial copy, never retried another way, and the SAS token a blob
+    /// name reflects is withheld from its message.
+    #[tokio::test]
+    async fn a_failed_folder_copy_is_partial_and_withholds_the_sas_token() {
+        let (mut provider, _) = provider_on_copy_storage(
+            &[("d/", &["d/a.txt", "d/sig=FAILS1234567"])],
+            &[],
+            Some("sig=FAILS1234567"),
+        )
+        .await;
+        let outcome = provider.server_side_copy("/d", "/e").await;
+        let Err(ProviderError::PartialCopy(message)) = outcome else {
+            panic!("{outcome:?}");
+        };
+        assert!(message.contains("Copied 1 of 2"), "{message}");
+        assert!(!message.contains("FAILS1234567"), "{message}");
+        assert!(!crate::copy_fallback::should_attempt_copy_fallback(
+            &ProviderError::PartialCopy(message)
+        ));
+    }
+
+    /// CodeRabbit on #1752: a pending copy is confirmed only by the blob that
+    /// still carries its copy id; another writer's blob does not confirm it.
+    #[tokio::test]
+    async fn a_pending_copy_is_confirmed_only_by_its_own_copy_id() {
+        for (seen, confirmed) in [("C1", true), ("C2", false)] {
+            let app = axum::Router::new().fallback(axum::routing::any(
+                move |req: axum::extract::Request| async move {
+                    let builder = axum::response::Response::builder();
+                    match req.method().as_str() {
+                        "PUT" => builder
+                            .status(202)
+                            .header("x-ms-copy-status", "pending")
+                            .header("x-ms-copy-id", "C1"),
+                        _ => builder
+                            .status(200)
+                            .header("x-ms-copy-status", "success")
+                            .header("x-ms-copy-id", seen),
+                    }
+                    .body(axum::body::Body::empty())
+                    .unwrap()
+                },
+            ));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move { axum::serve(listener, app).await.ok() });
+            let mut config = test_config();
+            config.endpoint = Some(format!("http://{addr}"));
+            let mut provider = AzureProvider::new(config);
+            provider.connected = true;
+            let outcome = provider.copy_blob("/a.txt", "/b.txt").await;
+            assert_eq!(outcome.is_ok(), confirmed, "{seen}: {outcome:?}");
+        }
     }
 
     #[tokio::test]

@@ -3206,6 +3206,13 @@ pub enum ProviderError {
     #[error("{0}")]
     PinRefused(String),
 
+    /// A copy that had already written to its destination, then failed.
+    /// Never retried another way (download and upload, file by file): the
+    /// destination is no longer what a fresh copy starts from. The text says
+    /// what was written and what is left to do.
+    #[error("{0}")]
+    PartialCopy(String),
+
     #[error("Timeout")]
     Timeout,
 

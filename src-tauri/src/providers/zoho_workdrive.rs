@@ -4955,20 +4955,30 @@ impl StorageProvider for ZohoWorkdriveProvider {
         // original.
         let to_name = to_path.rsplit('/').next().unwrap_or(to_path);
         if !to_name.is_empty() && to_name != file_name {
+            // The server has made the copy: whatever goes wrong from here is
+            // a partial copy, never retried another way (a download and
+            // upload would leave a second copy), and it says what is left.
             let body = resp.text().await.unwrap_or_default();
-            let copy_id = copied_item_id(&body).ok_or_else(|| {
-                ProviderError::Other(format!(
-                    "Copied {file_name} into the destination folder, but the server did not say which item is the copy, so it keeps the name {file_name} instead of {to_name}"
-                ))
-            })?;
+            let Some(copy_id) = copied_item_id(&body) else {
+                self.forget_folder(to);
+                return Err(ProviderError::PartialCopy(format!(
+                    "Copied {file_name} into the destination folder, but the server did not say which item is the copy, so it keeps the name {file_name} instead of {to_name}; rename it there instead of copying again"
+                )));
+            };
             // An answer that names the source itself would turn the rename
             // onto the original: the copy would become a move.
             if copy_id == file.id {
-                return Err(ProviderError::Other(format!(
-                    "Copied {file_name} into the destination folder, but the server named the original as the copy, so nothing was renamed and the copy keeps the name {file_name} instead of {to_name}"
+                self.forget_folder(to);
+                return Err(ProviderError::PartialCopy(format!(
+                    "Copied {file_name} into the destination folder, but the server named the original as the copy, so nothing was renamed and the copy keeps the name {file_name} instead of {to_name}; rename it there instead of copying again"
                 )));
             }
-            self.rename_file_in_place(&copy_id, to_name, to).await?;
+            if let Err(error) = self.rename_file_in_place(&copy_id, to_name, to).await {
+                self.forget_folder(to);
+                return Err(ProviderError::PartialCopy(format!(
+                    "Copied {file_name} into the destination folder as item {copy_id}, but naming it {to_name} failed: {error}. The copy is there under the name {file_name}; rename item {copy_id} to {to_name} instead of copying again"
+                )));
+            }
             self.forget_folder(to);
         }
 
@@ -8089,7 +8099,13 @@ mod tests {
                             .unwrap_or_default()
                             .to_string();
                         seen.lock().unwrap().push(format!("{id}:{name}"));
-                        async { "{}" }
+                        // The item `REFUSED` cannot be renamed.
+                        let status = if id == "REFUSED" {
+                            axum::http::StatusCode::INTERNAL_SERVER_ERROR
+                        } else {
+                            axum::http::StatusCode::OK
+                        };
+                        async move { (status, "{}") }
                     },
                 ),
             );
@@ -8137,6 +8153,44 @@ mod tests {
             .to_string();
         assert!(error.contains("named the original as the copy"), "{error}");
         assert!(renames.lock().unwrap().is_empty());
+    }
+
+    /// CodeRabbit on #1752: once the server made the copy, a failure of what
+    /// follows is a partial copy that the copy pipeline never retries as a
+    /// download and upload, even when its text holds a capability word
+    /// ("not supported" in the destination name); a failed rename names the
+    /// copy's id so it can be finished.
+    #[tokio::test]
+    async fn a_failure_after_the_server_copied_is_partial_and_never_falls_back() {
+        for (answer, renamed) in [
+            (r#"{"data":{}}"#, 0),
+            (r#"{"data":[{"id":"F"}]}"#, 0),
+            (r#"{"data":[{"id":"REFUSED"}]}"#, 1usize),
+        ] {
+            let (mut p, renames) = copy_double(answer).await;
+            let outcome = crate::copy_fallback::server_side_copy_with_fallback(
+                &mut p,
+                "/a.txt",
+                "/copy not supported.txt",
+            )
+            .await;
+            let Err(ProviderError::PartialCopy(message)) = outcome else {
+                panic!("{answer}: {outcome:?}");
+            };
+            assert!(message.contains("instead of copying again"), "{message}");
+            let renames = renames.lock().unwrap().clone();
+            if renamed == 0 {
+                assert!(renames.is_empty(), "{answer}: {renames:?}");
+            } else {
+                // The refused rename may be retried, always on the copy.
+                assert!(!renames.is_empty(), "{answer}");
+                assert!(
+                    renames.iter().all(|r| r.starts_with("REFUSED:")),
+                    "{renames:?}"
+                );
+                assert!(message.contains("item REFUSED"), "{message}");
+            }
+        }
     }
 
     #[tokio::test]
