@@ -4765,6 +4765,10 @@ impl CloudService {
         provider: &mut P,
         remote_path: &str,
     ) -> bool {
+        if crate::util::path_location::refuse_a_saved_location("remote path", remote_path).is_err()
+        {
+            return false;
+        }
         if let Ok(entry) = provider.stat(remote_path).await {
             return entry.is_dir;
         }
