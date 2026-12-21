@@ -969,17 +969,34 @@ impl SwiftProvider {
     /// 2026-09-27: a rename took the name of a folder just created). Then
     /// one listing of the prefix answers for a folder without a marker.
     /// One server-side copy: a PUT on `to` with `X-Copy-From` naming `from`.
-    async fn copy_object(&mut self, from: &str, to: &str) -> Result<(), ProviderError> {
+    /// With `only_if_absent` the PUT carries `If-None-Match: *`, so an object
+    /// another writer put at `to` meanwhile is never overwritten: the server
+    /// refuses with 412, which comes back as [`ProviderError::AlreadyExists`].
+    /// A refusal the server answered (any other status) wrote nothing and is
+    /// a [`ProviderError::ServerError`] naming the status.
+    async fn copy_object(
+        &mut self,
+        from: &str,
+        to: &str,
+        only_if_absent: bool,
+    ) -> Result<(), ProviderError> {
         let dest_url = self.object_url(to)?;
-        let headers = vec![
+        let mut headers = vec![
             ("X-Copy-From".to_string(), self.object_reference(from)),
             ("Content-Length".to_string(), "0".to_string()),
         ];
+        if only_if_absent {
+            headers.push(("If-None-Match".to_string(), "*".to_string()));
+        }
         let resp = self
             .swift_request(Method::PUT, &dest_url, Some(vec![]), &headers)
             .await?;
         if resp.status() == StatusCode::CREATED || resp.status().is_success() {
             Ok(())
+        } else if only_if_absent && resp.status() == StatusCode::PRECONDITION_FAILED {
+            Err(ProviderError::AlreadyExists(format!(
+                "{to} appeared at the destination while copying, written by someone else, and was left untouched"
+            )))
         } else {
             Err(ProviderError::ServerError(format!(
                 "Server copy failed: HTTP {}",
@@ -1182,10 +1199,22 @@ impl SwiftProvider {
             }
             let rest = &name[from.len() + 1..];
             let target = format!("{to}/{rest}");
-            if let Err(error) = self.copy_object(name, &target).await {
-                // The destination has changed: never retried another way.
+            // Each object is written only where nothing is: the emptiness
+            // check above does not reserve the destination against another
+            // writer, the conditional PUT does.
+            if let Err(error) = self.copy_object(name, &target, true).await {
+                // The first object answered with a refusal: nothing was
+                // written, and the refusal stands as it is, so a server
+                // that cannot copy (HTTP 501) still lets the copy go on
+                // another way. Any other failure leaves the destination
+                // changed, or may have: never retried another way.
+                if copied == 0 {
+                    if let ProviderError::ServerError(_) | ProviderError::AlreadyExists(_) = error {
+                        return Err(self.withhold_session_in(error));
+                    }
+                }
                 return Err(ProviderError::PartialCopy(self.withhold_session(&format!(
-                    "Copied {copied} of {total} objects of {from} to {to}, then {name} failed: {error}. {from} is unchanged; remove {to} before copying again"
+                    "Copied {copied} of {total} objects of {from} to {to}, then {name} failed: {error}. {from} is unchanged; {to} holds the objects copied so far and possibly objects written there by others, so check it before removing anything or copying again"
                 ))));
             }
             observer.object_done(name, None);
@@ -2291,7 +2320,7 @@ impl StorageProvider for SwiftProvider {
         if observer.should_stop() {
             return Err(ProviderError::Cancelled);
         }
-        self.copy_object(&from_clean, &to_clean).await?;
+        self.copy_object(&from_clean, &to_clean, false).await?;
         observer.object_done(&from_clean, None);
         Ok(())
     }
@@ -2484,6 +2513,12 @@ mod tests {
                     let from_absent = copy_from
                         .as_deref()
                         .is_some_and(|source| absent.contains(&source));
+                    // A source named NOCOPY is one this server cannot copy.
+                    let cannot_copy = copy_from
+                        .as_deref()
+                        .is_some_and(|source| source.contains("NOCOPY"));
+                    let only_if_absent =
+                        req.headers().get("if-none-match").is_some_and(|v| v == "*");
                     let body = axum::body::to_bytes(req.into_body(), 1 << 20)
                         .await
                         .unwrap();
@@ -2495,6 +2530,8 @@ mod tests {
                         "HEAD" if existing.contains(&path.as_str()) => 200,
                         "HEAD" => 404,
                         "PUT" if from_absent => 404,
+                        "PUT" if cannot_copy => 501,
+                        "PUT" if only_if_absent && existing.contains(&path.as_str()) => 412,
                         "PUT" => 201,
                         "DELETE" => 204,
                         _ => 200,
@@ -2883,6 +2920,76 @@ mod tests {
         assert!(!crate::copy_fallback::should_attempt_copy_fallback(
             &ProviderError::PartialCopy(message)
         ));
+    }
+
+    /// CodeRabbit on #1752: a server that refuses the first object (HTTP
+    /// 501) wrote nothing, so the refusal stands as it is and the copy can
+    /// go on another way; a refusal after an object was copied is partial.
+    #[tokio::test]
+    async fn a_refused_first_object_keeps_the_fallback_open() {
+        let listing = serde_json::json!([
+            { "name": "d/NOCOPY-a.txt", "bytes": 1 },
+            { "name": "d/b.txt", "bytes": 1 },
+        ]);
+        let (mut p, log) = provider_on_storage(&["/v1/AUTH_a/my%20box/d/"], listing).await;
+        let error = p.server_side_copy("/d", "/e").await.unwrap_err();
+        assert!(
+            matches!(error, ProviderError::ServerError(ref m) if m.contains("501")),
+            "{error:?}"
+        );
+        assert!(crate::copy_fallback::should_attempt_copy_fallback(&error));
+        let puts = log.lock().unwrap().iter().filter(|r| r.0 == "PUT").count();
+        assert_eq!(puts, 1);
+        let listing = serde_json::json!([
+            { "name": "d/a.txt", "bytes": 1 },
+            { "name": "d/NOCOPY-b.txt", "bytes": 1 },
+        ]);
+        let (mut p, _) = provider_on_storage(&["/v1/AUTH_a/my%20box/d/"], listing).await;
+        let error = p.server_side_copy("/d", "/e").await.unwrap_err();
+        assert!(matches!(error, ProviderError::PartialCopy(_)), "{error:?}");
+        assert!(!crate::copy_fallback::should_attempt_copy_fallback(&error));
+    }
+
+    /// CodeRabbit on #1752: the emptiness check does not reserve the
+    /// destination, so every object is written only where nothing is: an
+    /// object another writer put there meanwhile is left untouched, and the
+    /// message does not ask to remove the destination wholesale.
+    #[tokio::test]
+    async fn a_folder_copy_never_overwrites_an_object_that_appeared_meanwhile() {
+        let listing = serde_json::json!([
+            { "name": "d/a.txt", "bytes": 1 },
+            { "name": "d/b.txt", "bytes": 1 },
+        ]);
+        let (mut p, log) = provider_on_storage(
+            &["/v1/AUTH_a/my%20box/d/", "/v1/AUTH_a/my%20box/e/b.txt"],
+            listing.clone(),
+        )
+        .await;
+        let outcome = p.server_side_copy("/d", "/e").await;
+        let Err(ProviderError::PartialCopy(message)) = outcome else {
+            panic!("{outcome:?}");
+        };
+        assert!(message.contains("Copied 1 of 2"), "{message}");
+        assert!(message.contains("left untouched"), "{message}");
+        assert!(!message.contains("remove /e"), "{message}");
+        let puts: Vec<String> = log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.0 == "PUT")
+            .map(|r| r.1.clone())
+            .collect();
+        assert_eq!(puts.len(), 2, "{puts:?}");
+        let (mut p, _) = provider_on_storage(
+            &["/v1/AUTH_a/my%20box/d/", "/v1/AUTH_a/my%20box/e/a.txt"],
+            listing,
+        )
+        .await;
+        let error = p.server_side_copy("/d", "/e").await.unwrap_err();
+        assert!(
+            matches!(error, ProviderError::AlreadyExists(ref m) if m.contains("left untouched")),
+            "{error:?}"
+        );
     }
 
     #[tokio::test]

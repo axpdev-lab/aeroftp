@@ -317,6 +317,35 @@ describe('server-copy events', () => {
         for (const line of running) expect(line).not.toMatch(/server/i);
     });
 
+    // CodeRabbit on #1752: two pastes can run at once, and a later start takes
+    // the card. The copy that lost the card still updates its own running
+    // entry, and a progress after its terminal event changes nothing.
+    it('updates each running copy\'s own entry whichever copy owns the card', async () => {
+        const t = (key: string, params?: Record<string, string | number>) => (params ? `${key} ${JSON.stringify(params)}` : key);
+        const options = await mount(queueWith({ id: 'q1', filename: 'x', status: 'pending' }), {
+            t,
+            humanLog: { logStart: () => 'log', logRaw: (_key: string, _type: string, params: Record<string, string>) => `log ${params.source}` },
+        } as unknown as Partial<Options>);
+        const copyB = { transfer_id: 'server-copy-2', filename: 'pics', direction: 'server-copy', path: '/bucket/pics' };
+        await emit({ ...copy, event_type: 'start', message: '/bucket/docs -> /backup/docs' });
+        await emit({ ...copyB, event_type: 'start', message: '/bucket/pics -> /backup/pics' });
+        expect(lastSummary()).toMatchObject({ transfer_id: copyB.transfer_id });
+        const updates = () => vi.mocked(options.activityLog.updateEntry).mock.calls;
+        await emit(progress(3, 10));
+        expect(updates()).toEqual([['log /bucket/docs', {
+            message: t('activity.servercopy_progress', { source: '/bucket/docs', dest: '/backup/docs', done: 3, total: 10 }),
+        }]]);
+        // The card stays on the copy that owns it.
+        expect(lastSummary()).toMatchObject({ transfer_id: copyB.transfer_id, transferred: 0, total: 0 });
+        await emit({ ...copy, event_type: 'complete', message: 'Copied 10 of 10 objects' });
+        expect(updates()[1]).toEqual(['log /bucket/docs', { status: 'success', message: 'Copied 10 of 10 objects' }]);
+        // A progress of A after its terminal event leaves its closed entry.
+        await emit(progress(7, 10));
+        expect(updates()).toHaveLength(2);
+        expect(updates().every(([id]) => id === 'log /bucket/docs')).toBe(true);
+        expect(lastSummary()).toMatchObject({ transfer_id: copyB.transfer_id, transferred: 0, total: 0 });
+    });
+
     it('ignores the progress of a copy whose card is no longer shown', async () => {
         await mount(queueWith({ id: 'q1', filename: 'x', status: 'pending' }));
         await emit({ ...copy, event_type: 'start', message: 'a -> b' });

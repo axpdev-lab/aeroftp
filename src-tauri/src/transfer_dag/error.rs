@@ -262,6 +262,12 @@ impl TransferError {
         {
             te.retry = RetryDirective::AfterHint;
         }
+        // A partial copy already changed the destination: running it again
+        // is never safe, whatever a retry hint in its text says.
+        if matches!(err, ProviderError::PartialCopy(_)) {
+            te.retry = RetryDirective::Never;
+            te.idempotent = false;
+        }
         te
     }
 
@@ -575,6 +581,25 @@ mod tests {
     }
     use super::*;
     use crate::transfer_dag::adaptive::embed_retry_after_marker;
+
+    /// CodeRabbit on #1752: a partial copy is never retried nor replayed,
+    /// even when its text carries a retry hint; ordinary remote errors keep
+    /// their defaults.
+    #[test]
+    fn a_partial_copy_is_never_retried_nor_idempotent() {
+        let text = format!(
+            "503 Service Unavailable, try again later {}",
+            embed_retry_after_marker(5)
+        );
+        let partial = TransferError::from_provider(&ProviderError::PartialCopy(text.clone()));
+        assert_eq!(partial.kind, TransferErrorKind::RemoteIo);
+        assert_eq!(partial.retry, RetryDirective::Never);
+        assert!(!partial.idempotent);
+        let ordinary = TransferError::from_provider(&ProviderError::ParseError("bad xml".into()));
+        assert_eq!(ordinary.kind, TransferErrorKind::RemoteIo);
+        assert_eq!(ordinary.retry, RetryDirective::BackoffDefault);
+        assert!(ordinary.idempotent);
+    }
 
     #[test]
     fn from_provider_maps_variants_without_substring() {

@@ -2765,6 +2765,12 @@ impl StorageProvider for OneDriveProvider {
 
         let url = format!("{}/copy", self.api_item(&from_id));
 
+        // A Stop raised while the copy waited (a job slot, the provider lock,
+        // the lookups above) ends it before Graph is asked: nothing starts.
+        if observer.should_stop() {
+            return Err(ProviderError::Cancelled);
+        }
+
         let response = self
             .client
             .post(&url)
@@ -2789,7 +2795,15 @@ impl StorageProvider for OneDriveProvider {
             .and_then(|value| value.to_str().ok())
             .map(str::to_string);
         match monitor {
-            Some(monitor) => wait_for_copy_monitor(&monitor, observer).await?,
+            // Graph accepted the copy: whatever ends the wait from here, the
+            // job may have written the destination, so no failure is retried
+            // another way (a download and upload, or file by file).
+            Some(monitor) => wait_for_copy_monitor(&monitor, observer)
+                .await
+                .map_err(|error| match error {
+                    ProviderError::Cancelled => ProviderError::Cancelled,
+                    other => ProviderError::PartialCopy(other.to_string()),
+                })?,
             None => warn!("Graph accepted the copy of {from} without a monitor URL: not awaited"),
         }
 
@@ -3623,8 +3637,9 @@ const COPY_MONITOR_STOP_CHECK: std::time::Duration = std::time::Duration::from_m
 
 /// One read of the copy monitor.
 enum MonitorRead {
-    /// A redirect, with the `Location` it names.
-    Redirect(Option<String>),
+    /// A redirect, with the `Location` it names and its JSON body, if any:
+    /// Graph can end a finished copy with a 303 whose body says `completed`.
+    Redirect(Option<String>, Option<serde_json::Value>),
     /// A JSON answer, or `None` when it could not be read in time.
     Answer(Option<serde_json::Value>),
 }
@@ -3673,13 +3688,15 @@ async fn wait_for_copy_monitor(
         }
         let attempt = async {
             match client.get(monitor).send().await {
-                Ok(response) if response.status().is_redirection() => MonitorRead::Redirect(
-                    response
+                Ok(response) if response.status().is_redirection() => {
+                    let location = response
                         .headers()
                         .get(reqwest::header::LOCATION)
                         .and_then(|v| v.to_str().ok())
-                        .map(str::to_string),
-                ),
+                        .map(str::to_string);
+                    let body = response.json::<serde_json::Value>().await.ok();
+                    MonitorRead::Redirect(location, body)
+                }
                 Ok(response) if response.status().is_success() => {
                     MonitorRead::Answer(response.json::<serde_json::Value>().await.ok())
                 }
@@ -3705,10 +3722,12 @@ async fn wait_for_copy_monitor(
         let answer = match read {
             // Graph ends a finished copy with a redirect to the new item;
             // any other redirect proves nothing and reads as unreadable.
-            MonitorRead::Redirect(location) if redirects_to_an_item(location.as_deref()) => {
+            MonitorRead::Redirect(location, _) if redirects_to_an_item(location.as_deref()) => {
                 return Ok(());
             }
-            MonitorRead::Redirect(_) => None,
+            // Any other redirect is read by its body: a `completed` status
+            // there completes the copy, and no status reads as unreadable.
+            MonitorRead::Redirect(_, body) => body,
             MonitorRead::Answer(answer) => answer,
         };
         match answer.as_ref().and_then(|a| a["status"].as_str()) {
@@ -4037,7 +4056,19 @@ mod tests {
                                     .unwrap(),
                                 _ => {
                                     let status = axum::http::StatusCode::from_u16(status).unwrap();
-                                    if status.is_redirection() {
+                                    if status.is_redirection() && body.starts_with('{') {
+                                        // A redirect elsewhere that carries
+                                        // the job status in its body.
+                                        (
+                                            status,
+                                            [
+                                                ("Location", "/somewhere/else"),
+                                                ("Content-Type", "application/json"),
+                                            ],
+                                            body.to_string(),
+                                        )
+                                            .into_response()
+                                    } else if status.is_redirection() {
                                         let location = if body.is_empty() {
                                             "/v1.0/me/drive/items/NEW"
                                         } else {
@@ -4143,6 +4174,58 @@ mod tests {
 
     /// CodeRabbit on #1752: only Graph's redirect to the copied item ends the
     /// wait as complete; a redirect anywhere else reads as unreadable.
+    #[tokio::test]
+    async fn a_redirect_whose_body_says_completed_completes_the_copy() {
+        let (mut p, reads, _) = copy_double(vec![(303, r#"{"status":"completed"}"#)]).await;
+        p.server_side_copy("/a.txt", "/b.txt")
+            .await
+            .expect("a 303 whose body says completed");
+        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// CodeRabbit on #1752: once Graph accepted the copy, a failure of the
+    /// job, even one whose reason holds a capability phrase, is a partial
+    /// copy that the copy pipeline never replays as a download and upload.
+    #[tokio::test]
+    async fn a_failure_after_graph_accepted_the_copy_never_falls_back() {
+        let (mut p, _, _) = copy_double(vec![(
+            200,
+            r#"{"status":"failed","error":{"message":"server-side copy not supported for this item"}}"#,
+        )])
+        .await;
+        let outcome =
+            crate::copy_fallback::server_side_copy_with_fallback(&mut p, "/a.txt", "/b.txt").await;
+        let Err(ProviderError::PartialCopy(message)) = outcome else {
+            panic!("{outcome:?}");
+        };
+        assert!(message.contains("Copy failed on the server"), "{message}");
+    }
+
+    /// CodeRabbit on #1752: a Stop raised before Graph is asked starts no
+    /// copy at all.
+    #[tokio::test]
+    async fn a_stop_before_the_copy_request_starts_nothing() {
+        struct Stopped;
+        impl crate::providers::ServerCopyObserver for Stopped {
+            fn planned(&self, _: u64, _: Option<u64>) {}
+            fn object_done(&self, _: &str, _: Option<u64>) {}
+            fn should_stop(&self) -> bool {
+                true
+            }
+        }
+        let (mut p, reads, _) = copy_double(vec![IN_PROGRESS]).await;
+        let outcome = p
+            .server_side_copy_observed("/a.txt", "/b.txt", &Stopped)
+            .await;
+        assert!(
+            matches!(outcome, Err(ProviderError::Cancelled)),
+            "{outcome:?}"
+        );
+        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// CodeRabbit on #1752: a redirect that names neither the item nor a
+    /// completed status is unreadable; one to the item completes.
     #[tokio::test]
     async fn only_a_redirect_to_the_copied_item_completes_the_copy() {
         let (mut p, _, _) = copy_double(vec![(303, "/somewhere/else")]).await;

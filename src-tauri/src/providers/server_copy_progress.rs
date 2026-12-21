@@ -40,6 +40,11 @@ pub trait ServerCopyObserver: Send + Sync {
     /// is ending before the job did (a Stop): the job may still complete it,
     /// so the end of the copy must not say the writes stopped.
     fn server_job_continues(&self) {}
+
+    /// The server refused to copy one object, which went through this
+    /// computer (a download and an upload) and was then counted done: the end
+    /// of the copy must not say it all happened on the server.
+    fn object_relayed(&self) {}
 }
 
 /// The observer of a copy nobody watches: the CLI, MCP, the WebDAV bridge and
@@ -74,14 +79,16 @@ pub fn stopped_copy_message(copied: u64, total: u64, from: &str, to: &str) -> St
     if total == 0 {
         format!(
             "Copy of {from} stopped: {from} is unchanged, and what was already copied \
-             stays under {to}, so remove {to} before copying again"
+             stays under {to}, possibly beside objects others wrote there: check {to} before \
+             removing anything or copying again"
         )
     } else if copied == 0 {
         format!("Copy of {from} stopped before any object was copied: {from} is unchanged")
     } else {
         format!(
             "Copy of {from} stopped after {copied} of {total} objects: {from} is unchanged, \
-             and the {copied} copies stay under {to}, so remove {to} before copying again"
+             and the {copied} copies stay under {to}, possibly beside objects others wrote \
+             there: check {to} before removing anything or copying again"
         )
     }
 }
@@ -89,6 +96,7 @@ pub fn stopped_copy_message(copied: u64, total: u64, from: &str, to: &str) -> St
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::providers::ProviderError;
 
     #[test]
     fn the_noop_observer_never_stops_a_copy() {
@@ -117,5 +125,134 @@ mod tests {
             some.contains("the 2 copies stay under /dest/docs"),
             "{some}"
         );
+    }
+
+    /// A provider whose copy is one opaque request, counting the requests.
+    struct OneRequest(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+    #[async_trait::async_trait]
+    impl crate::providers::StorageProvider for OneRequest {
+        fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+            self
+        }
+        fn provider_type(&self) -> crate::providers::ProviderType {
+            crate::providers::ProviderType::WebDav
+        }
+        fn display_name(&self) -> String {
+            "one request".into()
+        }
+        async fn connect(&mut self) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn disconnect(&mut self) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        fn is_connected(&self) -> bool {
+            true
+        }
+        async fn list(
+            &mut self,
+            _: &str,
+        ) -> Result<Vec<crate::providers::RemoteEntry>, ProviderError> {
+            Ok(Vec::new())
+        }
+        async fn pwd(&mut self) -> Result<String, ProviderError> {
+            Ok("/".into())
+        }
+        async fn cd(&mut self, _: &str) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn cd_up(&mut self) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn download(
+            &mut self,
+            _: &str,
+            _: &str,
+            _: Option<Box<dyn Fn(u64, u64) + Send>>,
+        ) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn download_to_bytes(&mut self, _: &str) -> Result<Vec<u8>, ProviderError> {
+            Ok(Vec::new())
+        }
+        async fn upload(
+            &mut self,
+            _: &str,
+            _: &str,
+            _: Option<Box<dyn Fn(u64, u64) + Send>>,
+        ) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn mkdir(&mut self, _: &str) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn delete(&mut self, _: &str) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn rmdir(&mut self, _: &str) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn rmdir_recursive(&mut self, _: &str) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn rename(&mut self, _: &str, _: &str) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn stat(
+            &mut self,
+            path: &str,
+        ) -> Result<crate::providers::RemoteEntry, ProviderError> {
+            Err(ProviderError::NotFound(path.into()))
+        }
+        async fn size(&mut self, _: &str) -> Result<u64, ProviderError> {
+            Ok(0)
+        }
+        async fn exists(&mut self, _: &str) -> Result<bool, ProviderError> {
+            Ok(false)
+        }
+        async fn keep_alive(&mut self) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn server_info(&mut self) -> Result<String, ProviderError> {
+            Ok(String::new())
+        }
+        async fn server_side_copy(&mut self, _: &str, _: &str) -> Result<(), ProviderError> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    struct Stopped(bool);
+
+    impl ServerCopyObserver for Stopped {
+        fn planned(&self, _: u64, _: Option<u64>) {}
+        fn object_done(&self, _: &str, _: Option<u64>) {}
+        fn should_stop(&self) -> bool {
+            self.0
+        }
+    }
+
+    /// CodeRabbit on #1752: a Stop raised while the copy waited (its
+    /// preflight, a job slot, the provider lock) ends an opaque copy before
+    /// its one request is sent; without a Stop the request goes out.
+    #[tokio::test]
+    async fn a_stop_raised_before_an_opaque_copy_sends_no_request() {
+        use crate::providers::StorageProvider;
+        let sent = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut provider = OneRequest(std::sync::Arc::clone(&sent));
+        let stopped = provider
+            .server_side_copy_observed("/a", "/b", &Stopped(true))
+            .await;
+        assert!(
+            matches!(stopped, Err(ProviderError::Cancelled)),
+            "{stopped:?}"
+        );
+        assert_eq!(sent.load(std::sync::atomic::Ordering::SeqCst), 0);
+        provider
+            .server_side_copy_observed("/a", "/b", &Stopped(false))
+            .await
+            .expect("an unstopped copy runs");
+        assert_eq!(sent.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }

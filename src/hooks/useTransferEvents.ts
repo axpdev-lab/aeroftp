@@ -650,8 +650,28 @@ export function useTransferEvents(options: UseTransferEventsOptions) {
             path: data.path || data.filename,
           });
         } else if (data.event_type === 'progress' && data.progress) {
-          if (serverCopyCard.current?.transfer_id !== data.transfer_id) return;
+          // Each running copy's entry carries its own count, whichever copy
+          // owns the card: two pastes can run at once. A copy with no live
+          // entry has already ended (or never started), so its late progress
+          // changes neither its closed entry nor the card.
+          const logId = transferIdToLogId.current.get(data.transfer_id);
+          const entry = serverCopyLogs.current.get(data.transfer_id);
+          if (!logId || !entry) return;
           const counted = (data.progress.total_files ?? 0) > 0;
+          // The entry loses its count when the count is withdrawn.
+          const done = counted ? data.progress.transferred : 0;
+          const total = counted ? (data.progress.total_files ?? 0) : 0;
+          if (entry.done !== done || entry.total !== total) {
+            entry.done = done;
+            entry.total = total;
+            activityLog.updateEntry(logId, {
+              message: total > 0
+                ? t('activity.servercopy_progress', { source: entry.source, dest: entry.dest, done, total })
+                : t('activity.servercopy_start', { source: entry.source, dest: entry.dest }),
+            });
+          }
+          // Only the copy that owns the card updates it.
+          if (serverCopyCard.current?.transfer_id !== data.transfer_id) return;
           showCard({
             ...data.progress,
             direction: 'server-copy',
@@ -661,21 +681,6 @@ export function useTransferEvents(options: UseTransferEventsOptions) {
             percentage: counted ? data.progress.percentage : 0,
             path: serverCopyCard.current?.path || data.progress.path || data.path,
           });
-          // The running entry carries the same count as the card, and loses
-          // it when the count is withdrawn.
-          const logId = transferIdToLogId.current.get(data.transfer_id);
-          const entry = serverCopyLogs.current.get(data.transfer_id);
-          const done = counted ? data.progress.transferred : 0;
-          const total = counted ? (data.progress.total_files ?? 0) : 0;
-          if (logId && entry && (entry.done !== done || entry.total !== total)) {
-            entry.done = done;
-            entry.total = total;
-            activityLog.updateEntry(logId, {
-              message: total > 0
-                ? t('activity.servercopy_progress', { source: entry.source, dest: entry.dest, done, total })
-                : t('activity.servercopy_start', { source: entry.source, dest: entry.dest }),
-            });
-          }
         } else if (data.event_type === 'complete' || data.event_type === 'cancelled' || data.event_type === 'error') {
           const logId = transferIdToLogId.current.get(data.transfer_id);
           if (logId) {

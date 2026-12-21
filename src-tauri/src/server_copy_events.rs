@@ -81,6 +81,8 @@ pub struct ServerCopyEvents {
     copied: AtomicU64,
     /// The provider stopped waiting for a job the server still runs.
     job_continues: std::sync::atomic::AtomicBool,
+    /// Objects the server would not copy, sent through this computer.
+    relayed: AtomicU64,
 }
 
 impl ServerCopyEvents {
@@ -103,6 +105,7 @@ impl ServerCopyEvents {
             total: AtomicU64::new(0),
             copied: AtomicU64::new(0),
             job_continues: std::sync::atomic::AtomicBool::new(false),
+            relayed: AtomicU64::new(0),
         }
     }
 
@@ -150,6 +153,7 @@ impl ServerCopyEvents {
     pub fn finished(&self, result: Result<CopyDecision, ProviderError>) -> Result<(), String> {
         let copied = self.copied.load(Ordering::SeqCst);
         let total = self.total.load(Ordering::SeqCst);
+        let relayed = self.relayed.load(Ordering::SeqCst);
         match result {
             Ok(decision) => {
                 let message = match decision {
@@ -157,6 +161,9 @@ impl ServerCopyEvents {
                         "Copied through this computer: the server did not copy it itself"
                             .to_string()
                     }
+                    CopyDecision::ServerSide if total > 0 && relayed > 0 => format!(
+                        "Copied {copied} of {total} objects: {relayed} through this computer, because the server would not copy them itself, the others server-side"
+                    ),
                     CopyDecision::ServerSide if total > 0 => {
                         format!("Copied {copied} of {total} objects server-side")
                     }
@@ -213,11 +220,16 @@ impl ServerCopyObserver for ServerCopyEvents {
     fn count_abandoned(&self) {
         self.total.store(0, Ordering::SeqCst);
         self.copied.store(0, Ordering::SeqCst);
+        self.relayed.store(0, Ordering::SeqCst);
         self.emit_progress();
     }
 
     fn server_job_continues(&self) {
         self.job_continues.store(true, Ordering::SeqCst);
+    }
+
+    fn object_relayed(&self) {
+        self.relayed.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -374,6 +386,26 @@ mod tests {
         );
         let last = sink.events.lock().unwrap().last().unwrap().clone();
         assert_eq!(last.message.as_deref(), Some(message.as_str()));
+    }
+
+    /// CodeRabbit on #1752: a copy whose objects partly went through this
+    /// computer (the server refused them) does not end saying it all
+    /// happened server-side.
+    #[test]
+    fn a_copy_with_relayed_objects_says_how_many_went_through_this_computer() {
+        let (sink, events) = events_for(true);
+        events.planned(3, None);
+        events.object_done("a", None);
+        events.object_relayed();
+        events.object_done("b", None);
+        events.object_done("c", None);
+        events
+            .finished(Ok(CopyDecision::ServerSide))
+            .expect("a finished copy");
+        let last = sink.events.lock().unwrap().last().cloned().unwrap();
+        let message = last.message.unwrap();
+        assert!(message.contains("1 through this computer"), "{message}");
+        assert!(message.contains("Copied 3 of 3 objects"), "{message}");
     }
 
     /// CodeRabbit on #1752: a stop that ended only the wait for a job the

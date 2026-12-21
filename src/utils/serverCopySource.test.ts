@@ -20,9 +20,9 @@ describe('serverCopySource', () => {
 
 describe('isServerCopyStoppedError', () => {
   it.each([
-    'Copy of /b/docs stopped after 2 of 5 objects: /b/docs is unchanged, and the 2 copies stay under /b/x, so remove /b/x before copying again',
+    'Copy of /b/docs stopped after 2 of 5 objects: /b/docs is unchanged, and the 2 copies stay under /b/x, possibly beside objects others wrote there: check /b/x before removing anything or copying again',
     'Copy of /b/docs stopped before any object was copied: /b/docs is unchanged',
-    'Copy of /b/docs stopped: /b/docs is unchanged, and what was already copied stays under /b/x, so remove /b/x before copying again',
+    'Copy of /b/docs stopped: /b/docs is unchanged, and what was already copied stays under /b/x, possibly beside objects others wrote there: check /b/x before removing anything or copying again',
   ])('reads the backend stop message %#', (message) => {
     expect(isServerCopyStoppedError(message)).toBe(true);
     expect(isServerCopyStoppedError(new Error(message))).toBe(true);

@@ -4287,7 +4287,11 @@ pub trait StorageProvider: Send + Sync {
         to: &str,
         observer: &dyn ServerCopyObserver,
     ) -> Result<(), ProviderError> {
-        let _ = observer;
+        // A Stop pressed while the copy waited (its preflight, a job slot,
+        // the provider lock) ends it before the one request is sent.
+        if observer.should_stop() {
+            return Err(ProviderError::Cancelled);
+        }
         self.server_side_copy(from, to).await
     }
 

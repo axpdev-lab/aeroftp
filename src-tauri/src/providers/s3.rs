@@ -3083,7 +3083,13 @@ impl S3Provider {
                     {
                         self.put_folder_marker_as_copy(target_key).await
                     } else {
-                        crate::copy_fallback::copy_via_download_upload(self, &source, &target).await
+                        let relayed =
+                            crate::copy_fallback::copy_via_download_upload(self, &source, &target)
+                                .await;
+                        if relayed.is_ok() {
+                            observer.object_relayed();
+                        }
+                        relayed
                     }
                 }
                 other => other,
@@ -16332,6 +16338,7 @@ mod tests {
         planned: std::sync::Mutex<Vec<(u64, Option<u64>)>>,
         done: std::sync::Mutex<Vec<(String, Option<u64>)>>,
         abandoned: std::sync::atomic::AtomicUsize,
+        relayed: std::sync::atomic::AtomicUsize,
         stop_after: Option<usize>,
     }
 
@@ -16370,6 +16377,10 @@ mod tests {
             self.abandoned
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
+        fn object_relayed(&self) {
+            self.relayed
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
     }
 
     /// A key the server refuses to copy for a capability reason goes through
@@ -16399,6 +16410,12 @@ mod tests {
         assert_eq!(
             observer.abandoned.load(std::sync::atomic::Ordering::SeqCst),
             0
+        );
+        // CodeRabbit on #1752: the key that went through this computer is
+        // reported, so the end of the copy does not call it all server-side.
+        assert_eq!(
+            observer.relayed.load(std::sync::atomic::Ordering::SeqCst),
+            1
         );
     }
 

@@ -881,6 +881,11 @@ async fn copy_folder_by_files(
     let mut pending = vec![(from_root.to_string(), to_root.to_string())];
     let result: Result<(), ProviderError> = async {
         while let Some((source_dir, target_dir)) = pending.pop() {
+            // A Stop creates no further folder either: every write of the
+            // walk ends with it, not only the files.
+            if provider.stop_requested() {
+                return Err(ProviderError::Cancelled);
+            }
             provider.mkdir(&target_dir).await?;
             root_created = true;
             for entry in provider.list(&source_dir).await? {
@@ -3733,6 +3738,45 @@ mod tests {
         assert_eq!(state.server_copy_calls.load(Ordering::SeqCst), 0);
     }
 
+    /// CodeRabbit on #1752: a Stop raised during the file-by-file walk
+    /// creates no further folder, so a tree of empty folders does not end
+    /// as a success after it.
+    #[tokio::test]
+    async fn a_stop_creates_no_further_folder_in_a_file_by_file_copy() {
+        struct StopOnceRootExists(Arc<CopyMockState>);
+        impl ServerCopyObserver for StopOnceRootExists {
+            fn planned(&self, _: u64, _: Option<u64>) {}
+            fn object_done(&self, _: &str, _: Option<u64>) {}
+            fn should_stop(&self) -> bool {
+                self.0
+                    .dirs
+                    .lock()
+                    .expect("copy mock dirs poisoned")
+                    .contains("/dst")
+            }
+        }
+        let (provider, state) = DagCopyMockProvider::new(false, None, 0);
+        {
+            let mut dirs = state.dirs.lock().expect("copy mock dirs poisoned");
+            dirs.insert("/src".to_string());
+            dirs.insert("/src/sub".to_string());
+        }
+        let outcome = execute_copy_dag(
+            copy_handle(provider)
+                .with_server_copy_observer(Arc::new(StopOnceRootExists(Arc::clone(&state)))),
+            "/src".to_string(),
+            "/dst".to_string(),
+            Arc::new(CollectingDagObserver::default()) as Arc<dyn DagObserver>,
+        )
+        .await;
+        assert!(
+            matches!(outcome, Err(ProviderError::Cancelled)),
+            "{outcome:?}"
+        );
+        let dirs = state.dirs.lock().expect("copy mock dirs poisoned");
+        assert!(!dirs.contains("/dst/sub"), "{dirs:?}");
+    }
+
     #[tokio::test]
     async fn a_folder_whose_native_copy_is_refused_is_copied_file_by_file() {
         let (provider, state) =
@@ -6201,6 +6245,59 @@ mod tests {
             }
             other => panic!("FtpRefused variant was not preserved: {other:?}"),
         }
+    }
+
+    /// CodeRabbit on #1752: a partial copy keeps its variant (never a
+    /// fallback) and gains the note on what the destination holds.
+    #[test]
+    fn with_partial_copy_note_keeps_partial_copy_variant_and_appends_note() {
+        let annotated = with_partial_copy_note(
+            ProviderError::PartialCopy("copied 2 of 5 objects".to_string()),
+            "destination holds a partial copy",
+        );
+        assert!(
+            matches!(&annotated, ProviderError::PartialCopy(m) if m == "copied 2 of 5 objects. destination holds a partial copy"),
+            "PartialCopy must keep its variant, message and note: {annotated:?}"
+        );
+        assert!(!crate::copy_fallback::should_attempt_copy_fallback(
+            &annotated
+        ));
+    }
+
+    /// CodeRabbit on #1752: the file-by-file handle forwards the news that a
+    /// stopped wait left a server job running, so the end of the copy can
+    /// still say the job may complete; it drops only the counts.
+    #[test]
+    fn the_stop_only_observer_forwards_a_server_job_that_continues() {
+        #[derive(Default)]
+        struct Outer {
+            continues: std::sync::atomic::AtomicBool,
+            counted: std::sync::atomic::AtomicUsize,
+        }
+        impl ServerCopyObserver for Outer {
+            fn planned(&self, _: u64, _: Option<u64>) {
+                self.counted
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            fn object_done(&self, _: &str, _: Option<u64>) {
+                self.counted
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            fn should_stop(&self) -> bool {
+                false
+            }
+            fn server_job_continues(&self) {
+                self.continues
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let outer = Arc::new(Outer::default());
+        let adapter = StopOnlyObserver(Arc::clone(&outer) as Arc<dyn ServerCopyObserver>);
+        adapter.planned(3, None);
+        adapter.object_done("a", None);
+        adapter.server_job_continues();
+        assert!(outer.continues.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(outer.counted.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     #[test]

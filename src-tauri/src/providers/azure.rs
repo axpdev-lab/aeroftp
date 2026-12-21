@@ -237,18 +237,28 @@ impl Clone for AzureProvider {
     }
 }
 
-/// A folder copy that wrote to its destination, then failed at `name`:
-/// never retried another way, and it says what is left to do.
+/// A folder copy that failed at `name` after `copied` of its `total`
+/// objects (folder markers included). The first write answered with a
+/// refusal wrote nothing, and the refusal stands as it is (a service that
+/// cannot copy still lets the copy go on another way). Any other failure
+/// left the destination changed, or may have: a partial copy, never retried
+/// another way, whose message never asks to remove the destination
+/// wholesale, which can hold objects another writer put there.
 fn partial_blob_copy(
     copied: usize,
     total: usize,
     source: &str,
     target: &str,
     name: &str,
-    error: &ProviderError,
+    error: ProviderError,
 ) -> ProviderError {
+    if copied == 0 {
+        if let ProviderError::ServerError(_) | ProviderError::AlreadyExists(_) = error {
+            return error;
+        }
+    }
     ProviderError::PartialCopy(format!(
-        "Copied {copied} of {total} blobs of {source} to {target}, then {name} failed: {error}. {source} is unchanged; remove {target} before copying again"
+        "Copied {copied} of {total} objects of {source} to {target} (folder markers included), then {name} failed: {error}. {source} is unchanged; {target} holds the objects copied so far and possibly objects written there by others, so check it before removing anything or copying again"
     ))
 }
 
@@ -1370,7 +1380,66 @@ impl AzureProvider {
 
     /// One Copy Blob from `from` to `to`, awaited when the service leaves
     /// it pending.
-    async fn copy_blob(&self, from: &str, to: &str) -> Result<(), ProviderError> {
+    /// The zero-byte marker blob `path/` that keeps a folder. With
+    /// `only_if_absent` it is written only where nothing is (`If-None-Match:
+    /// *`): a marker another writer put there meanwhile is left untouched
+    /// ([`ProviderError::AlreadyExists`]); without it an existing marker is
+    /// already the folder.
+    async fn put_marker(&self, path: &str, only_if_absent: bool) -> Result<(), ProviderError> {
+        // Azure Blob Storage doesn't have real directories.
+        // Create a zero-byte marker blob with trailing "/" to preserve empty directories
+        // (same pattern as S3). The marker is visible in listing but ignored by most tools.
+        let blob_path = format!("{}/", self.resolve_blob_path(path).trim_end_matches('/'));
+        let url = self.blob_url(&blob_path);
+
+        let mut headers = HeaderMap::new();
+        let now = chrono::Utc::now()
+            .format("%a, %d %b %Y %H:%M:%S GMT")
+            .to_string();
+        headers.insert(
+            "x-ms-date",
+            HeaderValue::from_str(&now)
+                .map_err(|e| ProviderError::Other(format!("Invalid header value: {}", e)))?,
+        );
+        headers.insert("x-ms-version", HeaderValue::from_static(API_VERSION));
+        headers.insert("x-ms-blob-type", HeaderValue::from_static("BlockBlob"));
+        headers.insert(CONTENT_LENGTH, HeaderValue::from(0u64));
+        if only_if_absent {
+            headers.insert("If-None-Match", HeaderValue::from_static("*"));
+        }
+
+        let resp = self
+            .send_with_auth_and_retry(reqwest::Method::PUT, &url, headers, 0, Some(Vec::new()))
+            .await?;
+
+        let status = resp.status();
+        if only_if_absent && (status.as_u16() == 409 || status.as_u16() == 412) {
+            return Err(ProviderError::AlreadyExists(format!(
+                "{path}/ appeared at the destination while copying, written by someone else, and was left untouched"
+            )));
+        }
+        if status.is_success() || status.as_u16() == 409 {
+            // 409 Conflict = already exists
+            Ok(())
+        } else {
+            Err(ProviderError::ServerError(format!(
+                "mkdir marker failed: {}",
+                status
+            )))
+        }
+    }
+
+    /// Copy Blob `from` onto `to`. With `only_if_absent` the request carries
+    /// `If-None-Match: *`, so a blob another writer put at `to` meanwhile is
+    /// never overwritten ([`ProviderError::AlreadyExists`]). Once the service
+    /// accepted the copy, a failure to confirm it is a partial copy: the
+    /// destination may already hold it, so it is never retried another way.
+    async fn copy_blob(
+        &self,
+        from: &str,
+        to: &str,
+        only_if_absent: bool,
+    ) -> Result<(), ProviderError> {
         let from_path = self.resolve_blob_path(from);
         let to_path = self.resolve_blob_path(to);
         let source_url = self.blob_url(&from_path);
@@ -1390,12 +1459,20 @@ impl AzureProvider {
         );
         // Azure requires Content-Length: 0 for Copy Blob
         headers.insert(CONTENT_LENGTH, HeaderValue::from_static("0"));
+        if only_if_absent {
+            headers.insert("If-None-Match", HeaderValue::from_static("*"));
+        }
 
         let resp = self
             .send_with_auth_and_retry(reqwest::Method::PUT, &dest_url, headers, 0, None)
             .await?;
 
         let status = resp.status();
+        if only_if_absent && (status.as_u16() == 409 || status.as_u16() == 412) {
+            return Err(ProviderError::AlreadyExists(format!(
+                "{to} appeared at the destination while copying, written by someone else, and was left untouched"
+            )));
+        }
         if status.is_success() || status.as_u16() == 202 {
             // 202 with `x-ms-copy-status: pending`: the copy is still running
             // on the service, and a blob being copied is not the copy yet.
@@ -1408,11 +1485,13 @@ impl AzureProvider {
                 // A pending copy is confirmed only by its own id: an answer
                 // without one leaves nothing to tell this copy from another write.
                 let copy_id = copy_id_of(&resp).ok_or_else(|| {
-                    ProviderError::Other(
+                    ProviderError::PartialCopy(
                         "The copy could not be confirmed: the service accepted it as pending without naming its copy id".to_string(),
                     )
                 })?;
-                self.poll_copy_status(&dest_url, &copy_id).await?;
+                self.poll_copy_status(&dest_url, &copy_id)
+                    .await
+                    .map_err(|error| ProviderError::PartialCopy(error.to_string()))?;
             }
             Ok(())
         } else {
@@ -1544,7 +1623,9 @@ impl AzureProvider {
         {
             return Err(ProviderError::NotFound(from.to_string()));
         }
-        let total = blobs.len();
+        // The markers are objects the copy writes, counted like the blobs:
+        // a Stop after one of them says the destination holds it.
+        let total = folders.len() + blobs.len();
         observer.planned(total as u64, Some(blobs.iter().map(|(_, size)| size).sum()));
         let mut copied = 0;
         for folder in &folders {
@@ -1557,11 +1638,15 @@ impl AzureProvider {
             } else {
                 format!("/{target}/{folder}")
             };
-            if let Err(error) = self.mkdir(&path).await {
+            // Written only where nothing is: the emptiness check above does
+            // not reserve the destination against another writer.
+            if let Err(error) = self.put_marker(&path, true).await {
                 return Err(partial_blob_copy(
-                    copied, total, &source, &target, &path, &error,
+                    copied, total, &source, &target, &path, error,
                 ));
             }
+            copied += 1;
+            observer.object_done(&format!("{path}/"), Some(0));
         }
         for (inside, size) in &blobs {
             if observer.should_stop() {
@@ -1570,11 +1655,11 @@ impl AzureProvider {
             }
             let name = format!("{source}/{inside}");
             if let Err(error) = self
-                .copy_blob(&format!("/{name}"), &format!("/{target}/{inside}"))
+                .copy_blob(&format!("/{name}"), &format!("/{target}/{inside}"), true)
                 .await
             {
                 return Err(partial_blob_copy(
-                    copied, total, &source, &target, &name, &error,
+                    copied, total, &source, &target, &name, error,
                 ));
             }
             copied += 1;
@@ -2254,39 +2339,7 @@ impl StorageProvider for AzureProvider {
     }
 
     async fn mkdir(&mut self, path: &str) -> Result<(), ProviderError> {
-        // Azure Blob Storage doesn't have real directories.
-        // Create a zero-byte marker blob with trailing "/" to preserve empty directories
-        // (same pattern as S3). The marker is visible in listing but ignored by most tools.
-        let blob_path = format!("{}/", self.resolve_blob_path(path).trim_end_matches('/'));
-        let url = self.blob_url(&blob_path);
-
-        let mut headers = HeaderMap::new();
-        let now = chrono::Utc::now()
-            .format("%a, %d %b %Y %H:%M:%S GMT")
-            .to_string();
-        headers.insert(
-            "x-ms-date",
-            HeaderValue::from_str(&now)
-                .map_err(|e| ProviderError::Other(format!("Invalid header value: {}", e)))?,
-        );
-        headers.insert("x-ms-version", HeaderValue::from_static(API_VERSION));
-        headers.insert("x-ms-blob-type", HeaderValue::from_static("BlockBlob"));
-        headers.insert(CONTENT_LENGTH, HeaderValue::from(0u64));
-
-        let resp = self
-            .send_with_auth_and_retry(reqwest::Method::PUT, &url, headers, 0, Some(Vec::new()))
-            .await?;
-
-        let status = resp.status();
-        if status.is_success() || status.as_u16() == 409 {
-            // 409 Conflict = already exists
-            Ok(())
-        } else {
-            Err(ProviderError::ServerError(format!(
-                "mkdir marker failed: {}",
-                status
-            )))
-        }
+        self.put_marker(path, false).await
     }
 
     /// AZ-012: Delete with lease conflict detection.
@@ -2538,7 +2591,7 @@ impl StorageProvider for AzureProvider {
                 if observer.should_stop() {
                     return Err(ProviderError::Cancelled);
                 }
-                self.copy_blob(from, to).await?;
+                self.copy_blob(from, to, false).await?;
                 observer.object_done(from.trim_start_matches('/'), Some(entry.size));
                 Ok(())
             }
@@ -3610,8 +3663,15 @@ mod tests {
                                 .get("x-ms-copy-source")
                                 .map(|v| v.to_str().unwrap().to_string());
                             let fails = source.as_deref().is_some_and(|s| s.contains(failing));
+                            let only_if_absent = req
+                                .headers()
+                                .get("if-none-match")
+                                .is_some_and(|v| v == "*");
+                            let occupied = existing.contains(&path.as_str());
                             seen.lock().unwrap().push((path, source));
-                            if fails {
+                            if only_if_absent && occupied {
+                                reply(412, String::new())
+                            } else if fails {
                                 reply(500, String::new())
                             } else {
                                 reply(if source_is_copy(&seen) { 202 } else { 201 }, String::new())
@@ -3701,10 +3761,11 @@ mod tests {
             .map(|p| &p.0)
             .collect();
         assert_eq!(markers, vec!["/mycontainer/e/", "/mycontainer/e/sub/"]);
-        assert_eq!(recorder.planned.lock().unwrap()[0].0, 2);
+        // The two markers are objects the copy writes, counted first.
+        assert_eq!(recorder.planned.lock().unwrap()[0].0, 4);
         assert_eq!(
             *recorder.done.lock().unwrap(),
-            vec!["d/a.txt", "d/sub/b.txt"]
+            vec!["/e/", "/e/sub/", "d/a.txt", "d/sub/b.txt"]
         );
     }
 
@@ -3796,7 +3857,8 @@ mod tests {
         let Err(ProviderError::PartialCopy(message)) = outcome else {
             panic!("{outcome:?}");
         };
-        assert!(message.contains("Copied 1 of 2"), "{message}");
+        // The marker and a.txt were written before the failing blob.
+        assert!(message.contains("Copied 2 of 3"), "{message}");
         assert!(!message.contains("FAILS1234567"), "{message}");
         assert!(!crate::copy_fallback::should_attempt_copy_fallback(
             &ProviderError::PartialCopy(message)
@@ -3841,7 +3903,7 @@ mod tests {
             config.endpoint = Some(format!("http://{addr}"));
             let mut provider = AzureProvider::new(config);
             provider.connected = true;
-            let outcome = provider.copy_blob("/a.txt", "/b.txt").await;
+            let outcome = provider.copy_blob("/a.txt", "/b.txt", false).await;
             assert_eq!(
                 outcome.is_ok(),
                 confirmed,
@@ -3850,11 +3912,98 @@ mod tests {
         }
     }
 
+    /// CodeRabbit on #1752: the emptiness check does not reserve the
+    /// destination, so every marker and blob is written only where nothing
+    /// is: a blob another writer put there meanwhile is left untouched, and
+    /// the message never asks to remove the destination wholesale.
     #[tokio::test]
-    async fn a_stop_halts_a_folder_copy_between_blobs() {
+    async fn a_folder_copy_never_overwrites_a_blob_that_appeared_meanwhile() {
+        let (mut provider, puts) = provider_on_copy_storage(
+            &[("d/", &["d/a.txt", "d/b.txt"])],
+            &["/mycontainer/d/", "/mycontainer/e/b.txt"],
+            None,
+        )
+        .await;
+        let outcome = provider.server_side_copy("/d", "/e").await;
+        let Err(ProviderError::PartialCopy(message)) = outcome else {
+            panic!("{outcome:?}");
+        };
+        assert!(message.contains("left untouched"), "{message}");
+        assert!(!message.contains("remove e"), "{message}");
+        assert_eq!(
+            puts.lock().unwrap().len(),
+            3,
+            "marker, a.txt, refused b.txt"
+        );
+    }
+
+    /// CodeRabbit on #1752: a Stop after a marker is written reports that
+    /// object, so the end of the copy tells the destination is no longer
+    /// empty instead of saying nothing was copied.
+    #[tokio::test]
+    async fn a_stop_after_a_marker_reports_it_as_copied() {
         let (mut provider, puts) = provider_on_copy_listings(FOLDER).await;
         let recorder = CopyRecorder {
             stop_after: Some(1),
+            ..Default::default()
+        };
+        let outcome = provider
+            .server_side_copy_observed("/d", "/e", &recorder)
+            .await;
+        assert!(
+            matches!(outcome, Err(ProviderError::Cancelled)),
+            "{outcome:?}"
+        );
+        assert_eq!(puts.lock().unwrap().len(), 1);
+        assert_eq!(*recorder.done.lock().unwrap(), vec!["/e/"]);
+        let message =
+            crate::providers::server_copy_progress::stopped_copy_message(1, 4, "/d", "/e");
+        assert!(message.contains("after 1 of 4 objects"), "{message}");
+    }
+
+    /// CodeRabbit on #1752: once Azure accepted a Copy Blob, a failed job,
+    /// even one whose description holds a capability phrase, is a partial
+    /// copy the copy pipeline never replays as a download and upload.
+    #[tokio::test]
+    async fn a_failure_after_azure_accepted_the_copy_never_falls_back() {
+        let app = axum::Router::new().fallback(axum::routing::any(
+            |req: axum::extract::Request| async move {
+                let builder = axum::response::Response::builder().header("x-ms-copy-id", "C1");
+                match req.method().as_str() {
+                    "PUT" => builder.status(202).header("x-ms-copy-status", "pending"),
+                    _ => builder
+                        .status(200)
+                        .header("x-ms-copy-status", "failed")
+                        .header(
+                            "x-ms-copy-status-description",
+                            "server-side copy not supported",
+                        ),
+                }
+                .body(axum::body::Body::empty())
+                .unwrap()
+            },
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.ok() });
+        let mut config = test_config();
+        config.endpoint = Some(format!("http://{addr}"));
+        let mut provider = AzureProvider::new(config);
+        provider.connected = true;
+        let outcome = provider.copy_blob("/a.txt", "/b.txt", false).await;
+        let Err(error @ ProviderError::PartialCopy(_)) = outcome else {
+            panic!("{outcome:?}");
+        };
+        assert!(error.to_string().contains("not supported"), "{error}");
+        assert!(!crate::copy_fallback::should_attempt_copy_fallback(&error));
+    }
+
+    #[tokio::test]
+    async fn a_stop_halts_a_folder_copy_between_blobs() {
+        let (mut provider, puts) = provider_on_copy_listings(FOLDER).await;
+        // Two markers, then one blob.
+        let recorder = CopyRecorder {
+            stop_after: Some(3),
             ..Default::default()
         };
         let outcome = provider
