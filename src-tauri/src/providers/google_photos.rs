@@ -1498,6 +1498,18 @@ mod tests {
         }));
     }
 
+    #[test]
+    fn google_photos_oauth_requests_userinfo_scopes() {
+        let provider = GooglePhotosProvider::new(GooglePhotosConfig::new("id", "secret"));
+        let config = provider.oauth_config();
+        assert!(config
+            .scopes
+            .contains(&"https://www.googleapis.com/auth/userinfo.email".to_string()));
+        assert!(config
+            .scopes
+            .contains(&"https://www.googleapis.com/auth/userinfo.profile".to_string()));
+    }
+
     #[tokio::test]
     async fn google_photos_identity_uses_user_id_and_resume_falls_back_to_email() {
         let mut provider = GooglePhotosProvider::new(GooglePhotosConfig::new("id", "secret"));
