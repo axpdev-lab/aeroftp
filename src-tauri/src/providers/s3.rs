@@ -138,12 +138,17 @@ fn partial_rename_message(
     } else if moved == 0 {
         format!(
             "rename copied {copied} of {total} objects to {to} before copying {failed_key} \
-             failed; the other originals are all still in {from}, the {copied} copies \
-             stay under {to}, and a retry is refused until they are removed; {unsure}: {cause}"
+             failed, and deleted nothing from {from}; the {copied} copies stay under {to}, and \
+             a retry is refused until they are cleared from there. Another client may have \
+             changed or removed an original since its copy, so delete a copy only where its \
+             original is still in {from} and matches it; {unsure}: {cause}"
         )
     } else {
         let copies = if copied > 0 {
-            format!(" and delete from {to} only the {copied} copies that also exist in {from}")
+            format!(
+                " and delete from {to} only the {copied} copies whose original is still in \
+                 {from} and matches it"
+            )
         } else {
             String::new()
         };
@@ -1307,21 +1312,30 @@ fn is_single_strong_etag(value: &str) -> bool {
 /// reads only the first field and ignores a repeated one; a repeated field
 /// does not name a single revision, so no marker PUT and no conditional
 /// delete may be bound to it.
-/// How a rename source was copied without CopyObject, and the ETag its
-/// validating HEAD named: what its delete must still find there.
+/// How a rename source was copied, and the ETag its validating HEAD named:
+/// what its delete must still find there.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum SourceValidation {
     /// An empty folder marker, written at the destination as a marker.
     EmptyMarker(String),
     /// An object downloaded and uploaded again under the new key.
     Transferred(String),
+    /// An object copied by CopyObject (single or in parts). Its delete is
+    /// checked by a fresh HEAD or listing and sent without `If-Match`, which
+    /// some S3-compatible servers refuse (see `move_objects`).
+    Copied(String),
 }
 
 impl SourceValidation {
     fn etag(&self) -> &str {
         match self {
-            Self::EmptyMarker(etag) | Self::Transferred(etag) => etag,
+            Self::EmptyMarker(etag) | Self::Transferred(etag) | Self::Copied(etag) => etag,
         }
+    }
+
+    /// A copied object, whose source is read again before its delete.
+    fn is_copy(&self) -> bool {
+        matches!(self, Self::Transferred(_) | Self::Copied(_))
     }
 
     /// What the destination holds when the source changed after the HEAD.
@@ -1334,6 +1348,11 @@ impl SourceValidation {
             Self::Transferred(_) => {
                 "after it was copied; it was not deleted, and the destination holds the copy \
                  of the version read before the change"
+            }
+            Self::Copied(_) => {
+                "after it was copied; it was not deleted, and the copy under the new name holds \
+                 the version read before the change, or a mix of both when it was copied in \
+                 parts: compare the two before deleting either"
             }
         }
     }
@@ -3024,7 +3043,8 @@ impl S3Provider {
         key: &str,
         validation: &SourceValidation,
     ) -> Result<(), ProviderError> {
-        if let SourceValidation::Transferred(etag) = validation {
+        if validation.is_copy() {
+            let etag = validation.etag();
             let sent = self.sent_secrets();
             let shown = listed_key_text(key, &sent);
             // Only an answer that names another object proves a change. One
@@ -3041,7 +3061,7 @@ impl S3Provider {
             match self.s3_request(Method::HEAD, key, None, None).await {
                 Ok(response) if response.status() == StatusCode::OK => {
                     match single_strong_etag(response.headers()) {
-                        Some(now) if now == *etag => {}
+                        Some(now) if now == etag => {}
                         Some(_) => {
                             return Err(ProviderError::Other(format!(
                                 "rename source {shown} changed {}",
@@ -3061,13 +3081,14 @@ impl S3Provider {
                 Err(e) => return Err(unverified(listed_key_cause_text(&e, &sent))),
             }
         }
-        match self.delete_if_match(key, validation).await {
+        let deleted = match validation {
+            // Checked by the HEAD above, deleted without `If-Match`.
+            SourceValidation::Copied(_) => self.delete(&format!("/{key}")).await,
+            _ => self.delete_if_match(key, validation).await,
+        };
+        match deleted {
             // Removed between that HEAD and the DELETE: the same as above.
-            Err(ProviderError::NotFound(_))
-                if matches!(validation, SourceValidation::Transferred(_)) =>
-            {
-                Ok(())
-            }
+            Err(ProviderError::NotFound(_)) if validation.is_copy() => Ok(()),
             other => other,
         }
     }
@@ -3309,17 +3330,36 @@ impl S3Provider {
                     .s3_request_ext(Method::GET, key, None, None, &[("if-match", etag)])
                     .await?;
                 // A server that ignores `If-Match` still names what it sends.
-                let read = (response.status() == StatusCode::OK)
-                    .then(|| single_strong_etag(response.headers()))
-                    .flatten();
-                if response.status() == StatusCode::PRECONDITION_FAILED
-                    || (response.status() == StatusCode::OK && read.as_deref() != Some(etag))
-                {
+                // Only a 412 or another ETag proves a change: an answer with
+                // no single strong ETag proves nothing either way, and is
+                // refused as unverifiable, not reported as a change.
+                let shown = || shown_path(remote_path, &self.sent_secrets());
+                if response.status() == StatusCode::PRECONDITION_FAILED {
                     *moved = true;
                     return Err(ProviderError::Other(format!(
                         "{} is no longer the object its ETag named",
-                        shown_path(remote_path, &self.sent_secrets())
+                        shown()
                     )));
+                }
+                if response.status() == StatusCode::OK {
+                    match single_strong_etag(response.headers()) {
+                        Some(read) if read == etag => {}
+                        Some(_) => {
+                            *moved = true;
+                            return Err(ProviderError::Other(format!(
+                                "{} is no longer the object its ETag named",
+                                shown()
+                            )));
+                        }
+                        None => {
+                            return Err(ProviderError::NotSupported(format!(
+                                "the download of {} names no single strong ETag, so its bytes \
+                                 cannot be bound to the version the rename read: nothing was \
+                                 copied or deleted",
+                                shown()
+                            )));
+                        }
+                    }
                 }
                 response
             }
@@ -3554,12 +3594,32 @@ impl S3Provider {
                 .await;
         }
 
+        // A rename binds the delete of its source to the ETag read before the
+        // copy (Gral T2): a version another client writes meanwhile is kept.
+        // A source without one strong ETag keeps the unbound delete it always
+        // had, since refusing it would stop every rename on such a server.
+        let copied = record_validation
+            .then(|| source_meta.metadata.get("etag"))
+            .flatten()
+            .map(|etag| format!("\"{etag}\""))
+            .filter(|etag| is_single_strong_etag(etag));
+        let record_copy = |provider: &mut Self| {
+            if let Some(etag) = copied.clone() {
+                provider
+                    .marker_source_validations
+                    .insert(from_key.to_string(), SourceValidation::Copied(etag));
+            }
+        };
+
         if !self.copy_via_multipart(source_size) {
             return match self
                 .copy_object_single_detailed(from_key, to_key, false)
                 .await
             {
-                Ok(()) => Ok(()),
+                Ok(()) => {
+                    record_copy(self);
+                    Ok(())
+                }
                 // 501 / NotImplemented: this server has no CopyObject. Copy
                 // by transfer, so a rename or a folder copy still completes
                 // on a vendor the table does not know yet.
@@ -3650,6 +3710,10 @@ impl S3Provider {
             Err(ProviderError::NotSupported(_)) => {
                 self.copy_without_copy_object(from, to, source_size, record_validation)
                     .await
+            }
+            Ok(()) => {
+                record_copy(self);
+                Ok(())
             }
             other => other,
         }
@@ -4261,14 +4325,55 @@ impl S3Provider {
             // marker after the children could then refuse (412) the rename's
             // own cleanup. With this order, content written to the source
             // after the validating HEAD is still refused (412) and kept.
+            //
+            // A key copied by CopyObject is checked against one fresh listing
+            // of the source, taken before any delete: the keys it shows with
+            // the ETag read before their copy go in the batch, those it shows
+            // with another ETag or none are read again by HEAD (a server may
+            // list a tag in another form), and those it no longer shows were
+            // removed by another client after their copy, which is the rename
+            // done for them. A version written during the copy is kept.
             if !to_delete.is_empty() {
                 let mut originals: Vec<(String, Option<String>)> =
                     Vec::with_capacity(to_delete.len());
                 let mut validated: Vec<(String, SourceValidation)> = Vec::new();
+                let mut copied: Vec<(String, SourceValidation)> = Vec::new();
                 for key in to_delete.iter() {
                     match self.marker_source_validations.remove(key) {
+                        Some(validation @ SourceValidation::Copied(_)) => {
+                            copied.push((key.clone(), validation))
+                        }
                         Some(validation) => validated.push((key.clone(), validation)),
                         None => originals.push((key.clone(), None)),
+                    }
+                }
+                if !copied.is_empty() {
+                    let listed: HashMap<String, Option<String>> = self
+                        .list_tagged_keys_with_prefix(&prefix)
+                        .await
+                        .map_err(|e| {
+                            let sent = self.sent_secrets();
+                            ProviderError::Other(format!(
+                                "rename copied {} objects to {}, but listing {} again before \
+                                 deleting the originals failed, so nothing was deleted and the \
+                                 folder now exists under both names: {}",
+                                to_delete.len(),
+                                shown_path(to, &sent),
+                                shown_path(from, &sent),
+                                listed_key_cause_text(&e, &sent)
+                            ))
+                        })?
+                        .into_iter()
+                        .collect();
+                    for (key, validation) in copied {
+                        match listed.get(&key) {
+                            Some(Some(now))
+                                if now.trim_matches('"') == validation.etag().trim_matches('"') =>
+                            {
+                                originals.push((key, None))
+                            }
+                            _ => validated.push((key, validation)),
+                        }
                     }
                 }
                 for (key, validation) in validated {
@@ -4278,12 +4383,12 @@ impl S3Provider {
                         .await
                         .map_err(|e| {
                             ProviderError::Other(format!(
-                            "rename copied {} objects to {}, but deleting the validated source \
-                             {} failed, so the rename is incomplete: {e}",
-                            to_delete.len(),
-                            shown_to,
-                            shown
-                        ))
+                                "rename copied {} objects to {}, but deleting the validated \
+                                 source {} failed, so the rename is incomplete: {e}",
+                                to_delete.len(),
+                                shown_to,
+                                shown
+                            ))
                         })?;
                 }
                 if !originals.is_empty() {
@@ -4332,10 +4437,23 @@ impl S3Provider {
                 shown_path(from, &self.sent_secrets())
             )));
         };
+        let opaque = response_declares_opaque_etag(source_response.headers());
         let source_bytes = source_response
             .bytes()
             .await
             .map_http_err(|e| ProviderError::NetworkError(e.to_string()))?;
+        // The bytes must be the ones that ETag names, or the delete below
+        // would remove the only good copy: a corrupt read is not uploaded.
+        if let Some(expected) = etag_to_md5(&etag, opaque) {
+            use md5::{Digest, Md5};
+            if hex::encode(Md5::digest(&source_bytes)) != expected {
+                return Err(ProviderError::TransferFailed(format!(
+                    "the download of {} does not match its ETag: nothing was uploaded, and the \
+                     source is kept",
+                    shown_path(from, &self.sent_secrets())
+                )));
+            }
+        }
 
         let put_response = self
             .s3_request(Method::PUT, to_key, None, Some(source_bytes.to_vec()))
@@ -7378,8 +7496,33 @@ impl S3Provider {
         first: Option<usize>,
         filen_decode: bool,
     ) -> Result<Vec<String>, ProviderError> {
+        Ok(self
+            .list_tagged_keys_for_prefix(prefix, first, filen_decode)
+            .await?
+            .into_iter()
+            .map(|(key, _)| key)
+            .collect())
+    }
+
+    /// Every key under `prefix` with the ETag its listing names, decoded as
+    /// [`Self::list_keys_with_prefix`] decodes them, so the keys match.
+    async fn list_tagged_keys_with_prefix(
+        &self,
+        prefix: &str,
+    ) -> Result<Vec<(String, Option<String>)>, ProviderError> {
+        self.list_tagged_keys_for_prefix(prefix, None, self.is_filen_s3_endpoint())
+            .await
+    }
+
+    async fn list_tagged_keys_for_prefix(
+        &self,
+        prefix: &str,
+        first: Option<usize>,
+        filen_decode: bool,
+    ) -> Result<Vec<(String, Option<String>)>, ProviderError> {
         let max_keys = first.map_or_else(|| "1000".to_string(), |n| n.to_string());
         let mut all_keys = Vec::new();
+        let mut etags: Vec<Option<String>> = Vec::new();
         let repair_mojibake = self.is_filelu_s3_endpoint();
         let mut continuation_token: Option<String> = None;
 
@@ -7428,9 +7571,12 @@ impl S3Provider {
             let mut buf = Vec::new();
             let mut inside_key = false;
             let mut inside_next_token = false;
+            let mut inside_etag = false;
             let mut next_token: Option<String> = None;
             let mut current_key = String::new();
             let mut current_token = String::new();
+            let mut current_etag = String::new();
+            let mut contents_start = 0usize;
 
             loop {
                 match reader.read_event_into(&mut buf) {
@@ -7445,6 +7591,11 @@ impl S3Provider {
                             "NextContinuationToken" => {
                                 inside_next_token = true;
                                 current_token.clear();
+                            }
+                            "Contents" => contents_start = all_keys.len(),
+                            "ETag" => {
+                                inside_etag = true;
+                                current_etag.clear();
                             }
                             _ => {}
                         }
@@ -7462,6 +7613,8 @@ impl S3Provider {
                             current_key.push_str(text);
                         } else if inside_next_token {
                             current_token.push_str(text);
+                        } else if inside_etag {
+                            current_etag.push_str(text);
                         }
                     }
                     Ok(Event::GeneralRef(ref e)) => {
@@ -7470,6 +7623,8 @@ impl S3Provider {
                                 current_key.push_str(&ch);
                             } else if inside_next_token {
                                 current_token.push_str(&ch);
+                            } else if inside_etag {
+                                current_etag.push_str(&ch);
                             }
                         }
                     }
@@ -7489,7 +7644,16 @@ impl S3Provider {
                                         ),
                                         repair_mojibake,
                                     ));
+                                    etags.push(None);
                                 }
+                            }
+                            "ETag" => inside_etag = false,
+                            "Contents" => {
+                                let etag = current_etag.trim();
+                                if all_keys.len() > contents_start && !etag.is_empty() {
+                                    etags[contents_start] = Some(etag.to_string());
+                                }
+                                current_etag.clear();
                             }
                             "NextContinuationToken" => {
                                 inside_next_token = false;
@@ -7516,7 +7680,7 @@ impl S3Provider {
             }
         }
 
-        Ok(all_keys)
+        Ok(all_keys.into_iter().zip(etags).collect())
     }
 }
 
@@ -18476,6 +18640,16 @@ mod tests {
         /// The first GET of `source` sends `data` under the ETag of what is
         /// stored: bytes that do not match their tag.
         wrong_body: bool,
+        /// The first GET of `source` sends what is stored with no ETag.
+        no_etag: bool,
+        /// CopyObject works; the copy onto `upload` then writes `data` to
+        /// `source`, as another client would right after the copy.
+        copies: bool,
+        /// The ETag every listed key shows, in place of its own.
+        listed_etag: Option<&'static str>,
+        /// A DELETE that carries `If-Match` is refused with 501, as on a
+        /// server without conditional deletes.
+        refuse_conditional_delete: bool,
     }
 
     #[derive(Clone, Copy)]
@@ -18498,6 +18672,10 @@ mod tests {
                 stall: false,
                 gone: false,
                 wrong_body: false,
+                no_etag: false,
+                copies: false,
+                listed_etag: None,
+                refuse_conditional_delete: false,
             }
         }
     }
@@ -18532,6 +18710,12 @@ mod tests {
                     let url = reqwest::Url::parse(&format!("http://fixture{}", req.uri())).unwrap();
                     let query: HashMap<String, String> = url.query_pairs().into_owned().collect();
                     let copy = req.headers().contains_key("x-amz-copy-source");
+                    let copy_from = req
+                        .headers()
+                        .get("x-amz-copy-source")
+                        .and_then(|v| v.to_str().ok())
+                        .map(|v| urlencoding::decode(v).unwrap().into_owned())
+                        .map(|v| v.trim_start_matches('/').trim_start_matches("test-bucket/").to_string());
                     let if_match = req
                         .headers()
                         .get("if-match")
@@ -18567,6 +18751,26 @@ mod tests {
                         return reply(500).body(axum::body::Body::empty()).unwrap();
                     }
                     let mut objects = store.lock().unwrap();
+                    if let (Some(late), true, Some(source)) =
+                        (late.as_ref().as_ref().filter(|l| l.copies), method == Method::PUT, copy_from.as_ref())
+                    {
+                        let Some(data) = objects.get(source).cloned() else {
+                            return reply(404)
+                                .body(axum::body::Body::from("<Error><Code>NoSuchKey</Code></Error>"))
+                                .unwrap();
+                        };
+                        let tag = etag(&data);
+                        objects.insert(key.clone(), data);
+                        if late.upload == key {
+                            objects.insert(late.source.to_string(), late.data.to_vec());
+                        }
+                        return reply(200)
+                            .body(axum::body::Body::from(format!(
+                                "<CopyObjectResult><ETag>{}</ETag></CopyObjectResult>",
+                                quick_xml::escape::escape(tag)
+                            )))
+                            .unwrap();
+                    }
                     if method == Method::PUT && copy {
                         refused.fetch_add(1, Ordering::SeqCst);
                         return reply(501)
@@ -18617,7 +18821,9 @@ mod tests {
                                 "<Contents><Key>{}</Key><Size>{}</Size><ETag>{}</ETag><LastModified>2026-12-20T10:00:00Z</LastModified></Contents>",
                                 quick_xml::escape::escape(name),
                                 data.len(),
-                                quick_xml::escape::escape(etag(data))
+                                quick_xml::escape::escape(
+                                    late.as_ref().as_ref().and_then(|l| l.listed_etag).map(str::to_string).unwrap_or_else(|| etag(data))
+                                )
                             ));
                         }
                         let common: String = folders
@@ -18631,6 +18837,11 @@ mod tests {
                             .unwrap();
                     }
                     if method == Method::DELETE {
+                        if if_match.is_some() && late.as_ref().as_ref().is_some_and(|l| l.refuse_conditional_delete) {
+                            return reply(501)
+                                .body(axum::body::Body::from("<Error><Code>NotImplemented</Code></Error>"))
+                                .unwrap();
+                        }
                         // `If-Match` as S3 applies it: a tag that no longer
                         // names the object refuses the delete.
                         if let Some(expected) = &if_match {
@@ -18657,6 +18868,14 @@ mod tests {
                             && late.upload.is_empty()
                             && reads.fetch_add(1, Ordering::SeqCst) == 0
                         {
+                            if late.no_etag {
+                                let stored = objects.get(&key).cloned().unwrap_or_default();
+                                return reply(200)
+                                    .header("Content-Length", stored.len())
+                                    .header("Last-Modified", "Sun, 20 Dec 2026 10:00:00 GMT")
+                                    .body(axum::body::Body::from(stored))
+                                    .unwrap();
+                            }
                             if late.wrong_body {
                                 let stored = objects.get(&key).cloned().unwrap_or_default();
                                 return reply(200)
@@ -18888,6 +19107,10 @@ mod tests {
             stall: false,
             gone: false,
             wrong_body: false,
+            no_etag: false,
+            copies: false,
+            listed_etag: None,
+            refuse_conditional_delete: false,
         }))
         .await;
         let mut provider = no_copy_provider(&endpoint, &objects, &[("src.txt", b"v1v1")]).await;
@@ -18930,6 +19153,10 @@ mod tests {
             stall: false,
             gone: false,
             wrong_body: false,
+            no_etag: false,
+            copies: false,
+            listed_etag: None,
+            refuse_conditional_delete: false,
         }))
         .await;
         let mut provider = no_copy_provider(&endpoint, &objects, &[("src.txt", b"v1v1")]).await;
@@ -18955,6 +19182,10 @@ mod tests {
             stall: false,
             gone: false,
             wrong_body: false,
+            no_etag: false,
+            copies: false,
+            listed_etag: None,
+            refuse_conditional_delete: false,
         }))
         .await;
         let mut provider = no_copy_provider(&endpoint, &objects, &[("src.txt", b"v1v1")]).await;
@@ -18992,6 +19223,10 @@ mod tests {
             stall: true,
             gone: false,
             wrong_body: false,
+            no_etag: false,
+            copies: false,
+            listed_etag: None,
+            refuse_conditional_delete: false,
         }))
         .await;
         let mut provider = no_copy_provider(
@@ -19030,6 +19265,10 @@ mod tests {
             stall: true,
             gone: false,
             wrong_body: false,
+            no_etag: false,
+            copies: false,
+            listed_etag: None,
+            refuse_conditional_delete: false,
         }))
         .await;
         let mut provider = no_copy_provider(&endpoint, &objects, &[("src.txt", b"v1v1")]).await;
@@ -19066,6 +19305,10 @@ mod tests {
             stall: false,
             gone: false,
             wrong_body: true,
+            no_etag: false,
+            copies: false,
+            listed_etag: None,
+            refuse_conditional_delete: false,
         }))
         .await;
         let mut provider = no_copy_provider(&endpoint, &objects, &[("src.txt", b"v1v1")]).await;
@@ -19109,6 +19352,10 @@ mod tests {
             stall: false,
             gone: true,
             wrong_body: false,
+            no_etag: false,
+            copies: false,
+            listed_etag: None,
+            refuse_conditional_delete: false,
         }))
         .await;
         let mut provider = no_copy_provider(
@@ -19180,6 +19427,189 @@ mod tests {
         let store = objects.lock().unwrap();
         assert!(!store.contains_key("b.txt"));
         assert_eq!(store["c.txt"], b"b");
+    }
+
+    /// A double where CopyObject works, a server without conditional
+    /// deletes, and (when `upload` is set) another client writing `data` to
+    /// `source` right after the copy onto `upload`.
+    fn copying(upload: &'static str, source: &'static str, data: &'static [u8]) -> LateWrite {
+        LateWrite {
+            copies: true,
+            refuse_conditional_delete: true,
+            ..LateWrite::on_put(upload, source, data)
+        }
+    }
+
+    /// Gral T2: a rename by CopyObject reads the source again before its
+    /// delete, so a version another client writes after the copy is kept.
+    /// The delete carries no `If-Match`, which some servers refuse.
+    #[tokio::test]
+    async fn a_rename_by_copy_object_keeps_a_source_written_after_the_copy() {
+        let (endpoint, objects, refused, server) =
+            spawn_no_copy_s3_with(Some(copying("dst.txt", "src.txt", b"v2v2"))).await;
+        let mut provider = no_copy_provider(&endpoint, &objects, &[("src.txt", b"v1v1")]).await;
+        let renamed = provider.rename("/src.txt", "/dst.txt").await;
+        {
+            let store = objects.lock().unwrap();
+            assert_eq!(store["src.txt"], b"v2v2", "the later version is kept");
+            assert_eq!(store["dst.txt"], b"v1v1");
+        }
+        let message = renamed.unwrap_err().to_string();
+        assert!(message.contains("changed after it was copied"), "{message}");
+        assert!(message.contains("compare the two"), "{message}");
+        // Unchanged, the rename goes through on a server that refuses
+        // conditional deletes.
+        objects
+            .lock()
+            .unwrap()
+            .insert("b.txt".into(), b"b".to_vec());
+        provider.rename("/b.txt", "/c.txt").await.unwrap();
+        server.abort();
+        let store = objects.lock().unwrap();
+        assert!(!store.contains_key("b.txt"));
+        assert_eq!(store["c.txt"], b"b");
+        assert_eq!(refused.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// Gral T2: a folder rename by CopyObject checks its sources against one
+    /// fresh listing before the batch delete: a key written after its copy
+    /// is kept, and the error names it. Like a validated marker, a kept
+    /// source stops the rename before the batch deletes anything.
+    #[tokio::test]
+    async fn a_folder_rename_by_copy_object_keeps_a_key_written_after_its_copy() {
+        let (endpoint, objects, _refused, server) =
+            spawn_no_copy_s3_with(Some(copying("moved/one.txt", "src/d/one.txt", b"v2v2"))).await;
+        let mut provider = no_copy_provider(
+            &endpoint,
+            &objects,
+            &[
+                ("src/d/one.txt", b"v1v1"),
+                ("src/d/other.txt", b"other"),
+                ("src/d/z.txt", b"z"),
+            ],
+        )
+        .await;
+        let renamed = provider.rename("/src/d", "/moved").await;
+        server.abort();
+        let store = objects.lock().unwrap().clone();
+        assert_eq!(store["src/d/one.txt"], b"v2v2", "{store:?}");
+        assert_eq!(store["moved/one.txt"], b"v1v1");
+        assert_eq!(store["moved/other.txt"], b"other");
+        assert_eq!(store["moved/z.txt"], b"z");
+        let message = renamed.unwrap_err().to_string();
+        assert!(message.contains("src/d/one.txt"), "{message}");
+        assert!(message.contains("the rename is incomplete"), "{message}");
+        assert!(message.contains("changed after it was copied"), "{message}");
+    }
+
+    /// A server that lists ETags in another form than HEAD sends them does
+    /// not stop a folder rename: the keys the listing cannot confirm are
+    /// read again by HEAD, and deleted when unchanged.
+    #[tokio::test]
+    async fn a_listing_with_other_etags_still_completes_a_folder_rename() {
+        let (endpoint, objects, _refused, server) = spawn_no_copy_s3_with(Some(LateWrite {
+            listed_etag: Some("\"listed-form\""),
+            ..copying("", "", b"")
+        }))
+        .await;
+        let mut provider = no_copy_provider(
+            &endpoint,
+            &objects,
+            &[("src/d/one.txt", b"one"), ("src/d/other.txt", b"other")],
+        )
+        .await;
+        provider.rename("/src/d", "/moved").await.unwrap();
+        server.abort();
+        let store = objects.lock().unwrap().clone();
+        assert!(!store.keys().any(|k| k.starts_with("src/d/")), "{store:?}");
+        assert_eq!(store["moved/one.txt"], b"one");
+        assert_eq!(store["moved/other.txt"], b"other");
+    }
+
+    /// Gral T1: the FileLu rename checks the bytes it read against their
+    /// ETag when it is the content MD5: bytes of the same length that do not
+    /// match it are not uploaded, and the source is kept.
+    #[tokio::test]
+    async fn the_filelu_rename_refuses_bytes_that_do_not_match_their_etag() {
+        let (endpoint, objects, _refused, server) = spawn_no_copy_s3_with(Some(LateWrite {
+            upload: "",
+            source: "src.txt",
+            data: b"XXXX",
+            then: None,
+            head: None,
+            opaque: false,
+            stall: false,
+            gone: false,
+            wrong_body: true,
+            no_etag: false,
+            copies: false,
+            listed_etag: None,
+            refuse_conditional_delete: false,
+        }))
+        .await;
+        let mut provider = no_copy_provider(&endpoint, &objects, &[("src.txt", b"v1v1")]).await;
+        provider.force_filelu = true;
+        let renamed = provider.rename("/src.txt", "/dst.txt").await;
+        server.abort();
+        let store = objects.lock().unwrap().clone();
+        assert_eq!(
+            store.get("src.txt").map(Vec::as_slice),
+            Some(b"v1v1".as_slice())
+        );
+        assert!(
+            !store.contains_key("dst.txt"),
+            "nothing was uploaded: {store:?}"
+        );
+        let error = renamed.unwrap_err();
+        for shown in [error.to_string(), format!("{error:?}")] {
+            assert!(shown.contains("nothing was uploaded"), "{shown}");
+            assert!(!shown.contains("8d8c0fbcc727"), "{shown}");
+            assert!(!shown.contains("ad347226dcc1"), "{shown}");
+        }
+    }
+
+    /// Gral T3: a pinned GET answered 200 with no ETag proves nothing about
+    /// the version it sent. The rename refuses it as unverifiable, not as a
+    /// source that changed, and copies and deletes nothing.
+    #[tokio::test]
+    async fn a_download_without_an_etag_is_not_reported_as_a_change() {
+        let no_copy = super::super::s3_vendor_limits::S3VendorLimits {
+            server_copy: false,
+            ..super::super::s3_vendor_limits::S3_SPEC_LIMITS
+        };
+        let (endpoint, objects, _refused, server) = spawn_no_copy_s3_with(Some(LateWrite {
+            upload: "",
+            source: "src.txt",
+            data: b"",
+            then: None,
+            head: None,
+            opaque: false,
+            stall: false,
+            gone: false,
+            wrong_body: false,
+            no_etag: true,
+            copies: false,
+            listed_etag: None,
+            refuse_conditional_delete: false,
+        }))
+        .await;
+        let mut provider = no_copy_provider(&endpoint, &objects, &[("src.txt", b"v1v1")]).await;
+        provider.force_vendor_limits = Some(no_copy);
+        let renamed = provider.rename("/src.txt", "/dst.txt").await;
+        server.abort();
+        let store = objects.lock().unwrap().clone();
+        assert_eq!(
+            store.get("src.txt").map(Vec::as_slice),
+            Some(b"v1v1".as_slice())
+        );
+        assert!(!store.contains_key("dst.txt"), "{store:?}");
+        let message = renamed.unwrap_err().to_string();
+        assert!(message.contains("names no single strong ETag"), "{message}");
+        assert!(
+            message.contains("nothing was copied or deleted"),
+            "{message}"
+        );
+        assert!(!message.contains("changed"), "{message}");
     }
 
     /// A marker copied without CopyObject binds the rename's delete of its
@@ -21511,7 +21941,9 @@ mod tests {
             "{after_moves}"
         );
         assert!(
-            after_moves.contains("delete from /dst only the 1 copies that also exist in /src"),
+            after_moves.contains(
+                "delete from /dst only the 1 copies whose original is still in /src and matches it"
+            ),
             "{after_moves}"
         );
         assert!(!after_moves.contains("cleared"), "{after_moves}");
@@ -21535,9 +21967,22 @@ mod tests {
         assert!(!nothing_done.contains("copies stay"), "{nothing_done}");
         assert!(!nothing_done.contains("removed"), "{nothing_done}");
 
+        // Gral T4: another client may have removed an original after its
+        // copy, so the copy can be the only one left: the advice never says
+        // the originals are all there, nor clears the copies unchecked.
         let copies_only = partial_rename_message(0, 2, 9, "/src", "/dst", "src/x", &"boom");
         assert!(
-            copies_only.contains("originals are all still in /src"),
+            copies_only.contains("deleted nothing from /src"),
+            "{copies_only}"
+        );
+        assert!(
+            copies_only
+                .contains("delete a copy only where its original is still in /src and matches it"),
+            "{copies_only}"
+        );
+        assert!(!copies_only.contains("all still in"), "{copies_only}");
+        assert!(
+            !copies_only.contains("until they are removed"),
             "{copies_only}"
         );
         assert!(!copies_only.contains("moved objects"), "{copies_only}");
