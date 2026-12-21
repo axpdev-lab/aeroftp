@@ -747,6 +747,7 @@ impl StorageProvider for KoofrProvider {
     }
 
     async fn connect(&mut self) -> Result<(), ProviderError> {
+        self.connected = false;
         self.account_id = None;
         self.account_email = None;
         koofr_log("Connecting");
@@ -769,7 +770,6 @@ impl StorageProvider for KoofrProvider {
             ))
         })?;
 
-        self.apply_user(&user);
         koofr_log(&format!(
             "Authenticated as {} {}",
             mask_credential(user.first_name.as_deref().unwrap_or("")),
@@ -880,6 +880,7 @@ impl StorageProvider for KoofrProvider {
             }
         }
 
+        self.apply_user(&user);
         self.connected = true;
         koofr_log("Connected successfully");
         Ok(())
@@ -2411,6 +2412,39 @@ mod tests {
         assert!(provider.account_id.is_none());
         assert!(provider.account_email.is_none());
         assert!(provider.sync_namespace_identity().is_none());
+    }
+
+    #[tokio::test]
+    async fn koofr_failed_mounts_clears_account_fallback() {
+        use axum::response::IntoResponse;
+        let app =
+            axum::Router::new().fallback(axum::routing::get(|uri: axum::http::Uri| async move {
+                match uri.path() {
+                    "/user" => (
+                        axum::http::StatusCode::OK,
+                        r#"{"id":"user-a","email":"shared@example.test"}"#,
+                    )
+                        .into_response(),
+                    "/mounts" => (
+                        axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                        "mounts failed",
+                    )
+                        .into_response(),
+                    _ => (axum::http::StatusCode::NOT_FOUND, "unexpected").into_response(),
+                }
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut provider = identity_test_provider();
+        provider.api_base_override = Some(origin);
+
+        assert!(provider.connect().await.is_err());
+        server.abort();
+        assert!(!provider.is_connected());
+        assert!(provider.account_email().is_none());
+        assert!(provider.sync_namespace_identity().is_none());
+        assert!(provider.endpoint_identity().account.is_empty());
     }
 
     /// Koofr lists only past versions, oldest first; the versions dialog
