@@ -105,11 +105,27 @@ fn normalize_opendrive_api_host(host: &str) -> String {
     trimmed.to_string()
 }
 
+fn deserialize_optional_u64<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(value.and_then(|value| match value {
+        serde_json::Value::Number(number) => number.as_u64(),
+        serde_json::Value::String(string) => string.trim().parse().ok(),
+        _ => None,
+    }))
+}
+
 #[derive(Debug, Deserialize)]
 struct LoginResponse {
     #[serde(rename = "SessionID")]
     session_id: Option<String>,
-    #[serde(rename = "UserID")]
+    #[serde(
+        rename = "UserID",
+        default,
+        deserialize_with = "deserialize_optional_u64"
+    )]
     user_id: Option<u64>,
     #[serde(rename = "UserName")]
     user_name: Option<String>,
@@ -131,7 +147,11 @@ struct SessionInfoResponse {
 
 #[derive(Debug, Deserialize)]
 struct UserInfoResponse {
-    #[serde(rename = "UserID")]
+    #[serde(
+        rename = "UserID",
+        default,
+        deserialize_with = "deserialize_optional_u64"
+    )]
     user_id: Option<u64>,
     #[serde(rename = "UserName")]
     user_name: Option<String>,
@@ -1836,7 +1856,10 @@ impl StorageProvider for OpenDriveProvider {
     }
 
     async fn connect(&mut self) -> Result<(), ProviderError> {
+        self.connected = false;
         self.account_id = None;
+        self.account_name = None;
+        self.session_id.clear();
         let response: LoginResponse = self
             .post_form(
                 "session/login.json",
@@ -1852,18 +1875,31 @@ impl StorageProvider for OpenDriveProvider {
         self.session_id = response
             .session_id
             .ok_or_else(|| ProviderError::AuthenticationFailed("Missing SessionID".into()))?;
-        self.account_name = response.user_name;
-        self.account_id = response.user_id;
-        self.user_plan = response.user_plan;
-        self.connected = true;
+        let account_name = response.user_name;
+        let account_id = response.user_id;
+        let user_plan = response.user_plan;
         self.last_activity = std::time::Instant::now();
 
         if let Some(initial_path) = &self.config.initial_path {
-            let normalized = normalize_path(initial_path)?;
-            let _ = self.folder_id_by_path(&normalized).await?;
-            self.current_path = normalized;
+            let initial: Result<String, ProviderError> = async {
+                let normalized = normalize_path(initial_path)?;
+                let _ = self.folder_id_by_path(&normalized).await?;
+                Ok(normalized)
+            }
+            .await;
+            match initial {
+                Ok(normalized) => self.current_path = normalized,
+                Err(error) => {
+                    self.session_id.clear();
+                    return Err(error);
+                }
+            }
         }
 
+        self.account_name = account_name;
+        self.account_id = account_id;
+        self.user_plan = user_plan;
+        self.connected = true;
         Ok(())
     }
 
@@ -2777,17 +2813,83 @@ mod tests {
             Some(stable.as_str())
         );
 
-        let response: UserInfoResponse = serde_json::from_value(serde_json::json!({
-            "UserID": 202,
-            "UserName": "shared@example.test"
+        for user_id in [serde_json::json!(202), serde_json::json!("202")] {
+            let login: LoginResponse = serde_json::from_value(serde_json::json!({
+                "SessionID": "session",
+                "UserID": user_id.clone()
+            }))
+            .unwrap();
+            assert_eq!(login.user_id, Some(202));
+            let response: UserInfoResponse = serde_json::from_value(serde_json::json!({
+                "UserID": user_id,
+                "UserName": "shared@example.test"
+            }))
+            .unwrap();
+            assert_eq!(response.user_id, Some(202));
+        }
+        for user_id in [
+            serde_json::Value::Null,
+            serde_json::json!(""),
+            serde_json::json!("not-a-number"),
+            serde_json::json!(true),
+        ] {
+            let login: LoginResponse = serde_json::from_value(serde_json::json!({
+                "SessionID": "session",
+                "UserID": user_id.clone()
+            }))
+            .unwrap();
+            assert_eq!(login.user_id, None);
+        }
+        let missing: LoginResponse = serde_json::from_value(serde_json::json!({
+            "SessionID": "session"
         }))
         .unwrap();
-        assert_eq!(response.user_id, Some(202));
+        assert_eq!(missing.user_id, None);
 
         provider.disconnect().await.unwrap();
         assert!(provider.account_id.is_none());
         assert!(provider.account_name.is_none());
         assert!(provider.sync_namespace_identity().is_none());
+    }
+
+    #[tokio::test]
+    async fn opendrive_failed_initial_path_clears_session_and_identity() {
+        use axum::response::IntoResponse;
+        let app =
+            axum::Router::new().fallback(axum::routing::any(|uri: axum::http::Uri| async move {
+                match uri.path() {
+                "/api/v1/session/login.json" => (
+                    axum::http::StatusCode::OK,
+                    r#"{"SessionID":"session","UserID":"202","UserName":"shared@example.test"}"#,
+                )
+                    .into_response(),
+                "/api/v1/folder/idbypath.json" => (
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                    "path lookup failed",
+                )
+                    .into_response(),
+                _ => (axum::http::StatusCode::NOT_FOUND, "unexpected").into_response(),
+            }
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut provider = OpenDriveProvider::new(OpenDriveConfig {
+            host: origin,
+            username: "shared@example.test".into(),
+            password: secrecy::SecretString::from("pass".to_string()),
+            initial_path: Some("/missing".into()),
+            default_privacy: None,
+        });
+
+        assert!(provider.connect().await.is_err());
+        server.abort();
+        assert!(!provider.is_connected());
+        assert!(provider.session_id.is_empty());
+        assert!(provider.account_id.is_none());
+        assert!(provider.account_email().is_none());
+        assert!(provider.sync_namespace_identity().is_none());
+        assert!(provider.endpoint_identity().account.is_empty());
     }
 
     /// Deep-scan 67: a `.` or `..` that a backslash split out is refused,
