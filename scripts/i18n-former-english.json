@@ -6,7 +6,7 @@
         "enHash is the SHA-256 of the flattened current en.json. Change English and run --write in the same commit.",
         "A value listed here fails the gate when a locale still equals it and the current English does not."
     ],
-    "enHash": "ceb69d761b691195bb8e2d26090a216503ab1a36cb19dcb6af34546330c1abf5",
+    "enHash": "2d4883401400332dab3fcba676a23c4d6f4ddd400a2b9ad7cec00fdca60e3aa9",
     "former": {
         "about.aiCredits": [
             "AI: Claude Opus 4.5 + support models"
@@ -292,6 +292,12 @@
         ],
         "connection.twoFactorCode": [
             "2FA Code"
+        ],
+        "connection.unstableBody": [
+            "{provider} is not stable yet and the service may be unavailable. Connections can fail through no fault of your own."
+        ],
+        "connection.unstableTitle": [
+            "Experimental provider"
         ],
         "contextMenu.pcloudTrashTitle": [
             "pCloud Trash"
