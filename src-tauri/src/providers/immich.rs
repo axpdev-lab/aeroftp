@@ -677,6 +677,7 @@ impl StorageProvider for ImmichProvider {
     }
 
     async fn connect(&mut self) -> Result<(), ProviderError> {
+        self.connected = false;
         self.account_id = None;
         self.account_email = None;
         // 1. Ping
@@ -717,11 +718,12 @@ impl StorageProvider for ImmichProvider {
         }
 
         // 3. Current user info (GET /api/users/me)
+        let mut current_user = None;
         let me_url = self.api_url("/users/me");
         if let Ok(resp) = self.client.get(&me_url).send().await {
             if resp.status().is_success() {
                 if let Ok(user) = resp.json::<ImmichUser>().await {
-                    self.apply_user(&user);
+                    current_user = Some(user);
                 }
             }
         }
@@ -735,6 +737,9 @@ impl StorageProvider for ImmichProvider {
                 .insert(album.id.clone(), album.album_name.clone());
         }
 
+        if let Some(user) = current_user {
+            self.apply_user(&user);
+        }
         self.connected = true;
         self.current_path = "/".to_string();
 
@@ -1631,6 +1636,46 @@ mod tests {
         assert!(provider.account_id.is_none());
         assert!(provider.account_email.is_none());
         assert!(provider.sync_namespace_identity().is_none());
+    }
+
+    #[tokio::test]
+    async fn immich_failed_albums_clears_account_fallback() {
+        use axum::response::IntoResponse;
+        let app =
+            axum::Router::new().fallback(axum::routing::get(|uri: axum::http::Uri| async move {
+                match uri.path() {
+                    "/api/server/ping" => {
+                        (axum::http::StatusCode::OK, r#"{"res":"pong"}"#).into_response()
+                    }
+                    "/api/server/version" => (
+                        axum::http::StatusCode::OK,
+                        r#"{"major":3,"minor":2,"patch":2}"#,
+                    )
+                        .into_response(),
+                    "/api/users/me" => (
+                        axum::http::StatusCode::OK,
+                        r#"{"id":"user-a","email":"shared@example.test"}"#,
+                    )
+                        .into_response(),
+                    "/api/albums" => (
+                        axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                        "albums failed",
+                    )
+                        .into_response(),
+                    _ => (axum::http::StatusCode::NOT_FOUND, "unexpected").into_response(),
+                }
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut provider = ImmichProvider::new(ImmichConfig::new(&origin, "key"));
+
+        assert!(provider.connect().await.is_err());
+        server.abort();
+        assert!(!provider.is_connected());
+        assert!(provider.account_email().is_none());
+        assert!(provider.sync_namespace_identity().is_none());
+        assert!(provider.endpoint_identity().account.is_empty());
     }
 
     /// An Immich 3.x server, in the two respects this file gets wrong.
