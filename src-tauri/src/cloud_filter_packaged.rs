@@ -3509,7 +3509,7 @@ mod windows_tests {
     #[test]
     fn desktop_ini_cleanup_and_backup_discard_clear_readonly_without_archive_bit() {
         let dir = tempfile::tempdir().unwrap();
-        let exe_path = std::env::current_exe().unwrap();
+        let exe_path = dir.path().join("AeroFTP.exe");
         let icon = root_icon_resource(exe_path.to_str().unwrap()).unwrap();
         let ini_content = build_desktop_ini(&icon).unwrap();
         let ini_path = dir.path().join("desktop.ini");

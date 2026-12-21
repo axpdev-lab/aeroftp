@@ -24843,7 +24843,13 @@ static BACKGROUND_SYNC_STOP_EPOCH: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
 fn note_background_sync_stop() -> u64 {
-    BACKGROUND_SYNC_STOP_EPOCH.fetch_add(1, Ordering::SeqCst) + 1
+    let stop_epoch = BACKGROUND_SYNC_STOP_EPOCH.fetch_add(1, Ordering::SeqCst) + 1;
+    // Advance the packaged badge stop-epoch barrier immediately when stop,
+    // pause, disable, root move, or quit claims the epoch (BEFORE awaiting
+    // worker drain), so a draining worker from an older epoch can never
+    // publish `Synced` or apply `IN_SYNC` during the drain window.
+    sync_badge::invalidate_packaged_badge_state_for_stop(stop_epoch);
+    stop_epoch
 }
 /// Epoch seconds of last completed sync (shared between manual + background)
 static LAST_SYNC_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -29462,17 +29468,19 @@ mod background_sync_quit_guard_tests {
     /// and retains a monotonic stop-epoch barrier so a draining worker
     /// publishing an old epoch immediately after Stop (before any new worker
     /// publication) is rejected.
-    #[test]
-    fn packaged_badge_gate_enforces_sequence_epoch_and_stop_invalidation() {
+    #[tokio::test]
+    async fn packaged_badge_gate_enforces_sequence_epoch_and_stop_invalidation() {
         use crate::cloud_filter_packaged_policy::PackagedBadgeUpdateDecision;
 
+        let _serial = TEST_SERIALIZE.lock().await;
         let root = format!("c:/test/packaged-gate-{}", uuid::Uuid::new_v4().simple());
         let unseen_root = format!(
             "c:/test/packaged-gate-unseen-{}",
             uuid::Uuid::new_v4().simple()
         );
-        let old_epoch = sync_badge::current_packaged_stop_epoch_barrier() + 10;
-        let stop_epoch = old_epoch + 1;
+        // Advance through `note_background_sync_stop` so the global
+        // BACKGROUND_SYNC_STOP_EPOCH and packaged badge barrier stay in lockstep.
+        let old_epoch = note_background_sync_stop();
 
         // Worker old_epoch publishes seq=1 (Synced) then seq=2 (Pending) before
         // seq=1 executes on the blocking pool.
@@ -29503,8 +29511,10 @@ mod background_sync_quit_guard_tests {
         );
 
         // Stop advances epoch to stop_epoch -> invalidates old_epoch state AND
-        // retains the stop-epoch barrier.
-        sync_badge::invalidate_packaged_badge_state_for_stop(stop_epoch);
+        // retains the stop-epoch barrier immediately.
+        let stop_epoch = note_background_sync_stop();
+        assert!(stop_epoch > old_epoch);
+        assert!(sync_badge::current_packaged_stop_epoch_barrier() >= stop_epoch);
         // N7: IMMEDIATELY after Stop (BEFORE any new worker publication), a
         // draining worker publishing old_epoch MUST be rejected on BOTH a
         // previously seen root and a root that had not published yet!
@@ -29545,6 +29555,114 @@ mod background_sync_quit_guard_tests {
             ),
             PackagedBadgeUpdateDecision::Apply
         );
+    }
+
+    /// N7 live-drain regression: Stop must advance the packaged badge
+    /// stop-epoch barrier BEFORE awaiting the draining worker (up to 5s), so a
+    /// worker that is still draining cannot publish `Synced` or pass the badge
+    /// gate for `IN_SYNC` during the drain window before disconnect runs.
+    #[tokio::test]
+    async fn stop_advances_packaged_badge_barrier_before_worker_drain_completes() {
+        use crate::cloud_filter_packaged_policy::PackagedBadgeUpdateDecision;
+
+        let _serial = TEST_SERIALIZE.lock().await;
+        BACKGROUND_SYNC_RUNNING.store(false, Ordering::SeqCst);
+        *BACKGROUND_SYNC_HANDLE.lock().await = BackgroundSyncSlot::default();
+
+        let root = format!(
+            "c:/test/packaged-drain-gate-{}",
+            uuid::Uuid::new_v4().simple()
+        );
+        let unseen_root = format!(
+            "c:/test/packaged-drain-unseen-{}",
+            uuid::Uuid::new_v4().simple()
+        );
+
+        let worker_epoch = note_background_sync_stop();
+        let cancel_token = reset_background_sync_cancel_token();
+
+        // Confirm pre-stop publication works normally for `worker_epoch`.
+        let seq_before =
+            sync_badge::record_packaged_badge_publication_seq(&root, Some(worker_epoch));
+        assert_eq!(seq_before, 1);
+        assert_eq!(
+            sync_badge::check_packaged_badge_gate(
+                &root,
+                seq_before,
+                Some(worker_epoch),
+                Some(worker_epoch)
+            ),
+            PackagedBadgeUpdateDecision::Apply
+        );
+
+        let (entered_drain_tx, entered_drain_rx) =
+            tokio::sync::oneshot::channel::<(u64, u64, PackagedBadgeUpdateDecision)>();
+        let (release_worker_tx, release_worker_rx) = tokio::sync::oneshot::channel::<()>();
+        let root_c = root.clone();
+        let unseen_c = unseen_root.clone();
+
+        {
+            let mut guard = BACKGROUND_SYNC_HANDLE.lock().await;
+            BACKGROUND_SYNC_RUNNING.store(true, Ordering::SeqCst);
+            guard.handle = Some(tokio::spawn(async move {
+                // Wait until Stop cancels waits and begins draining us.
+                cancel_token.cancelled().await;
+                // Attempt to publish a new `Synced` badge and apply the prior
+                // queued badge WHILE Stop is still waiting for us to drain!
+                let seq_existing =
+                    sync_badge::record_packaged_badge_publication_seq(&root_c, Some(worker_epoch));
+                let seq_unseen = sync_badge::record_packaged_badge_publication_seq(
+                    &unseen_c,
+                    Some(worker_epoch),
+                );
+                let gate_decision = sync_badge::check_packaged_badge_gate(
+                    &root_c,
+                    seq_before,
+                    Some(worker_epoch),
+                    Some(worker_epoch),
+                );
+                let _ = entered_drain_tx.send((seq_existing, seq_unseen, gate_decision));
+                let _ = release_worker_rx.await;
+            }));
+        }
+
+        let stop_task = tokio::spawn(async {
+            stop_background_sync_worker_state_with_epoch(std::time::Duration::from_secs(5)).await
+        });
+
+        let (seq_existing, seq_unseen, gate_decision) = entered_drain_rx
+            .await
+            .expect("worker must observe cancellation during Stop drain");
+
+        // Stop MUST still be waiting for the draining worker right now, yet
+        // the barrier has ALREADY rejected every publication from worker_epoch!
+        assert!(
+            !stop_task.is_finished(),
+            "Stop must still be awaiting the draining worker"
+        );
+        assert!(
+            sync_badge::current_packaged_stop_epoch_barrier() > worker_epoch,
+            "stop-epoch barrier must advance before worker drain completes"
+        );
+        assert_eq!(
+            seq_existing, 0,
+            "draining worker must be rejected from publishing on existing root during drain"
+        );
+        assert_eq!(
+            seq_unseen, 0,
+            "draining worker must be rejected from publishing on unseen root during drain"
+        );
+        assert_eq!(
+            gate_decision,
+            PackagedBadgeUpdateDecision::StaleEpoch,
+            "queued pre-stop badge must be blocked during drain before IN_SYNC is applied"
+        );
+
+        let _ = release_worker_tx.send(());
+        let (state, stop_epoch) = stop_task.await.unwrap();
+        assert_eq!(state, StopWorkerState::Stopped);
+        assert!(stop_epoch > worker_epoch);
+        assert!(sync_badge::current_packaged_stop_epoch_barrier() >= stop_epoch);
     }
 
     /// P1 finding 4 + P2 finding 5 regressions:
