@@ -1432,13 +1432,9 @@ impl CloudService {
 
     pub(crate) fn merged_preserved_backups(&self, config: &CloudConfig) -> Vec<(String, String)> {
         let local_str = config.local_folder.to_string_lossy().into_owned();
-        let mut merged = match crate::sync::list_pending_recovery_backup_notices(
-            &local_str,
-            &config.remote_folder,
-        ) {
-            Ok(persisted) => persisted,
-            Err(_) => Vec::new(),
-        };
+        let mut merged =
+            crate::sync::list_pending_recovery_backup_notices(&local_str, &config.remote_folder)
+                .unwrap_or_default();
         let fallback = self
             .cycle_preserved_backups
             .lock()
@@ -1457,13 +1453,9 @@ impl CloudService {
         config: &CloudConfig,
     ) -> Vec<(String, String)> {
         let local_str = config.local_folder.to_string_lossy().into_owned();
-        let mut merged = match crate::sync::list_pending_recovery_backup_notices(
-            &local_str,
-            &config.remote_folder,
-        ) {
-            Ok(persisted) => persisted,
-            Err(_) => Vec::new(),
-        };
+        let mut merged =
+            crate::sync::list_pending_recovery_backup_notices(&local_str, &config.remote_folder)
+                .unwrap_or_default();
         for item in self.take_preserved_backups() {
             if !merged.contains(&item) {
                 merged.push(item);
