@@ -4948,6 +4948,23 @@ impl StorageProvider for ZohoWorkdriveProvider {
             )));
         }
 
+        // The copy endpoint takes only the destination folder: the copy keeps
+        // the source's name. A different destination name (a paste into the
+        // same folder asks for "name (copy).ext") is set on the copy by its
+        // id, never by path: in the same folder the path would name the
+        // original.
+        let to_name = to_path.rsplit('/').next().unwrap_or(to_path);
+        if !to_name.is_empty() && to_name != file_name {
+            let body = resp.text().await.unwrap_or_default();
+            let copy_id = copied_item_id(&body).ok_or_else(|| {
+                ProviderError::Other(format!(
+                    "Copied {file_name} into the destination folder, but the server did not say which item is the copy, so it keeps the name {file_name} instead of {to_name}"
+                ))
+            })?;
+            self.rename_file_in_place(&copy_id, to_name, to).await?;
+            self.forget_folder(to);
+        }
+
         info!("Copied {} to {}", from, to);
         Ok(())
     }
@@ -5477,6 +5494,22 @@ impl StorageProvider for ZohoWorkdriveProvider {
             ..Default::default()
         }
     }
+}
+
+/// The id of the item a WorkDrive copy created, from the copy's answer:
+/// `data` is one resource object or a list of them, and the id is the
+/// object's `id` (some answers carry it as `attributes.resource_id`).
+fn copied_item_id(body: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(body).ok()?;
+    let item = match &value["data"] {
+        serde_json::Value::Array(items) => items.first()?.clone(),
+        other => other.clone(),
+    };
+    item["id"]
+        .as_str()
+        .or_else(|| item["attributes"]["resource_id"].as_str())
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
 }
 
 #[cfg(test)]
@@ -8014,6 +8047,102 @@ mod tests {
     /// the rename then failed before any answer (the connection dropped), the
     /// error returned past the cache cleanup, which ran only on an HTTP error
     /// status: `/a` still resolved to the folder now in `/d`.
+    /// A WorkDrive double for a copy of `/a.txt` (id F) in the root: the copy
+    /// answers `copy_answer`, and every PATCH (a rename) is recorded as
+    /// "<id>:<name>".
+    async fn copy_double(
+        copy_answer: &'static str,
+    ) -> (
+        ZohoWorkdriveProvider,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    ) {
+        let listing = r#"{"data":[{"id":"F","attributes":{"name":"a.txt","type":"file"}}]}"#;
+        let renames: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+        let seen = std::sync::Arc::clone(&renames);
+        let app = axum::Router::new()
+            .route(
+                "/workdrive/api/v1/files/ROOT/files",
+                axum::routing::get(move || async move { listing }),
+            )
+            .route(
+                "/workdrive/api/v1/privatespace/ROOT/files",
+                axum::routing::get(move || async move { listing }),
+            )
+            .route(
+                "/workdrive/api/v1/files/F/copy",
+                axum::routing::post(move || async move { copy_answer }),
+            )
+            .route(
+                "/workdrive/api/v1/files/{id}",
+                axum::routing::patch(
+                    move |axum::extract::Path(id): axum::extract::Path<String>, body: String| {
+                        let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+                        let name = value["data"]["attributes"]["name"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_string();
+                        seen.lock().unwrap().push(format!("{id}:{name}"));
+                        async { "{}" }
+                    },
+                ),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.ok() });
+        let mut p = ZohoWorkdriveProvider::new(config("com"));
+        p.endpoint_override = Some(format!("http://{addr}"));
+        p.test_access_token = Some("test-token".into());
+        p.connected = true;
+        p.privatespace_id = Some("ROOT".into());
+        p.folder_cache.insert("/".to_string(), "ROOT".to_string());
+        p.current_folder_id = "ROOT".to_string();
+        (p, renames)
+    }
+
+    /// #1633 follow-up: the copy endpoint takes no name, so a copy under a
+    /// new name (a paste into the same folder) renames the copy, by the id
+    /// the server returned, and never the original.
+    #[tokio::test]
+    async fn a_copy_under_a_new_name_renames_the_copy_not_the_original() {
+        for answer in [
+            r#"{"data":[{"id":"C","attributes":{"name":"a.txt"},"type":"files"}]}"#,
+            r#"{"data":{"id":"C","attributes":{"name":"a.txt"},"type":"files"}}"#,
+            r#"{"data":[{"attributes":{"resource_id":"C","name":"a.txt"},"type":"files"}]}"#,
+        ] {
+            let (mut p, renames) = copy_double(answer).await;
+            p.server_side_copy("/a.txt", "/a (copy).txt").await.unwrap();
+            assert_eq!(
+                *renames.lock().unwrap(),
+                vec!["C:a (copy).txt".to_string()],
+                "{answer}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_copy_that_keeps_its_name_sends_no_rename() {
+        // The leaf is what decides: the same name needs no rename, wherever
+        // the copy lands (the double has one folder).
+        let (mut p, renames) = copy_double(r#"{"data":[{"id":"C"}]}"#).await;
+        p.server_side_copy("/a.txt", "/a.txt").await.unwrap();
+        assert!(renames.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_copy_whose_answer_names_no_item_says_so_and_renames_nothing() {
+        let (mut p, renames) = copy_double(r#"{"data":[]}"#).await;
+        let error = p
+            .server_side_copy("/a.txt", "/a (copy).txt")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("keeps the name a.txt instead of a (copy).txt"),
+            "{error}"
+        );
+        assert!(renames.lock().unwrap().is_empty());
+    }
+
     #[tokio::test]
     async fn a_move_whose_rename_fails_in_transport_still_forgets_the_cache() {
         use std::sync::atomic::{AtomicBool, Ordering};
