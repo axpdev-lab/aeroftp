@@ -2071,6 +2071,7 @@ impl StorageProvider for BoxProvider {
     }
 
     async fn connect(&mut self) -> Result<(), ProviderError> {
+        self.connected = false;
         self.account_id = None;
         self.account_email = None;
         // Verify token works
