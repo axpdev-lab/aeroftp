@@ -9,6 +9,7 @@ import { useDraggableModal } from '../hooks/useDraggableModal';
 import { useGuardedClose } from '../hooks/useGuardedClose';
 import { GuardedCloseConfirm } from './GuardedCloseConfirm';
 import { TrashTable, type TrashRow } from './Trash/TrashTable';
+import { TrashConfirmDialog } from './Trash/TrashConfirmDialog';
 import { fileLuDeletedAtLabel } from './Trash/fileLuDeletedLabel';
 import { useHumanizedLog } from '../hooks/useHumanizedLog';
 
@@ -80,16 +81,26 @@ export function FileLuTrashManager({ onClose, onRefreshFiles }: FileLuTrashManag
     }
   };
 
-  const deleteSelected = async () => {
+  // Codes waiting for the user's confirmation: the selection, or one row.
+  // A permanent delete cannot be undone, so nothing is sent before a yes.
+  const [pendingDelete, setPendingDelete] = useState<string[] | null>(null);
+
+  const deleteSelected = () => {
     if (selected.size === 0) return;
-    const selectedCount = selected.size;
-    const logId = humanLog.logRaw('activity.trash_delete_start', 'INFO', { provider: 'FileLu', count: selectedCount });
+    setPendingDelete(Array.from(selected));
+  };
+
+  const confirmDelete = async () => {
+    const codes = pendingDelete ?? [];
+    setPendingDelete(null);
+    if (codes.length === 0) return;
+    const logId = humanLog.logRaw('activity.trash_delete_start', 'INFO', { provider: 'FileLu', count: codes.length });
     setActionLoading('delete');
     try {
-      for (const code of selected) {
+      for (const code of codes) {
         await invoke('filelu_permanent_delete', { fileCode: code });
       }
-      humanLog.updateEntry(logId, { status: 'success', message: t('activity.trash_delete_success', { provider: 'FileLu', count: selectedCount }) });
+      humanLog.updateEntry(logId, { status: 'success', message: t('activity.trash_delete_success', { provider: 'FileLu', count: codes.length }) });
       await loadTrash();
     } catch (err) {
       humanLog.updateEntry(logId, { status: 'error', message: t('activity.trash_delete_error', { provider: 'FileLu' }) });
@@ -98,6 +109,17 @@ export function FileLuTrashManager({ onClose, onRefreshFiles }: FileLuTrashManag
       setActionLoading(null);
     }
   };
+
+  // The manager itself closes only from its X; ESC dismisses an open
+  // confirmation and nothing else.
+  useEffect(() => {
+    if (!pendingDelete) return;
+    const handleKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setPendingDelete(null);
+    };
+    window.addEventListener('keydown', handleKey);
+    return () => window.removeEventListener('keydown', handleKey);
+  }, [pendingDelete]);
 
   const allCodes = items.map(i => i.file_code).filter(Boolean) as string[];
   const allSelected = allCodes.length > 0 && selected.size === allCodes.length;
@@ -123,8 +145,9 @@ export function FileLuTrashManager({ onClose, onRefreshFiles }: FileLuTrashManag
     [items, t],
   );
 
-  // Per-row restore/delete, in the same shape as restoreSelected/deleteSelected
-  // above: an activity-log entry that settles, and a failure the user can see.
+  // Per-row restore, in the same shape as restoreSelected above: an
+  // activity-log entry that settles, and a failure the user can see. The
+  // per-row delete asks first, like deleteSelected.
   // The inline handlers these replace had no rejection handler at all, so a
   // failed restore became an unhandled rejection and a silently stale list.
   const restoreOne = useCallback(async (code: string) => {
@@ -143,20 +166,7 @@ export function FileLuTrashManager({ onClose, onRefreshFiles }: FileLuTrashManag
     }
   }, [humanLog, loadTrash, onRefreshFiles, t]);
 
-  const deleteOne = useCallback(async (code: string) => {
-    const logId = humanLog.logRaw('activity.trash_delete_start', 'INFO', { provider: 'FileLu', count: 1 });
-    setActionLoading('delete');
-    try {
-      await invoke('filelu_permanent_delete', { fileCode: code });
-      humanLog.updateEntry(logId, { status: 'success', message: t('activity.trash_delete_success', { provider: 'FileLu', count: 1 }) });
-      await loadTrash();
-    } catch (err) {
-      humanLog.updateEntry(logId, { status: 'error', message: t('activity.trash_delete_error', { provider: 'FileLu' }) });
-      setError(String(err));
-    } finally {
-      setActionLoading(null);
-    }
-  }, [humanLog, loadTrash, t]);
+  const deleteOne = useCallback((code: string) => setPendingDelete([code]), []);
 
   const fileLuColumns = useMemo(
     () => [
@@ -182,7 +192,7 @@ export function FileLuTrashManager({ onClose, onRefreshFiles }: FileLuTrashManag
             </button>
             {PERMANENT_DELETE_ENABLED && (
               <button
-                onClick={e => { e.stopPropagation(); void deleteOne(row.id); }}
+                onClick={e => { e.stopPropagation(); deleteOne(row.id); }}
                 disabled={actionLoading !== null}
                 className="p-1 rounded text-red-500 hover:bg-red-500/10 transition-colors disabled:opacity-40"
                 title={t('filelu.permanentDeleteOne')}
@@ -296,6 +306,14 @@ export function FileLuTrashManager({ onClose, onRefreshFiles }: FileLuTrashManag
           {t('filelu.trashAutoExpiry') || 'Trashed files are automatically deleted by FileLu after 7 days'}
         </div>
       </div>
+      {pendingDelete && (
+        <TrashConfirmDialog
+          message={t('contextMenu.permanentDeleteConfirm', { count: pendingDelete.length })}
+          confirmLabel={t('filelu.permanentDelete')}
+          onCancel={() => setPendingDelete(null)}
+          onConfirm={confirmDelete}
+        />
+      )}
       {guarded.confirmOpen && guarded.confirmKind && (
         <GuardedCloseConfirm kind={guarded.confirmKind} canAbort={guarded.canAbort} onKeep={guarded.cancelConfirm} onConfirm={guarded.confirmAndClose} />
       )}
