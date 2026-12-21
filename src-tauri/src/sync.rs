@@ -4942,6 +4942,101 @@ fn ack_recovery_backup_notices_in(
     Ok(acked)
 }
 
+/// Read-only status of one `(pair, original_path, backup_path)` recovery notice
+/// row in SQLite, explicitly distinguishing acknowledged, pending, and absent
+/// states from database read errors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecoveryBackupNoticeStatus {
+    Acked,
+    Pending,
+    Absent,
+}
+
+/// Inspect one recovery notice row using a strictly read-only SQLite connection
+/// (`SQLITE_OPEN_READ_ONLY`) without running schema DDL or WAL mode changes, so
+/// ACK filtering still works when write initialization fails.
+fn lookup_recovery_backup_notice_status_readonly_in(
+    db_path: &Path,
+    pair: &str,
+    original_path: &str,
+    backup_path: &str,
+) -> Result<RecoveryBackupNoticeStatus, String> {
+    if backup_path.is_empty() {
+        return Ok(RecoveryBackupNoticeStatus::Absent);
+    }
+    match std::fs::metadata(db_path) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(RecoveryBackupNoticeStatus::Absent);
+        }
+        Err(e) => return Err(e.to_string()),
+    }
+    let conn = rusqlite::Connection::open_with_flags(
+        db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|e| e.to_string())?;
+    conn.busy_timeout(std::time::Duration::from_secs(2))
+        .map_err(|e| e.to_string())?;
+    use rusqlite::OptionalExtension;
+    match conn
+        .query_row(
+            "SELECT acked FROM recovery_backup_notices
+             WHERE pair=?1 AND original_path=?2 AND backup_path=?3",
+            rusqlite::params![pair, original_path, backup_path],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()
+    {
+        Ok(Some(acked)) => Ok(if acked != 0 {
+            RecoveryBackupNoticeStatus::Acked
+        } else {
+            RecoveryBackupNoticeStatus::Pending
+        }),
+        Ok(None) => Ok(RecoveryBackupNoticeStatus::Absent),
+        Err(e) => {
+            let msg = e.to_string();
+            if msg.contains("no such table") {
+                Ok(RecoveryBackupNoticeStatus::Absent)
+            } else if msg.contains("no such column") {
+                let exists: Option<i64> = conn
+                    .query_row(
+                        "SELECT 1 FROM recovery_backup_notices
+                         WHERE pair=?1 AND original_path=?2 AND backup_path=?3",
+                        rusqlite::params![pair, original_path, backup_path],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|err| err.to_string())?;
+                Ok(if exists.is_some() {
+                    RecoveryBackupNoticeStatus::Pending
+                } else {
+                    RecoveryBackupNoticeStatus::Absent
+                })
+            } else {
+                Err(msg)
+            }
+        }
+    }
+}
+
+/// Strictly read-only lookup of one recovery backup notice's ACK state in the
+/// active intent database. Never opens the database for writing, creates
+/// directories, or runs DDL.
+pub fn lookup_recovery_backup_notice_status_readonly(
+    local: &str,
+    remote: &str,
+    original_path: &str,
+    backup_path: &str,
+) -> Result<RecoveryBackupNoticeStatus, String> {
+    let db_path = crate::portable::aeroftp_data_root()
+        .ok_or_else(|| "Cannot determine AeroFTP data root".to_string())?
+        .join("sync-index")
+        .join("transfer-intents.sqlite3");
+    let pair = index_filename(local, remote);
+    lookup_recovery_backup_notice_status_readonly_in(&db_path, &pair, original_path, backup_path)
+}
+
 /// Delete recovery backup notices strictly after explicit UI acknowledgement.
 pub fn ack_recovery_backup_notices(notices: &[(String, String)]) -> Result<usize, String> {
     if notices.is_empty() {
@@ -18982,6 +19077,115 @@ mod sync_intent_tests {
                 .unwrap()
                 .is_empty(),
             "post-ACK notices must stay deduplicated across restarts and re-registration"
+        );
+    }
+
+    #[test]
+    fn round5_readonly_recovery_backup_notice_status_distinguishes_acked_pending_absent_and_errors()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("intents-ro.sqlite3");
+        let pair = "pair-ro";
+        let bak_acked = "/tmp/.aeroftp_bak_ro_acked.aerotmp";
+        let bak_pending = "/tmp/.aeroftp_bak_ro_pending.aerotmp";
+        let bak_absent = "/tmp/.aeroftp_bak_ro_absent.aerotmp";
+
+        // 1. Missing database file -> Absent (not an error, never creates file).
+        assert_eq!(
+            lookup_recovery_backup_notice_status_readonly_in(
+                &db_path,
+                pair,
+                "report.txt",
+                bak_absent
+            )
+            .unwrap(),
+            RecoveryBackupNoticeStatus::Absent
+        );
+        assert!(
+            !db_path.exists(),
+            "read-only lookup must never create the SQLite database file"
+        );
+
+        // 2. Populate Acked + Pending rows, close connection, then make DB read-only.
+        {
+            let mut conn = intent_connection_in(&db_path).unwrap();
+            record_recovery_backup_notices_in(
+                &mut conn,
+                pair,
+                &[
+                    ("report.txt".to_string(), bak_acked.to_string()),
+                    ("notes.txt".to_string(), bak_pending.to_string()),
+                ],
+            )
+            .unwrap();
+            assert_eq!(
+                ack_recovery_backup_notices_in(
+                    &mut conn,
+                    &[("report.txt".to_string(), bak_acked.to_string())]
+                )
+                .unwrap(),
+                1
+            );
+            // Checkpoint WAL so the main DB file alone holds committed state in read-only mode.
+            let _ =
+                conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode=DELETE;");
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o444)).unwrap();
+        }
+
+        assert_eq!(
+            lookup_recovery_backup_notice_status_readonly_in(
+                &db_path,
+                pair,
+                "report.txt",
+                bak_acked
+            )
+            .unwrap(),
+            RecoveryBackupNoticeStatus::Acked
+        );
+        assert_eq!(
+            lookup_recovery_backup_notice_status_readonly_in(
+                &db_path,
+                pair,
+                "notes.txt",
+                bak_pending
+            )
+            .unwrap(),
+            RecoveryBackupNoticeStatus::Pending
+        );
+        assert_eq!(
+            lookup_recovery_backup_notice_status_readonly_in(
+                &db_path,
+                pair,
+                "other.txt",
+                bak_absent
+            )
+            .unwrap(),
+            RecoveryBackupNoticeStatus::Absent
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o644));
+        }
+
+        // 3. Corrupt / non-SQLite database file -> Err (caller retains fallback).
+        let corrupt_path = dir.path().join("corrupt.sqlite3");
+        std::fs::write(&corrupt_path, b"not a valid sqlite database header").unwrap();
+        assert!(
+            lookup_recovery_backup_notice_status_readonly_in(
+                &corrupt_path,
+                pair,
+                "report.txt",
+                bak_acked
+            )
+            .is_err(),
+            "corrupt/unreadable DB must return Err rather than falsely claiming Acked or Absent"
         );
     }
 }

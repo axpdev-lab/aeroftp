@@ -877,6 +877,63 @@ pub async fn update_directory_state(dir: &Path, state: SyncBadgeState) {
     update_directory_state_with_scope(dir, state, None).await;
 }
 
+/// Record a packaged badge publication in `BADGE_TRACKER.packaged_publications`
+/// so both immediate commits and post-registration replay read the exact same
+/// `(canonical_root, epoch, seq, state, scope)` tuple. Returns `None` when the
+/// publication is `Unchanged` or rejected by the stop-epoch barrier.
+#[cfg(any(windows, test))]
+pub(crate) fn store_packaged_publication(
+    dir_buf: &Path,
+    state: SyncBadgeState,
+    worker_epoch: Option<u64>,
+    cycle_scope: Option<crate::cloud_filter_packaged_policy::PackagedSyncScopeSnapshot>,
+) -> Option<PackagedBadgePublication> {
+    if cycle_scope.as_ref().is_some_and(|scope| {
+        scope.root_outcome == crate::cloud_filter_packaged_policy::RootBadgeOutcome::Unchanged
+    }) {
+        return None;
+    }
+    let canonical_root = crate::cloud_filter_packaged_policy::canonical_packaged_root_key(dir_buf);
+    let seq = record_packaged_badge_publication_seq(&canonical_root, worker_epoch);
+    if seq == 0 {
+        return None;
+    }
+    let publication = PackagedBadgePublication {
+        canonical_root: canonical_root.clone(),
+        epoch: worker_epoch,
+        seq,
+        state,
+        scope: cycle_scope,
+    };
+    {
+        let mut tracker = BADGE_TRACKER.write().unwrap_or_else(|p| p.into_inner());
+
+        let paths_to_update: Vec<PathBuf> = tracker
+            .states
+            .keys()
+            .filter(|p| p.starts_with(dir_buf))
+            .cloned()
+            .collect();
+
+        for path in paths_to_update {
+            tracker.set_state(path, state);
+        }
+        // Track the root directory itself so its badge state is known.
+        tracker.set_state(dir_buf.to_path_buf(), state);
+        tracker
+            .packaged_publications
+            .insert(canonical_root, publication.clone());
+    }
+    Some(publication)
+}
+
+#[cfg(test)]
+pub(crate) fn latest_packaged_publication_for_test(dir: &Path) -> Option<PackagedBadgePublication> {
+    let canonical = crate::cloud_filter_packaged_policy::canonical_packaged_root_key(dir);
+    let tracker = BADGE_TRACKER.read().unwrap_or_else(|p| p.into_inner());
+    tracker.packaged_publications.get(&canonical).cloned()
+}
+
 /// Update state for all files in a directory (recursive), forwarding an
 /// optional pre-cycle exclusion snapshot and worker epoch on packaged (MSIX)
 /// Windows builds.
@@ -890,43 +947,11 @@ pub async fn update_directory_state_with_scope_for_epoch(
 
     #[cfg(windows)]
     if crate::windows_packaging::is_packaged() {
-        if cycle_scope.as_ref().is_some_and(|scope| {
-            scope.root_outcome == crate::cloud_filter_packaged_policy::RootBadgeOutcome::Unchanged
-        }) {
+        let Some(publication) =
+            store_packaged_publication(&dir_buf, state, worker_epoch, cycle_scope)
+        else {
             return PackagedBadgeCommitOutcome::SkippedStale;
-        }
-        let canonical_root =
-            crate::cloud_filter_packaged_policy::canonical_packaged_root_key(&dir_buf);
-        let seq = record_packaged_badge_publication_seq(&canonical_root, worker_epoch);
-        if seq == 0 {
-            return PackagedBadgeCommitOutcome::SkippedStale;
-        }
-        let publication = PackagedBadgePublication {
-            canonical_root: canonical_root.clone(),
-            epoch: worker_epoch,
-            seq,
-            state,
-            scope: cycle_scope,
         };
-        {
-            let mut tracker = BADGE_TRACKER.write().unwrap_or_else(|p| p.into_inner());
-
-            let paths_to_update: Vec<PathBuf> = tracker
-                .states
-                .keys()
-                .filter(|p| p.starts_with(&dir_buf))
-                .cloned()
-                .collect();
-
-            for path in paths_to_update {
-                tracker.set_state(path, state);
-            }
-            // Track the root directory itself so its badge state is known.
-            tracker.set_state(dir_buf.clone(), state);
-            tracker
-                .packaged_publications
-                .insert(canonical_root, publication.clone());
-        }
 
         let dir_clone = dir_buf.clone();
         return match tokio::task::spawn_blocking(move || {

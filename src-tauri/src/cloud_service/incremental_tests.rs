@@ -33,6 +33,9 @@ struct RemoteState {
     /// Written, once, by a download that is about to be refused: an edit that
     /// lands while it runs.
     edit_during_download: Option<PathBuf>,
+    /// Optional hook run inside `MemRemote::download` before refusal/write so
+    /// tests can simulate rollback failures or root swaps mid-KeepBoth.
+    on_download: Option<Box<dyn FnOnce() + Send>>,
     unpublished: BTreeSet<String>,
     readiness_calls: Vec<String>,
     readiness_fails: bool,
@@ -169,6 +172,9 @@ impl StorageProvider for MemRemote {
     ) -> Result<(), ProviderError> {
         let mut state = self.state();
         state.downloads.push(remote_path.to_string());
+        if let Some(hook) = state.on_download.take() {
+            hook();
+        }
         if state.refuse_download {
             if let Some(path) = state.edit_during_download.take() {
                 std::fs::write(path, b"edited meanwhile").map_err(ProviderError::IoError)?;
@@ -6587,6 +6593,301 @@ fn round4_bulk_recovery_full_incremental_unsettled_sync_now_and_delete_local_mut
             assert!(
                 svc_absent_fail.take_wrote_local_files(),
                 "successful promotion on initially absent destination followed by verify failure MUST mark wrote_local_files=true"
+            );
+            crate::sync::remove_sync_index(&local_str, &cfg.remote_folder);
+        }
+    });
+}
+
+/// Round 5 regressions for R5-1 (read-only ACK filtering and retry on fallback
+/// recovery backup notices) and R5-2 (`KeepBoth` pre-promotion local mutation
+/// tracking across initial rename failure, successful rollback, occupied
+/// destination, rollback rename failure, and root swap after set-aside).
+#[test]
+fn round5_fallback_ack_filtering_and_keepboth_pre_promotion_mutations() {
+    let _env = crate::test_env::lock();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let data_dir = tempfile::tempdir().unwrap();
+        let prev_xdg = std::env::var_os("XDG_CONFIG_HOME");
+        std::env::set_var("XDG_CONFIG_HOME", data_dir.path());
+        struct EnvGuard(Option<std::ffi::OsString>);
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                match &self.0 {
+                    Some(v) => std::env::set_var("XDG_CONFIG_HOME", v),
+                    None => std::env::remove_var("XDG_CONFIG_HOME"),
+                }
+            }
+        }
+        let _restore = EnvGuard(prev_xdg);
+
+        // --- R5-1a: Pre-existing ACK + SQLite write failure -> 0 re-emissions ---
+        // --- R5-1b: New backup + SQLite write failure -> retained in fallback,
+        //            then retried into SQLite when writes recover ---
+        {
+            let root = tempfile::tempdir().unwrap();
+            let cfg = pair(root.path());
+            let local_str = cfg.local_folder.to_string_lossy().into_owned();
+            let bak_acked = root.path().join(".aeroftp_bak_r5_acked.aerotmp");
+            let bak_new = root.path().join(".aeroftp_bak_r5_new.aerotmp");
+            std::fs::write(&bak_acked, b"acked-copy").unwrap();
+            std::fs::write(&bak_new, b"new-copy").unwrap();
+            let bak_acked_s = bak_acked.to_string_lossy().into_owned();
+            let bak_new_s = bak_new.to_string_lossy().into_owned();
+
+            // Pre-record and ACK `bak_acked` in SQLite.
+            crate::sync::record_recovery_backup_notices(
+                &local_str,
+                &cfg.remote_folder,
+                &[("acked.txt".to_string(), bak_acked_s.clone())],
+            )
+            .unwrap();
+            assert_eq!(
+                crate::sync::ack_recovery_backup_notices(&[(
+                    "acked.txt".to_string(),
+                    bak_acked_s.clone()
+                )])
+                .unwrap(),
+                1
+            );
+
+            // Simulate SQLite persistence failure during cycle emission.
+            let mut svc = CloudService::new();
+            svc.simulate_notice_persist_failure = true;
+            {
+                let mut observed = svc.cycle_observed_recovery_backups.lock().unwrap();
+                observed.insert("acked.txt".to_string(), vec![bak_acked_s.clone()]);
+                observed.insert("fresh.txt".to_string(), vec![bak_new_s.clone()]);
+            }
+            svc.emit_observed_recovery_backups(&cfg, "acked.txt");
+            svc.emit_observed_recovery_backups(&cfg, "fresh.txt");
+
+            // While writes still fail: `acked.txt` MUST be suppressed, `fresh.txt` MUST remain visible.
+            assert_eq!(
+                svc.merged_preserved_backups(&cfg),
+                vec![("fresh.txt".to_string(), bak_new_s.clone())],
+                "pre-ACKed notice must be suppressed on fallback while new notice stays visible"
+            );
+
+            // Once DB writes recover: retrying persists `fresh.txt` into SQLite and never resurrects `acked.txt`.
+            svc.simulate_notice_persist_failure = false;
+            assert_eq!(
+                svc.take_merged_preserved_backups(&cfg),
+                vec![("fresh.txt".to_string(), bak_new_s.clone())]
+            );
+            assert_eq!(
+                crate::sync::list_pending_recovery_backup_notices(&local_str, &cfg.remote_folder)
+                    .unwrap(),
+                vec![("fresh.txt".to_string(), bak_new_s.clone())],
+                "recovered DB write must persist the previously failed fallback notice"
+            );
+            let _ = crate::sync::ack_recovery_backup_notices(&[(
+                "fresh.txt".to_string(),
+                bak_new_s,
+            )]);
+        }
+
+        // --- R5-1c: Complete DB unavailability (corrupt DB) -> fallback retained ---
+        {
+            let broken_xdg = tempfile::tempdir().unwrap();
+            let prev = std::env::var_os("XDG_CONFIG_HOME");
+            std::env::set_var("XDG_CONFIG_HOME", broken_xdg.path());
+            let _inner_restore = EnvGuard(prev);
+
+            let db_dir = crate::portable::aeroftp_data_root()
+                .unwrap()
+                .join("sync-index");
+            std::fs::create_dir_all(&db_dir).unwrap();
+            std::fs::write(db_dir.join("transfer-intents.sqlite3"), b"corrupt-db-bytes").unwrap();
+
+            let root = tempfile::tempdir().unwrap();
+            let cfg = pair(root.path());
+            let bak_unavail = root.path().join(".aeroftp_bak_r5_unavail.aerotmp");
+            std::fs::write(&bak_unavail, b"unavail-copy").unwrap();
+            let bak_unavail_s = bak_unavail.to_string_lossy().into_owned();
+
+            let svc = CloudService::new();
+            svc.cycle_observed_recovery_backups
+                .lock()
+                .unwrap()
+                .insert("unavail.txt".to_string(), vec![bak_unavail_s.clone()]);
+            svc.emit_observed_recovery_backups(&cfg, "unavail.txt");
+            assert_eq!(
+                svc.take_merged_preserved_backups(&cfg),
+                vec![("unavail.txt".to_string(), bak_unavail_s)],
+                "when both DB write and read-only lookup fail, fallback notice must be retained"
+            );
+        }
+
+        // --- R5-2: KeepBoth pre-promotion local mutation matrix ---
+        let build_keepboth_conflict = |root: &std::path::Path, rel: &str| {
+            let cfg = CloudConfig {
+                conflict_strategy: ConflictStrategy::KeepBoth,
+                ..pair(root)
+            };
+            let local_p = root.join(rel);
+            if let Some(parent) = local_p.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            let mut remote = MemRemote::new();
+            let mut index = empty_index(&cfg);
+            synced(&mut index, &remote, root, rel, b"v1");
+            std::fs::write(&local_p, b"local edit").unwrap();
+            set_mtime(&local_p, SYNCED_AT + 400);
+            remote.put(&format!("/remote/{rel}"), b"remote edit!", SYNCED_AT + 500);
+            let plan = work(prep(&cfg, &index, &[rel]));
+            (cfg, remote, plan)
+        };
+
+        // R5-2a: Initial set-aside rename fails -> wrote_local_files == false.
+        {
+            let root = tempfile::tempdir().unwrap();
+            let (cfg, mut remote, plan) = build_keepboth_conflict(root.path(), "plan.txt");
+            let mut svc = CloudService::new();
+            svc.fail_keepboth_rename = true;
+            svc.init(cfg.clone()).await;
+            let run = svc
+                .perform_incremental_sync_with_provider(&mut remote, plan, None)
+                .await
+                .unwrap();
+            assert!(!done(run).0.errors.is_empty());
+            assert!(
+                !svc.take_wrote_local_files(),
+                "failed initial KeepBoth rename leaves disk unchanged (wrote_local_files=false)"
+            );
+        }
+
+        // R5-2b: Download fails + rollback succeeds -> wrote_local_files == false.
+        {
+            let root = tempfile::tempdir().unwrap();
+            let (cfg, mut remote, plan) = build_keepboth_conflict(root.path(), "plan.txt");
+            remote.state().refuse_download = true;
+            let svc = CloudService::new();
+            svc.init(cfg.clone()).await;
+            let run = svc
+                .perform_incremental_sync_with_provider(&mut remote, plan, None)
+                .await
+                .unwrap();
+            assert!(!done(run).0.errors.is_empty());
+            assert_eq!(std::fs::read(root.path().join("plan.txt")).unwrap(), b"local edit");
+            assert!(
+                !svc.take_wrote_local_files(),
+                "KeepBoth rollback restoring original file must keep wrote_local_files=false"
+            );
+        }
+
+        // R5-2c: Download fails + destination occupied -> wrote_local_files == true, fence stays active.
+        {
+            let root = tempfile::tempdir().unwrap();
+            let (cfg, mut remote, plan) = build_keepboth_conflict(root.path(), "plan.txt");
+            let local_str = cfg.local_folder.to_string_lossy().into_owned();
+            {
+                let mut st = remote.state();
+                st.refuse_download = true;
+                st.edit_during_download = Some(root.path().join("plan.txt"));
+            }
+            let svc = CloudService::new();
+            svc.init(cfg.clone()).await;
+            let run = svc
+                .perform_incremental_sync_with_provider(&mut remote, plan, None)
+                .await
+                .unwrap();
+            assert!(!done(run).0.errors.is_empty());
+            assert!(
+                svc.take_wrote_local_files(),
+                "occupied destination leaving KeepBoth conflict copy on disk must set wrote_local_files=true"
+            );
+            let idx = crate::sync::load_sync_index(&local_str, &cfg.remote_folder)
+                .unwrap()
+                .unwrap();
+            assert!(
+                idx.pending_recovery_keys.contains("plan.txt"),
+                "unrecovered KeepBoth must keep recovery fence active"
+            );
+            crate::sync::remove_sync_index(&local_str, &cfg.remote_folder);
+        }
+
+        // R5-2d: Download fails + rollback rename fails -> wrote_local_files == true, fence stays active.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let root = tempfile::tempdir().unwrap();
+            let sub = root.path().join("sub");
+            std::fs::create_dir_all(&sub).unwrap();
+            let (cfg, mut remote, plan) = build_keepboth_conflict(root.path(), "sub/plan.txt");
+            let local_str = cfg.local_folder.to_string_lossy().into_owned();
+            let sub_lock = sub.clone();
+            {
+                let mut st = remote.state();
+                st.refuse_download = true;
+                st.on_download = Some(Box::new(move || {
+                    // Make parent directory read-only after set-aside so rollback rename fails.
+                    let _ = std::fs::set_permissions(
+                        &sub_lock,
+                        std::fs::Permissions::from_mode(0o555),
+                    );
+                }));
+            }
+            let svc = CloudService::new();
+            svc.init(cfg.clone()).await;
+            let run = svc
+                .perform_incremental_sync_with_provider(&mut remote, plan, None)
+                .await
+                .unwrap();
+            // Restore directory permissions before assertions/cleanup.
+            let _ = std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o755));
+            assert!(!done(run).0.errors.is_empty());
+            assert!(
+                svc.take_wrote_local_files(),
+                "failed KeepBoth rollback rename leaving set-aside copy on disk must set wrote_local_files=true"
+            );
+            let idx = crate::sync::load_sync_index(&local_str, &cfg.remote_folder)
+                .unwrap()
+                .unwrap();
+            assert!(
+                idx.pending_recovery_keys.contains("sub/plan.txt"),
+                "failed KeepBoth rollback must keep recovery fence active"
+            );
+            crate::sync::remove_sync_index(&local_str, &cfg.remote_folder);
+        }
+
+        // R5-2e: Root changed after set-aside succeeded -> early exit sets wrote_local_files == true
+        //        and keeps recovery fence active.
+        {
+            let outer = tempfile::tempdir().unwrap();
+            let root = outer.path().join("active_root");
+            let moved = outer.path().join("moved_root");
+            std::fs::create_dir_all(&root).unwrap();
+            let (cfg, mut remote, plan) = build_keepboth_conflict(&root, "plan.txt");
+            let local_str = cfg.local_folder.to_string_lossy().into_owned();
+            let root_for_hook = root.clone();
+            let moved_for_hook = moved.clone();
+            {
+                let mut st = remote.state();
+                st.refuse_download = true;
+                st.on_download = Some(Box::new(move || {
+                    std::fs::rename(&root_for_hook, &moved_for_hook).unwrap();
+                    std::fs::create_dir_all(&root_for_hook).unwrap();
+                }));
+            }
+            let svc = CloudService::new();
+            svc.init(cfg.clone()).await;
+            let run = svc
+                .perform_incremental_sync_with_provider(&mut remote, plan, None)
+                .await
+                .unwrap();
+            assert!(!done(run).0.errors.is_empty());
+            assert!(
+                svc.take_wrote_local_files(),
+                "root swap after successful KeepBoth set-aside must set wrote_local_files=true"
+            );
+            let idx = crate::sync::load_sync_index(&local_str, &cfg.remote_folder)
+                .unwrap()
+                .unwrap();
+            assert!(
+                idx.pending_recovery_keys.contains("plan.txt"),
+                "root swap after KeepBoth set-aside must keep recovery fence active"
             );
             crate::sync::remove_sync_index(&local_str, &cfg.remote_folder);
         }

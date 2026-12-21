@@ -582,6 +582,10 @@ pub struct CloudService {
     /// leaving the promoted destination on disk.
     #[cfg(test)]
     simulate_post_promote_verify_failure: bool,
+    /// Test-only switch that simulates a failure when persisting recovery
+    /// backup notices to SQLite so fallback ACK filtering is exercised cleanly.
+    #[cfg(test)]
+    simulate_notice_persist_failure: bool,
 }
 
 /// What a transfer left, for the baseline: the time it left on the local file
@@ -710,6 +714,8 @@ impl CloudService {
             simulate_crash_between_download_renames: false,
             #[cfg(test)]
             simulate_post_promote_verify_failure: false,
+            #[cfg(test)]
+            simulate_notice_persist_failure: false,
         }
     }
 
@@ -1351,6 +1357,40 @@ impl CloudService {
     /// ACKs across restarts). `cycle_preserved_backups` is populated ONLY as a
     /// fallback when SQLite persistence fails, so previously-ACKed backups can
     /// never bypass ACK deduplication via the in-memory cache.
+    /// Returns `true` strictly when a read-only SQLite lookup confirms that
+    /// `(orig, bp)` is already `Acked`. Pending, Absent, and read errors all
+    /// return `false` so fallback notices are never dropped when the DB is
+    /// unavailable.
+    fn fallback_notice_suppressed_by_ack(
+        local_str: &str,
+        remote_folder: &str,
+        orig: &str,
+        bp: &str,
+    ) -> bool {
+        matches!(
+            crate::sync::lookup_recovery_backup_notice_status_readonly(
+                local_str,
+                remote_folder,
+                orig,
+                bp,
+            ),
+            Ok(crate::sync::RecoveryBackupNoticeStatus::Acked)
+        )
+    }
+
+    fn persist_recovery_notices_checked(
+        &self,
+        local_str: &str,
+        remote_folder: &str,
+        notices: &[(String, String)],
+    ) -> Result<(), String> {
+        #[cfg(test)]
+        if self.simulate_notice_persist_failure {
+            return Err("simulated recovery notice persistence failure".to_string());
+        }
+        crate::sync::record_recovery_backup_notices(local_str, remote_folder, notices)
+    }
+
     fn emit_observed_recovery_backups(&self, config: &CloudConfig, relative_path: &str) {
         let backups = self
             .cycle_observed_recovery_backups
@@ -1371,7 +1411,7 @@ impl CloudService {
         }
         if !to_persist.is_empty() {
             let local_str = config.local_folder.to_string_lossy().into_owned();
-            if let Err(e) = crate::sync::record_recovery_backup_notices(
+            if let Err(e) = self.persist_recovery_notices_checked(
                 &local_str,
                 &config.remote_folder,
                 &to_persist,
@@ -1382,7 +1422,14 @@ impl CloudService {
                     e
                 );
                 for (orig, bp) in to_persist {
-                    self.record_preserved_backup(&orig, &bp);
+                    if !Self::fallback_notice_suppressed_by_ack(
+                        &local_str,
+                        &config.remote_folder,
+                        &orig,
+                        &bp,
+                    ) {
+                        self.record_preserved_backup(&orig, &bp);
+                    }
                 }
             }
         }
@@ -1430,38 +1477,102 @@ impl CloudService {
         }
     }
 
-    pub(crate) fn merged_preserved_backups(&self, config: &CloudConfig) -> Vec<(String, String)> {
+    fn reconcile_fallback_preserved_backups(
+        &self,
+        config: &CloudConfig,
+        drain: bool,
+    ) -> Vec<(String, String)> {
         let local_str = config.local_folder.to_string_lossy().into_owned();
+        let fallback_items = {
+            let mut guard = self
+                .cycle_preserved_backups
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if drain {
+                std::mem::take(&mut *guard)
+            } else {
+                guard.clone()
+            }
+        };
+
+        // Filter out any fallback item confirmed Acked via strictly read-only
+        // SQLite lookup. Pending, Absent, and read errors keep the item.
+        let unacked_fallback: Vec<(String, String)> = fallback_items
+            .into_iter()
+            .filter(|(orig, bp)| {
+                !Self::fallback_notice_suppressed_by_ack(
+                    &local_str,
+                    &config.remote_folder,
+                    orig,
+                    bp,
+                )
+            })
+            .collect();
+
+        // Retry SQLite persistence for unacked fallback items so notices become
+        // durable once write access recovers, without bypassing ACK filtering.
+        let retry_persisted = if unacked_fallback.is_empty() {
+            true
+        } else {
+            self.persist_recovery_notices_checked(
+                &local_str,
+                &config.remote_folder,
+                &unacked_fallback,
+            )
+            .is_ok()
+        };
+
+        if !drain {
+            let mut guard = self
+                .cycle_preserved_backups
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if retry_persisted {
+                // Remove items already persisted to SQLite (or confirmed Acked).
+                guard.retain(|item| {
+                    !unacked_fallback.contains(item)
+                        && !Self::fallback_notice_suppressed_by_ack(
+                            &local_str,
+                            &config.remote_folder,
+                            &item.0,
+                            &item.1,
+                        )
+                });
+            } else {
+                // Prune confirmed-Acked items while retaining failed-persist work.
+                guard.retain(|item| {
+                    !Self::fallback_notice_suppressed_by_ack(
+                        &local_str,
+                        &config.remote_folder,
+                        &item.0,
+                        &item.1,
+                    )
+                });
+            }
+        }
+
         let mut merged =
             crate::sync::list_pending_recovery_backup_notices(&local_str, &config.remote_folder)
                 .unwrap_or_default();
-        let fallback = self
-            .cycle_preserved_backups
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
-        for item in fallback {
-            if !merged.contains(&item) {
-                merged.push(item);
+        if !retry_persisted {
+            for item in unacked_fallback {
+                if !merged.contains(&item) {
+                    merged.push(item);
+                }
             }
         }
         merged
+    }
+
+    pub(crate) fn merged_preserved_backups(&self, config: &CloudConfig) -> Vec<(String, String)> {
+        self.reconcile_fallback_preserved_backups(config, false)
     }
 
     pub(crate) fn take_merged_preserved_backups(
         &self,
         config: &CloudConfig,
     ) -> Vec<(String, String)> {
-        let local_str = config.local_folder.to_string_lossy().into_owned();
-        let mut merged =
-            crate::sync::list_pending_recovery_backup_notices(&local_str, &config.remote_folder)
-                .unwrap_or_default();
-        for item in self.take_preserved_backups() {
-            if !merged.contains(&item) {
-                merged.push(item);
-            }
-        }
-        merged
+        self.reconcile_fallback_preserved_backups(config, true)
     }
 
     pub(super) fn emit_completion_events(
@@ -5956,6 +6067,11 @@ impl CloudService {
                             // Never restore or retire fences on a replacement
                             // root or when no set-aside copy exists: keep the
                             // baseline dropped and the recovery fence active.
+                            // If a set-aside rename already succeeded before
+                            // the root changed, the local filesystem was mutated.
+                            if set_aside.is_some() {
+                                self.note_local_mutation();
+                            }
                             self.record_dropped_baseline(comparison);
                             return Err(e);
                         };
@@ -5980,6 +6096,8 @@ impl CloudService {
                                 e
                             }
                             Err(why) => {
+                                // The set-aside conflict copy remains on disk.
+                                self.note_local_mutation();
                                 self.record_dropped_baseline(comparison);
                                 format!(
                                     "{}; the local copy stays at {} ({})",

@@ -24755,10 +24755,12 @@ async fn ack_cloud_recovery_backup_notices(
 /// the ledger so MSI/NSIS/portable scheduling stays untouched.
 ///
 /// Each element in `primary_runs` is `(placed_key, ran_full_scan, wrote_local_files)`.
-/// Only siblings that did NOT complete a full scan *after* the last local
-/// mutator in this cycle are marked pending for reconciliation. When a sibling
-/// runs its follow-up full scan and only uploads or deletes remotely
-/// (`wrote_local_files == false`), no re-invalidation occurs (no scan loops).
+/// Every pair `idx` is evaluated against every OTHER mutating run `other_idx != idx`:
+/// if another pair mutated local files and `idx` did not complete a full scan
+/// *after* `other_idx` (`!ran_full_scan || idx < other_idx`), `idx` is queued
+/// for reconciliation (including when `idx` itself ran an incremental pass that
+/// mutated another path). When no pair mutates local files, zero invalidations
+/// occur (no scan loops).
 fn reconcile_shared_root_local_mutations(
     is_packaged: bool,
     ledger: &mut cloud_scan_schedule::ScanLedger,
@@ -24767,17 +24769,19 @@ fn reconcile_shared_root_local_mutations(
     if !is_packaged || primary_runs.len() <= 1 {
         return false;
     }
-    let Some(last_mutator_idx) = primary_runs
-        .iter()
-        .enumerate()
-        .rev()
-        .find_map(|(idx, (_, _, wrote_local))| (*wrote_local).then_some(idx))
-    else {
+    if !primary_runs.iter().any(|(_, _, wrote_local)| *wrote_local) {
         return false;
-    };
+    }
     let mut invalidated_any = false;
     for (idx, (placed_key, ran_full_scan, _)) in primary_runs.iter().enumerate() {
-        if idx != last_mutator_idx && (!*ran_full_scan || idx < last_mutator_idx) {
+        let missed_other_mutation =
+            primary_runs
+                .iter()
+                .enumerate()
+                .any(|(other_idx, (_, _, other_wrote))| {
+                    *other_wrote && other_idx != idx && (!*ran_full_scan || idx < other_idx)
+                });
+        if missed_other_mutation {
             ledger.request_full_scan(
                 placed_key,
                 "another enabled pair on the same sync root modified local files",
@@ -24786,6 +24790,22 @@ fn reconcile_shared_root_local_mutations(
         }
     }
     invalidated_any
+}
+
+/// On a shared packaged sync root (`primary_pair_count > 1`), withhold per-file
+/// `IN_SYNC` certification whenever the root's final outcome is not `Synced`
+/// (covering current-cycle sibling invalidations, prior ledger reconciliation
+/// debt, proof divergences, conflicts, and errors). Single-pair roots keep
+/// their per-file verified entries intact.
+fn finalize_packaged_scope_for_shared_root(
+    scope: &mut crate::cloud_filter_packaged_policy::PackagedSyncScopeSnapshot,
+    primary_pair_count: usize,
+) {
+    if primary_pair_count > 1
+        && scope.root_outcome != crate::cloud_filter_packaged_policy::RootBadgeOutcome::Synced
+    {
+        scope.verified_entries.clear();
+    }
 }
 
 /// Invalidate enabled sibling pairs sharing `local_folder` when packaged
@@ -25984,13 +26004,20 @@ async fn background_sync_worker_for_epoch(app: Option<AppHandle>, worker_epoch: 
                             &config.local_folder,
                         );
                     if is_primary_root_pair {
-                        let (ran_full_scan, wrote_local_files) = match &outcome {
-                            Some(Ok(report)) => (report.ran_full_scan, report.wrote_local_files),
+                        let (completed_clean_full_scan, wrote_local_files) = match &outcome {
+                            Some(Ok(report)) => (
+                                report.ran_full_scan
+                                    && report.result.errors.is_empty()
+                                    && !report.has_pending_reconciliation
+                                    && !report.needs_retry_full_scan
+                                    && report.failed_paths.is_empty(),
+                                report.wrote_local_files,
+                            ),
                             _ => (false, false),
                         };
                         primary_run_summaries.push((
                             placed_key_for_run.clone(),
-                            ran_full_scan,
+                            completed_clean_full_scan,
                             wrote_local_files,
                         ));
                     }
@@ -26149,6 +26176,7 @@ async fn background_sync_worker_for_epoch(app: Option<AppHandle>, worker_epoch: 
                             root_has_conflicts,
                             root_has_pending_work,
                         );
+                    finalize_packaged_scope_for_shared_root(scope, primary_pair_keys.len());
                 }
 
                 backlog.settle(&roots, std_now);
@@ -30425,6 +30453,137 @@ mod background_sync_quit_guard_tests {
         assert!(!l_unpackaged.has_pending_full_scan(&k_a));
         assert!(!l_unpackaged.has_pending_full_scan(&k_b));
         assert!(!l_unpackaged.has_pending_full_scan(&k_other));
+    }
+
+    #[tokio::test]
+    async fn round5_shared_root_multi_mutator_and_pending_verified_entries_suppression() {
+        use crate::cloud_config::CloudConfig;
+        use crate::cloud_filter_packaged_policy::{
+            PackagedSyncScopeSnapshot, RootBadgeOutcome, VerifiedLocalEntry, VerifiedLocalProof,
+        };
+        use std::path::PathBuf;
+
+        let shared_root = tempfile::tempdir().unwrap();
+        let make_pair = |name: &str, remote: &str| CloudConfig {
+            enabled: true,
+            server_profile: name.to_string(),
+            local_folder: shared_root.path().to_path_buf(),
+            remote_folder: remote.to_string(),
+            ..CloudConfig::default()
+        };
+        let k_a = cloud_scan_schedule::pair_key(&make_pair("srv-a", "/a"));
+        let k_b = cloud_scan_schedule::pair_key(&make_pair("srv-b", "/b"));
+        let k_c = cloud_scan_schedule::pair_key(&make_pair("srv-c", "/c"));
+
+        // R5-3a: Two mutators in one cycle: A ran Full + mutated, B ran Incremental + mutated.
+        // BOTH A (preceded B's mutation) AND B (incremental missed A's mutation) must be invalidated.
+        let mut l_two = cloud_scan_schedule::ScanLedger::default();
+        assert!(reconcile_shared_root_local_mutations(
+            true,
+            &mut l_two,
+            &[(k_a.clone(), true, true), (k_b.clone(), false, true)],
+        ));
+        assert!(
+            l_two.has_pending_full_scan(&k_a),
+            "Pair A must be invalidated because Pair B mutated after A"
+        );
+        assert!(
+            l_two.has_pending_full_scan(&k_b),
+            "Pair B (incremental) must also be invalidated because Pair A mutated locally"
+        );
+
+        // R5-3b: Three pairs: A & B mutate, C completes a clean Full scan AFTER both.
+        // A and B are invalidated; C stays valid.
+        let mut l_three = cloud_scan_schedule::ScanLedger::default();
+        assert!(reconcile_shared_root_local_mutations(
+            true,
+            &mut l_three,
+            &[
+                (k_a.clone(), true, true),
+                (k_b.clone(), false, true),
+                (k_c.clone(), true, false),
+            ],
+        ));
+        assert!(l_three.has_pending_full_scan(&k_a));
+        assert!(l_three.has_pending_full_scan(&k_b));
+        assert!(
+            !l_three.has_pending_full_scan(&k_c),
+            "Pair C completed a clean full scan after all mutators and must stay valid"
+        );
+
+        // R5-3c: If Pair C's full scan failed (`completed_clean_full_scan = false`), C IS invalidated.
+        let mut l_failed_c = cloud_scan_schedule::ScanLedger::default();
+        assert!(reconcile_shared_root_local_mutations(
+            true,
+            &mut l_failed_c,
+            &[(k_a.clone(), true, true), (k_c.clone(), false, false)],
+        ));
+        assert!(l_failed_c.has_pending_full_scan(&k_c));
+
+        // R5-5: On a shared root (`primary_pair_count > 1`), any non-Synced final outcome
+        // clears `verified_entries` so zero files receive `IN_SYNC` while root is Pending.
+        let sample_proof = VerifiedLocalProof {
+            size: 12,
+            modified_nanos: Some(1_700_000_000_000_000_000),
+            volume_serial: None,
+            file_index: None,
+            usn: None,
+            content_sha256: Some([0x5a; 32]),
+        };
+        let make_scope = |outcome: RootBadgeOutcome| PackagedSyncScopeSnapshot {
+            rule_sets: Vec::new(),
+            aeroignore_snapshots: vec![None],
+            verified_entries: vec![VerifiedLocalEntry {
+                relative_path: "shared_file.txt".to_string(),
+                is_dir: false,
+                proof: sample_proof,
+            }],
+            root_outcome: outcome,
+        };
+
+        // Shared Pending -> emptied.
+        let mut shared_pending = make_scope(RootBadgeOutcome::Pending);
+        finalize_packaged_scope_for_shared_root(&mut shared_pending, 2);
+        assert!(
+            shared_pending.verified_entries.is_empty(),
+            "shared Pending root must withhold per-file IN_SYNC entries until reconciliation"
+        );
+
+        // Subsequent full reconciliation (shared Synced) -> verified entries restored/preserved.
+        let mut shared_synced = make_scope(RootBadgeOutcome::Synced);
+        finalize_packaged_scope_for_shared_root(&mut shared_synced, 2);
+        assert_eq!(shared_synced.verified_entries.len(), 1);
+
+        // Single-pair Pending -> per-file verified entries remain intact.
+        let mut single_pending = make_scope(RootBadgeOutcome::Pending);
+        finalize_packaged_scope_for_shared_root(&mut single_pending, 1);
+        assert_eq!(
+            single_pending.verified_entries.len(),
+            1,
+            "single-pair Pending roots must preserve their verified entries"
+        );
+
+        // Post-registration replay coherence: storing the finalized shared-Pending scope
+        // records empty `verified_entries` in `BADGE_TRACKER.packaged_publications`,
+        // matching what `register_sync_root` replays on Windows MSIX.
+        let replay_dir = PathBuf::from(shared_root.path());
+        let epoch = sync_badge::current_packaged_stop_epoch_barrier() + 1;
+        let stored = sync_badge::store_packaged_publication(
+            &replay_dir,
+            sync_badge::SyncBadgeState::New,
+            Some(epoch),
+            Some(shared_pending),
+        )
+        .expect("fresh epoch publication must be stored for replay");
+        let published = sync_badge::latest_packaged_publication_for_test(&replay_dir)
+            .expect("packaged_publications must hold the latest replay entry");
+        assert_eq!(published.seq, stored.seq);
+        let scope = published.scope.expect("packaged publication keeps scope");
+        assert_eq!(scope.root_outcome, RootBadgeOutcome::Pending);
+        assert!(
+            scope.verified_entries.is_empty(),
+            "post-registration replay must observe empty verified_entries on shared Pending root"
+        );
     }
 }
 

@@ -18,6 +18,10 @@ import { createTauriListener } from './useTauriListener';
 import { logger } from '../utils/logger';
 import { selectAeroCloudProfile } from '../utils/liveConnection';
 import { loadSavedServerProfiles } from '../utils/serverProfileStore';
+import {
+  createRecoveryNoticeSession,
+  type RecoveryBackupNotice,
+} from './cloudRecoveryNotices';
 import type { ActivityLogContextValue } from './useActivityLog';
 import type { useHumanizedLog } from './useHumanizedLog';
 
@@ -169,10 +173,38 @@ export function useCloudSync(options: UseCloudSyncOptions) {
   // Refs for callbacks to avoid stale closures without re-subscribing
   const callbacksRef = useRef({ activityLog, humanLog, t, checkForUpdate, cloudServerName, onSyncComplete: options.onSyncComplete });
   useLayoutEffect(() => { callbacksRef.current = { activityLog, humanLog, t, checkForUpdate, cloudServerName, onSyncComplete: options.onSyncComplete }; });
-  // Session-level deduplication for recovery backup notices across
-  // `cloud_sync_complete` (`preserved_backups`), `cloud-sync-recovery-backup`
-  // (`preservedBackups`), and mount-time pending notice fetch.
-  const loggedRecoveryBackupsRef = useRef<Set<string>>(new Set());
+  // Shared per-window recovery notice session across `cloud_sync_complete`
+  // (`preserved_backups`), `cloud-sync-recovery-backup` (`preservedBackups`),
+  // and mount-time `list_pending_cloud_recovery_backup_notices`.
+  const recoveryNoticeSessionRef = useRef(createRecoveryNoticeSession());
+  const [ackRetryTick, setAckRetryTick] = useState(0);
+
+  // Acknowledge recovery backup notices strictly AFTER React commits
+  // `activityLog.entries` and only for notices still present in the 500-entry
+  // ring buffer (evicted or overflow notices remain pending in SQLite).
+  useEffect(() => {
+    let cancelled = false;
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
+    void recoveryNoticeSessionRef.current
+      .flushCommittedAcks(
+        activityLog.entries,
+        (notices: RecoveryBackupNotice[]) =>
+          invoke<number>('ack_cloud_recovery_backup_notices', { notices })
+      )
+      .then((res) => {
+        if (!cancelled && res.retriableFailure) {
+          retryTimer = setTimeout(() => {
+            setAckRetryTick((tick) => tick + 1);
+          }, 5000);
+        }
+      });
+    return () => {
+      cancelled = true;
+      if (retryTimer !== null) {
+        clearTimeout(retryTimer);
+      }
+    };
+  }, [activityLog.entries, ackRetryTick]);
 
   useEffect(() => {
     let mounted = true;
@@ -321,35 +353,19 @@ export function useCloudSync(options: UseCloudSyncOptions) {
       }
     });
 
-    const recordRecoveryBackups = (
-      backups: { originalPath: string; backupPath: string }[]
-    ) => {
+    const recordRecoveryBackups = (backups: RecoveryBackupNotice[]) => {
       if (!Array.isArray(backups) || backups.length === 0) return;
       const { activityLog: al } = callbacksRef.current;
-      const ackPayload: { originalPath: string; backupPath: string }[] = [];
-      for (const backup of backups) {
-        if (!backup || typeof backup.backupPath !== 'string' || !backup.backupPath) {
-          continue;
-        }
-        const originalPath =
-          typeof backup.originalPath === 'string' ? backup.originalPath : '';
-        const key = `${originalPath}\0${backup.backupPath}`;
-        if (!loggedRecoveryBackupsRef.current.has(key)) {
-          loggedRecoveryBackupsRef.current.add(key);
-          al.log(
-            'INFO',
-            `AeroCloud recovery: previous copy of ${originalPath} preserved at ${backup.backupPath}`,
-            'success'
-          );
-        }
-        ackPayload.push({ originalPath, backupPath: backup.backupPath });
-      }
-      if (ackPayload.length > 0) {
-        void invoke<number>('ack_cloud_recovery_backup_notices', {
-          notices: ackPayload,
-        }).catch((err) => {
-          logger.debug('Failed to acknowledge cloud recovery backup notices:', err);
-        });
+      const ingestResult = recoveryNoticeSessionRef.current.ingest(backups, al);
+      // Only retry ACK synchronously for notices ALREADY committed in an
+      // earlier render (`awaitingCommit === false`) when no new log row was
+      // added. Newly logged rows strictly wait for `useEffect([activityLog.entries])`.
+      if (ingestResult.requeuedCommittedCount > 0) {
+        void recoveryNoticeSessionRef.current.retryCommittedAcks(
+          al.entries,
+          (notices: RecoveryBackupNotice[]) =>
+            invoke<number>('ack_cloud_recovery_backup_notices', { notices })
+        );
       }
     };
 
