@@ -928,7 +928,7 @@ source version and its SHA-256.
 | strum | 0.28.0 | MIT | [Link](https://github.com/Peternator7/strum) |
 | strum_macros | 0.28.0 | MIT | [Link](https://github.com/Peternator7/strum) |
 | subtle | 2.6.1 | BSD-3-Clause | [Link](https://github.com/dalek-cryptography/subtle) |
-| suppaftp | 12.2.1 | MIT OR Apache-2.0 | [Link](https://github.com/veeso/suppaftp) |
+| suppaftp | 13.1.0 | MIT OR Apache-2.0 | [Link](https://github.com/veeso/suppaftp) |
 | swarm-discovery | 0.6.3 | Apache-2.0 | [Link](https://github.com/rkuhn/swarm-discovery) |
 | swift-rs | 1.0.9 | MIT OR Apache-2.0 | [Link](https://github.com/Brendonovich/swift-rs) |
 | syn | 1.0.109 | MIT OR Apache-2.0 | [Link](https://github.com/dtolnay/syn) |
@@ -45874,7 +45874,7 @@ Authors for the following components as listed in package manifests or reviewed 
   - No copyright notice is shipped in the package
 - `sigstore_protobuf_specs@0.5.2` - SPDX: `Apache-2.0` (authors: Sigstore Authors <sigstore-dev@googlegroups.com>)
   - No copyright notice is shipped in the package
-- `suppaftp@12.2.1` - SPDX: `MIT OR Apache-2.0` (authors: Christian Visintin <christian.visintin@veeso.dev>)
+- `suppaftp@13.1.0` - SPDX: `MIT OR Apache-2.0` (authors: Christian Visintin <christian.visintin@veeso.dev>)
   - No copyright notice is shipped in the package
 - `tauri-plugin@2.6.3` - SPDX: `Apache-2.0 OR MIT` (authors: Tauri Programme within The Commons Conservancy)
   - Copyright 2019-2024 Tauri Programme within The Commons Conservancy (src/build/mobile.rs)
@@ -47013,7 +47013,7 @@ Authors for the following components as listed in package manifests or reviewed 
   - No copyright notice is shipped in the package
 - `sigchld@0.2.5` - SPDX: `MIT` (authors: Jack O'Connor)
   - No copyright notice is shipped in the package
-- `suppaftp@12.2.1` - SPDX: `MIT OR Apache-2.0` (authors: Christian Visintin <christian.visintin@veeso.dev>)
+- `suppaftp@13.1.0` - SPDX: `MIT OR Apache-2.0` (authors: Christian Visintin <christian.visintin@veeso.dev>)
   - No copyright notice is shipped in the package
 - `tauri-plugin@2.6.3` - SPDX: `Apache-2.0 OR MIT` (authors: Tauri Programme within The Commons Conservancy)
   - Copyright 2019-2024 Tauri Programme within The Commons Conservancy (src/build/mobile.rs)

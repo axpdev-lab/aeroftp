@@ -10891,11 +10891,11 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
 name = "suppaftp"
-version = "12.2.1"
-source = "git+https://github.com/axpdev-lab/suppaftp?rev=9aaa000273cac54762855424d1274e17e02f8fa6#9aaa000273cac54762855424d1274e17e02f8fa6"
+version = "13.1.0"
+source = "git+https://github.com/axpdev-lab/suppaftp?rev=69b103b57f1ef76ede1260707e735911783001bf#69b103b57f1ef76ede1260707e735911783001bf"
 dependencies = [
  "async-trait",
- "chrono",
+ "jiff 1.1.0",
  "lazy-regex",
  "log",
  "pin-project",
