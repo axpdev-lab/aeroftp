@@ -43,6 +43,11 @@ const ALLOWED: &[(&str, usize, &str)] = &[
         "the `unshared_at` expiry Box reports for a shared link, checked against the one asked for: not a file time",
     ),
     (
+        "providers/dosya.rs",
+        1,
+        "whether Dosya's `deleted_at` is a date at all, which marks an item as in the trash: the time itself is not used",
+    ),
+    (
         "providers/dropbox.rs",
         1,
         "the `expires` of a Dropbox shared link, checked against the deadline sent: not a file time",
