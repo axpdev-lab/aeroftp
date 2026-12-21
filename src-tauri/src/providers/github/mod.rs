@@ -1720,12 +1720,15 @@ impl StorageProvider for GitHubProvider {
     }
 
     async fn connect(&mut self) -> Result<(), ProviderError> {
+        self.connected = false;
         self.account_id = None;
+        self.account_email = None;
         self.connection_identity = uuid::Uuid::new_v4().to_string();
         self.repo_id = None;
         // 1. Validate token: try GET /user first (PAT/Device Flow),
         //    fallback to GET /app for installation tokens
         let user_login: String;
+        let account_email: Option<String>;
         match self
             .client
             .get_json::<GitHubUser>(&format!("{}/user", self.client.api_base()))
@@ -1738,7 +1741,7 @@ impl StorageProvider for GitHubProvider {
                 })?);
                 self.user_login = Some(user.login.clone());
                 self.account_name = user.name.clone();
-                self.account_email = user.email.clone().or(Some(user.login.clone()));
+                account_email = user.email.clone().or(Some(user.login.clone()));
             }
             Err(e) => {
                 // Distinguish: 401 Unauthorized → likely installation token
@@ -1756,7 +1759,7 @@ impl StorageProvider for GitHubProvider {
                 user_login = "aeroftp[bot]".to_string();
                 self.user_login = Some(user_login.clone());
                 self.account_name = Some("AeroFTP App".to_string());
-                self.account_email = Some("aeroftp[bot]@users.noreply.github.com".to_string());
+                account_email = Some("aeroftp[bot]@users.noreply.github.com".to_string());
             }
         }
 
@@ -1832,6 +1835,7 @@ impl StorageProvider for GitHubProvider {
             }
         }
 
+        self.account_email = account_email;
         self.connected = true;
 
         log::info!(
@@ -6427,6 +6431,7 @@ mod tests {
         .await;
         assert!(matches!(outcome, Err(ProviderError::ParseError(_))));
         assert!(provider.sync_namespace_identity().is_none());
+        assert!(provider.account_email().is_none());
         server.abort();
 
         let mut without_repo_id = repo();
@@ -6434,6 +6439,8 @@ mod tests {
         let (provider, outcome, server) = connect_with_api_user(200, user(), without_repo_id).await;
         assert!(matches!(outcome, Err(ProviderError::ParseError(_))));
         assert!(provider.sync_namespace_identity().is_none());
+        assert!(provider.account_email().is_none());
+        assert!(provider.endpoint_identity().account.is_empty());
         server.abort();
     }
 
