@@ -5891,3 +5891,143 @@ fn two_simultaneous_crash_recoveries_in_same_dir_map_each_file_exclusively_to_it
         crate::sync::remove_sync_index(&cfg2.local_folder.to_string_lossy(), &cfg2.remote_folder);
     });
 }
+
+/// R3-7 P2 regression: simulate a crash AFTER download promotion and BEFORE
+/// backup discard / fence retirement (so BOTH the destination file AND its
+/// `.aeroftp_bak_*.aerotmp` backup exist on disk while the fence is still
+/// active), then verify that recovery via ALL THREE conflict strategies
+/// (`PreferRemote`, `PreferLocal`, and `KeepBoth`) preserves and reports the
+/// exact original backup reference despite token replacement and SQLite GC.
+#[cfg(not(windows))]
+#[test]
+fn post_promotion_crash_recovery_preserves_backup_notice_across_prefer_remote_prefer_local_and_keep_both(
+) {
+    use crate::cloud_config::ConflictStrategy;
+
+    run_with_isolated_sync_index(|| async {
+        for (label, strategy) in [
+            ("PreferRemote", ConflictStrategy::PreferRemote),
+            ("PreferLocal", ConflictStrategy::PreferLocal),
+            ("KeepBoth", ConflictStrategy::KeepBoth),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let mut cfg = pair(root.path());
+            cfg.sync_direction = CompareDirection::Bidirectional;
+            cfg.conflict_strategy = strategy;
+
+            let target = root.path().join("report.txt");
+            let sibling = root.path().join("other.txt");
+            std::fs::write(&target, b"local-orig").unwrap();
+            std::fs::write(&sibling, b"other-v1").unwrap();
+            set_mtime(&target, SYNCED_AT);
+            set_mtime(&sibling, SYNCED_AT);
+
+            let mut remote = MemRemote::new();
+            remote.put("/remote/report.txt", b"local-orig", SYNCED_AT);
+            remote.put("/remote/other.txt", b"other-v1", SYNCED_AT);
+
+            // 1. Establish initial baseline.
+            let svc_init = CloudService::new();
+            svc_init.init(cfg.clone()).await;
+            assert!(svc_init
+                .perform_full_sync_with_provider(&mut remote)
+                .await
+                .unwrap()
+                .errors
+                .is_empty());
+
+            // 2. Simulate post-promotion crash:
+            //    - Active fence token + exact backup_path recorded in SQLite.
+            //    - Prior baseline dropped for `report.txt` while fence stays active.
+            //    - Original bytes moved to `bak_path`, promoted download ALREADY
+            //      landed at `target`, crash happened BEFORE discard_backup/retire.
+            let local_str = cfg.local_folder.to_string_lossy().to_string();
+            let bak_path = root.path().join(format!(".aeroftp_bak_{label}.aerotmp"));
+            let bak_str = bak_path.to_string_lossy().to_string();
+            let fence_tok = crate::sync::begin_sync_intents(
+                &local_str,
+                &cfg.remote_folder,
+                &["report.txt".to_string()],
+            )
+            .unwrap();
+            crate::sync::record_sync_intent_backup(
+                &local_str,
+                &cfg.remote_folder,
+                &fence_tok,
+                &bak_str,
+            )
+            .unwrap();
+            let mut idx = crate::sync::load_sync_index(&local_str, &cfg.remote_folder)
+                .unwrap()
+                .unwrap();
+            idx.files.remove("report.txt");
+            crate::sync::save_sync_index_keeping_active_fences(&idx, &fence_tok).unwrap();
+
+            std::fs::rename(&target, &bak_path).unwrap();
+            std::fs::write(&target, b"promoted-v2").unwrap();
+            set_mtime(&target, SYNCED_AT + 100);
+            // Remote has v3 so all three strategies actively resolve Conflict.
+            remote.put("/remote/report.txt", b"remote-v3", SYNCED_AT + 200);
+
+            // 3. Restart and recover under `strategy`.
+            let mut svc_rec = CloudService::new();
+            svc_rec.force_packaged_download_guard = true;
+            svc_rec.init(cfg.clone()).await;
+            let res_rec = svc_rec
+                .perform_full_sync_with_provider(&mut remote)
+                .await
+                .unwrap();
+            assert!(
+                res_rec.errors.is_empty(),
+                "strategy={label}: {:?}",
+                res_rec.errors
+            );
+            assert_eq!(res_rec.deleted, 0, "strategy={label}: zero remote deletes");
+
+            let report = svc_rec.build_full_cycle_report(
+                res_rec,
+                ProviderScanTraits::of(&remote),
+                format!("pair-{label}"),
+            );
+            assert!(
+                report
+                    .preserved_backups
+                    .contains(&("report.txt".to_string(), bak_str.clone())),
+                "strategy={label} MUST report the pre-existing backup despite token replacement/direction: {:?}",
+                report.preserved_backups
+            );
+            // Physical original backup remains intact on disk.
+            assert_eq!(
+                std::fs::read(&bak_path).unwrap(),
+                b"local-orig",
+                "strategy={label}: preserved backup bytes must remain untouched"
+            );
+            // Verify actual sync direction outcome.
+            match label {
+                "PreferRemote" => {
+                    assert_eq!(std::fs::read(&target).unwrap(), b"remote-v3");
+                }
+                "PreferLocal" => {
+                    assert_eq!(std::fs::read(&target).unwrap(), b"promoted-v2");
+                    assert_eq!(
+                        remote.state().files.get("/remote/report.txt").unwrap().0,
+                        b"promoted-v2"
+                    );
+                }
+                "KeepBoth" => {
+                    assert_eq!(std::fs::read(&target).unwrap(), b"remote-v3");
+                }
+                _ => unreachable!(),
+            }
+            // Obsolete SQLite mapping for `fence_tok` is cleaned up once retired.
+            assert!(
+                crate::sync::lookup_sync_intent_backups(&local_str, &cfg.remote_folder, &fence_tok)
+                    .unwrap()
+                    .is_empty(),
+                "strategy={label}: retired fence backup mapping must be GC'd"
+            );
+
+            crate::sync::remove_sync_index(&local_str, &cfg.remote_folder);
+        }
+    });
+}

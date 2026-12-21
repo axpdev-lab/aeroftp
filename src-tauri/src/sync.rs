@@ -4164,7 +4164,7 @@ fn intent_connection_in(path: &Path) -> Result<rusqlite::Connection, String> {
         CREATE TABLE IF NOT EXISTS intent_exact(token TEXT NOT NULL, pair TEXT NOT NULL,
         exact_path TEXT NOT NULL, PRIMARY KEY(token, exact_path));
         CREATE TABLE IF NOT EXISTS intent_backup(token TEXT NOT NULL, pair TEXT NOT NULL,
-        backup_path TEXT NOT NULL, PRIMARY KEY(token, pair));
+        backup_path TEXT NOT NULL, PRIMARY KEY(token, pair, backup_path));
         CREATE TABLE IF NOT EXISTS intent_retired(pair TEXT NOT NULL, path TEXT NOT NULL,
         seq INTEGER NOT NULL, PRIMARY KEY(pair,path));",
     )
@@ -4536,8 +4536,7 @@ pub fn record_sync_intent_backup(
         .map_err(|e| e.to_string())?;
     for token in tokens {
         tx.execute(
-            "INSERT INTO intent_backup(token,pair,backup_path) VALUES(?1,?2,?3)
-            ON CONFLICT(token,pair) DO UPDATE SET backup_path=excluded.backup_path",
+            "INSERT OR IGNORE INTO intent_backup(token,pair,backup_path) VALUES(?1,?2,?3)",
             rusqlite::params![token, pair, backup_path],
         )
         .map_err(|e| e.to_string())?;

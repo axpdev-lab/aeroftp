@@ -558,6 +558,10 @@ pub struct CloudService {
     /// prior interrupted packaged download replacement recovers from its
     /// SQLite fence while the original local copy remains preserved on disk.
     cycle_preserved_backups: Arc<std::sync::Mutex<Vec<(String, String)>>>,
+    /// Backup paths captured from SQLite `intent_backup` at cycle start (BEFORE
+    /// any replacement fence can supersede or GC the prior token), keyed by
+    /// `comparison.relative_path`.
+    cycle_observed_recovery_backups: Arc<std::sync::Mutex<HashMap<String, Vec<String>>>>,
     /// Test-only switch to exercise the packaged (MSIX) transactional download
     /// guard in end-to-end tests on Linux without altering unpackaged behavior.
     #[cfg(test)]
@@ -688,6 +692,7 @@ impl CloudService {
             cycle_pending_reconciliation: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             cycle_needs_retry_full_scan: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             cycle_preserved_backups: Arc::default(),
+            cycle_observed_recovery_backups: Arc::default(),
             #[cfg(test)]
             force_packaged_download_guard: false,
             #[cfg(test)]
@@ -1121,6 +1126,10 @@ impl CloudService {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clear();
+        self.cycle_observed_recovery_backups
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
     }
 
     pub(crate) fn record_local_proof(
@@ -1277,6 +1286,60 @@ impl CloudService {
         let entry = (original_rel.to_string(), backup_path.to_string());
         if !backups.contains(&entry) {
             backups.push(entry);
+        }
+    }
+
+    /// Snapshot any persisted `intent_backup` paths bound to
+    /// `comparison.recovery_fence_tokens` BEFORE any replacement action can
+    /// supersede or garbage-collect the prior token in SQLite.
+    fn capture_observed_recovery_backups(&self, config: &CloudConfig, comparison: &FileComparison) {
+        if comparison.recovery_fence_tokens.is_empty() {
+            return;
+        }
+        let local_str = config.local_folder.to_string_lossy().into_owned();
+        let Ok(backups) = crate::sync::lookup_sync_intent_backups(
+            &local_str,
+            &config.remote_folder,
+            &comparison.recovery_fence_tokens,
+        ) else {
+            return;
+        };
+        if backups.is_empty() {
+            return;
+        }
+        let mut observed = self
+            .cycle_observed_recovery_backups
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let entry = observed
+            .entry(comparison.relative_path.clone())
+            .or_default();
+        for bp in backups {
+            if !entry.contains(&bp) {
+                entry.push(bp);
+            }
+        }
+    }
+
+    /// Emit and record every pre-captured preserved backup still present on
+    /// disk for `relative_path` once recovery succeeds (Download, Upload,
+    /// KeepBoth, or Identical settle).
+    fn emit_observed_recovery_backups(&self, relative_path: &str) {
+        let backups = self
+            .cycle_observed_recovery_backups
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(relative_path)
+            .unwrap_or_default();
+        for bp in backups {
+            if Path::new(&bp).exists() {
+                tracing::warn!(
+                    "AeroCloud: '{}' recovered after an interrupted replace; previous local copy preserved at '{}'",
+                    relative_path,
+                    bp
+                );
+                self.record_preserved_backup(relative_path, &bp);
+            }
         }
     }
 
@@ -1714,6 +1777,18 @@ impl CloudService {
         row: &FileComparison,
         backup_path: Option<&Path>,
     ) -> Result<(), String> {
+        // Capture any prior fence's persisted backup path(s) BEFORE replacing
+        // the active token in SQLite, so both this cycle's notifications AND
+        // any chained recovery after a second crash keep those references.
+        self.capture_observed_recovery_backups(config, row);
+        let prior_backups: Vec<String> = self
+            .cycle_observed_recovery_backups
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&row.relative_path)
+            .cloned()
+            .unwrap_or_default();
+
         let loaded = self.load_index_checked(config)?;
         let owned = Self::row_owned_keys(row);
         let local_str = config.local_folder.to_string_lossy().into_owned();
@@ -1721,6 +1796,18 @@ impl CloudService {
         // or receipt revocation, so a fence-creation failure leaves the prior
         // baseline intact (7AYfRC).
         let fence_tokens = self.begin_keepboth_fence(&local_str, &config.remote_folder, &owned)?;
+        // Carry forward any still-existing prior backup paths onto the new
+        // fence tokens BEFORE saving/GC so a second crash never orphans them.
+        for prev_bp in &prior_backups {
+            if Path::new(prev_bp).exists() {
+                crate::sync::record_sync_intent_backup(
+                    &local_str,
+                    &config.remote_folder,
+                    &fence_tokens,
+                    prev_bp,
+                )?;
+            }
+        }
         // Persist the exact sibling backup path bound to these fence tokens
         // BEFORE any rename occurs so recovery after an interrupted replace
         // maps this specific file exclusively to its own backup (R3-7).
@@ -3916,6 +4003,9 @@ impl CloudService {
         let plan = self
             .build_sync_plan_with_provider(provider, &config, true)
             .await?;
+        for comparison in &plan.comparisons {
+            self.capture_observed_recovery_backups(&config, comparison);
+        }
         self.record_verified_identical_files(&plan.identical_local_files);
         let comparisons = &plan.comparisons;
 
@@ -5111,6 +5201,11 @@ impl CloudService {
             return Ok(SyncAction::Skip);
         }
 
+        // Snapshot any observed recovery-fence backup mappings BEFORE any
+        // action (PreferRemote / PreferLocal / KeepBoth) can replace or GC
+        // the prior fence token in SQLite.
+        self.capture_observed_recovery_backups(config, comparison);
+
         // Resolve via the shared decision so the executed action and the
         // recorded post-sync baseline are always derived the same way.
         let action = self.resolve_action(config, comparison, policy);
@@ -5432,29 +5527,6 @@ impl CloudService {
                         };
                         match install_result {
                             Ok(installed_proof) => {
-                                if !comparison.recovery_fence_tokens.is_empty() {
-                                    let local_str =
-                                        config.local_folder.to_string_lossy().into_owned();
-                                    if let Ok(backups) = crate::sync::lookup_sync_intent_backups(
-                                        &local_str,
-                                        &config.remote_folder,
-                                        &comparison.recovery_fence_tokens,
-                                    ) {
-                                        for bp in backups {
-                                            if Path::new(&bp).exists() {
-                                                tracing::warn!(
-                                                    "AeroCloud: '{}' recovered after an interrupted replace; previous local copy preserved at '{}'",
-                                                    comparison.relative_path,
-                                                    bp
-                                                );
-                                                self.record_preserved_backup(
-                                                    &comparison.relative_path,
-                                                    &bp,
-                                                );
-                                            }
-                                        }
-                                    }
-                                }
                                 if replacing_existing {
                                     // Record landing metadata BEFORE retiring the
                                     // pre-rename recovery fence, and retire it ONLY
@@ -5961,6 +6033,15 @@ impl CloudService {
             && !comparison.is_dir
         {
             self.note_landed_at(config, &comparison.relative_path, local_rel);
+        }
+        if matches!(
+            action,
+            SyncAction::Upload | SyncAction::Download | SyncAction::KeepBoth
+        ) || (action == SyncAction::Skip
+            && comparison.status == SyncStatus::Identical
+            && !comparison.name_match_blocked)
+        {
+            self.emit_observed_recovery_backups(&comparison.relative_path);
         }
         Ok(action)
     }
