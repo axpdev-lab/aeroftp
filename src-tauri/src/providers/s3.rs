@@ -1021,6 +1021,9 @@ pub struct S3Provider {
     /// Makes a loopback test double answer to the Fastly detector.
     #[cfg(test)]
     force_fastly: bool,
+    /// Makes a loopback test double answer to the Dosya detector.
+    #[cfg(test)]
+    force_dosya: bool,
     /// Makes a loopback test double use one vendor row of `s3_vendor_limits`.
     #[cfg(test)]
     force_vendor_limits: Option<S3VendorLimits>,
@@ -1728,6 +1731,8 @@ impl S3Provider {
             force_tigris: false,
             #[cfg(test)]
             force_fastly: false,
+            #[cfg(test)]
+            force_dosya: false,
             #[cfg(test)]
             force_vendor_limits: None,
             #[cfg(test)]
@@ -2820,6 +2825,26 @@ impl S3Provider {
             return true;
         }
         self.config.endpoint.as_deref().is_some_and(is_fastly_host)
+    }
+
+    /// Detect the S3 gateway of Dosya, by exact host.
+    fn is_dosya_endpoint(&self) -> bool {
+        #[cfg(test)]
+        if self.force_dosya {
+            return true;
+        }
+        self.config.endpoint.as_deref().is_some_and(is_dosya_host)
+    }
+
+    /// Whether `prefix` (with its slash) is a folder of a Dosya workspace.
+    /// Its listings show no folder that holds no file, and its HEAD does.
+    /// Always false on another endpoint.
+    async fn is_dosya_folder(&self, prefix: &str) -> Result<bool, ProviderError> {
+        if !self.is_dosya_endpoint() {
+            return Ok(false);
+        }
+        let response = self.s3_request(Method::HEAD, prefix, None, None).await?;
+        Ok(response.status() == StatusCode::OK)
     }
 
     /// The Fastly region label of the endpoint when it differs from the
@@ -4200,6 +4225,14 @@ impl S3Provider {
         let to_prefix = format!("{}/", to_trimmed);
         if !overwrite && self.key_or_folder_exists(to_trimmed).await? {
             return Err(ProviderError::AlreadyExists(to.to_string()));
+        }
+        // The copies would work and the source folder would stay, with the
+        // empty folders in it that no listing shows.
+        if self.is_dosya_folder(&prefix).await? {
+            return Err(dosya_keeps_folders(
+                from,
+                "a move would leave it behind, and nothing was changed",
+            ));
         }
         // A replace puts a file in place of a file and a folder in place of a
         // folder. A folder here is only a prefix, so the copy of a file onto
@@ -7562,10 +7595,12 @@ impl S3Provider {
         {
             return Ok(true);
         }
+        let prefix = format!("{key}/");
         Ok(!self
-            .list_keys_with_prefix_up_to(&format!("{key}/"), Some(1))
+            .list_keys_with_prefix_up_to(&prefix, Some(1))
             .await?
-            .is_empty())
+            .is_empty()
+            || self.is_dosya_folder(&prefix).await?)
     }
 
     /// The keys under `prefix`: every page, or with `first` only the first
@@ -7771,7 +7806,15 @@ impl S3Provider {
             }
         }
 
-        Ok(all_keys.into_iter().zip(etags).collect())
+        // Dosya lists the file `a.txt` as the key `a.txt/` for the prefix
+        // `a.txt/`, which made a file look like a folder. A real folder is
+        // never listed there under its own key.
+        let phantom = |key: &str| key == prefix && key.ends_with('/') && self.is_dosya_endpoint();
+        Ok(all_keys
+            .into_iter()
+            .zip(etags)
+            .filter(|(key, _)| !phantom(key))
+            .collect())
     }
 }
 
@@ -8660,6 +8703,9 @@ impl StorageProvider for S3Provider {
         }
 
         let key = path.trim_start_matches('/');
+        if key.ends_with('/') && self.is_dosya_folder(key).await? {
+            return Err(dosya_keeps_folders(path, "nothing was changed"));
+        }
         let response = self.s3_request(Method::DELETE, key, None, None).await?;
 
         match response.status() {
@@ -8695,6 +8741,9 @@ impl StorageProvider for S3Provider {
         let content: Vec<&String> = keys.iter().filter(|k| **k != prefix).collect();
         if !content.is_empty() {
             return Err(super::directory_not_empty(path, content.len()));
+        }
+        if self.is_dosya_folder(&prefix).await? {
+            return Err(dosya_keeps_folders(path, "nothing was changed"));
         }
         let mut markers = vec![prefix.clone()];
         let no_slash = path.trim_matches('/').to_string();
@@ -8758,6 +8807,12 @@ impl StorageProvider for S3Provider {
                 "Directory '{}' still contains objects after recursive deletion",
                 path
             )));
+        }
+        if self.is_dosya_folder(&prefix).await? {
+            return Err(dosya_keeps_folders(
+                path,
+                "the files in it are in the Dosya trash, its folders are left empty",
+            ));
         }
         Ok(())
     }
@@ -11939,6 +11994,26 @@ fn fastly_host(endpoint: &str) -> Option<String> {
 
 fn is_fastly_host(endpoint: &str) -> bool {
     fastly_host(endpoint).is_some()
+}
+
+/// Whether the endpoint is Dosya's (`https://api.dosya.dev/s3`), never a
+/// host that only contains the name.
+fn is_dosya_host(endpoint: &str) -> bool {
+    url::Url::parse(endpoint)
+        .ok()
+        .filter(|url| url.has_host())
+        .or_else(|| url::Url::parse(&format!("https://{endpoint}")).ok())
+        .and_then(|url| url.host_str().map(str::to_ascii_lowercase))
+        .is_some_and(|host| host == "api.dosya.dev")
+}
+
+/// The Dosya S3 gateway answers success to every DELETE of a folder and
+/// keeps the folder (measured 2026-12-22: single and batch, empty or not).
+fn dosya_keeps_folders(path: &str, done: &str) -> ProviderError {
+    ProviderError::NotSupported(format!(
+        "Dosya cannot delete folders over S3, so '{path}' is still there: {done}. Use a Dosya \
+         API, SFTP or WebDAV profile for its folders"
+    ))
 }
 
 /// The region label of a Fastly regional endpoint (`us-east` for
@@ -17636,6 +17711,21 @@ mod tests {
         MemObjects,
         std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     ) {
+        provider_on_memory_bucket_as(objects, false).await
+    }
+
+    /// [`provider_on_memory_bucket`], or with `dosya` one that treats folders
+    /// (keys that end in `/`) as the Dosya gateway did on 2026-12-22: they
+    /// are in no listing, HEAD finds them, a DELETE answers 204 and keeps
+    /// them, and a file is listed as `name/` for the prefix `name/`.
+    async fn provider_on_memory_bucket_as(
+        objects: &[(&str, &str)],
+        dosya: bool,
+    ) -> (
+        S3Provider,
+        MemObjects,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    ) {
         use std::sync::{Arc, Mutex};
         let bucket: MemObjects = Arc::new(Mutex::new(
             objects
@@ -17696,8 +17786,14 @@ mod tests {
                                 .get("continuation-token")
                                 .and_then(|t| t.parse().ok())
                                 .unwrap_or(0);
-                            let matching: Vec<&String> =
-                                store.keys().filter(|k| k.starts_with(&prefix)).collect();
+                            let mut matching: Vec<&String> = store
+                                .keys()
+                                .filter(|k| k.starts_with(&prefix) && !(dosya && k.ends_with('/')))
+                                .collect();
+                            let file = prefix.strip_suffix('/');
+                            if dosya && file.is_some_and(|file| store.contains_key(file)) {
+                                matching.insert(0, &prefix);
+                            }
                             let page: Vec<&&String> =
                                 matching.iter().skip(skip).take(max).collect();
                             let truncated = skip + page.len() < matching.len();
@@ -17755,7 +17851,9 @@ mod tests {
                             reply(200, &[], b"<CopyObjectResult></CopyObjectResult>".to_vec())
                         }
                         "DELETE" => {
-                            store.remove(&key);
+                            if !(dosya && key.ends_with('/')) {
+                                store.remove(&key);
+                            }
                             reply(204, &[], Vec::new())
                         }
                         _ => reply(405, &[], Vec::new()),
@@ -17769,7 +17867,84 @@ mod tests {
         });
         let mut provider = make_provider(Some(&format!("http://{addr}")));
         provider.connected = true;
+        provider.force_dosya = dosya;
         (provider, bucket, log)
+    }
+
+    #[test]
+    fn only_the_dosya_host_is_a_dosya_endpoint() {
+        for endpoint in [
+            "https://api.dosya.dev/s3",
+            "api.dosya.dev/s3",
+            "https://API.dosya.dev",
+        ] {
+            assert!(is_dosya_host(endpoint), "{endpoint}");
+        }
+        for endpoint in [
+            "https://api.dosya.dev.example.com/s3",
+            "https://example.com/api.dosya.dev",
+            "https://notapi.dosya.dev",
+            "https://s3.example.com",
+        ] {
+            assert!(!is_dosya_host(endpoint), "{endpoint}");
+        }
+    }
+
+    /// The file was taken for a folder, and its rename failed on `a.txt/`.
+    #[tokio::test]
+    async fn a_file_on_dosya_is_renamed_as_a_file() {
+        for replace in [false, true] {
+            let (mut provider, bucket, _) =
+                provider_on_memory_bucket_as(&[("d/", ""), ("d/a.txt", "A")], true).await;
+            if replace {
+                provider.replace("/d/a.txt", "/d/b.txt").await.unwrap();
+            } else {
+                provider.rename("/d/a.txt", "/d/b.txt").await.unwrap();
+            }
+            let bucket = bucket.lock().unwrap().clone();
+            assert_eq!(bucket.keys().collect::<Vec<_>>(), ["d/", "d/b.txt"]);
+        }
+    }
+
+    /// Dosya answers success and keeps the folder: a move left it behind and
+    /// a delete was reported as done.
+    #[tokio::test]
+    async fn a_dosya_folder_is_never_reported_as_moved_or_deleted() {
+        let objects = [("d/", ""), ("d/a.txt", "A"), ("d/e/", ""), ("f", "F")];
+        let (mut provider, bucket, log) = provider_on_memory_bucket_as(&objects, true).await;
+        for (outcome, what) in [
+            (provider.rename("/d", "/new").await, "a folder with a file"),
+            (provider.rename("/d/e", "/new").await, "an empty folder"),
+            (provider.rmdir("/d/e").await, "rmdir"),
+            (provider.delete("/d/e/").await, "delete"),
+        ] {
+            assert!(
+                matches!(&outcome, Err(ProviderError::NotSupported(why)) if why.contains("nothing was changed")),
+                "{what}: {outcome:?}"
+            );
+        }
+        // The name of an empty folder is taken.
+        let taken = provider.rename("/f", "/d/e").await;
+        assert!(
+            matches!(taken, Err(ProviderError::AlreadyExists(_))),
+            "{taken:?}"
+        );
+        let sent = log.lock().unwrap().clone();
+        assert!(
+            !sent
+                .iter()
+                .any(|r| r.starts_with("PUT") || r.starts_with("DELETE")),
+            "{sent:?}"
+        );
+        assert_eq!(bucket.lock().unwrap().len(), objects.len());
+
+        let outcome = provider.rmdir_recursive("/d").await;
+        assert!(
+            matches!(&outcome, Err(ProviderError::NotSupported(why)) if why.contains("left empty")),
+            "{outcome:?}"
+        );
+        let left = bucket.lock().unwrap().clone();
+        assert_eq!(left.keys().collect::<Vec<_>>(), ["d/", "d/e/", "f"]);
     }
 
     // ---- Tigris (preset tests: detector, signed headers, rename, usage) ----
