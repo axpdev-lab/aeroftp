@@ -2,6 +2,7 @@
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
 import { runCompletionRefresh, runTrackedSync } from './completionRefresh';
+import { unlockCount } from './unlockCount';
 import { createFileBatchDispatcher, rearmedOnUserAction } from '../components/transferQueueActions';
 import { isTargetChangedRefusal } from './targetChanged';
 import { localPanelShows } from './localSelection';
@@ -516,7 +517,7 @@ it.each(['settled', 'stopped', 'retargeted', 'removed', 'cancelled', 'completed'
     const { code } = await transformWithOxc(app.slice(start, end), 'queue-after-cancellation.ts');
     let settle!: () => void; const pending = new Promise<void>(resolve => { settle = resolve; }); let problem: string | null = null;
     let row: { status: string } | undefined = { status: 'pending' };
-    const context = { useLatestCallback: (fn: unknown) => fn, syncCancelPendingRef: { current: null as Promise<void> | null },
+    const context = { useLatestCallback: (fn: unknown) => fn, unlockCount, syncCancelPendingRef: { current: null as Promise<void> | null },
         syncRunnerPendingRef: { current: pending as Promise<void> | null }, runTrackedSync, runDeltaGate,
         stopCountRef: { current: 0 }, stopAllCountRef: { current: 0 }, syncPreflightPendingRef: { current: null as symbol | null }, setSyncPreflightPending: vi.fn(), batchGenerationRef: { current: 0 }, transfersInFlightRef: { current: 0 }, batchOperationPendingRef: { current: null as Promise<void> | null }, queuedTargetProblem: () => problem, transferQueue: { getItemNow: () => row, failTransfer: vi.fn(), cancelTransfer: vi.fn() }, t: (key: string) => key };
     const bind = new Function(...Object.keys(context), `${code};return boundToQueuedServer;`)(...Object.values(context));
@@ -576,7 +577,7 @@ it('does not rearm Retry after native Stop acknowledgement until the actual sync
         return undefined as T;
     });
     const retried = vi.fn();
-    const context = {
+    const context = { unlockCount,
         runTrackedSync, runDeltaGate, runCompletionRefresh, runRemoteSync, runFiles: [file('first'), file('later', 'delete-remote')],
         runDirs: { local: [], remote: [] }, runConfig: config(), opts: {}, invoke, deltaStats: new Map(),
         batchCancelledRef, cancelLevelRef, epoch: 1, ownerBinding: 'test-owner', checkTarget: vi.fn(),
@@ -734,7 +735,7 @@ it.each(['stop-pending', 'stop-retry', 'timeout-pending', 'timeout-read'] as con
         let finishCancel!: () => void; const nativeCancellation = new Promise<void>(resolve => { finishCancel = resolve; });
         let queueActive = false;
         const retryExecution = vi.fn(() => { queueActive = true; });
-        const context = {
+        const context = { unlockCount,
             runFiles: [], runDirs: { local: [], remote: [] }, runConfig: { localRoot: '/A' }, opts: {},
             batchCancelledRef: { current: false }, deltaStats: new Map(), invoke: vi.fn(() => scenario === 'stop-retry' ? nativeCancellation : Promise.resolve()),
             syncRunQueueBridge: () => ({}), transferQueue: {

@@ -38646,6 +38646,7 @@ pub fn run() {
             provider_commands::provider_chmod,
             provider_commands::provider_connection_generation,
             provider_commands::provider_gui_target_epoch,
+            provider_commands::provider_gui_overlay_epoch,
             provider_commands::provider_gui_target_binding,
             provider_commands::provider_gui_verify_resume_owner,
             provider_commands::provider_server_copy,

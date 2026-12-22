@@ -264,6 +264,7 @@ import { MountManagerDialog } from './components/MountManagerDialog';
 import { SettingsPanel } from './components/SettingsPanel';
 import { StatusBar } from './components/StatusBar';
 import { TransferQueue, useTransferQueue } from './components/TransferQueue';
+import { unlockCount } from './utils/unlockCount';
 import { createFileBatchDispatcher, dispatchGuardForGesture, rearmedOnUserAction } from './components/transferQueueActions';
 import { useCircuitBreaker } from './hooks/useCircuitBreaker';
 import { RECONNECT_ERROR_KINDS, formatTransferErrorReason, getErrorKindI18nKey, redactCredentialParams, sanitizeTransferErrorText, withoutErrorTag } from './utils/transferErrorClassifier';
@@ -5073,13 +5074,14 @@ const App: React.FC = () => {
     if (sess?.savedServerId) {
       const savedId = sess.savedServerId;
       void (async () => {
-        // The GUI target epoch moves on every lock, clear, re-arm and
-        // connection change. Read when the attempt starts, it tells whether
+        // The overlay epoch moves on every overlay lock, clear, re-arm and
+        // connection change, and not when an unlock of the app renews the
+        // connection. Read when the attempt starts, it tells whether
         // anything else decided the overlay while this attempt was waiting.
         let startEpoch: number | null = null;
         try {
-          startEpoch = await invoke<number>('provider_gui_target_epoch');
-          const rearm = await invoke<{ scope: string; kind: 'rclone-crypt' | 'aerocrypt'; guiTargetEpoch: number }>(
+          startEpoch = await invoke<number>('provider_gui_overlay_epoch');
+          const rearm = await invoke<{ scope: string; kind: 'rclone-crypt' | 'aerocrypt'; guiOverlayEpoch: number }>(
             'provider_rearm_cached_crypt_overlay',
           );
           // The folder as the panel lists it: the cache keeps the one applied.
@@ -5091,7 +5093,7 @@ const App: React.FC = () => {
           // being placed moved the target past this re-arm: that one decided
           // the overlay, so this attempt publishes nothing. No await follows
           // the check, so nothing can land between it and the state below.
-          if (await invoke<number>('provider_gui_target_epoch') !== rearm.guiTargetEpoch) return;
+          if (await invoke<number>('provider_gui_overlay_epoch') !== rearm.guiOverlayEpoch) return;
           const vaultId = cryptOverlaySentinel(rearm.kind, savedId);
           if (rearm.kind === 'rclone-crypt') {
             setAeroCryptVaultId(null);
@@ -5107,7 +5109,7 @@ const App: React.FC = () => {
         } catch {
           // A lock, a connection change or another re-arm since this attempt
           // started decided the overlay: no re-derive behind it.
-          const liveEpoch = await invoke<number>('provider_gui_target_epoch').catch(() => null);
+          const liveEpoch = await invoke<number>('provider_gui_overlay_epoch').catch(() => null);
           if (startEpoch === null || liveEpoch !== startEpoch) return;
           // Cache miss (different connection, disconnect, or hard lock). The
           // profile's binding re-derives only the vault it describes: an overlay
@@ -13021,6 +13023,7 @@ const App: React.FC = () => {
   // after the restore: it runs with the queue and the transfers of now.
   const retryRestoredEntry = useLatestCallback(async (id: string, entry: TransferQueueJournalEntryDto) => {
     const stops = stopCountRef.current;
+    const unlocks = unlockCount();
     while (syncRunnerPendingRef.current || syncCancelPendingRef.current) await (syncRunnerPendingRef.current ?? syncCancelPendingRef.current);
     if (stopCountRef.current !== stops) {
       // As for a queued row (`boundToQueuedServer`): stopped while it waited
@@ -13029,6 +13032,11 @@ const App: React.FC = () => {
       return;
     }
     if (transferQueue.getItemNow(id)?.status !== 'pending') return;
+    // Clicked before a lock: the unlock does not start it. Checked again until
+    // the transfer has read its target, which the backend then holds it to.
+    const checkUnlock = () => {
+      if (unlockCount() !== unlocks) throw new QueuedTargetChangedError(t('toast.remoteTargetChanged'));
+    };
     const direction = entry.direction === 'upload' ? 'upload' : 'download';
     transferQueue.startTransfer(id);
     // Set only once downloadFile/uploadFile is entered: an error before that
@@ -13058,6 +13066,9 @@ const App: React.FC = () => {
         }
         ownership = { profileId: entry.profile_id, generation, requireOverlay, cryptScope };
       }
+      checkUnlock();
+      const checkTarget = queuedTargetGuard(snapshotQueuedTarget());
+      const onDispatch = () => { checkTarget(); checkUnlock(); };
       if (direction === 'download') {
         enteredTransfer = true;
         await downloadFile(
@@ -13069,6 +13080,7 @@ const App: React.FC = () => {
           false,
           'throw',
           ownership,
+          onDispatch,
         );
       } else {
         // Option (a): explicit remote dir from the journal.
@@ -13083,6 +13095,7 @@ const App: React.FC = () => {
           parentDir(entry.remote_path, 'remote') || undefined,
           'throw',
           ownership,
+          onDispatch,
         );
       }
       transferQueue.completeTransfer(id);
@@ -13227,6 +13240,7 @@ const App: React.FC = () => {
    *  the reason instead, and runs again once that target is live. */
   const boundToQueuedServer = useLatestCallback((queuedFor: QueuedTarget, id: string, run: () => unknown): (() => Promise<void>) => async () => {
     const stops = stopCountRef.current;
+    const unlocks = unlockCount();
     while (syncRunnerPendingRef.current || syncCancelPendingRef.current) await (syncRunnerPendingRef.current ?? syncCancelPendingRef.current);
     if (stopCountRef.current !== stops) {
       // Stopped while it waited for a sync run: the row Start or Retry set
@@ -13235,7 +13249,9 @@ const App: React.FC = () => {
       return;
     }
     if (transferQueue.getItemNow(id)?.status !== 'pending') return;
-    const problem = queuedTargetProblem(queuedFor);
+    // Clicked before a lock, it waited past the unlock: `run` would read the
+    // target the unlock renewed, and write without a click made after it.
+    const problem = unlockCount() !== unlocks ? 'toast.remoteTargetChanged' : queuedTargetProblem(queuedFor);
     if (problem) {
       transferQueue.failTransfer(id, t(problem));
       return;
@@ -13646,6 +13662,9 @@ const App: React.FC = () => {
 
     for (const group of groups) {
       const { profileId, ids: groupIds } = group;
+      // An unlock ends what was clicked before the lock: the rows stay
+      // restored, for a new Resume. The answer to the dialog is a new click.
+      let unlocks = unlockCount();
 
       if (!profileId) {
         // Ad-hoc / quick-connect journal entries: only resume if already live.
@@ -13690,6 +13709,7 @@ const App: React.FC = () => {
           if (!entry) return;
           const requireOverlay = await restoredTransferRequiresOverlay(profile, entry.remote_path, cryptScope, placeRemote);
           if (!await waitForLiveProfile(profileId, requireOverlay)) return;
+          if (unlockCount() !== unlocks) return;
           transferQueue.clearRestoredFlags([id]);
           logResume(1, profile.name);
           fireRetryCallbacks([id], profileId, requireOverlay);
@@ -13720,6 +13740,7 @@ const App: React.FC = () => {
         });
       });
       if (!confirmed) continue;
+      unlocks = unlockCount();
 
       const ok = await connectSavedProfileForResume(profile, false);
       if (!ok || !isLiveOnProfile(profileId)) continue;
@@ -13885,13 +13906,20 @@ const App: React.FC = () => {
   // Retry all failed items in queue
   const retryAllFailedItems = async () => {
     const stops = stopCountRef.current;
+    const unlocks = unlockCount();
     while (syncRunnerPendingRef.current || syncCancelPendingRef.current) await (syncRunnerPendingRef.current ?? syncCancelPendingRef.current);
-    if (stopCountRef.current !== stops) return;
+    if (stopCountRef.current !== stops || unlockCount() !== unlocks) return;
     const failedIds = transferQueue.retryAllFailed();
     // A Stop during these retries ends them. The flag of a batch stopped
     // before stays set, and would end them before the first.
     for (const id of failedIds) {
       if (stopCountRef.current !== stops) break;
+      if (unlockCount() !== unlocks) {
+        // Locked and unlocked during the retries: this click does not start
+        // the rows still waiting.
+        if (transferQueue.getItemNow(id)?.status === 'pending') transferQueue.failTransfer(id, t('toast.remoteTargetChanged'));
+        continue;
+      }
       const cb = retryCallbacksRef.current.get(id);
       if (cb) await cb();
     }
@@ -16342,11 +16370,20 @@ const App: React.FC = () => {
     const statusOf = (id: string) => queueItemsRef.current.find(q => q.id === id)?.status;
     const batchIds = enqueue(entries, staged);
     const singleIds = enqueue(singles, staged);
+    // A Retry pressed while its file was being sent waits for that: an unlock
+    // meanwhile ends it.
+    const unlockEnds = {
+      gesture: () => {
+        const unlocks = unlockCount();
+        return () => unlockCount() === unlocks;
+      },
+      expired: (id: string) => transferQueue.failTransfer(id, t('toast.remoteTargetChanged')),
+    };
     const batchDispatcher = createFileBatchDispatcher({
-      ids: batchIds, entries, run: launchBatch, statusOf, firstStartRunsAll: staged,
+      ids: batchIds, entries, run: launchBatch, statusOf, firstStartRunsAll: staged, ...unlockEnds,
     });
     const singleDispatcher = createFileBatchDispatcher({
-      ids: singleIds, entries: singles, run: runSingles, statusOf, firstStartRunsAll: staged,
+      ids: singleIds, entries: singles, run: runSingles, statusOf, firstStartRunsAll: staged, ...unlockEnds,
     });
     // A Start of staged rows or a Retry clears a Stop left from an earlier
     // transfer when the user acts; a Stop during this run still holds.
@@ -21654,8 +21691,9 @@ const App: React.FC = () => {
           onRemoveItem={transferQueue.removeItem}
           onRetryItem={async (id: string) => {
             const stops = stopCountRef.current;
+            const unlocks = unlockCount();
             while (syncRunnerPendingRef.current || syncCancelPendingRef.current) await (syncRunnerPendingRef.current ?? syncCancelPendingRef.current);
-            if (stopCountRef.current !== stops) return;
+            if (stopCountRef.current !== stops || unlockCount() !== unlocks) return;
             const item = transferQueue.getItemNow(id);
             if (!item || (item.status !== 'error' && !(item.restored && item.status === 'pending'))) return;
             // TQ-7c: restored items go through smart resume (auto-connect).

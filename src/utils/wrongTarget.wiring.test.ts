@@ -2,6 +2,7 @@
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
 import { transformWithOxc } from 'vite';
+import { unlockCount } from './unlockCount';
 import { describe, expect, it, vi } from 'vitest';
 import { isDeletionCancelled } from './localTrash';
 import { splitForFileBatch } from './fileBatchRouting';
@@ -127,6 +128,7 @@ describe('a queued transfer', () => {
         const session = { id: 'A', connectionParams: { ...queued }, cryptOverlay: vault as Overlay };
         const ctx = {
             useLatestCallback: (fn: unknown) => fn, syncCancelPendingRef: { current: null }, syncRunnerPendingRef: { current: null }, stopCountRef: { current: 0 },
+            unlockCount,
             isConnected: true,
             remoteConnectPhaseRef: { current: false }, backendTeardownsRef: { current: 0 }, backendUncertainRef: { current: false }, backendConfirmationsRef: { current: 0 },
             sessions: [session],

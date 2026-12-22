@@ -203,6 +203,9 @@ pub struct ProviderState {
     /// Unlike `connection_generation`, this also covers view-only overlay changes
     /// and the legacy FTP manager without invalidating cached overlay keys.
     gui_target_epoch: AtomicU64,
+    /// How many of its steps only gave the connection back to its account
+    /// (see [`Self::renew_gui_owner_after_unlock`]).
+    gui_owner_renewals: AtomicU64,
     /// The account the GUI's connection belongs to, with the transport that
     /// published it: each transport's disconnect retires its own owner only.
     gui_owner_context:
@@ -292,6 +295,7 @@ impl ProviderState {
             overlay_activation_id: std::sync::Mutex::new(None),
             connection_generation: Arc::new(AtomicU64::new(0)),
             gui_target_epoch: AtomicU64::new(0),
+            gui_owner_renewals: AtomicU64::new(0),
             gui_owner_context: std::sync::Mutex::new(None),
             gui_process_nonce: uuid::Uuid::new_v4().to_string(),
             legacy_owner_binding: std::sync::Mutex::new(None),
@@ -679,13 +683,15 @@ impl ProviderState {
     /// Give the live connection back to the account that opened it, once that
     /// account has unlocked the same vault again. The GUI target advances, so
     /// whatever carries the target it read before the lock stays refused: a
-    /// clipboard, a batch going on by itself, an open dialog. A gesture made
-    /// after the unlock reads the target anew and is accepted, also on a queue
-    /// row (Start, Retry) or an editor (Save) from before the lock, as after a
-    /// reconnect to the same server. Another vault, another account (one
-    /// switched away from and back to included) or a connection replaced
-    /// meanwhile renews nothing. The transport and its paths do not change, so
-    /// this does not wait for the operations holding a pin.
+    /// clipboard, a GUI batch admitting its next file, an open dialog. A native
+    /// bulk call admitted before the lock runs to its end, as it did before the
+    /// renewal. A gesture made after the unlock reads the target anew and is
+    /// accepted, also on a queue row (Start, Retry) or an editor (Save) from
+    /// before the lock, as after a reconnect to the same server. Another vault,
+    /// another account (one switched away from and back to included) or a
+    /// connection replaced meanwhile renews nothing. The transport and its
+    /// paths do not change, so this does not wait for the operations holding a
+    /// pin.
     pub(crate) fn renew_gui_owner_after_unlock(&self) -> bool {
         let live = self
             .gui_owner_context
@@ -720,6 +726,7 @@ impl ProviderState {
                 // Before the owner: a pin reads the owner and then the epoch,
                 // so one that finds the renewed owner finds this epoch too.
                 self.advance_gui_target();
+                self.gui_owner_renewals.fetch_add(1, Ordering::SeqCst);
                 *slot = Some((source, now));
                 Ok(true)
             })
@@ -990,6 +997,19 @@ impl ProviderState {
     /// the target stays the same.
     pub(crate) fn advance_gui_target(&self) {
         self.gui_target_epoch.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// The target epoch without the steps of a renewal, which leaves the
+    /// overlay as it is: what a page that armed one compares, so an unlock
+    /// meanwhile does not make it drop the answer. A renewal takes both of its
+    /// steps under this lock.
+    fn gui_overlay_epoch(&self) -> u64 {
+        let _renewal = self
+            .gui_owner_context
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.gui_target_epoch.load(Ordering::SeqCst)
+            - self.gui_owner_renewals.load(Ordering::SeqCst)
     }
 
     /// The provider in the slot moved to another tree without a reconnect
@@ -4322,10 +4342,11 @@ pub struct RearmCryptOverlayResult {
     pub scope: String,
     /// Wire tag: `"rclone-crypt"` | `"aerocrypt"`.
     pub kind: String,
-    /// The GUI target epoch this re-arm set. Any lock, clear, re-arm or
+    /// The overlay epoch this re-arm set. Any overlay lock, clear, re-arm or
     /// connection change after it moves the epoch on, so the window publishes
-    /// the re-armed state only while the live epoch still equals this one.
-    pub gui_target_epoch: u64,
+    /// the re-armed state only while the live epoch still equals this one. An
+    /// unlock of the app that renews the connection does not move it.
+    pub gui_overlay_epoch: u64,
 }
 
 /// Instant re-arm from the connection-scoped key cache: re-wrap the live raw
@@ -4354,7 +4375,7 @@ async fn provider_rearm_cached_crypt_overlay_inner(
         .cached_overlay_for_rearm()
         .ok_or_else(|| "no cached overlay key for this connection".to_string())?;
     state.advance_gui_target();
-    let gui_target_epoch = state.gui_target_epoch.load(Ordering::SeqCst);
+    let gui_overlay_epoch = state.gui_overlay_epoch();
     // Revert any existing overlay first so we never stack two decorators, then
     // take the raw inner, wrap it with the cached keys, and put it back.
     crate::crypt_overlay_provider::clear_overlay_in_place(&mut guard);
@@ -4370,7 +4391,7 @@ async fn provider_rearm_cached_crypt_overlay_inner(
     Ok(RearmCryptOverlayResult {
         scope,
         kind,
-        gui_target_epoch,
+        gui_overlay_epoch,
     })
 }
 
@@ -10023,6 +10044,15 @@ pub async fn provider_gui_target_epoch(state: State<'_, ProviderState>) -> Resul
     let _target = state.transfer_owner_gate.read().await;
     state.observe_target_poison();
     Ok(state.gui_target_epoch.load(Ordering::SeqCst))
+}
+
+/// What tells a page that armed the overlay whether anything else decided it
+/// since: see [`ProviderState::gui_overlay_epoch`].
+#[tauri::command]
+pub async fn provider_gui_overlay_epoch(state: State<'_, ProviderState>) -> Result<u64, String> {
+    let _target = state.transfer_owner_gate.read().await;
+    state.observe_target_poison();
+    Ok(state.gui_overlay_epoch())
 }
 
 /// Change a remote entry's permission bits through the active provider
@@ -33281,7 +33311,7 @@ mod overlay_activation_generation_tests {
     /// moves the epoch on: the window compares the two before it shows the
     /// overlay as unlocked.
     #[tokio::test]
-    async fn a_rearm_answers_the_gui_target_epoch_it_set() {
+    async fn a_rearm_answers_the_overlay_epoch_it_set() {
         use crate::crypt_overlay_provider::tests::{NextcloudStandIn, NC_ROOT};
         let server = NextcloudStandIn::start(&[("Vault", true)]).await;
         let url = format!("{}{NC_ROOT}", server.origin);
@@ -33295,26 +33325,20 @@ mod overlay_activation_generation_tests {
         provider_apply_crypt_overlay_inner(&state, params)
             .await
             .unwrap();
-        let before = state.gui_target_epoch.load(Ordering::SeqCst);
+        let before = state.gui_overlay_epoch();
         let rearm = provider_rearm_cached_crypt_overlay_inner(&state)
             .await
             .unwrap();
-        assert!(rearm.gui_target_epoch > before);
+        assert!(rearm.gui_overlay_epoch > before);
+        assert_eq!(rearm.gui_overlay_epoch, state.gui_overlay_epoch());
         assert_eq!(
-            rearm.gui_target_epoch,
-            state.gui_target_epoch.load(Ordering::SeqCst)
-        );
-        assert_eq!(
-            serde_json::to_value(&rearm).unwrap()["guiTargetEpoch"],
-            serde_json::json!(rearm.gui_target_epoch)
+            serde_json::to_value(&rearm).unwrap()["guiOverlayEpoch"],
+            serde_json::json!(rearm.gui_overlay_epoch)
         );
         clear_crypt_overlay_with_wait(&state, true, Duration::from_secs(5))
             .await
             .unwrap();
-        assert_ne!(
-            rearm.gui_target_epoch,
-            state.gui_target_epoch.load(Ordering::SeqCst)
-        );
+        assert_ne!(rearm.gui_overlay_epoch, state.gui_overlay_epoch());
     }
 
     #[tokio::test]
@@ -36265,6 +36289,30 @@ mod owner_after_unlock_tests {
         assert!(state.renew_gui_owner_after_unlock());
         assert!(accepts(&state, epoch(&state)));
         assert!(!accepts(&state, before), "prepared before the lock");
+    }
+
+    /// A page that armed the overlay before an unlock still publishes it: the
+    /// renewal moves the target, and leaves the overlay as it is.
+    #[test]
+    fn a_renewal_moves_the_target_and_not_the_overlay() {
+        if !in_isolated_child(
+            "provider_commands::owner_after_unlock_tests::\
+             a_renewal_moves_the_target_and_not_the_overlay",
+        ) {
+            return;
+        }
+        let _session = partitions::test_lock();
+        let (_conn, _) = open_first_account();
+        let state = connected();
+        let (target, overlay) = (epoch(&state), state.gui_overlay_epoch());
+        CredentialStore::lock();
+        CredentialStore::unlock_with_master(MASTER, None).unwrap();
+        assert!(state.renew_gui_owner_after_unlock());
+        assert_eq!(epoch(&state), target + 1);
+        assert_eq!(state.gui_overlay_epoch(), overlay);
+        // A lock, a clear or another connection still moves both.
+        state.advance_gui_target();
+        assert_eq!(state.gui_overlay_epoch(), overlay + 1);
     }
 
     /// The lock screen does not wait for an import, which holds the list for

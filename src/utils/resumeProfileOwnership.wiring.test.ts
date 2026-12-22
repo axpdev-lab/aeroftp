@@ -3,6 +3,7 @@
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
 import { act, createElement } from 'react';
+import { noteUnlock, unlockCount } from './unlockCount';
 import { createRoot } from 'react-dom/client';
 import { afterEach, expect, it, vi } from 'vitest';
 import { transformWithOxc } from 'vite';
@@ -161,7 +162,7 @@ it('captures a backend generation only while the intended profile stays ready', 
     const failTransfer = vi.fn();
     const completeTransfer = vi.fn();
     let live = true;
-    const ctx = { useLatestCallback: (fn: unknown) => fn, syncCancelPendingRef: { current: null }, syncRunnerPendingRef: { current: null }, stopCountRef: { current: 0 }, transferQueue: { getItemNow: () => ({ status: 'pending' }), startTransfer: vi.fn(), failTransfer, completeTransfer },
+    const ctx = { useLatestCallback: (fn: unknown) => fn, unlockCount, queuedTargetGuard: () => () => {}, snapshotQueuedTarget: () => ({}), QueuedTargetChangedError: Error, syncCancelPendingRef: { current: null }, syncRunnerPendingRef: { current: null }, stopCountRef: { current: 0 }, transferQueue: { getItemNow: () => ({ status: 'pending' }), startTransfer: vi.fn(), failTransfer, completeTransfer },
         restoredTransferCryptScope, restoredTransferRequiresOverlay, placeRemote: async (path: string) => path, restoredTransferLoginFolder: async () => null, loadSavedServerProfiles: async () => [{ id: 'profile-A' }], isLiveOnProfile: () => live,
         invoke: vi.fn(async () => { live = false; return 7; }), downloadFile, uploadFile: vi.fn(),
         parentDir: () => '/local', batchCancelledRef: { current: false }, notify: { error: vi.fn(), errorToastOnly: vi.fn() }, toastError: vi.fn(), showToastNotifications: true, withoutErrorTag: (s: string) => s, t: (s: string) => s,
@@ -194,7 +195,7 @@ it('resumes plaintext siblings immediately while encrypted entries wait for thei
     const encrypted = new Promise<boolean>(resolve => { unlock = resolve; });
     const fireRetryCallbacks = vi.fn();
     const clearRestoredFlags = vi.fn();
-    const ctx = { groupIds: ['crypt', 'plain'], profileId: 'A', profile: { name: 'A', username: 'u', aeroCryptOverlay: { enabled: true, remoteScope: '/vault' } },
+    const ctx = { unlockCount, unlocks: unlockCount(), groupIds: ['crypt', 'plain'], profileId: 'A', profile: { name: 'A', username: 'u', aeroCryptOverlay: { enabled: true, remoteScope: '/vault' } },
         journalDescriptorsRef: { current: new Map([['crypt', { remote_path: '/vault/opaque' }], ['plain', { remote_path: '/public/f.txt' }]]) },
         restoredTransferCryptScope, restoredTransferRequiresOverlay, placeRemote: async (path: string) => path, restoredTransferLoginFolder: async () => null, waitForLiveProfile: (_id: string, crypt: boolean) => crypt ? encrypted : Promise.resolve(true),
         transferQueue: { clearRestoredFlags }, logResume: vi.fn(), fireRetryCallbacks };
@@ -209,17 +210,58 @@ it('resumes plaintext siblings immediately while encrypted entries wait for thei
     expect(fireRetryCallbacks).toHaveBeenLastCalledWith(['crypt'], 'A', true);
 });
 
+// #1774 CodeRabbit: an unlock lets the open connection write again, so what was
+// clicked before the lock must not start after it.
+it('leaves a restored row for a new Resume when the app was unlocked while it waited', async () => {
+    const code = (await transformWithOxc(block('      const resumeOwnedEntries =', '      if (isLiveOnProfile(profileId))'), 'resume-unlock.ts')).code;
+    const transferQueue = { clearRestoredFlags: vi.fn() };
+    const fireRetryCallbacks = vi.fn();
+    const ctx = { unlockCount, unlocks: unlockCount(), groupIds: ['plain'], profileId: 'A', profile: { name: 'A', username: 'u' },
+        journalDescriptorsRef: { current: new Map([['plain', { remote_path: '/public/f.txt' }]]) },
+        restoredTransferCryptScope, restoredTransferRequiresOverlay, placeRemote: async (path: string) => path, restoredTransferLoginFolder: async () => null,
+        waitForLiveProfile: async () => { noteUnlock(); return true; }, transferQueue, logResume: vi.fn(), fireRetryCallbacks };
+    await new Function(...Object.keys(ctx), `${code}; return resumeOwnedEntries;`)(...Object.values(ctx))();
+    expect(fireRetryCallbacks).not.toHaveBeenCalled();
+    expect(transferQueue.clearRestoredFlags).not.toHaveBeenCalled();
+});
+
+it.each(['before', 'after'] as const)('does not send a restored entry clicked before an unlock that came %s it was handed over', async when => {
+    const code = (await transformWithOxc(block('  const retryRestoredEntry =', '  // Queues the restorable entries'), 'retry-unlock.ts')).code;
+    let sent = 0;
+    // The transfer checks what it is given right before it reads its target.
+    const downloadFile = vi.fn(async (...args: unknown[]) => {
+        if (when === 'after') noteUnlock();
+        (args[8] as () => void)();
+        sent += 1;
+        return true;
+    });
+    const failTransfer = vi.fn();
+    const ctx = { useLatestCallback: (fn: unknown) => fn, unlockCount, queuedTargetGuard: () => () => {}, snapshotQueuedTarget: () => ({}), QueuedTargetChangedError: Error,
+        syncCancelPendingRef: { current: null }, syncRunnerPendingRef: { current: null }, stopCountRef: { current: 0 },
+        transferQueue: { getItemNow: () => ({ status: 'pending' }), startTransfer: vi.fn(), failTransfer, completeTransfer: vi.fn() },
+        loadSavedServerProfiles: async () => { if (when === 'before') noteUnlock(); return [{ id: 'A', username: 'u' }]; },
+        restoredTransferCryptScope, restoredTransferRequiresOverlay, placeRemote: async (path: string) => path, restoredTransferLoginFolder: async () => null, isLiveOnProfile: () => true,
+        invoke: vi.fn(async () => 17), downloadFile, uploadFile: vi.fn(), parentDir: () => '/local', batchCancelledRef: { current: false },
+        notify: { errorToastOnly: vi.fn() }, t: (key: string) => key, humanLog: { logRaw: vi.fn() }, displayPathForRestore, formatTransferErrorReason, isCancelledTransferError: () => false };
+    const retry = new Function(...Object.keys(ctx), `${code}; return retryRestoredEntry;`)(...Object.values(ctx));
+    await retry('entry', { direction: 'download', profile_id: 'A', filename: 'f', remote_path: '/public/f', local_path: '/local/f' });
+    // Known before the transfer is entered, it asks no overwrite question.
+    expect(downloadFile).toHaveBeenCalledTimes(when === 'before' ? 0 : 1);
+    expect(sent).toBe(0);
+    expect(failTransfer).toHaveBeenCalledWith('entry', expect.stringContaining('toast.remoteTargetChanged'));
+});
+
 it('retries an out-of-scope entry with backend profile identity but without requiring crypt', async () => {
     const code = (await transformWithOxc(block('  const retryRestoredEntry =', '  // Queues the restorable entries'), 'retry-plaintext.ts')).code;
     const downloadFile = vi.fn(async () => true);
-    const ctx = { useLatestCallback: (fn: unknown) => fn, syncCancelPendingRef: { current: null }, syncRunnerPendingRef: { current: null }, stopCountRef: { current: 0 }, transferQueue: { getItemNow: () => ({ status: 'pending' }), startTransfer: vi.fn(), failTransfer: vi.fn(), completeTransfer: vi.fn() },
+    const ctx = { useLatestCallback: (fn: unknown) => fn, unlockCount, queuedTargetGuard: () => () => {}, snapshotQueuedTarget: () => ({}), QueuedTargetChangedError: Error, syncCancelPendingRef: { current: null }, syncRunnerPendingRef: { current: null }, stopCountRef: { current: 0 }, transferQueue: { getItemNow: () => ({ status: 'pending' }), startTransfer: vi.fn(), failTransfer: vi.fn(), completeTransfer: vi.fn() },
         loadSavedServerProfiles: async () => [{ id: 'A', username: 'u', aeroCryptOverlay: { enabled: true, remoteScope: '/vault' } }],
         restoredTransferCryptScope, restoredTransferRequiresOverlay, placeRemote: async (path: string) => path, restoredTransferLoginFolder: async () => null, isLiveOnProfile: (_id: string, requireOverlay: boolean) => !requireOverlay,
         invoke: vi.fn(async () => 17), downloadFile, uploadFile: vi.fn(), parentDir: () => '/local',
         batchCancelledRef: { current: false }, notify: { error: vi.fn(), errorToastOnly: vi.fn() }, toastError: vi.fn(), showToastNotifications: true, withoutErrorTag: (s: string) => s, t: (s: string) => s, humanLog: { logRaw: vi.fn() }, displayPathForRestore, formatTransferErrorReason, isCancelledTransferError: () => false };
     const retry = new Function(...Object.keys(ctx), `${code}; return retryRestoredEntry;`)(...Object.values(ctx));
     await retry('entry', { direction: 'download', profile_id: 'A', filename: 'f', remote_path: '/public/f', local_path: '/local/f' });
-    expect(downloadFile).toHaveBeenCalledWith('/public/f', 'f', '/local', false, undefined, false, 'throw', { profileId: 'A', generation: 17, requireOverlay: false, cryptScope: '/vault' });
+    expect(downloadFile).toHaveBeenCalledWith('/public/f', 'f', '/local', false, undefined, false, 'throw', { profileId: 'A', generation: 17, requireOverlay: false, cryptScope: '/vault' }, expect.any(Function));
     expect(ctx.transferQueue.completeTransfer).toHaveBeenCalledWith('entry');
     expect(ctx.transferQueue.failTransfer).not.toHaveBeenCalled();
 });
@@ -236,7 +278,7 @@ it('places a scope under the login folder through the live session before a rest
     const profile = { id: 'S', username: 'u', protocol: 'sftp', initialPath: 'docs', aeroCryptOverlay: { enabled: true, remoteScope: '' } };
     const run = async (remotePath: string) => {
         const downloadFile = vi.fn(async (..._args: unknown[]) => true);
-        const ctx = { useLatestCallback: (fn: unknown) => fn, syncCancelPendingRef: { current: null }, syncRunnerPendingRef: { current: null }, stopCountRef: { current: 0 }, transferQueue: { getItemNow: () => ({ status: 'pending' }), startTransfer: vi.fn(), failTransfer: vi.fn(), completeTransfer: vi.fn() },
+        const ctx = { useLatestCallback: (fn: unknown) => fn, unlockCount, queuedTargetGuard: () => () => {}, snapshotQueuedTarget: () => ({}), QueuedTargetChangedError: Error, syncCancelPendingRef: { current: null }, syncRunnerPendingRef: { current: null }, stopCountRef: { current: 0 }, transferQueue: { getItemNow: () => ({ status: 'pending' }), startTransfer: vi.fn(), failTransfer: vi.fn(), completeTransfer: vi.fn() },
             loadSavedServerProfiles: async () => [profile],
             restoredTransferCryptScope, restoredTransferRequiresOverlay, placeRemote: async (path: string) => path, restoredTransferLoginFolder, isLiveOnProfile: () => true,
             invoke, downloadFile, uploadFile: vi.fn(), parentDir: () => '/local',
@@ -282,7 +324,7 @@ it('resumes a plaintext entry beside an island under the login folder without wa
         `${helper}; return restoredTransferLoginFolder;`)(invoke, isLoginRelativeScope, profileOverlayScope);
     const fireRetryCallbacks = vi.fn();
     const waitForLiveProfile = vi.fn(async (_id: string, crypt: boolean) => !crypt);
-    const ctx = { groupIds: ['crypt', 'plain'], profileId: 'S',
+    const ctx = { unlockCount, unlocks: unlockCount(), groupIds: ['crypt', 'plain'], profileId: 'S',
         profile: { name: 'S', username: 'u', protocol: 'sftp', initialPath: 'docs', aeroCryptOverlay: { enabled: true, remoteScope: '' } },
         journalDescriptorsRef: { current: new Map([['crypt', { remote_path: '/home/u/docs/opaque' }], ['plain', { remote_path: '/home/u/public/f.txt' }]]) },
         restoredTransferCryptScope, restoredTransferRequiresOverlay, placeRemote: async (path: string) => path, restoredTransferLoginFolder, waitForLiveProfile,
@@ -310,7 +352,7 @@ it('retries a restored entry into the folder in either spelling with the overlay
     const code = (await transformWithOxc(block('  const retryRestoredEntry =', '  // Queues the restorable entries'), 'retry-spelling.ts')).code;
     const run = async (remotePath: string) => {
         const downloadFile = vi.fn(async (..._args: unknown[]) => true);
-        const ctx = { useLatestCallback: (fn: unknown) => fn, syncCancelPendingRef: { current: null }, syncRunnerPendingRef: { current: null }, stopCountRef: { current: 0 }, transferQueue: { getItemNow: () => ({ status: 'pending' }), startTransfer: vi.fn(), failTransfer: vi.fn(), completeTransfer: vi.fn() },
+        const ctx = { useLatestCallback: (fn: unknown) => fn, unlockCount, queuedTargetGuard: () => () => {}, snapshotQueuedTarget: () => ({}), QueuedTargetChangedError: Error, syncCancelPendingRef: { current: null }, syncRunnerPendingRef: { current: null }, stopCountRef: { current: 0 }, transferQueue: { getItemNow: () => ({ status: 'pending' }), startTransfer: vi.fn(), failTransfer: vi.fn(), completeTransfer: vi.fn() },
             loadSavedServerProfiles: async () => [murena],
             restoredTransferCryptScope, restoredTransferRequiresOverlay, placeRemote: davPlace, restoredTransferLoginFolder: async () => null, isLiveOnProfile: () => true,
             invoke: vi.fn(async () => 31), downloadFile, uploadFile: vi.fn(), parentDir: () => '/local',
@@ -332,7 +374,7 @@ it('resumes restored entries into the folder in either spelling behind the overl
     const code = (await transformWithOxc(block('      const resumeOwnedEntries =', '      if (isLiveOnProfile(profileId))'), 'resume-spelling.ts')).code;
     const fireRetryCallbacks = vi.fn();
     const waitForLiveProfile = vi.fn(async () => true);
-    const ctx = { groupIds: ['short', 'full', 'plain'], profileId: 'M', profile: murena,
+    const ctx = { unlockCount, unlocks: unlockCount(), groupIds: ['short', 'full', 'plain'], profileId: 'M', profile: murena,
         journalDescriptorsRef: { current: new Map([['short', { remote_path: '/Vault/a.bin' }], ['full', { remote_path: `${davRoot}/Vault/b.bin` }], ['plain', { remote_path: `${davRoot}/Public/c.txt` }]]) },
         restoredTransferCryptScope, restoredTransferRequiresOverlay, placeRemote: davPlace, restoredTransferLoginFolder: async () => null, waitForLiveProfile,
         transferQueue: { clearRestoredFlags: vi.fn() }, logResume: vi.fn(), fireRetryCallbacks };

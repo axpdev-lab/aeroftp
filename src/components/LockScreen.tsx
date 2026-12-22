@@ -11,6 +11,7 @@ import { WindowControls } from './WindowControls';
 import { MODAL_Z } from '../utils/modalLayers';
 import { useLockScreenEscape } from '../hooks/useLockScreenEscape';
 import { useModalFocusTrap } from '../hooks/useModalFocusTrap';
+import { noteUnlock } from '../utils/unlockCount';
 import { parseMasterThrottle, throttleNowMs, throttleSecondsLeft } from '../utils/masterUnlockThrottle';
 
 // ============ Lock Screen Background Patterns ============
@@ -186,6 +187,7 @@ export const LockScreen: React.FC<LockScreenProps> = ({ onUnlock, mode = 'master
         setError('');
 
         try {
+            noteUnlock();
             if (totpOnly) {
                 await invoke('unlock_auto_keyring_credential_store', { totpCode });
             } else {
