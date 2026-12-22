@@ -257,6 +257,17 @@ fn is_reply_sender_dropped(message: &str) -> bool {
     message == SFTP_REPLY_SENDER_DROPPED
 }
 
+/// WRITEs one upload keeps in flight ([`sftp_client_config`]).
+const MAX_WRITES_IN_FLIGHT: usize = 8;
+
+/// The longest WRITE: the packet length russh-sftp defaults to.
+const MAX_WRITE_LEN: u32 = 256 * 1024;
+
+/// The most bytes of an upload the server may still have to apply when the
+/// session ends. A resumed upload re-reads at least this much of the partial.
+pub(crate) const MAX_UPLOAD_BYTES_IN_FLIGHT: u64 =
+    MAX_WRITES_IN_FLIGHT as u64 * MAX_WRITE_LEN as u64;
+
 /// The client settings every SFTP session of this provider runs with.
 ///
 /// russh-sftp 4 changed the defaults this provider is tuned on: 16 WRITEs in
@@ -267,9 +278,9 @@ fn is_reply_sender_dropped(message: &str) -> bool {
 fn sftp_client_config() -> russh_sftp::client::Config {
     let defaults = russh_sftp::client::Config::default();
     russh_sftp::client::Config {
-        max_concurrent_writes: 8,
+        max_concurrent_writes: MAX_WRITES_IN_FLIGHT,
         max_concurrent_reads: 1,
-        max_write_packet_len: defaults.max_packet_len,
+        max_write_packet_len: defaults.max_packet_len.min(MAX_WRITE_LEN),
         request_timeout_secs: SFTP_REQUEST_TIMEOUT_SECS,
         ..defaults
     }

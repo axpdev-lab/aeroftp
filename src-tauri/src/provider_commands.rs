@@ -9200,39 +9200,38 @@ async fn upload_file_for_ipc<R: tauri::Runtime>(
         }
     }
 
-    // Resume-aware classic upload. When the caller asked to resume an
-    // interrupted transfer and the provider can append from a byte offset
-    // (currently SFTP), continue from the remote's current size instead of
-    // re-sending from zero. Reached only when the delta path did not already
-    // handle the transfer (delta itself resumes efficiently for key-auth SFTP).
-    // Crypt overlay providers report supports_resume_upload_append()=false, so a
-    // crypt-bound upload always falls through to a full re-encrypt (fail-safe),
-    // and guard_no_raw_crypt_write above already blocks an unwrapped crypt store.
-    if resume.unwrap_or(false)
-        && !is_plain_github_provider(provider.as_mut())
-        && provider.supports_resume_upload_append()
-    {
-        let remote_size = provider.size(&remote_path).await.unwrap_or(0);
-        // Only resume a genuine partial: a smaller-but-nonzero remote file.
-        if remote_size > 0 && remote_size < file_size {
-            info!(
-                "Resuming upload from offset {} bytes: {}",
-                remote_size, filename
-            );
-            // FINDING-4 Part B parity: race the append against the live cancel
-            // token so an in-flight Stop drops the resume future (the russh
-            // write stream tears down on drop) instead of running to completion.
-            let cancel_token = state.current_cancel_token().await;
-            let up_fut =
-                provider.resume_upload(&local_path, &remote_path, remote_size, progress_cb);
-            tokio::pin!(up_fut);
-            let mut resume_outcome: Option<Result<(), ProviderError>> = None;
-            let cancelled = tokio::select! {
-                biased;
-                _ = cancel_token.cancelled() => true,
-                r = &mut up_fut => { resume_outcome = Some(r); false }
-            };
-            if cancelled {
+    // Resume-aware classic upload. An append-resume runs only on the proof a
+    // local record gives (`upload_resume::plan_upload`): this machine started
+    // uploading this version of the file to this destination, and the remote
+    // bytes checked match the local ones. Everything else uploads whole, so
+    // a resume is never an error where a plain upload would work. Reached
+    // only when the delta path did not already handle the transfer (delta
+    // itself resumes efficiently for key-auth SFTP). Crypt overlay providers
+    // report supports_resume_upload_append()=false, so a crypt-bound upload
+    // writes no record and always re-encrypts whole (fail-safe), and
+    // guard_no_raw_crypt_write above already blocks an unwrapped crypt store.
+    // The ticket of a whole upload is held across the DAG upload below and
+    // completed after its success; the GitHub branch plans nothing.
+    let resume_ticket = if !is_plain_github_provider(provider.as_mut()) {
+        let store = crate::upload_resume::UploadResumeStore::default_store();
+        // The checks talk to the server: a Stop must end them too.
+        let cancel_token = state.current_cancel_token().await;
+        let planned = tokio::select! {
+            biased;
+            _ = cancel_token.cancelled() => Err(ProviderError::Cancelled),
+            planned = crate::upload_resume::plan_upload(
+                provider.as_mut(),
+                store.as_ref(),
+                &local_path,
+                &remote_path,
+                resume.unwrap_or(false),
+            ) => planned,
+        };
+        let plan = match planned {
+            Ok(plan) => plan,
+            Err(e) => {
+                // Stopped, or the session was lost: reported as the upload would.
+                let error = crate::sync::IpcError::of(&e);
                 crate::provider_commands::emit_runner_error_event(
                     "provider_upload_file",
                     &app,
@@ -9247,39 +9246,26 @@ async fn upload_file_for_ipc<R: tauri::Runtime>(
                         delta_stats: None,
                         fallback_reason: None,
                     },
-                    &crate::sync::IpcError::Cancelled,
+                    &error,
                 );
-                return Err(crate::sync::IpcError::Cancelled);
+                return Err(error);
             }
-            return match resume_outcome.expect("resume outcome set when not cancelled") {
-                Ok(()) => {
-                    crate::provider_commands::emit_gui_transfer_event_for_runner(
-                        "provider_upload_file",
-                        &app,
-                        crate::TransferEvent {
-                            event_type: "complete".to_string(),
-                            transfer_id: transfer_id.clone(),
-                            filename: filename.clone(),
-                            direction: "upload".to_string(),
-                            message: Some(format!(
-                                "({} via resume)",
-                                if file_size > 1_048_576 {
-                                    format!("{:.1} MB", file_size as f64 / 1_048_576.0)
-                                } else {
-                                    format!("{:.1} KB", file_size as f64 / 1024.0)
-                                }
-                            )),
-                            progress: None,
-                            path: None,
-                            delta_stats: None,
-                            fallback_reason: delta_fallback_reason,
-                        },
-                    );
-                    info!("Upload resumed to completion: {}", filename);
-                    Ok(format!("Uploaded: {}", filename))
-                }
-                Err(e) => {
-                    let error = crate::sync::IpcError::of(&e);
+        };
+        match plan.action {
+            crate::upload_resume::UploadAction::Resume { offset } => {
+                info!("Resuming upload from offset {} bytes: {}", offset, filename);
+                // FINDING-4 Part B parity: race the append against the live cancel
+                // token so an in-flight Stop drops the resume future (the russh
+                // write stream tears down on drop) instead of running to completion.
+                let up_fut = provider.resume_upload(&local_path, &remote_path, offset, progress_cb);
+                tokio::pin!(up_fut);
+                let mut resume_outcome: Option<Result<(), ProviderError>> = None;
+                let cancelled = tokio::select! {
+                    biased;
+                    _ = cancel_token.cancelled() => true,
+                    r = &mut up_fut => { resume_outcome = Some(r); false }
+                };
+                if cancelled {
                     crate::provider_commands::emit_runner_error_event(
                         "provider_upload_file",
                         &app,
@@ -9294,15 +9280,70 @@ async fn upload_file_for_ipc<R: tauri::Runtime>(
                             delta_stats: None,
                             fallback_reason: None,
                         },
-                        &error,
+                        &crate::sync::IpcError::Cancelled,
                     );
-                    Err(error)
+                    return Err(crate::sync::IpcError::Cancelled);
                 }
-            };
+                return match resume_outcome.expect("resume outcome set when not cancelled") {
+                    Ok(()) => {
+                        // A completed upload has no resume left to prove.
+                        if let Some(ticket) = plan.ticket {
+                            ticket.completed();
+                        }
+                        crate::provider_commands::emit_gui_transfer_event_for_runner(
+                            "provider_upload_file",
+                            &app,
+                            crate::TransferEvent {
+                                event_type: "complete".to_string(),
+                                transfer_id: transfer_id.clone(),
+                                filename: filename.clone(),
+                                direction: "upload".to_string(),
+                                message: Some(format!(
+                                    "({} via resume)",
+                                    if file_size > 1_048_576 {
+                                        format!("{:.1} MB", file_size as f64 / 1_048_576.0)
+                                    } else {
+                                        format!("{:.1} KB", file_size as f64 / 1024.0)
+                                    }
+                                )),
+                                progress: None,
+                                path: None,
+                                delta_stats: None,
+                                fallback_reason: delta_fallback_reason,
+                            },
+                        );
+                        info!("Upload resumed to completion: {}", filename);
+                        Ok(format!("Uploaded: {}", filename))
+                    }
+                    Err(e) => {
+                        let error = crate::sync::IpcError::of(&e);
+                        crate::provider_commands::emit_runner_error_event(
+                            "provider_upload_file",
+                            &app,
+                            crate::TransferEvent {
+                                event_type: "error".to_string(),
+                                transfer_id: transfer_id.clone(),
+                                filename: filename.clone(),
+                                direction: "upload".to_string(),
+                                message: None,
+                                progress: None,
+                                path: None,
+                                delta_stats: None,
+                                fallback_reason: None,
+                            },
+                            &error,
+                        );
+                        Err(error)
+                    }
+                };
+            }
+            // Hold the ticket across the DAG upload below; progress_cb is
+            // untouched here.
+            crate::upload_resume::UploadAction::Whole => plan.ticket,
         }
-        // remote_size == 0 or >= file_size: nothing to resume; fall through to
-        // the normal DAG upload below (progress_cb is untouched here).
-    }
+    } else {
+        None
+    };
 
     // DAG-ENGINE: route the plain classic single-file upload through the
     // graph engine. GitHub keeps its dedicated commit-based upload (a
@@ -9318,7 +9359,7 @@ async fn upload_file_for_ipc<R: tauri::Runtime>(
         // so an in-flight Stop drops the current upload.
         let cancel_token = state.current_cancel_token().await;
         drop(provider_lock);
-        return run_dag_upload_leaf(
+        let result = run_dag_upload_leaf(
             app,
             provider_arc,
             op_guard,
@@ -9332,6 +9373,14 @@ async fn upload_file_for_ipc<R: tauri::Runtime>(
             Some(cancel_token),
         )
         .await;
+        // A whole upload that succeeded has no resume left to prove; a
+        // failed or stopped one keeps its record.
+        if result.is_ok() {
+            if let Some(ticket) = resume_ticket {
+                ticket.completed();
+            }
+        }
+        return result;
     }
 
     // Issue #332: make an in-flight upload interruptible, mirroring

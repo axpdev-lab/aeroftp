@@ -4410,10 +4410,17 @@ pub trait StorageProvider: Send + Sync {
     /// bytes from a given offset (the GUI "Resume" action on the overwrite
     /// dialog). Kept deliberately separate from the DAG `transfer_capabilities`
     /// hints so enabling append-resume never reshapes DAG upload planning.
-    /// Default false; only providers with a real append path (currently SFTP)
-    /// override it. Crypt overlay providers MUST leave it false: a partial
-    /// ciphertext is not byte-resumable (per-file nonce / AEAD framing), so a
-    /// crypt-bound resume falls back to a full re-encrypt instead.
+    /// Default false; only providers with a real append path (SFTP, FTP and
+    /// the local folder) override it. Answering true only says the wire can
+    /// append: every caller that resumes must still prove the remote partial
+    /// is this upload's own bytes (`upload_resume::plan_upload`), because a
+    /// size check alone appends the local tail to whatever shorter file
+    /// happens to sit at the destination. Crypt overlay providers MUST leave
+    /// it false: a partial ciphertext is not byte-resumable (per-file nonce /
+    /// AEAD framing), so a crypt-bound resume falls back to a full re-encrypt
+    /// instead. OneDrive also stays false: its `resume_upload` opens a NEW
+    /// session at a middle offset and must never receive one from an
+    /// unproven source.
     fn supports_resume_upload_append(&self) -> bool {
         false
     }
