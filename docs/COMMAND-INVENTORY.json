@@ -160,7 +160,7 @@
       }
     ]
   },
-  "app_version": "4.2.8",
+  "app_version": "4.2.9",
   "cli": {
     "count": 99,
     "subcommands": [
@@ -972,7 +972,7 @@
     ]
   },
   "parity": {
-    "name_matched_count": 477,
+    "name_matched_count": 481,
     "name_unmatched": [
       "app_ready",
       "set_close_to_tray",
