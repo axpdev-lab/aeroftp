@@ -4,6 +4,7 @@
 import { ServerProfile, ProviderType, isOAuthProvider, isFourSharedProvider } from '../types';
 import { maskCredential } from './maskCredential';
 import { shortAfid } from './aeroShare';
+import { dosyaWorkspace } from './storageDedup';
 
 const HOSTNAME_PROTOCOLS: ReadonlyArray<ProviderType> = ['ftp', 'ftps', 'sftp', 'scp', 'webdav'];
 
@@ -83,8 +84,7 @@ export const getServerSubtitle = (
     // Dosya: the user is a fixed placeholder (the key is the password), so
     // the card names the workspace the profile opens, else the API host.
     if (proto === 'dosya') {
-        const workspace = typeof server.options?.bucket === 'string' ? server.options.bucket.trim() : '';
-        return showUsername ? (workspace || host) : '';
+        return showUsername ? (dosyaWorkspace(server.options) || host) : '';
     }
 
     // Native API providers known to store opaque identifiers in `username`.

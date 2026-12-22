@@ -83,6 +83,7 @@ export function GoogleDriveTrashManager({ onClose, onRefreshFiles }: GoogleDrive
     } catch (err) {
       humanLog.updateEntry(logId, { status: 'error', message: t('activity.trash_restore_error', { provider: 'Google Drive' }) });
       await loadTrash();
+      onRefreshFiles?.();
       setError(String(err));
     } finally {
       setActionLoading(null);
@@ -114,6 +115,7 @@ export function GoogleDriveTrashManager({ onClose, onRefreshFiles }: GoogleDrive
     } catch (err) {
       humanLog.updateEntry(logId, { status: 'error', message: t('activity.trash_delete_error', { provider: 'Google Drive' }) });
       await loadTrash();
+      onRefreshFiles?.();
       setError(String(err));
     } finally {
       setActionLoading(null);

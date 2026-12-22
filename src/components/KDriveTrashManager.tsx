@@ -98,6 +98,7 @@ export function KDriveTrashManager({ onClose, onRefreshFiles }: KDriveTrashManag
     } catch (err) {
       humanLog.updateEntry(logId, { status: 'error', message: t('activity.trash_restore_error', { provider: 'kDrive' }) });
       await loadTrash();
+      onRefreshFiles?.();
       setError(String(err));
     } finally {
       setActionLoading(null);
@@ -128,6 +129,7 @@ export function KDriveTrashManager({ onClose, onRefreshFiles }: KDriveTrashManag
     } catch (err) {
       humanLog.updateEntry(logId, { status: 'error', message: t('activity.trash_delete_error', { provider: 'kDrive' }) });
       await loadTrash();
+      onRefreshFiles?.();
       setError(String(err));
     } finally {
       setActionLoading(null);
@@ -148,6 +150,7 @@ export function KDriveTrashManager({ onClose, onRefreshFiles }: KDriveTrashManag
     } catch (err) {
       humanLog.updateEntry(logId, { status: 'error', message: t('activity.trash_empty_error', { provider: 'kDrive' }) });
       await loadTrash();
+      onRefreshFiles?.();
       setError(String(err));
     } finally {
       setActionLoading(null);

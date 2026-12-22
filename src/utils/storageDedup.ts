@@ -759,13 +759,21 @@ const webDavPortLabel = (ports: Array<number | undefined>): string | undefined =
 /** The workspace a native Dosya profile reads: `workspace_id` or `workspace`
  *  (CLI options, launch URLs), or `bucket` (the connection form and the
  *  rclone import). Mirrors the Rust `dosya_workspace`. */
-const dosyaWorkspace = (options: ServerProfile['options']): string | undefined => {
+export const dosyaWorkspace = (options: ServerProfile['options']): string | undefined => {
     const saved = (options ?? {}) as Record<string, unknown>;
     for (const key of ['workspace_id', 'workspace', 'bucket']) {
         const value = saved[key];
-        if (typeof value === 'string' && value.trim()) return value.trim().toLowerCase();
+        if (typeof value === 'string' && value.trim()) return value.trim();
     }
     return undefined;
+};
+
+/** `options` with the workspace set to `workspace` (cleared when empty) in
+ *  every key [`dosyaWorkspace`] reads, so no older value outlives a change.
+ *  `bucket` is the one a connect sends. */
+export const withDosyaWorkspace = (options: ServerProfile['options'], workspace: string) => {
+    const value = workspace.trim();
+    return { ...options, workspace_id: value || undefined, workspace: undefined, bucket: value };
 };
 
 export const getStorageDedupKey = (server: ServerProfile): string => {
@@ -864,7 +872,7 @@ export const getStorageDedupKey = (server: ServerProfile): string => {
     // Native Dosya: keyed by the workspace (the key is in the vault, and the
     // profile holds no user). Mirrors the Rust `dedup_key`.
     if (proto === 'dosya') {
-        const workspace = dosyaWorkspace(server.options);
+        const workspace = dosyaWorkspace(server.options)?.toLowerCase();
         return workspace ? `api:dosya:${workspace}` : `id:${server.id}`;
     }
 

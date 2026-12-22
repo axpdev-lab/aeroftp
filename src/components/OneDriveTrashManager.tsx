@@ -83,6 +83,7 @@ export function OneDriveTrashManager({ onClose, onRefreshFiles }: OneDriveTrashM
     } catch (err) {
       humanLog.updateEntry(logId, { status: 'error', message: t('activity.trash_restore_error', { provider: 'OneDrive' }) });
       await loadTrash();
+      onRefreshFiles?.();
       setError(String(err));
     } finally {
       setActionLoading(null);
@@ -115,6 +116,7 @@ export function OneDriveTrashManager({ onClose, onRefreshFiles }: OneDriveTrashM
     } catch (err) {
       humanLog.updateEntry(logId, { status: 'error', message: t('activity.trash_delete_error', { provider: 'OneDrive' }) });
       await loadTrash();
+      onRefreshFiles?.();
       setError(String(err));
     } finally {
       setActionLoading(null);

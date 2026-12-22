@@ -4,6 +4,8 @@
 import { describe, expect, it } from 'vitest';
 import { getServerSubtitle } from './serverSubtitle';
 import type { ServerProfile } from '../types';
+import { dosyaWorkspace, withDosyaWorkspace } from './storageDedup';
+import formSource from '../components/ConnectionScreen.tsx?raw';
 
 const profile = (options?: ServerProfile['options']): ServerProfile => ({
     id: 'p1',
@@ -28,5 +30,26 @@ describe('a native Dosya card', () => {
 
     it('collapses to nothing when identifiers are hidden', () => {
         expect(getServerSubtitle(profile({ bucket: 'ws_team' }), { showUsername: false })).toBe('');
+    });
+});
+
+describe('the workspace of a native Dosya profile', () => {
+    // A profile of the CLI or a launch URL keeps it in `workspace_id`, which
+    // the backend reads before the `bucket` the form used to show and write.
+    it('is read where the backend reads it first', () => {
+        expect(getServerSubtitle(profile({ workspace_id: 'ws_cli', bucket: 'ws_old' }))).toBe('ws_cli');
+        expect(dosyaWorkspace({ workspace: 'ws_url' })).toBe('ws_url');
+        expect(dosyaWorkspace({ bucket: 'ws_form' })).toBe('ws_form');
+    });
+
+    it('is changed in every place it is read from', () => {
+        const changed = withDosyaWorkspace({ workspace_id: 'ws_cli', workspace: 'ws_url', manualTotalBytes: 5 }, ' ws_new ');
+        expect(JSON.parse(JSON.stringify(changed))).toEqual({ workspace_id: 'ws_new', bucket: 'ws_new', manualTotalBytes: 5 });
+        expect(dosyaWorkspace(withDosyaWorkspace(changed, ''))).toBeUndefined();
+    });
+
+    it('is what the form shows and writes', () => {
+        expect(formSource).toContain("value={dosyaWorkspace(connectionParams.options) ?? ''}");
+        expect(formSource).toContain('options: withDosyaWorkspace(connectionParams.options, e.target.value)');
     });
 });

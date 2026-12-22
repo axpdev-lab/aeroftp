@@ -79,6 +79,7 @@ import { isFilenDesktopBridge as isFilenDesktopBridgeProvider } from '../utils/f
 import { isProtonNative, useProtonNativeAvailable } from '../utils/protonNative';
 import { useProtonSignIn } from '../hooks/useProtonSignIn';
 import { protocolDisplayName } from '../utils/protocolDisplayName';
+import { dosyaWorkspace, withDosyaWorkspace } from '../utils/storageDedup';
 
 const PROTOCOL_COLORS: Record<string, string> = {
     ftp: 'from-blue-500 to-cyan-400',
@@ -4759,17 +4760,14 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
                                                 <label className="block text-sm font-medium mb-1.5">{t('connection.forms.dosyaWorkspace')}</label>
                                                 <input
                                                     type="text"
-                                                    value={connectionParams.options?.bucket || ''}
+                                                    value={dosyaWorkspace(connectionParams.options) ?? ''}
                                                     onChange={(e) => onConnectionParamsChange({
                                                         ...connectionParams,
                                                         server: 'api.dosya.dev',
                                                         port: 443,
                                                         username: 'api-key',
                                                         providerId: connectionParams.providerId || 'dosya',
-                                                        options: {
-                                                            ...connectionParams.options,
-                                                            bucket: e.target.value.trim(),
-                                                        },
+                                                        options: withDosyaWorkspace(connectionParams.options, e.target.value),
                                                     })}
                                                     className="w-full px-4 py-2.5 bg-gray-50 dark:bg-gray-700 border border-gray-300 dark:border-gray-600 rounded-lg text-sm focus:ring-2 focus:ring-sky-500 focus:border-sky-500"
                                                     placeholder={t('connection.forms.dosyaWorkspacePlaceholder')}

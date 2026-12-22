@@ -2226,7 +2226,7 @@ export const PROVIDERS: ProviderConfig[] = [
         category: 'ftp',
         icon: 'Cloud',
         color: '#16A34A',
-        // Not verified live yet (Tier 0 pending).
+        // Native API, SFTP, S3 and WebDAV verified live on 2026-12-21/22.
         stable: false,
         fields: [
             {
@@ -2608,7 +2608,7 @@ export const PROVIDERS: ProviderConfig[] = [
         category: 'oauth',
         icon: 'Cloud',
         color: '#16A34A',
-        // Not verified live yet (Tier 0 pending).
+        // Native API, SFTP, S3 and WebDAV verified live on 2026-12-21/22.
         stable: false,
         fields: [
             {

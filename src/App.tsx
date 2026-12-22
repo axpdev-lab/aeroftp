@@ -382,6 +382,7 @@ import { OpenDriveTrashManager } from './components/OpenDriveTrashManager';
 import { YandexTrashManager } from './components/YandexTrashManager';
 import { PCloudTrashManager } from './components/PCloudTrashManager';
 import { deleteNotice, type VersionsKept } from './utils/deleteNotice';
+import { dosyaWorkspace, withDosyaWorkspace } from './utils/storageDedup';
 import { S3TrashManager } from './components/S3TrashManager';
 import { KDriveTrashManager } from './components/KDriveTrashManager';
 import { DosyaTrashManager } from './components/DosyaTrashManager';
@@ -8154,8 +8155,12 @@ const App: React.FC = () => {
     }
     if (protocol === 'dosya') {
       // The API host is fixed: the key is the password, the user a placeholder.
+      // The connect sends `bucket`, so a workspace saved under another key
+      // (by the CLI or a launch URL) goes there.
+      const workspace = dosyaWorkspace(params.options);
       return {
         ...params,
+        ...(workspace && { options: withDosyaWorkspace(params.options, workspace) }),
         server: 'api.dosya.dev',
         port: 443,
         username: params.username || 'api-key',
@@ -11298,7 +11303,7 @@ const App: React.FC = () => {
             password: cloudPasswordStaysInRust ? '' : cloudPassword,
             use_saved_credential: cloudPasswordStaysInRust,
             initial_path: cloudConfig.remote_folder || null,
-            bucket: cloudServer.options?.bucket,
+            bucket: protocol === 'dosya' ? dosyaWorkspace(cloudServer.options) : cloudServer.options?.bucket,
             region: cloudS3Location.signingRegion,
             endpoint: cloudS3Location.endpoint,
             path_style: cloudServer.options?.pathStyle,
@@ -17468,7 +17473,12 @@ const App: React.FC = () => {
   const remoteDeleteDialog = (question: string) => {
     const notice = aeroVaultOverlaySession?.sessionId
       ? null
-      : deleteNotice(liveConnectionParams.protocol, liveConnectionParams.providerId, providerCaps.versionsKept ?? 'unknown');
+      : deleteNotice(
+        liveConnectionParams.protocol,
+        liveConnectionParams.providerId,
+        providerCaps.versionsKept ?? 'unknown',
+        (liveConnectionParams.protocol === 's3' && liveConnectionParams.options?.endpoint) || liveConnectionParams.server,
+      );
     if (!notice) return { message: question };
     return {
       message: [question, t(notice.key, notice.params)].join('\n\n'),

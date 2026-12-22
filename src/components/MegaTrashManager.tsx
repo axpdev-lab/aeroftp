@@ -79,6 +79,7 @@ export function MegaTrashManager({ onClose, onRefreshFiles }: MegaTrashManagerPr
     } catch (err) {
       humanLog.updateEntry(logId, { status: 'error', message: t('activity.trash_restore_error', { provider: 'MEGA' }) });
       await loadTrash();
+      onRefreshFiles?.();
       setError(String(err));
     } finally {
       setActionLoading(null);
@@ -110,6 +111,7 @@ export function MegaTrashManager({ onClose, onRefreshFiles }: MegaTrashManagerPr
     } catch (err) {
       humanLog.updateEntry(logId, { status: 'error', message: t('activity.trash_delete_error', { provider: 'MEGA' }) });
       await loadTrash();
+      onRefreshFiles?.();
       setError(String(err));
     } finally {
       setActionLoading(null);

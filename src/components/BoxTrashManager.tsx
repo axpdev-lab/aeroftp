@@ -86,6 +86,7 @@ export function BoxTrashManager({ onClose, onRefreshFiles }: BoxTrashManagerProp
     } catch (err) {
       humanLog.updateEntry(logId, { status: 'error', message: t('activity.trash_restore_error', { provider: 'Box' }) });
       await loadTrash();
+      onRefreshFiles?.();
       setError(String(err));
     } finally {
       setActionLoading(null);
@@ -120,6 +121,7 @@ export function BoxTrashManager({ onClose, onRefreshFiles }: BoxTrashManagerProp
     } catch (err) {
       humanLog.updateEntry(logId, { status: 'error', message: t('activity.trash_delete_error', { provider: 'Box' }) });
       await loadTrash();
+      onRefreshFiles?.();
       setError(String(err));
     } finally {
       setActionLoading(null);

@@ -79,6 +79,7 @@ export function AzureTrashManager({ onClose, onRefreshFiles }: AzureTrashManager
     } catch (err) {
       humanLog.updateEntry(logId, { status: 'error', message: t('activity.trash_restore_error', { provider: 'Azure Blob' }) });
       await loadTrash();
+      onRefreshFiles?.();
       setError(String(err));
     } finally {
       setActionLoading(null);

@@ -98,6 +98,7 @@ export function PCloudTrashManager({ onClose, onRefreshFiles }: PCloudTrashManag
     } catch (err) {
       humanLog.updateEntry(logId, { status: 'error', message: t('activity.trash_restore_error', { provider: 'pCloud Drive' }) });
       await loadTrash();
+      onRefreshFiles?.();
       setError(String(err));
     } finally {
       setActionLoading(null);
@@ -147,6 +148,7 @@ export function PCloudTrashManager({ onClose, onRefreshFiles }: PCloudTrashManag
     } catch (err) {
       humanLog.updateEntry(logId, { status: 'error', message: t('activity.trash_empty_error', { provider: 'pCloud Drive' }) });
       await loadTrash();
+      onRefreshFiles?.();
       setError(String(err));
     } finally {
       setActionLoading(null);

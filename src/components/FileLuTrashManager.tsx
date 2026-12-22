@@ -77,6 +77,7 @@ export function FileLuTrashManager({ onClose, onRefreshFiles }: FileLuTrashManag
     } catch (err) {
       humanLog.updateEntry(logId, { status: 'error', message: t('activity.trash_restore_error', { provider: 'FileLu' }) });
       await loadTrash();
+      onRefreshFiles?.();
       setError(String(err));
     } finally {
       setActionLoading(null);
@@ -164,6 +165,7 @@ export function FileLuTrashManager({ onClose, onRefreshFiles }: FileLuTrashManag
     } catch (err) {
       humanLog.updateEntry(logId, { status: 'error', message: t('activity.trash_restore_error', { provider: 'FileLu' }) });
       await loadTrash();
+      onRefreshFiles?.();
       setError(String(err));
     } finally {
       setActionLoading(null);
