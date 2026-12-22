@@ -713,6 +713,15 @@ impl KoofrProvider {
         self.account_id = (!user.id.trim().is_empty()).then(|| user.id.clone());
         self.account_email = user.email.clone();
     }
+
+    fn connected_account_id(&self) -> Option<&str> {
+        if !self.connected {
+            return None;
+        }
+        self.account_id
+            .as_deref()
+            .filter(|account_id| !account_id.trim().is_empty())
+    }
 }
 
 #[async_trait]
@@ -738,12 +747,23 @@ impl StorageProvider for KoofrProvider {
     }
 
     fn sync_namespace_identity(&self) -> Option<String> {
-        let account_id = self
-            .account_id
-            .as_deref()
-            .filter(|account_id| !account_id.trim().is_empty())?;
-        self.connected
-            .then(|| serde_json::json!(["koofr", account_id]).to_string())
+        let account_id = self.connected_account_id()?;
+        if self.mount_id.is_empty() {
+            return None;
+        }
+        Some(serde_json::json!(["koofr", account_id, self.mount_id]).to_string())
+    }
+
+    fn endpoint_identity(&self) -> crate::transfer_dag::EndpointIdentity {
+        let mut endpoint = crate::transfer_dag::EndpointIdentity::new(
+            self.provider_type().to_string(),
+            self.display_name(),
+            self.account_email().unwrap_or_default(),
+        );
+        if let Some(account_id) = self.connected_account_id() {
+            endpoint.account = serde_json::json!(["koofr", account_id]).to_string();
+        }
+        endpoint
     }
 
     async fn connect(&mut self) -> Result<(), ProviderError> {
@@ -2363,6 +2383,7 @@ mod tests {
 
     fn connect_account_for_test(provider: &mut KoofrProvider, account_id: &str) {
         provider.connected = true;
+        provider.mount_id = "mount-a".into();
         let user: KoofrUser = serde_json::from_value(serde_json::json!({
             "id": account_id,
             "email": "shared@example.test"
@@ -2377,7 +2398,7 @@ mod tests {
         assert!(provider.sync_namespace_identity().is_none());
 
         connect_account_for_test(&mut provider, "user-a");
-        let stable = serde_json::json!(["koofr", "user-a"]).to_string();
+        let stable = serde_json::json!(["koofr", "user-a", "mount-a"]).to_string();
         assert_eq!(
             provider.sync_namespace_identity().as_deref(),
             Some(stable.as_str())
@@ -2390,6 +2411,19 @@ mod tests {
             Some(stable.as_str())
         );
         provider.account_email = Some("renamed@example.test".to_string());
+        assert_eq!(
+            provider.sync_namespace_identity().as_deref(),
+            Some(stable.as_str())
+        );
+
+        let budget = provider.endpoint_identity();
+        provider.mount_id = "mount-b".into();
+        assert_ne!(
+            provider.sync_namespace_identity().as_deref(),
+            Some(stable.as_str())
+        );
+        assert_eq!(provider.endpoint_identity(), budget);
+        provider.mount_id = "mount-a".into();
         assert_eq!(
             provider.sync_namespace_identity().as_deref(),
             Some(stable.as_str())
@@ -2472,7 +2506,11 @@ mod tests {
         server.abort();
         assert_eq!(
             provider.sync_namespace_identity().as_deref(),
-            Some(serde_json::json!(["koofr", "user-b"]).to_string().as_str())
+            Some(
+                serde_json::json!(["koofr", "user-b", "m"])
+                    .to_string()
+                    .as_str()
+            )
         );
         assert_eq!(
             provider.account_email().as_deref(),
