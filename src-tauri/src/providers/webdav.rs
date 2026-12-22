@@ -1055,6 +1055,44 @@ mod webdav_methods {
     }
 }
 
+/// The used and total space a PROPFIND answered. A server that knows neither
+/// property (RFC 4331 is optional) reports no quota at all: reading that as
+/// 0 bytes used without a cap showed an empty, unlimited account.
+fn quota_from_props(props: &HashMap<String, String>) -> Result<super::StorageInfo, ProviderError> {
+    let used = props
+        .get("quota-used-bytes")
+        .and_then(|s| s.parse::<u64>().ok());
+    // Nextcloud / ownCloud convention: `quota-available-bytes` can be negative.
+    //   -1 = unknown, -2 = unlimited (legacy), -3 = unlimited.
+    // Parse as i64 so we can detect the sentinel, then surface "unlimited" by
+    // returning total=0 / free=0, which the frontend StatusBar already renders
+    // as "used (no cap)". Without this, u64::parse rejects negative values,
+    // free falls back to 0, total collapses to `used`, and the UI shows
+    // "59.7 MB / 59.7 MB" (100% full) for accounts that are actually unlimited.
+    let free_raw = props
+        .get("quota-available-bytes")
+        .and_then(|s| s.parse::<i64>().ok());
+    if used.is_none() && free_raw.is_none() {
+        return Err(ProviderError::NotSupported("storage_info".to_string()));
+    }
+    let used = used.unwrap_or(0);
+    let (free, total) = match free_raw {
+        Some(v) if v < 0 => (0u64, 0u64),
+        Some(v) => {
+            let f = v as u64;
+            (f, used.saturating_add(f))
+        }
+        None => (0u64, 0u64),
+    };
+
+    Ok(super::StorageInfo {
+        used,
+        total,
+        free,
+        versioning_bytes: None,
+    })
+}
+
 /// Whether a connect would open `https://api.dosya.dev/webdav/` itself. Dosya
 /// answers that root with an empty listing (it used to be a 400) and every
 /// write there with 404, so a profile without its workspace looked connected
@@ -7988,35 +8026,7 @@ impl StorageProvider for WebDavProvider {
         let xml = response.text().await.map_http_err(body_read_error)?;
 
         let props = self.extract_xml_properties(&xml, &self.current_path)?;
-        let used = props
-            .get("quota-used-bytes")
-            .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(0);
-        // Nextcloud / ownCloud convention: `quota-available-bytes` can be negative.
-        //   -1 = unknown, -2 = unlimited (legacy), -3 = unlimited.
-        // Parse as i64 so we can detect the sentinel, then surface "unlimited" by
-        // returning total=0 / free=0, which the frontend StatusBar already renders
-        // as "used (no cap)". Without this, u64::parse rejects negative values,
-        // free falls back to 0, total collapses to `used`, and the UI shows
-        // "59.7 MB / 59.7 MB" (100% full) for accounts that are actually unlimited.
-        let free_raw = props
-            .get("quota-available-bytes")
-            .and_then(|s| s.parse::<i64>().ok());
-        let (free, total) = match free_raw {
-            Some(v) if v < 0 => (0u64, 0u64),
-            Some(v) => {
-                let f = v as u64;
-                (f, used.saturating_add(f))
-            }
-            None => (0u64, 0u64),
-        };
-
-        Ok(super::StorageInfo {
-            used,
-            total,
-            free,
-            versioning_bytes: None,
-        })
+        quota_from_props(&props)
     }
 
     // File versioning for the local MEGAcmd WebDAV bridge (#270) and for
@@ -9109,6 +9119,29 @@ fn webdav_request_body_ceiling(url: &str) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_server_without_quota_properties_reports_no_quota() {
+        let read = |props: &[(&str, &str)]| {
+            quota_from_props(
+                &props
+                    .iter()
+                    .map(|(name, value)| (name.to_string(), value.to_string()))
+                    .collect(),
+            )
+            .map(|info| (info.used, info.total, info.free))
+        };
+        let (used, free) = ("quota-used-bytes", "quota-available-bytes");
+        assert!(matches!(read(&[]), Err(ProviderError::NotSupported(_))));
+        // Listed under a 404 propstat, the properties come back empty.
+        assert!(matches!(
+            read(&[(used, ""), (free, "")]),
+            Err(ProviderError::NotSupported(_))
+        ));
+        assert_eq!(read(&[(used, "5"), (free, "7")]).unwrap(), (5, 12, 7));
+        assert_eq!(read(&[(used, "5"), (free, "-3")]).unwrap(), (5, 0, 0));
+        assert_eq!(read(&[(used, "0")]).unwrap(), (0, 0, 0));
+    }
 
     #[test]
     fn a_dosya_address_without_its_workspace_is_told_apart() {
