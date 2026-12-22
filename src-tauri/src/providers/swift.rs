@@ -1113,7 +1113,7 @@ impl SwiftProvider {
         if !status.is_success() {
             return Err(copy_status_error(status));
         }
-        observer.object_done(&from_clean, None);
+        observer.object_done(&self.withhold_session(&from_clean), None);
         Ok(())
     }
 
@@ -1271,7 +1271,7 @@ impl SwiftProvider {
                     "Copied {copied} of {total} objects of {from} to {to}, then {name} failed: {error}. {from} is unchanged; {to} holds the objects copied so far and possibly objects written there by others, so check it before removing anything or copying again"
                 ))));
             }
-            observer.object_done(name, None);
+            observer.object_done(&self.withhold_session(name), None);
         }
         Ok(())
     }
@@ -3037,6 +3037,28 @@ mod tests {
         assert!(error.contains("Looking at d/[REDACTED]/"), "{error}");
         assert!(!error.contains("tok-SECRET-123456"), "{error}");
         assert_eq!(seen.count("PUT"), 0);
+    }
+
+    /// The names told to the observer are what a message may show: a session
+    /// token one of them reflects is withheld, for a file and in a folder.
+    #[tokio::test]
+    async fn a_copied_name_that_reflects_the_session_token_is_withheld() {
+        let listing = serde_json::json!([{ "name": "d/tok-SECRET-123456", "bytes": 1 }]);
+        for (existing, from) in [
+            (&["/v1/AUTH_a/my%20box/d/"][..], "/d"),
+            (
+                &["/v1/AUTH_a/my%20box/d/tok-SECRET-123456"][..],
+                "/d/tok-SECRET-123456",
+            ),
+        ] {
+            let (mut p, _) = provider_on_storage(existing, listing.clone()).await;
+            p.auth.as_mut().unwrap().token = SecretString::from("tok-SECRET-123456".to_string());
+            let recorder = CopyRecorder::default();
+            p.server_side_copy_observed(from, "/e", &recorder)
+                .await
+                .unwrap_or_else(|error| panic!("{from}: {error:?}"));
+            assert_eq!(*recorder.done.lock().unwrap(), vec!["d/[REDACTED]"]);
+        }
     }
 
     /// CodeRabbit on #1752: TempAuth and Keystone take a token of any length.

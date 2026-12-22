@@ -1797,7 +1797,7 @@ impl AzureProvider {
                 ));
             }
             copied += 1;
-            observer.object_done(&format!("{path}/"), Some(0));
+            observer.object_done(&self.withhold_session(&format!("{path}/")), Some(0));
         }
         for (inside, size) in &blobs {
             if observer.should_stop() {
@@ -1825,7 +1825,7 @@ impl AzureProvider {
                 ));
             }
             copied += 1;
-            observer.object_done(&name, Some(*size));
+            observer.object_done(&self.withhold_session(&name), Some(*size));
         }
         Ok(())
     }
@@ -1960,6 +1960,7 @@ impl PendingBlobCopy {
 /// The server-side copy of one blob, pending on the service.
 struct BlobCopyJob {
     pending: PendingBlobCopy,
+    /// The blob as a message may show it.
     name: String,
     size: u64,
 }
@@ -2830,7 +2831,7 @@ impl StorageProvider for AzureProvider {
             Ok(entry) if !entry.is_dir => {
                 observer.planned(1, Some(entry.size));
                 super::server_copy_progress::stop_before_write(observer)?;
-                let name = from.trim_start_matches('/').to_string();
+                let name = self.withhold_session(from.trim_start_matches('/'));
                 let started = self.start_copy_blob(from, to, false).await;
                 if let Some(pending) = started.map_err(|e| self.withhold_session_in(e))? {
                     return Ok(Some(Box::new(BlobCopyJob {
@@ -4124,6 +4125,35 @@ mod tests {
         assert!(!crate::copy_fallback::should_attempt_copy_fallback(
             &ProviderError::PartialCopy(message)
         ));
+    }
+
+    /// The names told to the observer are what a message may show: a SAS
+    /// signature one of them reflects is withheld, for a blob and for the
+    /// markers and blobs of a folder.
+    #[tokio::test]
+    async fn a_copied_name_that_reflects_the_sas_signature_is_withheld() {
+        for (from, done) in [
+            ("/d", &["/e/", "/e/[REDACTED]/", "d/[REDACTED]/a.txt"][..]),
+            ("/x/REFLECT1234", &["x/[REDACTED]"][..]),
+        ] {
+            let (mut provider, _) = provider_on_copy_storage(
+                &[
+                    ("d/", &["d/REFLECT1234/"]),
+                    ("d/REFLECT1234/", &["d/REFLECT1234/a.txt"]),
+                    ("x/", &["x/REFLECT1234"]),
+                    ("x/REFLECT1234", &["x/REFLECT1234"]),
+                ],
+                &["/mycontainer/x/REFLECT1234"],
+                Some("sig=REFLECT1234"),
+            )
+            .await;
+            let recorder = CopyRecorder::default();
+            provider
+                .server_side_copy_observed(from, "/e", &recorder)
+                .await
+                .unwrap_or_else(|error| panic!("{from}: {error:?}"));
+            assert_eq!(*recorder.done.lock().unwrap(), done, "{from}");
+        }
     }
 
     /// A SAS signature too short to cut out of a word withholds the text that
