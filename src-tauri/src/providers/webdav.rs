@@ -1096,18 +1096,29 @@ fn quota_from_props(props: &HashMap<String, String>) -> Result<super::StorageInf
 /// Whether a connect would open `https://api.dosya.dev/webdav/` itself. Dosya
 /// answers that root with an empty listing (it used to be a 400) and every
 /// write there with 404, so a profile without its workspace looked connected
-/// to an empty account.
+/// to an empty account. The start folder counts when it names the workspace,
+/// and may repeat the `/webdav/` of the address.
 fn names_no_dosya_workspace(url: &str, start: Option<&str>) -> bool {
-    let start_is_root = start.is_none_or(|start| start.trim().trim_matches('/').is_empty());
-    start_is_root
-        && url::Url::parse(url).is_ok_and(|url| {
-            url.host_str()
-                .is_some_and(|host| host.eq_ignore_ascii_case("api.dosya.dev"))
-                && matches!(
-                    url.path().trim_matches('/').to_ascii_lowercase().as_str(),
-                    "" | "webdav"
-                )
-        })
+    let Ok(url) = url::Url::parse(url) else {
+        return false;
+    };
+    if !url
+        .host_str()
+        .is_some_and(|host| host.eq_ignore_ascii_case("api.dosya.dev"))
+    {
+        return false;
+    }
+    let names_none = |path: &str| {
+        matches!(
+            path.trim().trim_matches('/').to_ascii_lowercase().as_str(),
+            "" | "webdav" | "webdav/mount"
+        )
+    };
+    let start = start.unwrap_or_default();
+    let start_names_none = names_none(start)
+        || (url.path().trim_matches('/').eq_ignore_ascii_case("webdav")
+            && start.trim().trim_matches('/').eq_ignore_ascii_case("mount"));
+    names_none(url.path()) && start_names_none
 }
 
 /// Pure boundary check used by `cd()` and `cd_up()`.
@@ -6612,7 +6623,11 @@ impl StorageProvider for WebDavProvider {
             }
         }
 
-        if names_no_dosya_workspace(&self.config.url, self.config.initial_path.as_deref()) {
+        // Only for the preset: a custom profile can open the bare root and
+        // name the workspace in each path (`ls /<workspace>/All`).
+        if self.config.provider_id.as_deref().map(str::trim) == Some("dosya-webdav")
+            && names_no_dosya_workspace(&self.config.url, self.config.initial_path.as_deref())
+        {
             return Err(ProviderError::InvalidConfig(
                 "Dosya needs your workspace in the address: \
                  https://api.dosya.dev/webdav/<workspace id or name>/All/"
@@ -9150,6 +9165,9 @@ mod tests {
             ("https://api.dosya.dev/webdav", Some("/")),
             ("https://API.dosya.dev/WebDAV/", Some(" ")),
             ("https://api.dosya.dev", None),
+            ("https://api.dosya.dev", Some("/webdav/")),
+            ("https://api.dosya.dev/webdav/mount/", None),
+            ("https://api.dosya.dev/webdav/", Some("/mount")),
         ] {
             assert!(names_no_dosya_workspace(url, start), "{url} {start:?}");
         }
@@ -9157,6 +9175,7 @@ mod tests {
             ("https://api.dosya.dev/webdav/ws_1/All/", None),
             ("https://api.dosya.dev/webdav/mount/ws_1/Disk/All/", None),
             ("https://api.dosya.dev/webdav/", Some("/ws_1/All")),
+            ("https://api.dosya.dev", Some("/webdav/ws_1/All")),
             ("https://dav.example.com/webdav/", None),
         ] {
             assert!(!names_no_dosya_workspace(url, start), "{url} {start:?}");

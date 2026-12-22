@@ -6,7 +6,7 @@ import { readFileSync } from 'fs';
 import { fileURLToPath } from 'url';
 import path from 'path';
 import { getProviderById, s3PresetCredentialLabel } from './registry';
-import { telnyxProfileLabel } from '../types';
+import { telnyxFormCredentials, telnyxProfileLabel } from '../types';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const connectionScreen = readFileSync(path.join(here, '../components/ConnectionScreen.tsx'), 'utf8');
@@ -29,7 +29,19 @@ describe('Telnyx form asks only the API key', () => {
     it('hides the username input for Telnyx and fills it from the key', () => {
         expect(connectionScreen).toMatch(/const telnyxKeyOnly = protocol === 's3' && credentialProvider\?\.id === 'telnyx';/);
         expect(connectionScreen).toMatch(/\{!telnyxKeyOnly && \(\s*<div>\s*\{renderUsernameLabel\(\)\}/);
-        expect(connectionScreen).toMatch(/telnyxProfileLabel\(key\)/);
+        expect(connectionScreen).toMatch(/telnyxFormCredentials\(username, password\)/);
+    });
+
+    it('moves a key saved as the username and never loses it', async () => {
+        const key = { username: 'telnyx-b80026d579eb', password: 'KEY123' };
+        await expect(telnyxFormCredentials('', 'KEY123')).resolves.toEqual(key);
+        await expect(telnyxFormCredentials('KEY123', '')).resolves.toEqual(key);
+        await expect(telnyxFormCredentials('KEY123', 'dummy')).resolves.toEqual(key);
+        await expect(telnyxFormCredentials('telnyx-000000000000', 'KEY123')).resolves.toEqual(key);
+        await expect(telnyxFormCredentials('mine', 'KEY123')).resolves.toEqual(key);
+        // No key typed, or two values that do not look like one: nothing is written.
+        await expect(telnyxFormCredentials('telnyx-b80026d579eb', ' ')).resolves.toBeNull();
+        await expect(telnyxFormCredentials('mine', 'dummy')).resolves.toBeNull();
     });
 });
 

@@ -68,7 +68,10 @@ describe('a fetched bucket brings its region', () => {
 
     it('passes the picked target to the form, which takes its region and endpoint', () => {
         const field = withoutComments(fieldSource);
-        expect(field).toContain('onChange(event.target.value, targets.find((target) => target.value === event.target.value))');
+        // Typing passes no target; leaving the field or Enter does.
+        expect(field).toContain('onChange={(event) => onChange(event.target.value)}');
+        expect(field).toContain('onBlur={settle}');
+        expect(field).toContain("if (event.key === 'Enter') settle();");
         const selector = withoutComments(selectorSource);
         const start = selector.indexOf('onChange={(bucket, target) => {');
         expect(start).toBeGreaterThan(-1);
