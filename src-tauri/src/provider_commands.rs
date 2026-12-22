@@ -678,12 +678,14 @@ impl ProviderState {
 
     /// Give the live connection back to the account that opened it, once that
     /// account has unlocked the same vault again. The GUI target advances, so
-    /// whatever was prepared before the lock (a clipboard, a queued transfer,
-    /// an open dialog) stays refused and only what the user starts from now on
-    /// is accepted. Another vault, another account (one switched away from and
-    /// back to included) or a connection replaced meanwhile renews nothing.
-    /// The transport and its paths do not change, so this does not wait for
-    /// the operations holding a pin.
+    /// whatever carries the target it read before the lock stays refused: a
+    /// clipboard, a batch going on by itself, an open dialog. A gesture made
+    /// after the unlock reads the target anew and is accepted, also on a queue
+    /// row (Start, Retry) or an editor (Save) from before the lock, as after a
+    /// reconnect to the same server. Another vault, another account (one
+    /// switched away from and back to included) or a connection replaced
+    /// meanwhile renews nothing. The transport and its paths do not change, so
+    /// this does not wait for the operations holding a pin.
     pub(crate) fn renew_gui_owner_after_unlock(&self) -> bool {
         let live = self
             .gui_owner_context
