@@ -1534,7 +1534,7 @@ pub struct AerorsyncDriver<T: RawRemoteShellTransport> {
     /// `aerorsync_serve` under `#[cfg(test)]` or the
     /// `#[cfg(all(test, feature = "aerorsync"))]` live lane. Do not wire
     /// it into any product-facing code path.
-    remote_command_flavor: RemoteCommandFlavor,
+    pub(super) remote_command_flavor: RemoteCommandFlavor,
 
     /// Fix A: optional GUI progress sink. When set (only on the interactive
     /// command path), the driver reports wire bytes during the network phase
@@ -2405,7 +2405,7 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
     /// channel) is not retried: the argv never reached the server, and on
     /// the libssh2 leg every open authenticates again, so a retry would only
     /// double a refused login. Either way a call opens at most two sessions.
-    async fn open_and_negotiate(
+    pub(super) async fn open_and_negotiate(
         &mut self,
         command_spec: &RemoteCommandSpec,
     ) -> Result<(), AerorsyncError> {
@@ -2849,8 +2849,12 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
                             ));
                         }
                         if !entry_seen {
-                            return Err(AerorsyncError::invalid_frame(
-                                "file list ended without any entry",
+                            // What a sender answers for a path it cannot
+                            // list; its own message is in the events.
+                            return Err(AerorsyncError::new(
+                                AerorsyncErrorKind::RemoteError,
+                                "the remote rsync listed no file: the path is missing or \
+                                 cannot be read",
                             ));
                         }
                         self.phase = AerorsyncSessionPhase::FileListReceived;
@@ -4977,8 +4981,13 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
                 match decode_summary_frame(&buf, protocol) {
                     Ok((frame, consumed)) => {
                         buf.drain(..consumed);
-                        self.session_stats.bytes_received = frame.total_read as u64;
-                        self.session_stats.bytes_sent = frame.total_written as u64;
+                        // The frame counts from the remote sender's side:
+                        // what it read is what this side sent. rsync's own
+                        // receiver swaps the two fields the same way
+                        // (`main.c::handle_stats`). `received_summary` keeps
+                        // the frame as it came.
+                        self.session_stats.bytes_sent = frame.total_read.max(0) as u64;
+                        self.session_stats.bytes_received = frame.total_written.max(0) as u64;
                         self.received_summary = Some(frame);
                         self.phase = AerorsyncSessionPhase::SummaryReceived;
                         return Ok(());
@@ -12878,7 +12887,34 @@ mod tests {
             "download A2.4 stays PreCommit; A4 owns the flip"
         );
         assert!(d.reconstructed().is_some());
-        assert!(d.received_summary().is_some());
+        // The remote sender read 12345 bytes and wrote 67890: from here that
+        // is 12345 sent and 67890 received. The frame itself stays as sent.
+        let summary = d.received_summary().expect("the summary arrived");
+        assert_eq!((summary.total_read, summary.total_written), (12345, 67890));
+        let stats = d.session_stats();
+        assert_eq!((stats.bytes_sent, stats.bytes_received), (12345, 67890));
+    }
+
+    /// What rsync 3.2.7 and 3.5.0 answer for a path that is not there: a
+    /// list with no entry and no I/O error. A remote error that says so, not
+    /// a malformed frame.
+    #[tokio::test]
+    async fn download_of_a_missing_path_is_a_remote_error() {
+        let mut inbound = canonical_server_preamble_bytes();
+        inbound.extend_from_slice(&mux_frame(MuxTag::Data, &[0x00, 0x00]));
+        let mut d = make_driver(mock_transport_with_raw_inbound(inbound));
+        let err = d
+            .drive_download(
+                RemoteCommandSpec::capture_download("/remote/missing.bin"),
+                &[],
+                &MockSigAdapter::default(),
+                &mut CollectingSink::default(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, AerorsyncErrorKind::RemoteError, "{}", err.detail);
+        assert!(err.detail.contains("missing"), "{}", err.detail);
+        assert!(!d.committed());
     }
 
     // ---- S8j tests (xxh128 wire layout) ----------------------------------

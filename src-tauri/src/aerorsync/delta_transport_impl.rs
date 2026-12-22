@@ -1160,7 +1160,7 @@ where
 /// module.
 #[cfg(unix)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SymlinkTimesOutcome {
+pub(super) enum SymlinkTimesOutcome {
     /// `utimensat` returned 0: the link itself now carries the mtime.
     Applied,
     /// The kernel or the filesystem cannot date a link at all (`ENOSYS`
@@ -1177,7 +1177,7 @@ enum SymlinkTimesOutcome {
 #[cfg(unix)]
 impl SymlinkTimesOutcome {
     /// True only when the link itself now carries the requested mtime.
-    fn applied(self) -> bool {
+    pub(super) fn applied(self) -> bool {
         matches!(self, Self::Applied)
     }
 
@@ -1204,6 +1204,28 @@ fn set_symlink_times_best_effort(
     mtime_secs: i64,
     mtime_nsec: i32,
 ) -> SymlinkTimesOutcome {
+    symlink_times_at(libc::AT_FDCWD, path, mtime_secs, mtime_nsec)
+}
+
+/// [`set_symlink_times_best_effort`] on the link `name` of the directory
+/// `dir`, reached through its handle.
+#[cfg(unix)]
+pub(super) fn set_symlink_times_at(
+    dir: &impl std::os::fd::AsRawFd,
+    name: &Path,
+    mtime_secs: i64,
+    mtime_nsec: i32,
+) -> SymlinkTimesOutcome {
+    symlink_times_at(dir.as_raw_fd(), name, mtime_secs, mtime_nsec)
+}
+
+#[cfg(unix)]
+fn symlink_times_at(
+    dir: std::os::fd::RawFd,
+    path: &Path,
+    mtime_secs: i64,
+    mtime_nsec: i32,
+) -> SymlinkTimesOutcome {
     use std::os::unix::ffi::OsStrExt;
     let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
         return SymlinkTimesOutcome::InvalidPath;
@@ -1216,14 +1238,20 @@ fn set_symlink_times_best_effort(
         },
         libc::timespec {
             tv_sec: mtime_secs as libc::time_t,
-            tv_nsec: mtime_nsec.max(0) as _,
+            // The peer's number: out of range is zero, never one of the
+            // special values that mean "now" or "leave it".
+            tv_nsec: if (0..1_000_000_000).contains(&mtime_nsec) {
+                mtime_nsec as _
+            } else {
+                0
+            },
         },
     ];
     // SAFETY: `c_path` is a valid NUL-terminated path and `times` is a
     // valid 2-element timespec array for the whole call.
     let rc = unsafe {
         libc::utimensat(
-            libc::AT_FDCWD,
+            dir,
             c_path.as_ptr(),
             times.as_ptr(),
             libc::AT_SYMLINK_NOFOLLOW,

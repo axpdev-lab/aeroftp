@@ -203,6 +203,26 @@ pub struct SshTransportConfig {
 }
 
 impl SshTransportConfig {
+    /// A login with a private key file, on port 22. `host_key_policy` has no
+    /// default: the caller says which server key it trusts. Every other
+    /// field can be changed on the result.
+    pub fn new(
+        host: impl Into<String>,
+        username: impl Into<String>,
+        private_key_path: impl Into<PathBuf>,
+        host_key_policy: SshHostKeyPolicy,
+    ) -> Self {
+        Self {
+            host: host.into(),
+            port: 22,
+            username: username.into(),
+            connect_timeout_ms: 15_000,
+            io_timeout_ms: 30_000,
+            host_key_policy,
+            ..Self::localhost_test(private_key_path.into(), 1 << 20)
+        }
+    }
+
     pub fn localhost_test(key_path: PathBuf, max_frame_size: usize) -> Self {
         Self {
             host: "127.0.0.1".to_string(),

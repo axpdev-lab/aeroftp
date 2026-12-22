@@ -589,8 +589,8 @@ commit). Batch folds per-file `FileMetricCounters`, with multipart commit
 bytes recorded inside the once-guard of `claim_account`. Sync sends a
 driver-attested per-file `SyncByteAttestation` (logical and wire) through
 `TransferJob.ack` (`oneshot::Sender<SyncByteAttestation>`): on the rsync delta
-path the wire figure is the real delta payload (`delta_stats.bytes_sent`), not
-the whole file, and paths without an honest wire figure fall back to the
+path the wire figure is the real delta payload (`delta_stats.bytes_sent` for an
+upload, `bytes_received` for a download), not the whole file, and paths without an honest wire figure fall back to the
 logical size. The range graph returns
 `(ConcurrentRangeOutcome, DagExecutionSummary)` from
 `providers/multi_thread.rs`: the byte triple on `Completed`, zeroed counters
