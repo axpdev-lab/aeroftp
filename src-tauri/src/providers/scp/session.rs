@@ -1056,10 +1056,7 @@ where
             format!("ls -lan -- {folder} >/dev/null").as_bytes(),
         )
         .await?;
-        let cmd = format!(
-            "LC_ALL=C; export LC_ALL; find -H {} -mindepth 1 -print0 2>/dev/null; :",
-            shell_quote(root)?
-        );
+        let cmd = find_command(root)?;
         let mut exec = self.exec(cmd.as_bytes()).await?;
         let mut found = Vec::new();
         let mut pending: Vec<u8> = Vec::new();
@@ -1087,9 +1084,8 @@ where
                 )));
             }
         }
-        // The command ends in `:`, so whatever `find` met on the way it exits
-        // with 0 once it ran: any other status is a search that did not
-        // happen, or not to the end (the server refused the command).
+        // Not 0: the server refused the command, or `find` did not run to its
+        // end.
         let status = tokio::time::timeout(self.io_timeout, &mut exec.exit_rx)
             .await
             .map_err(|_| ProviderError::Timeout)?
@@ -1101,6 +1097,17 @@ where
         }
         Ok(found)
     }
+}
+
+/// The command of [`ScpSession::find_paths`]. `find` exits with 1 when it had
+/// to skip something, a folder it cannot read, and the search goes on without
+/// it. Any other failure (no such tool, killed part way) is the command's own.
+fn find_command(root: &str) -> Result<String, ProviderError> {
+    Ok(format!(
+        "LC_ALL=C; export LC_ALL; find -H {} -mindepth 1 -print0 2>/dev/null; \
+         s=$?; [ $s -le 1 ] || exit $s",
+        shell_quote(root)?
+    ))
 }
 
 /// The marker the replace script prints when `from` and `to` are of two
@@ -1239,6 +1246,38 @@ mod tests {
         for server in [Finds(None), Finds(Some(137))] {
             let error = search(server, 500).await.unwrap_err();
             assert!(matches!(error, ProviderError::ServerError(_)), "{error}");
+        }
+    }
+
+    /// The command itself, in a real shell: a folder `find` cannot read is
+    /// skipped, a `find` that is missing or killed is a failure.
+    #[cfg(unix)]
+    #[test]
+    fn the_search_command_reports_a_find_that_did_not_finish() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("it's.txt"), b"").unwrap();
+        let locked = dir.path().join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let command = find_command(dir.path().to_str().unwrap()).unwrap();
+        let run = |before: &str| {
+            std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(format!("{before}{command}"))
+                .output()
+                .unwrap()
+        };
+        let real = run("");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(real.status.code(), Some(0));
+        assert_eq!(real.stdout.split(|&b| b == 0).count(), 3, "two paths");
+        for (find, status) in [
+            ("find() { return 1; }; ", 0),
+            ("find() { return 137; }; ", 137),
+            ("PATH=/nonexistent; ", 127),
+        ] {
+            assert_eq!(run(find).status.code(), Some(status), "{find}");
         }
     }
 
