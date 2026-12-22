@@ -85,6 +85,23 @@ describe('the Dosya trash manager', () => {
         expect(sent('dosya_permanently_delete_trash')).toEqual([]);
     });
 
+    // Two copies of one file trashed at different times share their own date:
+    // the column shows when each was trashed.
+    it('shows when an item was trashed, not when the file was modified', async () => {
+        const copy = (id: string, day: string) => ({
+            ...entry(id), modified: '2026-07-07T20:38:35Z', metadata: { id, kind: 'file', deleted_at: `2026-12-${day}T12:00:00Z` },
+        });
+        const trash = [copy('file_1', '21'), copy('file_2', '22')];
+        tauri.invoke.mockImplementation((cmd: string) =>
+            Promise.resolve(cmd === 'dosya_list_trash' ? trash : undefined));
+        act(() => root.render(<DosyaTrashManager onClose={() => {}} />));
+        await flush();
+        const [first, second] = rows().map(row => row.textContent ?? '');
+        expect(first).toContain('21');
+        expect(second).toContain('22');
+        expect(first + second).not.toMatch(/Jul|07/);
+    });
+
     // Purging a folder takes what was trashed from inside it before, so those
     // items go first: a file, then the folder trashed earlier.
     it('purges what a folder held before the folder', async () => {

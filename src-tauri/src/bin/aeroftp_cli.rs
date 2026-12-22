@@ -56900,6 +56900,7 @@ async fn cmd_trash_list_dosya(
                             "name": i.name,
                             "size": if i.is_dir { None } else { Some(i.size) },
                             "modified": i.modified,
+                            "deleted": i.metadata.get("deleted_at"),
                         })
                     })
                     .collect();

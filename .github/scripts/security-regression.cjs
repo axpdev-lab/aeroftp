@@ -108,14 +108,17 @@ function checkHostKeyFailClosed() {
     [sftp, sftpFile, 'REJECTING connection'],
     [sftp, sftpFile, 'known_hosts verification error'],
     [sftp, sftpFile, 'Ok(false)'],
-    [sshShell, sshShellFile, 'Err(keys::Error::KeyChanged { line })'],
-    [sshShell, sshShellFile, 'REJECTING'],
-    [sshShell, sshShellFile, 'known_hosts verification error'],
-    [sshShell, sshShellFile, 'Ok(false)'],
+    // The terminal has no host-key check of its own: it dials through SFTP's
+    // login and never asks it to trust an unknown host.
+    [sshShell, sshShellFile, 'ssh_login_pinned('],
+    [sshShell, sshShellFile, 'trust_unknown_hosts: false'],
   ];
 
   for (const [content, file, token] of checks) {
     assert(content.includes(token), `host-key fail-closed regression: missing token in ${file}: ${token}`);
+  }
+  for (const token of ['client::connect(&', 'client::connect(Arc::new(config)', 'trust_unknown_hosts: true']) {
+    assert(!sshShell.includes(token), `host-key fail-closed regression: ${sshShellFile} must not contain: ${token}`);
   }
 }
 

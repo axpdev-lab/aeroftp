@@ -13,8 +13,9 @@ const backend = vi.hoisted(() => ({
     refuse: false,
     opening: null as Promise<void> | null,
 }));
-vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(async (command: string) => {
-    if (command.startsWith('ssh_shell_')) backend.steps.push(command);
+vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(async (command: string, args?: { cols?: number; rows?: number }) => {
+    if (command === 'ssh_shell_resize') backend.steps.push(`${command} ${args?.cols}x${args?.rows}`);
+    else if (command.startsWith('ssh_shell_')) backend.steps.push(command);
     if (command === 'ssh_shell_open') {
         await backend.opening;
         if (backend.refuse) throw 'The server refused to open a shell';
@@ -43,7 +44,7 @@ vi.mock('@xterm/xterm', () => ({ Terminal: class {
     writeln(line: string) { if (line.includes('Error')) backend.steps.push(line); }
     onData() { return { dispose() {} }; }
 } }));
-vi.mock('@xterm/addon-fit', () => ({ FitAddon: class { fit() {} proposeDimensions() { return undefined; } } }));
+vi.mock('@xterm/addon-fit', () => ({ FitAddon: class { fit() {} proposeDimensions() { return { cols: 132, rows: 40 }; } } }));
 vi.mock('@xterm/addon-web-links', () => ({ WebLinksAddon: class {} }));
 
 let root: Root;
@@ -91,6 +92,8 @@ it('reports ready only once both listeners are registered and the screen is clea
         'clear',
         'listening pty-output-ssh-shell-7',
         'listening ssh-shell-closed-ssh-shell-7',
+        // Before the prompt is let through, so it is drawn at this size.
+        'ssh_shell_resize 132x40',
         'ssh_shell_ready',
     ]);
 });

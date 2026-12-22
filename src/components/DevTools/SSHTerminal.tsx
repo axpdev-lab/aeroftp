@@ -917,22 +917,17 @@ export const SSHTerminal: React.FC<SSHTerminalProps> = ({
             // The backend holds the shell's output back until the listeners
             // are in place and the screen is cleared.
             await listening;
+            const dims = fitAddons.current.get(tabId)?.proposeDimensions();
+            if (dims && sessionId) {
+                const size = { rows: dims.rows, cols: dims.cols, sessionId };
+                // The remote size first, so the prompt is drawn at it. A server
+                // that refuses it still has a usable shell.
+                if (tab.type === 'ssh') await invoke('ssh_shell_resize', size).catch(() => {});
+                else await invoke('pty_resize', size);
+            }
             if (tab.type === 'ssh' && sessionId) {
                 // Fails only when the session is already gone.
                 await invoke('ssh_shell_ready', { sessionId }).catch(() => {});
-            }
-
-            // Resize (local PTY only: SSH shell resize is a no-op currently)
-            if (tab.type !== 'ssh') {
-                const fa = fitAddons.current.get(tabId);
-                if (fa) {
-                    const dims = fa.proposeDimensions();
-                    if (dims) {
-                        if (sessionId) {
-                            await invoke('pty_resize', { rows: dims.rows, cols: dims.cols, sessionId });
-                        }
-                    }
-                }
             }
 
             xtermInstances.current.get(tabId)?.focus();

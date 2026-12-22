@@ -415,9 +415,11 @@ export const telnyxProfileLabel = async (apiKey: string): Promise<string> => {
   return `telnyx-${hex.slice(0, 12)}`;
 };
 
-/** Fastly has no object versions, so it has no version-based trash view. */
+/** Presets whose gateway has no object versions, so no version-based trash
+ *  view. What Dosya deletes over S3 is in its own trash, which only the native
+ *  Dosya profile reads. */
 export const s3PresetOffersTrash = (providerId?: string | null): boolean =>
-  canonicalPresetId(providerId) !== "fastly";
+  !["fastly", "dosya-s3"].includes(canonicalPresetId(providerId) ?? "");
 
 // Providers whose Delete moves the item to the provider's trash (the
 // backend's `delete` is a soft delete; purging stays in the trash manager),

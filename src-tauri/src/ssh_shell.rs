@@ -1,97 +1,28 @@
 //! SSH Remote Shell module
 //!
 //! Opens interactive shell sessions over SSH to remote servers.
-//! Reuses the same russh library and authentication flow as the SFTP provider.
+//! Logs in through the SFTP provider's own login, so a profile that connects
+//! over SFTP opens its terminal with the same host-key check and credentials.
 //! Each shell session has its own SSH connection.
 
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
-use russh::client::AuthResult;
-use russh::client::{self, Config, Handle, Handler, Msg};
-use russh::keys::{self, known_hosts, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
-use russh::{Channel, ChannelId, ChannelMsg};
+use crate::providers::sftp::{ssh_login_pinned, SshHandler};
+use crate::providers::types::SftpConfig;
+use russh::client::{Handle, Msg};
+use russh::{Channel, ChannelMsg, ChannelReadHalf, ChannelWriteHalf};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, State};
 use tokio::sync::{oneshot, Mutex};
 
-/// SSH handler for shell connections (key verification reuses known_hosts)
-struct ShellSshHandler {
-    host: String,
-    port: u16,
-}
-
-impl ShellSshHandler {
-    fn new(host: &str, port: u16) -> Self {
-        Self {
-            host: host.to_string(),
-            port,
-        }
-    }
-}
-
-impl Handler for ShellSshHandler {
-    type Error = russh::Error;
-
-    async fn check_server_key(
-        &mut self,
-        server_public_key: &PublicKeyOrCertificate,
-    ) -> Result<bool, Self::Error> {
-        // See the sibling handlers for the full reasoning and the two edits
-        // that would make this arm live: `providers/sftp.rs`,
-        // `host_key_check.rs`, `aerorsync/russh_session_transport.rs`. In
-        // short: the certificate arm is unreachable while
-        // `Preferred::host_key_certificates` stays empty, and refusing keeps
-        // today's behaviour exactly. Whoever enables host certificates must
-        // come back to all FOUR of these first.
-        let server_public_key = match server_public_key {
-            PublicKeyOrCertificate::PublicKey { key, .. } => key,
-            PublicKeyOrCertificate::Certificate(_) => {
-                tracing::warn!(
-                    "SSH Shell: refusing a host certificate; certificate algorithms are not \
-                     offered by this client, so this should be unreachable"
-                );
-                return Ok(false);
-            }
-        };
-        match known_hosts::check_known_hosts(&self.host, self.port, server_public_key) {
-            Ok(true) => Ok(true),
-            Ok(false) => {
-                // SEC-P1-06: Host not in known_hosts: reject here.
-                // Frontend must call sftp_check_host_key + sftp_accept_host_key first.
-                tracing::warn!(
-                    "SSH Shell: Host key for {} not pre-approved via TOFU dialog: rejecting",
-                    self.host
-                );
-                Ok(false)
-            }
-            Err(keys::Error::KeyChanged { line }) => {
-                tracing::error!(
-                    "SSH Shell: REJECTING {} - host key changed at line {} (possible MITM)",
-                    self.host,
-                    line
-                );
-                Ok(false)
-            }
-            Err(e) => {
-                // SEC: Reject on unknown errors: do not silently accept.
-                tracing::error!(
-                    "SSH Shell: REJECTING {} - known_hosts verification error: {}",
-                    self.host,
-                    e
-                );
-                Ok(false)
-            }
-        }
-    }
-}
-
-/// An SSH shell session with handle for writing and channel ID
+/// An SSH shell session: its connection, and the half of its channel that
+/// takes input and window sizes
 struct SshShellSession {
-    handle: Handle<ShellSshHandler>,
-    channel_id: ChannelId,
+    handle: Handle<SshHandler>,
+    input: ChannelWriteHalf<Msg>,
     /// Lets the reader start; taken by [`ssh_shell_ready`].
     ready: Option<oneshot::Sender<()>>,
     /// Reader task that pumps `ChannelMsg` into the `ssh-shell-data-*` event
@@ -139,6 +70,30 @@ pub fn create_ssh_shell_state() -> SshShellManager {
     Arc::new(Mutex::new(SshShellState::default()))
 }
 
+/// The login of a terminal: the profile's own, as SFTP uses it. A host key
+/// that is not known yet is refused here: the frontend asks about it first
+/// (`sftp_check_host_key`, `sftp_accept_host_key`).
+fn login_config(
+    host: String,
+    port: u16,
+    username: String,
+    password: Option<String>,
+    private_key_path: Option<String>,
+    key_passphrase: Option<String>,
+) -> SftpConfig {
+    SftpConfig {
+        host,
+        port,
+        username,
+        password: password.map(Into::into),
+        private_key_path,
+        key_passphrase: key_passphrase.map(Into::into),
+        initial_path: None,
+        timeout_secs: 60,
+        trust_unknown_hosts: false,
+    }
+}
+
 /// Open an SSH shell session to a remote server
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
@@ -152,59 +107,23 @@ pub async fn ssh_shell_open(
     private_key_path: Option<String>,
     key_passphrase: Option<String>,
 ) -> Result<String, String> {
-    let config = Config {
-        inactivity_timeout: Some(std::time::Duration::from_secs(120)),
-        keepalive_interval: Some(std::time::Duration::from_secs(15)),
-        keepalive_max: 3,
-        preferred: crate::ssh_client_config::preferred(),
-        ..Default::default()
-    };
-
-    let addr = format!("{}:{}", host, port);
-    let mut handle = client::connect(Arc::new(config), &addr, ShellSshHandler::new(&host, port))
-        .await
-        .map_err(|e| format!("SSH connect failed: {}", e))?;
-
-    // Authenticate. `none` first, as the SFTP provider does: an account the
-    // server lets in with no credential (OpenWrt's root with no password
-    // set) is reachable only through it.
-    let mut authenticated = matches!(
-        handle.authenticate_none(&username).await,
-        Ok(AuthResult::Success)
+    let config = login_config(
+        host,
+        port,
+        username,
+        password,
+        private_key_path,
+        key_passphrase,
     );
-
-    // Then the key
-    if !authenticated {
-        if let Some(ref key_path) = private_key_path {
-            let path = std::path::Path::new(key_path);
-            if path.exists() {
-                let passphrase = key_passphrase.as_deref();
-                if let Ok(key_data) = std::fs::read_to_string(path) {
-                    if let Ok(key) = keys::decode_secret_key(&key_data, passphrase) {
-                        let key_pair = PrivateKeyWithHashAlg::new(Arc::new(key), None);
-                        if let Ok(AuthResult::Success) =
-                            handle.authenticate_publickey(&username, key_pair).await
-                        {
-                            authenticated = true;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // Try password auth
-    if !authenticated {
-        if let Some(ref pw) = password {
-            if let Ok(AuthResult::Success) = handle.authenticate_password(&username, pw).await {
-                authenticated = true;
-            }
-        }
-    }
-
-    if !authenticated {
-        return Err("SSH authentication failed".to_string());
-    }
+    let handle = ssh_login_pinned(
+        &config,
+        false,
+        Default::default(),
+        Default::default(),
+        Default::default(),
+    )
+    .await
+    .map_err(|e| e.to_string())?;
 
     // Enforce session limit
     {
@@ -231,7 +150,7 @@ pub async fn ssh_shell_open(
     // came to be.
     let answered = await_shell(&mut channel, SHELL_REPLY_LIMIT).await?;
 
-    let channel_id = channel.id();
+    let (output, input) = channel.split();
 
     // Held until the session is in the map: a reader that ends at once must
     // find the entry it removes.
@@ -253,7 +172,7 @@ pub async fn ssh_shell_open(
     let state_clone = state.inner().clone();
     let (ready, on_ready) = oneshot::channel();
     let reader = crate::util::AbortOnDrop::spawn(async move {
-        read_channel(channel, answered, on_ready, READY_LIMIT, |text| {
+        read_channel(output, answered, on_ready, READY_LIMIT, |text| {
             let _ = app_clone.emit(&event_name, text);
         })
         .await;
@@ -266,7 +185,7 @@ pub async fn ssh_shell_open(
         session_id.clone(),
         SshShellSession {
             handle,
-            channel_id,
+            input,
             ready: Some(ready),
             _reader: reader,
         },
@@ -335,7 +254,7 @@ async fn await_shell(
 /// (or `ready_limit`), as events sent while nobody listens are lost; until
 /// then the output waits in the channel.
 async fn read_channel(
-    mut channel: Channel<Msg>,
+    mut channel: ChannelReadHalf,
     (early, mut owed): (Vec<ChannelMsg>, OwedAnswers),
     ready: oneshot::Receiver<()>,
     ready_limit: Duration,
@@ -401,29 +320,31 @@ pub async fn ssh_shell_write(
 
     session
         .handle
-        .data(session.channel_id, data.into_bytes())
+        .data(session.input.id(), data.into_bytes())
         .await
         .map_err(|_| "SSH write error".to_string())?;
 
     Ok(())
 }
 
-/// Resize an SSH shell session PTY
-///
-/// Note: russh Handle doesn't expose window_change directly.
-/// Resize is handled by opening a new PTY request or is a no-op
-/// if the server doesn't support it through the current API.
+/// Tell the remote shell the terminal's size
 #[tauri::command]
 pub async fn ssh_shell_resize(
-    _state: State<'_, SshShellManager>,
-    _session_id: String,
-    _cols: u32,
-    _rows: u32,
+    state: State<'_, SshShellManager>,
+    session_id: String,
+    cols: u32,
+    rows: u32,
 ) -> Result<(), String> {
-    // window_change is only available on Channel/ChannelWriteHalf which is consumed by the read task.
-    // This is a known limitation: the terminal will use the initial 80x24 size.
-    // A future refactor could use Channel::split() if russh exposes ChannelWriteHalf publicly.
-    Ok(())
+    let mgr = state.lock().await;
+    let session = mgr
+        .sessions
+        .get(&session_id)
+        .ok_or("SSH shell session not found")?;
+    session
+        .input
+        .window_change(cols, rows, 0, 0)
+        .await
+        .map_err(|e| format!("SSH resize error: {e}"))
 }
 
 /// Close an SSH shell session
@@ -445,6 +366,9 @@ pub async fn ssh_shell_close(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use russh::client::{self, AuthResult, Config, Handler};
+    use russh::keys::{self, PublicKeyOrCertificate};
+    use russh::ChannelId;
 
     struct AnyHost;
 
@@ -522,6 +446,18 @@ mod tests {
             session: &mut russh::server::Session,
         ) -> Result<(), Self::Error> {
             answer(self.pty, channel, session)
+        }
+
+        async fn window_change_request(
+            &mut self,
+            channel: ChannelId,
+            col_width: u32,
+            row_height: u32,
+            _pix_width: u32,
+            _pix_height: u32,
+            session: &mut russh::server::Session,
+        ) -> Result<(), Self::Error> {
+            session.data(channel, format!("{row_height} {col_width}").into_bytes())
         }
 
         async fn shell_request(
@@ -614,8 +550,9 @@ mod tests {
         let answered = await_shell(&mut channel, PLENTY).await.unwrap();
         let (ready, on_ready) = oneshot::channel();
         let (shown_tx, mut shown) = tokio::sync::mpsc::unbounded_channel();
+        let (output, _input) = channel.split();
         let reader = tokio::spawn(read_channel(
-            channel,
+            output,
             answered,
             on_ready,
             PLENTY,
@@ -645,14 +582,68 @@ mod tests {
         let answered = await_shell(&mut channel, SHORT).await.unwrap();
         let (_ready, on_ready) = oneshot::channel();
         let mut all = String::new();
+        let (output, _input) = channel.split();
         tokio::time::timeout(
             PLENTY,
-            read_channel(channel, answered, on_ready, SHORT, |text| {
+            read_channel(output, answered, on_ready, SHORT, |text| {
                 all.push_str(&text)
             }),
         )
         .await
         .expect("the refusal ends the reader");
         assert_eq!(all, format!("motd{SHELL_REFUSED}\r\n"));
+    }
+
+    /// The half kept for the session resizes the remote terminal while the
+    /// reader holds the other one.
+    #[tokio::test]
+    async fn the_remote_terminal_is_resized_while_it_is_read() {
+        let (_client, mut channel) = requested(Answers::new(Some(true), Some(true))).await;
+        let answered = await_shell(&mut channel, PLENTY).await.unwrap();
+        let (output, input) = channel.split();
+        let (ready, on_ready) = oneshot::channel();
+        ready.send(()).unwrap();
+        let (shown_tx, mut shown) = tokio::sync::mpsc::unbounded_channel();
+        let _reader = crate::util::AbortOnDrop::spawn(read_channel(
+            output,
+            answered,
+            on_ready,
+            PLENTY,
+            move |text| {
+                let _ = shown_tx.send(text);
+            },
+        ));
+        input.window_change(132, 40, 0, 0).await.unwrap();
+        let mut all = String::new();
+        while !all.contains("40 132") {
+            let text = tokio::time::timeout(PLENTY, shown.recv()).await;
+            all.push_str(&text.expect("the new size arrives").unwrap());
+        }
+    }
+
+    /// The terminal logs in as SFTP does, key path and all, and never trusts
+    /// a host key by itself.
+    #[test]
+    fn the_login_is_the_profiles_and_trusts_no_new_host() {
+        use secrecy::ExposeSecret;
+        let config = login_config(
+            "h".into(),
+            2222,
+            "u".into(),
+            Some("pw".into()),
+            Some("~/.ssh/id_ed25519".into()),
+            Some("phrase".into()),
+        );
+        assert_eq!(
+            (config.host.as_str(), config.port, config.username.as_str()),
+            ("h", 2222, "u")
+        );
+        assert_eq!(
+            config.private_key_path.as_deref(),
+            Some("~/.ssh/id_ed25519")
+        );
+        assert_eq!(config.password.unwrap().expose_secret(), "pw");
+        assert_eq!(config.key_passphrase.unwrap().expose_secret(), "phrase");
+        assert!(!config.trust_unknown_hosts);
     }
 }
