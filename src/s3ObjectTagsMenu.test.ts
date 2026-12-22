@@ -59,20 +59,20 @@ describe('Object Tags in the S3 file menu', () => {
         const providerCapsVersionRef = { current: 0 };
         const liveConnectionParams = { protocol: 's3' };
         let activeBackend: 'aws' | 'fastly' = 'aws';
-        let resolveStaleAwsVersions: ((v: boolean) => void) | null = null;
+        let resolveStaleAwsVersions: ((v: string) => void) | null = null;
 
         const invoke = vi.fn(async (cmd: string) => {
-            if (cmd === 'provider_supports_versions') {
+            if (cmd === 'provider_versions_kept') {
                 if (resolveStaleAwsVersions) {
                     const hook = resolveStaleAwsVersions;
                     resolveStaleAwsVersions = null;
-                    return await new Promise<boolean>((resolve) => {
-                        hook(true);
+                    return await new Promise<string>((resolve) => {
+                        hook('yes');
                         // Wait until resolved by test
                         resolveStaleAwsVersions = resolve;
                     });
                 }
-                return activeBackend === 'aws';
+                return activeBackend === 'aws' ? 'yes' : 'notSupported';
             }
             return false;
         });
@@ -110,7 +110,7 @@ describe('Object Tags in the S3 file menu', () => {
         expect(caps.versions).toBe(true);
 
         // 4. Stale in-flight AWS S3 response arriving after switching to Fastly S3 is ignored
-        let releaseStale!: (v: boolean) => void;
+        let releaseStale!: (v: string) => void;
         resolveStaleAwsVersions = () => {};
         const stalePromise = refreshProviderCaps('s3');
         releaseStale = resolveStaleAwsVersions!;
@@ -120,7 +120,7 @@ describe('Object Tags in the S3 file menu', () => {
         await refreshProviderCaps('s3');
         expect(caps.versions).toBe(false);
 
-        releaseStale(true);
+        releaseStale('yes');
         await stalePromise;
         expect(caps.versions).toBe(false);
     });

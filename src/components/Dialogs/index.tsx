@@ -141,7 +141,7 @@ export const ConfirmDialog: React.FC<ConfirmDialogProps> = ({
         // question paints over it and its backdrop eats the clicks (#537).
         <div data-testid={TID.confirmDialog} className={`fixed inset-0 bg-black/50 flex items-center justify-center ${MODAL_Z.globalConfirm}`} role="dialog" aria-modal="true" aria-label={message}>
             <div className="bg-white dark:bg-gray-800 rounded-lg p-6 shadow-2xl max-w-sm animate-scale-in">
-                <p className="text-gray-900 dark:text-gray-100 mb-4">{message}</p>
+                <p className="text-gray-900 dark:text-gray-100 mb-4 whitespace-pre-line break-words">{message}</p>
                 <div className="flex justify-end gap-2">
                     {!informational && (
                         <button

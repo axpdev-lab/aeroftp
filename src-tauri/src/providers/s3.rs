@@ -812,11 +812,21 @@ enum VersionAnswer {
     Unknown,
 }
 
-/// Whether `xml` has an element `tag` with some text in it.
-fn xml_has_text(xml: &str, tag: &str) -> bool {
-    xml.split(&format!("<{tag}>"))
-        .skip(1)
-        .any(|rest| !rest.split('<').next().unwrap_or("").trim().is_empty())
+/// The text of the first element `tag` in `xml`, if it has any.
+fn xml_first_text<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
+    let (_, rest) = xml.split_once(&format!("<{tag}>"))?;
+    let text = rest.split('<').next()?.trim();
+    (!text.is_empty()).then_some(text)
+}
+
+/// Whether a version listing shows a delete marker or a version with an id of
+/// its own: an object of an unversioned bucket has the id `null`.
+fn lists_kept_versions(xml: &str) -> bool {
+    xml.contains("<DeleteMarker>")
+        || xml
+            .split("<VersionId>")
+            .skip(1)
+            .any(|rest| !matches!(rest.split('<').next().unwrap_or("").trim(), "" | "null"))
 }
 
 /// S3 Storage Provider
@@ -9046,36 +9056,35 @@ impl StorageProvider for S3Provider {
         !self.is_mega_s4_endpoint() && !self.is_filebase_endpoint() && !self.is_fastly_endpoint()
     }
 
-    /// Whether this bucket keeps versions: it was asked to (versioning on, or
-    /// suspended with the old ones still there), or its listing shows some.
-    /// A server that does not say, or a key that may not ask, counts as yes:
-    /// a feature is hidden only when it is known to be missing.
-    async fn versions_kept(&self) -> bool {
+    /// Asks the bucket: its versioning setting, then its version listing, as a
+    /// server may keep versions without a setting. "No" only when that is
+    /// known; a key that may not ask gives `Unknown`.
+    async fn versions_kept(&self) -> super::VersionsKept {
+        use super::VersionsKept;
         if !self.supports_versions() {
-            return false;
+            return VersionsKept::NotSupported;
         }
         // Tigris keeps deleted objects in a bin of its own, versioning or not.
         if self.is_tigris_endpoint() {
-            return true;
+            return VersionsKept::Unknown;
         }
         let configured = self.version_answer(&[("versioning", "")]).await;
         if let VersionAnswer::Body(xml) = &configured {
-            if xml_has_text(xml, "Status") {
-                return true;
+            match xml_first_text(xml, "Status") {
+                Some("Enabled") => return VersionsKept::Yes,
+                Some(_) => return VersionsKept::Unknown,
+                None => {}
             }
         }
         let listed = self
             .version_answer(&[("versions", ""), ("max-keys", "50")])
             .await;
-        match listed {
-            VersionAnswer::Body(xml) => {
-                xml.contains("<DeleteMarker>")
-                    || xml.split("<VersionId>").skip(1).any(|rest| {
-                        !matches!(rest.split('<').next().unwrap_or("").trim(), "" | "null")
-                    })
-            }
-            VersionAnswer::NotImplemented => false,
-            VersionAnswer::Unknown => !matches!(configured, VersionAnswer::Body(_)),
+        match (configured, listed) {
+            (_, VersionAnswer::NotImplemented) => VersionsKept::NotSupported,
+            (_, VersionAnswer::Body(xml)) if lists_kept_versions(&xml) => VersionsKept::Yes,
+            (VersionAnswer::Body(_), _) => VersionsKept::NotEnabled,
+            (VersionAnswer::NotImplemented, VersionAnswer::Body(_)) => VersionsKept::NotSupported,
+            _ => VersionsKept::Unknown,
         }
     }
 
@@ -23074,18 +23083,21 @@ mod tests {
             "<ListVersionsResult><DeleteMarker><Key>a</Key></DeleteMarker></ListVersionsResult>";
         const REFUSED: &str = "<Error><Code>NotImplemented</Code></Error>";
         const DENIED: &str = "<Error><Code>AccessDenied</Code></Error>";
+        use crate::providers::VersionsKept::{NotEnabled, NotSupported, Unknown, Yes};
         for (versioning, versions, kept) in [
-            ((200, ON), (200, NONE), true),
-            ((200, OFF_BEFORE), (200, NONE), true),
-            ((200, NEVER), (200, NONE), false),
-            ((200, NEVER), (200, PLAIN), false),
-            ((200, NEVER), (403, DENIED), false),
-            ((200, NEVER), (200, OLD), true),
-            ((200, NEVER), (200, MARKER), true),
-            ((501, REFUSED), (501, REFUSED), false),
-            ((501, REFUSED), (200, NONE), false),
-            ((403, DENIED), (501, REFUSED), false),
-            ((403, DENIED), (403, DENIED), true),
+            ((200, ON), (200, NONE), Yes),
+            ((200, OFF_BEFORE), (200, NONE), Unknown),
+            ((200, NEVER), (200, NONE), NotEnabled),
+            ((200, NEVER), (200, PLAIN), NotEnabled),
+            ((200, NEVER), (403, DENIED), NotEnabled),
+            ((200, NEVER), (200, OLD), Yes),
+            ((200, NEVER), (200, MARKER), Yes),
+            ((200, NEVER), (501, REFUSED), NotSupported),
+            ((501, REFUSED), (501, REFUSED), NotSupported),
+            ((501, REFUSED), (200, NONE), NotSupported),
+            ((403, DENIED), (501, REFUSED), NotSupported),
+            ((403, DENIED), (200, PLAIN), Unknown),
+            ((403, DENIED), (403, DENIED), Unknown),
         ] {
             let app = axum::Router::new().fallback(axum::routing::any(
                 move |req: axum::extract::Request| async move {

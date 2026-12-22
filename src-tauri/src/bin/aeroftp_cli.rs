@@ -44041,7 +44041,7 @@ async fn cmd_versions_trash(
             print_trash(&entries, &rprefix, format);
             if entries.is_empty()
                 && matches!(format, OutputFormat::Text)
-                && !provider.versions_kept().await
+                && !provider.versions_kept().await.offered()
             {
                 eprintln!("This bucket keeps no versions, so it has no S3 trash.");
             }

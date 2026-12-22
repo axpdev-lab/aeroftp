@@ -2017,7 +2017,7 @@
       "filen_notes_untag_note",
       "provider_find",
       "provider_set_speed_limit",
-      "provider_supports_versions",
+      "provider_versions_kept",
       "provider_supports_version_delete",
       "provider_supports_version_restore",
       "provider_list_versions",

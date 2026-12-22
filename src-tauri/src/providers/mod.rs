@@ -3318,6 +3318,26 @@ pub(crate) fn still_the_captured_folder(
     }
 }
 
+/// The answer of [`StorageProvider::versions_kept`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum VersionsKept {
+    Yes,
+    /// The server can, this bucket is not set to.
+    NotEnabled,
+    NotSupported,
+    /// The server does not say, or versioning is suspended: old versions may
+    /// be there, a new delete may not keep one.
+    Unknown,
+}
+
+impl VersionsKept {
+    /// Versions are offered unless they are known to be missing.
+    pub fn offered(self) -> bool {
+        matches!(self, Self::Yes | Self::Unknown)
+    }
+}
+
 /// Unified storage provider trait
 ///
 /// All storage backends must implement this trait to be used with AeroFTP.
@@ -4444,9 +4464,13 @@ pub trait StorageProvider: Send + Sync {
 
     /// Whether the place this session is connected to keeps versions: the
     /// provider can, and what it is connected to (an S3 bucket) does. Decides
-    /// what the interface offers.
-    async fn versions_kept(&self) -> bool {
-        self.supports_versions()
+    /// what the interface offers and what it says before a delete.
+    async fn versions_kept(&self) -> VersionsKept {
+        if self.supports_versions() {
+            VersionsKept::Yes
+        } else {
+            VersionsKept::NotSupported
+        }
     }
 
     /// List versions of a file
