@@ -708,7 +708,8 @@
             "queuedOverlayChanged": "Nicht gestartet: Das verschlüsselte Overlay, unter dem diese Übertragung eingereiht wurde, ist gesperrt oder deckt diesen Ordner nicht mehr ab. Entsperre es auf diesem Server und versuche es dann erneut.",
             "pasteFromAnotherServer": "Nicht eingefügt: Diese Dateien wurden auf einem Server, Konto oder verschlüsselten Overlay ausgeschnitten oder kopiert, das jetzt nicht aktiv ist. Wechseln Sie zurück zu dessen Tab und fügen Sie sie erneut ein.",
             "resumeConnectConfirm_one": "Mit \"{name}\" verbinden und {count} Übertragung fortsetzen?",
-            "resumeConnectConfirm_many": "Mit \"{name}\" verbinden und {count} Übertragungen fortsetzen?"
+            "resumeConnectConfirm_many": "Mit \"{name}\" verbinden und {count} Übertragungen fortsetzen?",
+            "resumeEndedByUnlock": "Die App wurde gesperrt und entsperrt, während Übertragungen fortgesetzt wurden. Die verbleibenden wurden nicht gestartet. Setzen Sie sie erneut fort."
         },
         "settings": {
             "title": "Einstellungen",

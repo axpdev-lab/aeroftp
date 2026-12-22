@@ -708,7 +708,8 @@
             "queuedOverlayChanged": "Nepradėta: užšifruotas sluoksnis, kuriame šis perdavimas buvo įtrauktas į eilę, yra užrakintas arba nebedengia šio aplanko. Atrakinkite jį tame serveryje ir bandykite dar kartą.",
             "pasteFromAnotherServer": "Neįklijuota: šie failai buvo iškirpti arba nukopijuoti serveryje, paskyroje ar šifruotame sluoksnyje, kuris dabar neaktyvus. Grįžkite į jo skirtuką ir įklijuokite dar kartą.",
             "resumeConnectConfirm_one": "Prisijungti prie „{name}“ ir tęsti {count} perdavimą?",
-            "resumeConnectConfirm_many": "Prisijungti prie „{name}“ ir tęsti perdavimus ({count})?"
+            "resumeConnectConfirm_many": "Prisijungti prie „{name}“ ir tęsti perdavimus ({count})?",
+            "resumeEndedByUnlock": "Programa buvo užrakinta ir atrakinta, kol buvo tęsiami perdavimai. Likusieji nepradėti. Tęskite juos dar kartą."
         },
         "settings": {
             "title": "Nustatymai",

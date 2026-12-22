@@ -708,7 +708,8 @@
             "queuedOverlayChanged": "Başlatılmadı: bu aktarımın kuyruğa alındığı şifreli overlay kilitli veya artık bu klasörü kapsamıyor. Onu o sunucuda kilidini açın, ardından tekrar deneyin.",
             "pasteFromAnotherServer": "Yapıştırılmadı: bu dosyalar şu anda etkin olmayan bir sunucuda, hesapta veya şifreli katmanda kesildi ya da kopyalandı. Sekmesine geri dönün, ardından yeniden yapıştırın.",
             "resumeConnectConfirm_one": "\"{name}\" adresine bağlan ve {count} aktarımı sürdür?",
-            "resumeConnectConfirm_many": "\"{name}\" adresine bağlan ve {count} aktarımı sürdür?"
+            "resumeConnectConfirm_many": "\"{name}\" adresine bağlan ve {count} aktarımı sürdür?",
+            "resumeEndedByUnlock": "Aktarımlar devam ettirilirken uygulama kilitlendi ve kilidi açıldı. Kalan aktarımlar başlatılmadı. Bunları yeniden devam ettirin."
         },
         "settings": {
             "title": "Ayarlar",

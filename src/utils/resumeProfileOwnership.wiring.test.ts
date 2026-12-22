@@ -250,7 +250,7 @@ describe('a Resume of several servers', () => {
         await new Function(...Object.keys(ctx), `${code}; return resumeRestoredTransfers;`)(...Object.values(ctx))(order.map(id => `row-${id}`));
         return { fired, errors: ctx.notify.error.mock.calls };
     };
-    const said = [['transfer.restoredQueueTitle', 'toast.remoteTargetChanged']];
+    const said = [['transfer.restoredQueueTitle', 'transfer.resumeEndedByUnlock']];
 
     it('starts no group left when the first dialog was cancelled after an unlock', async () => {
         expect(await resumeAll(['B', 'A'], 'cancel', true)).toEqual({ fired: [], errors: said });

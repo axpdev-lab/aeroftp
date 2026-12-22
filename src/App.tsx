@@ -13763,7 +13763,7 @@ const App: React.FC = () => {
       if (!ok || !isLiveOnProfile(profileId)) continue;
       await resumeOwnedEntries();
     }
-    if (ended) notify.error(t('transfer.restoredQueueTitle'), t('toast.remoteTargetChanged'));
+    if (ended) notify.error(t('transfer.restoredQueueTitle'), t('transfer.resumeEndedByUnlock'));
   };
 
   // Two-level cancel: Stop (finish current file) → Force Stop (interrupt immediately)

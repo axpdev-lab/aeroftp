@@ -708,7 +708,8 @@
             "queuedOverlayChanged": "Ikke startet: det krypterede overlay, som denne overførsel blev sat i kø under, er låst eller dækker ikke længere denne mappe. Lås det op på den server, og prøv igen.",
             "pasteFromAnotherServer": "Ikke indsat: disse filer blev klippet eller kopieret på en server, konto eller krypteret overlejring, som ikke er aktiv nu. Skift tilbage til dens fane, og indsæt igen.",
             "resumeConnectConfirm_one": "Forbind til \"{name}\" og genoptag {count} overførsel?",
-            "resumeConnectConfirm_many": "Forbind til \"{name}\" og genoptag {count} overførsler?"
+            "resumeConnectConfirm_many": "Forbind til \"{name}\" og genoptag {count} overførsler?",
+            "resumeEndedByUnlock": "Appen blev låst og låst op, mens overførslerne blev genoptaget. De resterende blev ikke startet. Genoptag dem igen."
         },
         "settings": {
             "title": "Indstillinger",
