@@ -246,7 +246,7 @@ pub struct ProviderState {
     /// and the token. Kept apart from `cancel_flag` because the single-file
     /// commands read that one as "abort the file in flight now" (issue #332).
     pub batch_stop_flag: Arc<AtomicBool>,
-    /// The Stop flag of each server-side copy in flight, by `transfer_id`.
+    /// The Stop flag of each server-side copy in flight, one entry per copy.
     /// A copy starts from its own clear flag instead of clearing the shared
     /// ones, which another transfer may still be honouring; the GUI's Stop
     /// and hard cancel raise every flag here as they raise the shared ones.
