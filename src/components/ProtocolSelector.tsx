@@ -951,7 +951,9 @@ export const ProtocolFields: React.FC<ProtocolFieldsProps> = ({
             const updatedOptions = { ...options, accountId: newAccountId };
             if (hasEndpointTemplate && selectedProviderId) {
                 const computed = resolveS3Endpoint(selectedProviderId, options.region, endpointExtraParams({ accountId: newAccountId }));
-                if (computed) updatedOptions.endpoint = computed;
+                // With no account ID there is no host: the one the previous
+                // ID built must not stay behind for Fetch and connect to use.
+                if (computed || !newAccountId.trim()) updatedOptions.endpoint = computed ?? '';
             }
             onChange(updatedOptions);
         };
@@ -1219,8 +1221,12 @@ export const ProtocolFields: React.FC<ProtocolFieldsProps> = ({
                                         if (presetUnlocked['endpointSuffix']) {
                                             onPresetUnlock('endpointSuffix');
                                         } else {
-                                            // When unlocking, merge accountId + suffix into endpoint for manual editing
-                                            const fullEndpoint = options.endpoint || ((options.accountId || '') + endpointFixedPart);
+                                            // When unlocking, hand over the endpoint the account ID builds. Without
+                                            // an ID it stays blank (the placeholder shows the pattern): a host with
+                                            // an empty account label would pass for an endpoint and open Fetch.
+                                            const fullEndpoint = options.endpoint
+                                                || (selectedProviderId && resolveS3Endpoint(selectedProviderId, options.region, endpointExtraParams()))
+                                                || '';
                                             onChange({ ...options, endpoint: fullEndpoint });
                                             onPresetUnlock('endpointSuffix');
                                         }

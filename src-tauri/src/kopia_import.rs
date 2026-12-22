@@ -390,14 +390,21 @@ fn storage_block(
     secret: Option<&str>,
 ) -> Result<serde_json::Value, String> {
     // The server the connection itself uses, never `host` read as a bare name.
-    let endpoint = crate::bridge_shared::resolve_export_endpoint(
-        server.protocol.as_deref().unwrap_or(""),
-        &server.host,
-        server.port,
-        &server.username,
-        server.options.as_ref(),
-        server.provider_id.as_deref(),
-    )?;
+    // Native B2 has its own storage type, which names no server.
+    let native_b2 = server.protocol.as_deref() == Some("s3")
+        && server.provider_id.as_deref() == Some("backblaze-b2");
+    let endpoint = if native_b2 {
+        None
+    } else {
+        crate::bridge_shared::resolve_export_endpoint(
+            server.protocol.as_deref().unwrap_or(""),
+            &server.host,
+            server.port,
+            &server.username,
+            server.options.as_ref(),
+            server.provider_id.as_deref(),
+        )?
+    };
     let opts = server.options.as_ref().and_then(|v| v.as_object());
     let get = |k: &str| {
         opts.and_then(|m| m.get(k))
@@ -418,7 +425,7 @@ fn storage_block(
     }
 
     let storage = match server.protocol.as_deref() {
-        Some("s3") if server.provider_id.as_deref() == Some("backblaze-b2") => {
+        Some("s3") if native_b2 => {
             serde_json::json!({
                 "type": "b2",
                 "config": {

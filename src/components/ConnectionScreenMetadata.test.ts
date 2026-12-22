@@ -788,11 +788,13 @@ describe('an S3 endpoint the user must type is in the main form, not under Advan
 });
 
 describe('Fetch asks for the S3 endpoint before it can list buckets', () => {
+    let handed: ConnectionParams | undefined;
     async function renderS3(provider: ProviderConfig, filled: Partial<ConnectionParams> = {}) {
         function Harness() {
             const [params, setParams] = useState<ConnectionParams>({
                 protocol: 's3', providerId: provider.id, server: '', username: 'key', password: 'secret', ...filled,
             });
+            handed = params;
             const [dirs, setDirs] = useState({ remoteDir: '', localDir: '' });
             return React.createElement(ConnectionScreen, {
                 connectionParams: params,
@@ -842,6 +844,44 @@ describe('Fetch asks for the S3 endpoint before it can list buckets', () => {
         const bucket = labels.indexOf(provider.fields!.find(field => field.key === 'bucket')!.label!);
         expect(at).toBeGreaterThanOrEqual(0);
         expect(bucket).toBeGreaterThan(at);
+    });
+
+    const r2 = PROVIDERS.find(provider => provider.id === 'cloudflare-r2')!;
+    const accountIdInput = () => [...container.querySelectorAll('label')]
+        .find(element => element.textContent?.trim().startsWith(r2.fields!.find(field => field.key === 'accountId')!.label!))!
+        .parentElement!.parentElement!.querySelector<HTMLInputElement>('input')!;
+    const type = (input: HTMLInputElement, value: string) => act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, value);
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+
+    it.each(['', '   '])('closes again when the R2 account ID is cleared to "%s", and drops the host it built', async (cleared) => {
+        await renderS3(r2);
+        await type(accountIdInput(), 'account');
+        expect(handed?.options?.endpoint).toBe('account.r2.cloudflarestorage.com');
+        expect(fetchButton().disabled).toBe(false);
+
+        await type(accountIdInput(), cleared);
+        expect(handed?.options?.endpoint).toBe('');
+        expect(fetchButton().disabled).toBe(true);
+        expect(asksForEndpoint()).toBe(true);
+        await act(async () => fetchButton().click());
+        expect(discoveries()).toHaveLength(0);
+    });
+
+    it('stays open for an R2 endpoint that came without an account ID', async () => {
+        await renderS3(r2, { options: { endpoint: 'https://r2.example.test' } });
+        expect(accountIdInput().value).toBe('');
+        expect(fetchButton().disabled).toBe(false);
+    });
+
+    it('stays closed when the R2 endpoint is unlocked with no account ID', async () => {
+        await renderS3(r2);
+        const edit = [...accountIdInput().parentElement!.parentElement!.querySelectorAll('button')]
+            .find(element => element.textContent?.includes('common.edit'))!;
+        await act(async () => edit.click());
+        expect(handed?.options?.endpoint).toBe('');
+        expect(fetchButton().disabled).toBe(true);
     });
 
     it('takes the endpoint an imported profile carries in its server', async () => {

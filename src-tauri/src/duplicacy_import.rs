@@ -479,14 +479,19 @@ fn duplicacy_storage_for(
 ) -> Result<(String, serde_json::Value), String> {
     let proto = server.protocol.as_deref().unwrap_or("");
     let path = server.initial_path.clone().unwrap_or_default();
-    let endpoint = crate::bridge_shared::resolve_export_endpoint(
-        proto,
-        &server.host,
-        server.port,
-        &server.username,
-        server.options.as_ref(),
-        server.provider_id.as_deref(),
-    )?;
+    // Native B2 has its own `b2://` form, which names no server.
+    let endpoint = if (proto, server.provider_id.as_deref()) == ("s3", Some("backblaze-b2")) {
+        None
+    } else {
+        crate::bridge_shared::resolve_export_endpoint(
+            proto,
+            &server.host,
+            server.port,
+            &server.username,
+            server.options.as_ref(),
+            server.provider_id.as_deref(),
+        )?
+    };
     let opt = |k: &str| {
         server
             .options

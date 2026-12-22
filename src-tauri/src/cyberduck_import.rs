@@ -654,18 +654,24 @@ pub fn export_cyberduck(
             }
         }
 
-        let endpoint = match crate::bridge_shared::resolve_export_endpoint(
-            proto,
-            &server.host,
-            server.port,
-            &server.username,
-            server.options.as_ref(),
-            server.provider_id.as_deref(),
-        ) {
-            Ok(e) => e,
-            Err(reason) => {
-                outcome.skip(&server.name, reason);
-                continue;
+        // Native B2 talks to the B2 API host written below, so the profile
+        // needs no S3 endpoint.
+        let endpoint = if duck_proto == "b2" {
+            None
+        } else {
+            match crate::bridge_shared::resolve_export_endpoint(
+                proto,
+                &server.host,
+                server.port,
+                &server.username,
+                server.options.as_ref(),
+                server.provider_id.as_deref(),
+            ) {
+                Ok(e) => e,
+                Err(reason) => {
+                    outcome.skip(&server.name, reason);
+                    continue;
+                }
             }
         };
 

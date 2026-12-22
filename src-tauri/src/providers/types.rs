@@ -1925,13 +1925,23 @@ fn s3_provider_id(config: &ProviderConfig) -> Option<&str> {
 /// signed with the Neon key, sent to Amazon, and answered with Amazon's
 /// `InvalidAccessKeyId`. Checked here, where every surface builds its config,
 /// so nothing is signed for connect, Fetch, the CLI, the MCP or a sync.
-fn refuse_s3_preset_without_endpoint(config: &ProviderConfig) -> Result<(), ProviderError> {
-    let Some(preset) = s3_provider_id(config)
-        .filter(|id| crate::connection_manifest::s3_preset_needs_endpoint(id))
-        .and_then(crate::connection_manifest::preset)
-    else {
-        return Ok(());
-    };
+pub(crate) fn refuse_s3_preset_without_endpoint(
+    config: &ProviderConfig,
+) -> Result<(), ProviderError> {
+    match s3_provider_id(config).and_then(s3_preset_without_endpoint_reason) {
+        Some(reason) => Err(ProviderError::InvalidConfig(reason)),
+        None => Ok(()),
+    }
+}
+
+/// Why an S3 profile on this preset cannot go anywhere without an endpoint, or
+/// `None` where Amazon's own host is the right answer (Amazon S3, the generic
+/// tile, no preset). One reason for the connection and for every profile
+/// export: an exported entry with no endpoint would send this service's key to
+/// Amazon from the other tool.
+pub(crate) fn s3_preset_without_endpoint_reason(provider_id: &str) -> Option<String> {
+    let preset = crate::connection_manifest::preset(provider_id)
+        .filter(|_| crate::connection_manifest::s3_preset_needs_endpoint(provider_id))?;
     let takes_account_id = preset
         .defaults
         .get("endpointTemplate")
@@ -1942,11 +1952,11 @@ fn refuse_s3_preset_without_endpoint(config: &ProviderConfig) -> Result<(), Prov
     } else {
         "Endpoint"
     };
-    Err(ProviderError::InvalidConfig(format!(
+    Some(format!(
         "S3 endpoint required: this {} profile has no endpoint, so there is no server to ask. \
          Fill in the {field} field.",
         preset.id
-    )))
+    ))
 }
 
 /// Whether `mkdir` should skip the zero-byte `key/` directory marker.

@@ -1437,8 +1437,9 @@ fn split_endpoint_url(raw: &str, s3_path_style: bool) -> Result<ExportEndpoint, 
 /// `Ok(None)` means the profile has no endpoint of its own: an S3 profile on
 /// AWS, where each tool's default is the right one; every other protocol,
 /// whose `host` is already a bare host name. `Err` means the profile's
-/// address cannot be parsed, and the exporter should skip it with the
-/// reason rather than write an address that points somewhere else.
+/// address cannot be parsed, or that a service preset (MinIO, Neon, ...) has
+/// none at all, and the exporter should skip it with the reason rather than
+/// write an address that points somewhere else.
 pub fn resolve_export_endpoint(
     protocol: &str,
     host: &str,
@@ -1525,9 +1526,17 @@ pub fn resolve_export_endpoint_with_path_style(
                 crate::providers::types::s3_endpoint_and_path_style(&config);
             match endpoint {
                 Some(ep) => split_endpoint_url(&ep, path_style).map(|ep| (Some(ep), path_style)),
-                // No endpoint of its own (AWS itself): the path-style flag is
-                // still the one the connection uses, so return it with None.
-                None => Ok((None, path_style)),
+                // No endpoint of its own. On a service preset that is a
+                // profile the connection refuses, and an exporter would write
+                // it as an AWS entry: refuse it with the same reason. Else it
+                // is AWS itself, and the path-style flag is still the one the
+                // connection uses, so return it with None.
+                None => match provider_id
+                    .and_then(crate::providers::types::s3_preset_without_endpoint_reason)
+                {
+                    Some(reason) => Err(reason),
+                    None => Ok((None, path_style)),
+                },
             }
         }
     }
