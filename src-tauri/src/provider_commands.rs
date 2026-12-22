@@ -116,6 +116,13 @@ pub(crate) fn dav_folder_for_compare(
 /// of the pair are local folders.
 pub(crate) const LOCAL_PAIR_TARGET_IDENTITY: &str = "target-v1:local-pair";
 
+/// The owner of a connection that lived through a lock; see
+/// [`ProviderState::gui_owner_kept_through_lock`].
+pub(crate) struct LockedGuiOwner {
+    source: GuiOwnerSource,
+    owner: crate::sync_owner::GuiOwnerContext,
+}
+
 /// Which GUI transport published the GUI owner.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum GuiOwnerSource {
@@ -598,7 +605,11 @@ impl ProviderState {
     }
 
     /// Pin a GUI operation to the transport and overlay observed by its caller.
-    /// Every writer of that target holds the write side while advancing the epoch.
+    /// Every writer of that target holds the write side while advancing the
+    /// epoch, except the two that move no work to another target:
+    /// [`Self::observe_target_poison`], whose provider refuses the writes
+    /// itself, and [`Self::renew_gui_owner_after_unlock`], which keeps the same
+    /// transport and paths.
     pub(crate) async fn pin_gui_target(
         &self,
         expected: Option<u64>,
@@ -670,6 +681,70 @@ impl ProviderState {
             crate::credential_store::off_async_worker(|| owner.validate())?;
         }
         Ok(())
+    }
+
+    /// The owner of the live connection, when it is refused only because
+    /// something was locked: its account is still the selected one. Read it
+    /// before the unlock and hand it to [`Self::renew_gui_owner_after_unlock`].
+    pub(crate) fn gui_owner_kept_through_lock(&self) -> Option<LockedGuiOwner> {
+        let (source, owner) = self
+            .gui_owner_context
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()?;
+        crate::credential_store::off_async_worker(|| owner.account_still_selected())
+            .unwrap_or(false)
+            .then_some(LockedGuiOwner { source, owner })
+    }
+
+    /// Give the live connection back to the account that opened it, once that
+    /// account has unlocked the same vault again. The GUI target advances, so
+    /// whatever was prepared before the lock (a clipboard, a queued transfer,
+    /// an open dialog) stays refused and only what the user starts from now
+    /// on is accepted. Another vault, another account or a connection
+    /// replaced meanwhile renews nothing. The transport and its paths do not
+    /// change, so this does not wait for the operations holding a pin.
+    pub(crate) fn renew_gui_owner_after_unlock(&self, locked: LockedGuiOwner) -> bool {
+        let LockedGuiOwner { source, owner } = locked;
+        let renewed = crate::credential_store::off_async_worker(|| {
+            // Still accepted: nothing was locked, so nothing is renewed.
+            if owner.validate().is_ok() {
+                return Ok(false);
+            }
+            let Some(now) = owner.recaptured_after_unlock()? else {
+                return Ok(false);
+            };
+            now.clone().with_current_beside_the_list(|| {
+                let mut slot = self
+                    .gui_owner_context
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if slot.as_ref() != Some(&(source, owner)) {
+                    return Ok(false);
+                }
+                // Before the owner: a pin reads the owner and then the epoch,
+                // so one that finds the renewed owner finds this epoch too.
+                self.advance_gui_target();
+                *slot = Some((source, now));
+                Ok(true)
+            })
+        });
+        renewed.unwrap_or_else(|error: String| {
+            // An account with a password that was locked too is still locked
+            // here, and its own unlock renews the connection. Anything else
+            // leaves the user with a refusal until they reconnect.
+            if error != "USER_LOCKED" {
+                warn!("the connection stays refused after the unlock: {error}");
+            }
+            false
+        })
+    }
+
+    /// [`Self::renew_gui_owner_after_unlock`] for an unlock of the vault,
+    /// which selects no account.
+    pub(crate) fn renew_gui_owner_after_vault_unlock(&self) -> bool {
+        self.gui_owner_kept_through_lock()
+            .is_some_and(|locked| self.renew_gui_owner_after_unlock(locked))
     }
 
     pub(crate) fn set_legacy_gui_owner(
@@ -921,7 +996,10 @@ impl ProviderState {
         self.transfer_owner_gate.try_write().is_ok()
     }
 
-    /// Called only while holding `transfer_owner_write` when the GUI target changes.
+    /// Called while holding `transfer_owner_write` when the GUI target changes.
+    /// [`Self::observe_target_poison`] and [`Self::renew_gui_owner_after_unlock`]
+    /// call it without: the provider refuses the writes itself there, and here
+    /// the target stays the same.
     pub(crate) fn advance_gui_target(&self) {
         self.gui_target_epoch.fetch_add(1, Ordering::SeqCst);
     }
@@ -36110,6 +36188,274 @@ mod installer_account_switch_tests {
             }
             assert!(wrong.is_empty(), "{wrong:#?}");
         });
+    }
+}
+
+/// A connection that lives through a lock of the app: it writes again once
+/// its own account has unlocked its own vault, and nothing else brings it back.
+#[cfg(test)]
+mod owner_after_unlock_tests {
+    use super::isolated_account_fixture::in_isolated_child;
+    use super::*;
+    use crate::credential_store::CredentialStore;
+    use crate::sync_owner::GuiOwnerContext;
+    use crate::user_partitions as partitions;
+
+    const MASTER: &str = "owner-after-unlock-master";
+
+    /// A real vault with its first account selected, in the isolated child.
+    fn open_first_account() -> (rusqlite::Connection, i64) {
+        CredentialStore::clear_cache();
+        CredentialStore::bootstrap_master_password(MASTER).unwrap();
+        let store = CredentialStore::from_cache().unwrap();
+        partitions::init_or_migrate_cli(&store).unwrap();
+        let conn = partitions::open_or_init_cli().unwrap();
+        let user = partitions::get_active_user(&conn).unwrap().unwrap().id;
+        (conn, user)
+    }
+
+    fn root() -> [u8; 32] {
+        CredentialStore::from_cache()
+            .unwrap()
+            .derive_user_partition_wrapping_key()
+    }
+
+    fn connected() -> ProviderState {
+        let state = ProviderState::new();
+        state
+            .set_legacy_gui_owner(GuiOwnerContext::capture().unwrap(), None)
+            .unwrap();
+        state
+    }
+
+    fn epoch(state: &ProviderState) -> u64 {
+        state.gui_target_epoch.load(Ordering::SeqCst)
+    }
+
+    fn accepts(state: &ProviderState, epoch: u64) -> bool {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(async { state.pin_gui_target(Some(epoch)).await.is_ok() })
+    }
+
+    /// What `user_partitions_unlock_user` does around the unlock.
+    fn unlock_account(
+        state: &ProviderState,
+        conn: &rusqlite::Connection,
+        user: i64,
+        password: Option<&str>,
+    ) -> bool {
+        let locked = state.gui_owner_kept_through_lock();
+        partitions::unlock_user(conn, &root(), user, password).unwrap();
+        locked.is_some_and(|locked| state.renew_gui_owner_after_unlock(locked))
+    }
+
+    #[test]
+    fn the_same_vault_and_account_write_again_after_the_unlock() {
+        if !in_isolated_child(
+            "provider_commands::owner_after_unlock_tests::\
+             the_same_vault_and_account_write_again_after_the_unlock",
+        ) {
+            return;
+        }
+        let _session = partitions::test_lock();
+        let (_conn, _) = open_first_account();
+        let state = connected();
+        let before = epoch(&state);
+        assert!(accepts(&state, before));
+        // Nothing was locked: nothing is renewed, and what is prepared stays good.
+        assert!(!state.renew_gui_owner_after_vault_unlock());
+        assert_eq!(epoch(&state), before);
+
+        CredentialStore::lock();
+        partitions::clear_user_session();
+        assert!(!state.renew_gui_owner_after_vault_unlock(), "still locked");
+        assert!(!accepts(&state, epoch(&state)));
+
+        CredentialStore::unlock_with_master(MASTER, None).unwrap();
+        assert!(!accepts(&state, before), "refused until it is renewed");
+        assert!(state.renew_gui_owner_after_vault_unlock());
+        assert!(accepts(&state, epoch(&state)));
+        assert!(!accepts(&state, before), "prepared before the lock");
+    }
+
+    /// The lock screen does not wait for an import, which holds the list for
+    /// as long as it takes.
+    #[test]
+    fn a_held_profile_list_does_not_keep_the_connection_refused() {
+        if !in_isolated_child(
+            "provider_commands::owner_after_unlock_tests::\
+             a_held_profile_list_does_not_keep_the_connection_refused",
+        ) {
+            return;
+        }
+        let _session = partitions::test_lock();
+        let (conn, _) = open_first_account();
+        let state = connected();
+        CredentialStore::lock();
+        CredentialStore::unlock_with_master(MASTER, None).unwrap();
+        let import = partitions::ProfileListLock::acquire(&conn)
+            .unwrap()
+            .unwrap();
+        assert!(import.is_exclusive());
+        assert!(state.renew_gui_owner_after_vault_unlock());
+        assert!(accepts(&state, epoch(&state)));
+    }
+
+    /// The lock and unlock commands themselves, as the lock screen calls them.
+    #[test]
+    fn the_unlock_command_renews_the_connection() {
+        if !in_isolated_child(
+            "provider_commands::owner_after_unlock_tests::\
+             the_unlock_command_renews_the_connection",
+        ) {
+            return;
+        }
+        use tauri::Manager;
+        let _session = partitions::test_lock();
+        let (_conn, _) = open_first_account();
+        let app = tauri::test::mock_app();
+        app.manage(connected());
+        app.manage(crate::master_password::MasterPasswordState::new());
+        app.manage(crate::totp::TotpState::default());
+        let state = app.state::<ProviderState>();
+        let before = epoch(&state);
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(async {
+                crate::lock_credential_store(app.state()).await.unwrap();
+                assert!(state.pin_gui_target(Some(before)).await.is_err());
+                crate::unlock_credential_store(
+                    MASTER.to_string(),
+                    None,
+                    app.state(),
+                    app.state(),
+                    app.state(),
+                )
+                .await
+                .unwrap();
+            });
+        assert!(accepts(&state, epoch(&state)));
+        assert!(!accepts(&state, before), "prepared before the lock");
+    }
+
+    #[test]
+    fn an_account_with_a_password_writes_again_after_its_own_unlock() {
+        if !in_isolated_child(
+            "provider_commands::owner_after_unlock_tests::\
+             an_account_with_a_password_writes_again_after_its_own_unlock",
+        ) {
+            return;
+        }
+        let _session = partitions::test_lock();
+        let (mut conn, _) = open_first_account();
+        let user = partitions::create_user(&mut conn, &root(), "P", None, None, Some("p-pass-1"))
+            .unwrap()
+            .id;
+        partitions::unlock_user(&conn, &root(), user, Some("p-pass-1")).unwrap();
+        let state = connected();
+        let before = epoch(&state);
+        assert!(accepts(&state, before));
+
+        // The idle lock closes the vault and leaves the account open: the
+        // vault's unlock is the only one there will be.
+        CredentialStore::lock();
+        CredentialStore::unlock_with_master(MASTER, None).unwrap();
+        assert!(state.renew_gui_owner_after_vault_unlock());
+        let idle = epoch(&state);
+        assert!(accepts(&state, idle));
+        assert!(!accepts(&state, before), "prepared before the idle lock");
+
+        CredentialStore::lock();
+        partitions::clear_user_session();
+        CredentialStore::unlock_with_master(MASTER, None).unwrap();
+        assert!(!state.renew_gui_owner_after_vault_unlock());
+        assert!(
+            !accepts(&state, epoch(&state)),
+            "the account is still locked"
+        );
+
+        assert!(unlock_account(&state, &conn, user, Some("p-pass-1")));
+        assert!(accepts(&state, epoch(&state)));
+        assert!(!accepts(&state, idle), "prepared before the lock");
+    }
+
+    #[test]
+    fn another_account_never_gets_the_connection_nor_does_a_switch_back() {
+        if !in_isolated_child(
+            "provider_commands::owner_after_unlock_tests::\
+             another_account_never_gets_the_connection_nor_does_a_switch_back",
+        ) {
+            return;
+        }
+        let _session = partitions::test_lock();
+        let (mut conn, first) = open_first_account();
+        let second = partitions::create_user(&mut conn, &root(), "Second", None, None, None)
+            .unwrap()
+            .id;
+        partitions::set_active_user(&conn, first).unwrap();
+        let state = connected();
+
+        CredentialStore::lock();
+        CredentialStore::unlock_with_master(MASTER, None).unwrap();
+        assert!(!unlock_account(&state, &conn, second, None));
+        assert!(!accepts(&state, epoch(&state)));
+        assert!(!state.renew_gui_owner_after_vault_unlock());
+        // Back on the first account: the connection crossed another account.
+        assert!(!unlock_account(&state, &conn, first, None));
+        assert!(!state.renew_gui_owner_after_vault_unlock());
+        assert!(!accepts(&state, epoch(&state)));
+    }
+
+    #[test]
+    fn a_vault_replaced_during_the_lock_does_not_get_the_connection() {
+        if !in_isolated_child(
+            "provider_commands::owner_after_unlock_tests::\
+             a_vault_replaced_during_the_lock_does_not_get_the_connection",
+        ) {
+            return;
+        }
+        let _session = partitions::test_lock();
+        let (_conn, _) = open_first_account();
+        let state = connected();
+        CredentialStore::lock();
+        let root = crate::portable::aeroftp_data_root().unwrap();
+        for file in ["vault.key", "vault.db"] {
+            std::fs::remove_file(root.join(file)).unwrap();
+        }
+        // Same path, same password, another key.
+        CredentialStore::bootstrap_master_password(MASTER).unwrap();
+        assert!(!state.renew_gui_owner_after_vault_unlock());
+        assert!(!accepts(&state, epoch(&state)));
+    }
+
+    #[test]
+    fn a_connection_made_during_the_unlock_keeps_its_own_owner() {
+        if !in_isolated_child(
+            "provider_commands::owner_after_unlock_tests::\
+             a_connection_made_during_the_unlock_keeps_its_own_owner",
+        ) {
+            return;
+        }
+        let _session = partitions::test_lock();
+        let (_conn, _) = open_first_account();
+        let state = connected();
+        CredentialStore::lock();
+        CredentialStore::unlock_with_master(MASTER, None).unwrap();
+        let locked = state.gui_owner_kept_through_lock().unwrap();
+        // Another transport connects before the renewal lands.
+        let newer = GuiOwnerContext::capture().unwrap();
+        *state.gui_owner_context.lock().unwrap() = Some((GuiOwnerSource::Provider, newer));
+        let current = epoch(&state);
+        assert!(!state.renew_gui_owner_after_unlock(locked));
+        assert_eq!(epoch(&state), current);
+        assert!(accepts(&state, current));
+        assert!(matches!(
+            *state.gui_owner_context.lock().unwrap(),
+            Some((GuiOwnerSource::Provider, _))
+        ));
     }
 }
 

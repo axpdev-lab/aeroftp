@@ -2093,6 +2093,19 @@ impl CredentialStore {
         VAULT_GENERATION.load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    /// Which vault is open, as a tag that says nothing of its key: the same
+    /// before a lock and after the unlock of the same vault, another one for
+    /// a vault replaced meanwhile. `None` while the vault is locked.
+    pub(crate) fn cached_vault_tag() -> Option<[u8; 32]> {
+        use hmac::{Hmac, Mac};
+        let cache = lock_vault_cache().ok()?;
+        let (path, key) = cache.as_ref()?;
+        let mut mac = Hmac::<sha2::Sha256>::new_from_slice(key).ok()?;
+        mac.update(b"aeroftp-open-vault-v1\0");
+        mac.update(path.as_os_str().as_encoded_bytes());
+        Some(mac.finalize().into_bytes().into())
+    }
+
     /// Narrow GUI public-config transaction; cache/lock and vault write share a lifetime.
     /// The caller holds the claimed broker request and account transaction throughout.
     pub(crate) fn update_gui_config(

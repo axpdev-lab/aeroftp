@@ -32479,6 +32479,7 @@ async fn unlock_auto_keyring_credential_store(
     totp_code: String,
     state: State<'_, master_password::MasterPasswordState>,
     totp_state: State<'_, totp::TotpState>,
+    provider_state: State<'_, provider_commands::ProviderState>,
 ) -> Result<(), String> {
     let (vault_path, mut vault_key) =
         credential_store::CredentialStore::verify_auto_keyring().map_err(|e| e.to_string())?;
@@ -32523,6 +32524,7 @@ async fn unlock_auto_keyring_credential_store(
     vault_key.zeroize();
     state.set_locked(false);
     state.update_activity();
+    provider_state.renew_gui_owner_after_vault_unlock();
     Ok(())
 }
 
@@ -34216,6 +34218,7 @@ async fn unlock_credential_store(
     totp_code: Option<String>,
     state: State<'_, master_password::MasterPasswordState>,
     totp_state: State<'_, totp::TotpState>,
+    provider_state: State<'_, provider_commands::ProviderState>,
 ) -> Result<(), String> {
     // A2-08: Verify master password WITHOUT caching vault key.
     // The vault key is only cached after TOTP verification succeeds. The
@@ -34280,6 +34283,7 @@ async fn unlock_credential_store(
     vault_key.zeroize();
     state.set_locked(false);
     state.update_activity();
+    provider_state.renew_gui_owner_after_vault_unlock();
     Ok(())
 }
 

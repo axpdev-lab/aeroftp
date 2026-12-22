@@ -909,6 +909,22 @@ pub(crate) struct GuiAccountSnapshot {
     session_generation: u64,
 }
 
+impl GuiAccountSnapshot {
+    /// The same account with the same key, whatever was locked, unlocked or
+    /// selected between the two snapshots.
+    pub(crate) fn same_account(&self, other: &Self) -> bool {
+        self.user == other.user
+            && self.dek_verifier == other.dek_verifier
+            && self.has_passphrase == other.has_passphrase
+    }
+
+    /// [`Self::same_account`], and no account was selected in between: a
+    /// switch away and back moves the revision.
+    pub(crate) fn same_selection(&self, other: &Self) -> bool {
+        self.same_account(other) && self.activation_revision == other.activation_revision
+    }
+}
+
 /// A snapshot for a test that plays account changes without a database.
 #[cfg(test)]
 pub(crate) fn gui_account_snapshot_for_test(
@@ -938,12 +954,16 @@ pub(crate) fn with_gui_account_snapshot<T>(
     with_gui_account_snapshot_in(&mut conn, expected, publish)
 }
 
-/// [`with_gui_account_snapshot`] for a caller that already holds the
-/// [`ProfileListLock`] of this database (the lock is not re-entrant): the
-/// AeroCloud placement, which resolves the profile names under it and then
-/// writes. The session and the active-account row are held as there, so no
-/// switch, lock or unlock lands between the check and the write.
-pub(crate) fn with_gui_account_snapshot_holding_the_list_lock<T>(
+/// [`with_gui_account_snapshot`] without taking the [`ProfileListLock`]. For a
+/// caller that already holds it (the lock is not re-entrant): the AeroCloud
+/// placement, which resolves the profile names under it and then writes. And
+/// for one that touches no profile: the renewal of the connection's owner,
+/// which must not keep the lock screen waiting for an import. The session and
+/// the active-account row are held as there, so no lock, unlock or change of
+/// that row lands between the check and the write. A switch already under way
+/// has cleared the session but not yet written its row: the next validation of
+/// what was published catches it.
+pub(crate) fn with_gui_account_snapshot_without_the_list_lock<T>(
     expected: &GuiAccountSnapshot,
     publish: impl FnOnce() -> Result<T, String>,
 ) -> Result<T, String> {
@@ -14695,6 +14715,12 @@ pub async fn user_partitions_unlock_user(
     let store = CredentialStore::from_cache().ok_or_else(|| "STORE_NOT_READY".to_string())?;
     let mut root_key = store.derive_user_partition_wrapping_key();
     let conn = open_or_init(&app)?;
+    // Read before the unlock selects the account: afterwards a switch and a
+    // plain unlock look the same.
+    let connection = tauri::Manager::try_state::<crate::provider_commands::ProviderState>(&app);
+    let locked_owner = connection
+        .as_ref()
+        .and_then(|state| state.gui_owner_kept_through_lock());
     let result = unlock_user(&conn, &root_key, user_id, passphrase.as_deref());
     if let Some(passphrase) = passphrase.as_mut() {
         passphrase.zeroize();
@@ -14704,6 +14730,9 @@ pub async fn user_partitions_unlock_user(
         let _ = migrate_credentials_for_user(&conn, &store, &root_key, user_id);
     }
     root_key.zeroize();
+    if let (Ok(_), Some(state), Some(owner)) = (&result, connection, locked_owner) {
+        state.renew_gui_owner_after_unlock(owner);
+    }
     result
 }
 
