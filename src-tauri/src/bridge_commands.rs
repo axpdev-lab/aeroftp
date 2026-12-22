@@ -4734,8 +4734,14 @@ mod tests {
     /// L10 (4.2.1 review): an rclone-crypt salt the load-time migration left
     /// in `options` (it refuses a profile whose crypt password is empty) must
     /// not reach a file exported without credentials.
+    #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn an_export_without_credentials_leaves_out_secrets_left_in_options() {
+        // The export asks the open vault for the active account: hold the
+        // locks of the tests that open one, and start with none open.
+        let _env = crate::test_env::lock();
+        let _partition = crate::user_partitions::test_lock();
+        crate::credential_store::CredentialStore::clear_cache();
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("rclone.conf");
         let servers = json!([{
