@@ -9008,8 +9008,16 @@ impl StorageProvider for S3Provider {
     }
 
     fn supports_versions(&self) -> bool {
-        // MEGA S4, Filebase and Fastly do not support object versioning
-        !self.is_mega_s4_endpoint() && !self.is_filebase_endpoint() && !self.is_fastly_endpoint()
+        // MEGA S4, Filebase and Fastly do not support object versioning, nor
+        // do the gateways of `is_unversioned_gateway`
+        !self.is_mega_s4_endpoint()
+            && !self.is_filebase_endpoint()
+            && !self.is_fastly_endpoint()
+            && !self
+                .config
+                .endpoint
+                .as_deref()
+                .is_some_and(is_unversioned_gateway)
     }
 
     fn supports_version_delete(&self) -> bool {
@@ -11070,6 +11078,18 @@ fn fastly_host(endpoint: &str) -> Option<String> {
         .ok()
         .and_then(|url| url.host_str().map(str::to_ascii_lowercase))
         .filter(|host| host.len() > FASTLY_HOST_SUFFIX.len() && host.ends_with(FASTLY_HOST_SUFFIX))
+}
+
+/// Gateways found live to keep no object versions (2026-12-22): Altare U3
+/// answers 501 to `ListObjectVersions`, and Dosya answers it with nothing even
+/// after a delete, which goes to Dosya's own trash.
+fn is_unversioned_gateway(endpoint: &str) -> bool {
+    url::Url::parse(endpoint)
+        .ok()
+        .filter(|url| url.has_host())
+        .or_else(|| url::Url::parse(&format!("https://{endpoint}")).ok())
+        .and_then(|url| url.host_str().map(str::to_ascii_lowercase))
+        .is_some_and(|host| matches!(host.as_str(), "u3.altare.global" | "api.dosya.dev"))
 }
 
 fn is_fastly_host(endpoint: &str) -> bool {
@@ -23041,6 +23061,18 @@ mod tests {
     #[test]
     fn filebase_disables_versioning_like_mega_s4() {
         assert!(!make_provider(Some("https://s3.filebase.io")).supports_versions());
+        for unversioned in [
+            "https://u3.altare.global",
+            "u3.altare.global",
+            "https://api.dosya.dev/s3",
+            "API.dosya.dev:443/s3",
+        ] {
+            assert!(
+                !make_provider(Some(unversioned)).supports_versions(),
+                "{unversioned}"
+            );
+        }
+        assert!(make_provider(Some("https://api.dosya.dev.example.com")).supports_versions());
         assert!(!make_provider(Some("https://eu-central-1.s4.mega.io")).supports_versions());
         assert!(make_provider(Some("https://s3.us-east-1.amazonaws.com")).supports_versions());
         assert!(make_provider(None).supports_versions());
