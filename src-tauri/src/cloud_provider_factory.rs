@@ -3586,6 +3586,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn direct_factory_keeps_durable_identity_for_compatibility_providers() {
         use crate::credential_store::CredentialStore;
         use crate::user_partitions as partitions;
