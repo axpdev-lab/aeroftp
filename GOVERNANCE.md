@@ -51,7 +51,7 @@ Each release is recorded in the [CHANGELOG](CHANGELOG.md), including its pre-tag
 
 ## Security
 
-Vulnerabilities are reported privately, never in public issues, through [GitHub Security Advisories](https://github.com/axpdev-lab/aeroftp/security/advisories/new) or by email to dev@aeroftp.app. The maintainer responds to a report within 48 hours; a valid report is fixed, published as an advisory and credited to the reporter. Supported versions, the security architecture and the disclosure policy are in [SECURITY.md](SECURITY.md).
+Vulnerabilities are reported privately, never in public issues, through [GitHub Security Advisories](https://github.com/axpdev-lab/aeroftp/security/advisories/new) or by email to dev@aeroftp.app. The maintainer responds to a report within 48 hours; a valid report is fixed and published as an advisory, with credit to the first reporter of each unique vulnerability. Supported versions, the security architecture and the disclosure policy are in [SECURITY.md](SECURITY.md).
 
 ## Code of conduct
 
