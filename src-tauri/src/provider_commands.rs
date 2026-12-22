@@ -116,13 +116,6 @@ pub(crate) fn dav_folder_for_compare(
 /// of the pair are local folders.
 pub(crate) const LOCAL_PAIR_TARGET_IDENTITY: &str = "target-v1:local-pair";
 
-/// The owner of a connection that lived through a lock; see
-/// [`ProviderState::gui_owner_kept_through_lock`].
-pub(crate) struct LockedGuiOwner {
-    source: GuiOwnerSource,
-    owner: crate::sync_owner::GuiOwnerContext,
-}
-
 /// Which GUI transport published the GUI owner.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum GuiOwnerSource {
@@ -683,29 +676,29 @@ impl ProviderState {
         Ok(())
     }
 
-    /// The owner of the live connection, when it is refused only because
-    /// something was locked: its account is still the selected one. Read it
-    /// before the unlock and hand it to [`Self::renew_gui_owner_after_unlock`].
-    pub(crate) fn gui_owner_kept_through_lock(&self) -> Option<LockedGuiOwner> {
-        let (source, owner) = self
-            .gui_owner_context
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()?;
-        crate::credential_store::off_async_worker(|| owner.account_still_selected())
-            .unwrap_or(false)
-            .then_some(LockedGuiOwner { source, owner })
-    }
-
     /// Give the live connection back to the account that opened it, once that
     /// account has unlocked the same vault again. The GUI target advances, so
     /// whatever was prepared before the lock (a clipboard, a queued transfer,
-    /// an open dialog) stays refused and only what the user starts from now
-    /// on is accepted. Another vault, another account or a connection
-    /// replaced meanwhile renews nothing. The transport and its paths do not
-    /// change, so this does not wait for the operations holding a pin.
-    pub(crate) fn renew_gui_owner_after_unlock(&self, locked: LockedGuiOwner) -> bool {
-        let LockedGuiOwner { source, owner } = locked;
+    /// an open dialog) stays refused and only what the user starts from now on
+    /// is accepted. Another vault, another account (one switched away from and
+    /// back to included) or a connection replaced meanwhile renews nothing.
+    /// The transport and its paths do not change, so this does not wait for
+    /// the operations holding a pin.
+    pub(crate) fn renew_gui_owner_after_unlock(&self) -> bool {
+        let live = self
+            .gui_owner_context
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        live.is_some_and(|(source, owner)| self.renew_gui_owner(source, owner))
+    }
+
+    /// Renew `owner`, unless another connection took its place.
+    fn renew_gui_owner(
+        &self,
+        source: GuiOwnerSource,
+        owner: crate::sync_owner::GuiOwnerContext,
+    ) -> bool {
         let renewed = crate::credential_store::off_async_worker(|| {
             // Still accepted: nothing was locked, so nothing is renewed.
             if owner.validate().is_ok() {
@@ -738,13 +731,6 @@ impl ProviderState {
             }
             false
         })
-    }
-
-    /// [`Self::renew_gui_owner_after_unlock`] for an unlock of the vault,
-    /// which selects no account.
-    pub(crate) fn renew_gui_owner_after_vault_unlock(&self) -> bool {
-        self.gui_owner_kept_through_lock()
-            .is_some_and(|locked| self.renew_gui_owner_after_unlock(locked))
     }
 
     pub(crate) fn set_legacy_gui_owner(
@@ -36246,9 +36232,8 @@ mod owner_after_unlock_tests {
         user: i64,
         password: Option<&str>,
     ) -> bool {
-        let locked = state.gui_owner_kept_through_lock();
         partitions::unlock_user(conn, &root(), user, password).unwrap();
-        locked.is_some_and(|locked| state.renew_gui_owner_after_unlock(locked))
+        state.renew_gui_owner_after_unlock()
     }
 
     #[test]
@@ -36265,17 +36250,17 @@ mod owner_after_unlock_tests {
         let before = epoch(&state);
         assert!(accepts(&state, before));
         // Nothing was locked: nothing is renewed, and what is prepared stays good.
-        assert!(!state.renew_gui_owner_after_vault_unlock());
+        assert!(!state.renew_gui_owner_after_unlock());
         assert_eq!(epoch(&state), before);
 
         CredentialStore::lock();
         partitions::clear_user_session();
-        assert!(!state.renew_gui_owner_after_vault_unlock(), "still locked");
+        assert!(!state.renew_gui_owner_after_unlock(), "still locked");
         assert!(!accepts(&state, epoch(&state)));
 
         CredentialStore::unlock_with_master(MASTER, None).unwrap();
         assert!(!accepts(&state, before), "refused until it is renewed");
-        assert!(state.renew_gui_owner_after_vault_unlock());
+        assert!(state.renew_gui_owner_after_unlock());
         assert!(accepts(&state, epoch(&state)));
         assert!(!accepts(&state, before), "prepared before the lock");
     }
@@ -36299,7 +36284,7 @@ mod owner_after_unlock_tests {
             .unwrap()
             .unwrap();
         assert!(import.is_exclusive());
-        assert!(state.renew_gui_owner_after_vault_unlock());
+        assert!(state.renew_gui_owner_after_unlock());
         assert!(accepts(&state, epoch(&state)));
     }
 
@@ -36363,7 +36348,7 @@ mod owner_after_unlock_tests {
         // vault's unlock is the only one there will be.
         CredentialStore::lock();
         CredentialStore::unlock_with_master(MASTER, None).unwrap();
-        assert!(state.renew_gui_owner_after_vault_unlock());
+        assert!(state.renew_gui_owner_after_unlock());
         let idle = epoch(&state);
         assert!(accepts(&state, idle));
         assert!(!accepts(&state, before), "prepared before the idle lock");
@@ -36371,7 +36356,7 @@ mod owner_after_unlock_tests {
         CredentialStore::lock();
         partitions::clear_user_session();
         CredentialStore::unlock_with_master(MASTER, None).unwrap();
-        assert!(!state.renew_gui_owner_after_vault_unlock());
+        assert!(!state.renew_gui_owner_after_unlock());
         assert!(
             !accepts(&state, epoch(&state)),
             "the account is still locked"
@@ -36402,10 +36387,37 @@ mod owner_after_unlock_tests {
         CredentialStore::unlock_with_master(MASTER, None).unwrap();
         assert!(!unlock_account(&state, &conn, second, None));
         assert!(!accepts(&state, epoch(&state)));
-        assert!(!state.renew_gui_owner_after_vault_unlock());
+        assert!(!state.renew_gui_owner_after_unlock());
         // Back on the first account: the connection crossed another account.
         assert!(!unlock_account(&state, &conn, first, None));
-        assert!(!state.renew_gui_owner_after_vault_unlock());
+        assert!(!state.renew_gui_owner_after_unlock());
+        assert!(!accepts(&state, epoch(&state)));
+    }
+
+    /// Another process selects an account while this one asks for the
+    /// password: the unlock that follows selects the first account again.
+    #[test]
+    fn an_account_selected_elsewhere_during_the_unlock_retires_the_connection() {
+        if !in_isolated_child(
+            "provider_commands::owner_after_unlock_tests::\
+             an_account_selected_elsewhere_during_the_unlock_retires_the_connection",
+        ) {
+            return;
+        }
+        let _session = partitions::test_lock();
+        let (mut conn, first) = open_first_account();
+        let user = partitions::create_user(&mut conn, &root(), "P", None, None, Some("p-pass-1"))
+            .unwrap()
+            .id;
+        partitions::unlock_user(&conn, &root(), user, Some("p-pass-1")).unwrap();
+        let state = connected();
+
+        CredentialStore::lock();
+        partitions::clear_user_session();
+        CredentialStore::unlock_with_master(MASTER, None).unwrap();
+        let elsewhere = partitions::open_or_init_cli().unwrap();
+        partitions::set_active_user(&elsewhere, first).unwrap();
+        assert!(!unlock_account(&state, &conn, user, Some("p-pass-1")));
         assert!(!accepts(&state, epoch(&state)));
     }
 
@@ -36427,7 +36439,7 @@ mod owner_after_unlock_tests {
         }
         // Same path, same password, another key.
         CredentialStore::bootstrap_master_password(MASTER).unwrap();
-        assert!(!state.renew_gui_owner_after_vault_unlock());
+        assert!(!state.renew_gui_owner_after_unlock());
         assert!(!accepts(&state, epoch(&state)));
     }
 
@@ -36444,12 +36456,12 @@ mod owner_after_unlock_tests {
         let state = connected();
         CredentialStore::lock();
         CredentialStore::unlock_with_master(MASTER, None).unwrap();
-        let locked = state.gui_owner_kept_through_lock().unwrap();
+        let (source, locked) = state.gui_owner_context.lock().unwrap().clone().unwrap();
         // Another transport connects before the renewal lands.
         let newer = GuiOwnerContext::capture().unwrap();
         *state.gui_owner_context.lock().unwrap() = Some((GuiOwnerSource::Provider, newer));
         let current = epoch(&state);
-        assert!(!state.renew_gui_owner_after_unlock(locked));
+        assert!(!state.renew_gui_owner(source, locked));
         assert_eq!(epoch(&state), current);
         assert!(accepts(&state, current));
         assert!(matches!(

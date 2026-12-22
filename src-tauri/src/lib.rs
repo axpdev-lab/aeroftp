@@ -32524,7 +32524,7 @@ async fn unlock_auto_keyring_credential_store(
     vault_key.zeroize();
     state.set_locked(false);
     state.update_activity();
-    provider_state.renew_gui_owner_after_vault_unlock();
+    provider_state.renew_gui_owner_after_unlock();
     Ok(())
 }
 
@@ -34283,7 +34283,7 @@ async fn unlock_credential_store(
     vault_key.zeroize();
     state.set_locked(false);
     state.update_activity();
-    provider_state.renew_gui_owner_after_vault_unlock();
+    provider_state.renew_gui_owner_after_unlock();
     Ok(())
 }
 

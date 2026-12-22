@@ -44,23 +44,15 @@ impl GuiOwnerContext {
         Ok(())
     }
 
-    /// Whether this owner's account is still the selected one and no other
-    /// was selected since, whatever was locked meanwhile.
-    pub(crate) fn account_still_selected(&self) -> Result<bool, String> {
-        Ok(self
-            .account_snapshot
-            .same_selection(&crate::user_partitions::gui_account_snapshot()?))
-    }
-
     /// The owner of now, when it is this one after a lock and its unlock: the
-    /// same vault open again and the same account with the same key. This
-    /// owner itself stays refused. An owner captured with no vault open has
-    /// nothing to be recognized by.
+    /// same vault open again and the same account with the same key, never
+    /// left for another. This owner itself stays refused. An owner captured
+    /// with no vault open has nothing to be recognized by.
     pub(crate) fn recaptured_after_unlock(&self) -> Result<Option<Self>, String> {
         let now = Self::capture()?;
         Ok((self.vault.is_some()
             && self.vault == now.vault
-            && self.account_snapshot.same_account(&now.account_snapshot))
+            && self.account_snapshot.same_selection(&now.account_snapshot))
         .then_some(now))
     }
 

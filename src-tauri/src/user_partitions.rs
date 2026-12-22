@@ -910,18 +910,14 @@ pub(crate) struct GuiAccountSnapshot {
 }
 
 impl GuiAccountSnapshot {
-    /// The same account with the same key, whatever was locked, unlocked or
-    /// selected between the two snapshots.
-    pub(crate) fn same_account(&self, other: &Self) -> bool {
+    /// The same account with the same key, and no other was selected between
+    /// the two snapshots, whatever was locked or unlocked: a switch away and
+    /// back moves the revision ([`set_active_user_row`]).
+    pub(crate) fn same_selection(&self, other: &Self) -> bool {
         self.user == other.user
             && self.dek_verifier == other.dek_verifier
             && self.has_passphrase == other.has_passphrase
-    }
-
-    /// [`Self::same_account`], and no account was selected in between: a
-    /// switch away and back moves the revision.
-    pub(crate) fn same_selection(&self, other: &Self) -> bool {
-        self.same_account(other) && self.activation_revision == other.activation_revision
+            && self.activation_revision == other.activation_revision
     }
 }
 
@@ -2026,6 +2022,11 @@ fn unwrap_user_dek_with_passphrase(
     unwrap_user_dek_with_key(row, &wrapping_key)
 }
 
+/// Select `user_id`. The row's `updated_at` is the selection's revision: it
+/// moves when the selected account changes, in the same statement, and stays
+/// when an unlock selects the account that is selected already. So an equal
+/// revision means that no other account was selected in between, by this
+/// process or another.
 fn set_active_user_row(conn: &Connection, user_id: i64) -> Result<(), String> {
     let exists: bool = conn
         .query_row(
@@ -2041,7 +2042,8 @@ fn set_active_user_row(conn: &Connection, user_id: i64) -> Result<(), String> {
     conn.execute(
         "INSERT INTO global_state(key, value, updated_at)
          VALUES (?1, ?2, ?3)
-         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = MAX(global_state.updated_at + 1, excluded.updated_at)",
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = MAX(global_state.updated_at + 1, excluded.updated_at)
+         WHERE global_state.value <> excluded.value",
         params![ACTIVE_USER_KEY, user_id.to_string(), now],
     )
     .map_err(|e| format!("Set active user: {e}"))?;
@@ -14715,12 +14717,6 @@ pub async fn user_partitions_unlock_user(
     let store = CredentialStore::from_cache().ok_or_else(|| "STORE_NOT_READY".to_string())?;
     let mut root_key = store.derive_user_partition_wrapping_key();
     let conn = open_or_init(&app)?;
-    // Read before the unlock selects the account: afterwards a switch and a
-    // plain unlock look the same.
-    let connection = tauri::Manager::try_state::<crate::provider_commands::ProviderState>(&app);
-    let locked_owner = connection
-        .as_ref()
-        .and_then(|state| state.gui_owner_kept_through_lock());
     let result = unlock_user(&conn, &root_key, user_id, passphrase.as_deref());
     if let Some(passphrase) = passphrase.as_mut() {
         passphrase.zeroize();
@@ -14730,8 +14726,12 @@ pub async fn user_partitions_unlock_user(
         let _ = migrate_credentials_for_user(&conn, &store, &root_key, user_id);
     }
     root_key.zeroize();
-    if let (Ok(_), Some(state), Some(owner)) = (&result, connection, locked_owner) {
-        state.renew_gui_owner_after_unlock(owner);
+    if result.is_ok() {
+        if let Some(state) =
+            tauri::Manager::try_state::<crate::provider_commands::ProviderState>(&app)
+        {
+            state.renew_gui_owner_after_unlock();
+        }
     }
     result
 }
@@ -15958,6 +15958,25 @@ mod tests {
             .unwrap();
         assert_eq!(value, "1");
         assert_eq!(revision, 125);
+    }
+
+    #[test]
+    fn only_another_account_moves_the_selection_revision() {
+        let _guard = test_lock();
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrate_legacy_payloads(&mut conn, None, None, &test_root()).unwrap();
+        let first = active_user_id(&conn).unwrap().unwrap();
+        let second = create_user(&mut conn, &test_root(), "Second", None, None, None)
+            .unwrap()
+            .id;
+        set_active_user_row(&conn, first).unwrap();
+        let before = gui_account_snapshot_from(&conn).unwrap();
+        unlock_user(&conn, &test_root(), first, None).unwrap();
+        assert!(before.same_selection(&gui_account_snapshot_from(&conn).unwrap()));
+        set_active_user_row(&conn, second).unwrap();
+        assert!(!before.same_selection(&gui_account_snapshot_from(&conn).unwrap()));
+        set_active_user_row(&conn, first).unwrap();
+        assert!(!before.same_selection(&gui_account_snapshot_from(&conn).unwrap()));
     }
 
     fn test_root() -> [u8; 32] {
