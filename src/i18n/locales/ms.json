@@ -4739,7 +4739,11 @@
             "deleteOneFolder": "Padam folder \"{name}\"?",
             "deleteFiles": "Padam {count} fail?",
             "deleteFolders": "Padam {count} folder?",
-            "deleteFilesAndFolders": "Padam {files} fail dan {folders} folder?"
+            "deleteFilesAndFolders": "Padam {files} fail dan {folders} folder?",
+            "deletePermanentNoVersioning": "Pemadaman ini kekal: versioning tidak didayakan pada bucket ini, jadi tiada tong sampah untuk memulihkannya.",
+            "deletePermanentNoVersions": "Pemadaman ini kekal: perkhidmatan ini tidak menyimpan versi terdahulu, jadi tiada tong sampah untuk memulihkannya.",
+            "deletePermanentNoTrash": "Pemadaman ini kekal: {protocol} tiada tong sampah untuk memulihkannya.",
+            "deleteToDosyaTrash": "Item yang dipadam masuk ke tong sampah Dosya. Untuk memulihkannya, buka tong sampah itu daripada profil Dosya API."
         },
         "toolbar": {
             "localOnly": "Tempatan sahaja",

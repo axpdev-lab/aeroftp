@@ -4739,7 +4739,11 @@
             "deleteOneFolder": "Burahin ang folder na \"{name}\"?",
             "deleteFiles": "Burahin ang {count} na file?",
             "deleteFolders": "Burahin ang {count} na folder?",
-            "deleteFilesAndFolders": "Burahin ang {files} na file at {folders} na folder?"
+            "deleteFilesAndFolders": "Burahin ang {files} na file at {folders} na folder?",
+            "deletePermanentNoVersioning": "Permanente ang pagtanggal na ito: hindi naka-enable ang versioning sa bucket na ito, kaya walang basurahan na mapagkukunan ng pag-restore.",
+            "deletePermanentNoVersions": "Permanente ang pagtanggal na ito: hindi nagtatago ang serbisyong ito ng mga nakaraang bersyon, kaya walang basurahan na mapagkukunan ng pag-restore.",
+            "deletePermanentNoTrash": "Permanente ang pagtanggal na ito: walang basurahan ang {protocol} na mapagkukunan ng pag-restore.",
+            "deleteToDosyaTrash": "Napupunta sa basurahan ng Dosya ang mga tinanggal na item. Para i-restore ang mga ito, buksan ang basurahang iyon mula sa isang Dosya API profile."
         },
         "toolbar": {
             "localOnly": "Lokal lamang",

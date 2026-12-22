@@ -4739,7 +4739,11 @@
             "deleteOneFolder": "Да се избрише папката \"{name}\"?",
             "deleteFiles": "Да се избришат {count} датотеки?",
             "deleteFolders": "Да се избришат {count} папки?",
-            "deleteFilesAndFolders": "Да се избришат {files} датотеки и {folders} папки?"
+            "deleteFilesAndFolders": "Да се избришат {files} датотеки и {folders} папки?",
+            "deletePermanentNoVersioning": "Бришењето е трајно: versioning не е вклучен за овој bucket, па нема корпа од која може да се врати.",
+            "deletePermanentNoVersions": "Бришењето е трајно: оваа услуга не чува претходни верзии, па нема корпа од која може да се врати.",
+            "deletePermanentNoTrash": "Бришењето е трајно: {protocol} нема корпа од која може да се врати.",
+            "deleteToDosyaTrash": "Избришаните ставки одат во корпата на Dosya. За да ги вратите, отворете ја таа корпа од профил Dosya API."
         },
         "toolbar": {
             "localOnly": "Само локално",

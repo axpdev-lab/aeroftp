@@ -4714,7 +4714,11 @@
             "deleteOneFolder": "フォルダ「{name}」を削除しますか？",
             "deleteFiles": "{count} 個のファイルを削除しますか？",
             "deleteFolders": "{count} 個のフォルダを削除しますか？",
-            "deleteFilesAndFolders": "{files} 個のファイルと {folders} 個のフォルダを削除しますか？"
+            "deleteFilesAndFolders": "{files} 個のファイルと {folders} 個のフォルダを削除しますか？",
+            "deletePermanentNoVersioning": "この削除は元に戻せません。このバケットではバージョニングが有効になっていないため、復元元となるゴミ箱がありません。",
+            "deletePermanentNoVersions": "この削除は元に戻せません。このサービスは以前のバージョンを保持しないため、復元元となるゴミ箱がありません。",
+            "deletePermanentNoTrash": "この削除は元に戻せません。{protocol} には復元元となるゴミ箱がありません。",
+            "deleteToDosyaTrash": "削除した項目は Dosya のゴミ箱に移動します。復元するには、Dosya API プロファイルからそのゴミ箱を開いてください。"
         },
         "toolbar": {
             "localOnly": "ローカルのみ",

@@ -4739,7 +4739,11 @@
             "deleteOneFolder": "¿Eliminar la carpeta \"{name}\"?",
             "deleteFiles": "¿Eliminar {count} archivos?",
             "deleteFolders": "¿Eliminar {count} carpetas?",
-            "deleteFilesAndFolders": "¿Eliminar {files} archivos y {folders} carpetas?"
+            "deleteFilesAndFolders": "¿Eliminar {files} archivos y {folders} carpetas?",
+            "deletePermanentNoVersioning": "La eliminación es permanente: el control de versiones no está activado en este bucket, así que no hay papelera desde la que restaurar.",
+            "deletePermanentNoVersions": "La eliminación es permanente: este servicio no guarda versiones anteriores, así que no hay papelera desde la que restaurar.",
+            "deletePermanentNoTrash": "La eliminación es permanente: {protocol} no tiene papelera desde la que restaurar.",
+            "deleteToDosyaTrash": "Los elementos eliminados van a la papelera de Dosya. Para restaurarlos, abre esa papelera desde un perfil Dosya API."
         },
         "toolbar": {
             "localOnly": "Solo local",

@@ -5125,7 +5125,11 @@
             "deleteFolders": "Eliminare {count} cartelle?",
             "deleteFilesAndFolders": "Eliminare {files} file e {folders} cartelle?",
             "newFolder": "Nuova Cartella",
-            "selectFilesToUpload": "Seleziona File da Caricare"
+            "selectFilesToUpload": "Seleziona File da Caricare",
+            "deletePermanentNoVersioning": "L'eliminazione è definitiva: il versioning non è attivo su questo bucket, quindi non c'è un cestino da cui ripristinare.",
+            "deletePermanentNoVersions": "L'eliminazione è definitiva: questo servizio non conserva le versioni precedenti, quindi non c'è un cestino da cui ripristinare.",
+            "deletePermanentNoTrash": "L'eliminazione è definitiva: {protocol} non ha un cestino da cui ripristinare.",
+            "deleteToDosyaTrash": "Gli elementi eliminati vanno nel cestino di Dosya. Per ripristinarli, apri quel cestino da un profilo Dosya API."
         },
         "toolbar": {
             "localOnly": "Solo locale",

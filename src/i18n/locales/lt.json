@@ -4739,7 +4739,11 @@
             "deleteOneFolder": "Ar ištrinti aplanką „{name}\"?",
             "deleteFiles": "Ar ištrinti failus ({count})?",
             "deleteFolders": "Ar ištrinti aplankus ({count})?",
-            "deleteFilesAndFolders": "Ar ištrinti failus ({files}) ir aplankus ({folders})?"
+            "deleteFilesAndFolders": "Ar ištrinti failus ({files}) ir aplankus ({folders})?",
+            "deletePermanentNoVersioning": "Ištrinama visam laikui: šiame bucket versijavimas neįjungtas, todėl nėra šiukšliadėžės, iš kurios būtų galima atkurti.",
+            "deletePermanentNoVersions": "Ištrinama visam laikui: ši paslauga nesaugo ankstesnių versijų, todėl nėra šiukšliadėžės, iš kurios būtų galima atkurti.",
+            "deletePermanentNoTrash": "Ištrinama visam laikui: {protocol} neturi šiukšliadėžės, iš kurios būtų galima atkurti.",
+            "deleteToDosyaTrash": "Ištrinti elementai patenka į Dosya šiukšliadėžę. Norėdami juos atkurti, atidarykite tą šiukšliadėžę iš Dosya API profilio."
         },
         "toolbar": {
             "localOnly": "Tik vietinis",

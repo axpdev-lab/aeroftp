@@ -4739,7 +4739,11 @@
             "deleteOneFolder": "Excluir a pasta \"{name}\"?",
             "deleteFiles": "Excluir {count} arquivos?",
             "deleteFolders": "Excluir {count} pastas?",
-            "deleteFilesAndFolders": "Excluir {files} arquivos e {folders} pastas?"
+            "deleteFilesAndFolders": "Excluir {files} arquivos e {folders} pastas?",
+            "deletePermanentNoVersioning": "A exclusão é permanente: o versioning não está ativado neste bucket, portanto não há lixeira de onde restaurar.",
+            "deletePermanentNoVersions": "A exclusão é permanente: este serviço não guarda versões anteriores, portanto não há lixeira de onde restaurar.",
+            "deletePermanentNoTrash": "A exclusão é permanente: {protocol} não tem lixeira de onde restaurar.",
+            "deleteToDosyaTrash": "Os itens excluídos vão para a lixeira do Dosya. Para restaurá-los, abra essa lixeira em um perfil Dosya API."
         },
         "toolbar": {
             "localOnly": "Apenas local",

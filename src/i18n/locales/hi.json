@@ -4739,7 +4739,11 @@
             "deleteOneFolder": "फ़ोल्डर \"{name}\" हटाएं?",
             "deleteFiles": "{count} फ़ाइलें हटाएं?",
             "deleteFolders": "{count} फ़ोल्डर हटाएं?",
-            "deleteFilesAndFolders": "{files} फ़ाइलें और {folders} फ़ोल्डर हटाएं?"
+            "deleteFilesAndFolders": "{files} फ़ाइलें और {folders} फ़ोल्डर हटाएं?",
+            "deletePermanentNoVersioning": "यह हटाना स्थायी है: इस बकेट पर वर्ज़निंग चालू नहीं है, इसलिए पुनर्स्थापित करने के लिए कोई ट्रैश नहीं है।",
+            "deletePermanentNoVersions": "यह हटाना स्थायी है: यह सेवा पिछले संस्करण नहीं रखती, इसलिए पुनर्स्थापित करने के लिए कोई ट्रैश नहीं है।",
+            "deletePermanentNoTrash": "यह हटाना स्थायी है: {protocol} में पुनर्स्थापित करने के लिए कोई ट्रैश नहीं है।",
+            "deleteToDosyaTrash": "हटाए गए आइटम Dosya के ट्रैश में जाते हैं। उन्हें पुनर्स्थापित करने के लिए किसी Dosya API प्रोफ़ाइल से वह ट्रैश खोलें।"
         },
         "toolbar": {
             "localOnly": "केवल स्थानीय",

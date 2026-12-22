@@ -4739,7 +4739,11 @@
             "deleteOneFolder": "Smazat složku \"{name}\"?",
             "deleteFiles": "Smazat soubory ({count})?",
             "deleteFolders": "Smazat složky ({count})?",
-            "deleteFilesAndFolders": "Smazat soubory ({files}) a složky ({folders})?"
+            "deleteFilesAndFolders": "Smazat soubory ({files}) a složky ({folders})?",
+            "deletePermanentNoVersioning": "Smazání je trvalé: v tomto bucketu není zapnutý versioning, takže není k dispozici koš, ze kterého by šlo obnovovat.",
+            "deletePermanentNoVersions": "Smazání je trvalé: tato služba neuchovává předchozí verze, takže není k dispozici koš, ze kterého by šlo obnovovat.",
+            "deletePermanentNoTrash": "Smazání je trvalé: {protocol} nemá koš, ze kterého by šlo obnovovat.",
+            "deleteToDosyaTrash": "Smazané položky se přesunou do koše Dosya. Chcete-li je obnovit, otevřete tento koš z profilu Dosya API."
         },
         "toolbar": {
             "localOnly": "Pouze místně",

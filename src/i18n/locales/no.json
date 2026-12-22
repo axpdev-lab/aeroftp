@@ -4739,7 +4739,11 @@
             "deleteOneFolder": "Slette mappen \"{name}\"?",
             "deleteFiles": "Slette {count} filer?",
             "deleteFolders": "Slette {count} mapper?",
-            "deleteFilesAndFolders": "Slette {files} filer og {folders} mapper?"
+            "deleteFilesAndFolders": "Slette {files} filer og {folders} mapper?",
+            "deletePermanentNoVersioning": "Slettingen er permanent: versjonering er ikke slått på for denne bucketen, så det finnes ingen papirkurv å gjenopprette fra.",
+            "deletePermanentNoVersions": "Slettingen er permanent: denne tjenesten beholder ikke tidligere versjoner, så det finnes ingen papirkurv å gjenopprette fra.",
+            "deletePermanentNoTrash": "Slettingen er permanent: {protocol} har ingen papirkurv å gjenopprette fra.",
+            "deleteToDosyaTrash": "Slettede elementer havner i papirkurven til Dosya. Åpne den papirkurven fra en Dosya API-profil for å gjenopprette dem."
         },
         "toolbar": {
             "localOnly": "Kun lokalt",

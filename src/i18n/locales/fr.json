@@ -4739,7 +4739,11 @@
             "deleteOneFolder": "Supprimer le dossier « {name} » ?",
             "deleteFiles": "Supprimer {count} fichiers ?",
             "deleteFolders": "Supprimer {count} dossiers ?",
-            "deleteFilesAndFolders": "Supprimer {files} fichiers et {folders} dossiers ?"
+            "deleteFilesAndFolders": "Supprimer {files} fichiers et {folders} dossiers ?",
+            "deletePermanentNoVersioning": "La suppression est définitive : le versioning n'est pas activé sur ce bucket, il n'y a donc pas de corbeille depuis laquelle restaurer.",
+            "deletePermanentNoVersions": "La suppression est définitive : ce service ne conserve pas les versions précédentes, il n'y a donc pas de corbeille depuis laquelle restaurer.",
+            "deletePermanentNoTrash": "La suppression est définitive : {protocol} n'a pas de corbeille depuis laquelle restaurer.",
+            "deleteToDosyaTrash": "Les éléments supprimés vont dans la corbeille de Dosya. Pour les restaurer, ouvrez cette corbeille depuis un profil Dosya API."
         },
         "toolbar": {
             "localOnly": "Local uniquement",

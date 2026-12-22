@@ -4739,7 +4739,11 @@
             "deleteOneFolder": "លុបថត \"{name}\"?",
             "deleteFiles": "លុបឯកសារចំនួន {count}?",
             "deleteFolders": "លុបថតចំនួន {count}?",
-            "deleteFilesAndFolders": "លុបឯកសារចំនួន {files} និងថតចំនួន {folders}?"
+            "deleteFilesAndFolders": "លុបឯកសារចំនួន {files} និងថតចំនួន {folders}?",
+            "deletePermanentNoVersioning": "ការលុបនេះជាអចិន្ត្រៃយ៍៖ versioning មិនបានបើកនៅលើ bucket នេះទេ ដូច្នេះគ្មានធុងសំរាមសម្រាប់ស្ដារឡើងវិញទេ។",
+            "deletePermanentNoVersions": "ការលុបនេះជាអចិន្ត្រៃយ៍៖ សេវាកម្មនេះមិនរក្សាទុកកំណែមុនៗទេ ដូច្នេះគ្មានធុងសំរាមសម្រាប់ស្ដារឡើងវិញទេ។",
+            "deletePermanentNoTrash": "ការលុបនេះជាអចិន្ត្រៃយ៍៖ {protocol} គ្មានធុងសំរាមសម្រាប់ស្ដារឡើងវិញទេ។",
+            "deleteToDosyaTrash": "ធាតុដែលបានលុបនឹងទៅកាន់ធុងសំរាមរបស់ Dosya។ ដើម្បីស្ដារវាឡើងវិញ សូមបើកធុងសំរាមនោះពីប្រូហ្វាល Dosya API។"
         },
         "toolbar": {
             "localOnly": "មូលដ្ឋានតែប៉ុណ្ណោះ",

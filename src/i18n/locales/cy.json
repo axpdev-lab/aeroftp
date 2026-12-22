@@ -4739,7 +4739,11 @@
             "deleteOneFolder": "Dileu'r ffolder \"{name}\"?",
             "deleteFiles": "Dileu {count} o ffeiliau?",
             "deleteFolders": "Dileu {count} o ffolderi?",
-            "deleteFilesAndFolders": "Dileu {files} o ffeiliau a {folders} o ffolderi?"
+            "deleteFilesAndFolders": "Dileu {files} o ffeiliau a {folders} o ffolderi?",
+            "deletePermanentNoVersioning": "Mae'r dileu hwn yn barhaol: nid yw fersiynu wedi'i alluogi ar y bwced hwn, felly nid oes sbwriel i adfer ohono.",
+            "deletePermanentNoVersions": "Mae'r dileu hwn yn barhaol: nid yw'r gwasanaeth hwn yn cadw fersiynau blaenorol, felly nid oes sbwriel i adfer ohono.",
+            "deletePermanentNoTrash": "Mae'r dileu hwn yn barhaol: nid oes gan {protocol} sbwriel i adfer ohono.",
+            "deleteToDosyaTrash": "Mae eitemau sy'n cael eu dileu yn mynd i sbwriel Dosya. I'w hadfer, agorwch y sbwriel hwnnw o broffil Dosya API."
         },
         "toolbar": {
             "localOnly": "Lleol yn unig",

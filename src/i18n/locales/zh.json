@@ -4739,7 +4739,11 @@
             "deleteOneFolder": "删除文件夹 \"{name}\"?",
             "deleteFiles": "删除 {count} 个文件?",
             "deleteFolders": "删除 {count} 个文件夹?",
-            "deleteFilesAndFolders": "删除 {files} 个文件和 {folders} 个文件夹?"
+            "deleteFilesAndFolders": "删除 {files} 个文件和 {folders} 个文件夹?",
+            "deletePermanentNoVersioning": "此删除是永久性的：该存储桶未启用版本控制，因此没有可用于恢复的回收站。",
+            "deletePermanentNoVersions": "此删除是永久性的：该服务不保留以前的版本，因此没有可用于恢复的回收站。",
+            "deletePermanentNoTrash": "此删除是永久性的：{protocol} 没有可用于恢复的回收站。",
+            "deleteToDosyaTrash": "删除的项目会进入 Dosya 的回收站。如需恢复，请从 Dosya API 配置文件中打开该回收站。"
         },
         "toolbar": {
             "localOnly": "仅本地",

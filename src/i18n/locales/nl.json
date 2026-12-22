@@ -4739,7 +4739,11 @@
             "deleteOneFolder": "Map \"{name}\" verwijderen?",
             "deleteFiles": "{count} bestanden verwijderen?",
             "deleteFolders": "{count} mappen verwijderen?",
-            "deleteFilesAndFolders": "{files} bestanden en {folders} mappen verwijderen?"
+            "deleteFilesAndFolders": "{files} bestanden en {folders} mappen verwijderen?",
+            "deletePermanentNoVersioning": "Verwijderen is permanent: versioning is niet ingeschakeld voor deze bucket, dus er is geen prullenbak om uit te herstellen.",
+            "deletePermanentNoVersions": "Verwijderen is permanent: deze dienst bewaart geen eerdere versies, dus er is geen prullenbak om uit te herstellen.",
+            "deletePermanentNoTrash": "Verwijderen is permanent: {protocol} heeft geen prullenbak om uit te herstellen.",
+            "deleteToDosyaTrash": "Verwijderde items gaan naar de prullenbak van Dosya. Open die prullenbak vanuit een Dosya API-profiel om ze te herstellen."
         },
         "toolbar": {
             "localOnly": "Alleen lokaal",

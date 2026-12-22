@@ -4739,7 +4739,11 @@
             "deleteOneFolder": "Xóa thư mục \"{name}\"?",
             "deleteFiles": "Xóa {count} tệp?",
             "deleteFolders": "Xóa {count} thư mục?",
-            "deleteFilesAndFolders": "Xóa {files} tệp và {folders} thư mục?"
+            "deleteFilesAndFolders": "Xóa {files} tệp và {folders} thư mục?",
+            "deletePermanentNoVersioning": "Thao tác xóa này là vĩnh viễn: versioning chưa được bật trên bucket này, nên không có thùng rác để khôi phục.",
+            "deletePermanentNoVersions": "Thao tác xóa này là vĩnh viễn: dịch vụ này không giữ các phiên bản trước, nên không có thùng rác để khôi phục.",
+            "deletePermanentNoTrash": "Thao tác xóa này là vĩnh viễn: {protocol} không có thùng rác để khôi phục.",
+            "deleteToDosyaTrash": "Các mục đã xóa sẽ vào thùng rác của Dosya. Để khôi phục, hãy mở thùng rác đó từ một hồ sơ Dosya API."
         },
         "toolbar": {
             "localOnly": "Chỉ cục bộ",

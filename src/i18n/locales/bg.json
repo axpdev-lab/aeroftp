@@ -4739,7 +4739,11 @@
             "deleteOneFolder": "Изтриване на папка \"{name}\"?",
             "deleteFiles": "Изтриване на {count} файла?",
             "deleteFolders": "Изтриване на {count} папки?",
-            "deleteFilesAndFolders": "Изтриване на {files} файла и {folders} папки?"
+            "deleteFilesAndFolders": "Изтриване на {files} файла и {folders} папки?",
+            "deletePermanentNoVersioning": "Изтриването е окончателно: за този bucket не е включен versioning, така че няма кошче, от което да се възстанови.",
+            "deletePermanentNoVersions": "Изтриването е окончателно: тази услуга не пази предишни версии, така че няма кошче, от което да се възстанови.",
+            "deletePermanentNoTrash": "Изтриването е окончателно: {protocol} няма кошче, от което да се възстанови.",
+            "deleteToDosyaTrash": "Изтритите елементи отиват в кошчето на Dosya. За да ги възстановите, отворете това кошче от профил Dosya API."
         },
         "toolbar": {
             "localOnly": "Само локално",

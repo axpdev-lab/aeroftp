@@ -4739,7 +4739,11 @@
             "deleteOneFolder": "Видалити папку \"{name}\"?",
             "deleteFiles": "Видалити файли (кількість: {count})?",
             "deleteFolders": "Видалити папки (кількість: {count})?",
-            "deleteFilesAndFolders": "Видалити файли і папки (файлів: {files}, папок: {folders})?"
+            "deleteFilesAndFolders": "Видалити файли і папки (файлів: {files}, папок: {folders})?",
+            "deletePermanentNoVersioning": "Видалення остаточне: для цього bucket не ввімкнено versioning, тому немає кошика, з якого можна відновити.",
+            "deletePermanentNoVersions": "Видалення остаточне: цей сервіс не зберігає попередніх версій, тому немає кошика, з якого можна відновити.",
+            "deletePermanentNoTrash": "Видалення остаточне: {protocol} не має кошика, з якого можна відновити.",
+            "deleteToDosyaTrash": "Видалені елементи потрапляють до кошика Dosya. Щоб відновити їх, відкрийте цей кошик із профілю Dosya API."
         },
         "toolbar": {
             "localOnly": "Лише локально",

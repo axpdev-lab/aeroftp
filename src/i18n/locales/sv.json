@@ -4739,7 +4739,11 @@
             "deleteOneFolder": "Radera mappen \"{name}\"?",
             "deleteFiles": "Radera {count} filer?",
             "deleteFolders": "Radera {count} mappar?",
-            "deleteFilesAndFolders": "Radera {files} filer och {folders} mappar?"
+            "deleteFilesAndFolders": "Radera {files} filer och {folders} mappar?",
+            "deletePermanentNoVersioning": "Raderingen är permanent: versionering är inte aktiverat för denna bucket, så det finns ingen papperskorg att återställa från.",
+            "deletePermanentNoVersions": "Raderingen är permanent: den här tjänsten sparar inga tidigare versioner, så det finns ingen papperskorg att återställa från.",
+            "deletePermanentNoTrash": "Raderingen är permanent: {protocol} har ingen papperskorg att återställa från.",
+            "deleteToDosyaTrash": "Raderade objekt hamnar i papperskorgen hos Dosya. Öppna den papperskorgen från en Dosya API-profil för att återställa dem."
         },
         "toolbar": {
             "localOnly": "Endast lokalt",

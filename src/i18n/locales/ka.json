@@ -4739,7 +4739,11 @@
             "deleteOneFolder": "წავშალოთ საქაღალდე \"{name}\"?",
             "deleteFiles": "წავშალოთ {count} ფაილი?",
             "deleteFolders": "წავშალოთ {count} საქაღალდე?",
-            "deleteFilesAndFolders": "წავშალოთ {files} ფაილი და {folders} საქაღალდე?"
+            "deleteFilesAndFolders": "წავშალოთ {files} ფაილი და {folders} საქაღალდე?",
+            "deletePermanentNoVersioning": "წაშლა სამუდამოა: ამ ბაკეტზე ვერსიონირება ჩართული არ არის, ამიტომ არ არსებობს სანაგვე, საიდანაც აღდგენა შეიძლება.",
+            "deletePermanentNoVersions": "წაშლა სამუდამოა: ეს სერვისი წინა ვერსიებს არ ინახავს, ამიტომ არ არსებობს სანაგვე, საიდანაც აღდგენა შეიძლება.",
+            "deletePermanentNoTrash": "წაშლა სამუდამოა: {protocol}-ს არ აქვს სანაგვე, საიდანაც აღდგენა შეიძლება.",
+            "deleteToDosyaTrash": "წაშლილი ელემენტები Dosya-ს სანაგვეში გადადის. აღსადგენად გახსენით ეს სანაგვე Dosya API პროფილიდან."
         },
         "toolbar": {
             "localOnly": "მხოლოდ ლოკალური",

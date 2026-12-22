@@ -4739,7 +4739,11 @@
             "deleteOneFolder": "ลบโฟลเดอร์ \"{name}\" หรือไม่?",
             "deleteFiles": "ลบ {count} ไฟล์หรือไม่?",
             "deleteFolders": "ลบ {count} โฟลเดอร์หรือไม่?",
-            "deleteFilesAndFolders": "ลบ {files} ไฟล์และ {folders} โฟลเดอร์หรือไม่?"
+            "deleteFilesAndFolders": "ลบ {files} ไฟล์และ {folders} โฟลเดอร์หรือไม่?",
+            "deletePermanentNoVersioning": "การลบนี้เป็นการลบถาวร: bucket นี้ไม่ได้เปิดใช้ versioning จึงไม่มีถังขยะให้กู้คืน",
+            "deletePermanentNoVersions": "การลบนี้เป็นการลบถาวร: บริการนี้ไม่เก็บเวอร์ชันก่อนหน้า จึงไม่มีถังขยะให้กู้คืน",
+            "deletePermanentNoTrash": "การลบนี้เป็นการลบถาวร: {protocol} ไม่มีถังขยะให้กู้คืน",
+            "deleteToDosyaTrash": "รายการที่ลบจะไปอยู่ในถังขยะของ Dosya หากต้องการกู้คืน ให้เปิดถังขยะนั้นจากโปรไฟล์ Dosya API"
         },
         "toolbar": {
             "localOnly": "เฉพาะในเครื่อง",

@@ -4739,7 +4739,11 @@
             "deleteOneFolder": "ফোল্ডার \"{name}\" মুছবেন?",
             "deleteFiles": "{count}টি ফাইল মুছবেন?",
             "deleteFolders": "{count}টি ফোল্ডার মুছবেন?",
-            "deleteFilesAndFolders": "{files}টি ফাইল এবং {folders}টি ফোল্ডার মুছবেন?"
+            "deleteFilesAndFolders": "{files}টি ফাইল এবং {folders}টি ফোল্ডার মুছবেন?",
+            "deletePermanentNoVersioning": "এই মুছে ফেলা স্থায়ী: এই বাকেটে ভার্সনিং চালু নেই, তাই পুনরুদ্ধার করার মতো কোনো ট্র্যাশ নেই।",
+            "deletePermanentNoVersions": "এই মুছে ফেলা স্থায়ী: এই পরিষেবা আগের কোনো সংস্করণ রাখে না, তাই পুনরুদ্ধার করার মতো কোনো ট্র্যাশ নেই।",
+            "deletePermanentNoTrash": "এই মুছে ফেলা স্থায়ী: {protocol}-এ পুনরুদ্ধার করার মতো কোনো ট্র্যাশ নেই।",
+            "deleteToDosyaTrash": "মুছে ফেলা আইটেম Dosya-র ট্র্যাশে যায়। পুনরুদ্ধার করতে একটি Dosya API প্রোফাইল থেকে সেই ট্র্যাশ খুলুন।"
         },
         "toolbar": {
             "localOnly": "শুধুমাত্র স্থানীয়",

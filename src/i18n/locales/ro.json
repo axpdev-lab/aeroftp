@@ -4739,7 +4739,11 @@
             "deleteOneFolder": "Ștergeți folderul \"{name}\"?",
             "deleteFiles": "Ștergeți fișierele ({count})?",
             "deleteFolders": "Ștergeți folderele ({count})?",
-            "deleteFilesAndFolders": "Ștergeți fișierele ({files}) și folderele ({folders})?"
+            "deleteFilesAndFolders": "Ștergeți fișierele ({files}) și folderele ({folders})?",
+            "deletePermanentNoVersioning": "Ștergerea este definitivă: versionarea nu este activată pentru acest bucket, deci nu există un coș de gunoi din care să restaurați.",
+            "deletePermanentNoVersions": "Ștergerea este definitivă: acest serviciu nu păstrează versiunile anterioare, deci nu există un coș de gunoi din care să restaurați.",
+            "deletePermanentNoTrash": "Ștergerea este definitivă: {protocol} nu are un coș de gunoi din care să restaurați.",
+            "deleteToDosyaTrash": "Elementele șterse ajung în coșul de gunoi Dosya. Pentru a le restaura, deschideți acel coș dintr-un profil Dosya API."
         },
         "toolbar": {
             "localOnly": "Doar local",

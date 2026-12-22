@@ -4739,7 +4739,11 @@
             "deleteOneFolder": "Törli a(z) \"{name}\" mappát?",
             "deleteFiles": "Törli a(z) {count} fájlt?",
             "deleteFolders": "Törli a(z) {count} mappát?",
-            "deleteFilesAndFolders": "Törli a(z) {files} fájlt és {folders} mappát?"
+            "deleteFilesAndFolders": "Törli a(z) {files} fájlt és {folders} mappát?",
+            "deletePermanentNoVersioning": "A törlés végleges: ezen a bucketen nincs bekapcsolva a verziózás, ezért nincs kuka, ahonnan vissza lehetne állítani.",
+            "deletePermanentNoVersions": "A törlés végleges: ez a szolgáltatás nem őriz meg korábbi verziókat, ezért nincs kuka, ahonnan vissza lehetne állítani.",
+            "deletePermanentNoTrash": "A törlés végleges: {protocol} esetén nincs kuka, ahonnan vissza lehetne állítani.",
+            "deleteToDosyaTrash": "A törölt elemek a Dosya kukájába kerülnek. A visszaállításukhoz nyissa meg ezt a kukát egy Dosya API-profilból."
         },
         "toolbar": {
             "localOnly": "Csak helyi",

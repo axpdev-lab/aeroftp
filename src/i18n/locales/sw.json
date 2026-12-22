@@ -4739,7 +4739,11 @@
             "deleteOneFolder": "Futa folda \"{name}\"?",
             "deleteFiles": "Futa faili {count}?",
             "deleteFolders": "Futa folda {count}?",
-            "deleteFilesAndFolders": "Futa faili {files} na folda {folders}?"
+            "deleteFilesAndFolders": "Futa faili {files} na folda {folders}?",
+            "deletePermanentNoVersioning": "Ufutaji huu ni wa kudumu: uhifadhi wa matoleo haujawashwa kwenye bucket hii, kwa hivyo hakuna tupio la kurejesha kutoka kwake.",
+            "deletePermanentNoVersions": "Ufutaji huu ni wa kudumu: huduma hii haihifadhi matoleo ya awali, kwa hivyo hakuna tupio la kurejesha kutoka kwake.",
+            "deletePermanentNoTrash": "Ufutaji huu ni wa kudumu: {protocol} haina tupio la kurejesha kutoka kwake.",
+            "deleteToDosyaTrash": "Vipengee vilivyofutwa huenda kwenye tupio la Dosya. Ili kuvirejesha, fungua tupio hilo kutoka kwenye wasifu wa Dosya API."
         },
         "toolbar": {
             "localOnly": "Ndani tu",
