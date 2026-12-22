@@ -1419,7 +1419,7 @@ export const PROVIDERS: ProviderConfig[] = [
         contactVerified: true,
         fields: [
             { ...COMMON_FIELDS.accessKeyId, helpText: 'Neon Console → Storage → Connect → S3 credentials (or `neon credentials create --scope storage:read --scope storage:write`)' },
-            { ...COMMON_FIELDS.secretAccessKey, helpText: 'Shown once when the S3 credentials are created' },
+            { ...COMMON_FIELDS.secretAccessKey, helpText: 'Neon Console → Connect → Storage tab → Reveal credential (it can be shown again later)' },
             { ...COMMON_FIELDS.bucket, placeholder: 'my-neon-bucket', helpText: 'Bucket created in the Neon Console Storage tab' },
             {
                 ...COMMON_FIELDS.endpoint,
