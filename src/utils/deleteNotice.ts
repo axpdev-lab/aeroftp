@@ -21,6 +21,8 @@ const DOSYA_GATEWAYS = new Set(['dosya-s3', 'dosya-sftp']);
 // delete lands there was not checked, so nothing is claimed.
 const MAY_HAVE_OWN_TRASH = new Set([
   'filen-desktop-s3', 'filelu-s3', 'quotaless-s3', 's3drive', 'filelu-ftp', 'filelu-ftps', 'drivehq',
+  // Its buckets keep deleted objects for a while (soft delete), outside the S3 API.
+  'google-cloud-storage',
 ]);
 
 /**

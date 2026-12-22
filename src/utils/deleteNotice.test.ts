@@ -22,6 +22,7 @@ it('never calls a delete permanent where the service may keep the item', () => {
     expect(deleteNotice('s3', 'dosya-s3', 'notSupported')).toEqual({ key: 'dialog.deleteToDosyaTrash', permanent: false });
     expect(deleteNotice('sftp', 'dosya-sftp', 'unknown')?.permanent).toBe(false);
     expect(deleteNotice('s3', 'filen-desktop-s3', 'notSupported')).toBeNull();
+    expect(deleteNotice('s3', 'google-cloud-storage', 'notEnabled')).toBeNull();
     expect(deleteNotice('ftps', 'filelu-ftps', 'unknown')).toBeNull();
 });
 
