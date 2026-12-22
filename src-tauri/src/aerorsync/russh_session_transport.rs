@@ -43,10 +43,25 @@ pub struct RusshSessionTransport {
 
 struct HandleSlot {
     inner: AsyncMutex<Option<Handle<RusshHandler>>>,
-    /// Why this login runs no remote commands, once the server has shown it.
+    /// Why this login runs no remote commands, once the server has refused one.
     /// Shared by every clone of the session and kept across a reconnect (the
     /// same login gets the same answer), so a batch asks once, not per file.
     commands_unavailable: OnceLock<AerorsyncError>,
+    /// Counts the connections `inner` has held; changes with it, under its
+    /// lock.
+    connection: AtomicU32,
+    silence: std::sync::Mutex<Silence>,
+}
+
+/// Exec requests the server left unanswered. Unlike a refusal this can pass,
+/// so nothing here outlives the connection it was seen on.
+#[derive(Default)]
+struct Silence {
+    /// The connection the last unanswered request was on, until the server
+    /// answers one.
+    last: Option<u32>,
+    /// A connection given up on, the one before it having been as silent.
+    given_up: Option<(u32, AerorsyncError)>,
 }
 
 impl HandleSlot {
@@ -54,22 +69,66 @@ impl HandleSlot {
         Self {
             inner: AsyncMutex::new(handle),
             commands_unavailable: OnceLock::new(),
+            connection: AtomicU32::new(0),
+            silence: std::sync::Mutex::default(),
         }
     }
 
-    /// Err once the server has shown that it runs no commands.
+    /// Err once the server has shown that it runs no commands, for good or
+    /// on the present connection.
     fn check_commands(&self) -> Result<(), AerorsyncError> {
-        match self.commands_unavailable.get() {
-            Some(error) => Err(error.clone()),
-            None => Ok(()),
+        if let Some(error) = self.commands_unavailable.get() {
+            return Err(error.clone());
+        }
+        match &self.silence().given_up {
+            Some((connection, error)) if *connection == self.connection.load(Ordering::SeqCst) => {
+                Err(error.clone())
+            }
+            _ => Ok(()),
         }
     }
 
-    /// Record `error` as the answer for the rest of the session, and give
-    /// the channel back: russh sends no close when a `Channel` is dropped.
-    async fn no_commands(&self, channel: &Channel<Msg>, error: AerorsyncError) -> AerorsyncError {
+    /// The server refused the request on `channel`: the answer for the rest
+    /// of the session. The channel is given back: russh sends no close when a
+    /// `Channel` is dropped.
+    async fn refused(&self, channel: &Channel<Msg>) -> AerorsyncError {
         let _ = channel.close().await;
-        self.commands_unavailable.get_or_init(|| error).clone()
+        self.commands_unavailable
+            .get_or_init(commands_refused)
+            .clone()
+    }
+
+    /// The server answered an exec request, whatever it said.
+    fn answered(&self) {
+        *self.silence() = Silence::default();
+    }
+
+    /// The request on `channel`, opened on `connection`, got no answer within
+    /// `limit`. That alone may be a server that stalled, so nothing is
+    /// remembered of it and a batch reconnects and asks again. When the next
+    /// connection is as silent, with no answer in between, that connection is
+    /// given up on, or every file of a batch would wait out the limit twice.
+    async fn unanswered(
+        &self,
+        channel: &Channel<Msg>,
+        connection: u32,
+        limit: Duration,
+    ) -> AerorsyncError {
+        let _ = channel.close().await;
+        let mut silence = self.silence();
+        let earlier = silence.last.replace(connection);
+        if earlier.is_some_and(|earlier| earlier < connection) {
+            let error = commands_unanswered(limit);
+            silence.given_up = Some((connection, error.clone()));
+            return error;
+        }
+        reply_timeout(limit)
+    }
+
+    fn silence(&self) -> std::sync::MutexGuard<'_, Silence> {
+        self.silence
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 
@@ -564,6 +623,7 @@ impl RusshSessionTransport {
         // handle on the next `open_raw_channel` call.
         let mut guard = self.handle.inner.lock().await;
         *guard = new_handle;
+        self.handle.connection.fetch_add(1, Ordering::SeqCst);
         drop(guard);
         self.handshake_count.fetch_add(1, Ordering::SeqCst);
         Ok(())
@@ -619,6 +679,7 @@ impl RusshSessionTransport {
                 "RusshSessionTransport handle is closed; call connect() first",
             )
         })?;
+        let connection = self.handle.connection.load(Ordering::SeqCst);
         let channel = handle
             .channel_open_session()
             .await
@@ -647,6 +708,7 @@ impl RusshSessionTransport {
             self.cancel_flag.clone(),
             channel,
             self.handle.clone(),
+            connection,
             self.reply_limit(),
         ))
     }
@@ -661,6 +723,7 @@ impl RusshSessionTransport {
     async fn drain_exec_channel(
         &self,
         channel: &mut Channel<Msg>,
+        connection: u32,
     ) -> Result<RemoteCommandOutput, AerorsyncError> {
         // As in `ssh_exec`: a late `ExitStatus` may follow `Eof`, but a
         // server that never sends `Close` must not hold the caller.
@@ -688,13 +751,15 @@ impl RusshSessionTransport {
                 match tokio::time::timeout_at(reply_by, channel.wait()).await {
                     Ok(message) => message,
                     Err(_) => {
-                        let error = commands_unanswered(self.reply_limit());
-                        return Err(self.handle.no_commands(channel, error).await);
+                        let limit = self.reply_limit();
+                        return Err(self.handle.unanswered(channel, connection, limit).await);
                     }
                 }
             };
-            // A window update says nothing about the request.
-            answered |= !matches!(message, Some(ChannelMsg::WindowAdjusted { .. }));
+            if !answered && is_answer(&message) {
+                answered = true;
+                self.handle.answered();
+            }
             match message {
                 Some(ChannelMsg::Data { data }) => {
                     stdout.extend_from_slice(&data);
@@ -720,7 +785,7 @@ impl RusshSessionTransport {
                     break;
                 }
                 Some(ChannelMsg::Failure) => {
-                    return Err(self.handle.no_commands(channel, commands_refused()).await);
+                    return Err(self.handle.refused(channel).await);
                 }
                 Some(_) => {
                     // ExitSignal, Success, WindowAdjusted, etc.
@@ -796,6 +861,8 @@ pub struct RusshRawStream {
     channel: Option<Channel<Msg>>,
     /// The session, to remember a refusal of remote commands.
     session: Arc<HandleSlot>,
+    /// Which connection of `session` the channel is on.
+    connection: u32,
     /// True once the server has sent anything but a window update. Until then
     /// a read waits no longer than `reply_by`.
     answered: bool,
@@ -808,6 +875,7 @@ impl RusshRawStream {
         cancel_flag: Arc<AtomicBool>,
         channel: Channel<Msg>,
         session: Arc<HandleSlot>,
+        connection: u32,
         reply_limit: Duration,
     ) -> Self {
         Self {
@@ -816,6 +884,7 @@ impl RusshRawStream {
             eof: false,
             channel: Some(channel),
             session,
+            connection,
             answered: false,
             reply_by: tokio::time::Instant::now() + reply_limit,
             reply_limit,
@@ -880,15 +949,20 @@ impl RawByteStream for RusshRawStream {
                 match tokio::time::timeout_at(self.reply_by, channel.wait()).await {
                     Ok(message) => message,
                     Err(_) => {
-                        let error = commands_unanswered(self.reply_limit);
-                        let error = self.session.no_commands(channel, error).await;
+                        let error = self
+                            .session
+                            .unanswered(channel, self.connection, self.reply_limit)
+                            .await;
                         self.eof = true;
                         self.channel = None;
                         return Err(error);
                     }
                 }
             };
-            self.answered |= !matches!(message, Some(ChannelMsg::WindowAdjusted { .. }));
+            if !self.answered && is_answer(&message) {
+                self.answered = true;
+                self.session.answered();
+            }
             match message {
                 Some(ChannelMsg::Data { data }) => {
                     let bytes = data.to_vec();
@@ -925,7 +999,7 @@ impl RawByteStream for RusshRawStream {
                     return Ok(Vec::new());
                 }
                 Some(ChannelMsg::Failure) => {
-                    let error = self.session.no_commands(channel, commands_refused()).await;
+                    let error = self.session.refused(channel).await;
                     self.eof = true;
                     self.channel = None;
                     return Err(error);
@@ -1010,6 +1084,7 @@ impl RemoteShellTransport for RusshSessionTransport {
                 "RusshSessionTransport handle is closed; call connect() first",
             )
         })?;
+        let connection = self.handle.connection.load(Ordering::SeqCst);
         let mut channel = handle
             .channel_open_session()
             .await
@@ -1019,7 +1094,7 @@ impl RemoteShellTransport for RusshSessionTransport {
             .exec(true, cmd.as_str())
             .await
             .map_err(|e| AerorsyncError::transport(format!("russh channel.exec({cmd}): {e}")))?;
-        self.drain_exec_channel(&mut channel).await
+        self.drain_exec_channel(&mut channel, connection).await
     }
 
     async fn open_stream(
@@ -1094,7 +1169,25 @@ fn commands_refused() -> AerorsyncError {
     ))
 }
 
-/// The error of an exec request the server leaves unanswered.
+/// Whether `message` shows that the server took up the exec request. A window
+/// update says nothing about it, and neither does the end of the channel.
+fn is_answer(message: &Option<ChannelMsg>) -> bool {
+    !matches!(
+        message,
+        None | Some(ChannelMsg::WindowAdjusted { .. } | ChannelMsg::Eof | ChannelMsg::Close)
+    )
+}
+
+/// The error of one exec request that got no answer in time.
+fn reply_timeout(limit: Duration) -> AerorsyncError {
+    AerorsyncError::transport(format!(
+        "no answer to the exec request within {} s",
+        limit.as_secs()
+    ))
+}
+
+/// The error of a server that leaves exec requests unanswered on one
+/// connection after the other.
 fn commands_unanswered(limit: Duration) -> AerorsyncError {
     AerorsyncError::transport(format!(
         "{COMMANDS_UNAVAILABLE}: no answer to the exec request within {} s",
@@ -2215,11 +2308,13 @@ mod tests {
     }
 
     /// A server that lets the login in and runs no command: it refuses every
-    /// exec request, or with `mute` never answers one, and then says nothing
-    /// more, the channel left open. What an SFTP-only service does.
+    /// exec request and then says nothing more, the channel left open. What an
+    /// SFTP-only service does. The first `mute` requests get no answer at all,
+    /// and with `recovers` the ones after them run and print `ok`.
     #[derive(Clone, Default)]
     struct RunsNoCommand {
-        mute: bool,
+        mute: u32,
+        recovers: bool,
         execs: Arc<AtomicU32>,
         closed: Arc<AtomicU32>,
     }
@@ -2251,11 +2346,17 @@ mod tests {
             _data: &[u8],
             session: &mut russh::server::Session,
         ) -> Result<(), Self::Error> {
-            self.execs.fetch_add(1, Ordering::SeqCst);
-            if self.mute {
+            if self.execs.fetch_add(1, Ordering::SeqCst) < self.mute {
                 return Ok(());
             }
-            session.channel_failure(channel)
+            if !self.recovers {
+                return session.channel_failure(channel);
+            }
+            session.channel_success(channel)?;
+            session.data(channel, b"ok".to_vec())?;
+            session.exit_status_request(channel, 0)?;
+            session.eof(channel)?;
+            session.close(channel)
         }
 
         async fn channel_close(
@@ -2296,7 +2397,7 @@ mod tests {
             RusshSessionTransport::connect(SshTransportConfig {
                 port,
                 auth_password: Some(SecretString::from("any".to_string())),
-                io_timeout_ms: if self.mute { 300 } else { 30_000 },
+                io_timeout_ms: if self.mute > 0 { 300 } else { 30_000 },
                 ..dummy_config()
             })
             .await
@@ -2356,7 +2457,7 @@ mod tests {
     #[tokio::test]
     async fn an_unanswered_exec_ends_at_the_io_timeout() {
         let server = RunsNoCommand {
-            mute: true,
+            mute: u32::MAX,
             ..Default::default()
         };
         let err = tokio::time::timeout(
@@ -2366,7 +2467,7 @@ mod tests {
         .await
         .expect("exec must give up on a mute server")
         .expect_err("no answer, no output");
-        assert!(err.detail.starts_with(COMMANDS_UNAVAILABLE), "{err}");
+        assert!(err.detail.starts_with("no answer to the exec"), "{err}");
 
         let mut stream = server
             .connect()
@@ -2378,8 +2479,78 @@ mod tests {
             .await
             .expect("read_bytes must give up on a mute server")
             .expect_err("no answer, no bytes");
-        assert!(err.detail.starts_with(COMMANDS_UNAVAILABLE), "{err}");
+        assert!(err.detail.starts_with("no answer to the exec"), "{err}");
         server.assert_closed(2).await;
+    }
+
+    /// One unanswered request is a stall, not a refusal: the next one, on the
+    /// same connection and on either reader, is sent and runs.
+    #[tokio::test]
+    async fn a_request_after_an_unanswered_one_succeeds() {
+        for raw_first in [false, true] {
+            let server = RunsNoCommand {
+                mute: 1,
+                recovers: true,
+                ..Default::default()
+            };
+            let transport = server.connect().await;
+            let raw = || async {
+                let mut stream = transport
+                    .open_raw_channel(dummy_config().probe_request)
+                    .await?;
+                stream.read_bytes(1024).await
+            };
+            let exec = || async {
+                let output = transport.exec(dummy_config().probe_request).await?;
+                Ok::<_, AerorsyncError>(output.stdout)
+            };
+            let (first, second) = tokio::time::timeout(REFUSAL_LIMIT, async {
+                if raw_first {
+                    (raw().await, exec().await)
+                } else {
+                    (exec().await, raw().await)
+                }
+            })
+            .await
+            .expect("neither may hang");
+            let err = first.expect_err("the first is not answered");
+            assert!(!err.detail.contains(COMMANDS_UNAVAILABLE), "{err}");
+            assert_eq!(second.expect("the server has recovered"), b"ok");
+            assert_eq!(transport.handshake_count(), 1);
+        }
+    }
+
+    /// A batch asks a silent server again on a new connection, and gives that
+    /// one up when it is as silent: the files after it do not wait. A later
+    /// connection starts afresh.
+    #[tokio::test]
+    async fn a_batch_gives_a_silent_server_one_more_connection() {
+        use crate::aerorsync::delta_transport_impl::AerorsyncBatch;
+        let server = RunsNoCommand {
+            mute: 2,
+            recovers: true,
+            ..Default::default()
+        };
+        let transport = server.connect().await;
+        let watched = transport.share_session();
+        let batch = AerorsyncBatch::new(transport, 1, false, false, false);
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("file.bin");
+        std::fs::write(&local, vec![7u8; 4096]).unwrap();
+        for _ in 0..3 {
+            let err =
+                tokio::time::timeout(REFUSAL_LIMIT, batch.upload_file(&local, "/remote/file.bin"))
+                    .await
+                    .expect("no file may hang")
+                    .expect_err("no command, no delta");
+            assert!(!err.is_transient_channel_drop(), "{err}");
+        }
+        assert_eq!(watched.handshake_count(), 2, "one reconnect");
+        assert_eq!(server.execs.load(Ordering::SeqCst), 2, "asked twice");
+
+        watched.reconnect().await.unwrap();
+        let output = watched.exec(dummy_config().probe_request).await.unwrap();
+        assert_eq!(output.stdout, b"ok");
     }
 
     /// A batch asks once: every file fails softly, for the classic transfer

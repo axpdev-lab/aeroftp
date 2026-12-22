@@ -403,8 +403,9 @@ pub const TRANSIENT_KINDS: &[AerorsyncErrorKind] = &[
 ];
 
 /// Opens the detail of every error that means the server runs no remote
-/// commands for this login (it refused the exec request, or never answered
-/// it). A new login would get the same answer.
+/// commands for this login: it refused the exec request, or left it
+/// unanswered on one connection after the other. A new login would get the
+/// same answer.
 pub(crate) const COMMANDS_UNAVAILABLE: &str = "remote commands unavailable";
 
 /// Detail substrings that veto a retry even when the kind is transient.
