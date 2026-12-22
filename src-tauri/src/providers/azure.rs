@@ -1660,15 +1660,16 @@ impl AzureProvider {
     /// token included, and copy diagnostics reach the Activity Log and the
     /// webview.
     fn withhold_session(&self, text: &str) -> String {
-        let mut shown = text.to_string();
+        super::server_copy_progress::diagnostic_without(text, &self.session_secrets())
+    }
+
+    /// What a copy diagnostic must not show.
+    fn session_secrets(&self) -> Vec<String> {
         let mut secrets = Vec::new();
         if let Some(token) = &self.config.sas_token {
-            let token = token.expose_secret();
+            let token = token.expose_secret().trim_start_matches('?');
             secrets.push(token.to_string());
-            let signature = token
-                .trim_start_matches('?')
-                .split('&')
-                .find_map(|pair| pair.strip_prefix("sig="));
+            let signature = token.split('&').find_map(|pair| pair.strip_prefix("sig="));
             if let Some(signature) = signature {
                 secrets.push(signature.to_string());
                 if let Ok(decoded) = urlencoding::decode(signature) {
@@ -1677,13 +1678,7 @@ impl AzureProvider {
             }
         }
         secrets.push(self.config.access_key.expose_secret().to_string());
-        for secret in secrets {
-            let secret = secret.trim_start_matches('?');
-            if secret.len() >= 8 {
-                shown = shown.replace(secret, "[redacted]");
-            }
-        }
-        shown
+        secrets
     }
 
     /// [`Self::withhold_session`] over the text an error carries.
@@ -1696,7 +1691,10 @@ impl AzureProvider {
             ParseError(m) => ParseError(self.withhold_session(&m)),
             NotFound(m) => NotFound(self.withhold_session(&m)),
             AlreadyExists(m) => AlreadyExists(self.withhold_session(&m)),
-            PartialCopy(m) => PartialCopy(self.withhold_session(&m)),
+            PartialCopy(m) => PartialCopy(super::server_copy_progress::partial_copy_without(
+                &m,
+                &self.session_secrets(),
+            )),
             ConnectionFailed(m) => ConnectionFailed(self.withhold_session(&m)),
             NetworkError(m) => NetworkError(self.withhold_session(&m)),
             TransferFailed(m) => TransferFailed(self.withhold_session(&m)),
@@ -1952,9 +1950,9 @@ impl PendingBlobCopy {
             .await
             .map_err(|error| match error {
                 ProviderError::Cancelled => ProviderError::Cancelled,
-                other => {
-                    ProviderError::PartialCopy(self.reader.withhold_session(&other.to_string()))
-                }
+                other => self
+                    .reader
+                    .withhold_session_in(ProviderError::PartialCopy(other.to_string())),
             })
     }
 }
@@ -4126,6 +4124,25 @@ mod tests {
         assert!(!crate::copy_fallback::should_attempt_copy_fallback(
             &ProviderError::PartialCopy(message)
         ));
+    }
+
+    /// A SAS signature too short to cut out of a word withholds the text that
+    /// holds it, and a partial copy still says to check the destination.
+    #[tokio::test]
+    async fn a_short_sas_signature_is_withheld_too() {
+        let (mut provider, _) = provider_on_copy_storage(&[], &[], None).await;
+        provider.config.sas_token = Some(secrecy::SecretString::from("?sv=1&sig=q7Z".to_string()));
+        let text = "d/aq7Zb failed".to_string();
+        let shown = provider.withhold_session(&text);
+        assert!(!shown.contains("q7Z"), "{shown}");
+        assert!(shown.contains("withheld"), "{shown}");
+        let partial = provider.withhold_session_in(ProviderError::PartialCopy(text));
+        let ProviderError::PartialCopy(shown) = partial else {
+            panic!("{partial:?}");
+        };
+        assert!(!shown.contains("q7Z"), "{shown}");
+        assert!(shown.contains("check the destination"), "{shown}");
+        assert_eq!(provider.withhold_session("d/b failed"), "d/b failed");
     }
 
     /// CodeRabbit on #1752: a pending copy is confirmed only by the blob that

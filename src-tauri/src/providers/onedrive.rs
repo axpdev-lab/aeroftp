@@ -3701,9 +3701,27 @@ enum MonitorRead {
     Answer(Option<serde_json::Value>),
 }
 
-/// Whether a monitor redirect is the documented one: to the copied item.
+/// Whether a monitor redirect goes to a drive item: its path, whatever the
+/// host (Graph, `api.onedrive.com` or a SharePoint `_api`), is an API version
+/// followed by `drive/items/{id}` or `drives/{id}/items/{id}` at the end. A
+/// query that names such a path, as a sign-in page does, is not one.
 fn redirects_to_an_item(location: Option<&str>) -> bool {
-    location.is_some_and(|l| l.contains("/items/"))
+    let Some(url) = location.and_then(|location| {
+        let base = reqwest::Url::parse("https://graph.microsoft.com/").ok()?;
+        base.join(location).ok()
+    }) else {
+        return false;
+    };
+    let segments: Vec<&str> = url.path().split('/').filter(|s| !s.is_empty()).collect();
+    let api = match segments.as_slice() {
+        [api @ .., "drive", "items", _] | [api @ .., "drives", _, "items", _] => api,
+        _ => return false,
+    };
+    api.iter().any(|segment| {
+        segment
+            .strip_prefix('v')
+            .is_some_and(|version| version.starts_with(|c: char| c.is_ascii_digit()))
+    })
 }
 
 /// How long the monitor may answer the same thing (status and percentage)
@@ -4501,20 +4519,50 @@ mod tests {
     /// completed status is unreadable; one to the item completes.
     #[tokio::test]
     async fn only_a_redirect_to_the_copied_item_completes_the_copy() {
-        let (mut p, _, _) = copy_double(vec![(303, "/somewhere/else")]).await;
-        let error = p
-            .server_side_copy("/a.txt", "/b.txt")
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(
-            error.contains("Could not learn whether the copy finished"),
-            "{error}"
-        );
+        for elsewhere in ["/somewhere/else", "/login?next=/v1.0/me/drive/items/NEW"] {
+            let (mut p, _, _) = copy_double(vec![(303, elsewhere)]).await;
+            let error = p
+                .server_side_copy("/a.txt", "/b.txt")
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("Could not learn whether the copy finished"),
+                "{elsewhere}: {error}"
+            );
+        }
         let (mut p, _, _) = copy_double(vec![(303, "")]).await;
         p.server_side_copy("/a.txt", "/b.txt")
             .await
             .expect("redirect to the item");
+    }
+
+    /// CodeRabbit on #1752: the path of the redirect must be a drive item's.
+    #[test]
+    fn a_redirect_is_to_an_item_only_by_its_path() {
+        for item in [
+            "/v1.0/me/drive/items/NEW",
+            "https://graph.microsoft.com/v1.0/drives/b!1/items/NEW",
+            "https://api.onedrive.com/v1.0/drive/items/NEW?select=id",
+            "https://contoso.sharepoint.com/sites/s/_api/v2.0/drives/b!1/items/NEW",
+        ] {
+            assert!(redirects_to_an_item(Some(item)), "{item}");
+        }
+        for other in [
+            "",
+            "/login?next=/items/",
+            "/login?next=/v1.0/me/drive/items/NEW",
+            "/login#/v1.0/me/drive/items/NEW",
+            "/login/items/NEW",
+            "/login/drive/items/NEW",
+            "/v1.0/me/drive/items/",
+            "/v1.0/me/drive/items/NEW/content",
+            "/v1.0/me/lists/items/NEW",
+            "https://[bad/v1.0/me/drive/items/NEW",
+        ] {
+            assert!(!redirects_to_an_item(Some(other)), "{other}");
+        }
+        assert!(!redirects_to_an_item(None));
     }
 
     /// #1633 follow-up: a copy is done when its monitor says so, not at the

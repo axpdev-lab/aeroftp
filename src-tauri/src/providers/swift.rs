@@ -987,17 +987,21 @@ impl SwiftProvider {
     /// name can hold any bytes, a reflected token included, and copy
     /// diagnostics reach the Activity Log and the webview.
     fn withhold_session(&self, text: &str) -> String {
-        let mut shown = text.to_string();
-        if let Some(auth) = &self.auth {
-            let token = auth.token.expose_secret();
-            if token.len() >= 8 {
-                shown = shown.replace(token, "[redacted]");
-            }
-            if !auth.storage_url.is_empty() {
-                shown = shown.replace(auth.storage_url.as_str(), "[storage]");
-            }
-        }
-        shown
+        let (text, secrets) = self.text_and_secrets(text);
+        super::server_copy_progress::diagnostic_without(&text, &secrets)
+    }
+
+    /// `text` with the storage URL withheld, and the token still to withhold.
+    fn text_and_secrets(&self, text: &str) -> (String, Vec<String>) {
+        let Some(auth) = &self.auth else {
+            return (text.to_string(), Vec::new());
+        };
+        let text = if auth.storage_url.is_empty() {
+            text.to_string()
+        } else {
+            text.replace(auth.storage_url.as_str(), "[storage]")
+        };
+        (text, vec![auth.token.expose_secret().to_string()])
     }
 
     /// [`Self::withhold_session`] over the text an error carries.
@@ -1010,7 +1014,12 @@ impl SwiftProvider {
             ParseError(m) => ParseError(self.withhold_session(&m)),
             NotFound(m) => NotFound(self.withhold_session(&m)),
             AlreadyExists(m) => AlreadyExists(self.withhold_session(&m)),
-            PartialCopy(m) => PartialCopy(self.withhold_session(&m)),
+            PartialCopy(m) => {
+                let (m, secrets) = self.text_and_secrets(&m);
+                PartialCopy(super::server_copy_progress::partial_copy_without(
+                    &m, &secrets,
+                ))
+            }
             ConnectionFailed(m) => ConnectionFailed(self.withhold_session(&m)),
             NetworkError(m) => NetworkError(self.withhold_session(&m)),
             TransferFailed(m) => TransferFailed(self.withhold_session(&m)),
@@ -1258,7 +1267,7 @@ impl SwiftProvider {
                 if copied == 0 && !may_be_written {
                     return Err(self.withhold_session_in(error));
                 }
-                return Err(ProviderError::PartialCopy(self.withhold_session(&format!(
+                return Err(self.withhold_session_in(ProviderError::PartialCopy(format!(
                     "Copied {copied} of {total} objects of {from} to {to}, then {name} failed: {error}. {from} is unchanged; {to} holds the objects copied so far and possibly objects written there by others, so check it before removing anything or copying again"
                 ))));
             }
@@ -2458,7 +2467,7 @@ mod tests {
         let (base, server, received) = serve_logged(vec![route]).await;
         let mut p = cleartext_opted_in_provider();
         p.auth = Some(SwiftAuth {
-            token: SecretString::from("t".to_string()),
+            token: SecretString::from("test-token".to_string()),
             storage_url: format!("{base}/v1/AUTH_a"),
             obtained_at: Instant::now(),
         });
@@ -2622,7 +2631,7 @@ mod tests {
         tokio::spawn(async move { axum::serve(listener, app).await.ok() });
         let mut p = cleartext_opted_in_provider();
         p.auth = Some(SwiftAuth {
-            token: SecretString::from("t".to_string()),
+            token: SecretString::from("test-token".to_string()),
             storage_url: format!("http://{addr}/v1/AUTH_a"),
             obtained_at: Instant::now(),
         });
@@ -3025,9 +3034,62 @@ mod tests {
         provider.container = "c".to_string();
         let copy = provider.server_side_copy_observed("/d/tok-SECRET-123456", "/e", seen.as_ref());
         let error = copy.await.unwrap_err().to_string();
-        assert!(error.contains("Looking at d/[redacted]/"), "{error}");
+        assert!(error.contains("Looking at d/[REDACTED]/"), "{error}");
         assert!(!error.contains("tok-SECRET-123456"), "{error}");
         assert_eq!(seen.count("PUT"), 0);
+    }
+
+    /// CodeRabbit on #1752: TempAuth and Keystone take a token of any length.
+    /// One too short to cut out of a word withholds the text that holds it,
+    /// and a partial copy still says to check the destination.
+    #[tokio::test]
+    async fn a_short_session_token_is_withheld_too() {
+        for token in ["q7Z", "q7Z/x9W"] {
+            let encoded = urlencoding::encode(token).into_owned();
+            let mut p = cleartext_opted_in_provider();
+            p.auth = Some(SwiftAuth {
+                token: SecretString::from(token.to_string()),
+                storage_url: "https://s.example/v1/AUTH_a".to_string(),
+                obtained_at: Instant::now(),
+            });
+            for held in [token, encoded.as_str()] {
+                let text = format!("Looking at d/a{held}b/ failed");
+                let other = p.withhold_session_in(ProviderError::Other(text.clone()));
+                let ProviderError::Other(shown) = other else {
+                    panic!("{other:?}");
+                };
+                assert!(!shown.contains(held), "{shown}");
+                assert!(shown.contains("withheld"), "{shown}");
+                let partial = p.withhold_session_in(ProviderError::PartialCopy(text));
+                let ProviderError::PartialCopy(shown) = partial else {
+                    panic!("{partial:?}");
+                };
+                assert!(!shown.contains(held), "{shown}");
+                assert!(shown.contains("check the destination"), "{shown}");
+            }
+            let kept = p.withhold_session("Looking at d/plain/ failed");
+            assert_eq!(kept, "Looking at d/plain/ failed");
+        }
+    }
+
+    /// The same through a real folder copy: the name of the object that
+    /// failed reflects a short token.
+    #[tokio::test]
+    async fn a_failed_folder_copy_withholds_a_short_session_token() {
+        let listing = serde_json::json!([
+            { "name": "d/a.txt", "bytes": 1 },
+            { "name": "d/q7Z", "bytes": 1 },
+        ]);
+        let (mut p, _) =
+            provider_on_storage_without(&["/v1/AUTH_a/my%20box/d/"], listing, &["/my%20box/d/q7Z"])
+                .await;
+        p.auth.as_mut().unwrap().token = SecretString::from("q7Z".to_string());
+        let outcome = p.server_side_copy("/d", "/e").await;
+        let Err(ProviderError::PartialCopy(message)) = outcome else {
+            panic!("{outcome:?}");
+        };
+        assert!(!message.contains("q7Z"), "{message}");
+        assert!(message.contains("check the destination"), "{message}");
     }
 
     /// CodeRabbit on #1752: a server that refuses the first object (HTTP
@@ -3228,7 +3290,7 @@ mod tests {
         tokio::spawn(async move { axum::serve(listener, app).await.ok() });
         let mut p = cleartext_opted_in_provider();
         p.auth = Some(SwiftAuth {
-            token: SecretString::from("t".to_string()),
+            token: SecretString::from("test-token".to_string()),
             storage_url: format!("http://{addr}/v1/AUTH_a"),
             obtained_at: Instant::now(),
         });
@@ -3326,7 +3388,7 @@ mod tests {
         tokio::spawn(async move { axum::serve(listener, app).await.ok() });
         let mut p = cleartext_opted_in_provider();
         p.auth = Some(SwiftAuth {
-            token: SecretString::from("t".to_string()),
+            token: SecretString::from("test-token".to_string()),
             storage_url: format!("http://{addr}/v1/AUTH_a"),
             obtained_at: Instant::now(),
         });
@@ -3458,7 +3520,7 @@ mod tests {
         tokio::spawn(async move { axum::serve(listener, app).await.ok() });
         let mut p = cleartext_opted_in_provider();
         p.auth = Some(SwiftAuth {
-            token: SecretString::from("t".to_string()),
+            token: SecretString::from("test-token".to_string()),
             storage_url: format!("http://{addr}/v1/AUTH_a"),
             obtained_at: Instant::now(),
         });
@@ -3541,7 +3603,7 @@ mod tests {
         tokio::spawn(async move { axum::serve(listener, app).await.ok() });
         let mut p = cleartext_opted_in_provider();
         p.auth = Some(SwiftAuth {
-            token: SecretString::from("t".to_string()),
+            token: SecretString::from("test-token".to_string()),
             storage_url: format!("http://{addr}/v1/AUTH_a"),
             obtained_at: Instant::now(),
         });
@@ -3591,7 +3653,7 @@ mod tests {
         tokio::spawn(async move { axum::serve(listener, app).await.ok() });
         let mut p = cleartext_opted_in_provider();
         p.auth = Some(SwiftAuth {
-            token: SecretString::from("t".to_string()),
+            token: SecretString::from("test-token".to_string()),
             storage_url: format!("http://{addr}/v1/AUTH_a"),
             obtained_at: Instant::now(),
         });
@@ -3631,7 +3693,7 @@ mod tests {
         tokio::spawn(async move { axum::serve(listener, app).await.ok() });
         let mut p = cleartext_opted_in_provider();
         p.auth = Some(SwiftAuth {
-            token: SecretString::from("t".to_string()),
+            token: SecretString::from("test-token".to_string()),
             storage_url: format!("http://{addr}/v1/AUTH_a"),
             obtained_at: Instant::now(),
         });
@@ -3710,7 +3772,7 @@ mod tests {
         tokio::spawn(async move { axum::serve(listener, app).await.ok() });
         let mut p = cleartext_opted_in_provider();
         p.auth = Some(SwiftAuth {
-            token: SecretString::from("t".to_string()),
+            token: SecretString::from("test-token".to_string()),
             storage_url: format!("http://{addr}/v1/AUTH_a"),
             obtained_at: Instant::now(),
         });
@@ -3780,7 +3842,7 @@ mod tests {
         tokio::spawn(async move { axum::serve(listener, app).await.ok() });
         let mut p = cleartext_opted_in_provider();
         p.auth = Some(SwiftAuth {
-            token: SecretString::from("t".to_string()),
+            token: SecretString::from("test-token".to_string()),
             storage_url: format!("http://{addr}/v1/AUTH_a"),
             obtained_at: Instant::now(),
         });
@@ -3837,7 +3899,7 @@ mod tests {
             tokio::spawn(async move { axum::serve(listener, app).await.ok() });
             let mut p = cleartext_opted_in_provider();
             p.auth = Some(SwiftAuth {
-                token: SecretString::from("t".to_string()),
+                token: SecretString::from("test-token".to_string()),
                 storage_url: format!("http://{addr}/v1/AUTH_a"),
                 obtained_at: Instant::now(),
             });
@@ -3985,7 +4047,7 @@ mod tests {
     #[test]
     fn swift_auth_is_valid_within_ttl() {
         let auth = SwiftAuth {
-            token: SecretString::from("t".to_string()),
+            token: SecretString::from("test-token".to_string()),
             storage_url: "https://obj.example.com/v1/AUTH_a".to_string(),
             obtained_at: Instant::now(),
         };
@@ -4162,7 +4224,7 @@ mod tests {
     fn token_bearing_requests_stay_on_authenticated_storage_origin() {
         let mut p = test_provider();
         p.auth = Some(SwiftAuth {
-            token: SecretString::from("t".to_string()),
+            token: SecretString::from("test-token".to_string()),
             storage_url: "https://objects.example.net/v1/AUTH_a".to_string(),
             obtained_at: Instant::now(),
         });
@@ -4417,7 +4479,7 @@ mod tests {
             .await;
             let mut provider = cleartext_opted_in_provider();
             provider.auth = Some(SwiftAuth {
-                token: SecretString::from("t".to_string()),
+                token: SecretString::from("test-token".to_string()),
                 storage_url: format!("{base}/v1/AUTH_a"),
                 obtained_at: Instant::now(),
             });
@@ -4446,7 +4508,7 @@ mod tests {
         {
             let mut provider = cleartext_opted_in_provider();
             provider.auth = Some(SwiftAuth {
-                token: SecretString::from("t".to_string()),
+                token: SecretString::from("test-token".to_string()),
                 storage_url: format!("{base}/v1/AUTH_a"),
                 obtained_at: Instant::now(),
             });
