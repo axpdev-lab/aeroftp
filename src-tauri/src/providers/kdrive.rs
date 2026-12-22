@@ -2147,6 +2147,7 @@ impl StorageProvider for KDriveProvider {
         let body_json = serde_json::json!({ "name": to_name })
             .to_string()
             .into_bytes();
+        super::copy_stop::stop_if_requested()?;
         let resp = self
             .post_with_retry(&url, "application/json", body_json)
             .await?;
@@ -8339,5 +8340,36 @@ mod tests {
             "cleanup left {run} in place: remove that folder by hand if it is still the test folder"
         );
         assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    /// A Stop pressed while the copy still looks things up sends no write;
+    /// without one the same copy is sent.
+    #[tokio::test]
+    async fn a_stop_during_the_lookup_sends_no_copy() {
+        use crate::providers::copy_stop::{fixture, stoppable};
+        let (base, seen) = fixture::serve(|request, _| {
+            if request.starts_with("POST") {
+                fixture::reply(200, r#"{"result":"success","data":{"id":12,"name":"b.txt","type":"file"}}"#)
+            } else {
+                fixture::reply(200, r#"{"result":"success","data":[{"id":11,"name":"a.txt","type":"file","size":1}]}"#)
+            }
+        })
+        .await;
+        let mut provider = test_provider();
+        provider.connected = true;
+        provider.api_base_override = Some(base);
+        for (stop_on, copies) in [(None, 1), (Some("GET"), 0)] {
+            seen.stop_on(stop_on);
+            let copy = provider.server_side_copy("/a.txt", "/b.txt");
+            let outcome = stoppable(seen.as_ref(), copy).await;
+            assert_eq!(seen.count("POST"), copies, "{outcome:?}");
+            assert_eq!(outcome.is_ok(), copies == 1, "{outcome:?}");
+            if copies == 0 {
+                assert!(
+                    matches!(outcome, Err(ProviderError::Cancelled)),
+                    "{outcome:?}"
+                );
+            }
+        }
     }
 }

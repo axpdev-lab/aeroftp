@@ -3092,6 +3092,7 @@ impl StorageProvider for BoxProvider {
             "parent": {"id": to_parent_id},
             "name": to_name
         });
+        super::copy_stop::stop_if_requested()?;
         let resp = self
             .client
             .post(format!("{}/{}/{}/copy", self.api_base(), endpoint, item_id))
@@ -7265,5 +7266,35 @@ mod tests {
         let ids: Vec<&str> = versions.iter().map(|v| v.id.as_str()).collect();
         assert_eq!(ids, ["55:current", "12", "11"]);
         assert_eq!(versions[0].size, 16);
+    }
+
+    /// A Stop pressed while the copy still looks things up sends no write;
+    /// without one the same copy is sent.
+    #[tokio::test]
+    async fn a_stop_during_the_lookup_sends_no_copy() {
+        use crate::providers::copy_stop::{fixture, stoppable};
+        let (base, seen) = fixture::serve(|request, _| {
+            if request.starts_with("POST") {
+                fixture::reply(200, r#"{"type":"file","id":"12","name":"b.txt"}"#)
+            } else {
+                fixture::reply(200, r#"{"total_count":1,"offset":0,"limit":1000,"entries":[{"type":"file","id":"11","name":"a.txt"}]}"#)
+            }
+        })
+        .await;
+        let mut provider = fixture_connected();
+        provider.api_base_override = Some(base);
+        for (stop_on, copies) in [(None, 1), (Some("GET"), 0)] {
+            seen.stop_on(stop_on);
+            let copy = provider.server_side_copy("/a.txt", "/b.txt");
+            let outcome = stoppable(seen.as_ref(), copy).await;
+            assert_eq!(seen.count("POST"), copies, "{outcome:?}");
+            assert_eq!(outcome.is_ok(), copies == 1, "{outcome:?}");
+            if copies == 0 {
+                assert!(
+                    matches!(outcome, Err(ProviderError::Cancelled)),
+                    "{outcome:?}"
+                );
+            }
+        }
     }
 }

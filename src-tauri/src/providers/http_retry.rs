@@ -252,10 +252,18 @@ where
     F: FnMut() -> reqwest::RequestBuilder,
 {
     let _ = client;
+    // The refusal the next attempt answers, kept only for a server-side copy:
+    // its Stop ends the retries, and the copy gets that refusal back.
+    let mut refused: Option<Result<Response, reqwest::Error>> = None;
     for attempt in 0..=config.max_retries {
         // Retries, including definite connect refusals, pay the same limiter
         // toll. The attempt timer starts only after this proactive wait.
         super::tpslimit::maybe_acquire().await;
+        if let Some(refusal) = refused.take() {
+            if super::copy_stop::stop_requested() {
+                return super::copy_stop::keep_refusal(refusal);
+            }
+        }
         let (attempt_client, request) = build().build_split();
         let request = request?;
         let method = request.method().clone();
@@ -276,6 +284,7 @@ where
                     .unwrap_or_else(|| calculate_delay(attempt, config));
                 tracing::debug!(method = %method, status = %response.status(),
                     retry = attempt + 1, "Retrying a refused or safe HTTP operation");
+                refused = super::copy_stop::in_copy().then_some(Ok(response));
                 delay
             }
             Err(error) => {
@@ -289,10 +298,15 @@ where
                 }
                 tracing::debug!(method = %method, retry = attempt + 1,
                     "Retrying HTTP connection establishment failure before send");
+                refused = super::copy_stop::in_copy().then_some(Err(error));
                 calculate_delay(attempt, config)
             }
         };
-        tokio::time::sleep(delay).await;
+        if super::copy_stop::stopped_during(delay).await {
+            if let Some(refusal) = refused.take() {
+                return super::copy_stop::keep_refusal(refusal);
+            }
+        }
     }
     unreachable!("the final attempt returns its response or error")
 }
@@ -391,6 +405,13 @@ where
                         retry = attempt + 1,
                         "Retrying an upload after HTTP 429"
                     );
+                    if super::copy_stop::in_copy() {
+                        if super::copy_stop::stopped_during(delay).await {
+                            return super::copy_stop::keep_refusal(Ok(response))
+                                .map_err(on_transport);
+                        }
+                        continue;
+                    }
                     drop(response);
                     tokio::time::sleep(delay).await;
                     continue;
@@ -405,7 +426,9 @@ where
                         retry = attempt + 1,
                         "Retrying a connection refusal before the upload was sent"
                     );
-                    tokio::time::sleep(calculate_delay(attempt, config)).await;
+                    if super::copy_stop::stopped_during(calculate_delay(attempt, config)).await {
+                        return super::copy_stop::keep_refusal(Err(error)).map_err(on_transport);
+                    }
                     continue;
                 }
                 return Err(on_transport(error));

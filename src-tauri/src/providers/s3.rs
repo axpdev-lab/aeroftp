@@ -4127,9 +4127,13 @@ impl S3Provider {
         // never copies the payload and a paced body is simply built again.
         let retry_config = super::HttpRetryConfig::default();
         let response = match budget {
-            None => super::send_with_retry_replayable(&self.client, build_request, &retry_config)
-                .await
-                .map_http_err(|e| self.transport_error(&e))?,
+            None => {
+                let sent =
+                    super::send_with_retry_replayable(&self.client, build_request, &retry_config)
+                        .await;
+                super::copy_stop::refusal_kept(&sent)?;
+                sent.map_http_err(|e| self.transport_error(&e))?
+            }
             Some(remaining) => {
                 super::http_retry::send_rebuilt_async_with_budget(
                     || std::future::ready(Ok::<_, ProviderError>(build_request())),
@@ -5450,9 +5454,14 @@ impl S3Provider {
         key: &str,
         upload_id: &str,
     ) -> Result<(), ProviderError> {
-        let _ = self
-            .s3_request(Method::DELETE, key, Some(&[("uploadId", upload_id)]), None)
-            .await;
+        // The abort of a stopped copy is still sent again when refused.
+        let _ = super::copy_stop::finish_anyway(self.s3_request(
+            Method::DELETE,
+            key,
+            Some(&[("uploadId", upload_id)]),
+            None,
+        ))
+        .await;
         Ok(())
     }
 
@@ -5654,7 +5663,7 @@ impl S3Provider {
                 let dest_key = to_key.to_string();
                 let upload_id_owned = upload_id.clone();
                 let copy_source_owned = copy_source.clone();
-                joinset.spawn(async move {
+                joinset.spawn(super::copy_stop::carried(async move {
                     let etag = provider
                         .upload_part_copy_internal(
                             &dest_key,
@@ -5670,7 +5679,7 @@ impl S3Provider {
                         )
                         .await?;
                     Ok::<(u32, String), ProviderError>((part_number, etag))
-                });
+                }));
             }
 
             if joinset.is_empty() {
@@ -15116,6 +15125,39 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A Stop while refused parts wait to be sent again sends none of them
+    /// again, and the abort of the upload is still repeated until it is taken.
+    #[tokio::test]
+    async fn a_stop_during_refused_parts_aborts_the_upload() {
+        use crate::providers::copy_stop::{fixture, stoppable};
+        let (base, seen) = fixture::serve(|request, nth| {
+            if request.starts_with("POST") {
+                return fixture::reply(
+                    200,
+                    "<InitiateMultipartUploadResult><UploadId>U1</UploadId></InitiateMultipartUploadResult>",
+                );
+            }
+            let aborted = request.starts_with("DELETE") && nth > 1;
+            fixture::reply(if aborted { 204 } else { 429 }, "")
+        })
+        .await;
+        let mut provider = make_provider(Some(&base));
+        provider.connected = true;
+        let group = provider.effective_upload_concurrency();
+        let size = S3Provider::COPY_MULTIPART_PART_SIZE * (group as u64 * 2);
+        seen.stop_on(Some("PUT"));
+        let copy =
+            provider.server_side_copy_multipart("big", "copy", size, None, None, seen.as_ref());
+        let outcome = stoppable(seen.as_ref(), copy).await;
+        assert!(
+            matches!(outcome, Err(ProviderError::Cancelled)),
+            "{outcome:?}"
+        );
+        assert_eq!(seen.count("partNumber=1&"), 1);
+        assert!(seen.count("PUT") <= group);
+        assert_eq!(seen.count("DELETE"), 2);
     }
 
     /// Coritan answers 404 NoSuchKey to a CopyObject from a folder marker,

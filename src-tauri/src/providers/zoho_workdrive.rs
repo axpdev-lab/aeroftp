@@ -2805,7 +2805,9 @@ impl ZohoWorkdriveProvider {
                         "Zoho WorkDrive: folder {} listed {} times in {:?}, next listing in {:?}",
                         folder, listings.limit, listings.window, wait
                     );
-                    tokio::time::sleep(wait).await;
+                    if super::copy_stop::stopped_during(wait).await {
+                        return Err(ProviderError::Cancelled);
+                    }
                     continue;
                 }
             }
@@ -2835,7 +2837,9 @@ impl ZohoWorkdriveProvider {
             retries += 1;
             // Release the connection before a wait that can last minutes.
             drop(response);
-            tokio::time::sleep(wait).await;
+            if super::copy_stop::stopped_during(wait).await {
+                return Err(ProviderError::Cancelled);
+            }
         }
     }
 
@@ -4928,10 +4932,13 @@ impl StorageProvider for ZohoWorkdriveProvider {
         });
 
         let url = format!("{}/files/{}/copy", self.api_base(), file.id);
+        // Read first: it can renew the token and waits for its turn.
+        let auth = self.auth_header().await?;
+        super::copy_stop::stop_if_requested()?;
         let resp = self
             .client
             .post(&url)
-            .header(AUTHORIZATION, self.auth_header().await?)
+            .header(AUTHORIZATION, auth)
             .header(
                 CONTENT_TYPE,
                 HeaderValue::from_static("application/vnd.api+json"),
@@ -4973,7 +4980,10 @@ impl StorageProvider for ZohoWorkdriveProvider {
                     "Copied {file_name} into the destination folder, but the server named the original as the copy, so nothing was renamed and the copy keeps the name {file_name} instead of {to_name}; rename it there instead of copying again"
                 )));
             }
-            if let Err(error) = self.rename_file_in_place(&copy_id, to_name, to).await {
+            if let Err(error) =
+                super::copy_stop::finish_anyway(self.rename_file_in_place(&copy_id, to_name, to))
+                    .await
+            {
                 self.forget_folder(to);
                 return Err(ProviderError::PartialCopy(format!(
                     "Copied {file_name} into the destination folder as item {copy_id}, but whether it was named {to_name} is unknown ({error}): the server may have renamed it and lost its answer. Look at item {copy_id} in the destination folder (named {file_name} or {to_name}) and rename it there if needed, instead of copying again"
@@ -12455,5 +12465,112 @@ mod tests {
                 text.trim()
             );
         }
+    }
+
+    /// A Stop pressed while the copy still looks things up sends no write;
+    /// without one the same copy is sent.
+    #[tokio::test]
+    async fn a_stop_during_the_lookup_sends_no_copy() {
+        use crate::providers::copy_stop::{fixture, stoppable};
+        let (base, seen) = fixture::serve(|request, _| {
+            if request.starts_with("POST") {
+                fixture::reply(
+                    200,
+                    r#"{"data":[{"id":"C","attributes":{"name":"a.txt"},"type":"files"}]}"#,
+                )
+            } else {
+                fixture::reply(
+                    200,
+                    r#"{"data":[{"id":"F","attributes":{"name":"a.txt","type":"file"}}]}"#,
+                )
+            }
+        })
+        .await;
+        let mut provider = ZohoWorkdriveProvider::new(config("com"));
+        provider.endpoint_override = Some(base);
+        provider.test_access_token = Some("test-token".into());
+        provider.connected = true;
+        provider.privatespace_id = Some("ROOT".into());
+        provider
+            .folder_cache
+            .insert("/".to_string(), "ROOT".to_string());
+        provider.current_folder_id = "ROOT".to_string();
+        for (stop_on, copies) in [(None, 1), (Some("GET"), 0)] {
+            seen.stop_on(stop_on);
+            let copy = provider.server_side_copy("/a.txt", "/b.txt");
+            let outcome = stoppable(seen.as_ref(), copy).await;
+            assert_eq!(seen.count("POST"), copies, "{outcome:?}");
+            assert_eq!(outcome.is_ok(), copies == 1, "{outcome:?}");
+            if copies == 0 {
+                assert!(
+                    matches!(outcome, Err(ProviderError::Cancelled)),
+                    "{outcome:?}"
+                );
+            }
+        }
+    }
+
+    /// Once the copy is made it gets its name, Stop or not, also when the
+    /// rename fails at first.
+    #[tokio::test]
+    async fn a_stop_after_the_copy_still_names_it() {
+        use crate::providers::copy_stop::{fixture, stoppable};
+        let (base, seen) = fixture::serve(|request, nth| {
+            if request.starts_with("POST") {
+                fixture::reply(
+                    200,
+                    r#"{"data":[{"id":"C","attributes":{"name":"a.txt"},"type":"files"}]}"#,
+                )
+            } else if request.starts_with("PATCH") {
+                fixture::reply(if nth == 1 { 503 } else { 200 }, "{}")
+            } else {
+                fixture::reply(
+                    200,
+                    r#"{"data":[{"id":"F","attributes":{"name":"a.txt","type":"file"}}]}"#,
+                )
+            }
+        })
+        .await;
+        let mut provider = ZohoWorkdriveProvider::new(config("com"));
+        provider.endpoint_override = Some(base);
+        provider.test_access_token = Some("test-token".into());
+        provider.connected = true;
+        provider.privatespace_id = Some("ROOT".into());
+        provider
+            .folder_cache
+            .insert("/".to_string(), "ROOT".to_string());
+        provider.current_folder_id = "ROOT".to_string();
+        provider.retry.base_delay_ms = 1;
+        seen.stop_on(Some("POST"));
+        let copy = provider.server_side_copy("/a.txt", "/b.txt");
+        stoppable(seen.as_ref(), copy).await.expect("a whole copy");
+        assert_eq!(seen.count("PATCH"), 2);
+    }
+
+    /// The account's limit makes WorkDrive wait a minute before a lookup is
+    /// sent again: a Stop ends that wait.
+    #[tokio::test]
+    async fn a_stop_ends_the_wait_of_a_refused_lookup() {
+        use crate::providers::copy_stop::{fixture, stoppable};
+        let (base, seen) = fixture::serve(|_, _| fixture::reply(429, "")).await;
+        let mut provider = ZohoWorkdriveProvider::new(config("com"));
+        provider.endpoint_override = Some(base);
+        provider.test_access_token = Some("test-token".into());
+        provider.connected = true;
+        provider.privatespace_id = Some("ROOT".into());
+        provider
+            .folder_cache
+            .insert("/".to_string(), "ROOT".to_string());
+        provider.current_folder_id = "ROOT".to_string();
+        seen.stop_on(Some("GET"));
+        let started = std::time::Instant::now();
+        let copy = provider.server_side_copy("/a.txt", "/b.txt");
+        let outcome = stoppable(seen.as_ref(), copy).await;
+        assert!(
+            matches!(outcome, Err(ProviderError::Cancelled)),
+            "{outcome:?}"
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(20));
+        assert_eq!(seen.count("GET"), 1);
     }
 }

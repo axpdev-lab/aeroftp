@@ -86,6 +86,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
+use crate::providers::copy_stop::stoppable;
 use crate::providers::server_copy_progress::stop_before_write;
 use crate::providers::{
     MultipartHandle, NoopServerCopyObserver, ProviderError, RemoteEntry, ServerCopyJob,
@@ -451,14 +452,19 @@ impl CopyProviderHandle {
             CopyProviderSlot::Optional(provider) => {
                 let mut guard = provider.lock().await;
                 let provider = guard.as_mut().ok_or(ProviderError::NotConnected)?;
-                provider.start_server_side_copy(from, to, observer).await
+                stoppable(
+                    observer,
+                    provider.start_server_side_copy(from, to, observer),
+                )
+                .await
             }
             CopyProviderSlot::Required(provider) => {
-                provider
-                    .lock()
-                    .await
-                    .start_server_side_copy(from, to, observer)
-                    .await
+                let mut provider = provider.lock().await;
+                stoppable(
+                    observer,
+                    provider.start_server_side_copy(from, to, observer),
+                )
+                .await
             }
         }
     }
@@ -475,7 +481,7 @@ impl CopyProviderHandle {
         };
         let observer = self.server_copy_observer.as_ref();
         observer.server_job_accepted();
-        job.wait(observer).await
+        stoppable(observer, job.wait(observer)).await
     }
 
     async fn stat(&self, path: &str) -> Result<RemoteEntry, ProviderError> {
@@ -510,12 +516,12 @@ impl CopyProviderHandle {
                 let mut guard = provider.lock().await;
                 stop_before_write(self.server_copy_observer.as_ref())?;
                 let provider = guard.as_mut().ok_or(ProviderError::NotConnected)?;
-                provider.mkdir(path).await
+                stoppable(self.server_copy_observer.as_ref(), provider.mkdir(path)).await
             }
             CopyProviderSlot::Required(provider) => {
                 let mut provider = provider.lock().await;
                 stop_before_write(self.server_copy_observer.as_ref())?;
-                provider.mkdir(path).await
+                stoppable(self.server_copy_observer.as_ref(), provider.mkdir(path)).await
             }
         }
     }
@@ -526,12 +532,20 @@ impl CopyProviderHandle {
                 let mut guard = provider.lock().await;
                 stop_before_write(self.server_copy_observer.as_ref())?;
                 let provider = guard.as_mut().ok_or(ProviderError::NotConnected)?;
-                provider.download_checked(remote, local, None, None).await
+                stoppable(
+                    self.server_copy_observer.as_ref(),
+                    provider.download_checked(remote, local, None, None),
+                )
+                .await
             }
             CopyProviderSlot::Required(provider) => {
                 let mut provider = provider.lock().await;
                 stop_before_write(self.server_copy_observer.as_ref())?;
-                provider.download_checked(remote, local, None, None).await
+                stoppable(
+                    self.server_copy_observer.as_ref(),
+                    provider.download_checked(remote, local, None, None),
+                )
+                .await
             }
         }
     }
@@ -542,12 +556,20 @@ impl CopyProviderHandle {
                 let mut guard = provider.lock().await;
                 stop_before_write(self.server_copy_observer.as_ref())?;
                 let provider = guard.as_mut().ok_or(ProviderError::NotConnected)?;
-                provider.upload(local, remote, None).await
+                stoppable(
+                    self.server_copy_observer.as_ref(),
+                    provider.upload(local, remote, None),
+                )
+                .await
             }
             CopyProviderSlot::Required(provider) => {
                 let mut provider = provider.lock().await;
                 stop_before_write(self.server_copy_observer.as_ref())?;
-                provider.upload(local, remote, None).await
+                stoppable(
+                    self.server_copy_observer.as_ref(),
+                    provider.upload(local, remote, None),
+                )
+                .await
             }
         }
     }
@@ -3301,6 +3323,28 @@ mod tests {
         /// never blocks the other tests' mocks.
         endpoint_host: StdMutex<Option<String>>,
         extra_entries: StdMutex<HashMap<String, Vec<RemoteEntry>>>,
+        /// Steps run where a wait of the provider could not see the Stop.
+        blind_steps: StdMutex<Vec<&'static str>>,
+        /// Answer the copy with a job, which counts as a step too.
+        copies_as_job: std::sync::atomic::AtomicBool,
+    }
+
+    impl CopyMockState {
+        fn step(&self, name: &'static str) {
+            if !crate::providers::copy_stop::in_copy() {
+                self.blind_steps.lock().unwrap().push(name);
+            }
+        }
+    }
+
+    struct MockCopyJob(Arc<CopyMockState>);
+
+    #[async_trait::async_trait]
+    impl ServerCopyJob for MockCopyJob {
+        async fn wait(self: Box<Self>, _: &dyn ServerCopyObserver) -> Result<(), ProviderError> {
+            self.0.step("job");
+            Ok(())
+        }
     }
 
     struct DagCopyMockProvider {
@@ -3441,6 +3485,7 @@ mod tests {
             local_path: &str,
             _progress: Option<Box<dyn Fn(u64, u64) + Send>>,
         ) -> Result<(), ProviderError> {
+            self.state.step("download");
             self.state.download_calls.fetch_add(1, Ordering::SeqCst);
             let data = self
                 .state
@@ -3469,6 +3514,7 @@ mod tests {
             remote_path: &str,
             _progress: Option<Box<dyn Fn(u64, u64) + Send>>,
         ) -> Result<(), ProviderError> {
+            self.state.step("upload");
             self.state.upload_calls.fetch_add(1, Ordering::SeqCst);
             let data = std::fs::read(local_path).map_err(ProviderError::IoError)?;
             self.state
@@ -3480,6 +3526,7 @@ mod tests {
         }
 
         async fn mkdir(&mut self, path: &str) -> Result<(), ProviderError> {
+            self.state.step("mkdir");
             self.state.mkdir_calls.fetch_add(1, Ordering::SeqCst);
             self.state
                 .dirs
@@ -3553,7 +3600,20 @@ mod tests {
             self.supports_copy
         }
 
+        async fn start_server_side_copy(
+            &mut self,
+            from: &str,
+            to: &str,
+            _: &dyn ServerCopyObserver,
+        ) -> Result<Option<Box<dyn ServerCopyJob>>, ProviderError> {
+            self.server_copy(from, to).await?;
+            let job = self.state.copies_as_job.load(Ordering::SeqCst);
+            Ok(job
+                .then(|| Box::new(MockCopyJob(Arc::clone(&self.state))) as Box<dyn ServerCopyJob>))
+        }
+
         async fn server_copy(&mut self, from: &str, to: &str) -> Result<(), ProviderError> {
+            self.state.step("server_copy");
             self.state.server_copy_calls.fetch_add(1, Ordering::SeqCst);
             self.state
                 .server_copy_args
@@ -6570,6 +6630,39 @@ mod tests {
                 );
             }
             other => panic!("IoError variant was not preserved: {other:?}"),
+        }
+    }
+
+    /// Every step of a copy, on either way, runs where the provider's own
+    /// waits (a refused request, a new login) see the Stop.
+    #[tokio::test]
+    async fn every_step_of_a_copy_sees_the_stop() {
+        for (native, folder) in [(true, false), (false, false), (false, true)] {
+            let (provider, state) = DagCopyMockProvider::new(native, None, 13);
+            state.copies_as_job.store(true, Ordering::SeqCst);
+            let (from, to) = if folder {
+                ("/src", "/dst")
+            } else {
+                ("/src.bin", "/dst.bin")
+            };
+            if folder {
+                state.dirs.lock().unwrap().insert("/src".to_string());
+            }
+            execute_copy_dag(
+                copy_handle(provider),
+                from.to_string(),
+                to.to_string(),
+                Arc::new(CollectingDagObserver::default()) as Arc<dyn DagObserver>,
+            )
+            .await
+            .expect("copy");
+            let ran = [
+                state.server_copy_calls.load(Ordering::SeqCst),
+                state.upload_calls.load(Ordering::SeqCst),
+                state.mkdir_calls.load(Ordering::SeqCst),
+            ];
+            assert!(ran.iter().sum::<u64>() > 0, "{ran:?}");
+            assert_eq!(*state.blind_steps.lock().unwrap(), Vec::<&str>::new());
         }
     }
 }

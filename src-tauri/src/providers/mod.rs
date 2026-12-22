@@ -30,6 +30,7 @@ pub mod bulk;
 pub mod checksum_matrix;
 pub mod cloudinary;
 pub mod content_check;
+pub mod copy_stop;
 pub mod directory;
 pub mod drime_cloud;
 pub mod dropbox;

@@ -987,7 +987,7 @@ impl AzureProvider {
             ProviderError::NetworkError(format!("Failed to build request: {}", e.without_url()))
         })?;
         let client = self.client.clone();
-        super::send_with_retry_replayable(
+        let sent = super::send_with_retry_replayable(
             &self.client,
             move || {
                 let mut req = reqwest::RequestBuilder::from_parts(
@@ -1006,8 +1006,9 @@ impl AzureProvider {
             },
             &azure_retry_config(),
         )
-        .await
-        .map_http_err(|e| ProviderError::NetworkError(e.without_url().to_string()))
+        .await;
+        super::copy_stop::refusal_kept(&sent)?;
+        sent.map_http_err(|e| ProviderError::NetworkError(e.without_url().to_string()))
     }
 
     /// Parse XML blob list response using quick-xml event-based parser.
@@ -1864,9 +1865,18 @@ impl AzureProvider {
             );
             headers.insert("x-ms-version", HeaderValue::from_static(API_VERSION));
 
-            let resp = self
+            let resp = match self
                 .send_with_auth_and_retry(reqwest::Method::HEAD, dest_url, headers, 0, None)
-                .await?;
+                .await
+            {
+                // A Stop while a refused read waited to be sent again: the
+                // service goes on with the copy all the same.
+                Err(ProviderError::Cancelled) => {
+                    observer.server_job_continues();
+                    return Err(ProviderError::Cancelled);
+                }
+                other => other?,
+            };
 
             if !resp.status().is_success() {
                 return Err(ProviderError::Other(format!(
@@ -6204,6 +6214,28 @@ Time:2026-01-01</Message>
         let r = p.set_blob_tier("/b.txt", "P30").await;
         assert!(matches!(r, Err(ProviderError::InvalidConfig(_))), "{r:?}");
         assert_eq!(AZURE_ACCESS_TIERS, ["Hot", "Cool", "Cold", "Archive"]);
+    }
+
+    /// A Stop while a refused status read waits to be sent again ends the
+    /// copy as one the service goes on with.
+    #[tokio::test]
+    async fn a_stop_during_a_refused_poll_says_the_service_goes_on() {
+        use crate::providers::copy_stop::{fixture, stoppable};
+        let (base, seen) = fixture::serve(|_, _| fixture::reply(429, "")).await;
+        let mut config = test_config();
+        config.endpoint = Some(base.clone());
+        let mut provider = AzureProvider::new(config);
+        provider.connected = true;
+        seen.stop_on(Some("HEAD"));
+        let url = format!("{base}/mycontainer/e.txt");
+        let poll = provider.poll_copy_status(&url, "C1", seen.as_ref());
+        let outcome = stoppable(seen.as_ref(), poll).await;
+        assert!(
+            matches!(outcome, Err(ProviderError::Cancelled)),
+            "{outcome:?}"
+        );
+        assert_eq!(seen.count("HEAD"), 1);
+        assert_eq!(seen.continues.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }
 

@@ -34,6 +34,9 @@ const API_BASE: &str = "https://cloud-api.yandex.net/v1/disk";
 /// trash). These finish server-side in seconds; a longer wait means the
 /// operation is stuck, not slow.
 const YANDEX_OPERATION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+/// How long a copy is followed once the provider was given back: nothing
+/// waits for it but the copy itself.
+const YANDEX_COPY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
 
 /// Budget for upload-by-url, where the queued operation is Yandex fetching a
 /// third-party URL. Sized for a real download, not for an API round trip.
@@ -471,6 +474,7 @@ impl YandexDiskProvider {
         match op(self).await {
             Err(err) if is_yandex_retryable_auth_error(&err) => {
                 self.reauth().await?;
+                super::copy_stop::stop_if_requested()?;
                 op(self).await
             }
             other => other,
@@ -523,6 +527,62 @@ impl YandexDiskProvider {
     fn resolve_path(&self, path: &str) -> String {
         self.resolve_path_safe(path)
             .unwrap_or_else(|_| "/".to_string())
+    }
+
+    /// The copy request, up to the operation Yandex may answer with (202).
+    async fn queue_copy(
+        &mut self,
+        from: &str,
+        to: &str,
+    ) -> Result<Option<YandexCopyJob>, ProviderError> {
+        if !self.connected {
+            return Err(ProviderError::NotConnected);
+        }
+        let from_resolved = self.resolve_path(from);
+        let to_resolved = self.resolve_path(to);
+        let from_encoded = encode_yd_path(&from_resolved);
+        let to_encoded = encode_yd_path(&to_resolved);
+        let url = format!(
+            "{}/resources/copy?from={}&path={}",
+            self.api_base(),
+            from_encoded,
+            to_encoded
+        );
+        yd_log(&format!("copy: {} -> {}", from_resolved, to_resolved));
+
+        let resp = self
+            .send_with_reauth(|this| {
+                this.client
+                    .post(&url)
+                    .header(AUTHORIZATION, this.auth_header())
+            })
+            .await?;
+
+        if resp.status() != reqwest::StatusCode::ACCEPTED {
+            self.finish_resource_operation(resp).await?;
+            return Ok(None);
+        }
+        // Accepted: from here on the copy may be made, whatever fails.
+        let followed = async {
+            let link: YdLink = resp
+                .json()
+                .await
+                .map_http_err(|e| ProviderError::ParseError(e.to_string()))?;
+            yandex_operation_url(&link.href)
+        }
+        .await;
+        match followed {
+            Ok(url) => Ok(Some(YandexCopyJob {
+                client: self.client.clone(),
+                auth: self.auth_header(),
+                url,
+                budget: YANDEX_COPY_TIMEOUT,
+            })),
+            Err(error) => Err(ProviderError::PartialCopy(format!(
+                "Yandex Disk accepted the copy, but it cannot be followed ({error}); it may \
+                 still complete, check the destination before copying again"
+            ))),
+        }
     }
 
     /// Parse an API error response into a ProviderError.
@@ -1069,6 +1129,75 @@ impl YandexDiskProvider {
 }
 
 // ─── StorageProvider Trait Implementation ─────────────────────────────
+
+/// A copy Yandex Disk runs as an operation of its own. It keeps the token it
+/// was accepted with, and nothing of the provider.
+struct YandexCopyJob {
+    client: reqwest::Client,
+    auth: HeaderValue,
+    url: reqwest::Url,
+    budget: std::time::Duration,
+}
+
+impl YandexCopyJob {
+    async fn finished(&self) -> Result<(), ProviderError> {
+        loop {
+            let response = self
+                .client
+                .get(self.url.clone())
+                .header(AUTHORIZATION, self.auth.clone())
+                .send()
+                .await
+                .map_http_err(|e| ProviderError::NetworkError(e.to_string()))?;
+            let status = response.status();
+            if !status.is_success() {
+                let body = response.text().await.unwrap_or_default();
+                return Err(YandexDiskProvider::classify_yandex_error(
+                    status.as_u16(),
+                    &body,
+                ));
+            }
+            let result: serde_json::Value = response
+                .json()
+                .await
+                .map_http_err(|e| ProviderError::ParseError(e.to_string()))?;
+            if yandex_operation_done(result.get("status").and_then(|v| v.as_str()).unwrap_or(""))? {
+                return Ok(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
+    }
+}
+
+#[async_trait]
+impl super::ServerCopyJob for YandexCopyJob {
+    async fn wait(
+        self: Box<Self>,
+        observer: &dyn super::ServerCopyObserver,
+    ) -> Result<(), ProviderError> {
+        // Only reads are dropped when the wait ends early.
+        let outcome = tokio::select! {
+            biased;
+            () = super::copy_stop::stop_asked(observer) => {
+                observer.server_job_continues();
+                return Err(ProviderError::Cancelled);
+            }
+            outcome = tokio::time::timeout(self.budget, self.finished()) => outcome,
+        };
+        match outcome {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(error)) => Err(ProviderError::PartialCopy(format!(
+                "Yandex Disk accepted the copy, but its end was not confirmed ({error}); check \
+                 the destination before copying again"
+            ))),
+            Err(_) => Err(ProviderError::PartialCopy(format!(
+                "Yandex Disk is still copying after {} s; it may complete later, check the \
+                 destination before copying again",
+                self.budget.as_secs()
+            ))),
+        }
+    }
+}
 
 #[async_trait]
 impl StorageProvider for YandexDiskProvider {
@@ -1827,28 +1956,23 @@ impl StorageProvider for YandexDiskProvider {
     }
 
     async fn server_side_copy(&mut self, from: &str, to: &str) -> Result<(), ProviderError> {
-        if !self.connected {
-            return Err(ProviderError::NotConnected);
-        }
-        let from_resolved = self.resolve_path(from);
-        let to_resolved = self.resolve_path(to);
-        let from_encoded = encode_yd_path(&from_resolved);
-        let to_encoded = encode_yd_path(&to_resolved);
-        let url = format!(
-            "{}/resources/copy?from={}&path={}",
-            API_BASE, from_encoded, to_encoded
-        );
-        yd_log(&format!("copy: {} -> {}", from_resolved, to_resolved));
+        let Some(mut job) = self.queue_copy(from, to).await? else {
+            return Ok(());
+        };
+        // This call holds the provider while it waits, so it waits less.
+        job.budget = YANDEX_OPERATION_TIMEOUT;
+        super::ServerCopyJob::wait(Box::new(job), &super::NoopServerCopyObserver).await
+    }
 
-        let resp = self
-            .send_with_reauth(|this| {
-                this.client
-                    .post(&url)
-                    .header(AUTHORIZATION, this.auth_header())
-            })
-            .await?;
-
-        self.finish_resource_operation(resp).await
+    async fn start_server_side_copy(
+        &mut self,
+        from: &str,
+        to: &str,
+        observer: &dyn super::ServerCopyObserver,
+    ) -> Result<Option<Box<dyn super::ServerCopyJob>>, ProviderError> {
+        super::server_copy_progress::stop_before_write(observer)?;
+        let job = self.queue_copy(from, to).await?;
+        Ok(job.map(|job| Box::new(job) as Box<dyn super::ServerCopyJob>))
     }
 
     fn supports_remote_upload(&self) -> bool {
@@ -2637,5 +2761,72 @@ mod tests {
         assert_eq!(hints.multipart_max_parallel, 1);
         assert!(hints.supports_resume_download);
         assert!(hints.supports_resume_upload);
+    }
+
+    /// A Stop pressed while Yandex refuses the token does not send the copy
+    /// again after the wait; without one it is sent again.
+    #[tokio::test]
+    async fn a_stop_during_a_refused_login_sends_no_copy() {
+        use crate::providers::copy_stop::{fixture, stoppable};
+        use crate::providers::ProviderError;
+        for (stop_on, sent) in [(None, 2), (Some("POST"), 1)] {
+            let (base, seen) = fixture::serve(|_, nth| match nth {
+                1 => fixture::reply(401, r#"{"error":"UnauthorizedError","description":"no"}"#),
+                _ => fixture::reply(201, "{}"),
+            })
+            .await;
+            let mut provider = YandexDiskProvider::new("t".to_string(), None);
+            provider.connected = true;
+            provider.api_base_override = Some(base);
+            seen.stop_on(stop_on);
+            let copy = provider.server_side_copy("/a", "/b");
+            let outcome = stoppable(seen.as_ref(), copy).await;
+            assert_eq!(seen.count("POST"), sent, "{outcome:?}");
+            assert_eq!(
+                matches!(outcome, Err(ProviderError::Cancelled)),
+                sent == 1,
+                "{outcome:?}"
+            );
+        }
+    }
+
+    /// A copy Yandex runs as an operation is followed to its end; a Stop ends
+    /// the wait and says that the copy goes on, and a wait that runs out is a
+    /// partial copy.
+    #[tokio::test]
+    async fn a_queued_copy_is_followed_and_a_stop_ends_the_wait() {
+        use crate::providers::copy_stop::fixture;
+        use crate::providers::{ProviderError, ServerCopyJob};
+        use std::sync::atomic::Ordering;
+        let (base, seen) = fixture::serve(|request, nth| {
+            let done = request.contains("/ends") && nth > 1;
+            let status = if done { "success" } else { "in-progress" };
+            fixture::reply(200, format!(r#"{{"status":"{status}"}}"#))
+        })
+        .await;
+        let job = |path: &str, secs: u64| {
+            Box::new(super::YandexCopyJob {
+                client: reqwest::Client::new(),
+                auth: reqwest::header::HeaderValue::from_static("OAuth t"),
+                url: format!("{base}{path}").parse().unwrap(),
+                budget: std::time::Duration::from_secs(secs),
+            })
+        };
+        seen.stop_on(None);
+        job("/ends", 30).wait(seen.as_ref()).await.expect("ended");
+        assert_eq!(seen.count("/ends"), 2);
+        let outcome = job("/runs", 0).wait(seen.as_ref()).await;
+        assert!(
+            matches!(outcome, Err(ProviderError::PartialCopy(_))),
+            "{outcome:?}"
+        );
+        assert_eq!(seen.continues.load(Ordering::SeqCst), 0);
+        seen.stop_on(Some("/runs"));
+        let outcome = job("/runs", 30).wait(seen.as_ref()).await;
+        assert!(
+            matches!(outcome, Err(ProviderError::Cancelled)),
+            "{outcome:?}"
+        );
+        assert_eq!(seen.continues.load(Ordering::SeqCst), 1);
     }
 }

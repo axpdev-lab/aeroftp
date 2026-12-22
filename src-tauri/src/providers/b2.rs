@@ -4413,10 +4413,12 @@ impl StorageProvider for B2Provider {
                 COPY_MAX_SIZE, size
             )));
         }
+        super::copy_stop::stop_if_requested()?;
         match self.copy_file_to(&file_id, &to_key).await {
             Ok(_) => Ok(()),
             Err(e) if is_b2_token_failure(&e) => {
                 if self.maybe_reauth(&e).await {
+                    super::copy_stop::stop_if_requested()?;
                     let _ = self.copy_file_to(&file_id, &to_key).await?;
                     Ok(())
                 } else {
@@ -9372,5 +9374,108 @@ mod tests {
             "{:?}",
             seen.lock().unwrap()
         );
+    }
+
+    /// A Stop pressed while the copy still looks things up sends no write;
+    /// without one the same copy is sent.
+    #[tokio::test]
+    async fn a_stop_during_the_lookup_sends_no_copy() {
+        use crate::providers::copy_stop::{fixture, stoppable};
+        let (base, seen) = fixture::serve(|request, _| {
+            if request.contains("b2_list_file_names") {
+                fixture::reply(
+                    200,
+                    r#"{"files":[{"fileId":"F","fileName":"a.txt","action":"upload","contentLength":1,"uploadTimestamp":1}]}"#,
+                )
+            } else {
+                fixture::reply(
+                    200,
+                    r#"{"fileId":"N","fileName":"b.txt","action":"copy","contentLength":1,"uploadTimestamp":2}"#,
+                )
+            }
+        })
+        .await;
+        let mut provider = empty_provider();
+        provider.api_url = base.clone();
+        provider.download_url = base;
+        provider.auth_token = SecretString::new("master-token".into());
+        provider.bucket_id = "bucket".into();
+        provider.connected = true;
+        for (stop_on, copies) in [(None, 1), (Some("b2_list_file_names"), 0)] {
+            seen.stop_on(stop_on);
+            let copy = provider.server_side_copy("/a.txt", "/b.txt");
+            let outcome = stoppable(seen.as_ref(), copy).await;
+            assert_eq!(seen.count("b2_copy_file"), copies, "{outcome:?}");
+            assert_eq!(outcome.is_ok(), copies == 1, "{outcome:?}");
+            if copies == 0 {
+                assert!(
+                    matches!(outcome, Err(ProviderError::Cancelled)),
+                    "{outcome:?}"
+                );
+            }
+        }
+    }
+
+    /// A Stop pressed while an expired token is renewed does not send the
+    /// copy again; without one it is sent again.
+    #[tokio::test]
+    async fn a_stop_during_a_new_login_sends_no_copy() {
+        use crate::providers::copy_stop::{fixture, stoppable};
+        for (stop_on, sent) in [(None, 2), (Some("b2_authorize_account"), 1)] {
+            let origin = std::sync::Arc::new(std::sync::OnceLock::<String>::new());
+            let api = std::sync::Arc::clone(&origin);
+            let (base, seen) = fixture::serve(move |request, nth| {
+                if request.contains("b2_authorize_account") {
+                    let url = api.get().unwrap();
+                    return fixture::reply(
+                        200,
+                        serde_json::json!({
+                            "accountId": "acc", "authorizationToken": "new",
+                            "apiInfo": {"storageApi": {
+                                "apiUrl": url, "downloadUrl": url, "s3ApiUrl": url,
+                            }},
+                        })
+                        .to_string(),
+                    );
+                }
+                if request.contains("b2_list_buckets") {
+                    return fixture::reply(
+                        200,
+                        r#"{"buckets":[{"bucketId":"bucket","bucketName":"BUCKET","bucketType":"allPrivate"}]}"#
+                            .replace("BUCKET", &empty_provider().config.bucket),
+                    );
+                }
+                if request.contains("b2_list_file_names") {
+                    return fixture::reply(
+                        200,
+                        r#"{"files":[{"fileId":"F","fileName":"a.txt","action":"upload","contentLength":1,"uploadTimestamp":1}]}"#,
+                    );
+                }
+                if nth == 1 {
+                    return fixture::reply(
+                        401,
+                        r#"{"status":401,"code":"expired_auth_token","message":"expired"}"#,
+                    );
+                }
+                fixture::reply(
+                    200,
+                    r#"{"fileId":"N","fileName":"b.txt","action":"copy","contentLength":1,"uploadTimestamp":2}"#,
+                )
+            })
+            .await;
+            origin.set(base.clone()).unwrap();
+            let mut provider = empty_provider();
+            provider.api_url = base.clone();
+            provider.download_url = base.clone();
+            provider.authorize_url = format!("{base}/b2api/v4/b2_authorize_account");
+            provider.auth_token = SecretString::new("old".into());
+            provider.bucket_id = "bucket".into();
+            provider.connected = true;
+            seen.stop_on(stop_on);
+            let copy = provider.server_side_copy("/a.txt", "/b.txt");
+            let outcome = stoppable(seen.as_ref(), copy).await;
+            assert_eq!(seen.count("b2_copy_file"), sent, "{outcome:?}");
+            assert_eq!(outcome.is_ok(), sent == 2, "{outcome:?}");
+        }
     }
 }

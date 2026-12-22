@@ -1400,21 +1400,25 @@ impl SwiftProvider {
             || self.build_request(&method, url, token, extra_headers, make_body),
             &HttpRetryConfig::default(),
         )
-        .await
-        .map_http_err(|e| ProviderError::ConnectionFailed(format!("Request failed: {e}")))?;
+        .await;
+        super::copy_stop::refusal_kept(&resp)?;
+        let resp =
+            resp.map_http_err(|e| ProviderError::ConnectionFailed(format!("Request failed: {e}")))?;
 
         if resp.status() == StatusCode::UNAUTHORIZED {
             // Re-auth and retry once
             self.authenticate().await?;
+            super::copy_stop::stop_if_requested()?;
             self.validate_request_target(url)?;
             let token = self.token()?;
-            send_with_retry_replayable(
+            let sent = send_with_retry_replayable(
                 &self.client,
                 || self.build_request(&method, url, token, extra_headers, make_body),
                 &HttpRetryConfig::default(),
             )
-            .await
-            .map_http_err(|e| ProviderError::ConnectionFailed(format!("Retry failed: {e}")))
+            .await;
+            super::copy_stop::refusal_kept(&sent)?;
+            sent.map_http_err(|e| ProviderError::ConnectionFailed(format!("Retry failed: {e}")))
         } else {
             Ok(resp)
         }
@@ -4278,5 +4282,56 @@ mod tests {
             url.starts_with("http://swiftproxy.acs.ai.net:8080/"),
             "got {url}"
         );
+    }
+
+    /// A Stop pressed during the login that follows a 401 does not send the
+    /// copy again; without one it is sent again.
+    #[tokio::test]
+    async fn a_stop_during_a_new_login_sends_no_copy() {
+        use crate::providers::copy_stop::{fixture, stoppable};
+        for (stop_on, sent) in [(None, 2), (Some("/auth/v1.0"), 1)] {
+            let base = std::sync::Arc::new(std::sync::OnceLock::<String>::new());
+            let storage = std::sync::Arc::clone(&base);
+            let (origin, seen) = fixture::serve(move |request, nth| {
+                if request.contains("/auth/v1.0") {
+                    let mut answer = fixture::reply(200, "");
+                    let url = format!("{}/v1/AUTH_a", storage.get().unwrap());
+                    let headers = answer.headers_mut();
+                    headers.insert("x-storage-url", url.parse().unwrap());
+                    headers.insert("x-auth-token", "new".parse().unwrap());
+                    return answer;
+                }
+                if request.starts_with("PUT") || request.starts_with("COPY") {
+                    return fixture::reply(if nth == 1 { 401 } else { 201 }, "");
+                }
+                if request.starts_with("HEAD") {
+                    return fixture::reply(200, "");
+                }
+                fixture::reply(200, "[]")
+            })
+            .await;
+            base.set(origin.clone()).unwrap();
+            let mut provider = cleartext_opted_in_provider();
+            provider.config.auth_url = origin.clone();
+            provider.auth = Some(SwiftAuth {
+                token: SecretString::from("old".to_string()),
+                storage_url: format!("{origin}/v1/AUTH_a"),
+                obtained_at: Instant::now(),
+            });
+            provider.container = "c".to_string();
+            seen.stop_on(stop_on);
+            let copy = provider.server_side_copy("/a.txt", "/b.txt");
+            let outcome = stoppable(seen.as_ref(), copy).await;
+            assert_eq!(
+                seen.count("PUT ") + seen.count("COPY "),
+                sent,
+                "{outcome:?}"
+            );
+            assert_eq!(
+                matches!(outcome, Err(ProviderError::Cancelled)),
+                sent == 1,
+                "{outcome:?}"
+            );
+        }
     }
 }
