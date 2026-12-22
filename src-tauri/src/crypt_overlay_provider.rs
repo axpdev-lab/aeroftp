@@ -1638,6 +1638,14 @@ impl StorageProvider for CryptOverlayProvider {
         self.inner.sync_namespace_identity()
     }
 
+    fn durable_account_identity(&self) -> Option<String> {
+        self.inner.durable_account_identity()
+    }
+
+    fn endpoint_identity(&self) -> crate::transfer_dag::EndpointIdentity {
+        self.inner.endpoint_identity()
+    }
+
     async fn connect(&mut self) -> Result<(), ProviderError> {
         // A new session starts outside any `cd` and may name the anchor
         // differently: what the old one reported does not carry over.
@@ -10760,6 +10768,31 @@ pub(crate) mod tests {
         // A wrapped provider with no namespace of its own still has none.
         let plain = CryptOverlayProvider::new(Box::new(MemProvider::new()), aerocrypt_keys(), "/");
         assert_eq!(plain.sync_namespace_identity(), None);
+    }
+
+    #[test]
+    fn the_overlay_forwards_durable_and_endpoint_identity() {
+        let (on_main, on_branch) =
+            crate::providers::github::GitHubProvider::on_main_and_on_its_working_branch_for_test();
+        let expected = [
+            (
+                on_main.durable_account_identity(),
+                on_main.endpoint_identity(),
+            ),
+            (
+                on_branch.durable_account_identity(),
+                on_branch.endpoint_identity(),
+            ),
+        ];
+        let wrapped = [
+            CryptOverlayProvider::new(Box::new(on_main), aerocrypt_keys(), "/"),
+            CryptOverlayProvider::new(Box::new(on_branch), aerocrypt_keys(), "/"),
+        ];
+        for (overlay, (durable, endpoint)) in wrapped.iter().zip(&expected) {
+            assert_eq!(&overlay.durable_account_identity(), durable);
+            assert_eq!(&overlay.endpoint_identity(), endpoint);
+        }
+        assert_eq!(expected[0].1, expected[1].1);
     }
 
     #[tokio::test]

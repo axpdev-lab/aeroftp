@@ -381,6 +381,8 @@ pub struct OneDriveProvider {
     plain_folders: std::sync::RwLock<std::collections::HashSet<String>>,
     /// Authenticated user email
     account_email: Option<String>,
+    account_id: Option<String>,
+    drive_id: Option<String>,
     /// Graph `driveType` from `/me/drive` at connect: `personal`, `business`
     /// or `documentLibrary`. Names the account kind in the recycle-bin
     /// limit below, so the message says which kind of OneDrive this is.
@@ -440,6 +442,8 @@ impl OneDriveProvider {
             remote_roots: std::sync::RwLock::new(HashMap::new()),
             plain_folders: std::sync::RwLock::new(std::collections::HashSet::new()),
             account_email: None,
+            account_id: None,
+            drive_id: None,
             drive_type: None,
             profile_id: String::new(),
             no_versions: false,
@@ -1778,6 +1782,33 @@ impl OneDriveProvider {
     }
 }
 
+impl OneDriveProvider {
+    fn apply_drive_response(&mut self, body: &serde_json::Value) {
+        if let Some(email) = body["owner"]["user"]["email"].as_str() {
+            self.account_email = Some(email.to_string());
+        }
+        self.account_id = body["owner"]["user"]["id"].as_str().map(str::to_string);
+        self.drive_id = body["id"].as_str().map(str::to_string);
+        self.drive_type = body["driveType"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+    }
+
+    fn resume_account(&self) -> Option<String> {
+        self.sync_namespace_identity()
+            .or_else(|| self.account_email.clone())
+    }
+
+    fn resume_account_for_drive(&self, drive_id: Option<&str>) -> Option<String> {
+        drive_id
+            .filter(|drive_id| !drive_id.is_empty())
+            .map(str::to_string)
+            .or_else(|| self.resume_account())
+    }
+}
+
 #[async_trait]
 impl StorageProvider for OneDriveProvider {
     fn sync_owner_identity(&self) -> Result<Option<zeroize::Zeroizing<String>>, ProviderError> {
@@ -1802,7 +1833,24 @@ impl StorageProvider for OneDriveProvider {
         self.account_email.clone()
     }
 
+    fn sync_namespace_identity(&self) -> Option<String> {
+        let account_id = self
+            .account_id
+            .as_deref()
+            .filter(|account_id| !account_id.trim().is_empty())?;
+        let drive_id = self
+            .drive_id
+            .as_deref()
+            .filter(|drive_id| !drive_id.trim().is_empty())?;
+        self.connected
+            .then(|| serde_json::json!(["onedrive", account_id, drive_id]).to_string())
+    }
+
     async fn connect(&mut self) -> Result<(), ProviderError> {
+        self.connected = false;
+        self.account_id = None;
+        self.drive_id = None;
+        self.account_email = None;
         if !self.is_authenticated() {
             return Err(ProviderError::AuthenticationFailed(
                 "Not authenticated. Call start_auth() first.".to_string(),
@@ -1826,16 +1874,9 @@ impl StorageProvider for OneDriveProvider {
             ));
         }
 
-        // Parse owner email from drive info
+        // Parse owner and drive identity from drive info
         if let Ok(body) = response.json::<serde_json::Value>().await {
-            if let Some(email) = body["owner"]["user"]["email"].as_str() {
-                self.account_email = Some(email.to_string());
-            }
-            self.drive_type = body["driveType"]
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
+            self.apply_drive_response(&body);
             // #128-D: persist the Graph drive id + driveType so an rclone export
             // can emit a usable remote. rclone's `onedrive` backend needs
             // `drive_id` + `drive_type` (it fails at use with "unable to get
@@ -1884,6 +1925,9 @@ impl StorageProvider for OneDriveProvider {
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
+        self.account_id = None;
+        self.drive_id = None;
+        self.account_email = None;
         info!("Disconnected from OneDrive");
         Ok(())
     }
@@ -2058,16 +2102,15 @@ impl StorageProvider for OneDriveProvider {
         let item = self.get_item(&path).await?;
 
         // Get download URL (same logic as download())
+        let account = self.resume_account_for_drive(
+            item.parent_reference
+                .as_ref()
+                .and_then(|parent| parent.drive_id.as_deref()),
+        );
         let source = super::atomic_write::ResumeSource::new(
             "onedrive",
             &self.graph_api(),
-            &super::atomic_write::ResumeSource::account(
-                &self.profile_id,
-                item.parent_reference
-                    .as_ref()
-                    .and_then(|parent| parent.drive_id.as_deref())
-                    .or(self.account_email.as_deref()),
-            ),
+            &super::atomic_write::ResumeSource::account(&self.profile_id, account.as_deref()),
             &item.id,
         );
         let download_url = if let Some(url) = item.download_url {
@@ -3716,6 +3759,85 @@ mod tests {
 
     fn test_provider() -> OneDriveProvider {
         OneDriveProvider::new(OneDriveConfig::new("cid", "csec"))
+    }
+
+    fn connect_account_for_test(provider: &mut OneDriveProvider, user_id: &str, drive_id: &str) {
+        provider.connected = true;
+        provider.apply_drive_response(&serde_json::json!({
+            "id": drive_id,
+            "driveType": "personal",
+            "owner": {"user": {"id": user_id, "email": "shared@example.test"}}
+        }));
+    }
+
+    #[tokio::test]
+    async fn onedrive_identity_uses_user_and_drive_ids_and_resume_prefers_item_drive() {
+        let mut provider = test_provider();
+        assert!(provider.sync_namespace_identity().is_none());
+
+        connect_account_for_test(&mut provider, "user-a", "drive-a");
+        let stable = serde_json::json!(["onedrive", "user-a", "drive-a"]).to_string();
+        assert_eq!(
+            provider.sync_namespace_identity().as_deref(),
+            Some(stable.as_str())
+        );
+        assert_eq!(provider.resume_account().as_deref(), Some(stable.as_str()));
+        assert_eq!(
+            provider
+                .resume_account_for_drive(Some("item-drive"))
+                .as_deref(),
+            Some("item-drive")
+        );
+        assert!(!stable.contains("shared@example.test"));
+
+        connect_account_for_test(&mut provider, "user-a", "drive-a");
+        assert_eq!(
+            provider.sync_namespace_identity().as_deref(),
+            Some(stable.as_str())
+        );
+        provider.account_email = Some("renamed@example.test".to_string());
+        assert_eq!(provider.resume_account().as_deref(), Some(stable.as_str()));
+
+        connect_account_for_test(&mut provider, "user-b", "drive-a");
+        assert_ne!(
+            provider.sync_namespace_identity().as_deref(),
+            Some(stable.as_str())
+        );
+        connect_account_for_test(&mut provider, "user-a", "drive-b");
+        assert_ne!(
+            provider.sync_namespace_identity().as_deref(),
+            Some(stable.as_str())
+        );
+
+        provider.apply_drive_response(&serde_json::json!({
+            "owner": {"user": {"email": "fallback@example.test"}}
+        }));
+        assert!(provider.sync_namespace_identity().is_none());
+        assert_eq!(
+            provider.resume_account_for_drive(None).as_deref(),
+            Some("fallback@example.test")
+        );
+
+        provider.disconnect().await.unwrap();
+        assert!(provider.account_id.is_none());
+        assert!(provider.drive_id.is_none());
+        assert!(provider.account_email.is_none());
+        assert!(provider.sync_namespace_identity().is_none());
+    }
+
+    #[tokio::test]
+    async fn onedrive_unauthenticated_reconnect_clears_identity() {
+        let mut provider = test_provider().with_profile_id("missing-onedrive-stable-identity");
+        connect_account_for_test(&mut provider, "user-a", "drive-a");
+        assert!(!provider.is_authenticated());
+
+        assert!(provider.connect().await.is_err());
+        assert!(!provider.is_connected());
+        assert!(provider.account_id.is_none());
+        assert!(provider.drive_id.is_none());
+        assert!(provider.account_email.is_none());
+        assert!(provider.sync_namespace_identity().is_none());
+        assert!(provider.resume_account().is_none());
     }
 
     /// A Graph double holding the files `/a.txt` (id `A`) and `/b.txt` (id

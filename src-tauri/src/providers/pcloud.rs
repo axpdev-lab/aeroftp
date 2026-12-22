@@ -434,6 +434,7 @@ pub struct PCloudProvider {
     current_path: String,
     /// Authenticated user email
     account_email: Option<String>,
+    account_id: Option<u64>,
     /// Server profile identifier owning these OAuth tokens. Empty when the
     /// caller has not bound a profile (legacy singleton key path). Issue #214.
     profile_id: String,
@@ -468,6 +469,7 @@ impl PCloudProvider {
             connected: false,
             current_path: "/".to_string(),
             account_email: None,
+            account_id: None,
             profile_id: String::new(),
             #[cfg(test)]
             api_base_override: None,
@@ -1084,6 +1086,24 @@ impl PCloudProvider {
     }
 }
 
+impl PCloudProvider {
+    fn apply_user_response(&mut self, body: &serde_json::Value) {
+        if let Some(email) = body["email"].as_str() {
+            self.account_email = Some(email.to_string());
+        }
+        self.account_id = body["userid"].as_u64().or_else(|| {
+            body["userid"]
+                .as_str()
+                .and_then(|userid| userid.parse().ok())
+        });
+    }
+
+    fn resume_account(&self) -> Option<String> {
+        self.sync_namespace_identity()
+            .or_else(|| self.account_email.clone())
+    }
+}
+
 #[async_trait]
 impl StorageProvider for PCloudProvider {
     fn sync_owner_identity(&self) -> Result<Option<zeroize::Zeroizing<String>>, ProviderError> {
@@ -1115,11 +1135,20 @@ impl StorageProvider for PCloudProvider {
         self.account_email.clone()
     }
 
+    fn sync_namespace_identity(&self) -> Option<String> {
+        let account_id = self.account_id?;
+        self.connected
+            .then(|| serde_json::json!(["pcloud", account_id.to_string()]).to_string())
+    }
+
     fn is_connected(&self) -> bool {
         self.connected
     }
 
     async fn connect(&mut self) -> Result<(), ProviderError> {
+        self.connected = false;
+        self.account_id = None;
+        self.account_email = None;
         let url = format!("{}/userinfo", self.api_base());
         let auth = self.auth_header().await?;
         let resp = self.get_with_retry(&url, &auth).await?;
@@ -1145,9 +1174,7 @@ impl StorageProvider for PCloudProvider {
             }
         }
 
-        if let Some(email) = body["email"].as_str() {
-            self.account_email = Some(email.to_string());
-        }
+        self.apply_user_response(&body);
 
         self.connected = true;
         self.current_path = "/".to_string();
@@ -1157,6 +1184,8 @@ impl StorageProvider for PCloudProvider {
 
     async fn disconnect(&mut self) -> Result<(), ProviderError> {
         self.connected = false;
+        self.account_id = None;
+        self.account_email = None;
         Ok(())
     }
 
@@ -1376,6 +1405,7 @@ impl StorageProvider for PCloudProvider {
             .ok_or_else(|| ProviderError::TransferFailed("No download path".to_string()))?;
 
         let download_url = self.content_url(&host, &path);
+        let account = self.resume_account();
 
         // Step 2: Resumable download (pCloud CDN URLs don't need auth)
         super::http_resumable_download(
@@ -1383,10 +1413,7 @@ impl StorageProvider for PCloudProvider {
             &super::atomic_write::ResumeSource::new(
                 "pcloud",
                 self.api_base(),
-                &super::atomic_write::ResumeSource::account(
-                    &self.profile_id,
-                    self.account_email.as_deref(),
-                ),
+                &super::atomic_write::ResumeSource::account(&self.profile_id, account.as_deref()),
                 &resolved,
             ),
             |range_header| {
@@ -2783,6 +2810,57 @@ mod tests {
 
     fn test_provider() -> PCloudProvider {
         PCloudProvider::new(PCloudConfig::new("client-id", "client-secret", "eu"))
+    }
+
+    fn connect_account_for_test(provider: &mut PCloudProvider, account_id: u64) {
+        provider.connected = true;
+        provider.apply_user_response(&serde_json::json!({
+            "userid": account_id,
+            "email": "shared@example.test"
+        }));
+    }
+
+    #[tokio::test]
+    async fn pcloud_identity_uses_userid_and_resume_falls_back_to_email() {
+        let mut provider = test_provider();
+        assert!(provider.sync_namespace_identity().is_none());
+
+        connect_account_for_test(&mut provider, 101);
+        let stable = serde_json::json!(["pcloud", "101"]).to_string();
+        assert_eq!(
+            provider.sync_namespace_identity().as_deref(),
+            Some(stable.as_str())
+        );
+        assert_eq!(provider.resume_account().as_deref(), Some(stable.as_str()));
+        assert!(!stable.contains("shared@example.test"));
+
+        connect_account_for_test(&mut provider, 101);
+        assert_eq!(
+            provider.sync_namespace_identity().as_deref(),
+            Some(stable.as_str())
+        );
+        provider.account_email = Some("renamed@example.test".to_string());
+        assert_eq!(provider.resume_account().as_deref(), Some(stable.as_str()));
+
+        connect_account_for_test(&mut provider, 202);
+        assert_ne!(
+            provider.sync_namespace_identity().as_deref(),
+            Some(stable.as_str())
+        );
+
+        provider.apply_user_response(&serde_json::json!({
+            "email": "fallback@example.test"
+        }));
+        assert!(provider.sync_namespace_identity().is_none());
+        assert_eq!(
+            provider.resume_account().as_deref(),
+            Some("fallback@example.test")
+        );
+
+        provider.disconnect().await.unwrap();
+        assert!(provider.account_id.is_none());
+        assert!(provider.account_email.is_none());
+        assert!(provider.sync_namespace_identity().is_none());
     }
 
     fn api_response(result: u32, error: Option<&str>) -> PCloudResponse {

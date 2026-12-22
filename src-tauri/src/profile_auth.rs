@@ -947,14 +947,15 @@ async fn provider_at(
         if client.0.is_empty() || client.1.is_empty() {
             return Err("4shared client configuration missing; use profile-auth configure".into());
         }
-        return Ok(Some(Box::new(FourSharedProvider::new(
-            types::FourSharedConfig {
+        return Ok(Some(Box::new(
+            FourSharedProvider::new(types::FourSharedConfig {
                 consumer_key: client.0,
                 consumer_secret: secrecy::SecretString::from(client.1),
                 access_token: secrecy::SecretString::from(token.to_owned()),
                 access_token_secret: secrecy::SecretString::from(secret.to_owned()),
-            },
-        ))));
+            })
+            .with_profile_id(id),
+        )));
     }
     Ok(None)
 }

@@ -12817,7 +12817,7 @@ pub async fn fourshared_connect(
         access_token_secret: access_token_secret.into(),
     };
 
-    let mut provider = FourSharedProvider::new(config);
+    let mut provider = FourSharedProvider::new(config).with_profile_id(&params.profile_id);
     // #360: cancellable connect (Esc / "still connecting" Cancel).
     // Registered through the install, so a cancel while it waits for the slot
     // is still seen there.
