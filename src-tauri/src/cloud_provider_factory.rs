@@ -1838,6 +1838,15 @@ fn opened_oauth(provider: Box<dyn StorageProvider>, app: &OAuthApp) -> OpenedClo
     }
 }
 
+fn warn_google_drive_without_cleanup_identity(provider: &GoogleDriveProvider) {
+    if provider.durable_account_identity().is_some() || provider.account_email().is_none() {
+        return;
+    }
+    let message = "AeroCloud: Google Drive returned no usable permissionId; transfers can proceed, but One-way Update cleanup receipts are disabled for this connection. Review remote orphans manually.".to_string();
+    tracing::warn!("{message}");
+    crate::providers::report_warning(message);
+}
+
 async fn create_google_drive(
     config: &CloudConfig,
     account: Option<i64>,
@@ -1851,6 +1860,7 @@ async fn create_google_drive(
         .await
         .map_err(|e| format!("Google Drive: {}", e))?;
     enter_profile_root(&mut p, app.root.as_deref()).await?;
+    warn_google_drive_without_cleanup_identity(&p);
     info!("AeroCloud: connected to Google Drive");
     Ok(opened_oauth(Box::new(p), &app))
 }
@@ -3484,6 +3494,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn google_drive_without_permission_id_warns_that_cleanup_receipts_are_disabled() {
+        let warnings = crate::providers::CallWarnings::default();
+        let mut provider = GoogleDriveProvider::new(GoogleDriveConfig::new("cid", "csec"));
+        provider.set_connected_account_for_test(None);
+        warnings
+            .scope(async {
+                warn_google_drive_without_cleanup_identity(&provider);
+                provider.set_connected_account_for_test(Some("permission-one"));
+                warn_google_drive_without_cleanup_identity(&provider);
+            })
+            .await;
+        let messages = warnings.take();
+        assert_eq!(messages.len(), 1, "{messages:?}");
+        assert!(messages[0].contains("permissionId"));
+        assert!(messages[0].contains("cleanup receipts are disabled"));
+    }
+
+    #[tokio::test]
     async fn opened_yandex_and_oauth_use_authenticated_identity_and_preserve_unknown_as_none() {
         use std::sync::{Arc, Mutex};
         let user = Arc::new(Mutex::new(
@@ -3655,16 +3683,8 @@ mod tests {
 
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            let script = temporary.path().join("proton-drive");
-            std::fs::write(
-                &script,
-                "#!/bin/sh\nprintf '%s\\n' '{\"ownedBy\":{\"email\":\"actual@example.test\"}}'\n",
-            )
-            .unwrap();
-            let mut permissions = std::fs::metadata(&script).unwrap().permissions();
-            permissions.set_mode(0o755);
-            std::fs::set_permissions(&script, permissions).unwrap();
+            let script = crate::providers::proton::link_reconnect_shim(temporary.path());
+            std::fs::write(temporary.path().join("constant-email"), b"").unwrap();
             std::env::set_var("AEROFTP_PROTON_CLI", &script);
             let proton_config = CloudConfig {
                 protocol_type: "proton".into(),

@@ -2571,6 +2571,18 @@ impl StorageProvider for ProtonCliProvider {
     }
 }
 
+#[cfg(all(test, unix))]
+pub(crate) fn link_reconnect_shim(dir: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let target =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/proton_drive_reconnect_shim.sh");
+    let mode = std::fs::metadata(&target).unwrap().permissions().mode();
+    assert_ne!(mode & 0o111, 0, "reconnect shim is not executable");
+    let shim = dir.join("proton-drive");
+    std::os::unix::fs::symlink(target, &shim).unwrap();
+    shim
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2615,38 +2627,8 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn proton_cli_reconnect_never_keeps_the_previous_email() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
-        let script = dir.path().join("proton-drive");
-        std::fs::write(
-            &script,
-            r#"#!/usr/bin/env python3
-import json, pathlib, sys
-counter = pathlib.Path(__file__).with_name('count')
-n = int(counter.read_text()) + 1 if counter.exists() else 1
-counter.write_text(str(n))
-args = sys.argv[1:]
-if 'info' in args:
-    if n == 1:
-        print(json.dumps({'ownedBy': {'email': 'a@example.test'}}))
-    elif n == 2:
-        print('{}')
-    elif n < 5:
-        print('fatal', file=sys.stderr)
-        sys.exit(1)
-    else:
-        print(json.dumps({'ownedBy': {'email': 'b@example.test'}}))
-elif 'list' in args:
-    if n == 4:
-        print('fatal', file=sys.stderr)
-        sys.exit(1)
-    print('[]')
-"#,
-        )
-        .unwrap();
-        let mut permissions = std::fs::metadata(&script).unwrap().permissions();
-        permissions.set_mode(0o755);
-        std::fs::set_permissions(&script, permissions).unwrap();
+        let script = link_reconnect_shim(dir.path());
         let mut provider = ProtonCliProvider::new(ProtonConfig {
             display_name: "t".into(),
             binary_path: Some(script.to_string_lossy().into_owned()),

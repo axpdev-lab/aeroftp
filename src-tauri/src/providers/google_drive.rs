@@ -2288,6 +2288,13 @@ async fn drive_made_head(response: reqwest::Response) -> Option<String> {
 }
 
 impl GoogleDriveProvider {
+    #[cfg(test)]
+    pub(crate) fn set_connected_account_for_test(&mut self, permission_id: Option<&str>) {
+        self.connected = true;
+        self.account_email = Some("shared@example.test".into());
+        self.account_id = permission_id.map(str::to_string);
+    }
+
     fn apply_account_response(&mut self, body: &serde_json::Value) {
         if let Some(email) = body["user"]["emailAddress"].as_str() {
             self.account_email = Some(email.to_string());
