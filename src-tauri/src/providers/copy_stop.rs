@@ -356,4 +356,42 @@ mod tests {
             "{outcome:?}"
         );
     }
+
+    /// An upload built again for every attempt is not sent again after a
+    /// Stop either: neither one refused with 429, nor one whose connection
+    /// was refused.
+    #[tokio::test]
+    async fn a_stop_ends_the_wait_of_a_rebuilt_upload() {
+        use crate::providers::http_retry::{refusal, send_rebuilt_on_connect_failure};
+        let (base, seen) = serve(|_, _| reply(429, "")).await;
+        let closed = refusal::BoundRefusal::bind();
+        for url in [base, format!("http://{}", closed.addr())] {
+            seen.stop_on(None);
+            let client = reqwest::Client::builder().no_proxy().build().unwrap();
+            let config = HttpRetryConfig::default();
+            let mut attempts = 0;
+            let upload = send_rebuilt_on_connect_failure(
+                || {
+                    attempts += 1;
+                    seen.press_stop();
+                    Ok(client.post(&url).body("contents"))
+                },
+                &config,
+                |error| ProviderError::NetworkError(error.to_string()),
+            );
+            // The answer goes back to the provider, which makes an error of it.
+            let upload = async {
+                match upload.await?.status().as_u16() {
+                    200 => Ok(()),
+                    status => Err(ProviderError::ServerError(status.to_string())),
+                }
+            };
+            let outcome = stoppable(seen.as_ref(), upload).await;
+            assert!(
+                matches!(outcome, Err(ProviderError::Cancelled)),
+                "{url}: {outcome:?}"
+            );
+            assert_eq!(attempts, 1, "{url}");
+        }
+    }
 }

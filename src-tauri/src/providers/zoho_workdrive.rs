@@ -12573,4 +12573,37 @@ mod tests {
         assert!(started.elapsed() < std::time::Duration::from_secs(20));
         assert_eq!(seen.count("GET"), 1);
     }
+
+    /// A Stop ends the wait for a folder's turn to be listed.
+    #[tokio::test]
+    async fn a_stop_ends_the_wait_for_a_listing_turn() {
+        use crate::providers::copy_stop::{fixture, stoppable};
+        let (base, seen) = fixture::serve(|_, _| fixture::reply(200, r#"{"data":[]}"#)).await;
+        let mut provider = ZohoWorkdriveProvider::new(config("com"));
+        provider.endpoint_override = Some(base);
+        provider.test_access_token = Some("test-token".into());
+        provider.connected = true;
+        provider.privatespace_id = Some("ROOT".into());
+        provider
+            .folder_cache
+            .insert("/".to_string(), "ROOT".to_string());
+        provider.current_folder_id = "ROOT".to_string();
+        let pace = ZohoPace {
+            calls: super::super::tpslimit::TpsLimiter::new(100.0, 1.0),
+            listings: FolderListings::new(1, std::time::Duration::from_secs(30)),
+        };
+        let taken = pace.listings.reserve("ROOT", tokio::time::Instant::now());
+        assert!(taken.is_none());
+        provider.pace = std::sync::Arc::new(pace);
+        seen.press_stop();
+        let started = std::time::Instant::now();
+        let copy = provider.server_side_copy("/a.txt", "/b.txt");
+        let outcome = stoppable(seen.as_ref(), copy).await;
+        assert!(
+            matches!(outcome, Err(ProviderError::Cancelled)),
+            "{outcome:?}"
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(20));
+        assert_eq!(seen.count("GET"), 0);
+    }
 }

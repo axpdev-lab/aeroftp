@@ -4459,4 +4459,66 @@ mod tests {
             assert_eq!(seen.count("multipart-manifest=put"), 2);
         }
     }
+
+    /// The same when the object is refused after a renewed login: the walk
+    /// ends as stopped, although an object was already copied.
+    #[tokio::test]
+    async fn a_stop_during_an_object_refused_after_a_new_login_is_a_stop() {
+        use crate::providers::copy_stop::{fixture, stoppable};
+        use std::sync::{Arc, OnceLock};
+        let shared = Arc::new(OnceLock::<(String, Arc<fixture::Seen>)>::new());
+        let server = Arc::clone(&shared);
+        let (origin, seen) = fixture::serve(move |request, nth| {
+            let (origin, seen) = server.get().unwrap();
+            if request.contains("/auth/v1.0") {
+                let mut answer = fixture::reply(200, "");
+                let headers = answer.headers_mut();
+                headers.insert(
+                    "x-storage-url",
+                    format!("{origin}/v1/AUTH_a").parse().unwrap(),
+                );
+                headers.insert("x-auth-token", "new".parse().unwrap());
+                return answer;
+            }
+            if request.starts_with("PUT /v1/AUTH_a/c/e/b.txt") {
+                if nth == 1 {
+                    return fixture::reply(401, "");
+                }
+                seen.press_stop();
+                return fixture::reply(429, "");
+            }
+            if request.starts_with("PUT") {
+                return fixture::reply(201, "");
+            }
+            if request.starts_with("HEAD") {
+                return fixture::reply(404, "");
+            }
+            let source = request.contains("prefix=d") && !request.contains("marker=");
+            fixture::reply(
+                200,
+                if source {
+                    r#"[{"name":"d/a.txt","bytes":1},{"name":"d/b.txt","bytes":1}]"#
+                } else {
+                    "[]"
+                },
+            )
+        })
+        .await;
+        assert!(shared.set((origin.clone(), Arc::clone(&seen))).is_ok());
+        let mut provider = cleartext_opted_in_provider();
+        provider.config.auth_url = origin.clone();
+        provider.auth = Some(SwiftAuth {
+            token: SecretString::from("old".to_string()),
+            storage_url: format!("{origin}/v1/AUTH_a"),
+            obtained_at: Instant::now(),
+        });
+        provider.container = "c".to_string();
+        let copy = provider.server_side_copy_observed("/d", "/e", seen.as_ref());
+        let outcome = stoppable(seen.as_ref(), copy).await;
+        assert!(
+            matches!(outcome, Err(ProviderError::Cancelled)),
+            "{outcome:?}"
+        );
+        assert_eq!(seen.count("PUT /v1/AUTH_a/c/e/b.txt"), 2);
+    }
 }

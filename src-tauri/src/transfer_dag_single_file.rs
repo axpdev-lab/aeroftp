@@ -6653,7 +6653,11 @@ mod tests {
     /// waits (a refused request, a new login) see the Stop.
     #[tokio::test]
     async fn every_step_of_a_copy_sees_the_stop() {
-        for (native, folder) in [(true, false), (false, false), (false, true)] {
+        // A connection that may be gone, and one a caller holds for sure.
+        let cases = [(true, false), (false, false), (false, true)]
+            .into_iter()
+            .flat_map(|(native, folder)| [(native, folder, false), (native, folder, true)]);
+        for (native, folder, required) in cases {
             let (provider, state) = DagCopyMockProvider::new(native, None, 13);
             state.copies_as_job.store(true, Ordering::SeqCst);
             let (from, to) = if folder {
@@ -6664,8 +6668,13 @@ mod tests {
             if folder {
                 state.dirs.lock().unwrap().insert("/src".to_string());
             }
+            let handle = if required {
+                CopyProviderHandle::required(Arc::new(Mutex::new(Box::new(provider))))
+            } else {
+                copy_handle(provider)
+            };
             execute_copy_dag(
-                copy_handle(provider),
+                handle,
                 from.to_string(),
                 to.to_string(),
                 Arc::new(CollectingDagObserver::default()) as Arc<dyn DagObserver>,

@@ -5005,4 +5005,53 @@ mod tests {
         assert!(error.to_string().contains("over quota"), "{error:?}");
         assert_eq!(seen.count("/deletefolderrecursive?folderid=3"), 2);
     }
+
+    /// A Stop while a refused copy waits to be sent again removes the staging
+    /// folder, also when the removal is refused at first, and says so when
+    /// the folder may remain.
+    #[tokio::test]
+    async fn a_stop_during_a_refused_copy_removes_the_staging_folder_or_says_it_remains() {
+        use crate::providers::copy_stop::{fixture, stoppable};
+        for removable in [true, false] {
+            let (base, seen) = fixture::serve(move |request, nth| {
+                let folder = |id: u32| {
+                    format!(
+                        r#"{{"result":0,"metadata":{{"name":"x","isfolder":true,"folderid":{id}}}}}"#
+                    )
+                };
+                let request = urlencoding::decode(request).unwrap().to_string();
+                if request.contains("/listfolder?") && !request.contains("/dest/src") {
+                    return fixture::reply(200, folder(1));
+                }
+                if request.contains("/createfolder?") {
+                    return fixture::reply(200, folder(3));
+                }
+                if request.contains("/copyfolder?") {
+                    return fixture::reply(429, "");
+                }
+                if request.contains("/deletefolderrecursive?") && removable {
+                    return fixture::reply(if nth == 1 { 429 } else { 200 }, r#"{"result":0}"#);
+                }
+                fixture::reply(
+                    200,
+                    r#"{"result":2055,"error":"File or folder not found."}"#,
+                )
+            })
+            .await;
+            let mut provider = fixture_connected();
+            provider.api_base_override = Some(base);
+            seen.stop_on(Some("/copyfolder?"));
+            let copy = provider.server_side_copy("/src", "/dest/src");
+            let error = stoppable(seen.as_ref(), copy).await.unwrap_err();
+            let as_expected = match &error {
+                ProviderError::Cancelled => removable,
+                ProviderError::PartialCopy(message) => !removable && message.contains("may remain"),
+                _ => false,
+            };
+            assert!(as_expected, "removable {removable}: {error:?}");
+            assert_eq!(seen.count("/copyfolder?"), 1);
+            let removals = seen.count("/deletefolderrecursive?folderid=3");
+            assert_eq!(removals, if removable { 2 } else { 1 });
+        }
+    }
 }

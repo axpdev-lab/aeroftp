@@ -5111,7 +5111,9 @@ impl S3Provider {
             match fastly_timeout_delay(status, retry_after, attempt, &retry) {
                 Some(delay) => {
                     remaining = remaining.saturating_sub(1);
-                    tokio::time::sleep(delay).await;
+                    if super::copy_stop::stopped_during(delay).await {
+                        return Err(ProviderError::Cancelled);
+                    }
                 }
                 None => return Ok(response),
             }
@@ -7860,7 +7862,9 @@ impl StorageProvider for S3Provider {
                 });
             if let Some(delay) = delay {
                 remaining_retries -= 1;
-                tokio::time::sleep(delay).await;
+                if super::copy_stop::stopped_during(delay).await {
+                    return Err(ProviderError::Cancelled);
+                }
                 continue;
             }
             return Err(ProviderError::TransferFailed(format_s3_error(
@@ -15158,6 +15162,80 @@ mod tests {
         assert_eq!(seen.count("partNumber=1&"), 1);
         assert!(seen.count("PUT") <= group);
         assert_eq!(seen.count("DELETE"), 2);
+    }
+
+    /// A Stop while the refused look at an object of a folder waits to be sent
+    /// again ends the walk as stopped, not as a partial copy, and that object
+    /// is not copied.
+    #[tokio::test]
+    async fn a_stop_during_a_refused_look_at_an_object_of_a_folder_is_a_stop() {
+        use crate::providers::copy_stop::{fixture, stoppable};
+        let (base, seen) = fixture::serve(|request, _| {
+            if request.starts_with("HEAD /test-bucket/src/b.txt") {
+                return fixture::reply(429, "");
+            }
+            if request.starts_with("HEAD") {
+                let source = request.contains("/src/");
+                return fixture::reply(if source { 200 } else { 404 }, "");
+            }
+            if request.starts_with("PUT") {
+                return fixture::reply(
+                    200,
+                    r#"<CopyObjectResult><ETag>"e"</ETag></CopyObjectResult>"#,
+                );
+            }
+            let keys = if request.contains("prefix=src") {
+                "<Contents><Key>src/a.txt</Key><Size>1</Size></Contents>\
+                 <Contents><Key>src/b.txt</Key><Size>1</Size></Contents>"
+            } else {
+                ""
+            };
+            fixture::reply(
+                200,
+                format!(
+                    "<ListBucketResult><IsTruncated>false</IsTruncated>{keys}</ListBucketResult>"
+                ),
+            )
+        })
+        .await;
+        let mut provider = make_provider(Some(&base));
+        provider.connected = true;
+        seen.stop_on(Some("HEAD /test-bucket/src/b.txt"));
+        let copy = provider.server_side_copy_observed("/src/", "/dst/", seen.as_ref());
+        let outcome = stoppable(seen.as_ref(), copy).await;
+        assert!(
+            matches!(outcome, Err(ProviderError::Cancelled)),
+            "{outcome:?}"
+        );
+        assert_eq!(seen.count("PUT /test-bucket/dst/a.txt"), 1);
+        assert_eq!(seen.count("HEAD /test-bucket/src/b.txt"), 1);
+        assert_eq!(seen.count("PUT /test-bucket/dst/b.txt"), 0);
+    }
+
+    /// A file copied by download and upload is not sent again after a Stop
+    /// either, when S3 asked to slow down.
+    #[tokio::test]
+    async fn a_stop_ends_the_wait_after_a_slowdown() {
+        use crate::providers::copy_stop::{fixture, stoppable};
+        let (base, seen) = fixture::serve(|request, _| {
+            if request.starts_with("PUT") {
+                return fixture::reply(503, "<Error><Code>SlowDown</Code></Error>");
+            }
+            fixture::reply(404, "")
+        })
+        .await;
+        let mut provider = make_provider(Some(&base));
+        provider.connected = true;
+        let local = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(local.path(), b"contents").unwrap();
+        seen.stop_on(Some("PUT"));
+        let upload = provider.upload(local.path().to_str().unwrap(), "/a.txt", None);
+        let outcome = stoppable(seen.as_ref(), upload).await;
+        assert!(
+            matches!(outcome, Err(ProviderError::Cancelled)),
+            "{outcome:?}"
+        );
+        assert_eq!(seen.count("PUT"), 1);
     }
 
     /// Coritan answers 404 NoSuchKey to a CopyObject from a folder marker,
