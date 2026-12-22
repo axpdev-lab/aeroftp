@@ -13,10 +13,19 @@ import { withoutComments } from '../utils/jsxTag';
 // provider's own connection form and nowhere else.
 
 describe('a provider that sponsors AeroFTP', () => {
-    it('Neon names its program and keeps the direct-contact line', () => {
-        const neon = getProviderById('neon-s3');
-        expect(neon?.sponsorProgram).toBe('Neon Open Source Program');
-        expect(neon?.contactVerified).toBe(true);
+    it('Neon names its program', () => {
+        expect(getProviderById('neon-s3')?.sponsorProgram).toBe('Neon Open Source Program');
+    });
+
+    it('is disclosed whether or not the direct-contact line is shown', () => {
+        // contactVerified comes and goes on its own (see neon-s3 in the
+        // registry), so neither line may be gated on the other.
+        const code = withoutComments(screenSource).replace(/\s+/g, ' ');
+        expect(code).toContain('{disclaimerProvider?.sponsorProgram && ( <p');
+        expect(code).toContain('{isContact && ( <p');
+        const isContact = code.match(/const isContact = ([^;]+);/)?.[1];
+        expect(isContact).toContain('contactVerified');
+        expect(isContact).not.toContain('sponsorProgram');
     });
 
     it('is shown under the form, between the independence and contact lines', () => {
@@ -41,10 +50,11 @@ describe('a provider that sponsors AeroFTP', () => {
             }
         };
         walk('src');
+        // Native separators on both sides, so the list also matches on Windows.
         expect(readers.sort()).toEqual([
-            'src/components/ConnectionScreen.tsx',
-            'src/providers/registry.ts',
-            'src/providers/types.ts',
+            join('src', 'components', 'ConnectionScreen.tsx'),
+            join('src', 'providers', 'registry.ts'),
+            join('src', 'providers', 'types.ts'),
         ]);
         expect(PROVIDERS.filter((p) => p.sponsorProgram).map((p) => p.id)).toEqual(['neon-s3']);
     });
