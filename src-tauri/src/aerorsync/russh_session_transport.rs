@@ -116,7 +116,9 @@ impl HandleSlot {
     ) -> AerorsyncError {
         let _ = channel.close().await;
         let mut silence = self.silence();
-        let earlier = silence.last.replace(connection);
+        let earlier = silence.last;
+        // The latest one: a request of an older connection may end last.
+        silence.last = earlier.max(Some(connection));
         if earlier.is_some_and(|earlier| earlier < connection) {
             let error = commands_unanswered(limit);
             silence.given_up = Some((connection, error.clone()));
@@ -674,6 +676,8 @@ impl RusshSessionTransport {
         }
         self.handle.check_commands()?;
         let mut guard = self.handle.inner.lock().await;
+        // Again: the lock may have been held by a request the server refused.
+        self.handle.check_commands()?;
         let handle = guard.as_mut().ok_or_else(|| {
             AerorsyncError::transport(
                 "RusshSessionTransport handle is closed; call connect() first",
@@ -1079,6 +1083,8 @@ impl RemoteShellTransport for RusshSessionTransport {
         }
         self.handle.check_commands()?;
         let mut guard = self.handle.inner.lock().await;
+        // Again: the lock may have been held by a request the server refused.
+        self.handle.check_commands()?;
         let handle = guard.as_mut().ok_or_else(|| {
             AerorsyncError::transport(
                 "RusshSessionTransport handle is closed; call connect() first",
@@ -2518,6 +2524,51 @@ mod tests {
             assert_eq!(second.expect("the server has recovered"), b"ok");
             assert_eq!(transport.handshake_count(), 1);
         }
+    }
+
+    /// A request of an older connection that ends last does not count as a new
+    /// silence, nor hide the one seen since.
+    #[tokio::test]
+    async fn a_late_timeout_of_an_older_connection_changes_nothing() {
+        let server = RunsNoCommand {
+            mute: u32::MAX,
+            ..Default::default()
+        };
+        let transport = server.connect().await;
+        let guard = transport.handle.inner.lock().await;
+        let channel = guard
+            .as_ref()
+            .unwrap()
+            .channel_open_session()
+            .await
+            .unwrap();
+        let limit = Duration::from_millis(300);
+        for (connection, gives_up) in [(1, false), (0, false), (1, false), (2, true)] {
+            let err = transport
+                .handle
+                .unanswered(&channel, connection, limit)
+                .await;
+            assert_eq!(
+                err.detail.starts_with(COMMANDS_UNAVAILABLE),
+                gives_up,
+                "{err}"
+            );
+        }
+    }
+
+    /// Requests queued behind one the server refuses are not sent.
+    #[tokio::test]
+    async fn a_queued_exec_is_not_sent_after_a_refusal() {
+        let server = RunsNoCommand::default();
+        let transport = server.connect().await;
+        let request = || transport.exec(dummy_config().probe_request);
+        let results = tokio::time::timeout(REFUSAL_LIMIT, async {
+            tokio::join!(request(), request(), request())
+        })
+        .await
+        .expect("none may hang");
+        assert!(results.0.is_err() && results.1.is_err() && results.2.is_err());
+        assert_eq!(server.execs.load(Ordering::SeqCst), 1);
     }
 
     /// A batch asks a silent server again on a new connection, and gives that
