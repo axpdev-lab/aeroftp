@@ -57,6 +57,55 @@ fn shown_path(path: &str, sent: &SentSecrets) -> String {
 /// `text` with this session's sent values removed, or `what` withheld when
 /// a value cannot be cut out (too short to redact, or a retired token that
 /// is no longer known).
+/// [`single_strong_etag`], with the quotes a server left out put back. `stat`
+/// strips them, so a source copied by CopyObject is recorded with quotes
+/// either way: read verbatim, its check before the delete would find no tag
+/// on such a server and keep the source of every rename.
+fn single_etag_quoted(headers: &reqwest::header::HeaderMap) -> Option<String> {
+    single_strong_etag(headers).or_else(|| {
+        let mut fields = headers.get_all(reqwest::header::ETAG).iter();
+        let (first, None) = (fields.next()?, fields.next()) else {
+            return None;
+        };
+        let quoted = format!("\"{}\"", first.to_str().ok()?.trim());
+        is_single_strong_etag(&quoted).then_some(quoted)
+    })
+}
+
+/// The headers of a source object that its copy by download and upload must
+/// carry: CopyObject keeps them (`x-amz-metadata-directive: COPY`), and an
+/// upload would replace them with those of the temporary file. The source is
+/// deleted afterwards, so a value that cannot be sent again is an error.
+fn carried_object_headers(
+    headers: &reqwest::header::HeaderMap,
+) -> Result<HashMap<String, String>, ProviderError> {
+    const STANDARD: [&str; 6] = [
+        "content-type",
+        "cache-control",
+        "content-disposition",
+        "content-encoding",
+        "content-language",
+        "expires",
+    ];
+    let mut carried = HashMap::new();
+    for name in headers.keys() {
+        let name = name.as_str();
+        if !STANDARD.contains(&name) && !name.starts_with("x-amz-meta-") {
+            continue;
+        }
+        let values: Result<Vec<&str>, _> =
+            headers.get_all(name).iter().map(|v| v.to_str()).collect();
+        let values = values.map_err(|_| {
+            ProviderError::NotSupported(format!(
+                "the {name} header of the source cannot be written again, and this server has \
+                 no server-side copy that would keep it: nothing was copied"
+            ))
+        })?;
+        carried.insert(name.to_string(), values.join(", "));
+    }
+    Ok(carried)
+}
+
 /// What the answer to the DELETE of a rename source says. Only a 412
 /// confirms the source was kept. A 5xx, a 408 or a 429 that outlived the
 /// retries may come after a gateway passed the DELETE on, so like an
@@ -74,7 +123,7 @@ fn rename_source_delete_outcome(
         ))),
         StatusCode::NOT_FOUND => Err(ProviderError::NotFound(shown)),
         status
-            if status.is_server_error()
+            if (status.is_server_error() && status != StatusCode::NOT_IMPLEMENTED)
                 || status == StatusCode::REQUEST_TIMEOUT
                 || status == StatusCode::TOO_MANY_REQUESTS =>
         {
@@ -1369,11 +1418,6 @@ fn is_single_strong_etag(value: &str) -> bool {
     !inner.is_empty() && !inner.contains('"') && !inner.chars().any(|c| c.is_control())
 }
 
-/// The one strong ETag the headers name, verbatim (quotes included), or
-/// `None` when there is none or more than one `ETag` field. `HeaderMap::get`
-/// reads only the first field and ignores a repeated one; a repeated field
-/// does not name a single revision, so no marker PUT and no conditional
-/// delete may be bound to it.
 /// How a rename source was copied, and the ETag its validating HEAD named:
 /// what its delete must still find there.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1420,6 +1464,11 @@ impl SourceValidation {
     }
 }
 
+/// The one strong ETag the headers name, verbatim (quotes included), or
+/// `None` when there is none or more than one `ETag` field. `HeaderMap::get`
+/// reads only the first field and ignores a repeated one; a repeated field
+/// does not name a single revision, so no marker PUT and no conditional
+/// delete may be bound to it.
 fn single_strong_etag(headers: &reqwest::header::HeaderMap) -> Option<String> {
     let mut fields = headers.get_all(reqwest::header::ETAG).iter();
     let first = fields.next()?;
@@ -2870,7 +2919,17 @@ impl S3Provider {
             return Ok(false);
         }
         let response = self.s3_request(Method::HEAD, prefix, None, None).await?;
-        Ok(response.status() == StatusCode::OK)
+        match response.status() {
+            StatusCode::OK => Ok(true),
+            StatusCode::NOT_FOUND => Ok(false),
+            // Read as "no folder", a refused or failed check would let a
+            // move or a delete go on and report the folder as gone.
+            status => Err(ProviderError::ServerError(format!(
+                "checking whether {} is a Dosya folder failed (HTTP {status}): nothing more was \
+                 changed",
+                shown_path(prefix, &self.sent_secrets())
+            ))),
+        }
     }
 
     /// The Fastly region label of the endpoint when it differs from the
@@ -3076,23 +3135,20 @@ impl S3Provider {
     /// and the object is preserved with an incomplete-rename error instead
     /// of being deleted uncopied. Only the 412 confirms preservation: an
     /// unanswered DELETE may still have deleted server-side, so a transport
-    /// failure is reported as unconfirmed, never as "kept".
+    /// failure is reported as unconfirmed, never as "kept". Without
+    /// `conditional` the DELETE is plain: the caller has just read the key.
     async fn delete_if_match(
         &mut self,
         key: &str,
         validation: &SourceValidation,
-    ) -> Result<(), ProviderError> {
+        conditional: bool,
+    ) -> Result<StatusCode, ProviderError> {
         // A rename deletes listed keys, whose names can repeat this
         // session's token: the errors name the key without it.
         let sent = self.sent_secrets();
         let shown = listed_key_text(key, &sent);
-        // A copy by CopyObject was checked by a fresh read just before, and
-        // its DELETE goes without `If-Match`, which some servers refuse.
         let condition = [("if-match", validation.etag())];
-        let headers: &[(&str, &str)] = match validation {
-            SourceValidation::Copied(_) => &[],
-            _ => &condition,
-        };
+        let headers: &[(&str, &str)] = if conditional { &condition } else { &[] };
         let response = self
             .s3_request_ext(Method::DELETE, key, None, None, headers)
             .await
@@ -3105,7 +3161,7 @@ impl S3Provider {
                 ))
             })?;
 
-        rename_source_delete_outcome(response.status(), shown, validation)
+        Ok(response.status())
     }
 
     /// The delete a rename runs on its source: bound to the validated ETag
@@ -3118,58 +3174,86 @@ impl S3Provider {
         }
     }
 
-    /// Delete a rename source copied without CopyObject, only while it is
-    /// still the object its validating HEAD named. A transferred source is
-    /// read again first, so a server that ignores `If-Match` still keeps a
-    /// version written during the copy; the DELETE then carries the ETag, so
-    /// one that honors it refuses a write landing after that read too.
+    /// Delete a rename source, only while it is still the object its
+    /// validating HEAD named. It is read again first, so a server that
+    /// ignores `If-Match` still keeps a version written during the copy; the
+    /// DELETE then carries the ETag, so one that honors it refuses a write
+    /// landing after that read too. A copy by CopyObject goes without
+    /// `If-Match`, which some servers refuse, and so does the second DELETE
+    /// after a 501, which says the condition is not implemented: the key is
+    /// read once more right before it.
     async fn delete_validated_source(
         &mut self,
         key: &str,
         validation: &SourceValidation,
     ) -> Result<(), ProviderError> {
-        if validation.is_copy() {
-            let etag = validation.etag();
-            let sent = self.sent_secrets();
-            let shown = listed_key_text(key, &sent);
-            // Only an answer that names another object proves a change. One
-            // that cannot be read proves nothing either way: the source is
-            // kept, and the message says the state is unknown.
-            let unverified = |cause: String| {
-                ProviderError::Other(format!(
-                    "rename source {shown} could not be checked again before its delete \
-                     ({cause}), so it was not deleted: the destination holds a copy of it, but \
-                     whether the source changed since is unknown; compare the two before \
-                     deleting either"
-                ))
-            };
-            match self.s3_request(Method::HEAD, key, None, None).await {
-                Ok(response) if response.status() == StatusCode::OK => {
-                    match single_strong_etag(response.headers()) {
-                        Some(now) if now == etag => {}
-                        Some(_) => {
-                            return Err(ProviderError::Other(format!(
-                                "rename source {shown} changed {}",
-                                validation.changed_after()
-                            )))
-                        }
-                        None => {
-                            return Err(unverified("the answer has no single strong ETag".into()))
-                        }
-                    }
-                }
-                // Another client removed it after the copy: the destination
-                // holds the copy and the source is gone, which is the rename
-                // done. A folder rename goes on with the other keys.
-                Ok(response) if response.status() == StatusCode::NOT_FOUND => return Ok(()),
-                Ok(response) => return Err(unverified(format!("HTTP {}", response.status()))),
-                Err(e) => return Err(unverified(listed_key_cause_text(&e, &sent))),
-            }
+        if !self.rename_source_is_unchanged(key, validation).await? {
+            return Ok(());
         }
-        match self.delete_if_match(key, validation).await {
-            // Removed between that HEAD and the DELETE: the same as above.
+        let conditional = !matches!(validation, SourceValidation::Copied(_));
+        let mut status = self.delete_if_match(key, validation, conditional).await?;
+        if conditional && status == StatusCode::NOT_IMPLEMENTED {
+            if !self.rename_source_is_unchanged(key, validation).await? {
+                return Ok(());
+            }
+            status = self.delete_if_match(key, validation, false).await?;
+        }
+        let shown = listed_key_text(key, &self.sent_secrets());
+        match rename_source_delete_outcome(status, shown, validation) {
+            // Removed between that HEAD and the DELETE: the destination holds
+            // the copy and the source is gone, which is the rename done.
             Err(ProviderError::NotFound(_)) if validation.is_copy() => Ok(()),
             other => other,
+        }
+    }
+
+    /// Read a rename source right before its delete: `true` while it is the
+    /// object that was copied, `false` when it is gone, an error when it
+    /// changed or cannot be read.
+    async fn rename_source_is_unchanged(
+        &mut self,
+        key: &str,
+        validation: &SourceValidation,
+    ) -> Result<bool, ProviderError> {
+        let sent = self.sent_secrets();
+        let shown = listed_key_text(key, &sent);
+        // Only an answer that names another object proves a change. One
+        // that cannot be read proves nothing either way: the source is
+        // kept, and the message says the state is unknown.
+        let unverified = |cause: String| {
+            ProviderError::Other(format!(
+                "rename source {shown} could not be checked again before its delete \
+                 ({cause}), so it was not deleted: the destination holds a copy of it, but \
+                 whether the source changed since is unknown; compare the two before \
+                 deleting either"
+            ))
+        };
+        match self.s3_request(Method::HEAD, key, None, None).await {
+            Ok(response) if response.status() == StatusCode::OK => {
+                let now = match validation {
+                    SourceValidation::Copied(_) => single_etag_quoted(response.headers()),
+                    _ => single_strong_etag(response.headers()),
+                };
+                match now {
+                    Some(now) if now == validation.etag() => Ok(true),
+                    Some(_) => Err(ProviderError::Other(format!(
+                        "rename source {shown} changed {}",
+                        match validation {
+                            SourceValidation::EmptyMarker(_) =>
+                                "after it was validated as an empty marker, so it was not deleted \
+                                 and the destination holds only the marker copy",
+                            copied => copied.changed_after(),
+                        }
+                    ))),
+                    None => Err(unverified("the answer has no single strong ETag".into())),
+                }
+            }
+            // Another client removed it after the copy: the destination
+            // holds the copy and the source is gone, which is the rename
+            // done. A folder rename goes on with the other keys.
+            Ok(response) if response.status() == StatusCode::NOT_FOUND => Ok(false),
+            Ok(response) => Err(unverified(format!("HTTP {}", response.status()))),
+            Err(e) => Err(unverified(listed_key_cause_text(&e, &sent))),
         }
     }
 
@@ -3494,8 +3578,9 @@ impl S3Provider {
     /// one that answered the copy request with 501: the object comes down to
     /// a temporary file, by one GET bound to the source ETag and checked
     /// against it when that ETag is the content MD5 (so a corrupt read fails
-    /// here), and goes up again under the new key, its modification time
-    /// carried by the file. The size is read back before the caller hears the copy
+    /// here), and goes up again under the new key with the content type, the
+    /// metadata (the modification time is part of it) and the tags of the
+    /// source. The size is read back before the caller hears the copy
     /// exists, because a rename deletes its source right after.
     ///
     /// Only a rename comes here, and it deletes the source afterwards: the
@@ -3515,6 +3600,11 @@ impl S3Provider {
         // is, and only an answer without one is the refusal below.
         let head = self.s3_request(Method::HEAD, &from_key, None, None).await?;
         let opaque = response_declares_opaque_etag(head.headers());
+        let tagged = head
+            .headers()
+            .get("x-amz-tagging-count")
+            .is_some_and(|count| count.as_bytes() != b"0");
+        let carried = carried_object_headers(head.headers());
         let etag = match head.status() {
             StatusCode::OK => single_strong_etag(head.headers()),
             StatusCode::NOT_FOUND => return Err(ProviderError::NotFound(shown)),
@@ -3530,21 +3620,35 @@ impl S3Provider {
                  prove the source unchanged before deleting it: nothing was copied"
             )));
         };
+        let carried = carried?;
+        // Read before anything is written: tags that cannot be read would be
+        // lost with the source.
+        let tags = match tagged {
+            true => self.get_object_tags(from).await?,
+            false => HashMap::new(),
+        };
         // Down to a temporary file with the GET bound to that ETag, then up
         // under the new key, as `copy_fallback::copy_via_download_upload`
         // does for the other providers.
-        // The guard removes the file however this ends, a cancelled rename
-        // included.
-        let builder = tempfile::Builder::new().prefix("aeroftp-copy-").clone();
+        // The guard removes the folder however this ends, a cancelled rename
+        // included. The folder is the user's alone: the download replaces the
+        // file in it, with the permissions of any new file.
+        let mut builder = tempfile::Builder::new();
+        builder.prefix("aeroftp-copy-");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(std::fs::Permissions::from_mode(0o700));
+        }
         #[cfg(test)]
         let temp = match &self.transfer_temp_dir {
-            Some(dir) => builder.tempfile_in(dir),
-            None => builder.tempfile(),
+            Some(dir) => builder.tempdir_in(dir),
+            None => builder.tempdir(),
         };
         #[cfg(not(test))]
-        let temp = builder.tempfile();
-        let temp_path = temp.map_err(ProviderError::IoError)?.into_temp_path();
-        let temp_str = temp_path.to_string_lossy().into_owned();
+        let temp = builder.tempdir();
+        let staging = temp.map_err(ProviderError::IoError)?;
+        let temp_str = staging.path().join("object").to_string_lossy().into_owned();
         let mut moved = false;
         let transferred = async {
             self.download_bound(
@@ -3566,29 +3670,260 @@ impl S3Provider {
                     )));
                 }
             }
-            self.upload(&temp_str, to, None).await
+            self.upload_carrying(&temp_str, to, None, Some(&carried))
+                .await
         }
         .await;
-        drop(temp_path);
+        drop(staging);
         if moved {
             return Err(ProviderError::Other(format!(
                 "rename source {shown} changed before it was read: nothing was copied or deleted"
             )));
         }
         transferred?;
-        let copied = self.stat(to).await?;
+        // From here the destination exists: a failure says so.
+        let shown_to = shown_path(to, &self.sent_secrets());
+        if !tags.is_empty() {
+            self.set_object_tags(to, &tags).await.map_err(|e| {
+                ProviderError::Other(format!(
+                    "{shown} was copied to {shown_to}, but its tags were not ({e}): the source \
+                     is kept, so the object now exists under both names"
+                ))
+            })?;
+        }
+        let copied = self.stat(to).await.map_err(|e| {
+            ProviderError::Other(format!(
+                "{shown} was copied to {shown_to}, but the copy could not be checked ({e}): the \
+                 source is kept, so the object may now exist under both names"
+            ))
+        })?;
         if copied.size != source_size {
             return Err(ProviderError::TransferFailed(format!(
-                "the copy of {} has {} bytes where the source has {}: the source is kept",
-                shown_path(from, &self.sent_secrets()),
-                copied.size,
-                source_size
+                "the copy of {shown} at {shown_to} has {} bytes where the source has \
+                 {source_size}: the source is kept, and the copy is still there",
+                copied.size
             )));
         }
         self.marker_source_validations
             .insert(from_key.clone(), SourceValidation::Transferred(etag));
         self.log_copied_key(&from_key, to.trim_start_matches('/'));
         Ok(())
+    }
+
+    /// The upload of a file; with `carried`, as a copy of the object those
+    /// headers were read from (see [`carried_object_headers`]) instead of
+    /// with the type and time of the local file. Passed with the call, never
+    /// kept on the provider, so a cancelled rename leaves nothing behind.
+    async fn upload_carrying(
+        &mut self,
+        local_path: &str,
+        remote_path: &str,
+        on_progress: Option<Box<dyn Fn(u64, u64) + Send>>,
+        carried: Option<&HashMap<String, String>>,
+    ) -> Result<(), ProviderError> {
+        if !self.connected {
+            return Err(ProviderError::NotConnected);
+        }
+        self.ensure_fresh_credentials().await?;
+
+        let file_meta = tokio::fs::metadata(local_path)
+            .await
+            .map_err(ProviderError::IoError)?;
+        let total_size = file_meta.len();
+        let key = remote_path.trim_start_matches('/');
+
+        // UPLOAD-02: Use streaming multipart upload for files larger than 5MB.
+        // Reads chunks from disk instead of buffering entire file in RAM.
+        // Filen Desktop S3 (filen-s3) returns 501 Not Implemented for
+        // CreateMultipartUpload, so we route every upload through the
+        // single-PUT path on that dialect (the server buffers the whole
+        // request body in memory by design, per filen-s3 README).
+        let force_single_put = self.is_filen_s3_endpoint();
+        if let Some(refusal) = self.upload_size_refusal(remote_path, total_size) {
+            return Err(refusal);
+        }
+        if total_size > self.multipart_threshold() as u64 && !force_single_put {
+            return self
+                .upload_multipart_streaming(key, local_path, total_size, on_progress, carried)
+                .await;
+        }
+
+        // Streaming upload for files up to the multipart threshold. The body
+        // reports the bytes as they go out; 100 percent waits for the
+        // server's answer (see `UploadProgress`). The executor no longer
+        // restarts this upload. Each attempt rewinds one open file and signs again.
+        // A connection refusal before send, an HTTP 429, and SlowDown are
+        // retried. Any other response stays where it arrived.
+        let progress = super::upload_progress::UploadProgress::new(on_progress, total_size);
+        progress.start();
+        let path = local_path.to_string();
+        let file = tokio::fs::File::open(local_path)
+            .await
+            .map_err(ProviderError::IoError)?;
+        let cursor = super::upload_cursor::SharedUploadCursor::from_tokio(file).await;
+        let source_mtime = match carried {
+            Some(_) => None,
+            None => Self::source_mtime_metadata(&path),
+        };
+        // Invalidate once. Each attempt stores its hasher in its own cell.
+        // The baseline keeps the cell from the attempt that completed, so an
+        // earlier stream cannot change it.
+        let baseline_store = self
+            .begin_baseline(key, total_size)
+            .await
+            .map(|(store, _hasher)| store);
+        let hash_baseline = baseline_store.is_some();
+        let attempt_hasher: Arc<
+            std::sync::Mutex<Option<Arc<std::sync::Mutex<Option<BaselineHasher>>>>>,
+        > = Arc::new(std::sync::Mutex::new(None));
+        let url = self.build_url(key);
+        // For streaming, we use UNSIGNED-PAYLOAD since we cannot hash the stream upfront
+        let payload_hash = "UNSIGNED-PAYLOAD";
+        // UPLOAD-01: Detect MIME type from filename extension
+        // A copy keeps the type of its source.
+        let mut metadata = carried.cloned().unwrap_or_default();
+        let content_type = metadata.remove("content-type").unwrap_or_else(|| {
+            mime_guess::from_path(&path)
+                .first_or_octet_stream()
+                .to_string()
+        });
+        let client = self.client.clone();
+        let retry = super::HttpRetryConfig::default();
+        // One allowance across connect refusals, HTTP 429 and SlowDown.
+        let mut remaining_retries = retry.max_retries;
+        let response = loop {
+            let response = super::http_retry::send_rebuilt_async_with_budget(
+                || async {
+                    let cell = Arc::new(std::sync::Mutex::new(if hash_baseline {
+                        BaselineHasher::new(total_size)
+                    } else {
+                        None
+                    }));
+                    *attempt_hasher.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some(Arc::clone(&cell));
+                    let source = cursor
+                        .attempt_stream(total_size)
+                        .await
+                        .map_err(ProviderError::IoError)?
+                        .map(move |chunk| {
+                            if let Ok(bytes) = &chunk {
+                                if let Some(hasher) =
+                                    cell.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+                                {
+                                    hasher.update(bytes);
+                                }
+                            }
+                            chunk
+                        });
+                    let stream = crate::transfer_dag::throttle::throttle_stream(
+                        source,
+                        crate::transfer_dag::governor::TransferDirection::Upload,
+                    );
+                    let body = reqwest::Body::wrap_stream(progress.track(stream));
+                    let mut headers = HashMap::new();
+                    // B2: Add storage class + SSE headers before signing
+                    self.append_upload_headers(&mut headers);
+                    if let Some(mtime) = &source_mtime {
+                        headers.insert(Self::MTIME_METADATA_HEADER.to_string(), mtime.clone());
+                    }
+                    headers.extend(metadata.clone());
+                    let authorization =
+                        self.sign_request("PUT", &url, &mut headers, payload_hash)?;
+                    let mut request = client.put(&url);
+                    for (name, value) in headers.iter() {
+                        request = request.header(name, value);
+                    }
+                    Ok(request
+                        .header("Authorization", &authorization)
+                        .header("Content-Length", total_size.to_string())
+                        .header("Content-Type", &content_type)
+                        .body(body))
+                },
+                &retry,
+                |error| super::http_send_error(error, |error| self.upload_transport_error(error)),
+                true,
+                &mut remaining_retries,
+            )
+            .await?;
+            // Fastly also repeats a 408 (see `fastly_timeout_delay`); a plain 503
+            // stays on its response, as everywhere (docs/HTTP-RETRY-SAFETY.md).
+            let status = response.status();
+            let fastly = self.is_fastly_endpoint();
+            if status != StatusCode::SERVICE_UNAVAILABLE
+                && !(fastly && status == StatusCode::REQUEST_TIMEOUT)
+            {
+                break response;
+            }
+            let retry_after = super::http_retry::parse_retry_after(&response);
+            let retry_header = response
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned);
+            let body = response.text().await.unwrap_or_default();
+            let attempt = retry.max_retries.saturating_sub(remaining_retries);
+            let delay = s3_slowdown_delay(status.as_u16(), &body, retry_after, attempt, &retry)
+                .or_else(|| {
+                    if fastly {
+                        fastly_timeout_delay(status.as_u16(), retry_after, attempt, &retry)
+                    } else {
+                        None
+                    }
+                });
+            if let Some(delay) = delay {
+                remaining_retries -= 1;
+                tokio::time::sleep(delay).await;
+                continue;
+            }
+            return Err(ProviderError::TransferFailed(format_s3_error(
+                "Upload failed",
+                status,
+                &body,
+                retry_header.as_deref(),
+                &self.sent_secrets(),
+            )));
+        };
+
+        match response.status() {
+            StatusCode::OK | StatusCode::CREATED | StatusCode::NO_CONTENT => {
+                let etag = response
+                    .headers()
+                    .get(reqwest::header::ETAG)
+                    .and_then(|value| value.to_str().ok())
+                    .map(str::to_owned);
+                let finished = attempt_hasher
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+                    .and_then(|cell| cell.lock().unwrap_or_else(|e| e.into_inner()).take());
+                self.save_baseline(key, baseline_store.zip(finished), etag)
+                    .await;
+                progress.complete();
+                self.note_markerless_upload(key);
+                Ok(())
+            }
+            status => {
+                let retry_header = response
+                    .headers()
+                    .get(reqwest::header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok())
+                    .map(String::from);
+                let body = response.text().await.unwrap_or_default();
+                // The single PUT sends its own request, so the Fastly region
+                // hint is applied here too (it matters with --s3-no-check-bucket,
+                // where nothing else has probed the bucket).
+                if let Some(message) = self.fastly_region_mismatch_hint(status.as_u16(), &body) {
+                    return Err(ProviderError::InvalidConfig(message));
+                }
+                Err(ProviderError::TransferFailed(format_s3_error(
+                    "Upload failed",
+                    status,
+                    &body,
+                    retry_header.as_deref(),
+                    &self.sent_secrets(),
+                )))
+            }
+        }
     }
 
     /// A copy on a server without CopyObject. A rename (`record_validation`)
@@ -4606,6 +4941,7 @@ impl S3Provider {
             )));
         };
         let opaque = response_declares_opaque_etag(source_response.headers());
+        let carried = carried_object_headers(source_response.headers())?;
         let source_bytes = source_response
             .bytes()
             .await
@@ -4624,7 +4960,16 @@ impl S3Provider {
         }
 
         let put_response = self
-            .s3_request(Method::PUT, to_key, None, Some(source_bytes.to_vec()))
+            .s3_request_ext(
+                Method::PUT,
+                to_key,
+                None,
+                Some(source_bytes.to_vec()),
+                &carried
+                    .iter()
+                    .map(|(name, value)| (name.as_str(), value.as_str()))
+                    .collect::<Vec<_>>(),
+            )
             .await?;
         let put_status = put_response.status();
         let put_body = put_response.text().await.unwrap_or_default();
@@ -5900,16 +6245,19 @@ impl S3Provider {
         content_type: Option<&str>,
         source_mtime: Option<String>,
     ) -> Result<String, ProviderError> {
-        self.create_multipart_upload_typed(key, content_type, source_mtime)
+        self.create_multipart_upload_typed(key, content_type, source_mtime, None)
             .await
             .map_err(S3DeltaError::into_provider_error)
     }
 
+    /// `carried` holds the headers of the object this one is a copy of (see
+    /// [`carried_object_headers`]).
     async fn create_multipart_upload_typed(
         &self,
         key: &str,
         content_type: Option<&str>,
         source_mtime: Option<String>,
+        carried: Option<&HashMap<String, String>>,
     ) -> Result<String, S3DeltaError> {
         self.ensure_fresh_credentials().await?;
         // For multipart, Content-Type must be set on initiation, not on individual parts.
@@ -5936,6 +6284,7 @@ impl S3Provider {
         if let Some(mtime) = source_mtime {
             headers.insert(Self::MTIME_METADATA_HEADER.to_string(), mtime);
         }
+        headers.extend(carried.cloned().unwrap_or_default());
         let authorization = self.sign_request("POST", &url, &mut headers, &payload_hash)?;
 
         let mut request = self.client.post(&url);
@@ -6287,6 +6636,7 @@ impl S3Provider {
         local_path: &str,
         total_size: u64,
         on_progress: Option<Box<dyn Fn(u64, u64) + Send>>,
+        carried: Option<&HashMap<String, String>>,
     ) -> Result<(), ProviderError> {
         use tokio::io::AsyncReadExt;
 
@@ -6303,12 +6653,17 @@ impl S3Provider {
             .await
             .map_err(ProviderError::IoError)?;
         let upload_id = self
-            .create_multipart_upload(
+            .create_multipart_upload_typed(
                 key,
-                Some(&content_type),
-                Self::source_mtime_metadata(local_path),
+                carried.is_none().then_some(content_type.as_str()),
+                match carried {
+                    Some(_) => None,
+                    None => Self::source_mtime_metadata(local_path),
+                },
+                carried,
             )
-            .await?;
+            .await
+            .map_err(S3DeltaError::into_provider_error)?;
         let mut abort_guard = MultipartAbortGuard::new(self, key, &upload_id);
         let mut parts: Vec<(u32, String)> = Vec::new();
         let mut part_number = 1u32;
@@ -6871,14 +7226,14 @@ impl S3Provider {
         // One retry on a fresh connection is enough, and replaying a create
         // is safe: the failed attempt never reached the server.
         let mut initiated = self
-            .create_multipart_upload_typed(key, content_type, source_mtime.clone())
+            .create_multipart_upload_typed(key, content_type, source_mtime.clone(), None)
             .await;
         if matches!(
             initiated,
             Err(S3DeltaError::Provider(ProviderError::NetworkError(_)))
         ) {
             initiated = self
-                .create_multipart_upload_typed(key, content_type, source_mtime)
+                .create_multipart_upload_typed(key, content_type, source_mtime, None)
                 .await;
         }
         let upload_id = initiated?;
@@ -8503,201 +8858,8 @@ impl StorageProvider for S3Provider {
         remote_path: &str,
         on_progress: Option<Box<dyn Fn(u64, u64) + Send>>,
     ) -> Result<(), ProviderError> {
-        if !self.connected {
-            return Err(ProviderError::NotConnected);
-        }
-        self.ensure_fresh_credentials().await?;
-
-        let file_meta = tokio::fs::metadata(local_path)
+        self.upload_carrying(local_path, remote_path, on_progress, None)
             .await
-            .map_err(ProviderError::IoError)?;
-        let total_size = file_meta.len();
-        let key = remote_path.trim_start_matches('/');
-
-        // UPLOAD-02: Use streaming multipart upload for files larger than 5MB.
-        // Reads chunks from disk instead of buffering entire file in RAM.
-        // Filen Desktop S3 (filen-s3) returns 501 Not Implemented for
-        // CreateMultipartUpload, so we route every upload through the
-        // single-PUT path on that dialect (the server buffers the whole
-        // request body in memory by design, per filen-s3 README).
-        let force_single_put = self.is_filen_s3_endpoint();
-        if let Some(refusal) = self.upload_size_refusal(remote_path, total_size) {
-            return Err(refusal);
-        }
-        if total_size > self.multipart_threshold() as u64 && !force_single_put {
-            return self
-                .upload_multipart_streaming(key, local_path, total_size, on_progress)
-                .await;
-        }
-
-        // Streaming upload for files up to the multipart threshold. The body
-        // reports the bytes as they go out; 100 percent waits for the
-        // server's answer (see `UploadProgress`). The executor no longer
-        // restarts this upload. Each attempt rewinds one open file and signs again.
-        // A connection refusal before send, an HTTP 429, and SlowDown are
-        // retried. Any other response stays where it arrived.
-        let progress = super::upload_progress::UploadProgress::new(on_progress, total_size);
-        progress.start();
-        let path = local_path.to_string();
-        let file = tokio::fs::File::open(local_path)
-            .await
-            .map_err(ProviderError::IoError)?;
-        let cursor = super::upload_cursor::SharedUploadCursor::from_tokio(file).await;
-        let source_mtime = Self::source_mtime_metadata(&path);
-        // Invalidate once. Each attempt stores its hasher in its own cell.
-        // The baseline keeps the cell from the attempt that completed, so an
-        // earlier stream cannot change it.
-        let baseline_store = self
-            .begin_baseline(key, total_size)
-            .await
-            .map(|(store, _hasher)| store);
-        let hash_baseline = baseline_store.is_some();
-        let attempt_hasher: Arc<
-            std::sync::Mutex<Option<Arc<std::sync::Mutex<Option<BaselineHasher>>>>>,
-        > = Arc::new(std::sync::Mutex::new(None));
-        let url = self.build_url(key);
-        // For streaming, we use UNSIGNED-PAYLOAD since we cannot hash the stream upfront
-        let payload_hash = "UNSIGNED-PAYLOAD";
-        // UPLOAD-01: Detect MIME type from filename extension
-        let content_type = mime_guess::from_path(&path)
-            .first_or_octet_stream()
-            .to_string();
-        let client = self.client.clone();
-        let retry = super::HttpRetryConfig::default();
-        // One allowance across connect refusals, HTTP 429 and SlowDown.
-        let mut remaining_retries = retry.max_retries;
-        let response = loop {
-            let response = super::http_retry::send_rebuilt_async_with_budget(
-                || async {
-                    let cell = Arc::new(std::sync::Mutex::new(if hash_baseline {
-                        BaselineHasher::new(total_size)
-                    } else {
-                        None
-                    }));
-                    *attempt_hasher.lock().unwrap_or_else(|e| e.into_inner()) =
-                        Some(Arc::clone(&cell));
-                    let source = cursor
-                        .attempt_stream(total_size)
-                        .await
-                        .map_err(ProviderError::IoError)?
-                        .map(move |chunk| {
-                            if let Ok(bytes) = &chunk {
-                                if let Some(hasher) =
-                                    cell.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
-                                {
-                                    hasher.update(bytes);
-                                }
-                            }
-                            chunk
-                        });
-                    let stream = crate::transfer_dag::throttle::throttle_stream(
-                        source,
-                        crate::transfer_dag::governor::TransferDirection::Upload,
-                    );
-                    let body = reqwest::Body::wrap_stream(progress.track(stream));
-                    let mut headers = HashMap::new();
-                    // B2: Add storage class + SSE headers before signing
-                    self.append_upload_headers(&mut headers);
-                    if let Some(mtime) = &source_mtime {
-                        headers.insert(Self::MTIME_METADATA_HEADER.to_string(), mtime.clone());
-                    }
-                    let authorization =
-                        self.sign_request("PUT", &url, &mut headers, payload_hash)?;
-                    let mut request = client.put(&url);
-                    for (name, value) in headers.iter() {
-                        request = request.header(name, value);
-                    }
-                    Ok(request
-                        .header("Authorization", &authorization)
-                        .header("Content-Length", total_size.to_string())
-                        .header("Content-Type", &content_type)
-                        .body(body))
-                },
-                &retry,
-                |error| super::http_send_error(error, |error| self.upload_transport_error(error)),
-                true,
-                &mut remaining_retries,
-            )
-            .await?;
-            // Fastly also repeats a 408 (see `fastly_timeout_delay`); a plain 503
-            // stays on its response, as everywhere (docs/HTTP-RETRY-SAFETY.md).
-            let status = response.status();
-            let fastly = self.is_fastly_endpoint();
-            if status != StatusCode::SERVICE_UNAVAILABLE
-                && !(fastly && status == StatusCode::REQUEST_TIMEOUT)
-            {
-                break response;
-            }
-            let retry_after = super::http_retry::parse_retry_after(&response);
-            let retry_header = response
-                .headers()
-                .get(reqwest::header::RETRY_AFTER)
-                .and_then(|value| value.to_str().ok())
-                .map(str::to_owned);
-            let body = response.text().await.unwrap_or_default();
-            let attempt = retry.max_retries.saturating_sub(remaining_retries);
-            let delay = s3_slowdown_delay(status.as_u16(), &body, retry_after, attempt, &retry)
-                .or_else(|| {
-                    if fastly {
-                        fastly_timeout_delay(status.as_u16(), retry_after, attempt, &retry)
-                    } else {
-                        None
-                    }
-                });
-            if let Some(delay) = delay {
-                remaining_retries -= 1;
-                tokio::time::sleep(delay).await;
-                continue;
-            }
-            return Err(ProviderError::TransferFailed(format_s3_error(
-                "Upload failed",
-                status,
-                &body,
-                retry_header.as_deref(),
-                &self.sent_secrets(),
-            )));
-        };
-
-        match response.status() {
-            StatusCode::OK | StatusCode::CREATED | StatusCode::NO_CONTENT => {
-                let etag = response
-                    .headers()
-                    .get(reqwest::header::ETAG)
-                    .and_then(|value| value.to_str().ok())
-                    .map(str::to_owned);
-                let finished = attempt_hasher
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .take()
-                    .and_then(|cell| cell.lock().unwrap_or_else(|e| e.into_inner()).take());
-                self.save_baseline(key, baseline_store.zip(finished), etag)
-                    .await;
-                progress.complete();
-                self.note_markerless_upload(key);
-                Ok(())
-            }
-            status => {
-                let retry_header = response
-                    .headers()
-                    .get(reqwest::header::RETRY_AFTER)
-                    .and_then(|v| v.to_str().ok())
-                    .map(String::from);
-                let body = response.text().await.unwrap_or_default();
-                // The single PUT sends its own request, so the Fastly region
-                // hint is applied here too (it matters with --s3-no-check-bucket,
-                // where nothing else has probed the bucket).
-                if let Some(message) = self.fastly_region_mismatch_hint(status.as_u16(), &body) {
-                    return Err(ProviderError::InvalidConfig(message));
-                }
-                Err(ProviderError::TransferFailed(format_s3_error(
-                    "Upload failed",
-                    status,
-                    &body,
-                    retry_header.as_deref(),
-                    &self.sent_secrets(),
-                )))
-            }
-        }
     }
 
     async fn mkdir(&mut self, path: &str) -> Result<(), ProviderError> {
@@ -8746,7 +8908,9 @@ impl StorageProvider for S3Provider {
         }
 
         let key = path.trim_start_matches('/');
-        if key.ends_with('/') && self.is_dosya_folder(key).await? {
+        // With or without the slash, Dosya answers success and keeps it.
+        let folder = format!("{}/", key.trim_end_matches('/'));
+        if self.is_dosya_folder(&folder).await? {
             return Err(dosya_keeps_folders(path, "nothing was changed"));
         }
         let response = self.s3_request(Method::DELETE, key, None, None).await?;
@@ -9089,7 +9253,12 @@ impl StorageProvider for S3Provider {
         // `supports_share_links` first.
         if !self.vendor_limits().presigned_urls {
             return Err(ProviderError::NotSupported(
-                "share links are off for this provider: a presigned link would publish the access key, which here is the account API key".to_string(),
+                if self.vendor_limits().access_key_is_secret {
+                    "share links are off for this provider: a presigned link would publish the access key, which here is the account API key"
+                } else {
+                    "share links are off for this provider: its S3 gateway does not document presigned links"
+                }
+                .to_string(),
             ));
         }
 
@@ -14447,6 +14616,7 @@ mod tests {
                 file.path().to_str().unwrap(),
                 12 * 1024 * 1024,
                 Some(callback),
+                None,
             )
             .await;
         server.abort();
@@ -17949,6 +18119,188 @@ mod tests {
         (provider, bucket, log)
     }
 
+    /// One request a [`scripted_s3`] received.
+    #[derive(Debug, Clone)]
+    struct ScriptedRequest {
+        line: String,
+        headers: HashMap<String, String>,
+    }
+
+    /// A path-style S3 double for `test-bucket` that answers each request,
+    /// given as `METHOD key?query`, with what `answer` returns: a status,
+    /// headers and a body. Returns the provider and the requests.
+    async fn scripted_s3(
+        answer: fn(&str) -> (u16, Vec<(&'static str, &'static str)>, &'static str),
+    ) -> (S3Provider, Arc<std::sync::Mutex<Vec<ScriptedRequest>>>) {
+        let log: Arc<std::sync::Mutex<Vec<ScriptedRequest>>> = Arc::default();
+        let seen = Arc::clone(&log);
+        let app =
+            axum::Router::new().fallback(axum::routing::any(move |req: axum::extract::Request| {
+                let seen = Arc::clone(&seen);
+                async move {
+                    let target = req.uri().to_string();
+                    let line = format!(
+                        "{} {}",
+                        req.method(),
+                        target
+                            .trim_start_matches("/test-bucket")
+                            .trim_start_matches('/')
+                    );
+                    let headers = req
+                        .headers()
+                        .iter()
+                        .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or_default().to_string()))
+                        .collect();
+                    let _ = axum::body::to_bytes(req.into_body(), 1 << 20).await;
+                    seen.lock().unwrap().push(ScriptedRequest {
+                        line: line.clone(),
+                        headers,
+                    });
+                    let (status, headers, body) = answer(&line);
+                    let mut response = axum::http::Response::builder().status(status);
+                    for (name, value) in headers {
+                        response = response.header(name, value);
+                    }
+                    response.body(axum::body::Body::from(body)).unwrap()
+                }
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.ok();
+        });
+        let mut provider = make_provider(Some(&format!("http://{addr}")));
+        provider.connected = true;
+        (provider, log)
+    }
+
+    /// Review A1: a rename without CopyObject deletes its source, so the copy
+    /// carries the type, the metadata, the original time and the tags.
+    #[tokio::test]
+    async fn a_copy_by_transfer_keeps_the_type_the_metadata_and_the_tags() {
+        let (mut provider, log) = scripted_s3(|line| match line {
+            "HEAD src.md" | "GET src.md" => (
+                200,
+                vec![
+                    ("content-length", "5"),
+                    ("etag", "\"5d41402abc4b2a76b9719d911017c592\""),
+                    ("content-type", "text/markdown"),
+                    ("cache-control", "no-cache"),
+                    ("x-amz-meta-mtime", "1600000000.5"),
+                    ("x-amz-meta-owner", "ale"),
+                    ("x-amz-tagging-count", "1"),
+                ],
+                if line.starts_with("GET") { "hello" } else { "" },
+            ),
+            "GET src.md?tagging=" => (
+                200,
+                vec![],
+                "<Tagging><TagSet><Tag><Key>team</Key><Value>blue</Value></Tag></TagSet></Tagging>",
+            ),
+            "HEAD dst.bin" => (200, vec![("content-length", "5"), ("etag", "\"x\"")], ""),
+            _ => (200, vec![], ""),
+        })
+        .await;
+        provider
+            .copy_by_transfer("/src.md", "/dst.bin", 5)
+            .await
+            .expect("copy");
+        let log = log.lock().unwrap().clone();
+        let put = log
+            .iter()
+            .find(|r| r.line == "PUT dst.bin")
+            .unwrap_or_else(|| panic!("no upload: {log:?}"));
+        for (name, value) in [
+            ("content-type", "text/markdown"),
+            ("cache-control", "no-cache"),
+            ("x-amz-meta-mtime", "1600000000.5"),
+            ("x-amz-meta-owner", "ale"),
+        ] {
+            assert_eq!(put.headers.get(name).map(String::as_str), Some(value));
+        }
+        assert!(
+            log.iter()
+                .any(|r| r.line.starts_with("PUT dst.bin?tagging")),
+            "{log:?}"
+        );
+    }
+
+    /// Review A2: `stat` strips the quotes of an ETag, so a source copied by
+    /// CopyObject is recorded with them; a server that sends none must still
+    /// pass the check before the delete.
+    #[tokio::test]
+    async fn a_copied_source_with_an_unquoted_etag_is_deleted() {
+        let (mut provider, log) = scripted_s3(|line| match line {
+            "HEAD src.txt" => (200, vec![("content-length", "1"), ("etag", "abc")], ""),
+            _ => (204, vec![], ""),
+        })
+        .await;
+        provider
+            .delete_validated_source("src.txt", &SourceValidation::Copied("\"abc\"".into()))
+            .await
+            .expect("delete");
+        let changed = provider
+            .delete_validated_source("src.txt", &SourceValidation::Copied("\"old\"".into()))
+            .await;
+        assert!(changed.is_err(), "{changed:?}");
+        let log = log.lock().unwrap().clone();
+        let deletes = log.iter().filter(|r| r.line == "DELETE src.txt").count();
+        assert_eq!(deletes, 1, "{log:?}");
+    }
+
+    /// Review A3: a server that does not implement `If-Match` on DELETE
+    /// answers 501 and deletes nothing. The source is read once more and
+    /// deleted without the condition, whichever way it was copied.
+    #[tokio::test]
+    async fn a_server_without_conditional_deletes_still_finishes_a_rename() {
+        for validation in [
+            SourceValidation::Transferred("\"abc\"".into()),
+            SourceValidation::EmptyMarker("\"abc\"".into()),
+        ] {
+            let mut late = LateWrite::on_put("", "", b"");
+            late.refuse_conditional_delete = true;
+            let (endpoint, objects, _refused, server) = spawn_no_copy_s3_with(Some(late)).await;
+            let mut provider = no_copy_provider(&endpoint, &objects, &[("src", b"v1")]).await;
+            let etag = single_strong_etag(
+                provider
+                    .s3_request(Method::HEAD, "src", None, None)
+                    .await
+                    .unwrap()
+                    .headers(),
+            )
+            .unwrap();
+            let changed = provider.delete_validated_source("src", &validation).await;
+            assert!(changed.is_err(), "another tag keeps it: {changed:?}");
+            let now = match validation {
+                SourceValidation::EmptyMarker(_) => SourceValidation::EmptyMarker(etag),
+                _ => SourceValidation::Transferred(etag),
+            };
+            provider
+                .delete_validated_source("src", &now)
+                .await
+                .expect("delete");
+            server.abort();
+            assert!(objects.lock().unwrap().is_empty());
+        }
+    }
+
+    /// Review T1: only a 404 says there is no folder. After any other answer
+    /// a move or a delete went on and reported the folder as gone.
+    #[tokio::test]
+    async fn a_dosya_folder_check_that_fails_is_not_a_no() {
+        let (mut provider, log) = scripted_s3(|line| match line {
+            "HEAD gone/" => (404, vec![], ""),
+            _ => (403, vec![], ""),
+        })
+        .await;
+        provider.force_dosya = true;
+        assert!(!provider.is_dosya_folder("gone/").await.unwrap());
+        assert!(provider.is_dosya_folder("d/").await.is_err());
+        assert!(provider.delete("/d/").await.is_err());
+        let log = log.lock().unwrap().clone();
+        assert!(!log.iter().any(|r| r.line.starts_with("DELETE")), "{log:?}");
+    }
+
     #[test]
     fn only_the_dosya_host_is_a_dosya_endpoint() {
         for endpoint in [
@@ -17995,6 +18347,7 @@ mod tests {
             (provider.rename("/d/e", "/new").await, "an empty folder"),
             (provider.rmdir("/d/e").await, "rmdir"),
             (provider.delete("/d/e/").await, "delete"),
+            (provider.delete("/d/e").await, "delete without the slash"),
         ] {
             assert!(
                 matches!(&outcome, Err(ProviderError::NotSupported(why)) if why.contains("nothing was changed")),
