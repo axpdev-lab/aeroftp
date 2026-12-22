@@ -12,14 +12,23 @@ const backend = vi.hoisted(() => ({
     registered: [] as Array<() => void>,
     refuse: false,
     opening: null as Promise<void> | null,
+    writes: [] as Array<[string, unknown]>,
+    spawns: 0,
+    failSpawn: false,
 }));
-vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(async (command: string) => {
+vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(async (command: string, args?: unknown) => {
     if (command.startsWith('ssh_shell_')) backend.steps.push(command);
     if (command === 'ssh_shell_open') {
         await backend.opening;
         if (backend.refuse) throw 'The server refused to open a shell';
         return 'SSH shell opened [session:ssh-shell-7]';
     }
+    if (command === 'spawn_shell') {
+        backend.spawns++;
+        if (backend.failSpawn) throw 'no shell';
+        return 'Shell started [session:pty-3]';
+    }
+    if (command === 'ssh_shell_write' || command === 'pty_write') backend.writes.push([command, args]);
     return undefined;
 }) }));
 vi.mock('@tauri-apps/api/event', () => ({ listen: (event: string) => new Promise(resolve => {
@@ -55,6 +64,9 @@ beforeEach(() => {
     backend.registered = [];
     backend.refuse = false;
     backend.opening = null;
+    backend.writes = [];
+    backend.spawns = 0;
+    backend.failSpawn = false;
     host = document.createElement('div');
     document.body.append(host);
     root = createRoot(host);
@@ -123,4 +135,57 @@ it.each(['tab', 'panel'])('closes a session whose %s was closed while it was ope
     }
     await act(async () => opened());
     expect(backend.steps).toEqual(['ssh_shell_open', 'ssh_shell_close']);
+});
+
+const runCommand = async (detail: { command: string; insertOnly?: boolean }) => {
+    await act(async () => { window.dispatchEvent(new CustomEvent('terminal-execute', { detail })); });
+};
+const settle = () => act(async () => { await vi.advanceTimersByTimeAsync(2000); });
+const written = () => backend.writes.filter(([, args]) => (args as { data: string }).data.includes('uname'));
+
+it.each([[false, 'uname\n'], [true, 'uname']])('runs a queued command only in the tab created for it (insert only: %s)', async (insertOnly, data) => {
+    vi.useFakeTimers();
+    try {
+        let opened = () => {};
+        backend.opening = new Promise(resolve => { opened = resolve; });
+        await openSshShell();
+        // No tab is connected yet, so the command gets a local tab of its own,
+        // whose shell opens but does not listen yet.
+        await runCommand({ command: 'uname', insertOnly });
+        expect(backend.spawns).toBe(1);
+        expect(backend.registered).toHaveLength(1);
+
+        // The SSH shell gets there first, listeners and all.
+        await act(async () => opened());
+        await act(async () => backend.registered.slice(1).forEach(register => register()));
+        expect(backend.steps).toContain('ssh_shell_ready');
+        await settle();
+        expect(written()).toEqual([]);
+
+        await act(async () => backend.registered[0]());
+        await settle();
+        expect(written()).toEqual([['pty_write', { sessionId: 'pty-3', data }]]);
+    } finally {
+        vi.useRealTimers();
+    }
+});
+
+it('drops a queued command whose shell fails to open, without trying again', async () => {
+    vi.useFakeTimers();
+    try {
+        backend.failSpawn = true;
+        await act(async () => root.render(h(SSHTerminal, {})));
+        await runCommand({ command: 'uname' });
+        await settle();
+        expect(backend.spawns).toBe(1);
+
+        backend.failSpawn = false;
+        await click('button[title="devtools.terminalPanel.start"]');
+        await act(async () => backend.registered[0]());
+        await settle();
+        expect(backend.spawns).toBe(2);
+        expect(written()).toEqual([]);
+    } finally {
+        vi.useRealTimers();
+    }
 });

@@ -422,6 +422,8 @@ interface TerminalSettings {
 const DEFAULT_TERMINAL_SETTINGS: TerminalSettings = { themeName: 'tokyo-night', fontSize: 14 };
 
 type PendingTerminalCommand = {
+    /** The tab created for the command: no other may run it. */
+    tabId: string;
     command: string;
     insertOnly?: boolean;
 };
@@ -859,6 +861,11 @@ export const SSHTerminal: React.FC<SSHTerminalProps> = ({
         const tab = tabs.find(t => t.id === tabId);
         if (!tab || tab.isConnecting || tab.isConnected) return;
 
+        // The command queued for this tab belongs to this attempt to open it:
+        // taken now, it runs in this shell or, when the shell fails, not at all.
+        const queued = pendingCommandRef.current?.tabId === tabId ? pendingCommandRef.current : null;
+        if (queued) pendingCommandRef.current = null;
+
         setTabs(prev => prev.map(t => t.id === tabId ? { ...t, isConnecting: true } : t));
 
         try {
@@ -952,13 +959,11 @@ export const SSHTerminal: React.FC<SSHTerminalProps> = ({
             }
 
             // Execute pending command queued by AeroAgent (auto-start flow)
-            if (pendingCommandRef.current) {
-                const pendingCmd = pendingCommandRef.current;
-                pendingCommandRef.current = null;
+            if (queued) {
                 // Wait for shell prompt to be ready (after clear screen)
                 setTimeout(async () => {
                     try {
-                        const data = pendingCmd.insertOnly ? pendingCmd.command : pendingCmd.command + '\n';
+                        const data = queued.insertOnly ? queued.command : queued.command + '\n';
                         if (tab.type === 'ssh' && sessionId) {
                             await invoke('ssh_shell_write', { sessionId, data });
                         } else {
@@ -1015,6 +1020,7 @@ export const SSHTerminal: React.FC<SSHTerminalProps> = ({
         const num = tabs.length + 1;
         setTabs(prev => [...prev, { id, label: t('devtools.terminalPanel.tabLabel', { num }), isConnected: false, isConnecting: false, type: 'local' }]);
         setActiveTabId(id);
+        return id;
     }, [tabs.length, t]);
 
     // Add SSH shell tab
@@ -1107,8 +1113,7 @@ export const SSHTerminal: React.FC<SSHTerminalProps> = ({
                 const connectedTabIds = Array.from(connectedTabs.current);
                 if (connectedTabIds.length === 0) {
                     // No connected terminals: auto-create a local tab and queue the command
-                    pendingCommandRef.current = { command, insertOnly };
-                    addTab();
+                    pendingCommandRef.current = { tabId: addTab(), command, insertOnly };
                     return;
                 }
                 // Use the first connected tab
@@ -1142,7 +1147,7 @@ export const SSHTerminal: React.FC<SSHTerminalProps> = ({
 
     // Auto-start shell when AeroAgent queued a command on a new tab
     useEffect(() => {
-        if (!pendingCommandRef.current) return;
+        if (pendingCommandRef.current?.tabId !== activeTabId) return;
         const tab = tabs.find(t => t.id === activeTabId);
         if (tab && !tab.isConnected && !tab.isConnecting) {
             startShell();
