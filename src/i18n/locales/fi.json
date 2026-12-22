@@ -2289,7 +2289,8 @@
             "discoverMegacmdWebdav": "Paikallinen WebDAV-silta MEGAan virallisen MEGAcmd CLI:n kautta. Anonyymi, toimii osoitteessa 127.0.0.1.",
             "discoverOpenDriveWebdav": "OpenDrive-pilvitallennus WebDAVin kautta",
             "discoverS3Drive": "Storjin päälle rakennettu S3-yhteensopiva pilvi (12 GB ilmaiseksi). Tavallinen S3 API ei näytä tallennuskiintiötä.",
-            "discoverYandexDiskWebdav": "Yandex Disk -pilvitallennus WebDAVin kautta (5 GB ilmaiseksi)"
+            "discoverYandexDiskWebdav": "Yandex Disk -pilvitallennus WebDAVin kautta (5 GB ilmaiseksi)",
+            "sponsorProgram": "{provider} tukee AeroFTP-ohjelmistoa ohjelman {program} kautta."
         },
         "shortcuts": {
             "title": "Pikanäppäimet",

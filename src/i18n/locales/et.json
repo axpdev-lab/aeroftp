@@ -2289,7 +2289,8 @@
             "discoverMegacmdWebdav": "Kohalik WebDAV sild MEGA-sse ametliku MEGAcmd CLI kaudu. Anonüümne, töötab aadressil 127.0.0.1.",
             "discoverOpenDriveWebdav": "OpenDrive pilvesalvestus WebDAV kaudu",
             "discoverS3Drive": "Storjile ehitatud S3-ühilduv pilv (12 GB tasuta). Standardne S3 API salvestuskvooti ei avalda.",
-            "discoverYandexDiskWebdav": "Yandex Disk pilvesalvestus WebDAV kaudu (5 GB tasuta)"
+            "discoverYandexDiskWebdav": "Yandex Disk pilvesalvestus WebDAV kaudu (5 GB tasuta)",
+            "sponsorProgram": "{provider} toetab AeroFTP-d programmi {program} kaudu."
         },
         "shortcuts": {
             "title": "Kiirklahvid",

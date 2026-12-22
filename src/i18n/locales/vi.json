@@ -2289,7 +2289,8 @@
             "discoverMegacmdWebdav": "Cầu nối WebDAV cục bộ tới MEGA qua MEGAcmd CLI chính thức. Ẩn danh, chạy trên 127.0.0.1.",
             "discoverOpenDriveWebdav": "Lưu trữ đám mây OpenDrive qua WebDAV",
             "discoverS3Drive": "Đám mây tương thích S3 xây dựng trên Storj (12 GB miễn phí). API S3 tiêu chuẩn không cung cấp hạn mức lưu trữ.",
-            "discoverYandexDiskWebdav": "Lưu trữ đám mây Yandex Disk qua WebDAV (5 GB miễn phí)"
+            "discoverYandexDiskWebdav": "Lưu trữ đám mây Yandex Disk qua WebDAV (5 GB miễn phí)",
+            "sponsorProgram": "{provider} hỗ trợ AeroFTP thông qua {program}."
         },
         "shortcuts": {
             "title": "Phím tắt",

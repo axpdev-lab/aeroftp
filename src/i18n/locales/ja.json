@@ -2289,7 +2289,8 @@
             "discoverMegacmdWebdav": "公式 MEGAcmd CLI を介した MEGA へのローカル WebDAV ブリッジ。匿名、127.0.0.1 上で動作します。",
             "discoverOpenDriveWebdav": "WebDAV 経由の OpenDrive クラウドストレージ",
             "discoverS3Drive": "Storj 上に構築された S3 互換クラウド (12 GB 無料)。ストレージ容量は標準 S3 API では公開されません。",
-            "discoverYandexDiskWebdav": "WebDAV 経由の Yandex Disk クラウドストレージ (5 GB 無料)"
+            "discoverYandexDiskWebdav": "WebDAV 経由の Yandex Disk クラウドストレージ (5 GB 無料)",
+            "sponsorProgram": "{provider} は {program} を通じて AeroFTP を支援しています。"
         },
         "shortcuts": {
             "title": "キーボードショートカット",

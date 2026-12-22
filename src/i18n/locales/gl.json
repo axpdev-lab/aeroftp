@@ -2289,7 +2289,8 @@
             "discoverMegacmdWebdav": "Ponte WebDAV local cara a MEGA mediante a CLI oficial MEGAcmd. Anónima, execútase en 127.0.0.1.",
             "discoverOpenDriveWebdav": "Almacenamento na nube OpenDrive mediante WebDAV",
             "discoverS3Drive": "Nube compatible con S3 construída sobre Storj (12 GB gratis). A API S3 estándar non expón a cota de almacenamento.",
-            "discoverYandexDiskWebdav": "Almacenamento na nube Yandex Disk mediante WebDAV (5 GB gratis)"
+            "discoverYandexDiskWebdav": "Almacenamento na nube Yandex Disk mediante WebDAV (5 GB gratis)",
+            "sponsorProgram": "{provider} apoia AeroFTP a través do programa {program}."
         },
         "shortcuts": {
             "title": "Atallos de teclado",

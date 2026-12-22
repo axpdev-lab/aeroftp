@@ -2289,7 +2289,8 @@
             "discoverMegacmdWebdav": "Lokalny most WebDAV do MEGA przez oficjalne CLI MEGAcmd. Anonimowy, działa na 127.0.0.1.",
             "discoverOpenDriveWebdav": "Pamięć w chmurze OpenDrive przez WebDAV",
             "discoverS3Drive": "Chmura zgodna z S3 zbudowana na Storj (12 GB za darmo). Limit miejsca nie jest udostępniany przez standardowe API S3.",
-            "discoverYandexDiskWebdav": "Pamięć w chmurze Yandex Disk przez WebDAV (5 GB za darmo)"
+            "discoverYandexDiskWebdav": "Pamięć w chmurze Yandex Disk przez WebDAV (5 GB za darmo)",
+            "sponsorProgram": "{provider} wspiera AeroFTP w ramach programu {program}."
         },
         "shortcuts": {
             "title": "Skróty klawiszowe",

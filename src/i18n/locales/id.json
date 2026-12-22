@@ -2289,7 +2289,8 @@
             "discoverMegacmdWebdav": "Jembatan WebDAV lokal ke MEGA melalui CLI resmi MEGAcmd. Anonim, berjalan di 127.0.0.1.",
             "discoverOpenDriveWebdav": "Penyimpanan cloud OpenDrive melalui WebDAV",
             "discoverS3Drive": "Cloud kompatibel S3 yang dibangun di atas Storj (12 GB gratis). Kuota penyimpanan tidak tersedia melalui API S3 standar.",
-            "discoverYandexDiskWebdav": "Penyimpanan cloud Yandex Disk melalui WebDAV (5 GB gratis)"
+            "discoverYandexDiskWebdav": "Penyimpanan cloud Yandex Disk melalui WebDAV (5 GB gratis)",
+            "sponsorProgram": "{provider} mendukung AeroFTP melalui {program}."
         },
         "shortcuts": {
             "title": "Pintasan Keyboard",

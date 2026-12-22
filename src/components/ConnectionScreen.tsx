@@ -15,7 +15,7 @@ import { ProtonModeSwitchDialog } from './ProtonModeSwitchDialog';
 import { protonModeOf, runProtonModeSwitch, type ProtonSwitchPlan } from '../utils/protonModeSwitch';
 import { pickFile, pickSave } from '../utils/pickPath';
 import { gitlabInstanceOf, gitlabOptionsForServer, namesSelfHostedGitLab } from '../utils/gitlabWeb';
-import { FolderOpen, ChevronDown, Save, Copy, Cloud, Check, Settings, Clock, Folder, X, Lock, Eye, EyeOff, ExternalLink, Shield, ShieldCheck, KeyRound, Loader2, Image, Info, Pencil, Link2, ArrowRightLeft, RefreshCw, Usb } from 'lucide-react';
+import { FolderOpen, ChevronDown, Save, Copy, Cloud, Check, Settings, Clock, Folder, X, Lock, Eye, EyeOff, ExternalLink, Shield, ShieldCheck, HandHeart, KeyRound, Loader2, Image, Info, Pencil, Link2, ArrowRightLeft, RefreshCw, Usb } from 'lucide-react';
 import { ConnectionParams, ProviderType, ProviderOptions, DeviceFingerprint, isOAuthProvider, isAeroCloudProvider, isFourSharedProvider, isNativeApiProtocol, isSshProtocol, providerServesQuota, providerSupportsCryptOverlay, ServerProfile } from '../types';
 import type { CryptSecretForm } from '../types';
 import { cryptSecretForms, hydratedSecretForms, secretFormsHalfRecorded } from '../utils/cryptSecretForm';
@@ -6844,6 +6844,12 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
                         <Info size={12} className="shrink-0" />
                         <span>{t('protocol.independentProject', { provider: providerName })}</span>
                     </p>
+                    {disclaimerProvider?.sponsorProgram && (
+                        <p className="text-center text-xs text-gray-400 dark:text-gray-500 flex items-center justify-center gap-1.5">
+                            <HandHeart size={12} className="shrink-0" />
+                            <span>{t('protocol.sponsorProgram', { provider: providerName, program: disclaimerProvider.sponsorProgram })}</span>
+                        </p>
+                    )}
                     {isContact && (
                         <p className="text-center text-xs text-gray-400 dark:text-gray-500 flex items-center justify-center gap-1.5">
                             <ShieldCheck size={12} className="shrink-0 text-emerald-500" />

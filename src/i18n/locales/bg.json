@@ -2289,7 +2289,8 @@
             "discoverMegacmdWebdav": "Локален WebDAV мост към MEGA чрез официалния MEGAcmd CLI. Анонимен, работи на 127.0.0.1.",
             "discoverOpenDriveWebdav": "Облачно хранилище OpenDrive чрез WebDAV",
             "discoverS3Drive": "S3-съвместим облак, изграден върху Storj (12 GB безплатно). Квотата за съхранение не се предоставя от стандартния S3 API.",
-            "discoverYandexDiskWebdav": "Облачно хранилище Yandex Disk чрез WebDAV (5 GB безплатно)"
+            "discoverYandexDiskWebdav": "Облачно хранилище Yandex Disk чрез WebDAV (5 GB безплатно)",
+            "sponsorProgram": "{provider} подкрепя AeroFTP чрез {program}."
         },
         "shortcuts": {
             "title": "Клавишни комбинации",

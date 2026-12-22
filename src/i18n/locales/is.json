@@ -2289,7 +2289,8 @@
             "discoverMegacmdWebdav": "Staðbundin WebDAV brú að MEGA um opinbera MEGAcmd CLI. Nafnlaus, keyrir á 127.0.0.1.",
             "discoverOpenDriveWebdav": "OpenDrive skýjageymsla um WebDAV",
             "discoverS3Drive": "S3-samhæft ský byggt á Storj (12 GB ókeypis). Staðlaða S3 API sýnir ekki geymslukvóta.",
-            "discoverYandexDiskWebdav": "Yandex Disk skýjageymsla um WebDAV (5 GB ókeypis)"
+            "discoverYandexDiskWebdav": "Yandex Disk skýjageymsla um WebDAV (5 GB ókeypis)",
+            "sponsorProgram": "{provider} styður AeroFTP í gegnum verkefnið {program}."
         },
         "shortcuts": {
             "title": "Flýtilyklar",

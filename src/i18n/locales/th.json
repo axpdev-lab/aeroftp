@@ -2289,7 +2289,8 @@
             "discoverMegacmdWebdav": "บริดจ์ WebDAV ภายในไปยัง MEGA ผ่าน MEGAcmd CLI อย่างเป็นทางการ ไม่ระบุตัวตน ทำงานบน 127.0.0.1",
             "discoverOpenDriveWebdav": "พื้นที่จัดเก็บคลาวด์ OpenDrive ผ่าน WebDAV",
             "discoverS3Drive": "คลาวด์ที่เข้ากันได้กับ S3 สร้างบน Storj (ฟรี 12 GB) S3 API มาตรฐานไม่แสดงโควตาพื้นที่จัดเก็บ",
-            "discoverYandexDiskWebdav": "พื้นที่จัดเก็บคลาวด์ Yandex Disk ผ่าน WebDAV (ฟรี 5 GB)"
+            "discoverYandexDiskWebdav": "พื้นที่จัดเก็บคลาวด์ Yandex Disk ผ่าน WebDAV (ฟรี 5 GB)",
+            "sponsorProgram": "{provider} สนับสนุน AeroFTP ผ่าน {program}"
         },
         "shortcuts": {
             "title": "แป้นพิมพ์ลัด",

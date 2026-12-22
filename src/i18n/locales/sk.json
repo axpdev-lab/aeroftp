@@ -2289,7 +2289,8 @@
             "discoverMegacmdWebdav": "Lokálny WebDAV most k MEGA cez oficiálne MEGAcmd CLI. Anonymný, beží na 127.0.0.1.",
             "discoverOpenDriveWebdav": "Cloudové úložisko OpenDrive cez WebDAV",
             "discoverS3Drive": "Cloud kompatibilný s S3 postavený na Storj (12 GB zadarmo). Kvóta úložiska nie je dostupná cez štandardné S3 API.",
-            "discoverYandexDiskWebdav": "Cloudové úložisko Yandex Disk cez WebDAV (5 GB zadarmo)"
+            "discoverYandexDiskWebdav": "Cloudové úložisko Yandex Disk cez WebDAV (5 GB zadarmo)",
+            "sponsorProgram": "{provider} podporuje AeroFTP prostredníctvom programu {program}."
         },
         "shortcuts": {
             "title": "Klávesové skratky",

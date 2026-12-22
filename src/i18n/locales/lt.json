@@ -2289,7 +2289,8 @@
             "discoverMegacmdWebdav": "Vietinis WebDAV tiltas į MEGA per oficialų MEGAcmd CLI. Anoniminis, veikia 127.0.0.1.",
             "discoverOpenDriveWebdav": "OpenDrive debesų saugykla per WebDAV",
             "discoverS3Drive": "Su S3 suderinamas debesis, sukurtas Storj pagrindu (12 GB nemokamai). Standartinė S3 API nepateikia saugyklos kvotos.",
-            "discoverYandexDiskWebdav": "Yandex Disk debesų saugykla per WebDAV (5 GB nemokamai)"
+            "discoverYandexDiskWebdav": "Yandex Disk debesų saugykla per WebDAV (5 GB nemokamai)",
+            "sponsorProgram": "{provider} remia AeroFTP per programą {program}."
         },
         "shortcuts": {
             "title": "Spartieji klavišai",

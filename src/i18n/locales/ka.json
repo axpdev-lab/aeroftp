@@ -2289,7 +2289,8 @@
             "discoverMegacmdWebdav": "ლოკალური WebDAV ხიდი MEGA-სთან ოფიციალური MEGAcmd CLI-ის მეშვეობით. ანონიმური, მუშაობს 127.0.0.1-ზე.",
             "discoverOpenDriveWebdav": "OpenDrive ღრუბლოვანი საცავი WebDAV-ით",
             "discoverS3Drive": "Storj-ზე აგებული S3-თავსებადი ღრუბელი (12 GB უფასოდ). საცავის კვოტა სტანდარტული S3 API-ით არ არის ხელმისაწვდომი.",
-            "discoverYandexDiskWebdav": "Yandex Disk ღრუბლოვანი საცავი WebDAV-ით (5 GB უფასოდ)"
+            "discoverYandexDiskWebdav": "Yandex Disk ღრუბლოვანი საცავი WebDAV-ით (5 GB უფასოდ)",
+            "sponsorProgram": "{provider} მხარს უჭერს AeroFTP-ს პროგრამის {program} მეშვეობით."
         },
         "shortcuts": {
             "title": "კლავიატურის მალსახმობები",

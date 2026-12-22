@@ -2289,7 +2289,8 @@
             "discoverMegacmdWebdav": "Τοπική γέφυρα WebDAV προς το MEGA μέσω του επίσημου MEGAcmd CLI. Ανώνυμη, εκτελείται στο 127.0.0.1.",
             "discoverOpenDriveWebdav": "Αποθήκευση cloud OpenDrive μέσω WebDAV",
             "discoverS3Drive": "Cloud συμβατό με S3 βασισμένο στο Storj (12 GB δωρεάν). Το όριο αποθήκευσης δεν εκτίθεται από το τυπικό S3 API.",
-            "discoverYandexDiskWebdav": "Αποθήκευση cloud Yandex Disk μέσω WebDAV (5 GB δωρεάν)"
+            "discoverYandexDiskWebdav": "Αποθήκευση cloud Yandex Disk μέσω WebDAV (5 GB δωρεάν)",
+            "sponsorProgram": "Η {provider} υποστηρίζει το AeroFTP μέσω του προγράμματος {program}."
         },
         "shortcuts": {
             "title": "Συντομεύσεις πληκτρολογίου",
