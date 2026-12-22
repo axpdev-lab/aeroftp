@@ -2288,7 +2288,8 @@
             "discoverMegacmdWebdav": "MEGArako WebDAV zubi lokala MEGAcmd CLI ofizialaren bidez. Anonimoa, 127.0.0.1 helbidean exekutatzen da.",
             "discoverOpenDriveWebdav": "OpenDrive hodeiko biltegiratzea WebDAV bidez",
             "discoverS3Drive": "Storj-en gainean eraikitako S3rekin bateragarria den hodeia (12 GB doan). S3 API estandarrak ez du biltegiratze-kuota erakusten.",
-            "discoverYandexDiskWebdav": "Yandex Disk hodeiko biltegiratzea WebDAV bidez (5 GB doan)"
+            "discoverYandexDiskWebdav": "Yandex Disk hodeiko biltegiratzea WebDAV bidez (5 GB doan)",
+            "sponsorProgram": "{provider} enpresak AeroFTP babesten du {program} programaren bidez."
         },
         "shortcuts": {
             "title": "Teklatu lasterbideak",

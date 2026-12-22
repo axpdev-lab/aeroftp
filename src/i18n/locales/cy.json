@@ -2288,7 +2288,8 @@
             "discoverMegacmdWebdav": "Pont WebDAV leol i MEGA drwy'r CLI swyddogol MEGAcmd. Dienw, yn rhedeg ar 127.0.0.1.",
             "discoverOpenDriveWebdav": "Storfa cwmwl OpenDrive drwy WebDAV",
             "discoverS3Drive": "Cwmwl sy'n gydnaws ag S3 wedi'i adeiladu ar Storj (12 GB am ddim). Nid yw'r API S3 safonol yn datgelu'r cwota storio.",
-            "discoverYandexDiskWebdav": "Storfa cwmwl Yandex Disk drwy WebDAV (5 GB am ddim)"
+            "discoverYandexDiskWebdav": "Storfa cwmwl Yandex Disk drwy WebDAV (5 GB am ddim)",
+            "sponsorProgram": "Mae {provider} yn cefnogi AeroFTP drwy'r rhaglen {program}."
         },
         "shortcuts": {
             "title": "Llwybrau Byr Bysellfwrdd",

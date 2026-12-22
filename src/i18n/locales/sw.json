@@ -2288,7 +2288,8 @@
             "discoverMegacmdWebdav": "Daraja la WebDAV la ndani kwa MEGA kupitia MEGAcmd CLI rasmi. Bila jina, inaendeshwa kwenye 127.0.0.1.",
             "discoverOpenDriveWebdav": "Hifadhi ya wingu ya OpenDrive kupitia WebDAV",
             "discoverS3Drive": "Wingu linalooana na S3 lililojengwa juu ya Storj (12 GB bure). Kiwango cha hifadhi hakionyeshwi na S3 API ya kawaida.",
-            "discoverYandexDiskWebdav": "Hifadhi ya wingu ya Yandex Disk kupitia WebDAV (5 GB bure)"
+            "discoverYandexDiskWebdav": "Hifadhi ya wingu ya Yandex Disk kupitia WebDAV (5 GB bure)",
+            "sponsorProgram": "{provider} inaunga mkono AeroFTP kupitia {program}."
         },
         "shortcuts": {
             "title": "Njia za Mkato",
