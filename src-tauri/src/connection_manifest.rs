@@ -297,6 +297,15 @@ pub fn preset(raw: &str) -> Option<&'static ConnectionPreset> {
     manifest().presets.iter().find(|p| p.id == id)
 }
 
+/// Whether an S3 profile on this preset is lost without an endpoint. Every
+/// service preset runs on its own host, so a missing endpoint must not fall
+/// back to the one Amazon builds from the region: that signs the request with
+/// this service's access key and sends it to Amazon. Only Amazon S3 itself and
+/// the generic tile (which also serves AWS) have that fallback.
+pub fn s3_preset_needs_endpoint(raw: &str) -> bool {
+    preset(raw).is_some_and(|p| p.protocol == "s3" && !p.generic && p.id != "amazon-s3")
+}
+
 /// The canonical preset id for a stored provider id: an alias of the manifest
 /// (`fastly-object-storage`, `backblaze-b2`, `azure-blob`) becomes its target,
 /// any other id comes back unchanged. One rule for every surface that keys or

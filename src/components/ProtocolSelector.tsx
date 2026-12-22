@@ -1012,24 +1012,38 @@ export const ProtocolFields: React.FC<ProtocolFieldsProps> = ({
             || (providerConfig?.defaults?.endpointTemplate ? t('protocol.endpointTemplateExample', { template: providerConfig.defaults.endpointTemplate.replace(/\{(\w+)\}/g, '<$1>') }) : null)
             || t('protocol.endpointPlaceholder');
 
+        // A service preset with no endpoint yet has no server to list buckets
+        // from: the backend refuses it, and the form asks for the endpoint
+        // before Fetch can be pressed. Amazon S3 and the generic tile build
+        // Amazon's own host from the region, so they need none.
+        const s3EndpointMissing = !!providerConfig && !providerConfig.isGeneric && providerConfig.id !== 'amazon-s3'
+            && !s3EndpointShown.trim();
+        // Where the user types what the endpoint is made of (the endpoint, or
+        // the R2 account ID), the bucket and its Fetch come after it.
+        const bucketAfterEndpoint = presetNeedsUserEndpoint(providerConfig) || hasAccountIdTemplate;
+        const bucketPicker = (
+            <DiscoverableTargetField
+                label={bucketField?.label || t('protocol.bucketNameRequired')}
+                value={options.bucket || ''}
+                onChange={(bucket) => onChange({ ...options, bucket })}
+                onDiscover={discoverS3Targets || (async () => [])}
+                canDiscover={canDiscoverS3Targets && !!discoverS3Targets && !s3EndpointMissing}
+                blockedHint={s3EndpointMissing ? t('toast.fillEndpointCreds') : undefined}
+                disabled={disabled}
+                placeholder={(bucketField?.placeholder && presetText(bucketField.placeholder)) || t('protocol.bucketPlaceholder')}
+                helpText={!isEditing && bucketField?.helpText ? presetText(bucketField.helpText) : undefined}
+                required
+                resetKey={s3DiscoveryResetKey}
+            />
+        );
+
         return (
             <div className="space-y-3 pt-2 border-t border-gray-200 dark:border-gray-700 mt-3">
                 <div className="text-sm font-medium text-gray-700 dark:text-gray-300 flex items-center gap-2">
                     <Bucket size={14} />
                     {providerConfig ? `${providerConfig.name}: ${t('protocol.s3Config')}` : t('protocol.s3Config')}
                 </div>
-                <DiscoverableTargetField
-                    label={bucketField?.label || t('protocol.bucketNameRequired')}
-                    value={options.bucket || ''}
-                    onChange={(bucket) => onChange({ ...options, bucket })}
-                    onDiscover={discoverS3Targets || (async () => [])}
-                    canDiscover={canDiscoverS3Targets && !!discoverS3Targets}
-                    disabled={disabled}
-                    placeholder={(bucketField?.placeholder && presetText(bucketField.placeholder)) || t('protocol.bucketPlaceholder')}
-                    helpText={!isEditing && bucketField?.helpText ? presetText(bucketField.helpText) : undefined}
-                    required
-                    resetKey={s3DiscoveryResetKey}
-                />
+                {!bucketAfterEndpoint && bucketPicker}
 
                 {/* Session token + AssumeRole below are all optional (AWS STS
                     temporary credentials, issue #301). Per Ehud (discussion #347)
@@ -1384,6 +1398,8 @@ export const ProtocolFields: React.FC<ProtocolFieldsProps> = ({
                         )}
                     </div>
                 )}
+
+                {bucketAfterEndpoint && bucketPicker}
 
                 {/* Cleartext endpoint consent. Shown only when the endpoint actually
                     needs it (plain HTTP, not on this machine), and NOT tucked into
