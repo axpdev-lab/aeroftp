@@ -862,6 +862,16 @@ This proves the artifact was built by our CI pipeline from the tagged commit. Re
 
 AeroFTP is free and open source software. If you find it useful, please consider supporting its development:
 
+### Sponsors
+
+AeroFTP is sponsored by [Neon](https://neon.com) through the Neon Open Source Program.
+
+<p align="center">
+  <sub>Sponsored by</sub>
+  <br><br>
+  <a href="https://neon.com"><picture><source media="(prefers-color-scheme: dark)" srcset="icons/sponsors/neon-logo-dark-color.svg"><img src="icons/sponsors/neon-logo-light-color.svg" width="157" height="45" alt="Sponsored by Neon" /></picture></a>
+</p>
+
 ### Donate
 
 - **GitHub Sponsors**: [github.com/sponsors/axpnet](https://github.com/sponsors/axpnet)
