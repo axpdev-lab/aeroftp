@@ -189,3 +189,33 @@ it('drops a queued command whose shell fails to open, without trying again', asy
         vi.useRealTimers();
     }
 });
+
+it('never sends a command to a connected SSH tab that is not the active one', async () => {
+    vi.useFakeTimers();
+    try {
+        await openSshShell();
+        await act(async () => backend.registered.splice(0).forEach(register => register()));
+        // A new local tab, not started, is the active one.
+        await click('button:has(svg.lucide-plus)');
+        await runCommand({ command: 'uname' });
+        await act(async () => backend.registered.splice(0).forEach(register => register()));
+        await settle();
+        expect(written()).toEqual([['pty_write', { sessionId: 'pty-3', data: 'uname\n' }]]);
+
+        // Back on the SSH tab, the command goes there: it is what the user sees.
+        backend.writes = [];
+        const tabs = host.querySelectorAll<SVGElement>('svg.lucide-globe');
+        await act(async () => tabs[0].closest('div')!.click());
+        await runCommand({ command: 'uname' });
+        expect(written()).toEqual([['ssh_shell_write', { sessionId: 'ssh-shell-7', data: 'uname\n' }]]);
+
+        // And from another tab that is not connected, to the local one.
+        backend.writes = [];
+        await click('button:has(svg.lucide-plus)');
+        await runCommand({ command: 'uname' });
+        expect(written()).toEqual([['pty_write', { sessionId: 'pty-3', data: 'uname\n' }]]);
+        expect(backend.spawns).toBe(1);
+    } finally {
+        vi.useRealTimers();
+    }
+});

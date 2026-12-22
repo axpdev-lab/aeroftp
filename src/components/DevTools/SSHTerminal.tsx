@@ -1109,24 +1109,20 @@ export const SSHTerminal: React.FC<SSHTerminalProps> = ({
             // Find active connected tab
             const tabId = activeTabId;
             if (!tabId || !connectedTabs.current.has(tabId)) {
-                // No active terminal: try to find any connected tab
-                const connectedTabIds = Array.from(connectedTabs.current);
-                if (connectedTabIds.length === 0) {
-                    // No connected terminals: auto-create a local tab and queue the command
+                // No active terminal: use a connected local tab. Never an SSH tab the
+                // user is not looking at: the command would run on that server.
+                const localTab = tabs.find(t => t.type === 'local' && connectedTabs.current.has(t.id));
+                if (!localTab) {
+                    // None: auto-create a local tab and queue the command
                     pendingCommandRef.current = { tabId: addTab(), command, insertOnly };
                     return;
                 }
-                // Use the first connected tab
-                const targetTab = connectedTabIds[0];
-                const sessionId = ptySessionIds.current.get(targetTab);
-                const tab = tabs.find(t => t.id === targetTab);
+                const sessionId = ptySessionIds.current.get(localTab.id);
                 const data = insertOnly ? command : command + '\n';
-                if (tab?.type === 'ssh' && sessionId) {
-                    invoke('ssh_shell_write', { sessionId, data }).catch(() => {});
-                } else if (sessionId) {
+                if (sessionId) {
                     invoke('pty_write', { data, sessionId }).catch(() => {});
                 }
-                setActiveTabId(targetTab);
+                setActiveTabId(localTab.id);
                 return;
             }
 
