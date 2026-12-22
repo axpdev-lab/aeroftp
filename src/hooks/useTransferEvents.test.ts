@@ -192,7 +192,7 @@ describe('server-copy events', () => {
 
     it.each([
         ['complete', 'success'],
-        ['cancelled', 'error'],
+        ['cancelled', 'cancelled'],
         ['error', 'error'],
     ])('closes the card and the activity on %s', async (eventType, status) => {
         const options = await mount(queueWith({ id: 'q1', filename: 'x', status: 'pending' }));

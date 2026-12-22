@@ -2908,18 +2908,21 @@ impl S3Provider {
         // write-back on the Filen Desktop preset. HEAD transfers headers only.
         let source_meta = self.stat(from).await?;
         stop_before_write(observer)?;
-        self.copy_with_source_meta(from, to, record_validation, source_meta)
+        self.copy_with_source_meta(from, to, record_validation, source_meta, observer)
             .await
     }
 
     /// [`Self::copy_prepared_source`] once the source HEAD is known, so a
-    /// caller that has already read it does not send it twice.
+    /// caller that has already read it does not send it twice. A Stop asked
+    /// of `observer` meanwhile writes no marker in place of a refused copy,
+    /// and copies no further part of a multipart copy.
     async fn copy_with_source_meta(
         &mut self,
         from: &str,
         to: &str,
         record_validation: bool,
         source_meta: RemoteEntry,
+        observer: &dyn ServerCopyObserver,
     ) -> Result<(), ProviderError> {
         let from_key = from.trim_start_matches('/');
         let to_key = to.trim_start_matches('/');
@@ -2954,6 +2957,7 @@ impl S3Provider {
                 {
                     match self.empty_marker_etag(from_key).await {
                         Some(etag) => {
+                            stop_before_write(observer)?;
                             self.put_folder_marker_as_copy(to_key).await?;
                             // Bind a later rename delete of the source to
                             // this validation: the DELETE carries the ETag
@@ -2992,6 +2996,7 @@ impl S3Provider {
             source_size,
             content_type.as_deref(),
             source_mtime,
+            observer,
         )
         .await
     }
@@ -5600,7 +5605,9 @@ impl S3Provider {
     ///    headers): `x-amz-copy-source` + `x-amz-copy-source-range`.
     /// 4. Collect ETags, sort by part number, `CompleteMultipartUpload`.
     /// 5. On any error along the way, `AbortMultipartUpload` best-effort
-    ///    so we don't leak server-side storage cost.
+    ///    so we don't leak server-side storage cost. A Stop asked of
+    ///    `observer` does the same before the next group of parts and before
+    ///    the completion, and ends as `Cancelled`: no object was made.
     ///
     /// Caller must have validated `self.connected`. The destination
     /// `to_key` should be the trimmed key (no leading `/`).
@@ -5611,6 +5618,7 @@ impl S3Provider {
         source_size: u64,
         content_type: Option<&str>,
         source_mtime: Option<String>,
+        observer: &dyn ServerCopyObserver,
     ) -> Result<(), ProviderError> {
         let copy_source = self.copy_source(from_key);
 
@@ -5631,6 +5639,12 @@ impl S3Provider {
         let mut cursor = planned.into_iter();
 
         loop {
+            if let Err(stopped) = stop_before_write(observer) {
+                let _ = self
+                    .abort_multipart_upload_internal(to_key, &upload_id)
+                    .await;
+                return Err(stopped);
+            }
             let mut joinset = tokio::task::JoinSet::new();
             for _ in 0..max_parallel {
                 let Some((part_number, range_start, range_end_inclusive)) = cursor.next() else {
@@ -6632,7 +6646,10 @@ impl S3Provider {
         }
         // The listings above are waits: a Stop during them copies nothing.
         stop_before_write(observer)?;
-        match self.copy_with_source_meta(marker, to, false, meta).await {
+        match self
+            .copy_with_source_meta(marker, to, false, meta, observer)
+            .await
+        {
             // A copy refused for a capability reason writes the marker the
             // way `mkdir` does, as the folder loop does, but only when a HEAD
             // names its length as 0: `stat` reads a missing length as 0, and
@@ -8623,7 +8640,8 @@ impl StorageProvider for S3Provider {
                 if observer.should_stop() {
                     return Err(ProviderError::Cancelled);
                 }
-                self.copy_with_source_meta(from, to, false, meta).await?;
+                self.copy_with_source_meta(from, to, false, meta, observer)
+                    .await?;
                 let shown = shown_path(from.trim_start_matches('/'), &self.sent_secrets());
                 observer.object_done(&shown, Some(size));
                 Ok(())
@@ -14993,6 +15011,111 @@ mod tests {
             .map(String::as_str)
             .filter(|r| r.starts_with("PUT "))
             .collect()
+    }
+
+    /// CodeRabbit on #1752: a Stop while Coritan refuses the marker's
+    /// CopyObject with 404 writes no marker in its place, and the copy of a
+    /// folder ends as stopped.
+    #[tokio::test]
+    async fn a_stop_during_a_refused_marker_copy_writes_no_marker() {
+        struct StopAtCopy(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+        impl ServerCopyObserver for StopAtCopy {
+            fn planned(&self, _: u64, _: Option<u64>) {}
+            fn object_done(&self, _: &str, _: Option<u64>) {}
+            fn should_stop(&self) -> bool {
+                let log = self.0.lock().unwrap();
+                log.iter().any(|r| r == "PUT /test-bucket/dst/ copy")
+            }
+        }
+        let (mut provider, log) = provider_for_marker_copy(true, false).await;
+        let observer = StopAtCopy(std::sync::Arc::clone(&log));
+        let outcome = provider
+            .server_side_copy_observed("/src/", "/dst/", &observer)
+            .await;
+        assert!(
+            matches!(outcome, Err(ProviderError::Cancelled)),
+            "{outcome:?}"
+        );
+        let log = log.lock().unwrap().clone();
+        assert_eq!(puts(&log), ["PUT /test-bucket/dst/ copy"], "{log:?}");
+    }
+
+    /// The same class for an object past 5 GiB: a Stop during a group of
+    /// parts copies no further one, completes nothing and aborts the upload.
+    #[tokio::test]
+    async fn a_stop_during_a_multipart_copy_aborts_the_upload() {
+        use std::sync::{Arc, Mutex};
+        let log: Arc<Mutex<Vec<String>>> = Arc::default();
+        let seen = Arc::clone(&log);
+        let app =
+            axum::Router::new().fallback(axum::routing::any(move |req: axum::extract::Request| {
+                let seen = Arc::clone(&seen);
+                async move {
+                    let method = req.method().to_string();
+                    let query = req.uri().query().unwrap_or("").to_string();
+                    let body = match method.as_str() {
+                        "POST" if query.contains("uploads") => {
+                            "<InitiateMultipartUploadResult><UploadId>U1</UploadId></InitiateMultipartUploadResult>"
+                        }
+                        "PUT" => "<CopyPartResult><ETag>\"part\"</ETag></CopyPartResult>",
+                        "POST" => "<CompleteMultipartUploadResult><ETag>\"all\"</ETag></CompleteMultipartUploadResult>",
+                        _ => "",
+                    };
+                    let status = if method == "DELETE" { 204 } else { 200 };
+                    seen.lock().unwrap().push(format!("{method} {query}"));
+                    axum::response::Response::builder()
+                        .status(status)
+                        .body(axum::body::Body::from(body))
+                        .unwrap()
+                }
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.ok() });
+        let mut provider = make_provider(Some(&format!("http://{addr}")));
+        provider.connected = true;
+        let group = provider.effective_upload_concurrency();
+        let size = S3Provider::COPY_MULTIPART_PART_SIZE * (group as u64 * 2);
+
+        struct StopAtPart(Arc<Mutex<Vec<String>>>, bool);
+        impl ServerCopyObserver for StopAtPart {
+            fn planned(&self, _: u64, _: Option<u64>) {}
+            fn object_done(&self, _: &str, _: Option<u64>) {}
+            fn should_stop(&self) -> bool {
+                self.1 && self.0.lock().unwrap().iter().any(|r| r.starts_with("PUT"))
+            }
+        }
+        for stops in [false, true] {
+            log.lock().unwrap().clear();
+            let outcome = provider
+                .server_side_copy_multipart(
+                    "big",
+                    "copy",
+                    size,
+                    None,
+                    None,
+                    &StopAtPart(Arc::clone(&log), stops),
+                )
+                .await;
+            let log = log.lock().unwrap().clone();
+            let count = |method: &str| log.iter().filter(|r| r.starts_with(method)).count();
+            if stops {
+                assert!(
+                    matches!(outcome, Err(ProviderError::Cancelled)),
+                    "{outcome:?}"
+                );
+                assert_eq!(
+                    (count("PUT"), count("POST"), count("DELETE")),
+                    (group, 1, 1)
+                );
+            } else {
+                outcome.expect("whole copy");
+                assert_eq!(
+                    (count("PUT"), count("POST"), count("DELETE")),
+                    (group * 2, 2, 0)
+                );
+            }
+        }
     }
 
     /// Coritan answers 404 NoSuchKey to a CopyObject from a folder marker,

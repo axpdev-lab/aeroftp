@@ -103,10 +103,6 @@ impl ServerCopyObserver for NoopServerCopyObserver {
     }
 }
 
-/// What a copy stopped by the user leaves behind: a copy never touches its
-/// source, and the objects already copied stay at the destination, which a
-/// new copy then finds occupied. `total` is 0 when the provider did not count
-/// the objects, and then neither number is stated.
 /// The end of a copy whose wait was stopped after the server accepted it as
 /// a job of its own: the job may still write `to`. Starts like every stop
 /// message, which is how the GUI tells a stop from a failure.
@@ -117,6 +113,21 @@ pub fn stopped_waiting_message(from: &str, to: &str) -> String {
     )
 }
 
+/// [`stopped_copy_message`] for a counted copy stopped while the server was
+/// still copying one of its objects.
+pub fn stopped_mid_object_message(copied: u64, total: u64, from: &str, to: &str) -> String {
+    format!(
+        "Copy of {from} stopped after {copied} of {total} objects, while the server was still \
+         copying the next one, which it may still complete: {from} is unchanged, and the copies \
+         stay under {to}, possibly beside objects others wrote there: check {to} before removing \
+         anything or copying again"
+    )
+}
+
+/// What a copy stopped by the user leaves behind: a copy never touches its
+/// source, and the objects already copied stay at the destination, which a
+/// new copy then finds occupied. `total` is 0 when the provider did not count
+/// the objects, and then neither number is stated.
 pub fn stopped_copy_message(copied: u64, total: u64, from: &str, to: &str) -> String {
     if total == 0 {
         format!(

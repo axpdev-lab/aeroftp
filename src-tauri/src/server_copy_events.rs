@@ -20,7 +20,9 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
-use crate::providers::server_copy_progress::{stopped_copy_message, stopped_waiting_message};
+use crate::providers::server_copy_progress::{
+    stopped_copy_message, stopped_mid_object_message, stopped_waiting_message,
+};
 use crate::providers::{ProviderError, ServerCopyObserver};
 use crate::transfer_dag_single_file::CopyDecision;
 use crate::transfer_event_sink::TransferEventSink;
@@ -186,7 +188,10 @@ impl ServerCopyEvents {
                 Ok(())
             }
             Err(ProviderError::Cancelled) => {
-                let message = if self.job_continues.load(Ordering::SeqCst) {
+                let message = if self.job_continues.load(Ordering::SeqCst) && total > 1 {
+                    // One object of a walk: the server finishes that one only.
+                    stopped_mid_object_message(copied, total, &self.from, &self.to)
+                } else if self.job_continues.load(Ordering::SeqCst) {
                     stopped_waiting_message(&self.from, &self.to)
                 } else {
                     stopped_copy_message(copied, total, &self.from, &self.to)
@@ -311,6 +316,25 @@ mod tests {
         assert_eq!((progress.speed_bps, progress.eta_seconds), (0, 0));
         assert_eq!(server_copy_progress("id", "d", "/d", 0, 0).percentage, 0);
         assert_eq!(server_copy_progress("id", "d", "/d", 4, 4).percentage, 100);
+    }
+
+    /// A Stop while the server copies one object of a folder says how many
+    /// were copied and that only that object may still arrive, not that the
+    /// server goes on with the whole copy.
+    #[test]
+    fn a_stop_inside_a_counted_copy_names_the_object_still_being_copied() {
+        let (_, events) = events_for(true);
+        events.planned(5, None);
+        events.object_done("docs/a", None);
+        events.server_job_continues();
+        let message = events.finished(Err(ProviderError::Cancelled)).unwrap_err();
+        assert!(message.starts_with("Copy of "), "{message}");
+        assert!(
+            message.contains("stopped after 1 of 5 objects"),
+            "{message}"
+        );
+        assert!(message.contains("may still complete"), "{message}");
+        assert!(!message.contains("stopped being watched"), "{message}");
     }
 
     #[test]

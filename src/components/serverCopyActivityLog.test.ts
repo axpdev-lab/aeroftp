@@ -89,7 +89,7 @@ describe('one Activity Log entry for each server copy', () => {
         await mountEvents(f);
         const stopped = 'Copy of /remote/a.txt stopped after 2 of 5 objects';
         backendCopy(f, lifecycle('cancelled', stopped), () => { throw new Error(stopped); });
-        expect(await paste(f)).toEqual([expect.objectContaining({ status: 'error', message: stopped })]);
+        expect(await paste(f)).toEqual([expect.objectContaining({ status: 'cancelled', message: stopped })]);
         expect(f.notify.warningToastOnly).toHaveBeenCalledWith('toast.copyStopped', expect.stringContaining('stopped after 2 of 5 objects'));
         expect(f.notify.warning).not.toHaveBeenCalled();
     });
@@ -111,6 +111,28 @@ describe('one Activity Log entry for each server copy', () => {
         expect(await paste(f)).toEqual([expect.objectContaining({ status: 'success', message: 'Copied server-side' })]);
         expect(f.notify.infoToastOnly).toHaveBeenCalledWith('toast.copyCompleted', 'a.txt');
         expect(f.notify.info).not.toHaveBeenCalled();
+    });
+
+    // CodeRabbit on #1752: nothing orders the command's answer after its
+    // events, so a start can arrive once the paste has reported the end.
+    it.each([
+        ['stopped', 'cancelled', 'Copy of /remote/a.txt stopped after 2 of 5 objects'],
+        ['failed', 'error', 'Failed to copy: permission denied'],
+        ['completed', 'complete', 'Copied server-side'],
+    ])('writes one entry for a %s copy whose events arrive after its answer', async (_, terminal, message) => {
+        const f = fixture({ folders: { [REMOTE]: [remote('a.txt')] } });
+        await mountEvents(f);
+        let late: Record<string, unknown>[] = [];
+        const events = lifecycle(terminal, message);
+        backendCopy(f, (id, from, to) => { late = events(id, from, to); return []; }, () => {
+            if (terminal !== 'complete') throw new Error(message);
+        });
+        const entries = await paste(f);
+        expect(entries).toHaveLength(1);
+        const before = structuredClone(f.activityLogEntries);
+        await act(async () => { for (const payload of late) listeners.get('transfer_event')!({ payload }); });
+        expect(late).toHaveLength(2);
+        expect(f.activityLogEntries).toEqual(before);
     });
 
     it('logs a copy refused before its start, which has no entry of its own', async () => {

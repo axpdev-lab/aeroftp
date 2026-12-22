@@ -620,10 +620,11 @@ export function useTransferEvents(options: UseTransferEventsOptions) {
           dispatchTransferToast({ summary });
         };
         if (data.event_type === 'start') {
-          optRef.current.onTransferStart?.();
           // From here the copy's own events write and close its Activity Log
-          // entry: the paste reports the outcome as a toast only.
-          noteServerCopyLogOwner(data.transfer_id);
+          // entry: the paste reports the outcome as a toast only. A start that
+          // arrives after the paste reported the end opens nothing.
+          if (!noteServerCopyLogOwner(data.transfer_id)) return;
+          optRef.current.onTransferStart?.();
           // The backend sends `<from> -> <to>` with `path` = `<from>`: the
           // destination is what follows that exact prefix, so a " -> " inside
           // either name stays part of the name.
@@ -685,7 +686,8 @@ export function useTransferEvents(options: UseTransferEventsOptions) {
           const logId = transferIdToLogId.current.get(data.transfer_id);
           if (logId) {
             activityLog.updateEntry(logId, {
-              status: data.event_type === 'complete' ? 'success' : 'error',
+              // A Stop the user asked for is not a failure.
+              status: data.event_type === 'complete' ? 'success' : data.event_type,
               message: data.message || '',
             });
             transferIdToLogId.current.delete(data.transfer_id);

@@ -250,7 +250,7 @@ pub struct ProviderState {
     /// A copy starts from its own clear flag instead of clearing the shared
     /// ones, which another transfer may still be honouring; the GUI's Stop
     /// and hard cancel raise every flag here as they raise the shared ones.
-    server_copy_stops: std::sync::Mutex<HashMap<String, Arc<AtomicBool>>>,
+    server_copy_stops: std::sync::Mutex<Vec<Arc<AtomicBool>>>,
     /// Cancellation token cloned into async retry waits so user cancel wakes them immediately.
     cancel_token: Mutex<CancellationToken>,
     /// Held GitHub App installation token: never crosses IPC.
@@ -312,7 +312,7 @@ impl ProviderState {
             config: Arc::new(Mutex::new(None)),
             cancel_flag: Arc::new(AtomicBool::new(false)),
             batch_stop_flag: Arc::new(AtomicBool::new(false)),
-            server_copy_stops: std::sync::Mutex::new(HashMap::new()),
+            server_copy_stops: std::sync::Mutex::new(Vec::new()),
             cancel_token: Mutex::new(CancellationToken::new()),
             held_github_app_token: Mutex::new(None),
             in_flight_transfers: Arc::new(AtomicUsize::new(0)),
@@ -1091,28 +1091,26 @@ impl ProviderState {
         self.stop_server_copies();
     }
 
-    /// A clear Stop flag for the server copy `transfer_id`, raised by the
-    /// next Stop or cancel and by nothing else. A server copy stops between
-    /// two objects, so the soft Stop and the hard cancel mean the same to it.
-    fn register_server_copy(&self, transfer_id: &str) -> Arc<AtomicBool> {
+    /// A clear Stop flag for one server copy, raised by the next Stop or
+    /// cancel and by nothing else. A server copy stops between two objects,
+    /// so the soft Stop and the hard cancel mean the same to it. Every
+    /// running copy has its own entry, whatever transfer id its caller chose:
+    /// two copies with one id are both stopped.
+    fn register_server_copy(&self) -> Arc<AtomicBool> {
         let flag = Arc::new(AtomicBool::new(false));
         self.server_copy_stops
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(transfer_id.to_string(), Arc::clone(&flag));
+            .push(Arc::clone(&flag));
         flag
     }
 
-    /// Forget the flag of `transfer_id` once its copy has ended.
-    fn unregister_server_copy(&self, transfer_id: &str, flag: &Arc<AtomicBool>) {
-        let mut stops = self
-            .server_copy_stops
+    /// Forget `flag` once its copy has ended.
+    fn unregister_server_copy(&self, flag: &Arc<AtomicBool>) {
+        self.server_copy_stops
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        // A later copy that reused the id owns the entry now.
-        if stops.get(transfer_id).is_some_and(|f| Arc::ptr_eq(f, flag)) {
-            stops.remove(transfer_id);
-        }
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retain(|held| !Arc::ptr_eq(held, flag));
     }
 
     fn stop_server_copies(&self) {
@@ -1120,7 +1118,7 @@ impl ProviderState {
             .server_copy_stops
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .values()
+            .iter()
         {
             flag.store(true, Ordering::Relaxed);
         }
@@ -9875,7 +9873,7 @@ async fn run_server_copy(
     // connection may still be honouring.
     let transfer_id =
         transfer_id.unwrap_or_else(|| format!("server-copy-{}", uuid::Uuid::new_v4()));
-    let stop = ServerCopyStopRegistration::new(state, &transfer_id);
+    let stop = ServerCopyStopRegistration::new(state);
 
     let target = state.pin_gui_target(expected_gui_target).await?;
     // Fail-closed: a raw server-side copy while the overlay is unwrapped would
@@ -9953,24 +9951,21 @@ async fn run_server_copy(
 /// every exit of the command.
 struct ServerCopyStopRegistration<'a> {
     state: &'a ProviderState,
-    transfer_id: String,
     flag: Arc<AtomicBool>,
 }
 
 impl<'a> ServerCopyStopRegistration<'a> {
-    fn new(state: &'a ProviderState, transfer_id: &str) -> Self {
+    fn new(state: &'a ProviderState) -> Self {
         Self {
             state,
-            transfer_id: transfer_id.to_string(),
-            flag: state.register_server_copy(transfer_id),
+            flag: state.register_server_copy(),
         }
     }
 }
 
 impl Drop for ServerCopyStopRegistration<'_> {
     fn drop(&mut self) {
-        self.state
-            .unregister_server_copy(&self.transfer_id, &self.flag);
+        self.state.unregister_server_copy(&self.flag);
     }
 }
 
@@ -25837,7 +25832,7 @@ mod tests {
         let state = ProviderState::new();
         state.request_batch_stop();
         {
-            let copy = ServerCopyStopRegistration::new(&state, "copy-a");
+            let copy = ServerCopyStopRegistration::new(&state);
             assert!(!copy.flag.load(Ordering::SeqCst), "no inherited Stop");
             assert!(
                 state.batch_stop_flag.load(Ordering::SeqCst),
@@ -25849,20 +25844,26 @@ mod tests {
         assert!(state.server_copy_stops.lock().unwrap().is_empty());
 
         let _ = state.reset_cancel_state().await;
-        let copy = ServerCopyStopRegistration::new(&state, "copy-b");
+        let copy = ServerCopyStopRegistration::new(&state);
         let _ = state.reset_cancel_state().await;
         state.request_cancel().await;
         assert!(
             copy.flag.load(Ordering::SeqCst),
             "the hard cancel reaches it"
         );
-
-        // An id reused while the first copy runs: the first one's end must
-        // not drop the second one's flag.
-        let again = ServerCopyStopRegistration::new(&state, "copy-b");
         drop(copy);
+
+        // CodeRabbit on #1752: copies that overlap are all stopped, whatever
+        // ids they were given, and the end of one keeps the others' entries.
+        let first = ServerCopyStopRegistration::new(&state);
+        let second = ServerCopyStopRegistration::new(&state);
+        let third = ServerCopyStopRegistration::new(&state);
+        drop(second);
         state.request_batch_stop();
-        assert!(again.flag.load(Ordering::SeqCst));
+        assert!(first.flag.load(Ordering::SeqCst));
+        assert!(third.flag.load(Ordering::SeqCst));
+        drop((first, third));
+        assert!(state.server_copy_stops.lock().unwrap().is_empty());
     }
 
     /// CodeRabbit on #1752: a Stop pressed while a server copy waits for the
@@ -25947,6 +25948,50 @@ mod tests {
         copied.expect("the copy ends with its job");
         assert_eq!(log.disconnects.load(Ordering::SeqCst), 1);
         assert!(state.provider.lock().await.is_none());
+    }
+
+    /// CodeRabbit on #1752: two commands that overlap with one transfer id
+    /// are both reached by the global Stop.
+    #[tokio::test]
+    async fn a_stop_reaches_every_copy_that_shares_a_transfer_id() {
+        struct Quiet;
+        impl TransferEventSink for Quiet {
+            fn emit_transfer_event(&self, _: crate::TransferEvent) {}
+        }
+        let (wanderer, log) = Wanderer::in_folder(ProviderType::Sftp, "/work");
+        let state = ProviderState::new();
+        *state.provider.lock().await = Some(Box::new(wanderer));
+        let held = state.provider.lock().await;
+        let copy = |from: &str| {
+            run_server_copy(
+                &state,
+                Arc::new(Quiet),
+                from.to_string(),
+                "/work/z.txt".to_string(),
+                Some("one-id".to_string()),
+                None,
+            )
+        };
+        let stop_then_release = async {
+            while state.server_copy_stops.lock().unwrap().len() < 2 {
+                tokio::task::yield_now().await;
+            }
+            state.request_batch_stop();
+            drop(held);
+        };
+        let (first, second, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(copy("/work/a.txt"), copy("/work/b.txt"), stop_then_release)
+        })
+        .await
+        .expect("both copies are registered");
+        for (outcome, from) in [(first, "/work/a.txt"), (second, "/work/b.txt")] {
+            let message = outcome.expect_err("a stopped copy is not a success");
+            assert!(
+                message.starts_with(&format!("Copy of {from} stopped")),
+                "{message}"
+            );
+        }
+        assert!(log.requests().is_empty(), "{:?}", log.requests());
     }
 
     /// The two Stop levels reach different flags. The soft one must leave

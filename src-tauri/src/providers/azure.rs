@@ -1543,14 +1543,17 @@ impl AzureProvider {
     /// never overwritten ([`ProviderError::AlreadyExists`]). Once the service
     /// accepted the copy, a failure to confirm it is a partial copy: the
     /// destination may already hold it, so it is never retried another way.
+    /// A Stop asked of `observer` ends that wait as `Cancelled`; the accepted
+    /// job is not told to it, as the caller goes on using this provider.
     async fn copy_blob(
         &self,
         from: &str,
         to: &str,
         only_if_absent: bool,
+        observer: &dyn super::ServerCopyObserver,
     ) -> Result<(), ProviderError> {
         if let Some(pending) = self.start_copy_blob(from, to, only_if_absent).await? {
-            pending.confirm(&super::NoopServerCopyObserver).await?;
+            pending.confirm(observer).await?;
         }
         Ok(())
     }
@@ -1797,10 +1800,21 @@ impl AzureProvider {
                 return Err(ProviderError::Cancelled);
             }
             let name = format!("{source}/{inside}");
-            if let Err(error) = self
-                .copy_blob(&format!("/{name}"), &format!("/{target}/{inside}"), true)
-                .await
-            {
+            let outcome = self
+                .copy_blob(
+                    &format!("/{name}"),
+                    &format!("/{target}/{inside}"),
+                    true,
+                    observer,
+                )
+                .await;
+            // A Stop while the service copies this blob is a stop, not a
+            // failed copy.
+            if matches!(outcome, Err(ProviderError::Cancelled)) {
+                info!("Server copy of {source} stopped while {name} was being copied");
+                return Err(ProviderError::Cancelled);
+            }
+            if let Err(error) = outcome {
                 return Err(partial_blob_copy(
                     copied, total, &source, &target, &name, error,
                 ));
@@ -4134,7 +4148,14 @@ mod tests {
             config.endpoint = Some(format!("http://{addr}"));
             let mut provider = AzureProvider::new(config);
             provider.connected = true;
-            let outcome = provider.copy_blob("/a.txt", "/b.txt", false).await;
+            let outcome = provider
+                .copy_blob(
+                    "/a.txt",
+                    "/b.txt",
+                    false,
+                    &crate::providers::NoopServerCopyObserver,
+                )
+                .await;
             assert_eq!(
                 outcome.is_ok(),
                 confirmed,
@@ -4200,7 +4221,12 @@ mod tests {
             for error in [
                 provider.put_marker("/e", true).await.unwrap_err(),
                 provider
-                    .copy_blob("/d/a.txt", "/e/a.txt", true)
+                    .copy_blob(
+                        "/d/a.txt",
+                        "/e/a.txt",
+                        true,
+                        &crate::providers::NoopServerCopyObserver,
+                    )
                     .await
                     .unwrap_err(),
             ] {
@@ -4279,7 +4305,14 @@ mod tests {
         config.endpoint = Some(format!("http://{addr}"));
         let mut provider = AzureProvider::new(config);
         provider.connected = true;
-        let outcome = provider.copy_blob("/a.txt", "/b.txt", false).await;
+        let outcome = provider
+            .copy_blob(
+                "/a.txt",
+                "/b.txt",
+                false,
+                &crate::providers::NoopServerCopyObserver,
+            )
+            .await;
         let Err(error @ ProviderError::PartialCopy(_)) = outcome else {
             panic!("{outcome:?}");
         };
@@ -4485,6 +4518,99 @@ mod tests {
             "{outcome:?}"
         );
         assert!(watch.continues.load(Ordering::SeqCst));
+    }
+
+    /// CodeRabbit on #1752: a Stop while the service still copies a blob of
+    /// a folder ends the wait as a stop that says the service goes on, and
+    /// the walk never says that the whole copy was handed over.
+    #[tokio::test]
+    async fn a_stop_ends_the_wait_for_a_pending_blob_of_a_folder() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        #[derive(Default)]
+        struct Watch {
+            stop: Arc<AtomicBool>,
+            continues: AtomicBool,
+            accepted: AtomicBool,
+            done: std::sync::Mutex<Vec<String>>,
+        }
+        impl crate::providers::ServerCopyObserver for Watch {
+            fn planned(&self, _: u64, _: Option<u64>) {}
+            fn object_done(&self, key: &str, _: Option<u64>) {
+                self.done.lock().unwrap().push(key.to_string());
+            }
+            fn should_stop(&self) -> bool {
+                self.stop.load(Ordering::SeqCst)
+            }
+            fn server_job_continues(&self) {
+                self.continues.store(true, Ordering::SeqCst);
+            }
+            fn server_job_accepted(&self) {
+                self.accepted.store(true, Ordering::SeqCst);
+            }
+        }
+        let watch = Watch::default();
+        let copy_sent = Arc::clone(&watch.stop);
+        let app =
+            axum::Router::new().fallback(axum::routing::any(move |req: axum::extract::Request| {
+                let copy_sent = Arc::clone(&copy_sent);
+                async move {
+                    let query = req.uri().query().unwrap_or("").replace("%2F", "/");
+                    let builder = axum::response::Response::builder();
+                    let copies = req.headers().contains_key("x-ms-copy-source");
+                    let (builder, body) = match (req.method().as_str(), req.uri().path()) {
+                        ("GET", _) if query.contains("prefix=d/") => (
+                            builder.status(200),
+                            "<EnumerationResults><Blobs><Blob><Name>d/a.txt</Name><Properties><Content-Length>4</Content-Length></Properties></Blob></Blobs></EnumerationResults>",
+                        ),
+                        ("GET", _) => (
+                            builder.status(200),
+                            "<EnumerationResults><Blobs></Blobs></EnumerationResults>",
+                        ),
+                        ("PUT", _) if copies => {
+                            // The Stop is pressed while Azure takes the copy.
+                            copy_sent.store(true, Ordering::SeqCst);
+                            (
+                                builder
+                                    .status(202)
+                                    .header("x-ms-copy-id", "C1")
+                                    .header("x-ms-copy-status", "pending"),
+                                "",
+                            )
+                        }
+                        ("PUT", _) => (builder.status(201), ""),
+                        ("HEAD", "/mycontainer/e/a.txt") => (
+                            builder
+                                .status(200)
+                                .header("x-ms-copy-id", "C1")
+                                .header("x-ms-copy-status", "pending"),
+                            "",
+                        ),
+                        _ => (builder.status(404), ""),
+                    };
+                    builder.body(axum::body::Body::from(body)).unwrap()
+                }
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.ok() });
+        let mut config = test_config();
+        config.endpoint = Some(format!("http://{addr}"));
+        let mut provider = AzureProvider::new(config);
+        provider.connected = true;
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            provider.server_side_copy_observed("/d", "/e", &watch),
+        )
+        .await
+        .expect("the Stop ends the wait");
+        assert!(
+            matches!(outcome, Err(ProviderError::Cancelled)),
+            "{outcome:?}"
+        );
+        assert!(watch.continues.load(Ordering::SeqCst));
+        assert!(!watch.accepted.load(Ordering::SeqCst));
+        assert_eq!(*watch.done.lock().unwrap(), vec!["/e/"]);
     }
 
     #[tokio::test]

@@ -36,20 +36,35 @@ export function isServerCopyStoppedError(error: unknown): boolean {
 // lifecycle events write and close its Activity Log entry
 // (useTransferEvents), so the paste that ran it reports the outcome as a toast
 // only. A copy refused before its start (target pin, crypt guard, not
-// connected) has no entry yet, and the paste logs it. Bounded for an id the
-// paste never takes back: past 200 ids, only the latest 100 stay.
+// connected) has no entry yet, and the paste logs it.
+//
+// The command's answer and its events reach the webview by different ways,
+// with no order between them: whichever of the two sides comes first owns the
+// entry, and the other one finds that out. Bounded for ids the other side
+// never asks about: past 200 ids, only the latest 100 stay.
 const loggedServerCopies = new Set<string>();
+const settledServerCopies = new Set<string>();
 
-/** Record that `transferId`'s lifecycle events own its Activity Log entry. */
-export function noteServerCopyLogOwner(transferId: string): void {
-  loggedServerCopies.add(transferId);
-  if (loggedServerCopies.size > 200) {
-    for (const id of [...loggedServerCopies].slice(0, loggedServerCopies.size - 100)) loggedServerCopies.delete(id);
+function remember(ids: Set<string>, id: string): void {
+  ids.add(id);
+  if (ids.size > 200) {
+    for (const old of [...ids].slice(0, ids.size - 100)) ids.delete(old);
   }
 }
 
-/** Whether `transferId`'s lifecycle events own its Activity Log entry; the
- *  record is consumed, as the paste asks once per copy. */
+/** Claim `transferId`'s Activity Log entry for its lifecycle events. False
+ *  when the paste already reported the end of that copy: a `start` this late
+ *  opens neither an entry nor a card. */
+export function noteServerCopyLogOwner(transferId: string): boolean {
+  if (settledServerCopies.has(transferId)) return false;
+  remember(loggedServerCopies, transferId);
+  return true;
+}
+
+/** Whether `transferId`'s lifecycle events own its Activity Log entry. The
+ *  paste asks once, when the copy has ended; from then on the copy is settled,
+ *  and when no `start` had arrived the entry is the paste's to write. */
 export function takeServerCopyLogOwner(transferId: string): boolean {
+  remember(settledServerCopies, transferId);
   return loggedServerCopies.delete(transferId);
 }
