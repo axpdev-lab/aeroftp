@@ -54,9 +54,6 @@ fn shown_path(path: &str, sent: &SentSecrets) -> String {
     text_without_sent_values(path, sent, "a path")
 }
 
-/// `text` with this session's sent values removed, or `what` withheld when
-/// a value cannot be cut out (too short to redact, or a retired token that
-/// is no longer known).
 /// [`single_strong_etag`], with the quotes a server left out put back. `stat`
 /// strips them, so a source copied by CopyObject is recorded with quotes
 /// either way: read verbatim, its check before the delete would find no tag
@@ -182,6 +179,9 @@ fn logged_headers<'a>(
         .collect()
 }
 
+/// `text` with this session's sent values removed, or `what` withheld when
+/// a value cannot be cut out (too short to redact, or a retired token that
+/// is no longer known).
 fn text_without_sent_values(text: &str, sent: &SentSecrets, what: &str) -> String {
     if sent.missing_token {
         return format!("{what}, withheld: a session token it may repeat is no longer known");
@@ -5050,10 +5050,13 @@ impl S3Provider {
         let mut canonical_headers = String::new();
         for header in &signed_headers {
             if let Some(value) = headers.get(*header) {
+                // SigV4 signs a run of spaces as one; the header itself goes
+                // out as it is.
+                let value: Vec<&str> = value.split(' ').filter(|part| !part.is_empty()).collect();
                 canonical_headers.push_str(&format!(
                     "{}:{}\n",
                     header.to_lowercase(),
-                    value.trim()
+                    value.join(" ").trim()
                 ));
             }
         }
@@ -23604,6 +23607,29 @@ mod tests {
 
     /// Same check for the Authorization header signer, on the URLs
     /// `build_url` produces for the same keys.
+    /// Metadata copied from a source can hold two spaces in a row: signed as
+    /// they are, the server answers 403.
+    #[test]
+    fn sign_request_signs_a_run_of_spaces_as_one() {
+        let sign = |value: &str| {
+            let mut headers = std::collections::HashMap::new();
+            headers.insert("x-amz-meta-note".to_string(), value.to_string());
+            let auth = aws_doc_provider(false)
+                .sign_request(
+                    "PUT",
+                    "https://examplebucket.s3.amazonaws.com/test.txt",
+                    &mut headers,
+                    EMPTY_PAYLOAD_SHA256,
+                )
+                .expect("sign_request failed");
+            (auth, headers["x-amz-meta-note"].clone())
+        };
+        let (auth, sent) = sign("  a  b   c ");
+        assert_eq!(auth, sign("a b c").0);
+        assert_eq!(sent, "  a  b   c ");
+        assert_ne!(auth, sign("ab c").0);
+    }
+
     #[test]
     fn sign_request_signs_the_path_it_puts_on_the_wire() {
         for path_style in [false, true] {
