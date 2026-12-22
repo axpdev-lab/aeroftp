@@ -2367,9 +2367,10 @@ impl DosyaProvider {
         error: ProviderError,
     ) -> Result<(), ProviderError> {
         let (parent, name) = Self::split_path(to_abs);
-        let holder = match self.child(parent_id, &name).await {
-            Ok(Some(Item::File(file))) => Some(file.id),
-            _ => None,
+        let (holder, seen) = match self.child(parent_id, &name).await {
+            Ok(Some(Item::File(file))) => (Some(file.id), true),
+            Ok(_) => (None, true),
+            Err(_) => (None, false),
         };
         if holder.as_deref() == Some(copy) {
             return Ok(());
@@ -2387,6 +2388,9 @@ impl DosyaProvider {
                     "the old file is in its place, and the new copy is left at '{temp_path}'"
                 ),
             },
+            Err(why) if !seen => format!(
+                "its folder could not be read, so check it on dosya.dev: the old file (id {old}) is there or in the Dosya trash and could not be restored ({why}), and the new copy is at '{to_abs}' or at '{temp_path}'"
+            ),
             Err(why) => format!(
                 "the old file is in the Dosya trash (id {old}) and could not be restored ({why}), and the new copy is at '{temp_path}'"
             ),
@@ -6753,6 +6757,36 @@ mod tests {
             .to_string();
         assert!(said.contains(&old), "{said}");
         assert!(said.contains("/dst.txt.aeroftp-copy-"), "{said}");
+    }
+
+    /// Bam D17: when the folder cannot be read either, the error does not
+    /// claim to know which of the two names the new copy has.
+    #[tokio::test]
+    async fn a_server_copy_that_cannot_look_says_it_does_not_know() {
+        let (state, mut provider) = connected().await;
+        add_file(&state, "src.txt", None, b"new");
+        let old = add_file(&state, "dst.txt", None, b"old");
+        let down = std::sync::atomic::AtomicBool::new(false);
+        state.lock().unwrap().on_request = Some(Arc::new(move |line, fs| {
+            use std::sync::atomic::Ordering;
+            if line.ends_with("/rename") {
+                down.store(true, Ordering::SeqCst);
+            }
+            if down.load(Ordering::SeqCst) {
+                fs.unavailable = 1;
+            }
+        }));
+        let said = provider
+            .server_copy("/src.txt", "/dst.txt")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(said.contains("could not be read"), "{said}");
+        assert!(said.contains(&old), "{said}");
+        assert!(
+            said.contains("'/dst.txt' or at '/dst.txt.aeroftp-copy-"),
+            "{said}"
+        );
     }
 
     #[test]

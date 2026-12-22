@@ -25912,10 +25912,9 @@ fn interactive_profiles_loop(
                 //   's' = save-as-new in different mode (source preserved)
                 //   'v' = conVert (source REPLACED in slot)
                 // Single-target only (mode switch is per-profile). The mode
-                // label is collected via a follow-up prompt; --name /
-                // --username / --password overrides live only in the
-                // non-interactive subcommand for safety (interactive
-                // shouldn't silently capture secrets).
+                // label is collected via a follow-up prompt, and so is the
+                // login a convert cannot go without. --name and the login of
+                // a save-as-new live only in the non-interactive subcommand.
                 let replace = action == 'v';
                 if targets.len() != 1 {
                     eprintln!(
@@ -25950,6 +25949,28 @@ fn interactive_profiles_loop(
                     eprintln!("Empty mode: aborted.");
                     continue;
                 }
+                // A convert deletes the old credential, so where the modes do
+                // not share one it needs the new one, asked before the yes.
+                let mut new_login = None;
+                if replace && convert_needs_new_login(&profile) {
+                    let user = match section_prompt_line(
+                        "Username or access key of the new mode (blank to set later): ",
+                    ) {
+                        Ok(Some(line)) => line.trim().to_string(),
+                        _ => {
+                            eprintln!("NO profile changed.");
+                            continue;
+                        }
+                    };
+                    let secret =
+                        rpassword::prompt_password("Password or key of the new mode (hidden): ")
+                            .unwrap_or_default();
+                    if secret.is_empty() {
+                        eprintln!("Empty password: NO profile changed.");
+                        continue;
+                    }
+                    new_login = Some((user, secret));
+                }
                 if replace {
                     eprint!(
                         "Convert REPLACES profile '{}'. Type 'yes' to confirm: ",
@@ -25972,8 +25993,11 @@ fn interactive_profiles_loop(
                     &name,
                     &mode_input,
                     None,
-                    None,
-                    None,
+                    new_login
+                        .as_ref()
+                        .map(|(user, _)| user.as_str())
+                        .filter(|user| !user.is_empty()),
+                    new_login.as_ref().map(|(_, secret)| secret.as_str()),
                     replace,
                 ) {
                     Ok((_source_id, new_id, source_name, mode)) => {
@@ -29667,6 +29691,14 @@ fn mode_group_shares_credentials(group_id: &str) -> bool {
     MODE_GROUPS
         .iter()
         .any(|row| row.group_id == group_id && row.shared_credentials)
+}
+
+/// Whether converting `profile` to another mode needs a credential of its own
+/// (see [`mode_group_shares_credentials`]).
+fn convert_needs_new_login(profile: &serde_json::Value) -> bool {
+    let field = |name: &str| profile.get(name).and_then(|v| v.as_str());
+    find_mode_group_of(field("protocol").unwrap_or_default(), field("providerId"))
+        .is_some_and(|group| !mode_group_shares_credentials(group))
 }
 
 /// Resolve a short mode label (`api`, `webdav`, `s3`, `ftp`, `sftp`) into the
@@ -89813,6 +89845,18 @@ mod tests {
             assert_eq!(find_mode_group_of("dosya", provider_id), Some("dosya"));
         }
         assert!(!mode_group_shares_credentials("dosya"));
+        // Bam D16: the interactive convert asks for the login of the new mode
+        // only where the modes do not share one.
+        for (protocol, provider_id, asks) in [
+            ("dosya", None, true),
+            ("webdav", Some("dosya-webdav"), true),
+            ("filelu", None, true),
+            ("koofr", None, false),
+            ("s3", Some("wasabi"), false),
+        ] {
+            let profile = serde_json::json!({ "protocol": protocol, "providerId": provider_id });
+            assert_eq!(convert_needs_new_login(&profile), asks, "{protocol}");
+        }
         for (label, provider_id, host, port) in [
             ("api", None, "api.dosya.dev", 443),
             ("s3", Some("dosya-s3"), "https://api.dosya.dev/s3", 443),
