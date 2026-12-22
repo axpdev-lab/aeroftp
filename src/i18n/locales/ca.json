@@ -2288,7 +2288,8 @@
             "discoverMegacmdWebdav": "Pont WebDAV local cap a MEGA mitjançant la CLI oficial MEGAcmd. Anònim, s'executa a 127.0.0.1.",
             "discoverOpenDriveWebdav": "Emmagatzematge al núvol OpenDrive via WebDAV",
             "discoverS3Drive": "Núvol compatible amb S3 construït sobre Storj (12 GB gratuïts). L'API S3 estàndard no exposa la quota d'emmagatzematge.",
-            "discoverYandexDiskWebdav": "Emmagatzematge al núvol Yandex Disk via WebDAV (5 GB gratuïts)"
+            "discoverYandexDiskWebdav": "Emmagatzematge al núvol Yandex Disk via WebDAV (5 GB gratuïts)",
+            "sponsorProgram": "{provider} dona suport a AeroFTP a través del programa {program}."
         },
         "shortcuts": {
             "title": "Dreceres de Teclat",

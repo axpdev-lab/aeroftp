@@ -2288,7 +2288,8 @@
             "discoverMegacmdWebdav": "ស្ពាន WebDAV មូលដ្ឋានទៅកាន់ MEGA តាមរយៈ MEGAcmd CLI ផ្លូវការ។ អនាមិក ដំណើរការលើ 127.0.0.1។",
             "discoverOpenDriveWebdav": "ការផ្ទុកលើពពក OpenDrive តាមរយៈ WebDAV",
             "discoverS3Drive": "ពពកដែលត្រូវគ្នានឹង S3 បង្កើតលើ Storj (12 GB ឥតគិតថ្លៃ)។ កូតាផ្ទុកមិនត្រូវបានបង្ហាញដោយ S3 API ស្តង់ដារទេ។",
-            "discoverYandexDiskWebdav": "ការផ្ទុកលើពពក Yandex Disk តាមរយៈ WebDAV (5 GB ឥតគិតថ្លៃ)"
+            "discoverYandexDiskWebdav": "ការផ្ទុកលើពពក Yandex Disk តាមរយៈ WebDAV (5 GB ឥតគិតថ្លៃ)",
+            "sponsorProgram": "{provider} គាំទ្រ AeroFTP តាមរយៈ {program}។"
         },
         "shortcuts": {
             "title": "ផ្លូវកាត់ក្តារចុច",
