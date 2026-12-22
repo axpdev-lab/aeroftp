@@ -2307,7 +2307,8 @@
             "discoverDosyaSftp": "APIキーを使ったSFTP経由のDosya (5 GB無料、カード不要)",
             "dosyaDesc": "ゴミ箱、バージョン、共有リンクを備えたクラウドストレージ (5 GB無料、カード不要)",
             "dosyaTooltip": "Dosya ネイティブ API: プロフィール > API キー で取得した dos_ API キーで接続します",
-            "discoverDosyaApi": "APIキーを使ったネイティブAPI経由のDosya: ゴミ箱、バージョン、共有リンク (5 GB無料、カード不要)"
+            "discoverDosyaApi": "APIキーを使ったネイティブAPI経由のDosya: ゴミ箱、バージョン、共有リンク (5 GB無料、カード不要)",
+            "sponsorProgram": "{provider} は {program} を通じて AeroFTP を支援しています。"
         },
         "shortcuts": {
             "title": "キーボードショートカット",

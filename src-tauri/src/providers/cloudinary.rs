@@ -298,6 +298,19 @@ pub struct CloudinaryProvider {
     api_base_override: Option<String>,
 }
 
+#[cfg(test)]
+thread_local! {
+    static API_ORIGIN_OVERRIDE_FOR_TEST: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_api_origin_override_for_test(origin: Option<String>) {
+    API_ORIGIN_OVERRIDE_FOR_TEST.with(|override_origin| {
+        override_origin.replace(origin);
+    });
+}
+
 impl CloudinaryProvider {
     /// Build the provider and its HTTP client, with the limits of [`crate::providers::http_limits`].
     /// Nothing is sent until the first request.
@@ -328,8 +341,13 @@ impl CloudinaryProvider {
 
     fn api_base(&self) -> String {
         #[cfg(test)]
-        if let Some(base) = &self.api_base_override {
-            return base.clone();
+        if let Some(base) = API_ORIGIN_OVERRIDE_FOR_TEST.with(|override_origin| {
+            override_origin
+                .borrow()
+                .clone()
+                .or_else(|| self.api_base_override.clone())
+        }) {
+            return base;
         }
         format!("{}/v1_1/{}", API_HOST, self.config.cloud_name)
     }
@@ -1003,7 +1021,18 @@ impl StorageProvider for CloudinaryProvider {
         Some(self.config.cloud_name.clone())
     }
 
+    fn durable_account_identity(&self) -> Option<String> {
+        self.connected.then(|| self.config.cloud_name.clone())
+    }
+
     async fn connect(&mut self) -> Result<(), ProviderError> {
+        self.connected = false;
+        if let Ok(mut resource_types) = self.resource_types.lock() {
+            resource_types.clear();
+        }
+        if let Ok(mut dynamic_folder_mode) = self.dynamic_folder_mode.lock() {
+            *dynamic_folder_mode = None;
+        }
         // /usage requires admin auth; a 200 confirms the credentials.
         let _ = self.fetch_usage().await?;
         self.connected = true;
@@ -2156,6 +2185,79 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn cloudinary_durable_identity_uses_cloud_name_only_when_connected() {
+        let mut provider = CloudinaryProvider::new(CloudinaryConfig {
+            cloud_name: "actual".into(),
+            api_key: "test".into(),
+            api_secret: SecretString::from("test".to_string()),
+            initial_path: None,
+        });
+        assert!(provider.durable_account_identity().is_none());
+        provider.connected = true;
+        let first = provider.durable_account_identity();
+        assert_eq!(first.as_deref(), Some("actual"));
+        provider.config.cloud_name = "other".into();
+        assert_ne!(provider.durable_account_identity(), first);
+        provider.connected = false;
+        assert!(provider.durable_account_identity().is_none());
+    }
+
+    #[tokio::test]
+    async fn cloudinary_reconnect_never_keeps_the_previous_identity() {
+        use axum::response::IntoResponse;
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        let calls = Arc::new(AtomicUsize::new(0));
+        let observed = calls.clone();
+        let app = axum::Router::new().route(
+            "/usage",
+            axum::routing::get(move || {
+                let observed = observed.clone();
+                async move {
+                    if observed.fetch_add(1, Ordering::SeqCst) == 1 {
+                        (
+                            axum::http::StatusCode::UNAUTHORIZED,
+                            axum::Json(serde_json::json!({"error": {"message": "denied"}})),
+                        )
+                            .into_response()
+                    } else {
+                        axum::Json(serde_json::json!({})).into_response()
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut provider = CloudinaryProvider::new(CloudinaryConfig {
+            cloud_name: "actual".into(),
+            api_key: "test".into(),
+            api_secret: SecretString::from("test".to_string()),
+            initial_path: None,
+        });
+        provider.api_base_override = Some(origin);
+
+        provider.connect().await.unwrap();
+        assert_eq!(
+            provider.durable_account_identity().as_deref(),
+            Some("actual")
+        );
+        assert!(provider.connect().await.is_err());
+        assert!(!provider.is_connected());
+        assert!(provider.durable_account_identity().is_none());
+
+        provider.config.cloud_name = "other".into();
+        provider.connect().await.unwrap();
+        assert_eq!(
+            provider.durable_account_identity().as_deref(),
+            Some("other")
+        );
+        server.abort();
+    }
 
     /// The dedupe took an `upload` and a `private` asset with one public id
     /// for one asset and dropped the second before the match.

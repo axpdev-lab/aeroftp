@@ -2307,7 +2307,8 @@
             "discoverDosyaSftp": "API anahtarıyla SFTP üzerinden Dosya (5 GB ücretsiz, kart gerekmez)",
             "dosyaDesc": "Çöp kutusu, sürümler ve paylaşım bağlantıları sunan bulut depolama (5 GB ücretsiz, kart gerekmez)",
             "dosyaTooltip": "Dosya yerel API'si: Profil > API anahtarları bölümündeki bir dos_ API anahtarıyla bağlanın",
-            "discoverDosyaApi": "API anahtarıyla yerel API üzerinden Dosya: çöp kutusu, sürümler ve paylaşım bağlantıları (5 GB ücretsiz, kart gerekmez)"
+            "discoverDosyaApi": "API anahtarıyla yerel API üzerinden Dosya: çöp kutusu, sürümler ve paylaşım bağlantıları (5 GB ücretsiz, kart gerekmez)",
+            "sponsorProgram": "{provider}, {program} aracılığıyla AeroFTP'yi destekliyor."
         },
         "shortcuts": {
             "title": "Klavye Kısayolları",

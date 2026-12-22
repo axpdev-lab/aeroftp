@@ -364,7 +364,8 @@ impl StorageProvider for PeerProvider {
                 .await
                 .map_err(ProviderError::IoError)?;
         }
-        let mut writer = tokio::fs::File::create(local_path)
+        // Counted, so a Ctrl-C cleanup waits for this truncating open.
+        let mut writer = crate::providers::atomic_write::open_to_write_whole(Path::new(local_path))
             .await
             .map_err(ProviderError::IoError)?;
         let mut buf = vec![0u8; 1024 * 1024];

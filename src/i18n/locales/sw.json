@@ -2307,7 +2307,8 @@
             "discoverDosyaSftp": "Dosya kupitia SFTP kwa ufunguo wa API (5 GB bila malipo, kadi haihitajiki)",
             "dosyaDesc": "Hifadhi ya wingu yenye tupio, matoleo na viungo vya kushiriki (5 GB bila malipo, kadi haihitajiki)",
             "dosyaTooltip": "API asilia ya Dosya: unganisha kwa ufunguo wa API wa dos_ kutoka Wasifu > Funguo za API",
-            "discoverDosyaApi": "Dosya kupitia API yake asilia kwa ufunguo wa API: tupio, matoleo na viungo vya kushiriki (5 GB bila malipo, kadi haihitajiki)"
+            "discoverDosyaApi": "Dosya kupitia API yake asilia kwa ufunguo wa API: tupio, matoleo na viungo vya kushiriki (5 GB bila malipo, kadi haihitajiki)",
+            "sponsorProgram": "{provider} inaunga mkono AeroFTP kupitia {program}."
         },
         "shortcuts": {
             "title": "Njia za Mkato",

@@ -399,6 +399,7 @@ pub struct YandexDiskProvider {
     client: reqwest::Client,
     resume_account: String,
     authenticated_account: Option<String>,
+    authenticated_uid: Option<String>,
     authenticated_login: Option<String>,
     access_token: SecretString,
     connected: bool,
@@ -426,6 +427,7 @@ impl YandexDiskProvider {
             client,
             resume_account: uuid::Uuid::new_v4().to_string(),
             authenticated_account: None,
+            authenticated_uid: None,
             authenticated_login: None,
             access_token: SecretString::from(access_token),
             connected: false,
@@ -1084,6 +1086,27 @@ impl StorageProvider for YandexDiskProvider {
             .flatten()
     }
 
+    fn durable_account_identity(&self) -> Option<String> {
+        if !self.connected {
+            return None;
+        }
+        self.authenticated_uid
+            .clone()
+            .or_else(|| self.authenticated_login.clone())
+    }
+
+    fn endpoint_identity(&self) -> crate::transfer_dag::EndpointIdentity {
+        let mut endpoint = crate::transfer_dag::EndpointIdentity::new(
+            self.provider_type().to_string(),
+            self.display_name(),
+            self.account_email().unwrap_or_default(),
+        );
+        if let Some(identity) = self.durable_account_identity() {
+            endpoint.account = identity;
+        }
+        endpoint
+    }
+
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
         self
     }
@@ -1097,10 +1120,13 @@ impl StorageProvider for YandexDiskProvider {
     }
 
     async fn connect(&mut self) -> Result<(), ProviderError> {
+        self.connected = false;
         yd_log("Connecting: verifying token via GET /v1/disk/");
 
         self.authenticated_account = None;
+        self.authenticated_uid = None;
         self.authenticated_login = None;
+        self.resume_account = uuid::Uuid::new_v4().to_string();
         let resp = self
             .client
             .get(format!("{}/", self.api_base()))
@@ -1118,15 +1144,15 @@ impl StorageProvider for YandexDiskProvider {
             ProviderError::ConnectionFailed(format!("Failed to parse disk info: {}", e))
         })?;
         if let Some(user) = info.user {
-            self.authenticated_login = (!user.login.is_empty()).then(|| user.login.clone());
-            let account = if user.uid.is_empty() {
-                user.login
-            } else {
-                user.uid
-            };
-            if !account.is_empty() {
-                self.resume_account = account.clone();
-                self.authenticated_account = Some(account);
+            let has_uid = !user.uid.is_empty();
+            let has_login = !user.login.is_empty();
+            self.authenticated_login = has_login.then(|| user.login.clone());
+            if has_uid {
+                self.authenticated_uid = Some(user.uid.clone());
+                self.resume_account = user.uid;
+            }
+            if has_uid || has_login {
+                self.authenticated_account = Some(self.resume_account.clone());
             }
         }
 
@@ -2104,6 +2130,75 @@ mod tests {
         provider.connect().await.unwrap();
         assert!(provider.account_email().is_none());
         assert!(provider.sync_namespace_identity().is_none());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn sync_namespace_uses_uid_or_a_connection_id_never_login() {
+        use super::*;
+        let body = std::sync::Arc::new(std::sync::Mutex::new(serde_json::json!({
+            "user": {"uid": "uid-1", "login": "shared@example.test"}
+        })));
+        let response = body.clone();
+        let app = axum::Router::new().route(
+            "/",
+            axum::routing::get(move || {
+                let response = response.clone();
+                async move { axum::Json(response.lock().unwrap().clone()) }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut provider =
+            YandexDiskProvider::new("token".into(), None).with_test_api_base(&endpoint);
+
+        provider.connect().await.unwrap();
+        assert_eq!(provider.sync_namespace_identity().as_deref(), Some("uid-1"));
+        assert_eq!(
+            provider.durable_account_identity().as_deref(),
+            Some("uid-1")
+        );
+        provider.connect().await.unwrap();
+        assert_eq!(provider.sync_namespace_identity().as_deref(), Some("uid-1"));
+        assert_eq!(
+            provider.durable_account_identity().as_deref(),
+            Some("uid-1")
+        );
+
+        body.lock().unwrap()["user"]["uid"] = serde_json::json!("");
+        provider.connect().await.unwrap();
+        let first_connection = provider.sync_namespace_identity().unwrap();
+        assert_ne!(first_connection, "uid-1");
+        assert!(!first_connection.contains("shared@example.test"));
+        assert_eq!(
+            provider.account_email().as_deref(),
+            Some("shared@example.test")
+        );
+        assert_eq!(
+            provider.durable_account_identity().as_deref(),
+            Some("shared@example.test")
+        );
+        assert_eq!(provider.endpoint_identity().account, "shared@example.test");
+        provider.connect().await.unwrap();
+        assert_ne!(
+            provider.sync_namespace_identity().unwrap(),
+            first_connection
+        );
+        assert_eq!(
+            provider.durable_account_identity().as_deref(),
+            Some("shared@example.test")
+        );
+
+        body.lock().unwrap()["user"]["login"] = serde_json::json!("renamed@example.test");
+        provider.connect().await.unwrap();
+        let second_connection = provider.sync_namespace_identity().unwrap();
+        assert_ne!(first_connection, second_connection);
+        assert!(!second_connection.contains("renamed@example.test"));
+        assert_eq!(
+            provider.account_email().as_deref(),
+            Some("renamed@example.test")
+        );
         server.abort();
     }
 

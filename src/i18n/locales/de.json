@@ -2307,7 +2307,8 @@
             "discoverDosyaSftp": "Dosya über SFTP mit einem API-Schlüssel (5 GB kostenlos, keine Karte erforderlich)",
             "dosyaDesc": "Cloud-Speicher mit Papierkorb, Versionen und Freigabelinks (5 GB kostenlos, keine Karte erforderlich)",
             "dosyaTooltip": "Native Dosya-API: Verbindung mit einem dos_-API-Schlüssel aus Profil > API-Schlüssel",
-            "discoverDosyaApi": "Dosya über die native API mit einem API-Schlüssel: Papierkorb, Versionen und Freigabelinks (5 GB kostenlos, keine Karte erforderlich)"
+            "discoverDosyaApi": "Dosya über die native API mit einem API-Schlüssel: Papierkorb, Versionen und Freigabelinks (5 GB kostenlos, keine Karte erforderlich)",
+            "sponsorProgram": "{provider} unterstützt AeroFTP über das {program}."
         },
         "shortcuts": {
             "title": "Tastenkombinationen",

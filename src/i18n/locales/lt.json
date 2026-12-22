@@ -2307,7 +2307,8 @@
             "discoverDosyaSftp": "Dosya per SFTP su API raktu (5 GB nemokamai, kortelė nereikalinga)",
             "dosyaDesc": "Debesų saugykla su šiukšliadėže, versijomis ir bendrinimo nuorodomis (5 GB nemokamai, kortelė nereikalinga)",
             "dosyaTooltip": "Dosya savasis API: prisijunkite naudodami dos_ API raktą iš Profilis > API raktai",
-            "discoverDosyaApi": "Dosya per savąjį API su API raktu: šiukšliadėžė, versijos ir bendrinimo nuorodos (5 GB nemokamai, kortelė nereikalinga)"
+            "discoverDosyaApi": "Dosya per savąjį API su API raktu: šiukšliadėžė, versijos ir bendrinimo nuorodos (5 GB nemokamai, kortelė nereikalinga)",
+            "sponsorProgram": "{provider} remia AeroFTP per programą {program}."
         },
         "shortcuts": {
             "title": "Spartieji klavišai",

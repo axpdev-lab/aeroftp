@@ -2307,7 +2307,8 @@
             "discoverDosyaSftp": "Dosya a través de SFTP cunha chave API (5 GB gratis, sen tarxeta)",
             "dosyaDesc": "Almacenamento na nube con papeleira, versións e ligazóns para compartir (5 GB gratis, sen tarxeta)",
             "dosyaTooltip": "API nativa de Dosya: conéctate cunha chave API dos_ de Perfil > Chaves API",
-            "discoverDosyaApi": "Dosya a través da súa API nativa cunha chave API: papeleira, versións e ligazóns para compartir (5 GB gratis, sen tarxeta)"
+            "discoverDosyaApi": "Dosya a través da súa API nativa cunha chave API: papeleira, versións e ligazóns para compartir (5 GB gratis, sen tarxeta)",
+            "sponsorProgram": "{provider} apoia AeroFTP a través do programa {program}."
         },
         "shortcuts": {
             "title": "Atallos de teclado",

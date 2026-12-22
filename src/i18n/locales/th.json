@@ -2307,7 +2307,8 @@
             "discoverDosyaSftp": "Dosya ผ่าน SFTP ด้วยคีย์ API (ฟรี 5 GB, ไม่ต้องใช้บัตร)",
             "dosyaDesc": "ที่เก็บข้อมูลบนคลาวด์พร้อมถังขยะ เวอร์ชัน และลิงก์แชร์ (ฟรี 5 GB, ไม่ต้องใช้บัตร)",
             "dosyaTooltip": "API เนทีฟของ Dosya: เชื่อมต่อด้วยคีย์ API dos_ จาก โปรไฟล์ > คีย์ API",
-            "discoverDosyaApi": "Dosya ผ่าน API เนทีฟด้วยคีย์ API: ถังขยะ เวอร์ชัน และลิงก์แชร์ (ฟรี 5 GB, ไม่ต้องใช้บัตร)"
+            "discoverDosyaApi": "Dosya ผ่าน API เนทีฟด้วยคีย์ API: ถังขยะ เวอร์ชัน และลิงก์แชร์ (ฟรี 5 GB, ไม่ต้องใช้บัตร)",
+            "sponsorProgram": "{provider} สนับสนุน AeroFTP ผ่าน {program}"
         },
         "shortcuts": {
             "title": "แป้นพิมพ์ลัด",

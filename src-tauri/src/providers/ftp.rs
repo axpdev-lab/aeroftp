@@ -246,7 +246,7 @@ pub struct FtpProvider {
     owed_folder: Option<String>,
     /// The server answered `REST` with 502 or 504: it cannot restart a
     /// transfer at all. Learnt once and kept for the session, because
-    /// suppaftp 12.2.1 sends `REST` only after PASV, so every further attempt
+    /// suppaftp 13.1.0 sends `REST` only after PASV, so every further attempt
     /// at an offset would open a passive connection just to be refused again.
     /// With it set, a resume starts again from byte 0, a download takes one
     /// stream, and a range past byte 0 is `NotSupported` without a command.
@@ -1566,7 +1566,7 @@ impl FtpProvider {
     /// A remote path carrying CR or LF, refused before any command is sent.
     ///
     /// The library refuses to write such a command line as well, but only at
-    /// the moment it writes it, and suppaftp 12.2.1 negotiates PASV and
+    /// the moment it writes it, and suppaftp 13.1.0 negotiates PASV and
     /// connects the data socket before it builds `STOR`, `RETR` or `LIST`. The
     /// refusal was the same `InvalidPath`, and it cost a round trip, a passive
     /// connection left open on the server and the session. Every operation

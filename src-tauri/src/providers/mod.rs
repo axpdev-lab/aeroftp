@@ -3371,10 +3371,19 @@ pub trait StorageProvider: Send + Sync {
         None
     }
 
-    /// Non-secret authenticated namespace for persistent sync authority, when an
-    /// account label alone omits the actual device, mount or client namespace.
+    /// Non-secret authenticated namespace for sync, resume and transfer authority,
+    /// when an account label alone omits the actual account, device, mount or
+    /// client namespace.
     fn sync_namespace_identity(&self) -> Option<String> {
         None
+    }
+
+    /// Account identity that survives reconnects and can scope AeroCloud
+    /// transfer receipts. A connection-local sync identity is not sufficient:
+    /// providers with no durable provider ID must return their documented
+    /// account compatibility key, or `None` when no such key exists.
+    fn durable_account_identity(&self) -> Option<String> {
+        self.sync_namespace_identity()
     }
 
     /// Raised once the tree this session reads and writes is no longer the
@@ -3391,16 +3400,20 @@ pub trait StorageProvider: Send + Sync {
         None
     }
 
-    /// Stable identity for the process-global transfer governor. Direct
-    /// providers normally expose a `user@host` display name; cloud providers
-    /// expose their account or tenant label. Implementations with richer
-    /// authority data may override this default.
+    /// Stable identity for the process-global transfer governor. Prefer the
+    /// case-sensitive authenticated namespace, then fall back to the account
+    /// display label. Implementations with richer authority data may override
+    /// this default.
     fn endpoint_identity(&self) -> crate::transfer_dag::EndpointIdentity {
-        crate::transfer_dag::EndpointIdentity::new(
+        let mut endpoint = crate::transfer_dag::EndpointIdentity::new(
             self.provider_type().to_string(),
             self.display_name(),
             self.account_email().unwrap_or_default(),
-        )
+        );
+        if let Some(identity) = self.sync_namespace_identity() {
+            endpoint.account = identity;
+        }
+        endpoint
     }
 
     /// Connect to the storage backend
@@ -3424,6 +3437,22 @@ pub trait StorageProvider: Send + Sync {
 
     /// Get current working directory
     async fn pwd(&mut self) -> Result<String, ProviderError>;
+
+    /// The absolute path this session opens for `path`, as the server
+    /// resolves it. A second channel to the same server (the native rsync
+    /// exec of a delta transfer) resolves a relative name against its own
+    /// login folder, not this session's working directory, so it must be
+    /// handed this path to read the same file. An absolute `path` comes back
+    /// as is; a provider that cannot resolve a relative one says so.
+    async fn server_absolute_path(&mut self, path: &str) -> Result<String, ProviderError> {
+        if path.starts_with('/') {
+            Ok(path.to_string())
+        } else {
+            Err(ProviderError::NotSupported(format!(
+                "resolve the relative remote path {path}"
+            )))
+        }
+    }
 
     /// The login folder the connect observed, when the protocol has one the
     /// client can name without asking the server (`~` is unreliable on FTP,

@@ -2307,7 +2307,8 @@
             "discoverDosyaSftp": "API 키로 SFTP를 통해 연결하는 Dosya (5 GB 무료, 카드 불필요)",
             "dosyaDesc": "휴지통, 버전, 공유 링크를 지원하는 클라우드 스토리지 (5 GB 무료, 카드 불필요)",
             "dosyaTooltip": "Dosya 네이티브 API: 프로필 > API 키에서 받은 dos_ API 키로 연결",
-            "discoverDosyaApi": "API 키로 네이티브 API를 통해 연결하는 Dosya: 휴지통, 버전, 공유 링크 (5 GB 무료, 카드 불필요)"
+            "discoverDosyaApi": "API 키로 네이티브 API를 통해 연결하는 Dosya: 휴지통, 버전, 공유 링크 (5 GB 무료, 카드 불필요)",
+            "sponsorProgram": "{provider}은(는) {program}을(를) 통해 AeroFTP를 지원합니다."
         },
         "shortcuts": {
             "title": "단축키",
