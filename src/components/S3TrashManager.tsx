@@ -121,6 +121,7 @@ export function S3TrashManager({ onClose, onRefreshFiles }: S3TrashManagerProps)
     } catch (err) {
       humanLog.updateEntry(logId, { status: 'error', message: t(errorKey, { provider: 'S3', key: entry.display_key }) });
       await loadTrash();
+      onRefreshFiles?.();
       setError(String(err));
     } finally {
       setActionKey(null);
@@ -174,6 +175,7 @@ export function S3TrashManager({ onClose, onRefreshFiles }: S3TrashManagerProps)
     } catch (err) {
       humanLog.updateEntry(logId, { status: 'error', message: t('activity.trash_empty_error', { provider: 'S3' }) });
       await loadTrash();
+      onRefreshFiles?.();
       setError(String(err));
     } finally {
       setEmptyLoading(false);

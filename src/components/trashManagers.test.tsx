@@ -179,6 +179,21 @@ describe.each(CASES)('the $name trash manager', ({ Component, restore, selectAll
         expect(tauri.invoke.mock.calls.length).toBe(callsBefore);
     });
 
+    // The items restored before the failure are back in the folder behind.
+    it('reads the files behind it again when a restore fails part way', async () => {
+        const onRefreshFiles = vi.fn();
+        act(() => root.render(<Component onClose={vi.fn()} onRefreshFiles={onRefreshFiles} />));
+        await flush();
+        const answer = tauri.invoke.getMockImplementation()!;
+        tauri.invoke.mockImplementation((cmd: string) =>
+            cmd === restore ? Promise.reject('refused by the service') : answer(cmd));
+        await startRestore();
+        await flush();
+        expect(onRefreshFiles).toHaveBeenCalledTimes(1);
+        expect(host.querySelector('[role="alert"]')?.textContent).toContain('refused by the service');
+        expect(host.textContent).toContain(ENTRY.name);
+    });
+
     it('closes at once from the X, ESC and the backdrop (where they always did) when idle', async () => {
         const onClose = vi.fn();
         await mount(onClose);

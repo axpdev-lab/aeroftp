@@ -88,6 +88,7 @@ export function KoofrTrashManager({ onClose, onRefreshFiles }: KoofrTrashManager
     } catch (err) {
       humanLog.updateEntry(logId, { status: 'error', message: t('activity.trash_restore_error', { provider: 'Koofr' }) });
       await loadTrash();
+      onRefreshFiles?.();
       setError(String(err));
     } finally {
       setActionLoading(null);
@@ -114,6 +115,7 @@ export function KoofrTrashManager({ onClose, onRefreshFiles }: KoofrTrashManager
     } catch (err) {
       humanLog.updateEntry(logId, { status: 'error', message: t('activity.trash_empty_error', { provider: 'Koofr' }) });
       await loadTrash();
+      onRefreshFiles?.();
       setError(String(err));
     } finally {
       setActionLoading(null);

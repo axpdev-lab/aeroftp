@@ -495,6 +495,8 @@ export interface ProviderOptions {
   bucket?: string;
   region?: string;
   endpoint?: string; // For S3-compatible (MinIO, etc.)
+  workspace_id?: string; // Dosya native: the workspace, read before `workspace` and `bucket` (utils/storageDedup.ts dosyaWorkspace)
+  workspace?: string; // Dosya native: another spelling of `workspace_id` (CLI options, launch URLs)
   accountId?: string; // Cloudflare R2 account ID (used to compute endpoint)
   jurisdiction?: string; // Cloudflare R2 jurisdiction ("", "eu", "us"): part of the endpoint host, fixed at bucket creation
   allowCleartextEndpoint?: boolean; // S3: consent to an http:// endpoint that is not on this machine

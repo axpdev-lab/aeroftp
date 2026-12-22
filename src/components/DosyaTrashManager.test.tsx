@@ -134,4 +134,17 @@ describe('the Dosya trash manager', () => {
         await flush();
         expect(sent('dosya_restore_from_trash')).toEqual([{ id: 'file_2', isFolder: false }]);
     });
+
+    it('empties the trash of the items it shows, by id', async () => {
+        act(() => root.render(<DosyaTrashManager onClose={() => {}} />));
+        await flush();
+        click(button('contextMenu.emptyTrash'));
+        await flush();
+        click([...host.querySelectorAll('[role="dialog"] button')].pop()!);
+        await flush();
+        expect(sent('dosya_empty_trash')).toEqual([{ items: [
+            { id: 'file_1', isFolder: false, name: 'report.pdf' },
+            { id: 'file_2', isFolder: false, name: 'report.pdf' },
+        ] }]);
+    });
 });

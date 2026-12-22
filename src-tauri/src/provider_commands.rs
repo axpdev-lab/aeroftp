@@ -18658,13 +18658,17 @@ pub async fn dosya_permanently_delete_trash(
         .map_err(|e| e.to_string())
 }
 
-/// Purge every item of the Dosya trash, one by one. Returns how many.
+/// Purge the items of the Dosya trash the window showed, one by one, and
+/// nothing trashed since. Returns how many.
 #[tauri::command]
-pub async fn dosya_empty_trash(state: State<'_, ProviderState>) -> Result<u64, String> {
+pub async fn dosya_empty_trash(
+    state: State<'_, ProviderState>,
+    items: Vec<crate::providers::dosya::DosyaTrashItem>,
+) -> Result<u64, String> {
     let mut guard = state.provider.lock().await;
     let provider = guard.as_mut().ok_or("Not connected")?;
     dosya_provider(provider)?
-        .empty_trash()
+        .purge_trash_items(&items)
         .await
         .map_err(|e| e.to_string())
 }

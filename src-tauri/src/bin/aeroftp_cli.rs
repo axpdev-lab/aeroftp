@@ -3662,10 +3662,11 @@ enum Commands {
     ///
     /// For providers that expose multiple transport surfaces against the
     /// same account (Koofr API/WebDAV, OpenDrive API/WebDAV, Filen
-    /// API/Local-WebDAV/Local-S3, FileLu API/WebDAV/S3/FTP), creates a
-    /// new profile in the target mode and INSERTS IT RIGHT AFTER the
-    /// source. The source profile is preserved. Mode label values:
-    /// `api` (native REST), `webdav`, `s3`, `ftp` (FileLu only).
+    /// API/Local-WebDAV/Local-S3, FileLu API/WebDAV/S3/FTP, Dosya
+    /// API/S3/WebDAV/SFTP), creates a new profile in the target mode and
+    /// INSERTS IT RIGHT AFTER the source. The source profile is preserved.
+    /// Mode label values: `api` (native REST), `webdav`, `s3`, `ftp`
+    /// (FileLu only), `sftp` (Dosya only).
     ///
     /// Proton Drive takes `native` (AeroFTP's client) or `cli` (the official
     /// `proton-drive` CLI). The copy's initial folder is translated between
@@ -3677,20 +3678,19 @@ enum Commands {
         #[arg(value_name = "SELECTOR")]
         selector: String,
         /// Target mode within the same provider group: `api`, `webdav`,
-        /// `s3`, `ftp`; `native` or `cli` for Proton Drive.
+        /// `s3`, `ftp`, `sftp`; `native` or `cli` for Proton Drive.
         #[arg(long, value_name = "MODE")]
         mode: String,
         /// Optional display name for the new profile.
         #[arg(long, value_name = "NAME")]
         name: Option<String>,
-        /// Override the username for the new profile (use when modes
-        /// expect different credential shapes, e.g. FileLu API key vs
-        /// WebDAV user).
+        /// The username of the new profile. Without it the source's is kept
+        /// only when the two modes share credentials (Koofr, OpenDrive).
         #[arg(long, value_name = "USERNAME")]
         username: Option<String>,
-        /// Override the stored password / token for the new profile. When
-        /// omitted, the source's credential is cloned (works only when
-        /// the two modes share credentials, e.g. Koofr/OpenDrive).
+        /// The password / token of the new profile. When omitted, the
+        /// source's credential is cloned if the two modes share one (Koofr,
+        /// OpenDrive); the other modes start without one.
         /// Inline values land in argv/shell history; prefer --password-env or
         /// --password-stdin.
         #[arg(long, value_name = "PASSWORD")]
@@ -3721,19 +3721,21 @@ enum Commands {
         #[arg(value_name = "SELECTOR")]
         selector: String,
         /// Target mode within the same provider group: `api`, `webdav`,
-        /// `s3`, `ftp`; `native` or `cli` for Proton Drive.
+        /// `s3`, `ftp`, `sftp`; `native` or `cli` for Proton Drive.
         #[arg(long, value_name = "MODE")]
         mode: String,
         /// Optional display name for the converted profile. Defaults to
         /// the source's name.
         #[arg(long, value_name = "NAME")]
         name: Option<String>,
-        /// Override the username for the converted profile.
+        /// The username of the converted profile. Without it the source's is
+        /// kept only when the two modes share credentials (Koofr, OpenDrive).
         #[arg(long, value_name = "USERNAME")]
         username: Option<String>,
-        /// Override the stored password / token for the converted profile. When
-        /// omitted, the source's credential is cloned. Inline values land in
-        /// argv/shell history; prefer --password-env or --password-stdin.
+        /// The password / token of the converted profile. When omitted, the
+        /// source's credential is cloned if the two modes share one (Koofr,
+        /// OpenDrive); for the other modes it is required. Inline values land
+        /// in argv/shell history; prefer --password-env or --password-stdin.
         #[arg(long, value_name = "PASSWORD")]
         password: Option<String>,
         /// Read the password/token from this environment variable instead of
@@ -25040,7 +25042,9 @@ fn interactive_profiles_loop(
             eprintln!();
             eprintln!("  Selectors are space-separated; use double quotes for names with spaces.");
             eprintln!("  Example: c \"My Cloud Drive\" 7 box     d 4 box 10 7 mega     f mybox");
-            eprintln!("  Mode switch: s 3 (then prompts for mode label: api, webdav, s3, ftp)");
+            eprintln!(
+                "  Mode switch: s 3 (then prompts for mode label: api, webdav, s3, ftp, sftp)"
+            );
             continue;
         }
 
@@ -25927,7 +25931,7 @@ fn interactive_profiles_loop(
                     .unwrap_or("?")
                     .to_string();
                 eprint!(
-                    "{} '{}' to which mode? (api, webdav, s3, ftp; empty to abort): ",
+                    "{} '{}' to which mode? (api, webdav, s3, ftp, sftp; empty to abort): ",
                     if replace {
                         "Convert"
                     } else {
@@ -29547,6 +29551,40 @@ const MODE_GROUPS: &[ModeGroupRow] = &[
         preset_port: Some(443),
         shared_credentials: true,
     },
+    // Dosya (a native profile may be saved with or without its providerId).
+    // The API key, the S3 key pair and the logins of WebDAV and SFTP differ.
+    ModeGroupRow {
+        group_id: "dosya",
+        protocol: "dosya",
+        provider_id: None,
+        preset_host: Some("api.dosya.dev"),
+        preset_port: Some(443),
+        shared_credentials: false,
+    },
+    ModeGroupRow {
+        group_id: "dosya",
+        protocol: "s3",
+        provider_id: Some("dosya-s3"),
+        preset_host: Some("https://api.dosya.dev/s3"),
+        preset_port: Some(443),
+        shared_credentials: false,
+    },
+    ModeGroupRow {
+        group_id: "dosya",
+        protocol: "webdav",
+        provider_id: Some("dosya-webdav"),
+        preset_host: Some("https://api.dosya.dev/webdav/"),
+        preset_port: Some(443),
+        shared_credentials: false,
+    },
+    ModeGroupRow {
+        group_id: "dosya",
+        protocol: "sftp",
+        provider_id: Some("dosya-sftp"),
+        preset_host: Some("sftp.dosya.dev"),
+        preset_port: Some(2222),
+        shared_credentials: false,
+    },
 ];
 
 /// Look up the `MODE_GROUPS` row for one (group, protocol, provider_id) triple.
@@ -29591,12 +29629,13 @@ fn apply_mode_endpoint_preset(
 }
 
 /// Short mode label per row: `api` for native modes, otherwise the
-/// protocol value verbatim (`webdav`, `s3`, `ftp`).
+/// protocol value verbatim (`webdav`, `s3`, `ftp`, `sftp`).
 fn mode_label_for_row(row: &ModeGroupRow) -> &'static str {
     match row.protocol {
         "webdav" => "webdav",
         "s3" => "s3",
         "ftp" => "ftp",
+        "sftp" => "sftp",
         _ => "api",
     }
 }
@@ -29630,7 +29669,7 @@ fn mode_group_shares_credentials(group_id: &str) -> bool {
         .any(|row| row.group_id == group_id && row.shared_credentials)
 }
 
-/// Resolve a short mode label (`api`, `webdav`, `s3`, `ftp`) into the
+/// Resolve a short mode label (`api`, `webdav`, `s3`, `ftp`, `sftp`) into the
 /// target row inside the named group. Returns (protocol, provider_id).
 fn resolve_target_mode_in_group(
     group_id: &str,
@@ -29677,10 +29716,63 @@ fn scrub_options_for_mode(opts: &mut serde_json::Map<String, serde_json::Value>)
         // FileLu API
         "filen_api_key",
         "two_factor_code",
+        // Dosya API
+        "workspace_id",
+        "workspace",
     ];
     for k in MODE_SPECIFIC_KEYS {
         opts.remove(*k);
     }
+}
+
+/// What a profile of a group whose modes sign in differently carries into
+/// `target_protocol`: not the source's user name, which there is an access
+/// key, a login or a placeholder of another mode. `username` is the one given
+/// for the new mode, if any.
+fn reset_identity_for_mode(
+    map: &mut serde_json::Map<String, serde_json::Value>,
+    target_protocol: &str,
+    username: Option<&str>,
+) {
+    let user = username.unwrap_or(match target_protocol {
+        // The key is the password there, and the user a fixed placeholder.
+        "dosya" | "filelu" => "api-key",
+        _ => "",
+    });
+    map.insert("username".into(), serde_json::Value::String(user.into()));
+}
+
+/// Move what names the place of a Dosya profile to `target_protocol`, and
+/// scrub the rest of the old mode's options. The workspace of the native API
+/// is the bucket of the S3 mode; a start folder is kept only between those
+/// two, since the paths of WebDAV and SFTP start elsewhere. Returns whether
+/// the new mode has the workspace it needs (S3 cannot go without one).
+fn carry_dosya_place(
+    map: &mut serde_json::Map<String, serde_json::Value>,
+    source_protocol: &str,
+    target_protocol: &str,
+) -> bool {
+    let in_workspace = |protocol: &str| matches!(protocol, "dosya" | "s3");
+    let options = map
+        .entry("options")
+        .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+    let mut workspace = None;
+    if let serde_json::Value::Object(options) = options {
+        workspace = ["workspace_id", "workspace", "bucket"]
+            .iter()
+            .filter_map(|key| options.get(*key)?.as_str())
+            .map(str::trim)
+            .find(|value| !value.is_empty())
+            .map(str::to_string);
+        scrub_options_for_mode(options);
+        if let Some(workspace) = workspace.clone().filter(|_| in_workspace(target_protocol)) {
+            options.insert("bucket".into(), serde_json::Value::String(workspace));
+        }
+    }
+    if !(in_workspace(source_protocol) && in_workspace(target_protocol)) {
+        map.remove("initialPath");
+    }
+    target_protocol != "s3" || workspace.is_some()
 }
 
 /// Inner core for `profile-duplicate-mode` and `profile-convert-mode`.
@@ -29704,7 +29796,7 @@ fn duplicate_or_convert_mode_in_vault(
 ) -> Result<(String, String, String, String), (String, i32)> {
     // One account for the list change and the secrets that follow it.
     let target = profile_target(cli, store).map_err(|e| (unreadable_profiles(&e), 5))?;
-    let ((source_id, new_id, source_name), _, _) = update_profiles_of(
+    let ((source_id, new_id, source_name, shared_credentials), _, _) = update_profiles_of(
         cli,
         store,
         &target,
@@ -29736,7 +29828,7 @@ fn duplicate_or_convert_mode_in_vault(
             let group = find_mode_group_of(&source_protocol, source_provider_id.as_deref())
         .ok_or_else(|| (
             format!(
-                "Profile '{}' (protocol={}) is not part of a multi-mode provider group. Supported groups: koofr, opendrive, filen, filelu, proton (modes native, cli).",
+                "Profile '{}' (protocol={}) is not part of a multi-mode provider group. Supported groups: koofr, opendrive, filen, filelu, dosya, proton (modes native, cli).",
                 source_name, source_protocol
             ),
             7,
@@ -29759,9 +29851,12 @@ fn duplicate_or_convert_mode_in_vault(
                     )
                 })?;
             // Same mode: refuse so we don't silently create a confusing duplicate.
-            if target_protocol == source_protocol
-                && target_provider_id.map(|s| s.to_string()) == source_provider_id
-            {
+            // A native profile saved with its own id is the row that names none.
+            let source_row =
+                find_mode_group_row_of(&source_protocol, source_provider_id.as_deref());
+            if source_row.is_some_and(|row| {
+                row.protocol == target_protocol && row.provider_id == target_provider_id
+            }) {
                 return Err((
             format!(
                 "Source profile is already in mode '{}'. Use `profile-duplicate` for a same-mode copy.",
@@ -29769,6 +29864,18 @@ fn duplicate_or_convert_mode_in_vault(
             ),
             5,
         ));
+            }
+
+            let shared_credentials = mode_group_shares_credentials(group);
+            // The convert deletes the source's secret, and a key is often
+            // shown once: it is not thrown away for a profile without one.
+            if replace_in_slot && !shared_credentials && password.is_none() {
+                return Err((
+                    format!(
+                        "Mode '{mode_label}' of {group} does not sign in with the credential of '{source_name}': give its own with --password-stdin or --password-env, or keep both profiles with `profile-duplicate-mode`."
+                    ),
+                    5,
+                ));
             }
 
             let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
@@ -29829,7 +29936,9 @@ fn duplicate_or_convert_mode_in_vault(
                 mode_label
             );
                 }
-                if let Some(u) = username {
+                if !shared_credentials {
+                    reset_identity_for_mode(map, target_protocol, username);
+                } else if let Some(u) = username {
                     map.insert("username".into(), serde_json::Value::String(u.to_string()));
                 }
                 map.remove("lastConnected");
@@ -29837,10 +29946,16 @@ fn duplicate_or_convert_mode_in_vault(
                 // account/storage, so the cached usage + capacity stay valid until the
                 // next refresh (issue #215).
                 // Scrub mode-specific options so the new profile starts clean.
-                let opts_entry = map
+                if group == "dosya" {
+                    if !carry_dosya_place(map, &source_protocol, target_protocol) && !cli.quiet {
+                        eprintln!(
+                            "warning: the S3 mode of Dosya needs the workspace id as its bucket; set it on the new profile before connecting"
+                        );
+                    }
+                } else if let serde_json::Value::Object(opt_map) = map
                     .entry("options")
-                    .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
-                if let serde_json::Value::Object(opt_map) = opts_entry {
+                    .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()))
+                {
                     scrub_options_for_mode(opt_map);
                 }
             }
@@ -29852,19 +29967,25 @@ fn duplicate_or_convert_mode_in_vault(
                 // Insert immediately after the source for visual grouping.
                 profiles.insert(source_idx + 1, copy);
             }
-            Ok((source_id, new_id, source_name))
+            Ok((source_id, new_id, source_name, shared_credentials))
         },
     )?;
 
     // Credential handling: explicit override wins; otherwise clone the
-    // source's credential best-effort (works for same-credentials groups
-    // like Koofr/OpenDrive; user must provide --password for the others).
+    // source's credential best-effort, only in a group whose modes share one
+    // (Koofr, OpenDrive). In the others it is the secret of another mode.
     // MUV-3: same scoped user, dual-write.
     #[cfg(test)]
     run_after_profile_target();
     let scoped_uid = Some(target.id);
     if let Some(pwd) = password {
         dual_store_server_cred(store, scoped_uid, &format!("server_{}", new_id), pwd);
+    } else if !shared_credentials {
+        if !cli.quiet {
+            eprintln!(
+                "warning: mode '{mode_label}' has credentials of its own, so none were copied; set them on the new profile before connecting"
+            );
+        }
     } else if !source_id.is_empty() {
         if let Some(cred) = read_server_cred(store, scoped_uid, &format!("server_{}", source_id)) {
             dual_store_server_cred(store, scoped_uid, &format!("server_{}", new_id), &cred);
@@ -89645,6 +89766,73 @@ mod tests {
         );
     }
 
+    /// The modes of Dosya sign in with four different credentials: a mode
+    /// switch carries the workspace, never the user name of the other mode.
+    #[test]
+    fn a_dosya_mode_switch_carries_the_workspace_and_no_identity() {
+        let native = json!({
+            "protocol": "dosya", "providerId": "dosya", "username": "api-key",
+            "initialPath": "/docs",
+            "options": { "workspace_id": "ws_1", "manualTotalBytes": 42 }
+        });
+        let switched = |source: &serde_json::Value, target: &str, username: Option<&str>| {
+            let mut map = source.as_object().unwrap().clone();
+            let from = source["protocol"].as_str().unwrap().to_string();
+            reset_identity_for_mode(&mut map, target, username);
+            let ready = carry_dosya_place(&mut map, &from, target);
+            (serde_json::Value::Object(map), ready)
+        };
+        let (s3, ready) = switched(&native, "s3", Some("AKIA1"));
+        assert!(ready);
+        assert_eq!(s3["username"], json!("AKIA1"));
+        assert_eq!(s3["initialPath"], json!("/docs"));
+        assert_eq!(
+            s3["options"],
+            json!({ "bucket": "ws_1", "manualTotalBytes": 42 })
+        );
+        let mut s3 = s3;
+        s3["protocol"] = json!("s3");
+        let (back, _) = switched(&s3, "dosya", None);
+        assert_eq!(back["username"], json!("api-key"), "not the access key");
+        assert_eq!(back["options"]["bucket"], json!("ws_1"));
+        for target in ["webdav", "sftp"] {
+            let (other, ready) = switched(&s3, target, None);
+            assert!(ready);
+            assert_eq!(other["username"], json!(""), "{target}");
+            assert_eq!(other["options"], json!({ "manualTotalBytes": 42 }));
+            assert!(other.get("initialPath").is_none(), "{target}");
+        }
+        let sftp = json!({ "protocol": "sftp", "username": "me@example.com" });
+        let (_, ready) = switched(&sftp, "s3", None);
+        assert!(!ready, "an S3 profile without its bucket is told");
+    }
+
+    #[test]
+    fn the_dosya_modes_are_one_group_with_their_own_endpoints() {
+        for provider_id in [None, Some("dosya")] {
+            assert_eq!(find_mode_group_of("dosya", provider_id), Some("dosya"));
+        }
+        assert!(!mode_group_shares_credentials("dosya"));
+        for (label, provider_id, host, port) in [
+            ("api", None, "api.dosya.dev", 443),
+            ("s3", Some("dosya-s3"), "https://api.dosya.dev/s3", 443),
+            (
+                "webdav",
+                Some("dosya-webdav"),
+                "https://api.dosya.dev/webdav/",
+                443,
+            ),
+            ("sftp", Some("dosya-sftp"), "sftp.dosya.dev", 2222),
+        ] {
+            let (protocol, id) = resolve_target_mode_in_group("dosya", label).unwrap();
+            assert_eq!(id, provider_id, "{label}");
+            let mut map = serde_json::Map::new();
+            assert!(apply_mode_endpoint_preset(&mut map, "dosya", protocol, id));
+            assert_eq!(map["host"], json!(host));
+            assert_eq!(map["port"], json!(port));
+        }
+    }
+
     #[test]
     fn mode_group_rows_cover_every_resolvable_mode() {
         // Every row `resolve_target_mode_in_group` can return must be findable
@@ -100300,6 +100488,71 @@ mod tests {
         }
         assert_child_finishes_with_open_stdin(
             "tests::a_mode_convert_stays_on_the_account_it_began_with",
+            &[(CHILD, "1")],
+        );
+    }
+
+    /// The `dos_` key of a native Dosya profile is not the S3 secret: a
+    /// duplicate starts without a credential, a convert that would delete the
+    /// key asks for the new one first.
+    #[test]
+    fn a_dosya_mode_switch_never_copies_or_loses_the_key() {
+        const CHILD: &str = "AEROFTP_CLI_TEST_DOSYA_MODE_KEY_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            assert_child_data_root_is_private();
+            on_big_stack(|| {
+                let cli = test_cli();
+                let store = open_vault(&cli).unwrap();
+                let profile = serde_json::json!({
+                    "id": "dosya-api", "name": "d", "protocol": "dosya", "providerId": "dosya",
+                    "host": "api.dosya.dev", "username": "api-key",
+                    "options": { "bucket": "ws_1" }
+                });
+                let (owner, _) = two_accounts_one_profile_each(&store, profile);
+                let secret = |key: &str| {
+                    ftp_client_gui_lib::user_partitions::cli_read_credential_with_fallback(
+                        &store, owner, key,
+                    )
+                    .unwrap()
+                    .as_deref()
+                    .map(|secret| secret.as_str().to_string())
+                };
+                let switch = |mode: &str, password: Option<&str>, replace: bool| {
+                    duplicate_or_convert_mode_in_vault(
+                        &cli,
+                        &store,
+                        "dosya-api",
+                        mode,
+                        None,
+                        None,
+                        password,
+                        replace,
+                    )
+                };
+                let (_, copy, _, _) = switch("s3", None, false).unwrap();
+                assert_eq!(secret(&format!("server_{copy}")), None);
+                let listed =
+                    ftp_client_gui_lib::user_partitions::cli_list_server_profiles_for_user(
+                        &store, owner,
+                    )
+                    .unwrap();
+                let copied = listed.iter().find(|p| p["id"] == copy.as_str()).unwrap();
+                assert_eq!(copied["providerId"], "dosya-s3");
+                assert_eq!(copied["username"], "", "the placeholder is no access key");
+                assert_eq!(copied["options"]["bucket"], "ws_1");
+                assert_eq!(switch("s3", None, true).unwrap_err().1, 5);
+                assert_eq!(switch("api", None, false).unwrap_err().1, 5, "same mode");
+                assert_eq!(secret("server_dosya-api").as_deref(), Some("owner-secret"));
+                let (_, new_id, _, _) = switch("s3", Some("s3-secret"), true).unwrap();
+                assert_eq!(
+                    secret(&format!("server_{new_id}")).as_deref(),
+                    Some("s3-secret")
+                );
+            });
+            return;
+        }
+        assert_child_finishes_with_open_stdin(
+            "tests::a_dosya_mode_switch_never_copies_or_loses_the_key",
             &[(CHILD, "1")],
         );
     }

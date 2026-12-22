@@ -107,6 +107,7 @@ export function OpenDriveTrashManager({ onClose, onRefreshFiles }: OpenDriveTras
     } catch (err) {
       humanLog.updateEntry(logId, { status: 'error', message: t('activity.trash_restore_error', { provider: 'OpenDrive' }) });
       await loadTrash();
+      onRefreshFiles?.();
       setError(String(err));
     } finally {
       setActionLoading(null);
@@ -134,6 +135,7 @@ export function OpenDriveTrashManager({ onClose, onRefreshFiles }: OpenDriveTras
     } catch (err) {
       humanLog.updateEntry(logId, { status: 'error', message: t('activity.trash_delete_error', { provider: 'OpenDrive' }) });
       await loadTrash();
+      onRefreshFiles?.();
       setError(String(err));
     } finally {
       setActionLoading(null);
@@ -154,6 +156,7 @@ export function OpenDriveTrashManager({ onClose, onRefreshFiles }: OpenDriveTras
     } catch (err) {
       humanLog.updateEntry(logId, { status: 'error', message: t('activity.trash_empty_error', { provider: 'OpenDrive' }) });
       await loadTrash();
+      onRefreshFiles?.();
       setError(String(err));
     } finally {
       setActionLoading(null);

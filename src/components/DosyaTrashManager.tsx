@@ -124,6 +124,7 @@ export function DosyaTrashManager({ onClose, onRefreshFiles }: DosyaTrashManager
     } catch (err) {
       humanLog.updateEntry(logId, { status: 'error', message: t('activity.trash_restore_error', { provider: 'Dosya' }) });
       await loadTrash();
+      onRefreshFiles?.();
       setError(String(err));
     } finally {
       setActionLoading(null);
@@ -153,6 +154,7 @@ export function DosyaTrashManager({ onClose, onRefreshFiles }: DosyaTrashManager
     } catch (err) {
       humanLog.updateEntry(logId, { status: 'error', message: t('activity.trash_delete_error', { provider: 'Dosya' }) });
       await loadTrash();
+      onRefreshFiles?.();
       setError(String(err));
     } finally {
       setActionLoading(null);
@@ -166,13 +168,18 @@ export function DosyaTrashManager({ onClose, onRefreshFiles }: DosyaTrashManager
     setActionLoading('empty');
     setError(null);
     try {
-      await invoke('dosya_empty_trash');
+      // The items on screen, not a new listing: what was trashed since the
+      // window was read was never shown, so it is not purged.
+      await invoke('dosya_empty_trash', {
+        items: [...items].sort(purgeOrder).map(item => ({ ...trashTarget(item), name: item.name })),
+      });
       humanLog.updateEntry(logId, { status: 'success', message: t('activity.trash_empty_success', { provider: 'Dosya' }) });
       await loadTrash();
       onRefreshFiles?.();
     } catch (err) {
       humanLog.updateEntry(logId, { status: 'error', message: t('activity.trash_empty_error', { provider: 'Dosya' }) });
       await loadTrash();
+      onRefreshFiles?.();
       setError(String(err));
     } finally {
       setActionLoading(null);

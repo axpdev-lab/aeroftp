@@ -2510,13 +2510,16 @@ region, and website. `--free` / `--paid` filter by pricing tier.
 ### `profile-duplicate-mode` / `profile-convert-mode` - switch a profile's mode
 
 ```bash
-aeroftp-cli profile-duplicate-mode SELECTOR --mode <api|webdav|s3|ftp|native|cli> [--name NAME] [--username USER] [--password-stdin]
-aeroftp-cli profile-convert-mode   SELECTOR --mode <api|webdav|s3|ftp|native|cli> [--name NAME] [--username USER] [--password-stdin] [--yes]
+aeroftp-cli profile-duplicate-mode SELECTOR --mode <api|webdav|s3|ftp|sftp|native|cli> [--name NAME] [--username USER] [--password-stdin]
+aeroftp-cli profile-convert-mode   SELECTOR --mode <api|webdav|s3|ftp|sftp|native|cli> [--name NAME] [--username USER] [--password-stdin] [--yes]
 ```
 
 `profile-duplicate-mode` creates a second profile for the same account in a
 different access mode (e.g. FileLu API key vs WebDAV), cloning the source
-credential when the modes share one. `profile-convert-mode` does the same but
+credential when the modes share one (Koofr, OpenDrive). The modes of FileLu,
+Filen and Dosya (`api`, `s3`, `webdav`, `sftp`) each sign in with credentials of
+their own: a duplicate starts without any, and a convert asks for the new secret,
+since it deletes the old one. `profile-convert-mode` does the same but
 **replaces** the original (keeping its slot), like the GUI's "Convert to ..."
 button; it prompts for confirmation on a TTY unless `--yes` is given. Prefer
 `--password-env VAR` or `--password-stdin` over inline `--password` so the secret

@@ -95,6 +95,7 @@ export function JottacloudTrashManager({ onClose, onRefreshFiles }: JottacloudTr
     } catch (err) {
       humanLog.updateEntry(logId, { status: 'error', message: t('activity.trash_restore_error', { provider: 'Jottacloud' }) });
       await loadTrash();
+      onRefreshFiles?.();
       setError(String(err));
     } finally {
       setActionLoading(null);
@@ -126,6 +127,7 @@ export function JottacloudTrashManager({ onClose, onRefreshFiles }: JottacloudTr
     } catch (err) {
       humanLog.updateEntry(logId, { status: 'error', message: t('activity.trash_delete_error', { provider: 'Jottacloud' }) });
       await loadTrash();
+      onRefreshFiles?.();
       setError(String(err));
     } finally {
       setActionLoading(null);
@@ -150,6 +152,7 @@ export function JottacloudTrashManager({ onClose, onRefreshFiles }: JottacloudTr
     } catch (err) {
       humanLog.updateEntry(logId, { status: 'error', message: t('activity.trash_empty_error', { provider: 'Jottacloud' }) });
       await loadTrash();
+      onRefreshFiles?.();
       setError(String(err));
     } finally {
       setActionLoading(null);

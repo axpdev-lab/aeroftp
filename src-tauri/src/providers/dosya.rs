@@ -77,7 +77,7 @@ const SESSION_RELEASE_TIMEOUT: Duration = Duration::from_secs(10);
 const FOLDER_DELETE_MAX_PASSES: u32 = 1_000;
 /// Search results asked per page (the API's maximum).
 const SEARCH_PER_PAGE: u32 = 100;
-/// Search pages read before a search stops with the results it has.
+/// Search pages read before a search walks the listings instead.
 const SEARCH_MAX_PAGES: u32 = 50;
 /// The shortest password a share link accepts.
 const SHARE_PASSWORD_MIN_CHARS: usize = 8;
@@ -544,6 +544,30 @@ struct SearchResponse {
     pagination: Option<SearchPagination>,
 }
 
+/// One item of the trash, as a window that lists it names it: its id, its
+/// kind and, when known, its name.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DosyaTrashItem {
+    pub id: String,
+    pub is_folder: bool,
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+/// What an upload session says of itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionState {
+    /// The file is stored.
+    Complete,
+    /// The server gave the upload up.
+    Failed,
+    /// Not complete yet.
+    Open,
+    /// The status could not be read, or says none of these.
+    Unknown,
+}
+
 /// What a path names on the server.
 #[derive(Debug, Clone)]
 enum Item {
@@ -612,6 +636,20 @@ fn name_refusal(name: &str, folder: bool) -> Option<String> {
         ));
     }
     None
+}
+
+/// The name a copy holds until the file it replaces is in the trash, within
+/// the length the server stores.
+fn temp_copy_name(name: &str) -> String {
+    let suffix = format!(
+        ".aeroftp-copy-{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..8]
+    );
+    let kept: String = name
+        .chars()
+        .take(FILE_NAME_MAX_CHARS - suffix.len())
+        .collect();
+    format!("{kept}{suffix}")
 }
 
 /// `text` with every Dosya API key (`dos_` and what follows it, up to the
@@ -684,6 +722,13 @@ fn grant_scheme_allowed(url: &reqwest::Url, loopback_http: bool) -> bool {
         }
         _ => false,
     }
+}
+
+/// Whether a 5xx comes from a gateway or the edge in front of Dosya (502 to
+/// 504, and Cloudflare's 520 to 527), which does not know what the server
+/// behind it did with the request.
+fn gateway_answer(status: StatusCode) -> bool {
+    matches!(status.as_u16(), 502..=504 | 520..=527)
 }
 
 fn unix_mtime(time: Option<std::time::SystemTime>) -> Option<u64> {
@@ -1083,7 +1128,8 @@ impl DosyaProvider {
     ///
     /// The end is `pagination.total_pages`, or an empty page. An answer
     /// without `pagination` is read on until a page shorter than
-    /// [`LIST_PER_PAGE`]; one that repeats a full page, or a listing past
+    /// [`LIST_PER_PAGE`]; one that repeats a full page, an empty page before
+    /// the last one the server counts, or a listing past
     /// [`LIST_MAX_PAGES`], is an error: a partial listing is never success,
     /// since a sync would act on it.
     async fn list_folder(
@@ -1123,6 +1169,7 @@ impl DosyaProvider {
             let what = folder_id.unwrap_or("the workspace root");
             let page_rows: ListResponse = Self::json(resp, what).await?;
             let files_on_page = page_rows.files.len();
+            let total_pages = page_rows.pagination.and_then(|p| p.total_pages);
             for folder in page_rows.folders {
                 if seen_folders.insert(folder.id.clone()) {
                     listing.folders.push(folder);
@@ -1136,9 +1183,14 @@ impl DosyaProvider {
                 }
             }
             if files_on_page == 0 {
+                if let Some(total) = total_pages.filter(|total| page < *total) {
+                    return Err(ProviderError::ServerError(format!(
+                        "{what}: Dosya sent an empty page {page} of a listing of {total} pages, so the listing is not complete"
+                    )));
+                }
                 break;
             }
-            match page_rows.pagination.and_then(|p| p.total_pages) {
+            match total_pages {
                 Some(total) => {
                     if page >= total.max(1) {
                         break;
@@ -1183,18 +1235,11 @@ impl DosyaProvider {
                 walked = path;
                 continue;
             }
-            match self.child(current.as_deref(), segment).await? {
-                Some(Item::Folder(folder)) => {
-                    self.paths.insert(path.clone(), folder.id.clone());
-                    current = Some(folder.id);
-                }
-                Some(_) => {
-                    return Err(ProviderError::InvalidPath(format!(
-                        "'{path}' is not a folder"
-                    )))
-                }
-                None => return Err(ProviderError::NotFound(path)),
-            }
+            let folder = self
+                .child_folder(current.as_deref(), segment, &path)
+                .await?;
+            self.paths.insert(path.clone(), folder.id.clone());
+            current = Some(folder.id);
             walked = path;
         }
         Ok(current)
@@ -1213,46 +1258,126 @@ impl DosyaProvider {
         let mut walked = String::from("/");
         for segment in abs.trim_start_matches('/').split('/') {
             let path = Self::join_path(&walked, segment);
-            match self.child(current.as_deref(), segment).await? {
-                Some(Item::Folder(folder)) => {
-                    self.paths.insert(path.clone(), folder.id.clone());
-                    current = Some(folder.id);
-                }
-                Some(_) => {
-                    return Err(ProviderError::InvalidPath(format!(
-                        "'{path}' is not a folder"
-                    )))
-                }
-                None => {
+            let folder = match self.child_folder(current.as_deref(), segment, &path).await {
+                Err(e @ ProviderError::NotFound(_)) => {
                     self.forget_folder(&path);
-                    return Err(ProviderError::NotFound(path));
+                    return Err(e);
                 }
-            }
+                found => found?,
+            };
+            self.paths.insert(path.clone(), folder.id.clone());
+            current = Some(folder.id);
             walked = path;
         }
         Ok(current)
     }
 
-    /// The item called exactly `name` in a folder, if there is one.
+    /// The folder and the file called exactly `name` in a folder. A row that
+    /// says it is in another folder is neither: a server whose name search
+    /// went past the folder asked would hand over the item of another path.
+    async fn named(
+        &self,
+        folder_id: Option<&str>,
+        name: &str,
+    ) -> Result<(Option<FolderRow>, Option<FileRow>), ProviderError> {
+        let listing = self.list_folder(folder_id, Some(name), false).await?;
+        let here = |parent: &Option<Option<String>>| {
+            stated_parent(parent).is_none_or(|stated| stated == folder_id)
+        };
+        Ok((
+            listing
+                .folders
+                .into_iter()
+                .find(|f| f.name == name && here(&f.parent_id)),
+            listing
+                .files
+                .into_iter()
+                .find(|f| f.name == name && here(&f.folder_id)),
+        ))
+    }
+
+    /// The item called exactly `name` in a folder, if there is one. A file
+    /// and a folder of that name side by side are refused: a delete, a rename
+    /// or a share must not pick one of them.
     async fn child(
         &self,
         folder_id: Option<&str>,
         name: &str,
     ) -> Result<Option<Item>, ProviderError> {
-        let listing = self.list_folder(folder_id, Some(name), false).await?;
-        if let Some(folder) = listing.folders.into_iter().find(|f| f.name == name) {
-            return Ok(Some(Item::Folder(folder)));
+        match self.named(folder_id, name).await? {
+            (Some(_), Some(_)) => Err(ProviderError::Other(format!(
+                "'{name}' names both a file and a folder here, so neither was used: rename one of them on dosya.dev"
+            ))),
+            (Some(folder), None) => Ok(Some(Item::Folder(folder))),
+            (None, file) => Ok(file.map(Item::File)),
         }
-        Ok(listing
-            .files
-            .into_iter()
-            .find(|f| f.name == name)
-            .map(Item::File))
     }
 
-    /// What an absolute path names, its folders read from the cache.
+    /// The folder called `name` on the way to another item (`path` is its
+    /// own). Only a folder can hold one, so a file of the same name beside
+    /// it does not matter here.
+    async fn child_folder(
+        &self,
+        folder_id: Option<&str>,
+        name: &str,
+        path: &str,
+    ) -> Result<FolderRow, ProviderError> {
+        match self.named(folder_id, name).await? {
+            (Some(folder), _) => Ok(folder),
+            (None, Some(_)) => Err(ProviderError::InvalidPath(format!(
+                "'{path}' is not a folder"
+            ))),
+            (None, None) => Err(ProviderError::NotFound(path.to_string())),
+        }
+    }
+
+    /// Whether the item `id` is in a folder under `name`.
+    async fn is_named(
+        &self,
+        id: &str,
+        folder_id: Option<&str>,
+        name: &str,
+    ) -> Result<bool, ProviderError> {
+        let (folder, file) = self.named(folder_id, name).await?;
+        Ok(folder.is_some_and(|f| f.id == id) || file.is_some_and(|f| f.id == id))
+    }
+
+    /// Whether `folder` or a folder above it is in the cache, so that a miss
+    /// under it may come from an id that is no longer the one of that path.
+    fn cached_on_the_way(&self, folder: &str) -> bool {
+        let mut at = folder.to_string();
+        while at != "/" {
+            if self.paths.get(&at).is_some() {
+                return true;
+            }
+            at = Self::split_path(&at).0;
+        }
+        false
+    }
+
+    /// [`Self::folder_id`], walked once more without the cache when a miss
+    /// went through a cached folder.
+    async fn folder_id_checked(&mut self, abs: &str) -> Result<Option<String>, ProviderError> {
+        let cached = self.cached_on_the_way(abs);
+        match self.folder_id(abs).await {
+            Err(ProviderError::NotFound(_) | ProviderError::InvalidPath(_)) if cached => {
+                self.folder_id_fresh(abs).await
+            }
+            other => other,
+        }
+    }
+
+    /// What an absolute path names, its folders read from the cache. A miss
+    /// under a cached folder, which another client may have deleted and made
+    /// again, is looked up once more by a walk that does not read the cache.
     async fn lookup(&mut self, abs: &str) -> Result<Item, ProviderError> {
-        self.lookup_in(abs, false).await
+        let cached = self.cached_on_the_way(&Self::split_path(abs).0);
+        match self.lookup_in(abs, false).await {
+            Err(ProviderError::NotFound(_) | ProviderError::InvalidPath(_)) if cached => {
+                self.lookup_fresh(abs).await
+            }
+            other => other,
+        }
     }
 
     /// What an absolute path names now, by a walk that never reads the
@@ -1378,16 +1503,28 @@ impl DosyaProvider {
             "trash_only=1"
         };
         let path = format!("/folders/{}?{flag}", urlencoding::encode(id));
+        let mut only_trashed = false;
         for _ in 0..FOLDER_DELETE_MAX_PASSES {
             let resp = self
                 .send(Method::DELETE, &path, None, true, !permanent)
                 .await?;
             let accepted = resp.status() == StatusCode::ACCEPTED;
             let reply: DeleteReply = Self::json(resp, id).await?;
-            let complete = reply.complete.unwrap_or(!accepted);
-            if complete {
-                return Ok(());
+            if !reply.complete.unwrap_or(!accepted) {
+                continue;
             }
+            if permanent && reply.permanent == Some(false) {
+                // As for a file: a server that ignored the flag only trashed
+                // the folder, and the same request purges a trashed one.
+                if only_trashed {
+                    return Err(ProviderError::ServerError(format!(
+                        "Dosya trashed folder {id} but did not purge it"
+                    )));
+                }
+                only_trashed = true;
+                continue;
+            }
+            return Ok(());
         }
         Err(ProviderError::ServerError(format!(
             "Dosya did not finish deleting folder {id} within {FOLDER_DELETE_MAX_PASSES} passes"
@@ -1546,21 +1683,40 @@ impl DosyaProvider {
         }
     }
 
-    /// Purge every trash root, one by one: the API has no bulk purge. The
-    /// purge of a folder takes with it what was trashed from inside it, which
-    /// the list showed as roots of their own: such an item answers "not
-    /// found", and the trash is listed again at the end to be sure it is gone.
+    /// Purge every trash root there is now.
     pub async fn empty_trash(&mut self) -> Result<u64, ProviderError> {
-        let items = self.list_trash().await?;
+        let items: Vec<DosyaTrashItem> = self
+            .list_trash()
+            .await?
+            .into_iter()
+            .map(|mut entry| DosyaTrashItem {
+                id: entry.metadata.remove("id").unwrap_or_default(),
+                is_folder: entry.metadata.get("kind").map(String::as_str) == Some("folder"),
+                name: Some(entry.name),
+            })
+            .collect();
+        self.purge_trash_items(&items).await
+    }
+
+    /// Purge the trash items given and no other, one by one: the API has no
+    /// bulk purge. The purge of a folder takes with it what was trashed from
+    /// inside it, which the list showed as roots of their own: such an item
+    /// answers "not found", and the trash is listed again at the end to be
+    /// sure it is gone.
+    pub async fn purge_trash_items(
+        &mut self,
+        items: &[DosyaTrashItem],
+    ) -> Result<u64, ProviderError> {
         let mut missing: Option<ProviderError> = None;
         let mut missing_ids = HashSet::new();
-        for item in &items {
-            let id = item.metadata.get("id").map(String::as_str).unwrap_or("");
-            let is_folder = item.metadata.get("kind").map(String::as_str) == Some("folder");
-            match self.purge_trashed(id, is_folder, Some(&item.name)).await {
+        for item in items {
+            match self
+                .purge_trashed(&item.id, item.is_folder, item.name.as_deref())
+                .await
+            {
                 Ok(()) => {}
                 Err(e @ ProviderError::NotFound(_)) => {
-                    missing_ids.insert(id);
+                    missing_ids.insert(item.id.as_str());
                     missing.get_or_insert(e);
                 }
                 Err(e) => return Err(e),
@@ -1713,16 +1869,10 @@ impl DosyaProvider {
         if let Some(name) = reply_name {
             return Ok(name == to_name);
         }
-        let item_id = |item: &Item| match item {
-            Item::File(f) => Some(f.id.clone()),
-            Item::Folder(f) => Some(f.id.clone()),
-            Item::Root => None,
-        };
-        let here = |found: Option<Item>| found.as_ref().and_then(item_id).as_deref() == Some(id);
-        if here(self.child(parent_id, to_name).await?) {
+        if self.is_named(id, parent_id, to_name).await? {
             return Ok(true);
         }
-        if here(self.child(parent_id, from_name).await?) {
+        if self.is_named(id, parent_id, from_name).await? {
             return Ok(false);
         }
         Err(ProviderError::ServerError(format!(
@@ -1826,8 +1976,9 @@ impl DosyaProvider {
             cb(0, total);
         }
         while let Some(chunk) = stream.next().await {
-            let chunk =
-                chunk.map_http_err(|e| ProviderError::TransferFailed(format!("{what}: {e}")))?;
+            let chunk = chunk.map_http_err(|e| {
+                ProviderError::TransferFailed(format!("{what}: {}", e.without_url()))
+            })?;
             atomic
                 .write_all(&chunk)
                 .await
@@ -1891,16 +2042,69 @@ impl DosyaProvider {
         }
     }
 
-    /// Whether a session is complete, for an answer that was lost (a 5xx or
-    /// a dropped connection after the bytes went out).
-    async fn session_completed(&self, session: &str) -> bool {
+    /// What the status route says of a session.
+    async fn session_state(&self, session: &str) -> SessionState {
         let path = format!("/upload/{}/status", urlencoding::encode(session));
         let Ok(resp) = self.send(Method::GET, &path, None, false, true).await else {
-            return false;
+            return SessionState::Unknown;
         };
-        match Self::json::<SessionStatus>(resp, "upload status").await {
-            Ok(status) => status.status.as_deref() == Some("complete") && status.file_id.is_some(),
-            Err(_) => false,
+        let Ok(reply) = Self::json::<SessionStatus>(resp, "upload status").await else {
+            return SessionState::Unknown;
+        };
+        match reply.status.as_deref() {
+            Some("complete") if reply.file_id.is_some() => SessionState::Complete,
+            Some("failed") => SessionState::Failed,
+            Some("pending" | "uploading") => SessionState::Open,
+            _ => SessionState::Unknown,
+        }
+    }
+
+    /// The outcome of an upload whose last request came back with `error`
+    /// instead of the stored file, read from the session status. `refused`
+    /// says that Dosya itself answered it: a session still open is then one
+    /// that did not complete. After a lost answer or a gateway's, an open
+    /// session may be completing still, and a status that cannot be read says
+    /// nothing: the error is [`super::applied_unconfirmed`], on which nothing
+    /// sends the file again and the session is not deleted.
+    async fn settle_upload(
+        &self,
+        session: &str,
+        refused: bool,
+        error: ProviderError,
+        what: &str,
+    ) -> Result<(), ProviderError> {
+        match self.session_state(session).await {
+            SessionState::Complete => Ok(()),
+            SessionState::Failed => Err(error),
+            SessionState::Open if refused => Err(error),
+            SessionState::Open | SessionState::Unknown => {
+                Err(super::applied_unconfirmed(format!(
+                    "{what} was sent, but Dosya did not say whether it stored it ({error}): list its folder again before uploading it again"
+                )))
+            }
+        }
+    }
+
+    /// The stored file a 2xx answer to an upload describes, or `None` when
+    /// the answer could not be read and the session says it is complete.
+    async fn upload_done(
+        &self,
+        session: &str,
+        resp: reqwest::Response,
+        what: &str,
+    ) -> Result<Option<UploadedFile>, ProviderError> {
+        let accepted = resp.status().is_success();
+        match Self::json::<UploadDone>(resp, what).await {
+            Ok(done) => Ok(Some(done.file)),
+            Err(
+                e @ (ProviderError::Timeout
+                | ProviderError::TransferFailed(_)
+                | ProviderError::ParseError(_)),
+            ) if accepted => self
+                .settle_upload(session, false, e, what)
+                .await
+                .map(|()| None),
+            Err(e) => Err(e),
         }
     }
 
@@ -1922,6 +2126,7 @@ impl DosyaProvider {
         let bearer = self.bearer()?;
         let len = data.len() as u64;
         let client = self.client.clone();
+        let mut never_sent = false;
         let result = super::http_retry::send_rebuilt_async(
             || {
                 let mut req = client
@@ -1938,6 +2143,7 @@ impl DosyaProvider {
             },
             &self.retry,
             |e| {
+                never_sent = e.is_connect();
                 super::http_send_error(e, |e| {
                     ProviderError::TransferFailed(format!("{what}: {}", e.without_url()))
                 })
@@ -1947,27 +2153,24 @@ impl DosyaProvider {
         .await;
         let resp = match result {
             Ok(resp) if resp.status().is_server_error() => {
-                if self.session_completed(session).await {
-                    return Ok(());
-                }
-                return Err(Self::error_from(resp, what).await);
+                let refused = !gateway_answer(resp.status());
+                let error = Self::error_from(resp, what).await;
+                return self.settle_upload(session, refused, error, what).await;
             }
             Ok(resp) => resp,
-            Err(e) => {
-                if self.session_completed(session).await {
-                    return Ok(());
-                }
-                return Err(e);
-            }
+            Err(e) if never_sent => return Err(e),
+            Err(e) => return self.settle_upload(session, false, e, what).await,
         };
-        let done: UploadDone = Self::json(resp, what).await?;
-        if done.file.size_bytes != len {
+        let Some(file) = self.upload_done(session, resp, what).await? else {
+            return Ok(());
+        };
+        if file.size_bytes != len {
             return Err(ProviderError::TransferFailed(format!(
                 "{what}: Dosya stored {} bytes of {len}",
-                done.file.size_bytes
+                file.size_bytes
             )));
         }
-        if let Some(stored) = done.file.content_hash.filter(|h| !h.is_empty()) {
+        if let Some(stored) = file.content_hash.filter(|h| !h.is_empty()) {
             if !stored.eq_ignore_ascii_case(&sent_hash) {
                 return Err(ProviderError::TransferFailed(format!(
                     "{what}: checksum mismatch, sent sha256 {sent_hash}, Dosya stored {stored}"
@@ -1979,20 +2182,24 @@ impl DosyaProvider {
 
     /// The parts of the layout the server chose: part 1 alone, then the rest
     /// a few at a time, each read from the file and sent again on a refusal
-    /// or a 5xx (a part is idempotent per number), then `complete`.
+    /// or a 5xx (a part is idempotent per number), then `complete`. The
+    /// source is checked before `complete`, which makes the parts the current
+    /// version of the file: one rewritten meanwhile would be half old bytes
+    /// and half new.
     #[allow(clippy::too_many_arguments)]
     async fn put_parts(
         &self,
         session: &str,
+        source: &super::upload_source::UploadSource,
         local_path: &str,
-        size: u64,
         part_size: u64,
         total_parts: u64,
-        mtime: Option<u64>,
         progress: &super::upload_progress::UploadProgress,
         what: &str,
     ) -> Result<(), ProviderError> {
         use futures_util::StreamExt;
+        let size = source.size();
+        let mtime = unix_mtime(source.modified());
         let sent = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let part = |n: u64| {
             let sent = Arc::clone(&sent);
@@ -2023,6 +2230,7 @@ impl DosyaProvider {
             result?;
         }
         drop(rest);
+        source.ensure_unchanged(what).await?;
 
         let path = format!("/upload/{}/complete", urlencoding::encode(session));
         let url = self.url(&path);
@@ -2047,26 +2255,29 @@ impl DosyaProvider {
             Ok(resp)
                 if resp.status().is_server_error() || resp.status() == StatusCode::CONFLICT =>
             {
-                if self.session_completed(session).await {
-                    return Ok(());
-                }
-                return Err(Self::error_from(resp, what).await);
+                let refused = !gateway_answer(resp.status());
+                let error = Self::error_from(resp, what).await;
+                return self.settle_upload(session, refused, error, what).await;
             }
             Ok(resp) => resp,
             Err(e) => {
-                if self.session_completed(session).await {
-                    return Ok(());
-                }
-                return Err(super::http_send_error(e, |e| {
+                let never_sent = e.is_connect();
+                let error = super::http_send_error(e, |e| {
                     ProviderError::TransferFailed(format!("{what}: {}", e.without_url()))
-                }));
+                });
+                if never_sent {
+                    return Err(error);
+                }
+                return self.settle_upload(session, false, error, what).await;
             }
         };
-        let done: UploadDone = Self::json(resp, what).await?;
-        if done.file.size_bytes != size {
+        let Some(file) = self.upload_done(session, resp, what).await? else {
+            return Ok(());
+        };
+        if file.size_bytes != size {
             return Err(ProviderError::TransferFailed(format!(
                 "{what}: Dosya stored {} bytes of {size}",
-                done.file.size_bytes
+                file.size_bytes
             )));
         }
         Ok(())
@@ -2101,7 +2312,9 @@ impl DosyaProvider {
     }
 
     /// Copy a file by id into a folder under a name, renaming the copy when
-    /// a server that ignores `name` gave it another one.
+    /// a server that ignores `name` gave it another one. An answer that does
+    /// not give the name is checked in the folder. A copy that cannot take
+    /// the name is sent to the trash, not left behind under another one.
     async fn copy_file_id(
         &self,
         id: &str,
@@ -2120,10 +2333,67 @@ impl DosyaProvider {
             )
             .await?;
         let reply: CopyReply = Self::json(resp, what).await?;
-        if reply.name.as_deref().is_some_and(|n| n != name) {
-            self.rename_file_id(&reply.file_id, name, what).await?;
+        let took = match reply.name.as_deref() {
+            Some(given) => Ok(given == name),
+            None => self.is_named(&reply.file_id, folder, name).await,
+        };
+        let named = match took {
+            Ok(true) => Ok(()),
+            Ok(false) => self.rename_file_id(&reply.file_id, name, what).await,
+            Err(e) => Err(e),
+        };
+        if let Err(e) = named {
+            let _ = self.delete_file_id(&reply.file_id, false).await;
+            return Err(e);
         }
         Ok(reply.file_id)
+    }
+
+    /// After an overwriting copy failed between the trash of the old file and
+    /// the rename of the copy `copy` (at `temp` until then): `Ok` when the
+    /// copy has the name after all (the answer was lost), else the old file
+    /// goes back to its place and the copy to the trash. What could not be
+    /// put right is named in the error. `trashed` says that the trash of the
+    /// old file was confirmed: a listing that still shows it is then late.
+    #[allow(clippy::too_many_arguments)]
+    async fn undo_overwrite(
+        &mut self,
+        parent_id: Option<&str>,
+        to_abs: &str,
+        temp: &str,
+        copy: &str,
+        old: &str,
+        trashed: bool,
+        error: ProviderError,
+    ) -> Result<(), ProviderError> {
+        let (parent, name) = Self::split_path(to_abs);
+        let holder = match self.child(parent_id, &name).await {
+            Ok(Some(Item::File(file))) => Some(file.id),
+            _ => None,
+        };
+        if holder.as_deref() == Some(copy) {
+            return Ok(());
+        }
+        let restored = if !trashed && holder.as_deref() == Some(old) {
+            Ok(())
+        } else {
+            self.restore_from_trash(old, false).await
+        };
+        let temp_path = Self::join_path(&parent, temp);
+        let state = match restored {
+            Ok(()) => match self.delete_file_id(copy, false).await {
+                Ok(()) => "the old file is in its place".to_string(),
+                Err(_) => format!(
+                    "the old file is in its place, and the new copy is left at '{temp_path}'"
+                ),
+            },
+            Err(why) => format!(
+                "the old file is in the Dosya trash (id {old}) and could not be restored ({why}), and the new copy is at '{temp_path}'"
+            ),
+        };
+        Err(ProviderError::Other(format!(
+            "'{to_abs}' was not replaced ({error}): {state}"
+        )))
     }
 
     async fn rename_file_id(&self, id: &str, name: &str, what: &str) -> Result<(), ProviderError> {
@@ -2214,7 +2484,7 @@ struct SessionRelease {
 }
 
 impl SessionRelease {
-    /// The session completed: nothing to release.
+    /// The session completed, or may still: nothing to release.
     fn disarm(mut self) {
         self.bearer = None;
     }
@@ -2411,12 +2681,13 @@ impl StorageProvider for DosyaProvider {
             return Err(ProviderError::NotConnected);
         }
         let abs = self.resolve_path(path);
-        let folder = self.folder_id(&abs).await?;
+        let folder = self.folder_id_checked(&abs).await?;
         let listing = match self.list_folder(folder.as_deref(), None, false).await {
-            Err(ProviderError::NotFound(_)) => {
-                // The cached id is gone: forget it and walk once more.
+            Err(ProviderError::NotFound(_)) if folder.is_some() => {
+                // The cached id is gone: forget it and walk once more, the
+                // folders above it included.
                 self.forget_folder(&abs);
-                let folder = self.folder_id(&abs).await?;
+                let folder = self.folder_id_fresh(&abs).await?;
                 self.list_folder(folder.as_deref(), None, false).await?
             }
             other => other?,
@@ -2447,7 +2718,7 @@ impl StorageProvider for DosyaProvider {
             return Err(ProviderError::NotConnected);
         }
         let abs = self.resolve_path(path);
-        self.folder_id(&abs).await?;
+        self.folder_id_checked(&abs).await?;
         self.current_path = abs;
         Ok(())
     }
@@ -2620,16 +2891,14 @@ impl StorageProvider for DosyaProvider {
                     }
                     self.put_parts(
                         &session,
+                        &source,
                         local_path,
-                        size,
                         part_size,
                         total_parts,
-                        mtime,
                         &progress,
                         &abs,
                     )
-                    .await?;
-                    source.ensure_unchanged(&abs).await
+                    .await
                 }
             }
         }
@@ -2639,6 +2908,12 @@ impl StorageProvider for DosyaProvider {
                 release.disarm();
                 progress.complete();
                 Ok(())
+            }
+            // The session may still complete: deleting it could undo an upload
+            // that landed.
+            Err(e) if super::was_applied(&e) => {
+                release.disarm();
+                Err(e)
             }
             Err(e) => {
                 release.now().await;
@@ -2966,7 +3241,7 @@ impl StorageProvider for DosyaProvider {
     /// A server-side copy of one file (the API copies files, not folders).
     /// Onto a taken name the copy lands under a temporary name, the old file
     /// goes to the trash, and the copy takes its name: a failed copy leaves
-    /// the old file where it was.
+    /// the old file where it was, and a failed swap puts it back.
     async fn server_copy(&mut self, from: &str, to: &str) -> Result<(), ProviderError> {
         if !self.connected {
             return Err(ProviderError::NotConnected);
@@ -3001,15 +3276,28 @@ impl StorageProvider for DosyaProvider {
                     .await?;
             }
             Some(old) => {
-                let temp = format!(
-                    "{to_name}.aeroftp-copy-{}",
-                    &uuid::Uuid::new_v4().simple().to_string()[..8]
-                );
+                let temp = temp_copy_name(&to_name);
                 let copy = self
                     .copy_file_id(&source.id, parent_id.as_deref(), &temp, &to_abs)
                     .await?;
-                self.delete_file_id(&old.id, false).await?;
-                self.rename_file_id(&copy, &to_name, &to_abs).await?;
+                let trash = self.delete_file_id(&old.id, false).await;
+                let trashed = trash.is_ok();
+                let swapped = match trash {
+                    Ok(()) => self.rename_file_id(&copy, &to_name, &to_abs).await,
+                    Err(e) => Err(e),
+                };
+                if let Err(e) = swapped {
+                    self.undo_overwrite(
+                        parent_id.as_deref(),
+                        &to_abs,
+                        &temp,
+                        &copy,
+                        &old.id,
+                        trashed,
+                        e,
+                    )
+                    .await?;
+                }
             }
         }
         Ok(())
@@ -3116,19 +3404,19 @@ impl StorageProvider for DosyaProvider {
         true
     }
 
-    /// The workspace search (`GET /api/search`, a name substring), kept to
-    /// what is under `path` and matches `pattern`. A glob with no literal
-    /// part to search for walks the listings instead.
+    /// The workspace search (`GET /api/search`, a name substring) for a plain
+    /// word, kept to what is under `path`. The listings are walked instead
+    /// for a glob, for text the search reads in its own way (`ext:pdf`, the
+    /// spaces around a word), and when the results do not end within
+    /// [`SEARCH_MAX_PAGES`]: a cut result never passes for a whole one.
     async fn find(&mut self, path: &str, pattern: &str) -> Result<Vec<RemoteEntry>, ProviderError> {
         if !self.connected {
             return Err(ProviderError::NotConnected);
         }
-        let literal = pattern
-            .split(['*', '?', '[', ']'])
-            .max_by_key(|part| part.chars().count())
-            .unwrap_or("")
-            .to_string();
-        if literal.is_empty() {
+        if pattern.is_empty()
+            || pattern.trim() != pattern
+            || pattern.contains(['*', '?', '[', ']', '{', '}', '\\', ':'])
+        {
             return super::find_by_walk(self, path, pattern).await;
         }
         let root = self.resolve_path(path);
@@ -3143,7 +3431,7 @@ impl StorageProvider for DosyaProvider {
             let query = format!(
                 "/search?workspace_id={}&q={}&page={page}&per_page={SEARCH_PER_PAGE}",
                 self.ws(),
-                urlencoding::encode(&literal)
+                urlencoding::encode(pattern)
             );
             let resp = self.send(Method::GET, &query, None, false, true).await?;
             let results: SearchResponse = Self::json(resp, "Dosya search").await?;
@@ -3169,14 +3457,17 @@ impl StorageProvider for DosyaProvider {
                     }
                 }
             }
-            if found.len() >= super::FIND_RESULT_LIMIT
-                || !results.pagination.is_some_and(|p| p.has_more)
-            {
-                break;
+            // Without `pagination` a full page is taken to have another one.
+            let more = match &results.pagination {
+                Some(pagination) => pagination.has_more,
+                None => results.files.len().max(results.folders.len()) >= SEARCH_PER_PAGE as usize,
+            };
+            if found.len() >= super::FIND_RESULT_LIMIT || !more {
+                found.truncate(super::FIND_RESULT_LIMIT);
+                return Ok(found);
             }
         }
-        found.truncate(super::FIND_RESULT_LIMIT);
-        Ok(found)
+        super::find_by_walk(self, path, pattern).await
     }
 
     fn supports_share_links(&self) -> bool {
@@ -3553,6 +3844,18 @@ mod tests {
         /// `GET /files/<id>` and `/folders/<id>` answer the item without
         /// `deleted_at` / `is_deleted`, as an answer that does not say.
         bare_item_state: bool,
+        /// `complete` answers this status, after storing the file or not.
+        complete_answer: Option<(u16, bool)>,
+        /// Listings say they have this many pages.
+        stated_pages: Option<usize>,
+        /// Folder purges that only trash the folder, and say so.
+        purges_that_only_trash: u32,
+        /// A copy ignores `name` and answers without the one it gave.
+        copy_ignores_name: bool,
+        /// Every search page says there is one more.
+        search_never_ends: bool,
+        /// A name search in a folder answers for the whole workspace.
+        q_ignores_folder: bool,
     }
 
     type RequestHook = Arc<dyn Fn(&str, &mut Fs) + Send + Sync>;
@@ -3721,18 +4024,23 @@ mod tests {
         let trash = q.get("deleted").is_some_and(|d| d == "1");
         let folder = q.get(if trash { "folder" } else { "folder_id" }).cloned();
         let name = q.get("q").map(|n| n.to_lowercase());
+        let anywhere = name.is_some() && fs.q_ignores_folder;
         let matches = |n: &str| name.as_ref().is_none_or(|q| n.to_lowercase().contains(q));
         let folders: Vec<_> = fs
             .folders
             .iter()
-            .filter(|f| f.deleted == trash && (trash && folder.is_none() || f.parent == folder))
+            .filter(|f| {
+                f.deleted == trash && (trash && folder.is_none() || anywhere || f.parent == folder)
+            })
             .filter(|f| matches(&f.name))
             .map(Fs::folder_json)
             .collect();
         let files: Vec<_> = fs
             .files
             .iter()
-            .filter(|f| f.deleted == trash && (trash && folder.is_none() || f.folder == folder))
+            .filter(|f| {
+                f.deleted == trash && (trash && folder.is_none() || anywhere || f.folder == folder)
+            })
             .filter(|f| matches(&f.name))
             .collect();
         let per = fs.per_page.max(1);
@@ -3741,7 +4049,9 @@ mod tests {
         } else {
             q.get("page").and_then(|p| p.parse().ok()).unwrap_or(1)
         };
-        let total_pages = files.len().div_ceil(per).max(1);
+        let total_pages = fs
+            .stated_pages
+            .unwrap_or_else(|| files.len().div_ceil(per).max(1));
         let mut rows: Vec<_> = files
             .iter()
             .skip((page - 1) * per)
@@ -3926,6 +4236,9 @@ mod tests {
             )
                 .into_response();
         }
+        if let Some((status, false)) = fs.complete_answer {
+            return refused(status, "Not completed");
+        }
         let Some(session) = fs.sessions.get(&sid).cloned() else {
             return refused(404, "Upload session not found");
         };
@@ -3942,6 +4255,9 @@ mod tests {
             .map(str::to_string);
         fs.store(&session, data, None, mtime);
         fs.sessions.get_mut(&sid).unwrap().complete = true;
+        if let Some((status, true)) = fs.complete_answer {
+            return refused(status, "Gateway time-out");
+        }
         reply(
             201,
             serde_json::json!({ "ok": true, "file": { "size_bytes": session.size, "content_hash": null } }),
@@ -4093,6 +4409,14 @@ mod tests {
                 serde_json::json!({ "ok": true, "permanent": true, "complete": false, "remaining": 10 }),
             );
         }
+        if permanent && fs.purges_that_only_trash > 0 {
+            fs.purges_that_only_trash -= 1;
+            fs.folders[i].deleted = true;
+            return reply(
+                200,
+                serde_json::json!({ "ok": true, "permanent": false, "complete": true }),
+            );
+        }
         if permanent {
             fs.folders.remove(i);
             fs.files
@@ -4223,9 +4547,16 @@ mod tests {
         let mut copy = fs.files[i].clone();
         copy.id = fs.id("file");
         copy.folder = b["folder_id"].as_str().map(str::to_string);
-        copy.name = b["name"].as_str().unwrap().to_string();
+        copy.name = if fs.copy_ignores_name {
+            format!("Copy of {}", copy.name)
+        } else {
+            b["name"].as_str().unwrap().to_string()
+        };
         let (cid, cname) = (copy.id.clone(), copy.name.clone());
         fs.files.push(copy);
+        if fs.copy_ignores_name {
+            return reply(201, serde_json::json!({ "ok": true, "file_id": cid }));
+        }
         reply(
             201,
             serde_json::json!({ "ok": true, "file_id": cid, "name": cname }),
@@ -4437,7 +4768,8 @@ mod tests {
             .collect();
         reply(
             200,
-            serde_json::json!({ "ok": true, "files": files, "folders": folders, "pagination": { "has_more": false } }),
+            serde_json::json!({ "ok": true, "files": files, "folders": folders,
+            "pagination": { "has_more": fs.search_never_ends } }),
         )
     }
 
@@ -6333,5 +6665,318 @@ mod tests {
             ),
             ProviderError::ServerError(_)
         ));
+    }
+
+    // ─── Review Bam, 2026-12-22 ───
+
+    fn sent(state: &Shared, prefix: &str) -> usize {
+        log_of(state)
+            .iter()
+            .filter(|l| l.starts_with(prefix))
+            .count()
+    }
+
+    /// Bam D1: a source rewritten at the same size between two parts is
+    /// refused before `complete`, so no mixed version is stored.
+    #[tokio::test]
+    async fn a_source_changed_during_a_multipart_upload_is_never_completed() {
+        let (state, mut provider) = connected().await;
+        let local = temp_with(&[1u8; 2_300]);
+        let path = local.path().to_path_buf();
+        state.lock().unwrap().on_request = Some(Arc::new(move |line, _fs| {
+            if line.ends_with("/part/6") {
+                std::fs::write(&path, [2u8; 2_300]).unwrap();
+                std::fs::File::options()
+                    .write(true)
+                    .open(&path)
+                    .unwrap()
+                    .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000))
+                    .unwrap();
+            }
+        }));
+        assert!(provider
+            .upload(local.path().to_str().unwrap(), "/large.bin", None)
+            .await
+            .is_err());
+        let log = log_of(&state);
+        assert!(!log.iter().any(|l| l.ends_with("/complete")), "{log:?}");
+        assert_eq!(sent(&state, "DELETE /api/upload/"), 1, "{log:?}");
+        assert!(state.lock().unwrap().files.is_empty());
+    }
+
+    /// Bam D2: an overwriting copy whose last rename fails puts the old file
+    /// back and leaves no temporary copy.
+    #[tokio::test]
+    async fn a_server_copy_whose_last_rename_fails_restores_the_old_file() {
+        let (state, mut provider) = connected().await;
+        add_file(&state, "src.txt", None, b"new");
+        let old = add_file(&state, "dst.txt", None, b"old");
+        state.lock().unwrap().on_request = Some(Arc::new(|line, fs| {
+            if line.ends_with("/rename") {
+                fs.unavailable = 1;
+            }
+        }));
+        let err = provider
+            .server_copy("/src.txt", "/dst.txt")
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("in its place"), "{err}");
+        let fs = state.lock().unwrap();
+        let mut live: Vec<_> = fs
+            .files
+            .iter()
+            .filter(|f| !f.deleted)
+            .map(|f| f.name.as_str())
+            .collect();
+        live.sort_unstable();
+        assert_eq!(live, ["dst.txt", "src.txt"]);
+        assert!(fs.files.iter().any(|f| f.id == old && !f.deleted));
+    }
+
+    /// Bam D2: when the old file cannot be restored either, the error names
+    /// it and the copy.
+    #[tokio::test]
+    async fn a_server_copy_that_cannot_be_undone_names_what_it_left() {
+        let (state, mut provider) = connected().await;
+        add_file(&state, "src.txt", None, b"new");
+        let old = add_file(&state, "dst.txt", None, b"old");
+        let restore = format!("PUT /api/files/{old}");
+        state.lock().unwrap().on_request = Some(Arc::new(move |line, fs| {
+            if line.ends_with("/rename") || line == restore {
+                fs.unavailable = 1;
+            }
+        }));
+        let said = provider
+            .server_copy("/src.txt", "/dst.txt")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(said.contains(&old), "{said}");
+        assert!(said.contains("/dst.txt.aeroftp-copy-"), "{said}");
+    }
+
+    #[test]
+    fn the_temporary_name_of_a_copy_stays_within_the_limit() {
+        for name in ["a.txt".to_string(), "\u{e9}".repeat(FILE_NAME_MAX_CHARS)] {
+            let temp = temp_copy_name(&name);
+            assert_eq!(name_refusal(&temp, false), None, "{temp}");
+            assert!(temp.contains(".aeroftp-copy-"));
+        }
+    }
+
+    /// Bam D4: a file and a folder of one name are never told apart by a
+    /// guess, while the folder still leads to what it holds.
+    #[tokio::test]
+    async fn a_file_and_a_folder_of_one_name_are_refused_as_ambiguous() {
+        let (state, mut provider) = connected().await;
+        let x = add_folder(&state, "x", None);
+        add_file(&state, "x", None, b"file");
+        add_file(&state, "in.txt", Some(&x), b"inside");
+        for refused in [
+            provider.delete("/x").await,
+            provider.rmdir_recursive("/x").await,
+            provider.rename("/x", "/y").await,
+            provider.delete_permanent("/x").await.map(|_| ()),
+        ] {
+            let said = refused.unwrap_err().to_string();
+            assert!(said.contains("both a file and a folder"), "{said}");
+        }
+        assert_eq!(sent(&state, "DELETE ") + sent(&state, "PUT "), 0);
+        assert_eq!(provider.list("/x").await.unwrap().len(), 1);
+        assert_eq!(provider.stat("/x/in.txt").await.unwrap().size, 6);
+    }
+
+    /// Bam D5: with `/docs` cached, then deleted and made again by another
+    /// client, a lookup under it finds the new folder.
+    #[tokio::test]
+    async fn a_miss_under_a_cached_folder_is_looked_up_again() {
+        let (state, mut provider) = connected().await;
+        for remade in 0..4 {
+            let docs = add_folder(&state, "docs", None);
+            provider.paths.clear();
+            provider.list("/docs").await.unwrap();
+            state.lock().unwrap().folders.retain(|f| f.id != docs);
+            let docs = add_folder(&state, "docs", None);
+            add_file(&state, "a.txt", Some(&docs), b"new");
+            match remade {
+                0 => assert_eq!(provider.stat("/docs/a.txt").await.unwrap().size, 3),
+                1 => assert!(provider.exists("/docs/a.txt").await.unwrap()),
+                2 => assert_eq!(
+                    provider.download_to_bytes("/docs/a.txt").await.unwrap(),
+                    b"new"
+                ),
+                _ => assert_eq!(
+                    provider.read_range("/docs/a.txt", 0, 2).await.unwrap(),
+                    b"ne"
+                ),
+            }
+            state.lock().unwrap().folders.clear();
+        }
+    }
+
+    /// Bam D5: a miss that no cached folder can explain is asked once.
+    #[tokio::test]
+    async fn a_plain_miss_is_not_looked_up_twice() {
+        let (state, mut provider) = connected().await;
+        assert!(!provider.exists("/nope.txt").await.unwrap());
+        assert!(!provider.exists("/nodir/nope.txt").await.unwrap());
+        assert_eq!(sent(&state, "GET /api/files?"), 2, "{:?}", log_of(&state));
+    }
+
+    /// Bam D6: a glob the server search cannot answer walks the listings.
+    #[tokio::test]
+    async fn find_walks_for_a_glob_the_search_cannot_answer() {
+        let (state, mut provider) = connected().await;
+        for name in ["a.jpg", "b.png", "c.txt", "ext:md"] {
+            add_file(&state, name, None, b"1");
+        }
+        for (pattern, expected) in [
+            ("*.{jpg,png}", vec!["/a.jpg", "/b.png"]),
+            ("[abd]*.txt", vec![]),
+            ("[abc]*.txt", vec!["/c.txt"]),
+            ("ext:md", vec!["/ext:md"]),
+        ] {
+            let mut paths: Vec<_> = provider
+                .find("/", pattern)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|e| e.path)
+                .collect();
+            paths.sort_unstable();
+            assert_eq!(paths, expected, "{pattern}");
+        }
+        assert_eq!(sent(&state, "GET /api/search?"), 0);
+    }
+
+    /// Bam D6: a search that does not end within the page cap is answered by
+    /// the walk, not by the pages read so far.
+    #[tokio::test]
+    async fn a_search_past_the_page_cap_walks_the_listings() {
+        let (state, mut provider) = connected().await;
+        add_file(&state, "report.txt", None, b"1");
+        state.lock().unwrap().search_never_ends = true;
+        let found = provider.find("/", "report").await.unwrap();
+        let paths: Vec<_> = found.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(paths, ["/report.txt"]);
+        assert_eq!(sent(&state, "GET /api/search?"), SEARCH_MAX_PAGES as usize);
+    }
+
+    /// Bam D7: after a `complete` whose answer does not say, the session
+    /// status decides: stored, not stored, or not known, and only a session
+    /// known not to complete is deleted.
+    #[tokio::test]
+    async fn an_upload_of_unknown_outcome_is_unconfirmed_and_keeps_its_session() {
+        #[derive(Debug, PartialEq)]
+        enum End {
+            Stored,
+            Failed,
+            Unconfirmed,
+        }
+        for (answer, status_readable, end) in [
+            ((504, true), true, End::Stored),
+            ((504, true), false, End::Unconfirmed),
+            ((504, false), true, End::Unconfirmed),
+            ((500, false), true, End::Failed),
+        ] {
+            let (state, mut provider) = connected().await;
+            {
+                let mut fs = state.lock().unwrap();
+                fs.complete_answer = Some(answer);
+                if !status_readable {
+                    fs.on_request = Some(Arc::new(|line, fs| {
+                        if line.ends_with("/status") {
+                            fs.unavailable = 1;
+                        }
+                    }));
+                }
+            }
+            let local = temp_with(&[7u8; 1_500]);
+            let result = provider
+                .upload(local.path().to_str().unwrap(), "/large.bin", None)
+                .await;
+            let got = match &result {
+                Ok(()) => End::Stored,
+                Err(e) if crate::providers::was_applied(e) => End::Unconfirmed,
+                Err(_) => End::Failed,
+            };
+            assert_eq!(got, end, "{answer:?}, {status_readable}: {result:?}");
+            assert_eq!(
+                sent(&state, "DELETE /api/upload/"),
+                usize::from(end == End::Failed),
+                "{answer:?}, {status_readable}"
+            );
+        }
+    }
+
+    /// Bam D8: a row that says it is in another folder is not the item asked.
+    #[tokio::test]
+    async fn a_row_of_another_folder_is_not_the_item_asked() {
+        let (state, mut provider) = connected().await;
+        let a = add_folder(&state, "a", None);
+        add_folder(&state, "b", None);
+        add_file(&state, "f.txt", Some(&a), b"a");
+        state.lock().unwrap().q_ignores_folder = true;
+        assert!(!provider.exists("/f.txt").await.unwrap());
+        assert!(!provider.exists("/b/f.txt").await.unwrap());
+        assert!(provider.exists("/a/f.txt").await.unwrap());
+    }
+
+    /// Bam D9: emptying the trash shown purges no item trashed since.
+    #[tokio::test]
+    async fn a_purge_of_the_items_shown_keeps_what_was_trashed_since() {
+        let (state, mut provider) = connected().await;
+        let shown = add_file(&state, "shown.txt", None, b"1");
+        let later = add_file(&state, "later.txt", None, b"2");
+        provider.delete("/shown.txt").await.unwrap();
+        let items: Vec<DosyaTrashItem> = serde_json::from_value(serde_json::json!([
+            { "id": shown, "isFolder": false, "name": "shown.txt" }
+        ]))
+        .unwrap();
+        provider.delete("/later.txt").await.unwrap();
+        assert_eq!(provider.purge_trash_items(&items).await.unwrap(), 1);
+        let fs = state.lock().unwrap();
+        assert_eq!(fs.files.len(), 1);
+        assert_eq!(fs.files[0].id, later);
+    }
+
+    /// Bam D10: an empty page before the last one stated is an error.
+    #[tokio::test]
+    async fn an_empty_page_before_the_last_one_is_an_error() {
+        let (state, mut provider) = connected().await;
+        add_file(&state, "a.txt", None, b"a");
+        state.lock().unwrap().stated_pages = Some(3);
+        let err = provider.list("/").await.unwrap_err();
+        assert!(
+            matches!(err, ProviderError::ServerError(ref m) if m.contains("not complete")),
+            "{err:?}"
+        );
+    }
+
+    /// Bam D11: a folder purge that says it only trashed is sent once more,
+    /// then reported.
+    #[tokio::test]
+    async fn a_folder_purge_that_only_trashed_is_not_a_success() {
+        let (state, mut provider) = connected().await;
+        add_folder(&state, "one", None);
+        state.lock().unwrap().purges_that_only_trash = 1;
+        assert!(provider.delete_permanent("/one").await.unwrap());
+        assert!(state.lock().unwrap().folders.is_empty());
+        add_folder(&state, "two", None);
+        state.lock().unwrap().purges_that_only_trash = 2;
+        let err = provider.delete_permanent("/two").await.unwrap_err();
+        assert!(err.to_string().contains("did not purge"), "{err}");
+    }
+
+    /// Bam D12: a copy whose answer has no name ends under the name asked.
+    #[tokio::test]
+    async fn a_copy_that_does_not_say_its_name_ends_under_the_name_asked() {
+        let (state, mut provider) = connected().await;
+        add_file(&state, "a.txt", None, b"a");
+        state.lock().unwrap().copy_ignores_name = true;
+        provider.server_copy("/a.txt", "/b.txt").await.unwrap();
+        let fs = state.lock().unwrap();
+        let names: Vec<_> = fs.files.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["a.txt", "b.txt"]);
     }
 }

@@ -95,6 +95,7 @@ export function YandexTrashManager({ onClose, onRefreshFiles }: YandexTrashManag
     } catch (err) {
       humanLog.updateEntry(logId, { status: 'error', message: t('activity.trash_restore_error', { provider: 'Yandex Disk' }) });
       await loadTrash();
+      onRefreshFiles?.();
       setError(String(err));
     } finally {
       setActionLoading(null);
@@ -122,6 +123,7 @@ export function YandexTrashManager({ onClose, onRefreshFiles }: YandexTrashManag
     } catch (err) {
       humanLog.updateEntry(logId, { status: 'error', message: t('activity.trash_delete_error', { provider: 'Yandex Disk' }) });
       await loadTrash();
+      onRefreshFiles?.();
       setError(String(err));
     } finally {
       setActionLoading(null);
@@ -142,6 +144,7 @@ export function YandexTrashManager({ onClose, onRefreshFiles }: YandexTrashManag
     } catch (err) {
       humanLog.updateEntry(logId, { status: 'error', message: t('activity.trash_empty_error', { provider: 'Yandex Disk' }) });
       await loadTrash();
+      onRefreshFiles?.();
       setError(String(err));
     } finally {
       setActionLoading(null);

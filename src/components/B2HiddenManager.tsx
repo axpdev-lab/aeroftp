@@ -9,6 +9,7 @@ import { useDraggableModal } from '../hooks/useDraggableModal';
 import { useGuardedClose } from '../hooks/useGuardedClose';
 import { GuardedCloseConfirm } from './GuardedCloseConfirm';
 import { TrashConfirmDialog } from './Trash/TrashConfirmDialog';
+import { TrashError } from './Trash/TrashError';
 import { formatDate } from '../utils/formatters';
 import { useHumanizedLog } from '../hooks/useHumanizedLog';
 
@@ -89,6 +90,7 @@ export function B2HiddenManager({ onClose, onRefreshFiles, currentPath }: B2Hidd
     if (paths.length === 0) return;
     const logId = humanLog.logRaw('activity.trash_restore_start', 'INFO', { provider: 'Backblaze B2', count: paths.length });
     setActionLoading('restore');
+    setError(null);
     try {
       for (const path of paths) {
         await invoke('b2_restore_hidden', { path });
@@ -98,6 +100,8 @@ export function B2HiddenManager({ onClose, onRefreshFiles, currentPath }: B2Hidd
       onRefreshFiles?.();
     } catch (err) {
       humanLog.updateEntry(logId, { status: 'error', message: t('activity.b2_hidden_restore_error', { provider: 'Backblaze B2' }) });
+      await loadHidden();
+      onRefreshFiles?.();
       setError(String(err));
     } finally {
       setActionLoading(null);
@@ -115,6 +119,7 @@ export function B2HiddenManager({ onClose, onRefreshFiles, currentPath }: B2Hidd
     if (paths.length === 0) return;
     const logId = humanLog.logRaw('activity.trash_delete_start', 'INFO', { provider: 'Backblaze B2', count: paths.length });
     setActionLoading('delete');
+    setError(null);
     try {
       let totalVersions = 0;
       for (const path of paths) {
@@ -129,6 +134,8 @@ export function B2HiddenManager({ onClose, onRefreshFiles, currentPath }: B2Hidd
       onRefreshFiles?.();
     } catch (err) {
       humanLog.updateEntry(logId, { status: 'error', message: t('activity.trash_delete_error', { provider: 'Backblaze B2' }) });
+      await loadHidden();
+      onRefreshFiles?.();
       setError(String(err));
     } finally {
       setActionLoading(null);
@@ -199,6 +206,8 @@ export function B2HiddenManager({ onClose, onRefreshFiles, currentPath }: B2Hidd
           </div>
         )}
 
+        {error && items.length > 0 && !loading && <TrashError message={error} />}
+
         {/* Content */}
         <div className="flex-1 overflow-y-auto min-h-0">
           {loading ? (
@@ -206,7 +215,7 @@ export function B2HiddenManager({ onClose, onRefreshFiles, currentPath }: B2Hidd
               <Loader2 size={20} className="animate-spin mr-2" />
               {t('contextMenu.trashLoading')}
             </div>
-          ) : error ? (
+          ) : error && items.length === 0 ? (
             <div className="flex items-center justify-center py-12 text-red-500">
               <AlertTriangle size={16} className="mr-2" />
               {error}
