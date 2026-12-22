@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, State};
-use tokio::sync::{oneshot, Mutex};
+use tokio::sync::{oneshot, Mutex, OwnedSemaphorePermit, Semaphore};
 
 /// SSH handler for shell connections (key verification reuses known_hosts)
 struct ShellSshHandler {
@@ -94,6 +94,8 @@ struct SshShellSession {
     channel_id: ChannelId,
     /// Lets the reader start; taken by [`ssh_shell_ready`].
     ready: Option<oneshot::Sender<()>>,
+    /// Its place among the [`MAX_SSH_SESSIONS`], given back with it.
+    _place: OwnedSemaphorePermit,
     /// Reader task that pumps `ChannelMsg` into the `ssh-shell-data-*` event
     /// stream. Wrapping in `AbortOnDrop` guarantees the task is cancelled
     /// when the session is removed from the map: previously the JoinHandle
@@ -102,25 +104,28 @@ struct SshShellSession {
     _reader: crate::util::AbortOnDrop<()>,
 }
 
-/// Maximum concurrent SSH shell sessions (matches PTY limit)
+/// Maximum concurrent SSH shell sessions, those still opening included
+/// (matches PTY limit)
 const MAX_SSH_SESSIONS: usize = 20;
 
 /// Global state for SSH shell sessions
 pub struct SshShellState {
     sessions: HashMap<String, SshShellSession>,
     next_id: u64,
+    places: Arc<Semaphore>,
 }
 
 impl SshShellState {
-    /// Err when no further session may be opened.
-    fn check_room(&self) -> Result<(), String> {
-        if self.sessions.len() >= MAX_SSH_SESSIONS {
-            return Err(format!(
+    /// A place for one more session, taken before it opens and held until it
+    /// ends, so shells opening at the same time cannot pass the limit
+    /// together. Err when all are taken.
+    fn take_place(&self) -> Result<OwnedSemaphorePermit, String> {
+        self.places.clone().try_acquire_owned().map_err(|_| {
+            format!(
                 "SSH session limit reached ({} max). Close existing sessions first.",
                 MAX_SSH_SESSIONS
-            ));
-        }
-        Ok(())
+            )
+        })
     }
 }
 
@@ -129,6 +134,7 @@ impl Default for SshShellState {
         Self {
             sessions: HashMap::new(),
             next_id: 1,
+            places: Arc::new(Semaphore::new(MAX_SSH_SESSIONS)),
         }
     }
 }
@@ -152,6 +158,9 @@ pub async fn ssh_shell_open(
     private_key_path: Option<String>,
     key_passphrase: Option<String>,
 ) -> Result<String, String> {
+    // Enforce session limit
+    let place = state.lock().await.take_place()?;
+
     let config = Config {
         inactivity_timeout: Some(std::time::Duration::from_secs(120)),
         keepalive_interval: Some(std::time::Duration::from_secs(15)),
@@ -206,11 +215,6 @@ pub async fn ssh_shell_open(
         return Err("SSH authentication failed".to_string());
     }
 
-    // Enforce session limit
-    {
-        state.lock().await.check_room()?;
-    }
-
     // Open shell channel with PTY
     let mut channel = handle
         .channel_open_session()
@@ -236,8 +240,6 @@ pub async fn ssh_shell_open(
     // Held until the session is in the map: a reader that ends at once must
     // find the entry it removes.
     let mut mgr = state.lock().await;
-    // Again: other shells may have opened while the server was answering.
-    mgr.check_room()?;
     let session_id = format!("ssh-shell-{}", mgr.next_id);
     mgr.next_id += 1;
 
@@ -268,6 +270,7 @@ pub async fn ssh_shell_open(
             handle,
             channel_id,
             ready: Some(ready),
+            _place: place,
             _reader: reader,
         },
     );
@@ -282,6 +285,10 @@ const SHELL_REPLY_LIMIT: Duration = Duration::from_secs(10);
 
 /// How long the reader waits for [`ssh_shell_ready`] before it starts anyway.
 const READY_LIMIT: Duration = Duration::from_secs(5);
+
+/// What the server may send before it answers the shell request: it is kept in
+/// memory until the terminal listens. Far above any greeting.
+const EARLY_OUTPUT_LIMIT: usize = 1024 * 1024;
 
 const SHELL_REFUSED: &str = "The server refused to open a shell";
 
@@ -307,12 +314,14 @@ impl OwedAnswers {
 
 /// Wait for the server's answers to the PTY and the shell request, and
 /// return what it sent before them, for the reader to show, with the answers
-/// not given within `limit`, for the reader to watch for.
+/// not given within `limit`, for the reader to watch for. More output than
+/// [`EARLY_OUTPUT_LIMIT`] before the answers is an error.
 async fn await_shell(
     channel: &mut Channel<Msg>,
     limit: Duration,
 ) -> Result<(Vec<ChannelMsg>, OwedAnswers), String> {
     let mut early = Vec::new();
+    let mut early_size = 0;
     let mut owed = OwedAnswers(2);
     let deadline = tokio::time::Instant::now() + limit;
     while owed.0 > 0 {
@@ -324,7 +333,19 @@ async fn await_shell(
                 return Err("The server closed the channel without opening a shell".to_string())
             }
             Some(msg) if owed.refuses_shell(&msg) => return Err(SHELL_REFUSED.to_string()),
-            Some(msg) => early.push(msg),
+            Some(msg) => {
+                if let ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. } = &msg {
+                    // With the message itself, so that a flood of tiny ones
+                    // counts for what it holds.
+                    early_size += data.len() + std::mem::size_of::<ChannelMsg>();
+                    if early_size > EARLY_OUTPUT_LIMIT {
+                        return Err(
+                            "The server sent too much output without opening a shell".to_string()
+                        );
+                    }
+                    early.push(msg);
+                }
+            }
         }
     }
     Ok((early, owed))
@@ -459,13 +480,15 @@ mod tests {
     }
 
     /// Answers the PTY and the shell request as told (`None`: not at all),
-    /// the shell after `delay`. An accepted shell prints a prompt and, with
+    /// the shell after `delay`, with `flood` more bytes of output before the
+    /// answer. An accepted shell prints a prompt and, with
     /// `ends`, is over at once; otherwise the channel stays open.
     #[derive(Clone, Copy)]
     struct Answers {
         pty: Option<bool>,
         shell: Option<bool>,
         delay: Duration,
+        flood: usize,
         ends: bool,
     }
 
@@ -475,6 +498,7 @@ mod tests {
                 pty,
                 shell,
                 delay: Duration::ZERO,
+                flood: 0,
                 ends: false,
             }
         }
@@ -531,6 +555,9 @@ mod tests {
         ) -> Result<(), Self::Error> {
             tokio::time::sleep(self.delay).await;
             session.data(channel, b"motd".to_vec())?;
+            if self.flood > 0 {
+                session.data(channel, vec![b'x'; self.flood])?;
+            }
             answer(self.shell, channel, session)?;
             if self.shell == Some(true) {
                 session.data(channel, b"$ ".to_vec())?;
@@ -600,6 +627,65 @@ mod tests {
             let (_, owed) = await_shell(&mut channel, limit).await.unwrap();
             assert_eq!(owed.0, still_owed, "{pty:?} {shell:?}");
         }
+    }
+
+    /// Output before the answer is kept up to a limit: past it the opening
+    /// fails without waiting for an answer that may never come, below it a
+    /// refusal is still a refusal.
+    #[tokio::test]
+    async fn output_before_the_answer_is_bounded() {
+        let flooded = |flood, shell| Answers {
+            flood,
+            ..Answers::new(Some(true), shell)
+        };
+        let (_client, mut channel) = requested(flooded(EARLY_OUTPUT_LIMIT + 1, None)).await;
+        let error = tokio::time::timeout(PLENTY, await_shell(&mut channel, PLENTY * 2))
+            .await
+            .expect("must not wait for the answer")
+            .err()
+            .expect("too much output is an error");
+        assert!(error.contains("too much output"), "{error}");
+
+        let (_client, mut channel) = requested(flooded(EARLY_OUTPUT_LIMIT / 2, Some(false))).await;
+        let error = await_shell(&mut channel, PLENTY).await.err();
+        assert_eq!(error.as_deref(), Some(SHELL_REFUSED));
+    }
+
+    /// With one place left, two shells opening at the same time are one
+    /// shell and one limit error, whichever the server answers first, and a
+    /// place comes back when its shell ends or fails to open.
+    #[tokio::test]
+    async fn shells_opening_together_do_not_pass_the_limit() {
+        let state = create_ssh_shell_state();
+        let open = |shell: Option<bool>| {
+            let state = state.clone();
+            async move {
+                let place = state.lock().await.take_place()?;
+                let (_client, mut channel) = requested(Answers {
+                    delay: SHORT,
+                    ..Answers::new(Some(true), shell)
+                })
+                .await;
+                await_shell(&mut channel, PLENTY).await?;
+                Ok::<_, String>(place)
+            }
+        };
+        let mut stored = Vec::new();
+        for _ in 1..MAX_SSH_SESSIONS {
+            stored.push(state.lock().await.take_place().unwrap());
+        }
+        let (one, other) = tokio::join!(open(Some(true)), open(Some(true)));
+        let (opened, refused): (Vec<_>, Vec<_>) =
+            [one, other].into_iter().partition(|result| result.is_ok());
+        assert_eq!((opened.len(), refused.len()), (1, 1));
+        let error = refused.into_iter().next().unwrap().unwrap_err();
+        assert!(error.contains("limit reached"), "{error}");
+
+        stored.pop();
+        assert_eq!(open(Some(false)).await.unwrap_err(), SHELL_REFUSED);
+        let reopened = open(Some(true)).await;
+        assert!(reopened.is_ok(), "{reopened:?}");
+        assert!(open(Some(true)).await.is_err(), "full again");
     }
 
     /// Nothing is shown while nobody listens; then all of it, in order, from
