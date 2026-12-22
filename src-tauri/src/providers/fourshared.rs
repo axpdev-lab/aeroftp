@@ -131,9 +131,22 @@ fn string_or_i64<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<i6
 
 // ============ API Response Types ============
 
+fn deserialize_optional_string<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(value.and_then(|value| match value {
+        serde_json::Value::String(string) => Some(string),
+        serde_json::Value::Number(number) => Some(number.to_string()),
+        _ => None,
+    }))
+}
+
 #[derive(Debug, Deserialize)]
 #[allow(dead_code)]
 struct FourSharedUser {
+    #[serde(default, deserialize_with = "deserialize_optional_string")]
     id: Option<String>,
     #[serde(rename = "rootFolderId")]
     root_folder_id: Option<String>,
@@ -2065,6 +2078,19 @@ mod tests {
         }))
         .unwrap();
         provider.apply_user(&user);
+    }
+
+    #[test]
+    fn fourshared_user_id_accepts_string_and_numeric_forms() {
+        for body in [
+            serde_json::json!({"id": 42}),
+            serde_json::json!({"id": "42"}),
+        ] {
+            let user: FourSharedUser = serde_json::from_value(body).unwrap();
+            assert_eq!(user.id.as_deref(), Some("42"));
+        }
+        let missing: FourSharedUser = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert!(missing.id.is_none());
     }
 
     #[tokio::test]
