@@ -55,9 +55,9 @@ pub(super) fn parse_location_constraint(xml: &str) -> Option<String> {
                 value.push_str(text.as_ref());
             }
             Ok(Event::GeneralRef(name)) if inside => {
-                if let Some(text) = super::super::xml_text::xml_entity_to_str(name.as_ref()) {
-                    value.push_str(&text);
-                }
+                // An unknown reference leaves the region unreadable: naming
+                // what remains would be a guess.
+                value.push_str(&super::super::xml_text::xml_entity_to_str(name.as_ref())?);
             }
             Ok(Event::End(event)) if event.name().as_ref() == "LocationConstraint" => break,
             Ok(Event::Eof) | Err(_) => return None,
@@ -209,6 +209,10 @@ mod tests {
                 "<LocationConstraint>eu&#45;central&#x2d;1</LocationConstraint>"
             ),
             Some("eu-central-1".to_string())
+        );
+        assert_eq!(
+            parse_location_constraint("<LocationConstraint>eu&foo;1</LocationConstraint>"),
+            None
         );
         assert_eq!(parse_location_constraint("<LocationConstraint/>"), None);
         assert_eq!(
