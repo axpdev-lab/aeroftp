@@ -246,7 +246,6 @@ pub struct GitHubProvider {
     sha_cache: HashMap<(String, String), String>,
     account_email: Option<String>,
     account_id: Option<u64>,
-    connection_identity: String,
     account_name: Option<String>,
     /// The authenticated login (`GitHubUser.login`, `aeroftp[bot]` for an
     /// installation token): unique per account, unlike the display name in
@@ -337,7 +336,6 @@ impl GitHubProvider {
             sha_cache: HashMap::new(),
             account_email: None,
             account_id: None,
-            connection_identity: uuid::Uuid::new_v4().to_string(),
             account_name: None,
             user_login: None,
             repo_size: None,
@@ -1714,7 +1712,7 @@ impl StorageProvider for GitHubProvider {
             let account = self
                 .account_id
                 .map(serde_json::Value::from)
-                .unwrap_or_else(|| serde_json::Value::String(self.connection_identity.clone()));
+                .unwrap_or_else(|| serde_json::Value::String("installation".into()));
             serde_json::json!(["github", account, self.repo_id, branch]).to_string()
         })
     }
@@ -1741,7 +1739,6 @@ impl StorageProvider for GitHubProvider {
         self.connected = false;
         self.account_id = None;
         self.account_email = None;
-        self.connection_identity = uuid::Uuid::new_v4().to_string();
         self.repo_id = None;
         // 1. Validate token: try GET /user first (PAT/Device Flow),
         //    fallback to GET /app for installation tokens
@@ -1872,7 +1869,6 @@ impl StorageProvider for GitHubProvider {
     async fn disconnect(&mut self) -> Result<(), ProviderError> {
         self.connected = false;
         self.account_id = None;
-        self.connection_identity.clear();
         self.repo_id = None;
         self.sha_cache.clear();
         Ok(())
@@ -6435,8 +6431,7 @@ mod tests {
         let installation_identity = provider.sync_namespace_identity().unwrap();
         assert_eq!(
             installation_identity,
-            serde_json::json!(["github", provider.connection_identity.clone(), 456, "main"])
-                .to_string()
+            serde_json::json!(["github", "installation", 456, "main"]).to_string()
         );
         assert!(!installation_identity.contains("aeroftp[bot]"));
         assert!(provider.durable_account_identity().is_none());
@@ -6448,11 +6443,21 @@ mod tests {
 
         let (other, outcome, server) = connect_with_api_user(401, user(), repo()).await;
         outcome.unwrap();
-        assert_ne!(
+        assert_eq!(
             installation_identity,
             other.sync_namespace_identity().unwrap()
         );
         assert!(other.durable_account_identity().is_none());
+        server.abort();
+
+        let mut other_repo = repo();
+        other_repo["id"] = serde_json::json!(789);
+        let (other, outcome, server) = connect_with_api_user(401, user(), other_repo).await;
+        outcome.unwrap();
+        assert_ne!(
+            installation_identity,
+            other.sync_namespace_identity().unwrap()
+        );
         server.abort();
 
         let (provider, outcome, server) = connect_with_api_user(

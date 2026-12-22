@@ -187,7 +187,6 @@ pub struct GitLabProvider {
     account_name: Option<String>,
     account_email: Option<String>,
     account_id: Option<u64>,
-    connection_identity: String,
     default_branch: String,
     project_visibility: String,
     repo_size: Option<u64>,
@@ -221,7 +220,6 @@ impl GitLabProvider {
             account_name: None,
             account_email: None,
             account_id: None,
-            connection_identity: uuid::Uuid::new_v4().to_string(),
             default_branch: String::from("main"),
             project_visibility: String::new(),
             repo_size: None,
@@ -705,7 +703,7 @@ impl StorageProvider for GitLabProvider {
             let account = self
                 .account_id
                 .map(serde_json::Value::from)
-                .unwrap_or_else(|| serde_json::Value::String(self.connection_identity.clone()));
+                .unwrap_or_else(|| serde_json::Value::String("project-token".into()));
             serde_json::json!(["gitlab", account, self.project_id, branch]).to_string()
         })
     }
@@ -714,7 +712,6 @@ impl StorageProvider for GitLabProvider {
         self.connected = false;
         self.account_id = None;
         self.account_email = None;
-        self.connection_identity = uuid::Uuid::new_v4().to_string();
         self.project_id = None;
         // 1. Validate token: GET /user
         let account_email = match self.client.get_json::<GitLabUser>("/user").await {
@@ -783,7 +780,6 @@ impl StorageProvider for GitLabProvider {
     async fn disconnect(&mut self) -> Result<(), ProviderError> {
         self.connected = false;
         self.account_id = None;
-        self.connection_identity.clear();
         self.project_id = None;
         Ok(())
     }
@@ -1301,6 +1297,26 @@ mod tests {
     }
 
     #[test]
+    fn gitlab_project_token_identity_is_stable_by_project_and_branch() {
+        let identity = |branch: &str| {
+            let mut provider = GitLabProvider::new(GitLabConfig {
+                token: "t".into(),
+                api_base: "https://gitlab.example/api/v4".into(),
+                project_path: "group/project".into(),
+                branch: branch.into(),
+                initial_path: None,
+                accept_invalid_certs: false,
+            })
+            .unwrap();
+            provider.project_id = Some(42);
+            provider.connected = true;
+            provider.sync_namespace_identity().unwrap()
+        };
+        assert_eq!(identity("main"), identity("main"));
+        assert_ne!(identity("main"), identity("develop"));
+    }
+
+    #[test]
     fn gitlab_user_model_deserializes_stable_id() {
         let user: GitLabUser = serde_json::from_value(serde_json::json!({
             "id": 123,
@@ -1409,8 +1425,7 @@ mod tests {
         let project_token_identity = provider.sync_namespace_identity().unwrap();
         assert_eq!(
             project_token_identity,
-            serde_json::json!(["gitlab", provider.connection_identity.clone(), 42, "main"])
-                .to_string()
+            serde_json::json!(["gitlab", "project-token", 42, "main"]).to_string()
         );
         assert!(provider.durable_account_identity().is_none());
         assert!(provider.endpoint_identity().account.is_empty());
@@ -1418,7 +1433,7 @@ mod tests {
 
         let (other, outcome, server) = connect_with_gitlab_user(401, user(), 200).await;
         outcome.unwrap();
-        assert_ne!(
+        assert_eq!(
             project_token_identity,
             other.sync_namespace_identity().unwrap()
         );
