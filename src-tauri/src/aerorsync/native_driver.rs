@@ -278,10 +278,10 @@ pub(crate) const SHA1_ALGO_NAME: &str = "sha1";
 /// the legacy order is data then seed. CLAUDE-AV-B3-17.
 const CF_CHKSUM_SEED_FIX: i32 = 1 << 5;
 
-/// Chunk size used for raw-stream reads. Large enough to swallow a full
-/// preamble + file list in one go for small transfers, small enough not
-/// to bloat the scratch buffer for idle-ish channels.
-const RAW_READ_CHUNK: usize = 8192;
+/// The most one raw-stream read returns. Not less than an SSH packet (32 KiB
+/// from OpenSSH): a transport hands a larger packet over in pieces, copying
+/// the rest each time.
+const RAW_READ_CHUNK: usize = 64 * 1024;
 
 /// What the driver learned about the rsync behind an endpoint, keyed by
 /// `(host, port, user)` and read from the preamble of each session.
