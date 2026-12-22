@@ -1055,6 +1055,23 @@ mod webdav_methods {
     }
 }
 
+/// Whether a connect would open `https://api.dosya.dev/webdav/` itself. Dosya
+/// answers that root with an empty listing (it used to be a 400) and every
+/// write there with 404, so a profile without its workspace looked connected
+/// to an empty account.
+fn names_no_dosya_workspace(url: &str, start: Option<&str>) -> bool {
+    let start_is_root = start.is_none_or(|start| start.trim().trim_matches('/').is_empty());
+    start_is_root
+        && url::Url::parse(url).is_ok_and(|url| {
+            url.host_str()
+                .is_some_and(|host| host.eq_ignore_ascii_case("api.dosya.dev"))
+                && matches!(
+                    url.path().trim_matches('/').to_ascii_lowercase().as_str(),
+                    "" | "webdav"
+                )
+        })
+}
+
 /// Pure boundary check used by `cd()` and `cd_up()`.
 ///
 /// Returns `true` when `path` resolves above the configured WebDAV root.
@@ -6557,6 +6574,14 @@ impl StorageProvider for WebDavProvider {
             }
         }
 
+        if names_no_dosya_workspace(&self.config.url, self.config.initial_path.as_deref()) {
+            return Err(ProviderError::InvalidConfig(
+                "Dosya needs your workspace in the address: \
+                 https://api.dosya.dev/webdav/<workspace id or name>/All/"
+                    .to_string(),
+            ));
+        }
+
         // A3-03: Warn when using unencrypted HTTP: credentials and data sent in plaintext
         if self.config.url.starts_with("http://") {
             tracing::warn!(
@@ -9068,6 +9093,26 @@ fn rejected_credentials_message(provider_id: Option<&str>) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_dosya_address_without_its_workspace_is_told_apart() {
+        for (url, start) in [
+            ("https://api.dosya.dev/webdav/", None),
+            ("https://api.dosya.dev/webdav", Some("/")),
+            ("https://API.dosya.dev/WebDAV/", Some(" ")),
+            ("https://api.dosya.dev", None),
+        ] {
+            assert!(names_no_dosya_workspace(url, start), "{url} {start:?}");
+        }
+        for (url, start) in [
+            ("https://api.dosya.dev/webdav/ws_1/All/", None),
+            ("https://api.dosya.dev/webdav/mount/ws_1/Disk/All/", None),
+            ("https://api.dosya.dev/webdav/", Some("/ws_1/All")),
+            ("https://dav.example.com/webdav/", None),
+        ] {
+            assert!(!names_no_dosya_workspace(url, start), "{url} {start:?}");
+        }
+    }
 
     #[test]
     fn puter_rejected_credentials_name_the_api_token() {

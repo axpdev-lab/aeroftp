@@ -1822,20 +1822,17 @@ export const PROVIDERS: ProviderConfig[] = [
         color: '#16A34A',
         stable: true,
         fields: [
+            {
+                ...COMMON_FIELDS.server,
+                label: 'WebDAV URL',
+                placeholder: 'https://api.dosya.dev/webdav/ws_.../All/',
+                helpText: 'Add your workspace: /webdav/<workspace id or name>/All/ (ws_... from Integrations). Only All can be written to',
+            },
             { ...COMMON_FIELDS.username, label: 'Email', placeholder: 'name@example.com' },
             {
                 ...COMMON_FIELDS.password,
                 label: 'API key',
                 helpText: 'A dos_ API key with WebDAV enabled (Profile → API keys), not your account password',
-            },
-            {
-                key: 'basePath',
-                label: 'Base Path',
-                type: 'text',
-                required: false,
-                placeholder: '/webdav/ws_.../',
-                helpText: 'Your workspace as /<workspace id>/ (ws_... from Integrations, or the workspace name)',
-                group: 'advanced',
             },
         ],
         features: {
