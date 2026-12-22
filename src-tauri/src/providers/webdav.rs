@@ -6625,7 +6625,9 @@ impl StorageProvider for WebDavProvider {
 
         // Only for the preset: a custom profile can open the bare root and
         // name the workspace in each path (`ls /<workspace>/All`).
-        if self.config.provider_id.as_deref().map(str::trim) == Some("dosya-webdav")
+        let is_dosya_preset =
+            self.config.provider_id.as_deref().map(str::trim) == Some("dosya-webdav");
+        if is_dosya_preset
             && names_no_dosya_workspace(&self.config.url, self.config.initial_path.as_deref())
         {
             return Err(ProviderError::InvalidConfig(
