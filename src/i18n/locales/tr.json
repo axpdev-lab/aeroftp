@@ -4739,7 +4739,11 @@
             "deleteOneFolder": "\"{name}\" klasörü silinsin mi?",
             "deleteFiles": "{count} dosya silinsin mi?",
             "deleteFolders": "{count} klasör silinsin mi?",
-            "deleteFilesAndFolders": "{files} dosya ve {folders} klasör silinsin mi?"
+            "deleteFilesAndFolders": "{files} dosya ve {folders} klasör silinsin mi?",
+            "deletePermanentNoVersioning": "Bu silme işlemi kalıcıdır: bu bucket için sürümleme etkin değil, bu yüzden geri yükleme yapılabilecek bir çöp kutusu yok.",
+            "deletePermanentNoVersions": "Bu silme işlemi kalıcıdır: bu hizmet önceki sürümleri saklamaz, bu yüzden geri yükleme yapılabilecek bir çöp kutusu yok.",
+            "deletePermanentNoTrash": "Bu silme işlemi kalıcıdır: {protocol} için geri yükleme yapılabilecek bir çöp kutusu yok.",
+            "deleteToDosyaTrash": "Silinen öğeler Dosya hizmetinin çöp kutusuna gider. Geri yüklemek için bu çöp kutusunu bir Dosya API profilinden açın."
         },
         "toolbar": {
             "localOnly": "Yalnızca yerel",

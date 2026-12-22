@@ -4739,7 +4739,11 @@
             "deleteOneFolder": "Удалить папку \"{name}\"?",
             "deleteFiles": "Удалить файлы (количество: {count})?",
             "deleteFolders": "Удалить папки (количество: {count})?",
-            "deleteFilesAndFolders": "Удалить файлы и папки (файлов: {files}, папок: {folders})?"
+            "deleteFilesAndFolders": "Удалить файлы и папки (файлов: {files}, папок: {folders})?",
+            "deletePermanentNoVersioning": "Удаление необратимо: для этого bucket не включён versioning, поэтому корзины для восстановления нет.",
+            "deletePermanentNoVersions": "Удаление необратимо: этот сервис не хранит предыдущие версии, поэтому корзины для восстановления нет.",
+            "deletePermanentNoTrash": "Удаление необратимо: в {protocol} нет корзины для восстановления.",
+            "deleteToDosyaTrash": "Удалённые элементы попадают в корзину Dosya. Чтобы восстановить их, откройте эту корзину из профиля Dosya API."
         },
         "toolbar": {
             "localOnly": "Только локально",

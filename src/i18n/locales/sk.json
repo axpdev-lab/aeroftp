@@ -4739,7 +4739,11 @@
             "deleteOneFolder": "Zmazať priečinok \"{name}\"?",
             "deleteFiles": "Zmazať súbory ({count})?",
             "deleteFolders": "Zmazať priečinky ({count})?",
-            "deleteFilesAndFolders": "Zmazať súbory ({files}) a priečinky ({folders})?"
+            "deleteFilesAndFolders": "Zmazať súbory ({files}) a priečinky ({folders})?",
+            "deletePermanentNoVersioning": "Zmazanie je trvalé: v tomto buckete nie je zapnutý versioning, takže neexistuje kôš, z ktorého by sa dalo obnovovať.",
+            "deletePermanentNoVersions": "Zmazanie je trvalé: táto služba neuchováva predchádzajúce verzie, takže neexistuje kôš, z ktorého by sa dalo obnovovať.",
+            "deletePermanentNoTrash": "Zmazanie je trvalé: {protocol} nemá kôš, z ktorého by sa dalo obnovovať.",
+            "deleteToDosyaTrash": "Zmazané položky sa presunú do koša Dosya. Ak ich chcete obnoviť, otvorte tento kôš z profilu Dosya API."
         },
         "toolbar": {
             "localOnly": "Len lokálne",

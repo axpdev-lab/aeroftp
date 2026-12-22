@@ -4739,7 +4739,11 @@
             "deleteOneFolder": "Hapus folder \"{name}\"?",
             "deleteFiles": "Hapus {count} berkas?",
             "deleteFolders": "Hapus {count} folder?",
-            "deleteFilesAndFolders": "Hapus {files} berkas dan {folders} folder?"
+            "deleteFilesAndFolders": "Hapus {files} berkas dan {folders} folder?",
+            "deletePermanentNoVersioning": "Penghapusan ini permanen: versioning tidak diaktifkan di bucket ini, jadi tidak ada sampah untuk memulihkannya.",
+            "deletePermanentNoVersions": "Penghapusan ini permanen: layanan ini tidak menyimpan versi sebelumnya, jadi tidak ada sampah untuk memulihkannya.",
+            "deletePermanentNoTrash": "Penghapusan ini permanen: {protocol} tidak memiliki sampah untuk memulihkannya.",
+            "deleteToDosyaTrash": "Item yang dihapus masuk ke Sampah Dosya. Untuk memulihkannya, buka Sampah tersebut dari profil Dosya API."
         },
         "toolbar": {
             "localOnly": "Hanya lokal",

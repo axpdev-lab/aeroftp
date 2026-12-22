@@ -4739,7 +4739,11 @@
             "deleteOneFolder": "Vol suprimir la carpeta \"{name}\"?",
             "deleteFiles": "Vol suprimir {count} fitxers?",
             "deleteFolders": "Vol suprimir {count} carpetes?",
-            "deleteFilesAndFolders": "Vol suprimir {files} fitxers i {folders} carpetes?"
+            "deleteFilesAndFolders": "Vol suprimir {files} fitxers i {folders} carpetes?",
+            "deletePermanentNoVersioning": "L'eliminació és permanent: el versioning no està activat en aquest bucket, així que no hi ha cap paperera des d'on restaurar.",
+            "deletePermanentNoVersions": "L'eliminació és permanent: aquest servei no conserva versions anteriors, així que no hi ha cap paperera des d'on restaurar.",
+            "deletePermanentNoTrash": "L'eliminació és permanent: {protocol} no té cap paperera des d'on restaurar.",
+            "deleteToDosyaTrash": "Els elements eliminats van a la paperera de Dosya. Per restaurar-los, obre aquesta paperera des d'un perfil Dosya API."
         },
         "toolbar": {
             "localOnly": "Només local",

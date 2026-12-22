@@ -4739,7 +4739,11 @@
             "deleteOneFolder": "\"{name}\" 폴더를 삭제하시겠습니까?",
             "deleteFiles": "파일 {count}개를 삭제하시겠습니까?",
             "deleteFolders": "폴더 {count}개를 삭제하시겠습니까?",
-            "deleteFilesAndFolders": "파일 {files}개와 폴더 {folders}개를 삭제하시겠습니까?"
+            "deleteFilesAndFolders": "파일 {files}개와 폴더 {folders}개를 삭제하시겠습니까?",
+            "deletePermanentNoVersioning": "영구적으로 삭제됩니다. 이 버킷에는 버전 관리가 켜져 있지 않아 복원할 수 있는 휴지통이 없습니다.",
+            "deletePermanentNoVersions": "영구적으로 삭제됩니다. 이 서비스는 이전 버전을 보관하지 않아 복원할 수 있는 휴지통이 없습니다.",
+            "deletePermanentNoTrash": "영구적으로 삭제됩니다. {protocol}에는 복원할 수 있는 휴지통이 없습니다.",
+            "deleteToDosyaTrash": "삭제한 항목은 Dosya 휴지통으로 이동합니다. 복원하려면 Dosya API 프로필에서 해당 휴지통을 여세요."
         },
         "toolbar": {
             "localOnly": "로컬만",

@@ -4739,7 +4739,11 @@
             "deleteOneFolder": "\"{name}\" karpeta ezabatu?",
             "deleteFiles": "{count} fitxategi ezabatu?",
             "deleteFolders": "{count} karpeta ezabatu?",
-            "deleteFilesAndFolders": "{files} fitxategi eta {folders} karpeta ezabatu?"
+            "deleteFilesAndFolders": "{files} fitxategi eta {folders} karpeta ezabatu?",
+            "deletePermanentNoVersioning": "Ezabatzea betirako da: bertsioen kudeaketa ez dago gaituta bucket honetan, beraz ez dago zakarrontzirik bertatik leheneratzeko.",
+            "deletePermanentNoVersions": "Ezabatzea betirako da: zerbitzu honek ez du aurreko bertsiorik gordetzen, beraz ez dago zakarrontzirik bertatik leheneratzeko.",
+            "deletePermanentNoTrash": "Ezabatzea betirako da: {protocol} protokoloak ez du zakarrontzirik bertatik leheneratzeko.",
+            "deleteToDosyaTrash": "Ezabatutako elementuak Dosya zerbitzuko zakarrontzira doaz. Leheneratzeko, ireki zakarrontzi hori Dosya API profil batetik."
         },
         "toolbar": {
             "localOnly": "Tokikoa soilik",

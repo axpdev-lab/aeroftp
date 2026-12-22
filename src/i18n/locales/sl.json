@@ -4739,7 +4739,11 @@
             "deleteOneFolder": "Izbriši mapo \"{name}\"?",
             "deleteFiles": "Izbriši datoteke ({count})?",
             "deleteFolders": "Izbriši mape ({count})?",
-            "deleteFilesAndFolders": "Izbriši datoteke ({files}) in mape ({folders})?"
+            "deleteFilesAndFolders": "Izbriši datoteke ({files}) in mape ({folders})?",
+            "deletePermanentNoVersioning": "Brisanje je trajno: za to vedro versioning ni vklopljen, zato ni koša, iz katerega bi lahko obnovili.",
+            "deletePermanentNoVersions": "Brisanje je trajno: ta storitev ne hrani prejšnjih različic, zato ni koša, iz katerega bi lahko obnovili.",
+            "deletePermanentNoTrash": "Brisanje je trajno: {protocol} nima koša, iz katerega bi lahko obnovili.",
+            "deleteToDosyaTrash": "Izbrisani elementi gredo v koš storitve Dosya. Če jih želite obnoviti, odprite ta koš iz profila Dosya API."
         },
         "toolbar": {
             "localOnly": "Samo lokalno",

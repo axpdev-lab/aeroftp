@@ -4739,7 +4739,11 @@
             "deleteOneFolder": "Διαγραφή του φακέλου \"{name}\";",
             "deleteFiles": "Διαγραφή {count} αρχείων;",
             "deleteFolders": "Διαγραφή {count} φακέλων;",
-            "deleteFilesAndFolders": "Διαγραφή {files} αρχείων και {folders} φακέλων;"
+            "deleteFilesAndFolders": "Διαγραφή {files} αρχείων και {folders} φακέλων;",
+            "deletePermanentNoVersioning": "Η διαγραφή είναι μόνιμη: το versioning δεν είναι ενεργοποιημένο σε αυτό το bucket, οπότε δεν υπάρχει κάδος για επαναφορά.",
+            "deletePermanentNoVersions": "Η διαγραφή είναι μόνιμη: αυτή η υπηρεσία δεν κρατά προηγούμενες εκδόσεις, οπότε δεν υπάρχει κάδος για επαναφορά.",
+            "deletePermanentNoTrash": "Η διαγραφή είναι μόνιμη: το {protocol} δεν έχει κάδο για επαναφορά.",
+            "deleteToDosyaTrash": "Τα διαγραμμένα στοιχεία πηγαίνουν στον κάδο του Dosya. Για να τα επαναφέρετε, ανοίξτε αυτόν τον κάδο από ένα προφίλ Dosya API."
         },
         "toolbar": {
             "localOnly": "Μόνο τοπικά",

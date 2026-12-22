@@ -898,6 +898,32 @@ fn s3_error_code_and_message(body: &str) -> Option<String> {
     }
 }
 
+/// What a bucket answers when asked about its versions.
+enum VersionAnswer {
+    Body(String),
+    /// The server has no such call.
+    NotImplemented,
+    /// Denied, unreachable or unreadable: nothing is known.
+    Unknown,
+}
+
+/// The text of the first element `tag` in `xml`, if it has any.
+fn xml_first_text<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
+    let (_, rest) = xml.split_once(&format!("<{tag}>"))?;
+    let text = rest.split('<').next()?.trim();
+    (!text.is_empty()).then_some(text)
+}
+
+/// Whether a version listing shows a delete marker or a version with an id of
+/// its own: an object of an unversioned bucket has the id `null`.
+fn lists_kept_versions(xml: &str) -> bool {
+    xml.contains("<DeleteMarker>")
+        || xml
+            .split("<VersionId>")
+            .skip(1)
+            .any(|rest| !matches!(rest.split('<').next().unwrap_or("").trim(), "" | "null"))
+}
+
 /// S3 Storage Provider
 #[derive(Clone)]
 pub struct S3Provider {
@@ -2884,6 +2910,24 @@ impl S3Provider {
             .body(body)
             .map(reqwest::Response::from)
             .map_err(|error| ProviderError::ServerError(error.to_string()))
+    }
+
+    /// Ask the bucket one of the version questions of
+    /// [`StorageProvider::versions_kept`].
+    async fn version_answer(&self, query: &[(&str, &str)]) -> VersionAnswer {
+        let Ok(response) = self.s3_request(Method::GET, "", Some(query), None).await else {
+            return VersionAnswer::Unknown;
+        };
+        let status = response.status();
+        let body = super::version_listing_text(response).await;
+        debug!("S3 ?{} answered {status}", query[0].0);
+        match body {
+            Ok(xml) if status.is_success() => VersionAnswer::Body(xml),
+            Ok(xml) if status == StatusCode::NOT_IMPLEMENTED || xml.contains("NotImplemented") => {
+                VersionAnswer::NotImplemented
+            }
+            _ => VersionAnswer::Unknown,
+        }
     }
 
     /// Fastly Object Storage answers 501 NotImplemented to `GetBucketVersioning`
@@ -9817,6 +9861,38 @@ impl StorageProvider for S3Provider {
     fn supports_versions(&self) -> bool {
         // MEGA S4, Filebase and Fastly do not support object versioning
         !self.is_mega_s4_endpoint() && !self.is_filebase_endpoint() && !self.is_fastly_endpoint()
+    }
+
+    /// Asks the bucket: its versioning setting, then its version listing, as a
+    /// server may keep versions without a setting. "No" only when that is
+    /// known; a key that may not ask gives `Unknown`.
+    async fn versions_kept(&self) -> super::VersionsKept {
+        use super::VersionsKept;
+        if !self.supports_versions() {
+            return VersionsKept::NotSupported;
+        }
+        // Tigris keeps deleted objects in a bin of its own, versioning or not.
+        if self.is_tigris_endpoint() {
+            return VersionsKept::Unknown;
+        }
+        let configured = self.version_answer(&[("versioning", "")]).await;
+        if let VersionAnswer::Body(xml) = &configured {
+            match xml_first_text(xml, "Status") {
+                Some("Enabled") => return VersionsKept::Yes,
+                Some(_) => return VersionsKept::Unknown,
+                None => {}
+            }
+        }
+        let listed = self
+            .version_answer(&[("versions", ""), ("max-keys", "50")])
+            .await;
+        match (configured, listed) {
+            (_, VersionAnswer::NotImplemented) => VersionsKept::NotSupported,
+            (_, VersionAnswer::Body(xml)) if lists_kept_versions(&xml) => VersionsKept::Yes,
+            (VersionAnswer::Body(_), _) => VersionsKept::NotEnabled,
+            (VersionAnswer::NotImplemented, VersionAnswer::Body(_)) => VersionsKept::NotSupported,
+            _ => VersionsKept::Unknown,
+        }
     }
 
     fn supports_version_delete(&self) -> bool {
@@ -25473,6 +25549,65 @@ mod tests {
             Some("1725600000.123456789"),
             "initiation must carry the source's raw x-amz-meta-mtime"
         );
+    }
+
+    /// The trash and the file versions are offered only on a bucket that keeps
+    /// versions, and hidden only when that is known.
+    #[tokio::test]
+    async fn versions_are_kept_unless_the_bucket_says_otherwise() {
+        const ON: &str =
+            "<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>";
+        const OFF_BEFORE: &str =
+            "<VersioningConfiguration><Status>Suspended</Status></VersioningConfiguration>";
+        const NEVER: &str = "<VersioningConfiguration xmlns=\"x\"/>";
+        const NONE: &str = "<ListVersionsResult></ListVersionsResult>";
+        const PLAIN: &str = "<ListVersionsResult><Version><Key>a</Key><VersionId>null</VersionId></Version></ListVersionsResult>";
+        const OLD: &str = "<ListVersionsResult><Version><Key>a</Key><VersionId>v1</VersionId></Version></ListVersionsResult>";
+        const MARKER: &str =
+            "<ListVersionsResult><DeleteMarker><Key>a</Key></DeleteMarker></ListVersionsResult>";
+        const REFUSED: &str = "<Error><Code>NotImplemented</Code></Error>";
+        const DENIED: &str = "<Error><Code>AccessDenied</Code></Error>";
+        use crate::providers::VersionsKept::{NotEnabled, NotSupported, Unknown, Yes};
+        for (versioning, versions, kept) in [
+            ((200, ON), (200, NONE), Yes),
+            ((200, OFF_BEFORE), (200, NONE), Unknown),
+            ((200, NEVER), (200, NONE), NotEnabled),
+            ((200, NEVER), (200, PLAIN), NotEnabled),
+            ((200, NEVER), (403, DENIED), NotEnabled),
+            ((200, NEVER), (200, OLD), Yes),
+            ((200, NEVER), (200, MARKER), Yes),
+            ((200, NEVER), (501, REFUSED), NotSupported),
+            ((501, REFUSED), (501, REFUSED), NotSupported),
+            ((501, REFUSED), (200, NONE), NotSupported),
+            ((403, DENIED), (501, REFUSED), NotSupported),
+            ((403, DENIED), (200, PLAIN), Unknown),
+            ((403, DENIED), (403, DENIED), Unknown),
+        ] {
+            let app = axum::Router::new().fallback(axum::routing::any(
+                move |req: axum::extract::Request| async move {
+                    let query = req.uri().query().unwrap_or("").to_string();
+                    let (status, body) = if query.contains("versioning") {
+                        versioning
+                    } else {
+                        versions
+                    };
+                    (axum::http::StatusCode::from_u16(status).unwrap(), body)
+                },
+            ));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                axum::serve(listener, app).await.ok();
+            });
+            let mut provider = make_provider(Some(&format!("http://{addr}")));
+            provider.connected = true;
+            assert_eq!(
+                provider.versions_kept().await,
+                kept,
+                "{versioning:?} {versions:?}"
+            );
+            server.abort();
+        }
     }
 
     // ---- Filebase (APPENDIX-FILEBASE FB1/FB-05) ---------------------------

@@ -4739,7 +4739,11 @@
             "deleteOneFolder": "Eyða möppunni \"{name}\"?",
             "deleteFiles": "Eyða {count} skrám?",
             "deleteFolders": "Eyða {count} möppum?",
-            "deleteFilesAndFolders": "Eyða {files} skrám og {folders} möppum?"
+            "deleteFilesAndFolders": "Eyða {files} skrám og {folders} möppum?",
+            "deletePermanentNoVersioning": "Eyðingin er varanleg: útgáfustýring er ekki virk á þessari bucket, svo það er engin ruslafata til að endurheimta úr.",
+            "deletePermanentNoVersions": "Eyðingin er varanleg: þessi þjónusta geymir ekki fyrri útgáfur, svo það er engin ruslafata til að endurheimta úr.",
+            "deletePermanentNoTrash": "Eyðingin er varanleg: {protocol} er ekki með ruslafötu til að endurheimta úr.",
+            "deleteToDosyaTrash": "Eydd atriði fara í ruslafötu Dosya. Til að endurheimta þau skaltu opna þá ruslafötu úr Dosya API-prófíl."
         },
         "toolbar": {
             "localOnly": "Aðeins staðbundið",

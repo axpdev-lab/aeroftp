@@ -4739,7 +4739,11 @@
             "deleteOneFolder": "Eliminar o cartafol \"{name}\"?",
             "deleteFiles": "Eliminar {count} ficheiros?",
             "deleteFolders": "Eliminar {count} cartafoles?",
-            "deleteFilesAndFolders": "Eliminar {files} ficheiros e {folders} cartafoles?"
+            "deleteFilesAndFolders": "Eliminar {files} ficheiros e {folders} cartafoles?",
+            "deletePermanentNoVersioning": "A eliminación é permanente: o control de versións non está activado neste bucket, así que non hai lixo desde o que restaurar.",
+            "deletePermanentNoVersions": "A eliminación é permanente: este servizo non garda versións anteriores, así que non hai lixo desde o que restaurar.",
+            "deletePermanentNoTrash": "A eliminación é permanente: {protocol} non ten lixo desde o que restaurar.",
+            "deleteToDosyaTrash": "Os elementos eliminados van ao lixo de Dosya. Para restauralos, abre ese lixo desde un perfil Dosya API."
         },
         "toolbar": {
             "localOnly": "Só local",

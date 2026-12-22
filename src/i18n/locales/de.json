@@ -4739,7 +4739,11 @@
             "deleteOneFolder": "Ordner \"{name}\" löschen?",
             "deleteFiles": "{count} Dateien löschen?",
             "deleteFolders": "{count} Ordner löschen?",
-            "deleteFilesAndFolders": "{files} Dateien und {folders} Ordner löschen?"
+            "deleteFilesAndFolders": "{files} Dateien und {folders} Ordner löschen?",
+            "deletePermanentNoVersioning": "Das Löschen ist endgültig: Für diesen Bucket ist Versioning nicht aktiviert, daher gibt es keinen Papierkorb zum Wiederherstellen.",
+            "deletePermanentNoVersions": "Das Löschen ist endgültig: Dieser Dienst bewahrt keine früheren Versionen auf, daher gibt es keinen Papierkorb zum Wiederherstellen.",
+            "deletePermanentNoTrash": "Das Löschen ist endgültig: {protocol} hat keinen Papierkorb zum Wiederherstellen.",
+            "deleteToDosyaTrash": "Gelöschte Elemente landen im Papierkorb von Dosya. Zum Wiederherstellen öffnen Sie diesen Papierkorb über ein Dosya-API-Profil."
         },
         "toolbar": {
             "localOnly": "Nur lokal",

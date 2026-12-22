@@ -4739,7 +4739,11 @@
             "deleteOneFolder": "Обрисати фасциклу „{name}“?",
             "deleteFiles": "Обрисати датотеке (број: {count})?",
             "deleteFolders": "Обрисати фасцикле (број: {count})?",
-            "deleteFilesAndFolders": "Обрисати датотеке и фасцикле (датотеке: {files}, фасцикле: {folders})?"
+            "deleteFilesAndFolders": "Обрисати датотеке и фасцикле (датотеке: {files}, фасцикле: {folders})?",
+            "deletePermanentNoVersioning": "Брисање је трајно: верзионисање није укључено за овај bucket, па нема корпе из које може да се врати.",
+            "deletePermanentNoVersions": "Брисање је трајно: ова услуга не чува претходне верзије, па нема корпе из које може да се врати.",
+            "deletePermanentNoTrash": "Брисање је трајно: {protocol} нема корпу из које може да се врати.",
+            "deleteToDosyaTrash": "Обрисане ставке иду у корпу услуге Dosya. Да бисте их вратили, отворите ту корпу из профила Dosya API."
         },
         "toolbar": {
             "localOnly": "Само локално",

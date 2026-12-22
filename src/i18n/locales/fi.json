@@ -4739,7 +4739,11 @@
             "deleteOneFolder": "Poistetaanko kansio \"{name}\"?",
             "deleteFiles": "Poistetaanko {count} tiedostoa?",
             "deleteFolders": "Poistetaanko {count} kansiota?",
-            "deleteFilesAndFolders": "Poistetaanko {files} tiedostoa ja {folders} kansiota?"
+            "deleteFilesAndFolders": "Poistetaanko {files} tiedostoa ja {folders} kansiota?",
+            "deletePermanentNoVersioning": "Poisto on pysyvä: versiointi ei ole käytössä tässä bucketissa, joten roskakoria, josta palauttaa, ei ole.",
+            "deletePermanentNoVersions": "Poisto on pysyvä: tämä palvelu ei säilytä aiempia versioita, joten roskakoria, josta palauttaa, ei ole.",
+            "deletePermanentNoTrash": "Poisto on pysyvä: {protocol} ei tarjoa roskakoria, josta palauttaa.",
+            "deleteToDosyaTrash": "Poistetut kohteet siirtyvät Dosya-palvelun roskakoriin. Palauta ne avaamalla kyseinen roskakori Dosya API -profiilista."
         },
         "toolbar": {
             "localOnly": "Vain paikallinen",

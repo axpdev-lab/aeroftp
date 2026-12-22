@@ -43,7 +43,7 @@ import { getVersion } from '@tauri-apps/api/app';
 import {
   FileListResponse, ConnectionParams, DownloadParams, UploadParams,
   LocalFile, TransferEvent, TransferProgress, RemoteFile, FtpSession, ServerProfile,
-  ProviderType, isOAuthProvider, isFourSharedProvider, isNativeApiProtocol, isNonFtpProvider, usesProviderApi, isFtpProtocol, isSshProtocol, providerSupportsCryptOverlay, connectionSupportsStorageQuota, s3PresetReportsUsage, s3PresetOffersObjectTags, s3PresetOffersTrash, s3OffersShareLinks, supportsNativeShareLink, deleteMovesToTrash, sharesFoldersByLink,
+  ProviderType, isOAuthProvider, isFourSharedProvider, isNativeApiProtocol, isNonFtpProvider, usesProviderApi, isFtpProtocol, isSshProtocol, providerSupportsCryptOverlay, connectionSupportsStorageQuota, s3PresetReportsUsage, s3PresetOffersObjectTags, s3OffersShareLinks, supportsNativeShareLink, deleteMovesToTrash, sharesFoldersByLink,
   resolveEffectiveQuota, effectiveManualCap,
   AeroVaultOverlaySession,
   DeltaEligibilityProbeResult,
@@ -381,6 +381,7 @@ import { NextcloudTrashManager } from './components/NextcloudTrashManager';
 import { OpenDriveTrashManager } from './components/OpenDriveTrashManager';
 import { YandexTrashManager } from './components/YandexTrashManager';
 import { PCloudTrashManager } from './components/PCloudTrashManager';
+import { deleteNotice, type VersionsKept } from './utils/deleteNotice';
 import { S3TrashManager } from './components/S3TrashManager';
 import { KDriveTrashManager } from './components/KDriveTrashManager';
 import { DosyaTrashManager } from './components/DosyaTrashManager';
@@ -959,7 +960,7 @@ const App: React.FC = () => {
   // WebDAV file locks
   const [lockedFiles, setLockedFiles] = useState<Map<string, string>>(new Map());
   // Provider capabilities (cached per session)
-  const [providerCaps, setProviderCaps] = useState<{ versions: boolean; versionDelete: boolean; versionRestore: boolean; thumbnails: boolean; permissions: boolean; locking: boolean }>({ versions: false, versionDelete: false, versionRestore: false, thumbnails: false, permissions: false, locking: false });
+  const [providerCaps, setProviderCaps] = useState<{ versions: boolean; versionsKept?: VersionsKept; versionDelete: boolean; versionRestore: boolean; thumbnails: boolean; permissions: boolean; locking: boolean }>({ versions: false, versionDelete: false, versionRestore: false, thumbnails: false, permissions: false, locking: false });
   const providerCapsVersionRef = useRef(0); // Guard against stale async capability responses across session switches/disconnects
   const [remoteFiles, setRemoteFiles] = useState<RemoteFile[]>([]);
   const localPanel = useLocalPanel({ panelId: 'local' });
@@ -7966,8 +7967,8 @@ const App: React.FC = () => {
       return;
     }
     try {
-      const [versions, versionDelete, versionRestore, thumbnails, permissions, locking] = await Promise.all([
-        invoke<boolean>('provider_supports_versions').catch(() => false),
+      const [versionsKept, versionDelete, versionRestore, thumbnails, permissions, locking] = await Promise.all([
+        invoke<VersionsKept>('provider_versions_kept').catch(() => null),
         invoke<boolean>('provider_supports_version_delete').catch(() => false),
         invoke<boolean>('provider_supports_version_restore').catch(() => false),
         invoke<boolean>('provider_supports_thumbnails').catch(() => false),
@@ -7975,7 +7976,7 @@ const App: React.FC = () => {
         invoke<boolean>('provider_supports_locking').catch(() => false),
       ]);
       if (reqVersion !== providerCapsVersionRef.current) return;
-      setProviderCaps({ versions, versionDelete, versionRestore, thumbnails, permissions, locking });
+      setProviderCaps({ versions: versionsKept === 'yes' || versionsKept === 'unknown', versionsKept: versionsKept ?? undefined, versionDelete, versionRestore, thumbnails, permissions, locking });
     } catch {
       if (reqVersion !== providerCapsVersionRef.current) return;
       setProviderCaps({ versions: false, versionDelete: false, versionRestore: false, thumbnails: false, permissions: false, locking: false });
@@ -17458,6 +17459,19 @@ const App: React.FC = () => {
     return t('dialog.deleteFiles', { count: fileCount });
   };
 
+  // The confirmation of a remote delete: the question, and what is known about
+  // getting the items back from the connected place.
+  const remoteDeleteDialog = (question: string) => {
+    const notice = aeroVaultOverlaySession?.sessionId
+      ? null
+      : deleteNotice(liveConnectionParams.protocol, liveConnectionParams.providerId, providerCaps.versionsKept ?? 'unknown');
+    if (!notice) return { message: question };
+    return {
+      message: [question, t(notice.key, notice.params)].join('\n\n'),
+      ...(notice.permanent ? { confirmLabel: t('trash.deletePermanently'), confirmColor: 'red' as const } : {}),
+    };
+  };
+
   const deleteMultipleRemoteFiles = withBatchLatch((filesOverride?: string[]) => {
     const names = filesOverride || Array.from(selectedRemoteFiles);
     if (names.length === 0) return;
@@ -17659,9 +17673,9 @@ const App: React.FC = () => {
         .filter(Boolean)
         .map(f => ({ name: f!.name, isDir: f!.is_dir }));
       setConfirmDialog({
-        message: entries.length > 0
+        ...remoteDeleteDialog(entries.length > 0
           ? buildDeleteConfirmMessage(entries)
-          : t('dialog.deleteFiles', { count: names.length }),
+          : t('dialog.deleteFiles', { count: names.length })),
         onConfirm: async () => {
           setConfirmDialog(null);
           await withBatchLatch(performDelete)();
@@ -17865,7 +17879,7 @@ const App: React.FC = () => {
     // Check if confirmation is enabled
     if (confirmBeforeDelete) {
       setConfirmDialog({
-        message: t('dialog.deleteFile', { name: fileName }),
+        ...remoteDeleteDialog(t('dialog.deleteFile', { name: fileName })),
         onConfirm: async () => {
           setConfirmDialog(null);
           await performDelete();
@@ -24210,7 +24224,8 @@ const App: React.FC = () => {
                         s3: () => setShowS3Trash(true),
                       };
                       let handler: (() => void) | undefined = trashMap[proto || ''];
-                      if (proto === 's3' && !s3PresetOffersTrash(activeProviderId)) {
+                      // The S3 trash is made of versions: none on a bucket that keeps none.
+                      if (proto === 's3' && !providerCaps.versions) {
                         handler = undefined;
                       }
                       // Azure rides on the s3 protocol key: its own trash view wins

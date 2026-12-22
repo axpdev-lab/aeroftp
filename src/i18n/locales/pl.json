@@ -4739,7 +4739,11 @@
             "deleteOneFolder": "Usunąć folder \"{name}\"?",
             "deleteFiles": "Usunąć pliki ({count})?",
             "deleteFolders": "Usunąć foldery ({count})?",
-            "deleteFilesAndFolders": "Usunąć pliki ({files}) i foldery ({folders})?"
+            "deleteFilesAndFolders": "Usunąć pliki ({files}) i foldery ({folders})?",
+            "deletePermanentNoVersioning": "Usunięcie jest trwałe: w tym buckecie nie włączono wersjonowania, więc nie ma kosza, z którego można przywracać.",
+            "deletePermanentNoVersions": "Usunięcie jest trwałe: ta usługa nie przechowuje poprzednich wersji, więc nie ma kosza, z którego można przywracać.",
+            "deletePermanentNoTrash": "Usunięcie jest trwałe: {protocol} nie ma kosza, z którego można przywracać.",
+            "deleteToDosyaTrash": "Usunięte elementy trafiają do kosza Dosya. Aby je przywrócić, otwórz ten kosz z profilu Dosya API."
         },
         "toolbar": {
             "localOnly": "Tylko lokalnie",

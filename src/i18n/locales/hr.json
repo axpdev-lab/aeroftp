@@ -4739,7 +4739,11 @@
             "deleteOneFolder": "Izbrisati mapu „{name}“?",
             "deleteFiles": "Izbrisati datoteke (broj: {count})?",
             "deleteFolders": "Izbrisati mape (broj: {count})?",
-            "deleteFilesAndFolders": "Izbrisati datoteke i mape (datoteke: {files}, mape: {folders})?"
+            "deleteFilesAndFolders": "Izbrisati datoteke i mape (datoteke: {files}, mape: {folders})?",
+            "deletePermanentNoVersioning": "Brisanje je trajno: verzioniranje nije uključeno za ovaj bucket, pa nema smeća iz kojeg se može vratiti.",
+            "deletePermanentNoVersions": "Brisanje je trajno: ova usluga ne čuva prethodne verzije, pa nema smeća iz kojeg se može vratiti.",
+            "deletePermanentNoTrash": "Brisanje je trajno: {protocol} nema smeće iz kojeg se može vratiti.",
+            "deleteToDosyaTrash": "Izbrisane stavke idu u smeće usluge Dosya. Da biste ih vratili, otvorite to smeće iz profila Dosya API."
         },
         "toolbar": {
             "localOnly": "Samo lokalno",

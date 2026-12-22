@@ -4739,7 +4739,11 @@
             "deleteOneFolder": "Kas kustutada kaust \"{name}\"?",
             "deleteFiles": "Kas kustutada {count} faili?",
             "deleteFolders": "Kas kustutada {count} kausta?",
-            "deleteFilesAndFolders": "Kas kustutada {files} faili ja {folders} kausta?"
+            "deleteFilesAndFolders": "Kas kustutada {files} faili ja {folders} kausta?",
+            "deletePermanentNoVersioning": "Kustutamine on jäädav: selles bucketis pole versioonimine lubatud, seega pole prügikasti, kust taastada.",
+            "deletePermanentNoVersions": "Kustutamine on jäädav: see teenus ei säilita varasemaid versioone, seega pole prügikasti, kust taastada.",
+            "deletePermanentNoTrash": "Kustutamine on jäädav: {protocol} ei paku prügikasti, kust taastada.",
+            "deleteToDosyaTrash": "Kustutatud üksused lähevad Dosya prügikasti. Taastamiseks ava see prügikast Dosya API profiilist."
         },
         "toolbar": {
             "localOnly": "Ainult lokaalne",

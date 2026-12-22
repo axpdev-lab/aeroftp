@@ -2375,6 +2375,10 @@
             "deleteFiles": "Delete {count} files?",
             "deleteFolders": "Delete {count} folders?",
             "deleteFilesAndFolders": "Delete {files} files and {folders} folders?",
+            "deletePermanentNoVersioning": "This is permanent: versioning is not enabled on this bucket, so there is no trash to restore from.",
+            "deletePermanentNoVersions": "This is permanent: this service keeps no previous versions, so there is no trash to restore from.",
+            "deletePermanentNoTrash": "This is permanent: {protocol} has no trash to restore from.",
+            "deleteToDosyaTrash": "It goes to the Dosya trash. To restore it, open that trash from a Dosya API profile.",
             "newFolder": "New Folder",
             "selectFilesToUpload": "Select Files to Upload"
         },

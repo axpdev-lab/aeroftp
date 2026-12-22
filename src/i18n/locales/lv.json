@@ -4739,7 +4739,11 @@
             "deleteOneFolder": "Dzēst mapi \"{name}\"?",
             "deleteFiles": "Dzēst failus ({count})?",
             "deleteFolders": "Dzēst mapes ({count})?",
-            "deleteFilesAndFolders": "Dzēst failus ({files}) un mapes ({folders})?"
+            "deleteFilesAndFolders": "Dzēst failus ({files}) un mapes ({folders})?",
+            "deletePermanentNoVersioning": "Dzēšana ir neatgriezeniska: šim bucket nav ieslēgta versionēšana, tāpēc nav atkritnes, no kuras atjaunot.",
+            "deletePermanentNoVersions": "Dzēšana ir neatgriezeniska: šis pakalpojums neglabā iepriekšējās versijas, tāpēc nav atkritnes, no kuras atjaunot.",
+            "deletePermanentNoTrash": "Dzēšana ir neatgriezeniska: {protocol} nav atkritnes, no kuras atjaunot.",
+            "deleteToDosyaTrash": "Dzēstie vienumi nonāk Dosya atkritnē. Lai tos atjaunotu, atveriet šo atkritni no Dosya API profila."
         },
         "toolbar": {
             "localOnly": "Tikai lokāli",

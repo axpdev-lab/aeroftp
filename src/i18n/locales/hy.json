@@ -4739,7 +4739,11 @@
             "deleteOneFolder": "Ջնջե՞լ «{name}» թղթապանակը։",
             "deleteFiles": "Ջնջե՞լ {count} ֆայլ։",
             "deleteFolders": "Ջնջե՞լ {count} թղթապանակ։",
-            "deleteFilesAndFolders": "Ջնջե՞լ {files} ֆայլ և {folders} թղթապանակ։"
+            "deleteFilesAndFolders": "Ջնջե՞լ {files} ֆայլ և {folders} թղթապանակ։",
+            "deletePermanentNoVersioning": "Ջնջումը վերջնական է. այս bucket-ում տարբերակների պահպանումը միացված չէ, ուստի չկա աղբաման, որից հնարավոր լինի վերականգնել։",
+            "deletePermanentNoVersions": "Ջնջումը վերջնական է. այս ծառայությունը չի պահում նախորդ տարբերակները, ուստի չկա աղբաման, որից հնարավոր լինի վերականգնել։",
+            "deletePermanentNoTrash": "Ջնջումը վերջնական է. {protocol}-ը չունի աղբաման, որից հնարավոր լինի վերականգնել։",
+            "deleteToDosyaTrash": "Ջնջված տարրերը տեղափոխվում են Dosya-ի աղբաման։ Դրանք վերականգնելու համար բացեք այդ աղբամանը Dosya API պրոֆիլից։"
         },
         "toolbar": {
             "localOnly": "Միայն տեղական",
