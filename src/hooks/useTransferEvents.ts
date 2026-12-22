@@ -685,10 +685,15 @@ export function useTransferEvents(options: UseTransferEventsOptions) {
         } else if (data.event_type === 'complete' || data.event_type === 'cancelled' || data.event_type === 'error') {
           const logId = transferIdToLogId.current.get(data.transfer_id);
           if (logId) {
+            // The outcome replaces the text of the running entry, so it says
+            // which copy it is. The message of a stop names both paths itself.
+            const entry = serverCopyLogs.current.get(data.transfer_id);
+            const outcome = data.message || '';
+            const named = entry && data.event_type !== 'cancelled';
             activityLog.updateEntry(logId, {
               // A Stop the user asked for is not a failure.
               status: data.event_type === 'complete' ? 'success' : data.event_type,
-              message: data.message || '',
+              message: named ? `${entry.source} -> ${entry.dest}: ${outcome}` : outcome,
             });
             transferIdToLogId.current.delete(data.transfer_id);
           }

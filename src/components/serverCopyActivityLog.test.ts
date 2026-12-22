@@ -99,7 +99,7 @@ describe('one Activity Log entry for each server copy', () => {
         await mountEvents(f);
         const failed = 'Failed to copy: permission denied';
         backendCopy(f, lifecycle('error', failed), () => { throw new Error(failed); });
-        expect(await paste(f)).toEqual([expect.objectContaining({ status: 'error', message: failed })]);
+        expect(await paste(f)).toEqual([expect.objectContaining({ status: 'error', message: `${REMOTE}/a.txt -> ${INBOX}/a.txt: ${failed}` })]);
         expect(f.notify.errorToastOnly).toHaveBeenCalledWith('toast.copyFailed', expect.stringContaining('permission denied'));
         expect(f.notify.error).not.toHaveBeenCalled();
     });
@@ -108,7 +108,7 @@ describe('one Activity Log entry for each server copy', () => {
         const f = fixture({ folders: { [REMOTE]: [remote('a.txt')] } });
         await mountEvents(f);
         backendCopy(f, lifecycle('complete', 'Copied server-side'), () => undefined);
-        expect(await paste(f)).toEqual([expect.objectContaining({ status: 'success', message: 'Copied server-side' })]);
+        expect(await paste(f)).toEqual([expect.objectContaining({ status: 'success', message: `${REMOTE}/a.txt -> ${INBOX}/a.txt: Copied server-side` })]);
         expect(f.notify.infoToastOnly).toHaveBeenCalledWith('toast.copyCompleted', 'a.txt');
         expect(f.notify.info).not.toHaveBeenCalled();
     });

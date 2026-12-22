@@ -191,19 +191,19 @@ describe('server-copy events', () => {
     });
 
     it.each([
-        ['complete', 'success'],
-        ['cancelled', 'cancelled'],
-        ['error', 'error'],
-    ])('closes the card and the activity on %s', async (eventType, status) => {
+        ['complete', 'success', '/bucket/docs -> b: '],
+        ['cancelled', 'cancelled', ''],
+        ['error', 'error', '/bucket/docs -> b: '],
+    ])('closes the card and the activity on %s, saying which copy ended', async (eventType, status, named) => {
         const options = await mount(queueWith({ id: 'q1', filename: 'x', status: 'pending' }));
-        await emit({ ...copy, event_type: 'start', message: 'a -> b' });
+        await emit({ ...copy, event_type: 'start', message: '/bucket/docs -> b' });
         await emit(progress(2, 10));
         await emit({ ...copy, event_type: eventType, message: 'Copy of a stopped after 2 of 10 objects' });
         expect(toastStates[toastStates.length - 1]).toBeNull();
         // The count of the progress updated the running entry; the terminal
         // event closes it once.
         const closing = () => vi.mocked(options.activityLog.updateEntry).mock.calls.filter(([, update]) => 'status' in update);
-        expect(closing()).toEqual([['log', { status, message: 'Copy of a stopped after 2 of 10 objects' }]]);
+        expect(closing()).toEqual([['log', { status, message: `${named}Copy of a stopped after 2 of 10 objects` }]]);
         // A late duplicate updates nothing.
         const calls = vi.mocked(options.activityLog.updateEntry).mock.calls.length;
         await emit({ ...copy, event_type: 'complete' });
@@ -338,7 +338,7 @@ describe('server-copy events', () => {
         // The card stays on the copy that owns it.
         expect(lastSummary()).toMatchObject({ transfer_id: copyB.transfer_id, transferred: 0, total: 0 });
         await emit({ ...copy, event_type: 'complete', message: 'Copied 10 of 10 objects' });
-        expect(updates()[1]).toEqual(['log /bucket/docs', { status: 'success', message: 'Copied 10 of 10 objects' }]);
+        expect(updates()[1]).toEqual(['log /bucket/docs', { status: 'success', message: '/bucket/docs -> /backup/docs: Copied 10 of 10 objects' }]);
         // A progress of A after its terminal event leaves its closed entry.
         await emit(progress(7, 10));
         expect(updates()).toHaveLength(2);
