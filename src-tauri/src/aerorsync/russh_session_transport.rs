@@ -24,7 +24,7 @@ use russh::{Channel, ChannelMsg};
 use secrecy::ExposeSecret;
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{watch, Mutex as AsyncMutex};
 
 use crate::aerorsync::ssh_transport::{parse_probe_protocol, SshHostKeyPolicy, SshTransportConfig};
 use crate::aerorsync::transport::{
@@ -42,13 +42,50 @@ pub struct RusshSessionTransport {
 }
 
 struct HandleSlot {
-    inner: AsyncMutex<Option<Handle<RusshHandler>>>,
+    inner: AsyncMutex<Option<Login>>,
+}
+
+/// One authenticated connection.
+struct Login {
+    handle: Handle<RusshHandler>,
+    ended: Ended,
+}
+
+/// Resolves when the connection it was taken from ends. The sender is a field
+/// of the [`RusshHandler`], which russh drops with the session.
+type Ended = watch::Receiver<()>;
+
+/// How often a wait on the server looks at the cancel flag, which is set from
+/// outside the runtime and wakes nobody.
+const CANCEL_POLL: Duration = Duration::from_millis(100);
+
+/// Wait for `op`, or until `cancel_flag` is set. russh ends none of its waits
+/// on its own while the server keeps the connection alive.
+async fn unless_cancelled<T>(
+    cancel_flag: &AtomicBool,
+    what: &str,
+    op: impl std::future::Future<Output = T>,
+) -> Result<T, AerorsyncError> {
+    tokio::pin!(op);
+    loop {
+        tokio::select! {
+            biased;
+            out = &mut op => return Ok(out),
+            _ = tokio::time::sleep(CANCEL_POLL) => {
+                if cancel_flag.load(Ordering::SeqCst) {
+                    return Err(AerorsyncError::cancelled(format!(
+                        "RusshSessionTransport cancelled during {what}"
+                    )));
+                }
+            }
+        }
+    }
 }
 
 impl HandleSlot {
-    fn new(handle: Option<Handle<RusshHandler>>) -> Self {
+    fn new(login: Option<Login>) -> Self {
         Self {
-            inner: AsyncMutex::new(handle),
+            inner: AsyncMutex::new(login),
         }
     }
 }
@@ -57,11 +94,16 @@ impl HandleSlot {
 /// `enforce_host_key_policy` in `ssh_transport.rs` (the libssh2 leg).
 pub struct RusshHandler {
     policy: SshHostKeyPolicy,
+    /// Never written to: dropping it is the signal, see [`Ended`].
+    ended: watch::Sender<()>,
 }
 
 impl RusshHandler {
     fn new(policy: SshHostKeyPolicy) -> Self {
-        Self { policy }
+        Self {
+            policy,
+            ended: watch::Sender::new(()),
+        }
     }
 
     fn fingerprint_sha256_hex(key: &PublicKey) -> Option<String> {
@@ -413,6 +455,7 @@ impl RusshSessionTransport {
         let russh_config = Arc::new(delta_ssh_client_config(config.io_timeout_ms, preferred));
 
         let handler = RusshHandler::new(config.host_key_policy.clone());
+        let ended = handler.ended.subscribe();
         let addr = format!("{}:{}", config.host, config.port);
         let mut handle = client::connect(russh_config, &addr, handler)
             .await
@@ -454,7 +497,7 @@ impl RusshSessionTransport {
         handshake_count.store(1, Ordering::SeqCst);
 
         Ok(Self {
-            handle: Arc::new(HandleSlot::new(Some(handle))),
+            handle: Arc::new(HandleSlot::new(Some(Login { handle, ended }))),
             cancel_flag,
             handshake_count,
             raw_open_count,
@@ -507,7 +550,7 @@ impl RusshSessionTransport {
             let mut guard = self.handle.inner.lock().await;
             guard.take()
         };
-        if let Some(handle) = old {
+        if let Some(Login { handle, .. }) = old {
             // Best-effort disconnect: ignore the result, we are about to
             // open a new session anyway. russh's `disconnect` is a tiny
             // protocol message + EOF, so this is bounded latency.
@@ -586,15 +629,16 @@ impl RusshSessionTransport {
                 "RusshSessionTransport cancelled before open_raw_channel",
             ));
         }
-        let mut guard = self.handle.inner.lock().await;
-        let handle = guard.as_mut().ok_or_else(|| {
+        let guard = self.handle.inner.lock().await;
+        let login = guard.as_ref().ok_or_else(|| {
             AerorsyncError::transport(
                 "RusshSessionTransport handle is closed; call connect() first",
             )
         })?;
-        let channel = handle
-            .channel_open_session()
-            .await
+        let ended = login.ended.clone();
+        let open = login.handle.channel_open_session();
+        let channel = unless_cancelled(&self.cancel_flag, "channel_open_session", open)
+            .await?
             .map_err(|e| AerorsyncError::transport(format!("russh channel_open_session: {e}")))?;
         let cmd = request.full_command_line();
         // Diagnostic: record the exact remote command line the server's
@@ -616,7 +660,11 @@ impl RusshSessionTransport {
             .exec(true, cmd.as_str())
             .await
             .map_err(|e| AerorsyncError::transport(format!("russh channel.exec({cmd}): {e}")))?;
-        Ok(RusshRawStream::new(self.cancel_flag.clone(), channel))
+        Ok(RusshRawStream::new(
+            self.cancel_flag.clone(),
+            ended,
+            channel,
+        ))
     }
 
     /// Drain a channel-exec result fully. Returns stdout + stderr + exit
@@ -635,7 +683,7 @@ impl RusshSessionTransport {
                     "RusshSessionTransport cancelled mid drain_exec_channel",
                 ));
             }
-            match channel.wait().await {
+            match unless_cancelled(cancel_flag, "exec", channel.wait()).await? {
                 Some(ChannelMsg::Data { data }) => {
                     stdout.extend_from_slice(&data);
                 }
@@ -727,6 +775,8 @@ const WRITE_PIECE_BYTES: usize = 256 * 1024;
 /// remote.
 pub struct RusshRawStream {
     cancel_flag: Arc<AtomicBool>,
+    /// The connection the channel is on.
+    ended: Ended,
     /// Surplus bytes from a prior `ChannelMsg::Data` that exceeded the
     /// caller's `read_bytes(max)` allocation. Drained ahead of any new
     /// `wait()` call.
@@ -739,9 +789,10 @@ pub struct RusshRawStream {
 }
 
 impl RusshRawStream {
-    fn new(cancel_flag: Arc<AtomicBool>, channel: Channel<Msg>) -> Self {
+    fn new(cancel_flag: Arc<AtomicBool>, ended: Ended, channel: Channel<Msg>) -> Self {
         Self {
             cancel_flag,
+            ended,
             pending: Vec::new(),
             eof: false,
             channel: Some(channel),
@@ -800,7 +851,7 @@ impl RawByteStream for RusshRawStream {
                     "RusshRawStream cancelled mid read_bytes",
                 ));
             }
-            match channel.wait().await {
+            match unless_cancelled(&self.cancel_flag, "read_bytes", channel.wait()).await? {
                 Some(ChannelMsg::Data { data }) => {
                     let bytes = data.to_vec();
                     // Record the channel event once, before splitting any
@@ -858,9 +909,19 @@ impl RawByteStream for RusshRawStream {
         // buffer and sends one packet per buffer, whatever size the server
         // accepts.
         for piece in bytes.chunks(WRITE_PIECE_BYTES) {
-            channel
-                .data_bytes(piece.to_vec())
-                .await
+            // russh waits here for the server to make room, and only the
+            // server's answer wakes it: neither a cancel nor the end of the
+            // connection does.
+            let ended = &mut self.ended;
+            let send = async {
+                tokio::select! {
+                    biased;
+                    sent = channel.data_bytes(piece.to_vec()) => sent.map_err(|e| e.to_string()),
+                    _ = ended.changed() => Err("the connection ended".to_string()),
+                }
+            };
+            unless_cancelled(&self.cancel_flag, "write_bytes", send)
+                .await?
                 .map_err(|e| AerorsyncError::transport(format!("russh channel.data: {e}")))?;
         }
         wire_dump_raw_append("raw_client_to_server.bin", bytes);
@@ -913,15 +974,15 @@ impl RemoteShellTransport for RusshSessionTransport {
                 "RusshSessionTransport cancelled before exec",
             ));
         }
-        let mut guard = self.handle.inner.lock().await;
-        let handle = guard.as_mut().ok_or_else(|| {
+        let guard = self.handle.inner.lock().await;
+        let login = guard.as_ref().ok_or_else(|| {
             AerorsyncError::transport(
                 "RusshSessionTransport handle is closed; call connect() first",
             )
         })?;
-        let mut channel = handle
-            .channel_open_session()
-            .await
+        let open = login.handle.channel_open_session();
+        let mut channel = unless_cancelled(&self.cancel_flag, "channel_open_session", open)
+            .await?
             .map_err(|e| AerorsyncError::transport(format!("russh channel_open_session: {e}")))?;
         let cmd = request.full_command_line();
         channel
@@ -1073,6 +1134,7 @@ mod tests {
         assert_eq!(preferred.kex, shared.kex);
     }
     use super::*;
+    use crate::aerorsync::types::AerorsyncErrorKind;
 
     /// russh 0.63 hands the handler a key OR a certificate. These tests are
     /// about the key policy, so they present a key; the certificate arm is
@@ -1308,7 +1370,7 @@ mod tests {
             Err(err) => {
                 assert_eq!(
                     err.kind,
-                    crate::aerorsync::types::AerorsyncErrorKind::Cancelled,
+                    AerorsyncErrorKind::Cancelled,
                     "expected Cancelled, got {err:?}"
                 );
             }
@@ -1720,6 +1782,161 @@ mod tests {
             assert_eq!(received.bytes, bytes, "window {window}, packet {packet}");
             assert!(received.packets.iter().all(|n| *n <= packet as usize));
         }
+    }
+
+    /// How a [`StuckServer`] leaves its client waiting.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Stuck {
+        /// Never answers the request for a channel.
+        AtOpen,
+        /// Takes the first data and never grants more room.
+        AtData,
+        /// Ends the connection on the first data, with the client waiting for
+        /// more room.
+        Gone,
+    }
+
+    /// Accepts any login and any command, then stops where [`Stuck`] says.
+    struct StuckServer(Stuck);
+
+    impl russh::server::Handler for StuckServer {
+        type Error = russh::Error;
+
+        async fn auth_none(&mut self, _user: &str) -> Result<russh::server::Auth, Self::Error> {
+            Ok(russh::server::Auth::Accept)
+        }
+
+        async fn channel_open_session(
+            &mut self,
+            _channel: Channel<russh::server::Msg>,
+            reply: russh::server::ChannelOpenHandle,
+            _session: &mut russh::server::Session,
+        ) -> Result<(), Self::Error> {
+            if self.0 == Stuck::AtOpen {
+                std::future::pending::<()>().await;
+            }
+            reply.accept().await;
+            Ok(())
+        }
+
+        async fn exec_request(
+            &mut self,
+            channel: russh::ChannelId,
+            _command: &[u8],
+            session: &mut russh::server::Session,
+        ) -> Result<(), Self::Error> {
+            session.channel_success(channel)
+        }
+
+        async fn data(
+            &mut self,
+            _channel: russh::ChannelId,
+            _data: &[u8],
+            _session: &mut russh::server::Session,
+        ) -> Result<(), Self::Error> {
+            if self.0 == Stuck::Gone {
+                return Err(russh::Error::Disconnect);
+            }
+            std::future::pending().await
+        }
+    }
+
+    async fn connect_to_stuck_server(stuck: Stuck) -> RusshSessionTransport {
+        let key =
+            russh::keys::PrivateKey::random(&mut rand_010::rng(), russh::keys::Algorithm::Ed25519)
+                .expect("host key");
+        let config = Arc::new(russh::server::Config {
+            auth_rejection_time_initial: Some(Duration::ZERO),
+            keys: vec![key],
+            window_size: 20_000,
+            ..Default::default()
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let session = russh::server::run_stream(config, stream, StuckServer(stuck)).await;
+            let _ = session.expect("ssh session").await;
+        });
+        RusshSessionTransport::connect(SshTransportConfig {
+            port,
+            ..dummy_config()
+        })
+        .await
+        .expect("login")
+    }
+
+    /// Run `op` against a server that never lets it finish, cancel through
+    /// the handle a driver holds, and return the error it ends with.
+    async fn cancel_while_waiting<T>(
+        cancel: CancelHandle,
+        op: impl std::future::Future<Output = Result<T, AerorsyncError>>,
+    ) -> AerorsyncError {
+        tokio::pin!(op);
+        tokio::select! {
+            _ = &mut op => panic!("the server lets nothing finish"),
+            _ = tokio::time::sleep(Duration::from_millis(300)) => {}
+        }
+        cancel.cancel();
+        match tokio::time::timeout(Duration::from_secs(5), op).await {
+            Ok(Err(e)) => e,
+            Ok(Ok(_)) => panic!("the cancelled wait reported success"),
+            Err(_) => panic!("the cancel did not end the wait"),
+        }
+    }
+
+    /// The four waits a cancel has to end. Each used to look at the flag only
+    /// before it started to wait.
+    #[tokio::test]
+    async fn a_cancel_ends_a_write_that_waits_for_room() {
+        let transport = connect_to_stuck_server(Stuck::AtData).await;
+        let request = dummy_config().probe_request;
+        let mut stream = transport.open_raw_stream(request).await.expect("open");
+        let bytes = vec![7u8; 100_000];
+        let e = cancel_while_waiting(transport.cancel_handle(), stream.write_bytes(&bytes)).await;
+        assert_eq!(e.kind, AerorsyncErrorKind::Cancelled, "{e}");
+    }
+
+    #[tokio::test]
+    async fn a_cancel_ends_a_read_that_waits_for_data() {
+        let transport = connect_to_stuck_server(Stuck::AtData).await;
+        let request = dummy_config().probe_request;
+        let mut stream = transport.open_raw_stream(request).await.expect("open");
+        let e = cancel_while_waiting(transport.cancel_handle(), stream.read_bytes(100)).await;
+        assert_eq!(e.kind, AerorsyncErrorKind::Cancelled, "{e}");
+    }
+
+    #[tokio::test]
+    async fn a_cancel_ends_a_command_that_never_answers() {
+        let transport = connect_to_stuck_server(Stuck::AtData).await;
+        let command = transport.exec(dummy_config().probe_request);
+        let e = cancel_while_waiting(transport.cancel_handle(), command).await;
+        assert_eq!(e.kind, AerorsyncErrorKind::Cancelled, "{e}");
+    }
+
+    #[tokio::test]
+    async fn a_cancel_ends_an_open_that_never_answers() {
+        let transport = connect_to_stuck_server(Stuck::AtOpen).await;
+        let open = transport.open_raw_stream(dummy_config().probe_request);
+        let e = cancel_while_waiting(transport.cancel_handle(), open).await;
+        assert_eq!(e.kind, AerorsyncErrorKind::Cancelled, "{e}");
+    }
+
+    /// A connection that ends while a write waits for room ends the write:
+    /// russh wakes that wait only when the server grants room.
+    #[tokio::test]
+    async fn a_lost_connection_ends_a_write_that_waits_for_room() {
+        let transport = connect_to_stuck_server(Stuck::Gone).await;
+        let mut stream = transport
+            .open_raw_stream(dummy_config().probe_request)
+            .await
+            .expect("open");
+        let bytes = vec![7u8; 100_000];
+        let e = tokio::time::timeout(Duration::from_secs(5), stream.write_bytes(&bytes))
+            .await
+            .expect("the write ends with the connection")
+            .expect_err("the bytes did not arrive");
+        assert_eq!(e.kind, AerorsyncErrorKind::TransportFailure, "{e}");
     }
 
     /// The delta login sends small packets at once, as the SFTP session does:
