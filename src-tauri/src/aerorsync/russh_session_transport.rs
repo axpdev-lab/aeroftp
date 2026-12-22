@@ -410,13 +410,7 @@ impl RusshSessionTransport {
 
         let preferred = aerorsync_preferred();
 
-        let russh_config = Arc::new(Config {
-            inactivity_timeout: Some(Duration::from_millis(config.io_timeout_ms.max(30_000) * 2)),
-            keepalive_interval: Some(Duration::from_secs(15)),
-            keepalive_max: 3,
-            preferred,
-            ..Default::default()
-        });
+        let russh_config = Arc::new(delta_ssh_client_config(config.io_timeout_ms, preferred));
 
         let handler = RusshHandler::new(config.host_key_policy.clone());
         let addr = format!("{}:{}", config.host, config.port);
@@ -721,6 +715,12 @@ pub(crate) fn test_dummy_config() -> SshTransportConfig {
     }
 }
 
+/// How much of a write is handed to russh at a time. The packets cut from one
+/// piece share its buffer until the last of them is sent, so this bounds what
+/// a slow connection keeps alive beyond the packets still queued. A multiple of
+/// the usual 32 KiB packet, so a piece ends on a full one.
+const WRITE_PIECE_BYTES: usize = 256 * 1024;
+
 /// Channel-backed [`RawByteStream`] returned by
 /// [`RusshSessionTransport::open_raw_channel`]. Drives a single
 /// `russh::Channel<Msg>` for the lifetime of one rsync exec on the
@@ -854,10 +854,15 @@ impl RawByteStream for RusshRawStream {
                 ));
             }
         };
-        channel
-            .data(bytes)
-            .await
-            .map_err(|e| AerorsyncError::transport(format!("russh channel.data: {e}")))?;
+        // `data_bytes` and not `data`: the latter copies through an 8 KiB
+        // buffer and sends one packet per buffer, whatever size the server
+        // accepts.
+        for piece in bytes.chunks(WRITE_PIECE_BYTES) {
+            channel
+                .data_bytes(piece.to_vec())
+                .await
+                .map_err(|e| AerorsyncError::transport(format!("russh channel.data: {e}")))?;
+        }
         wire_dump_raw_append("raw_client_to_server.bin", bytes);
         Ok(())
     }
@@ -985,6 +990,20 @@ impl crate::aerorsync::transport::BidirectionalByteStream for RusshUnusedStream 
 
     async fn shutdown(&mut self) -> Result<(), AerorsyncError> {
         Ok(())
+    }
+}
+
+/// The SSH settings of a delta login. Nagle's algorithm is off, as on the SFTP
+/// session (russh leaves it on): it holds back each small packet of the
+/// negotiation until the previous one is acknowledged.
+fn delta_ssh_client_config(io_timeout_ms: u64, preferred: Preferred) -> Config {
+    Config {
+        inactivity_timeout: Some(Duration::from_millis(io_timeout_ms.max(30_000) * 2)),
+        keepalive_interval: Some(Duration::from_secs(15)),
+        keepalive_max: 3,
+        preferred,
+        nodelay: true,
+        ..Default::default()
     }
 }
 
@@ -1557,6 +1576,160 @@ mod tests {
             }
         });
         (port, nones, passwords)
+    }
+
+    /// What a [`RecordingServer`] received on its channel: the bytes in order
+    /// and the size of every data packet that carried them.
+    #[derive(Default)]
+    struct ReceivedData {
+        bytes: Vec<u8>,
+        packets: Vec<usize>,
+        eof: bool,
+    }
+
+    /// Accepts any login and any command, and records the data it is sent.
+    struct RecordingServer(Arc<std::sync::Mutex<ReceivedData>>);
+
+    impl russh::server::Handler for RecordingServer {
+        type Error = russh::Error;
+
+        async fn auth_none(&mut self, _user: &str) -> Result<russh::server::Auth, Self::Error> {
+            Ok(russh::server::Auth::Accept)
+        }
+
+        async fn channel_open_session(
+            &mut self,
+            _channel: Channel<russh::server::Msg>,
+            reply: russh::server::ChannelOpenHandle,
+            _session: &mut russh::server::Session,
+        ) -> Result<(), Self::Error> {
+            reply.accept().await;
+            Ok(())
+        }
+
+        async fn exec_request(
+            &mut self,
+            channel: russh::ChannelId,
+            _command: &[u8],
+            session: &mut russh::server::Session,
+        ) -> Result<(), Self::Error> {
+            session.channel_success(channel)
+        }
+
+        async fn data(
+            &mut self,
+            _channel: russh::ChannelId,
+            data: &[u8],
+            _session: &mut russh::server::Session,
+        ) -> Result<(), Self::Error> {
+            let mut received = self.0.lock().unwrap();
+            received.bytes.extend_from_slice(data);
+            received.packets.push(data.len());
+            Ok(())
+        }
+
+        async fn channel_eof(
+            &mut self,
+            _channel: russh::ChannelId,
+            _session: &mut russh::server::Session,
+        ) -> Result<(), Self::Error> {
+            self.0.lock().unwrap().eof = true;
+            Ok(())
+        }
+    }
+
+    /// Write `writes` one after the other to a server that announces this
+    /// window and packet size, and return what it received.
+    async fn write_to_recording_server(
+        window_size: u32,
+        maximum_packet_size: u32,
+        writes: &[&[u8]],
+    ) -> ReceivedData {
+        let received = Arc::new(std::sync::Mutex::new(ReceivedData::default()));
+        let key =
+            russh::keys::PrivateKey::random(&mut rand_010::rng(), russh::keys::Algorithm::Ed25519)
+                .expect("host key");
+        let config = Arc::new(russh::server::Config {
+            auth_rejection_time_initial: Some(Duration::ZERO),
+            keys: vec![key],
+            window_size,
+            maximum_packet_size,
+            ..Default::default()
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handler = RecordingServer(received.clone());
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let session = russh::server::run_stream(config, stream, handler).await;
+            let _ = session.expect("ssh session").await;
+        });
+
+        let transport = RusshSessionTransport::connect(SshTransportConfig {
+            port,
+            ..dummy_config()
+        })
+        .await
+        .expect("login");
+        let mut stream = transport
+            .open_raw_stream(dummy_config().probe_request)
+            .await
+            .expect("open the raw stream");
+        for bytes in writes {
+            stream.write_bytes(bytes).await.expect("write");
+        }
+        stream.shutdown().await.expect("shutdown");
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while !received.lock().unwrap().eof {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the server sees the end of the stream");
+        let mut received = received.lock().unwrap();
+        std::mem::take(&mut *received)
+    }
+
+    /// An upload fills the packets the server agreed to receive. Sent in 8 KiB
+    /// packets, the same bytes cost four times the messages, and OpenSSH was
+    /// seen returning window credit late enough to stall the sender: a first
+    /// upload of 50 MiB took 770 ms against 421 (2026-12-22, loopback).
+    #[tokio::test]
+    async fn an_upload_fills_the_packets_the_server_accepts() {
+        let bytes: Vec<u8> = (0..1_000_003u32).map(|i| (i * 31 % 251) as u8).collect();
+        let received = write_to_recording_server(2_097_152, 32_768, &[&bytes]).await;
+        assert_eq!(received.bytes, bytes);
+        assert_eq!(received.packets.iter().max(), Some(&32_768));
+        assert!(
+            received.packets.len() <= bytes.len().div_ceil(32_768) + 4,
+            "{} packets for {} bytes",
+            received.packets.len(),
+            bytes.len()
+        );
+    }
+
+    /// Bytes arrive whole and in order when the window is smaller than one
+    /// write and has to be refilled many times, when the server takes small
+    /// packets, and when a write is empty or a few bytes long.
+    #[tokio::test]
+    async fn an_upload_survives_a_small_window_and_small_packets() {
+        let bytes: Vec<u8> = (0..700_001u32).map(|i| (i * 17 % 253) as u8).collect();
+        let writes: [&[u8]; 4] = [&bytes[..5], &[], &bytes[5..600_000], &bytes[600_000..]];
+        for (window, packet) in [(20_000, 32_768), (2_097_152, 1_000), (50_000, 7_001)] {
+            let received = write_to_recording_server(window, packet, &writes).await;
+            assert_eq!(received.bytes, bytes, "window {window}, packet {packet}");
+            assert!(received.packets.iter().all(|n| *n <= packet as usize));
+        }
+    }
+
+    /// The delta login sends small packets at once, as the SFTP session does:
+    /// negotiation is a run of short exchanges, and Nagle's algorithm holds
+    /// each one back until the previous packet is acknowledged.
+    #[test]
+    fn the_delta_login_turns_nagle_off() {
+        let config = delta_ssh_client_config(1_000, aerorsync_preferred());
+        assert!(config.nodelay);
+        assert_eq!(config.inactivity_timeout, Some(Duration::from_secs(60)));
     }
 
     /// A server whose only host key is a post-quantum hybrid (russh 0.66)

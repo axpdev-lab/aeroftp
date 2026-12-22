@@ -2929,10 +2929,10 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
     /// data) after a 12-byte server response that should have been
     /// ~6800 B of signature blocks.
     ///
-    /// Coalescing header + payload into a single `write_bytes` call
-    /// produces one `SSH_MSG_CHANNEL_DATA` packet, which both peers
-    /// agree to as a single logical mux frame on the wire. This is also
-    /// strictly fewer round-trips so it is a small efficiency win on
+    /// Coalescing header + payload into a single `write_bytes` call keeps
+    /// them in one `SSH_MSG_CHANNEL_DATA` packet when the frame fits in one,
+    /// and never leaves the header alone in a packet when it does not. This
+    /// is also strictly fewer round-trips so it is a small efficiency win on
     /// the happy path.
     async fn write_one_data_frame(&mut self, payload: &[u8]) -> Result<(), AerorsyncError> {
         if payload.len() > Self::MSG_DATA_MAX {
