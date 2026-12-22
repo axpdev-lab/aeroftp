@@ -130,13 +130,14 @@ describe('useTransferQueue retryAllFailed (#139)', () => {
         const transferQueue = { getItemNow: () => ({ status: 'error' }), retryItem: vi.fn(), retryAllFailed: vi.fn(() => ['a']) };
         const context = { unlockCount, syncCancelPendingRef: { current: null }, stopCountRef: { current: 0 }, batchCancelledRef: { current: false },
             syncRunnerPendingRef: { current: new Promise<void>(resolve => { endRun = resolve; }) as Promise<void> | null },
-            transferQueue, retryCallbacksRef: { current: new Map([['a', callback]]) }, t: (key: string) => key };
+            transferQueue, retryCallbacksRef: { current: new Map([['a', callback]]) }, notify: { error: vi.fn() }, t: (key: string) => key };
         const retry = new Function(...Object.keys(context), `${code};return retry;`)(...Object.values(context));
         const waiting = retry('a');
         if (unlocked) noteUnlock();
         context.syncRunnerPendingRef.current = null;
         endRun();
         await waiting;
+        expect(context.notify.error.mock.calls).toEqual(unlocked ? [['toast.remoteTargetChanged']] : []);
         // Left as it was: still failed, with its own message, for a new Retry.
         expect(transferQueue.retryItem.mock.calls.length + transferQueue.retryAllFailed.mock.calls.length).toBe(unlocked ? 0 : 1);
         if (mode === 'all') expect(callback).toHaveBeenCalledTimes(unlocked ? 0 : 1);

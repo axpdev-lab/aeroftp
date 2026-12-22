@@ -2,7 +2,7 @@
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
 import { transformWithOxc } from 'vite';
-import { unlockCount } from './unlockCount';
+import { noteUnlock, unlockCount } from './unlockCount';
 import { describe, expect, it, vi } from 'vitest';
 import { isDeletionCancelled } from './localTrash';
 import { splitForFileBatch } from './fileBatchRouting';
@@ -1273,6 +1273,23 @@ describe('the editor\'s save of a remote file', () => {
         expect(saves(f)).toEqual([['save_remote_file', { path: `${REMOTE}/a.txt`, content: 'new', expectedGeneration: 7, expectedGuiTarget: 9 }]]);
     });
 
+    // Bam on #1774: a Save clicked before a lock, still reading its target.
+    it.each(['provider_connection_generation', 'provider_gui_target_epoch'])('does not save after an unlock during %s, and says why once', async waiting => {
+        const f = fixture();
+        const answer = f.invoke.getMockImplementation()!;
+        let unlocked = false;
+        f.invoke.mockImplementation(async (command: string, args?: Record<string, any>) => {
+            if (command === waiting && !unlocked) { unlocked = true; noteUnlock(); }
+            return answer(command, args);
+        });
+        await expect(f.saveDevToolsFile('new', opened(f))).rejects.toBeInstanceOf(QueuedTargetChangedError);
+        expect(saves(f)).toEqual([]);
+        expect(f.notify.error.mock.calls).toEqual([['toast.saveFailed', 'toast.remoteTargetChanged']]);
+        // A Save clicked after the unlock is written.
+        await f.saveDevToolsFile('new', opened(f));
+        expect(saves(f)).toHaveLength(1);
+    });
+
     it('rejects a save the backend refused or failed, saying why once', async () => {
         const changed = fixture({ fail: (command) => (command === 'save_remote_file' ? 'CONNECTION_CHANGED: the server changed while the file was open; nothing was done' : undefined) });
         await expect(changed.saveDevToolsFile('new', opened(changed))).rejects.toBeInstanceOf(QueuedTargetChangedError);
@@ -1491,7 +1508,7 @@ describe('a delete that asks for a commit message', () => {
         const dialog: { onCommit?: (message: string) => void } = {};
         const notify = { success: vi.fn(), error: vi.fn() };
         const context: Record<string, unknown> = {
-            remoteActionGuard, invoke, notify, t: (key: string) => key,
+            unlockCount, remoteActionGuard, invoke, notify, t: (key: string) => key,
             liveConnectionParams: { protocol: 'github' },
             gitHubRepoInfo: { branch: 'main', writeModeKind: 'direct', workingBranch: null },
             setGitHubCommitDialog: (value: { onCommit: (message: string) => void } | null) => { if (value) dialog.onCommit = value.onCommit; },

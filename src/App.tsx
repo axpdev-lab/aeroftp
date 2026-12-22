@@ -12428,10 +12428,14 @@ const App: React.FC = () => {
   // checkOverwrite and resetOverwriteSettings provided by useOverwriteCheck hook
 
   const captureGuiTarget = async (check: () => void): Promise<number> => {
+    // An unlock while the read waits renews the target it answers, which the
+    // gesture that asked for it, made before the lock, must not write to.
+    const unlocks = unlockCount();
     check();
     const epoch = await invoke<number>('provider_gui_target_epoch');
     if (!Number.isSafeInteger(epoch) || epoch < 0) throw new Error('CONNECTION_CHANGED: invalid remote target');
     check();
+    if (unlockCount() !== unlocks) throw new QueuedTargetChangedError(t('toast.remoteTargetChanged'));
     return epoch;
   };
 
@@ -13362,9 +13366,9 @@ const App: React.FC = () => {
     // tab, the content went to the file at the same path there.
     // A refused or failed save rejects, so the editor keeps the buffer
     // marked modified: it was not saved.
-    const refuse = (): never => {
-      notify.error(t('toast.saveFailed'), t('toast.saveOnAnotherServer'));
-      throw new QueuedTargetChangedError(t('toast.saveOnAnotherServer'));
+    const refuse = (why = t('toast.saveOnAnotherServer')): never => {
+      notify.error(t('toast.saveFailed'), why);
+      throw new QueuedTargetChangedError(why);
     };
     if (file.isRemote && (!file.target || editorTargetProblem(file.target))) refuse();
     const logId = humanLog.logStart('UPLOAD', { filename: file.name, size: formatBytes(content.length) });
@@ -13375,8 +13379,11 @@ const App: React.FC = () => {
         // that comes first gets the save refused, never written to the target
         // now in the slot. Read at save time, not at open, so a reconnect to
         // the same server in between does not refuse the save.
+        const unlocks = unlockCount();
         const expectedGeneration = await invoke<number>('provider_connection_generation');
         const expectedGuiTarget = await captureGuiTarget(() => {
+          // Saved before a lock: the content stays in the editor for a new Save.
+          if (unlockCount() !== unlocks) refuse(t('toast.remoteTargetChanged'));
           if (!file.target || editorTargetProblem(file.target)) refuse();
         });
         try {
@@ -13659,12 +13666,19 @@ const App: React.FC = () => {
   const resumeRestoredTransfers = async (ids: string[]) => {
     if (ids.length === 0) return;
     const groups = groupIdsByProfileId(ids, journalDescriptorsRef.current);
+    // An unlock ends what was clicked before the lock: the rows stay restored,
+    // for a new Resume, and one message says so.
+    const clicked = unlockCount();
+    let ended = false;
 
     for (const group of groups) {
+      if (unlockCount() !== clicked) {
+        ended = true;
+        break;
+      }
       const { profileId, ids: groupIds } = group;
-      // An unlock ends what was clicked before the lock: the rows stay
-      // restored, for a new Resume. The answer to the dialog is a new click.
-      let unlocks = unlockCount();
+      // The answer to the dialog below is a new click, for its group only.
+      let unlocks = clicked;
 
       if (!profileId) {
         // Ad-hoc / quick-connect journal entries: only resume if already live.
@@ -13709,7 +13723,10 @@ const App: React.FC = () => {
           if (!entry) return;
           const requireOverlay = await restoredTransferRequiresOverlay(profile, entry.remote_path, cryptScope, placeRemote);
           if (!await waitForLiveProfile(profileId, requireOverlay)) return;
-          if (unlockCount() !== unlocks) return;
+          if (unlockCount() !== unlocks) {
+            ended = true;
+            return;
+          }
           transferQueue.clearRestoredFlags([id]);
           logResume(1, profile.name);
           fireRetryCallbacks([id], profileId, requireOverlay);
@@ -13746,6 +13763,7 @@ const App: React.FC = () => {
       if (!ok || !isLiveOnProfile(profileId)) continue;
       await resumeOwnedEntries();
     }
+    if (ended) notify.error(t('transfer.restoredQueueTitle'), t('toast.remoteTargetChanged'));
   };
 
   // Two-level cancel: Stop (finish current file) → Force Stop (interrupt immediately)
@@ -13908,7 +13926,11 @@ const App: React.FC = () => {
     const stops = stopCountRef.current;
     const unlocks = unlockCount();
     while (syncRunnerPendingRef.current || syncCancelPendingRef.current) await (syncRunnerPendingRef.current ?? syncCancelPendingRef.current);
-    if (stopCountRef.current !== stops || unlockCount() !== unlocks) return;
+    if (stopCountRef.current !== stops) return;
+    if (unlockCount() !== unlocks) {
+      notify.error(t('toast.remoteTargetChanged'));
+      return;
+    }
     const failedIds = transferQueue.retryAllFailed();
     // A Stop during these retries ends them. The flag of a batch stopped
     // before stays set, and would end them before the first.
@@ -21693,7 +21715,11 @@ const App: React.FC = () => {
             const stops = stopCountRef.current;
             const unlocks = unlockCount();
             while (syncRunnerPendingRef.current || syncCancelPendingRef.current) await (syncRunnerPendingRef.current ?? syncCancelPendingRef.current);
-            if (stopCountRef.current !== stops || unlockCount() !== unlocks) return;
+            if (stopCountRef.current !== stops) return;
+            if (unlockCount() !== unlocks) {
+              notify.error(t('toast.remoteTargetChanged'));
+              return;
+            }
             const item = transferQueue.getItemNow(id);
             if (!item || (item.status !== 'error' && !(item.restored && item.status === 'pending'))) return;
             // TQ-7c: restored items go through smart resume (auto-connect).

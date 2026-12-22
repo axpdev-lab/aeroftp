@@ -5,7 +5,7 @@
 import { act, createElement } from 'react';
 import { noteUnlock, unlockCount } from './unlockCount';
 import { createRoot } from 'react-dom/client';
-import { afterEach, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { transformWithOxc } from 'vite';
 import app from '../App.tsx?raw';
 import { isLoginRelativeScope, profileOverlayScope, restoredTransferCryptScope, restoredTransferRequiresOverlay } from './cryptScope';
@@ -98,7 +98,7 @@ it('refuses pending resumes when the owning app unmounts', async () => {
 });
 
 it('keeps restored flags and callbacks untouched when the connect did not establish ownership', async () => {
-    const source = block('      const ok = await connectSavedProfileForResume(profile, false);', '\n    }\n  };\n\n  // Two-level cancel');
+    const source = block('      const ok = await connectSavedProfileForResume(profile, false);', '\n    }\n    if (ended) notify.error(');
     const code = (await transformWithOxc(`for (const profileId of ['profile-B']) { ${source} }`, 'resume-dispatch.ts')).code;
     const clearRestoredFlags = vi.fn();
     const fireRetryCallbacks = vi.fn();
@@ -195,7 +195,7 @@ it('resumes plaintext siblings immediately while encrypted entries wait for thei
     const encrypted = new Promise<boolean>(resolve => { unlock = resolve; });
     const fireRetryCallbacks = vi.fn();
     const clearRestoredFlags = vi.fn();
-    const ctx = { unlockCount, unlocks: unlockCount(), groupIds: ['crypt', 'plain'], profileId: 'A', profile: { name: 'A', username: 'u', aeroCryptOverlay: { enabled: true, remoteScope: '/vault' } },
+    const ctx = { unlockCount, unlocks: unlockCount(), ended: false, groupIds: ['crypt', 'plain'], profileId: 'A', profile: { name: 'A', username: 'u', aeroCryptOverlay: { enabled: true, remoteScope: '/vault' } },
         journalDescriptorsRef: { current: new Map([['crypt', { remote_path: '/vault/opaque' }], ['plain', { remote_path: '/public/f.txt' }]]) },
         restoredTransferCryptScope, restoredTransferRequiresOverlay, placeRemote: async (path: string) => path, restoredTransferLoginFolder: async () => null, waitForLiveProfile: (_id: string, crypt: boolean) => crypt ? encrypted : Promise.resolve(true),
         transferQueue: { clearRestoredFlags }, logResume: vi.fn(), fireRetryCallbacks };
@@ -216,13 +216,54 @@ it('leaves a restored row for a new Resume when the app was unlocked while it wa
     const code = (await transformWithOxc(block('      const resumeOwnedEntries =', '      if (isLiveOnProfile(profileId))'), 'resume-unlock.ts')).code;
     const transferQueue = { clearRestoredFlags: vi.fn() };
     const fireRetryCallbacks = vi.fn();
-    const ctx = { unlockCount, unlocks: unlockCount(), groupIds: ['plain'], profileId: 'A', profile: { name: 'A', username: 'u' },
+    const ctx = { unlockCount, unlocks: unlockCount(), ended: false, groupIds: ['plain'], profileId: 'A', profile: { name: 'A', username: 'u' },
         journalDescriptorsRef: { current: new Map([['plain', { remote_path: '/public/f.txt' }]]) },
         restoredTransferCryptScope, restoredTransferRequiresOverlay, placeRemote: async (path: string) => path, restoredTransferLoginFolder: async () => null,
         waitForLiveProfile: async () => { noteUnlock(); return true; }, transferQueue, logResume: vi.fn(), fireRetryCallbacks };
     await new Function(...Object.keys(ctx), `${code}; return resumeOwnedEntries;`)(...Object.values(ctx))();
     expect(fireRetryCallbacks).not.toHaveBeenCalled();
     expect(transferQueue.clearRestoredFlags).not.toHaveBeenCalled();
+});
+
+// Bam on #1774: a Resume covers several servers, and the count was taken anew
+// for each, so a group reached after the unlock started without a new click.
+describe('a Resume of several servers', () => {
+    const resumeAll = async (order: (string | null)[], answer: 'cancel' | 'connect', unlock: boolean) => {
+        const source = block('  const resumeRestoredTransfers =', '  // Two-level cancel:');
+        const code = (await transformWithOxc(source, 'resume-all.ts')).code;
+        const live = new Set(['A']);
+        const fired: string[] = [];
+        const ctx = { unlockCount, groupIdsByProfileId: () => order.map(id => ({ profileId: id, ids: [`row-${id}`] })),
+            journalDescriptorsRef: { current: new Map(order.map(id => [`row-${id}`, { remote_path: '/f' }])) }, isConnected: true,
+            loadSavedServerProfiles: async () => [{ id: 'A', name: 'A' }, { id: 'B', name: 'B' }], isLiveOnProfile: (id: string) => live.has(id),
+            restoredTransferLoginFolder: async () => null, restoredTransferCryptScope: async () => null, restoredTransferRequiresOverlay: async () => false,
+            placeRemote: async (path: string) => path, waitForLiveProfile: async () => true,
+            connectSavedProfileForResume: async (profile: { id: string }) => { live.clear(); live.add(profile.id); return true; },
+            setConfirmDialog: (dialog: { onConfirm: () => void; onCancel: () => void } | null) => {
+                if (!dialog) return;
+                // The app is locked and unlocked while the dialog is open.
+                if (unlock) noteUnlock();
+                if (answer === 'connect') dialog.onConfirm(); else dialog.onCancel();
+            },
+            transferQueue: { clearRestoredFlags: vi.fn() }, logResume: vi.fn(), fireRetryCallbacks: (ids: string[]) => { fired.push(...ids); },
+            notify: { error: vi.fn() }, t: (key: string) => key };
+        await new Function(...Object.keys(ctx), `${code}; return resumeRestoredTransfers;`)(...Object.values(ctx))(order.map(id => `row-${id}`));
+        return { fired, errors: ctx.notify.error.mock.calls };
+    };
+    const said = [['transfer.restoredQueueTitle', 'toast.remoteTargetChanged']];
+
+    it('starts no group left when the first dialog was cancelled after an unlock', async () => {
+        expect(await resumeAll(['B', 'A'], 'cancel', true)).toEqual({ fired: [], errors: said });
+        expect(await resumeAll(['B', null], 'cancel', true)).toEqual({ fired: [], errors: said });
+    });
+    it('goes on to the next group when nothing was unlocked', async () => {
+        expect(await resumeAll(['B', 'A'], 'cancel', false)).toEqual({ fired: ['row-A'], errors: [] });
+        expect(await resumeAll(['B', null], 'cancel', false)).toEqual({ fired: ['row-null'], errors: [] });
+    });
+    it('takes the answer to the dialog as a click for its own group only', async () => {
+        expect(await resumeAll(['B', null], 'connect', true)).toEqual({ fired: ['row-B'], errors: said });
+        expect(await resumeAll(['B', null], 'connect', false)).toEqual({ fired: ['row-B', 'row-null'], errors: [] });
+    });
 });
 
 it.each(['before', 'after'] as const)('does not send a restored entry clicked before an unlock that came %s it was handed over', async when => {
@@ -324,7 +365,7 @@ it('resumes a plaintext entry beside an island under the login folder without wa
         `${helper}; return restoredTransferLoginFolder;`)(invoke, isLoginRelativeScope, profileOverlayScope);
     const fireRetryCallbacks = vi.fn();
     const waitForLiveProfile = vi.fn(async (_id: string, crypt: boolean) => !crypt);
-    const ctx = { unlockCount, unlocks: unlockCount(), groupIds: ['crypt', 'plain'], profileId: 'S',
+    const ctx = { unlockCount, unlocks: unlockCount(), ended: false, groupIds: ['crypt', 'plain'], profileId: 'S',
         profile: { name: 'S', username: 'u', protocol: 'sftp', initialPath: 'docs', aeroCryptOverlay: { enabled: true, remoteScope: '' } },
         journalDescriptorsRef: { current: new Map([['crypt', { remote_path: '/home/u/docs/opaque' }], ['plain', { remote_path: '/home/u/public/f.txt' }]]) },
         restoredTransferCryptScope, restoredTransferRequiresOverlay, placeRemote: async (path: string) => path, restoredTransferLoginFolder, waitForLiveProfile,
@@ -374,7 +415,7 @@ it('resumes restored entries into the folder in either spelling behind the overl
     const code = (await transformWithOxc(block('      const resumeOwnedEntries =', '      if (isLiveOnProfile(profileId))'), 'resume-spelling.ts')).code;
     const fireRetryCallbacks = vi.fn();
     const waitForLiveProfile = vi.fn(async () => true);
-    const ctx = { unlockCount, unlocks: unlockCount(), groupIds: ['short', 'full', 'plain'], profileId: 'M', profile: murena,
+    const ctx = { unlockCount, unlocks: unlockCount(), ended: false, groupIds: ['short', 'full', 'plain'], profileId: 'M', profile: murena,
         journalDescriptorsRef: { current: new Map([['short', { remote_path: '/Vault/a.bin' }], ['full', { remote_path: `${davRoot}/Vault/b.bin` }], ['plain', { remote_path: `${davRoot}/Public/c.txt` }]]) },
         restoredTransferCryptScope, restoredTransferRequiresOverlay, placeRemote: davPlace, restoredTransferLoginFolder: async () => null, waitForLiveProfile,
         transferQueue: { clearRestoredFlags: vi.fn() }, logResume: vi.fn(), fireRetryCallbacks };
