@@ -90,6 +90,28 @@ fn is_yandex_upload_retryable_status(status: reqwest::StatusCode) -> bool {
     status.is_server_error() || code == 408 || code == 425 || code == 429
 }
 
+/// Whether Yandex turned the upload away before storing it. After a server
+/// error the file may already be there.
+fn yandex_upload_refused(status: reqwest::StatusCode) -> bool {
+    matches!(status.as_u16(), 408 | 425 | 429)
+}
+
+/// Wait before a failed upload is sent again, and hand `error` back. A Stop
+/// during the wait ends the upload: as `Cancelled` when the request was
+/// refused or never left, else with `error`, as the file may have arrived.
+async fn wait_to_repeat_upload(
+    backoff_ms: u64,
+    refused: bool,
+    error: ProviderError,
+) -> Result<ProviderError, ProviderError> {
+    let delay = std::time::Duration::from_millis(backoff_ms);
+    match super::copy_stop::stopped_during(delay).await {
+        true if refused => Err(ProviderError::Cancelled),
+        true => Err(error),
+        false => Ok(error),
+    }
+}
+
 /// ProviderError variants raised during the GET upload-target step that
 /// indicate a transient failure worth retrying with backoff. A request the
 /// server never answered is `Timeout` (it was a `NetworkError` before timeouts
@@ -1070,13 +1092,12 @@ impl YandexDiskProvider {
                                     YANDEX_UPLOAD_CHUNK_MAX_RETRIES,
                                     backoff_ms
                                 ));
-                                if super::copy_stop::stopped_during(
-                                    std::time::Duration::from_millis(backoff_ms),
-                                )
-                                .await
-                                {
-                                    return Err(ProviderError::Cancelled);
-                                }
+                                let error = ProviderError::TransferFailed(format!(
+                                    "Upload failed at byte {}: HTTP {}",
+                                    uploaded, status
+                                ));
+                                let refused = yandex_upload_refused(status);
+                                wait_to_repeat_upload(backoff_ms, refused, error).await?;
                                 continue;
                             } else {
                                 return Err(ProviderError::TransferFailed(format!(
@@ -1098,13 +1119,11 @@ impl YandexDiskProvider {
                                     e,
                                     backoff_ms
                                 ));
-                                if super::copy_stop::stopped_during(
-                                    std::time::Duration::from_millis(backoff_ms),
-                                )
-                                .await
-                                {
-                                    return Err(ProviderError::Cancelled);
-                                }
+                                let refused = e.is_connect();
+                                let error = crate::providers::http_send_error(e, |e| {
+                                    ProviderError::TransferFailed(e.to_string())
+                                });
+                                wait_to_repeat_upload(backoff_ms, refused, error).await?;
                                 continue;
                             }
                             return Err(crate::providers::http_send_error(e, |e| {
@@ -1653,20 +1672,17 @@ impl StorageProvider for YandexDiskProvider {
                             "upload HTTP {} on attempt {}/{}, retry in {} ms with fresh upload-target",
                             status, attempt, YANDEX_UPLOAD_MAX_ATTEMPTS, backoff_ms,
                         ));
-                        last_error = Some(err);
-                        if super::copy_stop::stopped_during(std::time::Duration::from_millis(
-                            backoff_ms,
-                        ))
-                        .await
-                        {
-                            return Err(ProviderError::Cancelled);
-                        }
+                        last_error = Some(
+                            wait_to_repeat_upload(backoff_ms, yandex_upload_refused(status), err)
+                                .await?,
+                        );
                         continue;
                     }
                     return Err(err);
                 }
                 Err(e) => {
                     let detail = e.to_string();
+                    let refused = e.is_connect();
                     let err = crate::providers::http_send_error(e, |e| {
                         ProviderError::TransferFailed(e.to_string())
                     });
@@ -1676,14 +1692,7 @@ impl StorageProvider for YandexDiskProvider {
                             "upload network error on attempt {}/{}: {}. Retry in {} ms with fresh upload-target",
                             attempt, YANDEX_UPLOAD_MAX_ATTEMPTS, detail, backoff_ms,
                         ));
-                        last_error = Some(err);
-                        if super::copy_stop::stopped_during(std::time::Duration::from_millis(
-                            backoff_ms,
-                        ))
-                        .await
-                        {
-                            return Err(ProviderError::Cancelled);
-                        }
+                        last_error = Some(wait_to_repeat_upload(backoff_ms, refused, err).await?);
                         continue;
                     }
                     return Err(err);
@@ -2813,6 +2822,43 @@ mod tests {
         assert_eq!(hints.multipart_max_parallel, 1);
         assert!(hints.supports_resume_download);
         assert!(hints.supports_resume_upload);
+    }
+
+    /// A Stop before a failed upload is repeated says "stopped" only when the
+    /// file cannot have arrived: after a server error or a lost answer the
+    /// error stays. Without a Stop the wait hands the error back.
+    #[tokio::test]
+    async fn a_stop_before_a_repeated_upload_keeps_an_error_that_may_hide_a_file() {
+        use crate::providers::copy_stop::{fixture, stoppable};
+        let (_, seen) = fixture::serve(|_, _| fixture::reply(200, "")).await;
+        let failed = || ProviderError::TransferFailed("HTTP".into());
+        for (status, refused) in [
+            (408, true),
+            (425, true),
+            (429, true),
+            (500, false),
+            (502, false),
+            (503, false),
+            (504, false),
+        ] {
+            let status = reqwest::StatusCode::from_u16(status).unwrap();
+            assert!(is_yandex_upload_retryable_status(status));
+            assert_eq!(yandex_upload_refused(status), refused, "{status}");
+            seen.press_stop();
+            let wait = wait_to_repeat_upload(60_000, yandex_upload_refused(status), failed());
+            let outcome = stoppable(seen.as_ref(), wait).await;
+            match outcome {
+                Err(ProviderError::Cancelled) => assert!(refused, "{status}"),
+                Err(ProviderError::TransferFailed(_)) => assert!(!refused, "{status}"),
+                other => panic!("{status}: {other:?}"),
+            }
+        }
+        seen.stop_on(None);
+        let wait = wait_to_repeat_upload(1, true, failed());
+        assert!(matches!(
+            stoppable(seen.as_ref(), wait).await,
+            Ok(ProviderError::TransferFailed(_))
+        ));
     }
 
     /// A Stop pressed while Yandex refuses the token does not send the copy
