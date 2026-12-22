@@ -1554,9 +1554,9 @@ describe('a Stop during a paste ends the paste, not only the command in flight',
         const copies = sent(f, 'provider_server_copy');
         expect(copies).toHaveLength(1);
         expect(copies[0][1]!.transferId).toMatch(/^server-copy-[0-9a-f-]{36}$/);
-        expect(f.notify.warning).toHaveBeenCalledWith('toast.copyStopped', expect.stringContaining('stopped after 2 of 5 objects'));
-        expect(f.notify.error).not.toHaveBeenCalledWith('toast.copyFailed', expect.anything());
-        expect(f.notify.info).not.toHaveBeenCalledWith('toast.copyCompleted', expect.anything());
+        expect(f.notify.warningToastOnly).toHaveBeenCalledWith('toast.copyStopped', expect.stringContaining('stopped after 2 of 5 objects'));
+        expect(f.notify.errorToastOnly).not.toHaveBeenCalledWith('toast.copyFailed', expect.anything());
+        expect(f.notify.infoToastOnly).not.toHaveBeenCalledWith('toast.copyCompleted', expect.anything());
     });
 
     // Quick F7: a Stop pressed while a copy fails for its own reason leaves
@@ -1566,8 +1566,8 @@ describe('a Stop during a paste ends the paste, not only the command in flight',
         stopOnFirst(f, 'provider_server_copy', () => { throw new Error('Failed to copy: permission denied'); });
         f.clipboardCopy(names.map(n => ({ name: n, path: `${REMOTE}/${n}`, is_dir: false })), true, REMOTE);
         await f.clipboardPaste(true, INBOX);
-        expect(f.notify.error).toHaveBeenCalledWith('toast.copyFailed', expect.stringContaining('permission denied'));
-        expect(f.notify.warning).not.toHaveBeenCalledWith('toast.copyStopped', expect.anything());
+        expect(f.notify.errorToastOnly).toHaveBeenCalledWith('toast.copyFailed', expect.stringContaining('permission denied'));
+        expect(f.notify.warningToastOnly).not.toHaveBeenCalledWith('toast.copyStopped', expect.anything());
     });
 
     // Review of #1752: a provider's error can carry its signed URL.
@@ -1579,8 +1579,11 @@ describe('a Stop during a paste ends the paste, not only the command in flight',
         stopOnFirst(f, 'provider_server_copy', () => { throw new Error(`${text} (https://a.blob.test/c/b.txt?sv=1&sig=c2VjcmV0U2ln)`); });
         f.clipboardCopy(names.map(n => ({ name: n, path: `${REMOTE}/${n}`, is_dir: false })), true, REMOTE);
         await f.clipboardPaste(true, INBOX);
-        expect(f.notify[level]).toHaveBeenCalledWith(`toast.${title}`, expect.stringContaining(text));
-        expect(f.notify[level]).not.toHaveBeenCalledWith(`toast.${title}`, expect.stringContaining('c2VjcmV0U2ln'));
+        expect(f.notify[`${level}ToastOnly` as const]).toHaveBeenCalledWith(`toast.${title}`, expect.stringContaining(text));
+        expect(f.notify[`${level}ToastOnly` as const]).not.toHaveBeenCalledWith(`toast.${title}`, expect.stringContaining('c2VjcmV0U2ln'));
+        const logged = f.activityLogEntries.map(entry => entry.message).join('\n');
+        expect(logged).toContain(`toast.${title}`);
+        expect(logged).not.toContain('c2VjcmV0U2ln');
     });
 
     it('gives every server copy of a paste a distinct id', async () => {

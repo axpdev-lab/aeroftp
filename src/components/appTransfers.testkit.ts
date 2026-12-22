@@ -11,7 +11,7 @@ import { FolderTransferFailedError, fileBatchCommand, folderTransferFailure, fol
 import type { FolderTransferOutcome } from '../utils/fileBatchRouting';
 import { asLocalFileEntry, localRowNameClashes, selectedLocalTrees } from '../utils/localSelection';
 import { isWindowsLocalPath, isSafeRemoteDownloadName, remoteDownloadTarget } from '../utils/localPath';
-import { RECONNECT_ERROR_KINDS, formatTransferErrorReason, getErrorKindI18nKey, redactCredentialParams } from '../utils/transferErrorClassifier';
+import { RECONNECT_ERROR_KINDS, formatTransferErrorReason, getErrorKindI18nKey, redactCredentialParams, sanitizeTransferErrorText } from '../utils/transferErrorClassifier';
 import { pushPendingFileEntry, removePendingFileEntry } from '../hooks/useTransferEvents';
 import { isCancelledTransferError } from '../utils/transferQueueJournal';
 import { isDeletionCancelled } from '../utils/localTrash';
@@ -338,7 +338,7 @@ export function fixture(options: Options = {}) {
     getActiveLocalState: (id: 'local' | 'local2' = 'local') => panels[id],
     focusedLocalPanelId: 'local',
     sessions: [{ id: 'A', connectionParams: liveConnectionParams }], activeSessionId: 'A', connectionParams: { protocol },
-    liveConnectionParams, aeroVaultOverlaySession: vaultSession, aeroVaultSessionRef: { current: vaultSession }, withOverlayBusyLock: async <T,>(sessionId: string, run: () => Promise<T>) => { await invoke('aerovault_overlay_busy_acquire', { sessionId }); try { return await run(); } finally { await invoke('aerovault_overlay_busy_release', { sessionId }); } }, isConnected: true, isSameConnection, isTargetChangedRefusal, serverCopySource, isServerCopyStoppedError, takeServerCopyLogOwner, isCryptOverlayActive: () => false, savedProfileIdOf, isOAuthProvider, isFourSharedProvider, connectionNumberOf, ACCOUNT_KEY_OPTIONS, oauthLoginCount, oauthLoginKey, savedAccountStamp,
+    liveConnectionParams, aeroVaultOverlaySession: vaultSession, aeroVaultSessionRef: { current: vaultSession }, withOverlayBusyLock: async <T,>(sessionId: string, run: () => Promise<T>) => { await invoke('aerovault_overlay_busy_acquire', { sessionId }); try { return await run(); } finally { await invoke('aerovault_overlay_busy_release', { sessionId }); } }, isConnected: true, isSameConnection, isTargetChangedRefusal, serverCopySource, isServerCopyStoppedError, takeServerCopyLogOwner, sanitizeTransferErrorText, isCryptOverlayActive: () => false, savedProfileIdOf, isOAuthProvider, isFourSharedProvider, connectionNumberOf, ACCOUNT_KEY_OPTIONS, oauthLoginCount, oauthLoginKey, savedAccountStamp,
     currentRemotePath: REMOTE, currentLocalPath: LOCAL, localFiles, localFiles2, sortedLocalFiles: localFiles, sortedLocalFiles2: localFiles2, remoteFiles,
     selectedRemoteFiles: new Set<string>(), setSelectedRemoteFiles: vi.fn(),
     humanLog, pendingFileLogIds: { current: new Map() }, pendingFileTargetPaths: { current: new Map() }, batchCancelledRef, stopCountRef, deleteGesturesRef, isDeletionCancelled, cancelLevelRef,

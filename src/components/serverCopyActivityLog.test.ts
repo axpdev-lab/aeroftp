@@ -116,10 +116,10 @@ describe('one Activity Log entry for each server copy', () => {
     // CodeRabbit on #1752: nothing orders the command's answer after its
     // events, so a start can arrive once the paste has reported the end.
     it.each([
-        ['stopped', 'cancelled', 'Copy of /remote/a.txt stopped after 2 of 5 objects'],
-        ['failed', 'error', 'Failed to copy: permission denied'],
-        ['completed', 'complete', 'Copied server-side'],
-    ])('writes one entry for a %s copy whose events arrive after its answer', async (_, terminal, message) => {
+        ['stopped', 'cancelled', 'Copy of /remote/a.txt stopped after 2 of 5 objects', 'cancelled'],
+        ['failed', 'error', 'Failed to copy: permission denied', 'error'],
+        ['completed', 'complete', 'Copied server-side', 'success'],
+    ])('writes one entry for a %s copy whose events arrive after its answer', async (_, terminal, message, status) => {
         const f = fixture({ folders: { [REMOTE]: [remote('a.txt')] } });
         await mountEvents(f);
         let late: Record<string, unknown>[] = [];
@@ -128,11 +128,35 @@ describe('one Activity Log entry for each server copy', () => {
             if (terminal !== 'complete') throw new Error(message);
         });
         const entries = await paste(f);
-        expect(entries).toHaveLength(1);
+        expect(entries).toEqual([expect.objectContaining({ status, message: expect.stringContaining('a.txt') })]);
         const before = structuredClone(f.activityLogEntries);
         await act(async () => { for (const payload of late) listeners.get('transfer_event')!({ payload }); });
         expect(late).toHaveLength(2);
         expect(f.activityLogEntries).toEqual(before);
+    });
+
+    // The summary of the paste is skipped when any file fails, so it cannot be
+    // the only record of a copy that completed before the failure.
+    it('keeps the entry of a completed copy when the next file fails', async () => {
+        const f = fixture({ folders: { [REMOTE]: [remote('a.txt'), remote('b.txt')] } });
+        await mountEvents(f);
+        const late: Record<string, unknown>[] = [];
+        let copies = 0;
+        backendCopy(f, (id, from, to) => {
+            copies += 1;
+            const failed = copies === 2;
+            late.push(...lifecycle(failed ? 'error' : 'complete', failed ? 'Failed to copy: denied' : 'Copied server-side')(id, from, to));
+            return [];
+        }, () => { if (copies === 2) throw new Error('Failed to copy: denied'); });
+        f.clipboardCopy(['a.txt', 'b.txt'].map(name => ({ name, path: `${REMOTE}/${name}`, is_dir: false })), true, REMOTE);
+        const before = f.activityLogEntries.length;
+        await f.clipboardPaste(true, INBOX);
+        await act(async () => { for (const payload of late) listeners.get('transfer_event')!({ payload }); });
+        expect(late).toHaveLength(4);
+        expect(f.activityLogEntries.slice(before)).toEqual([
+            expect.objectContaining({ status: 'success', message: expect.stringContaining(`${REMOTE}/a.txt -> `) }),
+            expect.objectContaining({ status: 'error', message: expect.stringContaining('b.txt: ') }),
+        ]);
     });
 
     it('logs a copy refused before its start, which has no entry of its own', async () => {
@@ -140,7 +164,7 @@ describe('one Activity Log entry for each server copy', () => {
         await mountEvents(f);
         backendCopy(f, () => [], () => { throw new Error('Not connected to any provider'); });
         expect(await paste(f)).toEqual([expect.objectContaining({ status: 'error', message: expect.stringContaining('Not connected to any provider') })]);
-        expect(f.notify.error).toHaveBeenCalledWith('toast.copyFailed', expect.stringContaining('Not connected to any provider'));
+        expect(f.notify.errorToastOnly).toHaveBeenCalledWith('toast.copyFailed', expect.stringContaining('Not connected to any provider'));
     });
 
     it('logs a failed copy inside an AeroVault, which sends no copy events', async () => {
@@ -152,6 +176,6 @@ describe('one Activity Log entry for each server copy', () => {
             return original(command, args);
         }) as typeof original);
         expect(await paste(f)).toEqual([expect.objectContaining({ status: 'error', message: expect.stringContaining('Vault entry is locked') })]);
-        expect(f.notify.error).toHaveBeenCalledWith('toast.copyFailed', expect.stringContaining('Vault entry is locked'));
+        expect(f.notify.errorToastOnly).toHaveBeenCalledWith('toast.copyFailed', expect.stringContaining('Vault entry is locked'));
     });
 });

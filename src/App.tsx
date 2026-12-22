@@ -15806,9 +15806,6 @@ const App: React.FC = () => {
           const isAeroVaultOverlay = !!aeroVaultSessionRef.current?.sessionId;
           // Remote copy via server-side copy API
           let anyFailed = false;
-          // Whether every copy's own events wrote its Activity Log entry: then
-          // the paste's summary is a toast only.
-          let everyCopyLogged = true;
           for (const file of files) {
             // This gesture's Stop starts no further server copy (K4 twin).
             if (pasteStopped()) {
@@ -15830,9 +15827,15 @@ const App: React.FC = () => {
               })()
               : destPath;
             // A copy whose start event arrived has its Activity Log entry,
-            // which its terminal event closes: its outcome is a toast only. A
-            // vault copy, or a copy refused before it started, has none.
+            // which its terminal event closes. A vault copy, a copy refused
+            // before it started, or one whose answer came before its start
+            // event has none: the paste writes it here, file by file, so a
+            // later file that fails or a Stop loses no outcome. The toasts
+            // write no entry of their own.
             let copyLogged = false;
+            const logCopy = (title: string, detail: string, status: 'success' | 'error' | 'cancelled') => {
+              if (!copyLogged) humanLog.log('INFO', `${title}: ${detail}`, status);
+            };
             try {
               if (isAeroVaultOverlay) {
                 // Hold the overlay session for the whole call: a file that takes longer
@@ -15868,21 +15871,23 @@ const App: React.FC = () => {
                   copyLogged = takeServerCopyLogOwner(transferId);
                 }
               }
+              logCopy(t('toast.copyCompleted'), `${from} -> ${finalDest}`, 'success');
             } catch (e) {
               // A Stop ends the copy with a message that says how much was
               // copied and that the source is unchanged: not a failure. The
               // error itself says so; a Stop pressed during another failure
               // leaves that failure a failure.
-              if (isServerCopyStoppedError(e)) (copyLogged ? notify.warningToastOnly : notify.warning)(t('toast.copyStopped'), `${file.name}: ${redactCredentialParams(String(e))}`);
-              else (copyLogged ? notify.errorToastOnly : notify.error)(t('toast.copyFailed'), `${file.name}: ${redactCredentialParams(String(e))}`);
+              const stopped = isServerCopyStoppedError(e);
+              const title = t(stopped ? 'toast.copyStopped' : 'toast.copyFailed');
+              const detail = sanitizeTransferErrorText(`${file.name}: ${redactCredentialParams(String(e))}`);
+              logCopy(title, detail, stopped ? 'cancelled' : 'error');
+              (stopped ? notify.warningToastOnly : notify.errorToastOnly)(title, detail);
               anyFailed = true;
               if (isTargetChangedRefusal(e)) { retargetNotified = true; break; }
-            } finally {
-              if (!copyLogged) everyCopyLogged = false;
             }
           }
           if (!anyFailed && files.length > 0) {
-            (everyCopyLogged ? notify.infoToastOnly : notify.info)(t('toast.copyCompleted'), files.length === 1 ? files[0].name : t('browser.fileCount', { count: files.length }));
+            notify.infoToastOnly(t('toast.copyCompleted'), files.length === 1 ? files[0].name : t('browser.fileCount', { count: files.length }));
           }
           if (!retargetNotified && expectedGuiTarget !== undefined) loadRemoteFiles(undefined, true, undefined, { epoch: expectedGuiTarget, check: onPasteTarget });
         }
