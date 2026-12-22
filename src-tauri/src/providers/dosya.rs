@@ -3065,6 +3065,38 @@ impl StorageProvider for DosyaProvider {
         })
     }
 
+    /// One window of a file, for `hashsum`, archive listings and previews:
+    /// the presigned URL takes a `Range`, the API does not serve the bytes.
+    async fn read_range(
+        &mut self,
+        path: &str,
+        offset: u64,
+        len: u64,
+    ) -> Result<Vec<u8>, ProviderError> {
+        if !self.connected {
+            return Err(ProviderError::NotConnected);
+        }
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        let end = offset
+            .checked_add(len - 1)
+            .ok_or_else(|| ProviderError::Other("read_range end overflows u64".to_string()))?;
+        let abs = self.resolve_path(path);
+        let file = self.lookup_file(&abs).await?;
+        let url = self.download_grant(&file.id, None, &abs).await?;
+        let resp = self
+            .fetch_grant(&url, Some(&format!("bytes={offset}-{end}")))
+            .await?;
+        if !resp.status().is_success() {
+            return Err(ProviderError::TransferFailed(format!(
+                "{abs}: Dosya storage answered HTTP {}",
+                resp.status().as_u16()
+            )));
+        }
+        super::ranged_read_window(resp, offset, len, "Dosya range read", &abs).await
+    }
+
     fn supports_checksum(&self) -> bool {
         true
     }
@@ -3997,17 +4029,17 @@ mod tests {
             },
             _ => file.data.clone(),
         };
-        if let Some(start) = range.as_deref().and_then(|r| {
-            r.strip_prefix("bytes=")?
-                .strip_suffix('-')?
-                .parse::<usize>()
-                .ok()
+        if let Some((start, end)) = range.as_deref().and_then(|r| {
+            let (start, end) = r.strip_prefix("bytes=")?.split_once('-')?;
+            let last = data.len().checked_sub(1)?;
+            let end = end.parse::<usize>().map_or(last, |end| end.min(last));
+            Some((start.parse::<usize>().ok()?, end))
         }) {
             let len = data.len();
             return (
                 AxStatus::PARTIAL_CONTENT,
-                [("content-range", format!("bytes {start}-{}/{len}", len - 1))],
-                data[start..].to_vec(),
+                [("content-range", format!("bytes {start}-{end}/{len}"))],
+                data[start..=end].to_vec(),
             )
                 .into_response();
         }
@@ -4949,6 +4981,37 @@ mod tests {
         let bytes = provider.download_to_bytes("/r.bin").await.unwrap();
         assert_eq!(bytes, data);
         assert!(!state.lock().unwrap().storage_saw_auth);
+    }
+
+    /// `hashsum` reads a file in windows and failed on every Dosya file.
+    #[tokio::test]
+    async fn a_window_of_a_file_is_read_from_the_storage_without_the_key() {
+        let (state, mut provider) = connected().await;
+        let data: Vec<u8> = (0..1000u32).map(|i| (i % 251) as u8).collect();
+        add_file(&state, "r.bin", None, &data);
+        assert_eq!(
+            provider.read_range("/r.bin", 10, 20).await.unwrap(),
+            &data[10..30]
+        );
+        assert_eq!(
+            provider.read_range("/r.bin", 990, 10).await.unwrap(),
+            &data[990..]
+        );
+        assert!(provider
+            .read_range("/r.bin", 5, 0)
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(provider.read_range("/none.bin", 0, 5).await.is_err());
+        let fs = state.lock().unwrap();
+        assert_eq!(
+            fs.ranges,
+            vec![
+                Some("bytes=10-29".to_string()),
+                Some("bytes=990-999".to_string())
+            ]
+        );
+        assert!(!fs.storage_saw_auth);
     }
 
     // ─── Delete ───
