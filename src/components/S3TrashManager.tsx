@@ -202,7 +202,7 @@ export function S3TrashManager({ onClose, onRefreshFiles }: S3TrashManagerProps)
       {
         key: 'kind',
         header: t('contextMenu.s3TrashKind') || 'Kind',
-        className: 'w-24',
+        width: 140,
         render: (row: TrashRow) => {
           const item = byRowId.get(row.id);
           if (!item) return null;
@@ -229,7 +229,9 @@ export function S3TrashManager({ onClose, onRefreshFiles }: S3TrashManagerProps)
       {
         key: 'actions',
         header: t('versions.actions') || 'Actions',
-        className: 'w-40 text-right',
+        className: 'text-right',
+        width: 210,
+        pinned: true,
         render: (row: TrashRow) => {
           const item = byRowId.get(row.id);
           if (!item) return null;
@@ -280,7 +282,7 @@ export function S3TrashManager({ onClose, onRefreshFiles }: S3TrashManagerProps)
     <div className="fixed inset-0 z-[9999] flex items-center justify-center bg-black/50" onClick={guarded.onBackdropClick}>
       <div
         {...modalDrag.panelProps}
-        className="bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-lg shadow-2xl w-[760px] max-h-[80vh] flex flex-col animate-scale-in"
+        className="bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-lg shadow-2xl w-[1020px] max-w-[95vw] max-h-[80vh] flex flex-col animate-scale-in"
         onClick={e => e.stopPropagation()}
         role="dialog"
         aria-modal="true"
