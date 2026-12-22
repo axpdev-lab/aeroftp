@@ -89850,8 +89850,8 @@ mod tests {
         for (protocol, provider_id, asks) in [
             ("dosya", None, true),
             ("webdav", Some("dosya-webdav"), true),
-            ("filelu", None, true),
-            ("koofr", None, false),
+            ("filelu", Some("filelu"), true),
+            ("koofr", Some("koofr"), false),
             ("s3", Some("wasabi"), false),
         ] {
             let profile = serde_json::json!({ "protocol": protocol, "providerId": provider_id });
