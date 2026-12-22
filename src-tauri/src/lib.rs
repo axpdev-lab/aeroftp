@@ -3786,6 +3786,24 @@ async fn keep_only_verified_download(
     artifact_path: &Path,
     bundle_path: &Path,
 ) -> Result<UpdateVerificationInfo, String> {
+    keep_only_verified_download_with(outcome, artifact_path, bundle_path, |path| async move {
+        let _ = tokio::fs::remove_file(path).await;
+    })
+    .await
+}
+
+/// [`keep_only_verified_download`] with the unlink step supplied by the
+/// caller, so a test can see the order of the two removals.
+async fn keep_only_verified_download_with<R, RFut>(
+    outcome: Result<UpdateVerificationInfo, String>,
+    artifact_path: &Path,
+    bundle_path: &Path,
+    mut remove: R,
+) -> Result<UpdateVerificationInfo, String>
+where
+    R: FnMut(PathBuf) -> RFut,
+    RFut: std::future::Future<Output = ()>,
+{
     let refusal = match outcome {
         Ok(info) if !matches!(info.mode, VerificationMode::VerificationFailed) => return Ok(info),
         Ok(info) => info.message,
@@ -3796,8 +3814,8 @@ async fn keep_only_verified_download(
     // name from it, so the artifact name must stay taken until the sidecar
     // that belongs to it is gone; otherwise the new attempt could reuse the
     // name and lose its fresh bundle to this cleanup.
-    let _ = tokio::fs::remove_file(bundle_path).await;
-    let _ = tokio::fs::remove_file(artifact_path).await;
+    remove(bundle_path.to_path_buf()).await;
+    remove(artifact_path.to_path_buf()).await;
     Err(refusal)
 }
 
@@ -44914,6 +44932,35 @@ mod update_verification_fails_closed_tests {
             assert_eq!(result.is_ok(), kept, "{name}");
             assert_eq!(artifact.exists(), kept, "{name}");
             assert_eq!(bundle.exists(), kept, "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_download_drops_its_bundle_before_its_artifact() {
+        let dir = tempfile::tempdir().unwrap();
+        let artifact = dir.path().join("AeroFTP_9.9.9_x64_en-US.msi");
+        let bundle = dir.path().join("AeroFTP_9.9.9_x64_en-US.msi.sigstore.json");
+        let refused =
+            verify_sigstore_bundle(&artifact, &dir.path().join("absent.json"), "v9.9.9").unwrap();
+        for (name, outcome) in [
+            ("refused", Ok(refused)),
+            (
+                "trust root not loaded",
+                Err("Could not reach Sigstore".to_string()),
+            ),
+        ] {
+            let removed = std::sync::Mutex::new(Vec::new());
+            let result = keep_only_verified_download_with(outcome, &artifact, &bundle, |path| {
+                removed.lock().unwrap().push(path);
+                async {}
+            })
+            .await;
+            assert!(result.is_err(), "{name}");
+            assert_eq!(
+                *removed.lock().unwrap(),
+                vec![bundle.clone(), artifact.clone()],
+                "{name}: the bundle must be removed before its artifact"
+            );
         }
     }
 
