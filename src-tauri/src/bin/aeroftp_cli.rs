@@ -51195,11 +51195,14 @@ async fn cmd_df(url: &str, scan: bool, full: bool, cli: &Cli, format: OutputForm
             0
         }
         Err(e) => {
-            print_error(
-                format,
-                &format!("df failed: {}", e),
-                provider_error_to_exit_code(&e),
-            );
+            let message = match &e {
+                ProviderError::NotSupported(_) => format!(
+                    "df failed: {}. `df --scan` adds up the files instead",
+                    e.to_string().trim_end_matches('.')
+                ),
+                _ => format!("df failed: {}", e),
+            };
+            print_error(format, &message, provider_error_to_exit_code(&e));
             let _ = provider.disconnect().await;
             provider_error_to_exit_code(&e)
         }
