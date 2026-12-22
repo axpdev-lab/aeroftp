@@ -72,6 +72,10 @@ fn single_etag_quoted(headers: &reqwest::header::HeaderMap) -> Option<String> {
     })
 }
 
+/// The baseline hasher of the PUT attempt that is running, replaced by each
+/// retry.
+type AttemptHasher = Arc<std::sync::Mutex<Option<Arc<std::sync::Mutex<Option<BaselineHasher>>>>>>;
+
 /// The headers of a source object that its copy by download and upload must
 /// carry: CopyObject keeps them (`x-amz-metadata-directive: COPY`), and an
 /// upload would replace them with those of the temporary file. The source is
@@ -3773,9 +3777,7 @@ impl S3Provider {
             .await
             .map(|(store, _hasher)| store);
         let hash_baseline = baseline_store.is_some();
-        let attempt_hasher: Arc<
-            std::sync::Mutex<Option<Arc<std::sync::Mutex<Option<BaselineHasher>>>>>,
-        > = Arc::new(std::sync::Mutex::new(None));
+        let attempt_hasher: AttemptHasher = Arc::new(std::sync::Mutex::new(None));
         let url = self.build_url(key);
         // For streaming, we use UNSIGNED-PAYLOAD since we cannot hash the stream upfront
         let payload_hash = "UNSIGNED-PAYLOAD";
@@ -18119,6 +18121,9 @@ mod tests {
         (provider, bucket, log)
     }
 
+    /// Status, headers and body of an answer of a [`scripted_s3`].
+    type ScriptedAnswer = (u16, Vec<(&'static str, &'static str)>, &'static str);
+
     /// One request a [`scripted_s3`] received.
     #[derive(Debug, Clone)]
     struct ScriptedRequest {
@@ -18130,7 +18135,7 @@ mod tests {
     /// given as `METHOD key?query`, with what `answer` returns: a status,
     /// headers and a body. Returns the provider and the requests.
     async fn scripted_s3(
-        answer: fn(&str) -> (u16, Vec<(&'static str, &'static str)>, &'static str),
+        answer: fn(&str) -> ScriptedAnswer,
     ) -> (S3Provider, Arc<std::sync::Mutex<Vec<ScriptedRequest>>>) {
         let log: Arc<std::sync::Mutex<Vec<ScriptedRequest>>> = Arc::default();
         let seen = Arc::clone(&log);
