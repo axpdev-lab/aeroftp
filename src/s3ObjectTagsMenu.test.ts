@@ -27,7 +27,9 @@ describe('Object Tags in the S3 file menu', () => {
     it('hides the version-based trash view for both Fastly ids', () => {
         expect(s3PresetOffersTrash('fastly')).toBe(false);
         expect(s3PresetOffersTrash('fastly-object-storage')).toBe(false);
-        expect(s3PresetOffersTrash('dosya-s3')).toBe(false);
+        for (const id of ['dosya-s3', 'altare-u3', 'mega-s4', 'filebase']) {
+            expect(s3PresetOffersTrash(id), id).toBe(false);
+        }
         expect(s3PresetOffersTrash('amazon-s3')).toBe(true);
         expect(s3PresetOffersTrash(undefined)).toBe(true);
         expect(appSource).toMatch(/if \(proto === 's3' && !s3PresetOffersTrash\(activeProviderId\)\) \{\s*handler = undefined;/);

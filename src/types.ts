@@ -419,7 +419,7 @@ export const telnyxProfileLabel = async (apiKey: string): Promise<string> => {
  *  view. What Dosya deletes over S3 is in its own trash, which only the native
  *  Dosya profile reads. */
 export const s3PresetOffersTrash = (providerId?: string | null): boolean =>
-  !["fastly", "dosya-s3"].includes(canonicalPresetId(providerId) ?? "");
+  !["fastly", "dosya-s3", "altare-u3", "mega-s4", "filebase"].includes(canonicalPresetId(providerId) ?? "");
 
 // Providers whose Delete moves the item to the provider's trash (the
 // backend's `delete` is a soft delete; purging stays in the trash manager),
