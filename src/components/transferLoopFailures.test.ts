@@ -2,7 +2,7 @@
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
 import { describe, expect, it, vi } from 'vitest';
-import { noteUnlock } from '../utils/unlockCount';
+import { countUnlock, noteUnlock } from '../utils/unlockCount';
 import { parseSync } from 'rolldown/experimental';
 import { transformWithOxc } from 'vite';
 import { splitForFileBatch } from '../utils/fileBatchRouting';
@@ -601,6 +601,25 @@ describe('a failed file is seen by its queue row, the retry and the circuit brea
     await new Promise(resolve => setTimeout(resolve, 0));
     expect(sent()).toBe(before);
     expect(f.row('q0')).toMatchObject({ status: 'error', error: expect.stringContaining('toast.remoteTargetChanged') });
+  });
+
+  // The backend renews the target before the page hears that the unlock
+  // succeeded; a refused password renews nothing, and the Retry goes on.
+  it.each([true, false])('a Retry that reads its target while an unlock is running (succeeds: %s)', async succeeds => {
+    const f = fixture({ folders: { [LOCAL]: [local('up.txt')] }, breaker: breaker(), fail: (_command, call) => (call === 1 ? 'No such file or directory' : undefined) });
+    await f.drop([local('up.txt')], false, REMOTE, 'local');
+    expect(attempts(f, UPLOAD)).toBe(1);
+    let finish!: () => void;
+    const unlock = countUnlock(() => new Promise<void>((resolve, reject) => { finish = () => (succeeds ? resolve() : reject('refused')); })).catch(() => undefined);
+    f.transferQueue.retryItem('q0');
+    const retrying = [...f.retryCallbacksRef.current.values()][0]();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(attempts(f, UPLOAD)).toBe(1);
+    finish();
+    await unlock;
+    await retrying;
+    expect(attempts(f, UPLOAD)).toBe(succeeds ? 1 : 2);
+    expect(f.row('q0')).toMatchObject(succeeds ? { status: 'error', error: expect.stringContaining('toast.remoteTargetChanged') } : { status: 'completed' });
   });
 
   // #1774 CodeRabbit: one click starts these rows one after the other, and the

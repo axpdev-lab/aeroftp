@@ -3,7 +3,7 @@
 // Copyright (c) 2024-2026 axpnet -- AI-assisted (see AI-TRANSPARENCY.md)
 
 import { act, createElement } from 'react';
-import { unlockCount } from './unlockCount';
+import { unlockCount, unlocksSettled } from './unlockCount';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { transformWithOxc } from 'vite';
@@ -223,7 +223,7 @@ async function compileSaveDevToolsFile(deps: {
   const { code } = await transformWithOxc(combined, 'save-devtools-file.ts');
   class QueuedTargetChangedError extends Error {}
   const context = {
-    unlockCount,
+    unlockCount, unlocksSettled,
     useLatestCallback: (fn: unknown) => fn,
     t: (key: string) => key,
     notify: { error: vi.fn(), success: vi.fn() },

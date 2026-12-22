@@ -5,7 +5,7 @@
 // wiring tests that drive them, so each exercises the same App source.
 
 import { transformWithOxc } from 'vite';
-import { unlockCount } from '../unlockCount';
+import { unlockCount, unlocksSettled } from '../unlockCount';
 import { vi } from 'vitest';
 import app from '../../App.tsx?raw';
 import overwriteHook from '../../hooks/useOverwriteCheck.ts?raw';
@@ -103,7 +103,7 @@ export function fixture(options: { hold?: { holdFileCompletions: (ids: readonly 
   const withoutErrorTag = (s: string) => s;
   const resetOverwriteSettings = vi.fn();
   const context = {
-    unlockCount, invoke, checkOverwrite, loadOverwriteDestination: resolveDestination, resetOverwriteSettings,
+    unlockCount, unlocksSettled, invoke, checkOverwrite, loadOverwriteDestination: resolveDestination, resetOverwriteSettings,
     isWindowsLocalPath, isSafeRemoteDownloadName, remoteDownloadTarget,
     isLiveOnProfile: options.ownsProfile ?? (() => true),
     sessions: [{ id: 'A', connectionParams: { protocol } }], activeSessionId: 'A', connectionParams: { protocol },

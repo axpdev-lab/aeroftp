@@ -264,7 +264,7 @@ import { MountManagerDialog } from './components/MountManagerDialog';
 import { SettingsPanel } from './components/SettingsPanel';
 import { StatusBar } from './components/StatusBar';
 import { TransferQueue, useTransferQueue } from './components/TransferQueue';
-import { unlockCount } from './utils/unlockCount';
+import { unlockCount, unlocksSettled } from './utils/unlockCount';
 import { createFileBatchDispatcher, dispatchGuardForGesture, rearmedOnUserAction } from './components/transferQueueActions';
 import { useCircuitBreaker } from './hooks/useCircuitBreaker';
 import { RECONNECT_ERROR_KINDS, formatTransferErrorReason, getErrorKindI18nKey, redactCredentialParams, sanitizeTransferErrorText, withoutErrorTag } from './utils/transferErrorClassifier';
@@ -12434,6 +12434,9 @@ const App: React.FC = () => {
     check();
     const epoch = await invoke<number>('provider_gui_target_epoch');
     if (!Number.isSafeInteger(epoch) || epoch < 0) throw new Error('CONNECTION_CHANGED: invalid remote target');
+    check();
+    // Renewed already, perhaps, by an unlock this page has not heard of yet.
+    await unlocksSettled();
     check();
     if (unlockCount() !== unlocks) throw new QueuedTargetChangedError(t('toast.remoteTargetChanged'));
     return epoch;

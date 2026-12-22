@@ -4,7 +4,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import type { ServerProfile } from '../types';
 import { secureGet, secureDelete } from './secureStorage';
-import { noteUnlock } from './unlockCount';
+import { countUnlock } from './unlockCount';
 
 export interface UserMetadata {
     id: number;
@@ -163,8 +163,7 @@ export const unlockUser = async (
     userId: number,
     passphrase?: string | null,
 ): Promise<UserUnlockStatus> => {
-    noteUnlock();
-    const status = await changingAccount(() => invoke<UserUnlockStatus>('user_partitions_unlock_user', { userId, passphrase }));
+    const status = await changingAccount(() => countUnlock(() => invoke<UserUnlockStatus>('user_partitions_unlock_user', { userId, passphrase })));
     if (status.securityReset?.length) {
         window.dispatchEvent(new CustomEvent(SECURITY_RESET_EVENT, { detail: status.securityReset }));
     }

@@ -2,7 +2,7 @@
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
 import { transformWithOxc } from 'vite';
-import { noteUnlock, unlockCount } from './unlockCount';
+import { noteUnlock, unlockCount, unlocksSettled } from './unlockCount';
 import { describe, expect, it, vi } from 'vitest';
 import { isDeletionCancelled } from './localTrash';
 import { splitForFileBatch } from './fileBatchRouting';
@@ -128,7 +128,7 @@ describe('a queued transfer', () => {
         const session = { id: 'A', connectionParams: { ...queued }, cryptOverlay: vault as Overlay };
         const ctx = {
             useLatestCallback: (fn: unknown) => fn, syncCancelPendingRef: { current: null }, syncRunnerPendingRef: { current: null }, stopCountRef: { current: 0 },
-            unlockCount,
+            unlockCount, unlocksSettled,
             isConnected: true,
             remoteConnectPhaseRef: { current: false }, backendTeardownsRef: { current: 0 }, backendUncertainRef: { current: false }, backendConfirmationsRef: { current: 0 },
             sessions: [session],
@@ -1508,7 +1508,7 @@ describe('a delete that asks for a commit message', () => {
         const dialog: { onCommit?: (message: string) => void } = {};
         const notify = { success: vi.fn(), error: vi.fn() };
         const context: Record<string, unknown> = {
-            unlockCount, remoteActionGuard, invoke, notify, t: (key: string) => key,
+            unlockCount, unlocksSettled, remoteActionGuard, invoke, notify, t: (key: string) => key,
             liveConnectionParams: { protocol: 'github' },
             gitHubRepoInfo: { branch: 'main', writeModeKind: 'direct', workingBranch: null },
             setGitHubCommitDialog: (value: { onCommit: (message: string) => void } | null) => { if (value) dialog.onCommit = value.onCommit; },

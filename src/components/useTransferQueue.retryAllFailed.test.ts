@@ -3,7 +3,7 @@
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
 import { act, createElement, useEffect, useLayoutEffect } from 'react';
-import { noteUnlock, unlockCount } from '../utils/unlockCount';
+import { noteUnlock, unlockCount, unlocksSettled } from '../utils/unlockCount';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { useTransferQueue } from './TransferQueue';
@@ -37,7 +37,7 @@ describe('useTransferQueue retryAllFailed (#139)', () => {
         let id = '';
         await act(async () => { id = queue.addItem('file.txt', '/file.txt', 100, 'upload'); queue.failTransfer(id, 'Timeout'); });
         const beforeRetry = queue;
-        const context = { useLatestCallback: (fn: unknown) => fn, unlockCount, syncCancelPendingRef: { current: null },
+        const context = { useLatestCallback: (fn: unknown) => fn, unlockCount, unlocksSettled, syncCancelPendingRef: { current: null },
             syncRunnerPendingRef: { current: null }, stopCountRef: { current: 0 }, queuedTargetProblem: () => null,
             transferQueue: beforeRetry, t: (key: string) => key };
         const bind = new Function(...Object.keys(context), `${code};return boundToQueuedServer;`)(...Object.values(context));
@@ -67,7 +67,7 @@ describe('useTransferQueue retryAllFailed (#139)', () => {
         let endRun!: () => void;
         const syncRun = new Promise<void>(resolve => { endRun = resolve; });
         const stopCountRef = { current: 0 };
-        const context = { useLatestCallback: (fn: unknown) => fn, unlockCount, syncCancelPendingRef: { current: null },
+        const context = { useLatestCallback: (fn: unknown) => fn, unlockCount, unlocksSettled, syncCancelPendingRef: { current: null },
             syncRunnerPendingRef: { current: syncRun as Promise<void> | null }, stopCountRef, queuedTargetProblem: () => null,
             transferQueue: queue, t: (key: string) => key };
         const bind = new Function(...Object.keys(context), `${code};return boundToQueuedServer;`)(...Object.values(context));
@@ -99,7 +99,7 @@ describe('useTransferQueue retryAllFailed (#139)', () => {
         let id = '';
         await act(async () => { id = queue.addItem('file.txt', '/file.txt', 100, 'upload', { staged: true }); });
         let endRun!: () => void;
-        const context = { useLatestCallback: (fn: unknown) => fn, unlockCount, syncCancelPendingRef: { current: null },
+        const context = { useLatestCallback: (fn: unknown) => fn, unlockCount, unlocksSettled, syncCancelPendingRef: { current: null },
             syncRunnerPendingRef: { current: new Promise<void>(resolve => { endRun = resolve; }) as Promise<void> | null }, stopCountRef: { current: 0 }, queuedTargetProblem: () => null,
             transferQueue: queue, t: (key: string) => key };
         const bind = new Function(...Object.keys(context), `${code};return boundToQueuedServer;`)(...Object.values(context));
@@ -128,7 +128,7 @@ describe('useTransferQueue retryAllFailed (#139)', () => {
         let endRun!: () => void;
         const callback = vi.fn();
         const transferQueue = { getItemNow: () => ({ status: 'error' }), retryItem: vi.fn(), retryAllFailed: vi.fn(() => ['a']) };
-        const context = { unlockCount, syncCancelPendingRef: { current: null }, stopCountRef: { current: 0 }, batchCancelledRef: { current: false },
+        const context = { unlockCount, unlocksSettled, syncCancelPendingRef: { current: null }, stopCountRef: { current: 0 }, batchCancelledRef: { current: false },
             syncRunnerPendingRef: { current: new Promise<void>(resolve => { endRun = resolve; }) as Promise<void> | null },
             transferQueue, retryCallbacksRef: { current: new Map([['a', callback]]) }, notify: { error: vi.fn() }, t: (key: string) => key };
         const retry = new Function(...Object.keys(context), `${code};return retry;`)(...Object.values(context));
@@ -159,7 +159,7 @@ describe('useTransferQueue retryAllFailed (#139)', () => {
         const syncRun = new Promise<void>(resolve => { endRun = resolve; });
         const stopCountRef = { current: 0 };
         const downloadFile = vi.fn();
-        const context = { useLatestCallback: (fn: unknown) => fn, unlockCount, syncCancelPendingRef: { current: null },
+        const context = { useLatestCallback: (fn: unknown) => fn, unlockCount, unlocksSettled, syncCancelPendingRef: { current: null },
             syncRunnerPendingRef: { current: syncRun as Promise<void> | null }, stopCountRef,
             transferQueue: queue, t: (key: string) => key, downloadFile, uploadFile: vi.fn() };
         const retry = new Function(...Object.keys(context), `${code};return retryRestoredEntry;`)(...Object.values(context));
