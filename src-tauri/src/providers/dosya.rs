@@ -1417,8 +1417,8 @@ impl DosyaProvider {
         Ok(out)
     }
 
-    /// Put a trashed item back. A file whose folder is still in the trash is
-    /// refused by the server (409): its folder is restored first.
+    /// Put a trashed item back. The server refuses (409) a file whose folder
+    /// is still in the trash, and one whose name is taken where it was.
     pub async fn restore_from_trash(
         &mut self,
         id: &str,
@@ -1443,10 +1443,15 @@ impl DosyaProvider {
             )
             .await?;
         if resp.status() == StatusCode::CONFLICT && !is_folder {
-            let detail = Self::error_from(resp, id).await;
-            return Err(ProviderError::AlreadyExists(format!(
-                "Restore the folder this file was in first ({detail})"
-            )));
+            // Two reasons share this status: the file's folder is still in the
+            // trash, or its place holds a file of that name. Only Dosya's own
+            // words tell them apart, so they are the message.
+            return Err(
+                match Self::error_from(resp, "Dosya did not restore the file").await {
+                    ProviderError::AlreadyExists(said) => ProviderError::Other(said),
+                    other => other,
+                },
+            );
         }
         Self::expect_ok(resp, id).await?;
         // A restored folder lands at its old place or at the root, renamed on
@@ -4249,6 +4254,17 @@ mod tests {
             {
                 return refused(409, "Restore the folder first");
             }
+            let name = fs.files[i].name.clone();
+            if fs
+                .files
+                .iter()
+                .any(|f| !f.deleted && f.folder == parent && f.name == name)
+            {
+                return refused(
+                    409,
+                    &format!("A file named \"{name}\" already exists in this folder - rename or move it first"),
+                );
+            }
             fs.files[i].deleted = false;
         } else if let Some(f) = fs.folders.iter_mut().find(|f| f.id == id) {
             f.deleted = false;
@@ -5044,6 +5060,30 @@ mod tests {
         assert_eq!(provider.empty_trash().await.unwrap(), 3);
         let fs = state.lock().unwrap();
         assert!(fs.files.is_empty() && fs.folders.is_empty());
+    }
+
+    /// A restore over a taken name says so, and not to restore a folder.
+    #[tokio::test]
+    async fn a_restore_over_a_taken_name_gives_the_reason_dosya_gives() {
+        let (state, mut provider) = connected().await;
+        let old = add_file(&state, "a.txt", None, b"old");
+        provider.delete("/a.txt").await.unwrap();
+        add_file(&state, "a.txt", None, b"new");
+        let refused = provider.restore_from_trash(&old, false).await;
+        assert!(
+            matches!(refused, Err(ProviderError::Other(ref m))
+                if m.contains("already exists in this folder") && !m.contains("Restore the folder")),
+            "{refused:?}"
+        );
+        let docs = add_folder(&state, "docs", None);
+        let inner = add_file(&state, "b.txt", Some(&docs), b"b");
+        provider.delete("/docs/b.txt").await.unwrap();
+        provider.rmdir_recursive("/docs").await.unwrap();
+        let refused = provider.restore_from_trash(&inner, false).await;
+        assert!(
+            matches!(refused, Err(ProviderError::Other(ref m)) if m.contains("Restore the folder first")),
+            "{refused:?}"
+        );
     }
 
     /// Dosya answers 404 for a trashed file and for one that is gone: only a

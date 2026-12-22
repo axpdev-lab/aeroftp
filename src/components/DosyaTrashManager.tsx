@@ -183,7 +183,8 @@ export function DosyaTrashManager({ onClose, onRefreshFiles }: DosyaTrashManager
       name: item.name,
       isDir: item.is_dir,
       size: item.size,
-      deletedAt: item.modified,
+      // The day it was trashed: two copies of one file share their own date.
+      deletedAt: item.metadata?.deleted_at ?? null,
     })),
     [keyed],
   );
