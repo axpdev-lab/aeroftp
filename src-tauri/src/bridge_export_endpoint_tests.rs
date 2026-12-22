@@ -841,6 +841,8 @@ fn no_exporter_turns_a_service_preset_without_an_endpoint_into_an_aws_entry() {
                 ("neon-s3", "", "Endpoint"),
                 ("minio", "s3.amazonaws.com", "Endpoint"),
                 ("cloudflare-r2", "", "Account ID"),
+                // Read as the connection reads it, spaces around the id aside.
+                (" minio ", "", "Endpoint"),
             ]
             .into_iter()
             .enumerate()
@@ -881,45 +883,51 @@ fn no_exporter_turns_a_service_preset_without_an_endpoint_into_an_aws_entry() {
 #[test]
 fn native_b2_without_a_server_still_reaches_the_formats_that_have_it() {
     use crate::*;
-    let profiles = [json!({
-        "id": "srv-b2", "name": "b2", "host": "", "port": 443, "username": "KEYID",
-        "protocol": "s3", "providerId": "backblaze-b2", "options": { "bucket": "tests" }
-    })];
     let dir = tempfile::tempdir().unwrap();
     macro_rules! writes {
-        ($export:path, $file:literal, $written:literal, $marker:literal) => {
+        ($profiles:ident, $export:path, $file:literal, $written:literal, $marker:literal) => {
             let dest = dir.path().join($file);
-            let out = $export(&typed(&profiles), &passwords(&profiles), &dest).unwrap();
+            let out = $export(&typed(&$profiles), &passwords(&$profiles), &dest).unwrap();
             no_skips(&out);
             assert_eq!(out.exported, 1, "{}", stringify!($export));
             let body = std::fs::read_to_string(dir.path().join($written)).unwrap();
             assert!(body.contains($marker), "{}: {body}", stringify!($export));
         };
     }
-    writes!(
-        restic_import::export_restic,
-        "restic.env",
-        "restic.env",
-        "b2:tests"
-    );
-    writes!(
-        kopia_import::export_kopia,
-        "repo.config",
-        "repo.config",
-        "\"b2\""
-    );
-    writes!(
-        duplicacy_import::export_duplicacy,
-        "preferences",
-        "preferences",
-        "b2://tests"
-    );
-    writes!(
-        cyberduck_import::export_cyberduck,
-        "Bookmarks",
-        "Bookmarks/b2.duck",
-        "api.backblazeb2.com"
-    );
+    for id in ["backblaze-b2", " backblaze-b2 "] {
+        let profiles = [json!({
+            "id": "srv-b2", "name": "b2", "host": "", "port": 443, "username": "KEYID",
+            "protocol": "s3", "providerId": id, "options": { "bucket": "tests" }
+        })];
+        writes!(
+            profiles,
+            restic_import::export_restic,
+            "restic.env",
+            "restic.env",
+            "b2:tests"
+        );
+        writes!(
+            profiles,
+            kopia_import::export_kopia,
+            "repo.config",
+            "repo.config",
+            "\"b2\""
+        );
+        writes!(
+            profiles,
+            duplicacy_import::export_duplicacy,
+            "preferences",
+            "preferences",
+            "b2://tests"
+        );
+        writes!(
+            profiles,
+            cyberduck_import::export_cyberduck,
+            "Bookmarks",
+            "Bookmarks/b2.duck",
+            "api.backblazeb2.com"
+        );
+    }
 }
 
 /// The refused profile does not take the one place a restic env has, and AWS
@@ -959,4 +967,31 @@ fn filezilla_reads_the_endpoint_a_preset_gives() {
         out.skipped[0].reason.contains("custom S3 endpoint"),
         "{out:?}"
     );
+}
+
+/// A profile rclone cannot hold gives its remote name back, so it does not
+/// push the next profile of that name onto a suffix.
+#[test]
+fn a_skipped_rclone_profile_leaves_its_name_to_the_next_one() {
+    let mut bare = minio();
+    bare["name"] = json!("Lab");
+    bare["options"].as_object_mut().unwrap().remove("endpoint");
+    let puter = json!({
+        "id": "srv-puter", "name": "Lab", "host": "https://dav.puter.com", "port": 443,
+        "username": "me@example.com", "protocol": "webdav", "providerId": "puter-webdav"
+    });
+    for skipped in [bare, puter] {
+        let mut good = ftp("Lab", "ftp", 21, None);
+        good["id"] = json!("srv-good");
+        let profiles = [skipped, good];
+        let f = tmp("rclone-name");
+        let out = crate::rclone_import::export_rclone(&typed(&profiles), &passwords(&profiles), &f)
+            .expect("export");
+        let conf = read(&f);
+        assert_eq!((out.profiles, out.skipped.len()), (1, 1), "{conf}");
+        assert!(
+            conf.contains("[Lab]\n") && !conf.contains("[Lab-2]"),
+            "{conf}"
+        );
+    }
 }

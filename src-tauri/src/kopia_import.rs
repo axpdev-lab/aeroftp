@@ -391,8 +391,10 @@ fn storage_block(
 ) -> Result<serde_json::Value, String> {
     // The server the connection itself uses, never `host` read as a bare name.
     // Native B2 has its own storage type, which names no server.
-    let native_b2 = server.protocol.as_deref() == Some("s3")
-        && server.provider_id.as_deref() == Some("backblaze-b2");
+    let native_b2 = crate::bridge_shared::is_native_b2(
+        server.protocol.as_deref().unwrap_or(""),
+        server.provider_id.as_deref(),
+    );
     let endpoint = if native_b2 {
         None
     } else {

@@ -744,6 +744,8 @@ interface ProtocolFieldsProps {
     port?: number;
     /** Restores the S3 preset endpoint and the parent-owned port in one update. */
     onEndpointReset: (options: ProtocolFieldsProps['options'], port: number) => void;
+    /** Drops the parent-owned server too: a blank endpoint falls back to it. */
+    onEndpointCleared: (options: ProtocolFieldsProps['options']) => void;
 }
 
 export const ProtocolFields: React.FC<ProtocolFieldsProps> = ({
@@ -762,6 +764,7 @@ export const ProtocolFields: React.FC<ProtocolFieldsProps> = ({
     server,
     port,
     onEndpointReset,
+    onEndpointCleared,
 }) => {
     const t = useTranslation();
     const providerConfig = selectedProviderId ? getProviderById(selectedProviderId) : null;
@@ -951,9 +954,14 @@ export const ProtocolFields: React.FC<ProtocolFieldsProps> = ({
             const updatedOptions = { ...options, accountId: newAccountId };
             if (hasEndpointTemplate && selectedProviderId) {
                 const computed = resolveS3Endpoint(selectedProviderId, options.region, endpointExtraParams({ accountId: newAccountId }));
-                // With no account ID there is no host: the one the previous
-                // ID built must not stay behind for Fetch and connect to use.
-                if (computed || !newAccountId.trim()) updatedOptions.endpoint = computed ?? '';
+                if (computed) updatedOptions.endpoint = computed;
+                if (!newAccountId.trim()) {
+                    // With no account ID there is no host: neither the one the
+                    // previous ID built nor the server an imported profile came
+                    // with may stay behind for Fetch and connect to use.
+                    onEndpointCleared({ ...updatedOptions, endpoint: '' });
+                    return;
+                }
             }
             onChange(updatedOptions);
         };

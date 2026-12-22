@@ -480,7 +480,8 @@ fn duplicacy_storage_for(
     let proto = server.protocol.as_deref().unwrap_or("");
     let path = server.initial_path.clone().unwrap_or_default();
     // Native B2 has its own `b2://` form, which names no server.
-    let endpoint = if (proto, server.provider_id.as_deref()) == ("s3", Some("backblaze-b2")) {
+    let native_b2 = crate::bridge_shared::is_native_b2(proto, server.provider_id.as_deref());
+    let endpoint = if native_b2 {
         None
     } else {
         crate::bridge_shared::resolve_export_endpoint(
@@ -503,7 +504,7 @@ fn duplicacy_storage_for(
     };
 
     match (proto, server.provider_id.as_deref()) {
-        ("s3", Some("backblaze-b2")) => Ok((
+        ("s3", _) if native_b2 => Ok((
             format!("b2://{}", opt("bucket").unwrap_or(path)),
             serde_json::json!({
                 "b2_id": server.username,

@@ -554,7 +554,7 @@ fn cyberduck_protocol(proto: &str, provider_id: Option<&str>) -> Option<&'static
         "ftps" => Some("ftps"),
         "webdav" => Some("davs"),
         "s3" => {
-            if provider_id == Some("backblaze-b2") {
+            if crate::bridge_shared::is_native_b2(proto, provider_id) {
                 Some("b2")
             } else {
                 Some("s3")

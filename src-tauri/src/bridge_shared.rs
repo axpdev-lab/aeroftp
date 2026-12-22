@@ -1432,6 +1432,13 @@ fn split_endpoint_url(raw: &str, s3_path_style: bool) -> Result<ExportEndpoint, 
     })
 }
 
+/// Whether a profile is native B2: imported from another tool, it is stored as
+/// S3 with the `backblaze-b2` preset and no server. The formats with a B2 form
+/// of their own write that, and need no S3 endpoint for it.
+pub fn is_native_b2(protocol: &str, provider_id: Option<&str>) -> bool {
+    protocol == "s3" && provider_id.is_some_and(|id| id.trim() == "backblaze-b2")
+}
+
 /// Resolve where a WebDAV or S3 profile connects, for an exporter.
 ///
 /// `Ok(None)` means the profile has no endpoint of its own: an S3 profile on

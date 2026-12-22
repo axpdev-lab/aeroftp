@@ -869,6 +869,20 @@ describe('Fetch asks for the S3 endpoint before it can list buckets', () => {
         expect(discoveries()).toHaveLength(0);
     });
 
+    it('does not fall back to the server an imported R2 profile came with once the account ID is cleared', async () => {
+        await renderS3(r2, { server: 'imported.r2.cloudflarestorage.com' });
+        expect(fetchButton().disabled).toBe(false);
+        await type(accountIdInput(), 'other');
+        expect(handed?.options?.endpoint).toBe('other.r2.cloudflarestorage.com');
+
+        await type(accountIdInput(), '');
+        expect(handed?.server).toBe('');
+        expect(resolveProfileS3Location(r2.id, handed?.options, handed?.server).endpoint).toBeNull();
+        expect(fetchButton().disabled).toBe(true);
+        await act(async () => fetchButton().click());
+        expect(discoveries()).toHaveLength(0);
+    });
+
     it('stays open for an R2 endpoint that came without an account ID', async () => {
         await renderS3(r2, { options: { endpoint: 'https://r2.example.test' } });
         expect(accountIdInput().value).toBe('');

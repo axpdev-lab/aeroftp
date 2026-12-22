@@ -289,7 +289,11 @@ pub fn provider_spec(kind: ProviderType) -> Option<&'static ConnectionSpec> {
         .find(|p| Some(p.backend.as_str()) == backend.as_str())
 }
 
+/// The preset a stored provider id names. Spaces around the id do not count,
+/// as the profile loader reads it: matched raw, the connection refused a
+/// profile that an export still took for one with no preset.
 pub fn preset(raw: &str) -> Option<&'static ConnectionPreset> {
+    let raw = raw.trim();
     let id = manifest()
         .preset_aliases
         .get(raw)
@@ -312,6 +316,7 @@ pub fn s3_preset_needs_endpoint(raw: &str) -> bool {
 /// maps on the id, so an old or hand-edited profile that carries the alias
 /// behaves like one that carries the canonical id.
 pub fn canonical_preset_id(raw: &str) -> &str {
+    let raw = raw.trim();
     manifest()
         .preset_aliases
         .get(raw)

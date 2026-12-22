@@ -6327,6 +6327,7 @@ pub fn export_rclone(
                             sanitized, reason
                         ));
                         outcome.skip(&server.name, &reason);
+                        names.release(&remote_name);
                         continue;
                     }
                 }
@@ -6449,6 +6450,7 @@ pub fn export_rclone(
                         sanitized, reason
                     ));
                     outcome.skip(&server.name, &reason);
+                    names.release(&remote_name);
                     continue;
                 }
                 // Nextcloud-derived presets (TAB.DIGITAL, FeliCloud, Murena,
@@ -6528,6 +6530,7 @@ pub fn export_rclone(
                             sanitized, reason
                         ));
                         outcome.skip(&server.name, &reason);
+                        names.release(&remote_name);
                         continue;
                     }
                 };

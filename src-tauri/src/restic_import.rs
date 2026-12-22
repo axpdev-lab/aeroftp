@@ -845,7 +845,7 @@ fn restic_repo_with(
         .unwrap_or_default();
 
     match (p.protocol.as_deref(), p.provider_id.as_deref()) {
-        (Some("s3"), Some("backblaze-b2")) => Ok((
+        (Some("s3"), id) if crate::bridge_shared::is_native_b2("s3", id) => Ok((
             format!("b2:{bucket}"),
             vec![
                 ("B2_ACCOUNT_ID", p.username.clone()),
