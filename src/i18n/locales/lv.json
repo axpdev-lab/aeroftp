@@ -2307,7 +2307,8 @@
             "discoverDosyaSftp": "Dosya, izmantojot SFTP ar API atslēgu (5 GB bez maksas, karte nav nepieciešama)",
             "dosyaDesc": "Mākoņkrātuve ar atkritni, versijām un koplietošanas saitēm (5 GB bez maksas, karte nav nepieciešama)",
             "dosyaTooltip": "Dosya vietējais API: izveidojiet savienojumu ar dos_ API atslēgu no Profils > API atslēgas",
-            "discoverDosyaApi": "Dosya, izmantojot tā vietējo API ar API atslēgu: atkritne, versijas un koplietošanas saites (5 GB bez maksas, karte nav nepieciešama)"
+            "discoverDosyaApi": "Dosya, izmantojot tā vietējo API ar API atslēgu: atkritne, versijas un koplietošanas saites (5 GB bez maksas, karte nav nepieciešama)",
+            "sponsorProgram": "{provider} atbalsta AeroFTP, izmantojot programmu {program}."
         },
         "shortcuts": {
             "title": "Tastatūras saīsnes",

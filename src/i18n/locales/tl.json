@@ -2307,7 +2307,8 @@
             "discoverDosyaSftp": "Dosya sa pamamagitan ng SFTP na may API key (5 GB libre, hindi kailangan ng card)",
             "dosyaDesc": "Cloud storage na may basurahan, mga bersyon at mga share link (5 GB libre, hindi kailangan ng card)",
             "dosyaTooltip": "Native API ng Dosya: kumonekta gamit ang dos_ API key mula sa Profile > Mga API key",
-            "discoverDosyaApi": "Dosya sa pamamagitan ng native API nito na may API key: basurahan, mga bersyon at mga share link (5 GB libre, hindi kailangan ng card)"
+            "discoverDosyaApi": "Dosya sa pamamagitan ng native API nito na may API key: basurahan, mga bersyon at mga share link (5 GB libre, hindi kailangan ng card)",
+            "sponsorProgram": "Sinusuportahan ng {provider} ang AeroFTP sa pamamagitan ng {program}."
         },
         "shortcuts": {
             "title": "Keyboard Shortcuts",

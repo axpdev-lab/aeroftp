@@ -2307,7 +2307,8 @@
             "discoverDosyaSftp": "通过 SFTP 使用 API 密钥访问 Dosya（免费 5 GB，无需银行卡）",
             "dosyaDesc": "带回收站、版本和共享链接的云存储（免费 5 GB，无需银行卡）",
             "dosyaTooltip": "Dosya 原生 API：使用“个人资料 > API 密钥”中的 dos_ API 密钥连接",
-            "discoverDosyaApi": "通过原生 API 使用 API 密钥访问 Dosya：回收站、版本和共享链接（免费 5 GB，无需银行卡）"
+            "discoverDosyaApi": "通过原生 API 使用 API 密钥访问 Dosya：回收站、版本和共享链接（免费 5 GB，无需银行卡）",
+            "sponsorProgram": "{provider} 通过 {program} 支持 AeroFTP。"
         },
         "shortcuts": {
             "title": "键盘快捷键",

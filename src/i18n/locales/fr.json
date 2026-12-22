@@ -2307,7 +2307,8 @@
             "discoverDosyaSftp": "Dosya via SFTP avec une clé API (5 GB gratuits, sans carte)",
             "dosyaDesc": "Stockage cloud avec corbeille, versions et liens de partage (5 GB gratuits, sans carte)",
             "dosyaTooltip": "API native de Dosya : connectez-vous avec une clé API dos_ depuis Profil > Clés API",
-            "discoverDosyaApi": "Dosya via son API native avec une clé API : corbeille, versions et liens de partage (5 GB gratuits, sans carte)"
+            "discoverDosyaApi": "Dosya via son API native avec une clé API : corbeille, versions et liens de partage (5 GB gratuits, sans carte)",
+            "sponsorProgram": "{provider} soutient AeroFTP dans le cadre du {program}."
         },
         "shortcuts": {
             "title": "Raccourcis clavier",

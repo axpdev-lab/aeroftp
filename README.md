@@ -57,7 +57,7 @@
 <p align="center">
   <a href="https://openinventionnetwork.com/"><img src="https://img.shields.io/badge/OIN-Community%20Member-E87722" alt="OIN Community Member" /></a>
   <a href="https://alternativeto.net/software/aeroftp/"><img src="https://img.shields.io/badge/AlternativeTo-AeroFTP-orange" alt="AlternativeTo" /></a>
-  <a href="https://buymeacoffee.com/AXPNetwork"><img src="https://img.shields.io/badge/buy%20me%20a%20coffee-FFDD00?logo=buymeacoffee&logoColor=black" alt="Buy Me a Coffee" /></a>
+  <a href="https://buymeacoffee.com/axpnet"><img src="https://img.shields.io/badge/buy%20me%20a%20coffee-FFDD00?logo=buymeacoffee&logoColor=black" alt="Buy Me a Coffee" /></a>
   <a href="https://github.com/sponsors/axpnet"><img src="https://img.shields.io/badge/sponsor-EA4AAA?logo=githubsponsors&logoColor=white" alt="GitHub Sponsors" /></a>
 </p>
 
@@ -877,6 +877,16 @@ This proves the artifact was built by our CI pipeline from the tagged commit. Re
 ## Support the Project
 
 AeroFTP is free and open source software. If you find it useful, please consider supporting its development:
+
+### Sponsors
+
+AeroFTP is sponsored by [Neon](https://neon.com) through the Neon Open Source Program.
+
+<p align="center">
+  <sub>Sponsored by</sub>
+  <br><br>
+  <a href="https://neon.com"><picture><source media="(prefers-color-scheme: dark)" srcset="icons/sponsors/neon-logo-dark-color.svg"><img src="icons/sponsors/neon-logo-light-color.svg" width="157" height="45" alt="Sponsored by Neon" /></picture></a>
+</p>
 
 ### Donate
 

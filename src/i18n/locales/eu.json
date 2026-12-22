@@ -2307,7 +2307,8 @@
             "discoverDosyaSftp": "Dosya SFTP bidez API gako batekin (5 GB doan, txartelik gabe)",
             "dosyaDesc": "Hodeiko biltegiratzea zakarrontziarekin, bertsioekin eta partekatzeko estekekin (5 GB doan, txartelik gabe)",
             "dosyaTooltip": "Dosya API natiboa: konektatu Profila > API gakoak ataleko dos_ API gako batekin",
-            "discoverDosyaApi": "Dosya bere API natiboaren bidez API gako batekin: zakarrontzia, bertsioak eta partekatzeko estekak (5 GB doan, txartelik gabe)"
+            "discoverDosyaApi": "Dosya bere API natiboaren bidez API gako batekin: zakarrontzia, bertsioak eta partekatzeko estekak (5 GB doan, txartelik gabe)",
+            "sponsorProgram": "{provider} enpresak AeroFTP babesten du {program} programaren bidez."
         },
         "shortcuts": {
             "title": "Teklatu lasterbideak",

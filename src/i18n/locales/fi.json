@@ -2307,7 +2307,8 @@
             "discoverDosyaSftp": "Dosya SFTP:n kautta API-avaimella (5 GB ilmaiseksi, ei korttia)",
             "dosyaDesc": "Pilvitallennustila roskakorilla, versioilla ja jakolinkeillä (5 GB ilmaiseksi, ei korttia)",
             "dosyaTooltip": "Dosyan natiivi API: yhdistä dos_-API-avaimella kohdasta Profiili > API-avaimet",
-            "discoverDosyaApi": "Dosya natiivin API:n kautta API-avaimella: roskakori, versiot ja jakolinkit (5 GB ilmaiseksi, ei korttia)"
+            "discoverDosyaApi": "Dosya natiivin API:n kautta API-avaimella: roskakori, versiot ja jakolinkit (5 GB ilmaiseksi, ei korttia)",
+            "sponsorProgram": "{provider} tukee AeroFTP-ohjelmistoa ohjelman {program} kautta."
         },
         "shortcuts": {
             "title": "Pikanäppäimet",

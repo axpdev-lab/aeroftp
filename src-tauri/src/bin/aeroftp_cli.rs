@@ -10391,8 +10391,15 @@ fn scan_local_tree_with_progress(
         .max_depth(depth)
         .into_iter()
         // An excluded directory is not descended into: its subtree is excluded.
+        // Neither is a download's private stage folder (a delta fallback, a
+        // Proton or MEGA bulk): what it holds is not content yet.
         .filter_entry(|e| {
-            e.depth() == 0 || !excludes.is_excluded(&sync_relative_path(e.path(), root))
+            e.depth() == 0
+                || !((e.file_type().is_dir()
+                    && ftp_client_gui_lib::providers::atomic_write::is_download_staging_name(
+                        e.file_name(),
+                    ))
+                    || excludes.is_excluded(&sync_relative_path(e.path(), root)))
         })
     {
         let walk_entry = match result {
@@ -10656,6 +10663,7 @@ impl ReconcilePlanError {
 }
 
 fn load_sync_plan_from_reconcile(
+    local_root: &Path,
     path: &str,
     direction: &str,
     delete: bool,
@@ -10709,33 +10717,27 @@ fn load_sync_plan_from_reconcile(
             path
         ))
     })?;
-    // A `--files-from` list bounds a stored plan the way it bounds a live
-    // scan. The groups are filtered before anything is derived from them, so
-    // the planned operations, the comparison entries and the skipped count
-    // all describe the same listed paths.
-    if let Some(listed) = listed {
-        for group in [
-            &mut groups.matches,
-            &mut groups.differ,
-            &mut groups.missing_remote,
-            &mut groups.missing_local,
-        ] {
-            group.retain(|entry| listed.contains(&entry.path));
-        }
+    // Bound the old plan and its maps by today's filters before deriving operations.
+    for group in [
+        &mut groups.matches,
+        &mut groups.differ,
+        &mut groups.missing_remote,
+        &mut groups.missing_local,
+    ] {
+        group.retain(|entry| {
+            listed.is_none_or(|list| list.contains(&entry.path))
+                && !protected_stage_file(local_root, &entry.path)
+                && !excludes.is_excluded(&entry.path)
+        });
     }
-    // `--exclude` bounds it the same way. A stored plan was made with its own
-    // list (or none), so a path excluded now must not be copied or deleted
-    // because an older plan named it.
-    if !excludes.is_empty() {
-        for group in [
-            &mut groups.matches,
-            &mut groups.differ,
-            &mut groups.missing_remote,
-            &mut groups.missing_local,
-        ] {
-            group.retain(|entry| !excludes.is_excluded(&entry.path));
-        }
-    }
+
+    // Older reports classified regular files with the stage prefix as missing.
+    // Only trust such an absence while the leaf really is missing.
+    groups.missing_local.retain(|entry| {
+        local_stage_leaf(local_root, &entry.path).is_none_or(
+            |result| matches!(result, Err(error) if error.kind() == std::io::ErrorKind::NotFound),
+        )
+    });
 
     if direction == "both" && (delete || !groups.differ.is_empty()) {
         return Err(ReconcilePlanError::Invalid(
@@ -10861,20 +10863,82 @@ fn cap_files_to_max_transfer(
     files: &[(String, String, u64)],
     cli: &Cli,
 ) -> (Vec<(String, String, u64)>, usize) {
-    let Some(limit) = resolve_max_transfer(cli) else {
-        return (files.to_vec(), 0);
+    let admitted = max_transfer_admits(
+        files.iter().map(|f| f.2),
+        resolve_max_transfer(cli),
+        SESSION_TRANSFERRED_BYTES.load(Ordering::Relaxed),
+    );
+    (files[..admitted].to_vec(), files.len() - admitted)
+}
+
+/// How many of the files of `sizes`, in their order, a `--max-transfer`
+/// budget of `limit` starts once `transferred` bytes are counted: a file
+/// starts while the running total is under the budget, so the file that
+/// crosses it still transfers whole (see [`cap_files_to_max_transfer`]).
+fn max_transfer_admits(
+    sizes: impl IntoIterator<Item = u64>,
+    limit: Option<u64>,
+    transferred: u64,
+) -> usize {
+    let Some(limit) = limit else {
+        return sizes.into_iter().count();
     };
-    let mut running = SESSION_TRANSFERRED_BYTES.load(Ordering::Relaxed);
-    let mut kept: Vec<(String, String, u64)> = Vec::with_capacity(files.len());
-    for f in files {
+    let mut running = transferred;
+    let mut admitted = 0;
+    for size in sizes {
         if running >= limit {
             break;
         }
-        running = running.saturating_add(f.2);
-        kept.push(f.clone());
+        running = running.saturating_add(size);
+        admitted += 1;
     }
-    let skipped = files.len() - kept.len();
-    (kept, skipped)
+    admitted
+}
+
+/// The downloads of a sync, as `(relative, local, remote, size)` in plan
+/// order, split into the classic stream and the files that owe remote
+/// metadata (`owed`, by relative path), after one `--max-transfer` cut over
+/// all of them: an owed file early in the plan keeps its place in the
+/// budget ahead of the classic files after it, though the owed files run
+/// after the classic ones. Returns the classic jobs, the owed jobs with
+/// what they owe, and how many files the cut left behind. Where no file
+/// owes metadata nothing is cut here, and the classic paths cut as before.
+#[cfg(feature = "aerorsync")]
+#[allow(clippy::type_complexity)]
+fn split_owed_downloads<O>(
+    jobs: Vec<(String, String, String, u64)>,
+    owed: &mut HashMap<String, O>,
+    limit: Option<u64>,
+    transferred: u64,
+) -> (
+    Vec<(String, String, String, u64)>,
+    Vec<(String, String, String, O)>,
+    usize,
+) {
+    let total = jobs.len();
+    let admitted = if jobs
+        .iter()
+        .any(|(relative, ..)| owed.contains_key(relative))
+    {
+        max_transfer_admits(jobs.iter().map(|job| job.3), limit, transferred)
+    } else {
+        total
+    };
+    let mut owed_jobs = Vec::new();
+    let classic = jobs
+        .into_iter()
+        .take(admitted)
+        .filter_map(
+            |(relative, local_path, remote_path, size)| match owed.remove(&relative) {
+                Some(what) => {
+                    owed_jobs.push((relative, local_path, remote_path, what));
+                    None
+                }
+                None => Some((relative, local_path, remote_path, size)),
+            },
+        )
+        .collect();
+    (classic, owed_jobs, total - admitted)
 }
 
 // ── Retry helper ──────────────────────────────────────────────────
@@ -11507,7 +11571,13 @@ fn inplace_change(before: Option<LocalFileState>, now: Option<LocalFileState>) -
 /// gone and the partial one goes. A change of its metadata alone keeps it,
 /// with a warning: removing on it would delete a user's file the download
 /// never touched whenever another program changed that metadata meanwhile.
-fn remove_inplace_leftover(local_path: &str, before: Option<LocalFileState>) -> InplaceChange {
+async fn remove_inplace_leftover(
+    local_path: &str,
+    before: Option<LocalFileState>,
+) -> InplaceChange {
+    // A download dropped by Ctrl-C may still have its open of the target in
+    // flight: what is read before it lands is not what the download left.
+    ftp_client_gui_lib::providers::atomic_write::settle_inplace_opens(Path::new(local_path)).await;
     let change = inplace_change(before, local_file_state(local_path));
     match change {
         InplaceChange::Written => match std::fs::remove_file(local_path) {
@@ -11603,10 +11673,10 @@ async fn interrupted_inplace_exit(
     local_path: &str,
     before: Option<LocalFileState>,
 ) -> i32 {
-    let first = remove_inplace_leftover(local_path, before);
+    let first = remove_inplace_leftover(local_path, before).await;
     close_after_interrupt(provider).await;
     if first == InplaceChange::Untouched {
-        remove_inplace_leftover(local_path, before);
+        remove_inplace_leftover(local_path, before).await;
     }
     report_interrupted(format, what)
 }
@@ -11765,6 +11835,7 @@ async fn cli_run_single_file_dag(
 }
 
 /// Why a single-file transfer on a held connection did not complete.
+#[derive(Debug)]
 struct TransferOnError {
     message: String,
     /// The session is gone or cannot be trusted: the provider says the peer
@@ -11780,15 +11851,51 @@ struct TransferOnError {
     retry_safe: bool,
     /// See [`WorkerJobDone::untouched`].
     untouched: bool,
+    /// See [`TransferOnError::bind_failed`].
+    #[cfg(feature = "aerorsync")]
+    login_refused: bool,
 }
 
 impl TransferOnError {
+    /// A failure of the file itself, decided locally (a stage that could not
+    /// open, metadata the file refused, a Ctrl-C): the connection stays
+    /// usable.
+    fn about_the_file(message: String) -> Self {
+        Self {
+            message,
+            session_lost: false,
+            retry_safe: false,
+            untouched: false,
+            #[cfg(feature = "aerorsync")]
+            login_refused: false,
+        }
+    }
+
+    /// A staged download's bind that did not publish (see
+    /// [`download_staged_on`]). The worker's own session is untouched, so it
+    /// is about the file, unless the bind's fresh native session was refused
+    /// its pinned login ([`rsync_over_ssh::is_login_refusal`]): that says the
+    /// server no longer accepts this login, so the sync stops (see
+    /// [`staged_sync_download_job`]).
+    ///
+    /// [`rsync_over_ssh::is_login_refusal`]: ftp_client_gui_lib::rsync_over_ssh::is_login_refusal
+    #[cfg(feature = "aerorsync")]
+    fn bind_failed(message: String) -> Self {
+        let login_refused = ftp_client_gui_lib::rsync_over_ssh::is_login_refusal(&message);
+        Self {
+            login_refused,
+            ..Self::about_the_file(message)
+        }
+    }
+
     fn skipped(message: String) -> Self {
         Self {
             message,
             session_lost: false,
             retry_safe: true,
             untouched: false,
+            #[cfg(feature = "aerorsync")]
+            login_refused: false,
         }
     }
 
@@ -11815,6 +11922,8 @@ impl TransferOnError {
             session_lost,
             retry_safe: true,
             untouched: false,
+            #[cfg(feature = "aerorsync")]
+            login_refused: false,
         }
     }
 }
@@ -11851,8 +11960,32 @@ fn connection_lost_reading(
     ) || !provider.is_connected()
 }
 
+/// Polls `work` until it ends or Ctrl-C raises `cancelled`, checked as the
+/// shared executor's bridge checks it. `None` on Ctrl-C: `work` is dropped,
+/// which ends the transfer it was running.
+async fn until_ctrl_c<T>(
+    work: impl std::future::Future<Output = T>,
+    cancelled: &AtomicBool,
+) -> Option<T> {
+    tokio::pin!(work);
+    loop {
+        tokio::select! {
+            biased;
+            result = &mut work => return Some(result),
+            () = tokio::time::sleep(std::time::Duration::from_millis(150)) => {
+                if cancelled.load(Ordering::Relaxed) {
+                    return None;
+                }
+            }
+        }
+    }
+}
+
 /// One download on a connection the caller holds: it neither opens nor
-/// closes it (see [`run_on_worker_connections`]).
+/// closes it (see [`run_on_worker_connections`]). With `cancelled`, Ctrl-C
+/// ends the transfer in flight, as the shared executor does: it settles as a
+/// failed attempt (its progress taken back, an in-place leftover removed)
+/// and ends in the worker loop's `cancelled`.
 #[allow(clippy::too_many_arguments)]
 async fn download_transfer_on(
     provider: &mut dyn StorageProvider,
@@ -11863,6 +11996,7 @@ async fn download_transfer_on(
     aggregate: Option<Arc<AtomicU64>>,
     overall_pb: Option<ProgressBar>,
     max_transfer_limit: Option<u64>,
+    cancelled: Option<&AtomicBool>,
 ) -> Result<Option<(u64, String)>, TransferOnError> {
     // --max-transfer: skip if session limit already exceeded
     if session_transfer_exceeded(max_transfer_limit) {
@@ -11879,8 +12013,15 @@ async fn download_transfer_on(
         None => (None, None),
     };
     let before = local_file_state(&local_path);
-    let result =
-        download_with_resume(provider, &remote_path, &local_path, None, cli, progress_cb).await;
+    let transfer =
+        download_with_resume(provider, &remote_path, &local_path, None, cli, progress_cb);
+    let (result, stopped) = match cancelled {
+        Some(cancelled) => match until_ctrl_c(transfer, cancelled).await {
+            Some(result) => (result, false),
+            None => (Err(ProviderError::Cancelled), true),
+        },
+        None => (transfer.await, false),
+    };
     if let (Err(_), Some(attempt)) = (&result, &attempt) {
         attempt.take_back();
     }
@@ -11889,7 +12030,7 @@ async fn download_transfer_on(
     // transfer can leave a truncated file behind. When --partial is disabled, match
     // the single-file commands and remove that partial artifact.
     if result.is_err() && cli.inplace && !cli.partial {
-        remove_inplace_leftover(&local_path, before);
+        remove_inplace_leftover(&local_path, before).await;
     }
 
     // Account transferred bytes, and keep the remote mtime on the local copy
@@ -11907,10 +12048,174 @@ async fn download_transfer_on(
         // change, not the downloaded state.
         landed = sync_local_state(&local_path);
     }
+    if stopped {
+        return Err(TransferOnError::about_the_file("cancelled".to_string()));
+    }
 
     result
         .map(|()| landed)
         .map_err(|err| TransferOnError::from_provider(provider, err, &[&remote_path, &local_path]))
+}
+
+/// [`download_transfer_on`] for a file that owes the remote metadata a
+/// delta download would have kept (xattrs, ACL). The classic download
+/// writes a private stage next to `local_path`; the commit binds the metadata
+/// to that file in a fresh native session, and only then renames it over
+/// `local_path`. A refusal discards the stage and keeps the old local file.
+/// `Ok` carries the published file's sync state and the warnings of a soft
+/// loss. A Stop raised in `cancelled` (Ctrl-C) while the bind runs abandons
+/// the bind and the stage, keeps the old local file, and ends in the same
+/// `cancelled` error the worker loop reports for a job it never started.
+/// A login refusal another job's bind noted in `refusal` while this job read
+/// the file ends it before its own bind, the same way: no further login on
+/// the server that refused it.
+#[cfg(feature = "aerorsync")]
+#[allow(clippy::too_many_arguments)]
+async fn download_staged_on(
+    provider: &mut dyn StorageProvider,
+    owed: &std::sync::Arc<dyn ftp_client_gui_lib::delta_transport::ClassicFallbackMetadata>,
+    remote_path: String,
+    local_path: String,
+    remote_modified: Option<String>,
+    cli: &Cli,
+    aggregate: Option<Arc<AtomicU64>>,
+    overall_pb: Option<ProgressBar>,
+    max_transfer_limit: Option<u64>,
+    cancelled: &AtomicBool,
+    refusal: Option<&BindRefusal>,
+) -> Result<(Option<(u64, String)>, Vec<String>), TransferOnError> {
+    let stage = ftp_client_gui_lib::delta_sync_rsync::ClassicFallbackStage::open_owed(
+        owed,
+        Path::new(&local_path),
+    )
+    .await
+    .map_err(TransferOnError::about_the_file)?;
+    // The stage folder is named from ASCII and sits next to `local_path`.
+    let staged = stage.path().to_string_lossy().into_owned();
+    download_transfer_on(
+        provider,
+        remote_path.clone(),
+        staged.clone(),
+        remote_modified,
+        cli,
+        aggregate,
+        overall_pb,
+        max_transfer_limit,
+        Some(cancelled),
+    )
+    .await?;
+    if let Some(refused) = refusal.and_then(BindRefusal::current) {
+        return Err(TransferOnError::about_the_file(format!(
+            "refused: {refused}"
+        )));
+    }
+    let (warnings, carried) = stage
+        .commit_counted_until(&remote_path, || cancelled.load(Ordering::Relaxed))
+        .await
+        .map_err(TransferOnError::bind_failed)?;
+    // The classic download counted what it read for --max-transfer; the
+    // bind is a second read of the remote file, and what it carried is
+    // counted on top (CodeRabbit review 6434452413 on #1666): the counter
+    // holds the transfer work of both reads, each byte once, so a bind that
+    // brings a new revision counts its new bytes and a bind that finds the
+    // staged file current counts none.
+    session_transfer_add(carried);
+    Ok((sync_local_state(&local_path), warnings))
+}
+
+/// The first login refusal a staged download's bind met in one sync leg,
+/// shared by the leg's workers (see [`staged_sync_download_job`]).
+#[cfg(feature = "aerorsync")]
+#[derive(Clone, Default)]
+struct BindRefusal(Arc<std::sync::Mutex<Option<String>>>);
+
+#[cfg(feature = "aerorsync")]
+impl BindRefusal {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<String>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn current(&self) -> Option<String> {
+        self.lock().clone()
+    }
+
+    fn note(&self, refusal: &str) {
+        self.lock().get_or_insert_with(|| refusal.to_string());
+    }
+
+    fn take(&self) -> Option<String> {
+        self.lock().take()
+    }
+}
+
+/// One job of a sync's staged downloads (see [`download_staged_on`]) on a
+/// worker of [`run_on_worker_connections`], admitted by the sync's
+/// `--max-transfer` cut ([`split_owed_downloads`]). A bind refused its pinned login
+/// is noted in `refusal`, and every job taken after it ends refused without
+/// a transfer: no later file asks the server again for the login it refused
+/// or publishes past the refusal. [`cmd_sync`] then ends the run before its
+/// renames and deletes (`login_refused`).
+#[cfg(feature = "aerorsync")]
+#[allow(clippy::too_many_arguments)]
+async fn staged_sync_download_job(
+    conn: Result<Box<dyn StorageProvider>, String>,
+    path: String,
+    local_path: String,
+    remote_path: String,
+    owed: std::sync::Arc<dyn ftp_client_gui_lib::delta_transport::ClassicFallbackMetadata>,
+    remote_modified: Option<String>,
+    cli: &Cli,
+    aggregate: Option<Arc<AtomicU64>>,
+    overall_pb: Option<ProgressBar>,
+    cancelled: &AtomicBool,
+    refusal: &BindRefusal,
+) -> WorkerJobDone<(String, (Option<(u64, String)>, Vec<String>))> {
+    if let Some(refused) = refusal.current() {
+        return WorkerJobDone::without_transfer(
+            conn.ok(),
+            format!("download {path}: refused: {refused}"),
+        );
+    }
+    if cancelled.load(Ordering::Relaxed) {
+        return WorkerJobDone::without_transfer(conn.ok(), format!("download {}: cancelled", path));
+    }
+    let mut conn = match conn {
+        Ok(conn) => conn,
+        Err(err) => {
+            return WorkerJobDone::without_transfer(None, format!("download {}: {}", path, err))
+        }
+    };
+    // The sync admitted the job with its cut over the whole plan
+    // ([`split_owed_downloads`]): the budget is not checked again here,
+    // where the classic files run before it would take its place.
+    let outcome = download_staged_on(
+        &mut *conn,
+        &owed,
+        remote_path,
+        local_path,
+        remote_modified,
+        cli,
+        aggregate,
+        overall_pb,
+        None,
+        cancelled,
+        Some(refusal),
+    )
+    .await;
+    if let Err(err) = &outcome {
+        if err.login_refused {
+            refusal.note(&err.message);
+        }
+    }
+    let display_path = path.clone();
+    WorkerJobDone::from_transfer(
+        conn,
+        outcome,
+        |published| (path, published),
+        |err| format!("download {}: {}", display_path, err),
+    )
 }
 
 /// One upload on a connection the caller holds: it neither opens nor closes
@@ -11918,6 +12223,10 @@ async fn download_transfer_on(
 /// remote parent first; a caller that created every parent before its
 /// workers started passes false, since workers creating the same folder at
 /// once make two of it on Google Drive, which allows two folders of one name.
+/// With `cancelled`, Ctrl-C ends the upload in flight, as it ends a download
+/// ([`download_transfer_on`]): its progress is taken back, the remote file
+/// is noted as possibly left incomplete, as after a failed upload, and the
+/// job ends in the worker loop's `cancelled`.
 #[allow(clippy::too_many_arguments)]
 async fn upload_transfer_on(
     provider: &mut dyn StorageProvider,
@@ -11929,6 +12238,7 @@ async fn upload_transfer_on(
     aggregate: Option<Arc<AtomicU64>>,
     overall_pb: Option<ProgressBar>,
     max_transfer_limit: Option<u64>,
+    cancelled: Option<&AtomicBool>,
 ) -> Result<(), TransferOnError> {
     // --max-transfer: skip if session limit already exceeded
     if session_transfer_exceeded(max_transfer_limit) {
@@ -11945,6 +12255,8 @@ async fn upload_transfer_on(
             session_lost: false,
             retry_safe: false,
             untouched: false,
+            #[cfg(feature = "aerorsync")]
+            login_refused: false,
         });
     }
     // --immutable / --no-clobber: never overwrite a remote file.
@@ -11965,6 +12277,8 @@ async fn upload_transfer_on(
                         session_lost: false,
                         retry_safe: true,
                         untouched: false,
+                        #[cfg(feature = "aerorsync")]
+                        login_refused: false,
                     });
                 }
                 let flag = if cli.immutable {
@@ -12035,13 +12349,29 @@ async fn upload_transfer_on(
         }
         None => (None, None),
     };
-    let result = if native_guard {
-        provider
-            .upload_if_absent(&local_path, &remote_path, progress_cb)
-            .await
-    } else {
-        upload_with_resume(provider, &local_path, &remote_path, cli, progress_cb).await
+    let transfer = async {
+        if native_guard {
+            provider
+                .upload_if_absent(&local_path, &remote_path, progress_cb)
+                .await
+        } else {
+            upload_with_resume(provider, &local_path, &remote_path, cli, progress_cb).await
+        }
     };
+    let (result, stopped) = match cancelled {
+        Some(cancelled) => match until_ctrl_c(transfer, cancelled).await {
+            Some(result) => (result, false),
+            None => (Err(ProviderError::Cancelled), true),
+        },
+        None => (transfer.await, false),
+    };
+    if stopped {
+        if let Some(attempt) = attempt {
+            attempt.take_back();
+        }
+        put_run_note_incomplete(&remote_path);
+        return Err(TransferOnError::about_the_file("cancelled".to_string()));
+    }
     if native_guard && matches!(result, Err(ProviderError::AlreadyExists(_))) {
         if let Some(attempt) = attempt {
             attempt.take_back();
@@ -12325,6 +12655,42 @@ where
     F: Fn(Result<Box<dyn StorageProvider>, String>, J) -> Fut,
     Fut: std::future::Future<Output = WorkerJobDone<R>>,
 {
+    run_on_worker_connections_until(
+        seed,
+        workers,
+        jobs,
+        cancelled,
+        max_transfer,
+        || None,
+        connect,
+        run,
+    )
+    .await
+}
+
+/// [`run_on_worker_connections`] that also ends on `stop`: once it says why,
+/// as `cancelled` does, no job takes a connection, held or dialled, and each
+/// job left gets the reason instead. A sync's staged downloads end so on a
+/// bind refused its login: no further login on the server that refused it.
+#[allow(clippy::too_many_arguments)]
+async fn run_on_worker_connections_until<J, R, S, C, CFut, F, Fut>(
+    seed: Option<Box<dyn StorageProvider>>,
+    workers: usize,
+    jobs: Vec<J>,
+    cancelled: &AtomicBool,
+    max_transfer: Option<u64>,
+    stop: S,
+    connect: C,
+    run: F,
+) -> Vec<Result<R, String>>
+where
+    J: Clone,
+    S: Fn() -> Option<String>,
+    C: Fn() -> CFut,
+    CFut: std::future::Future<Output = Result<Box<dyn StorageProvider>, String>>,
+    F: Fn(Result<Box<dyn StorageProvider>, String>, J) -> Fut,
+    Fut: std::future::Future<Output = WorkerJobDone<R>>,
+{
     use std::sync::Mutex as StdMutex;
 
     fn lock<T>(mutex: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -12392,16 +12758,18 @@ where
                     current.proven = false;
                 }
             }
-            // Decided before any dial.
+            // Decided before any dial, and before a held connection is used.
             let skip = if cancelled.load(Ordering::Relaxed) {
-                Some("cancelled")
+                Some("cancelled".to_string())
+            } else if let Some(reason) = stop() {
+                Some(reason)
             } else if held.is_none() && session_transfer_exceeded(max_transfer) {
-                Some("max-transfer limit reached")
+                Some("max-transfer limit reached".to_string())
             } else {
                 None
             };
             if let Some(reason) = skip {
-                let done = run(Err(reason.to_string()), job).await;
+                let done = run(Err(reason), job).await;
                 if let Some(conn) = done.conn {
                     close_worker_connection(conn).await;
                 }
@@ -38895,7 +39263,9 @@ async fn cmd_get(
     // `None` on non-delta-eligible providers; `hard_error` aborts with
     // exit 4; `used_delta=true` short-circuits to a successful
     // delta-aware print; `fallback_reason` falls through to the classic
-    // download path.
+    // download path. A fallback after the native session started may owe
+    // the classic download the remote xattrs and ACL (`fallback_metadata`).
+    let mut owed_metadata = None;
     if delta {
         let attempt = delta_until_interrupted(
             &cancelled,
@@ -38963,6 +39333,7 @@ async fn cmd_get(
                 let _ = provider.disconnect().await;
                 return 0;
             }
+            owed_metadata = result.fallback_metadata.clone();
             if !cli.quiet {
                 if let Some(reason) = result.fallback_reason.as_deref() {
                     eprintln!("delta unavailable, falling back to classic download: {reason}");
@@ -38972,6 +39343,34 @@ async fn cmd_get(
             eprintln!("delta unavailable for this provider, falling back to classic download");
         }
     }
+
+    // A classic download that owes remote metadata writes into a private
+    // stage next to the target. The commit below sets the metadata on the
+    // staged file and only then renames it over the target, so a refusal
+    // leaves the old target as it was. For this file the stage takes the
+    // place of `--inplace`, and an interrupted stage is removed, not resumed.
+    let stage = match ftp_client_gui_lib::delta_sync_rsync::ClassicFallbackStage::open(
+        owed_metadata.as_ref(),
+        Path::new(local_path),
+    )
+    .await
+    {
+        Ok(stage) => stage,
+        Err(e) => {
+            if let Some(pb) = pb {
+                pb.finish_and_clear();
+            }
+            print_error(format, &format!("Download failed: {e}"), 4);
+            let _ = provider.disconnect().await;
+            return 4;
+        }
+    };
+    // The stage folder is named from ASCII and sits next to `local_path`,
+    // so its path is UTF-8 whenever `local_path` is.
+    let staged_path = stage
+        .as_ref()
+        .map(|stage| stage.path().to_string_lossy().into_owned());
+    let write_path: &str = staged_path.as_deref().unwrap_or(local_path);
 
     // DAG-ENGINE: route the plain classic single-file download through the
     // graph engine. `--partial` keeps the legacy `download_with_resume`
@@ -38983,7 +39382,7 @@ async fn cmd_get(
             provider,
             ftp_client_gui_lib::transfer_dag::TransferDirection::Download,
             remote,
-            local_path,
+            write_path,
             progress_cb,
             cli,
             Some(url),
@@ -38996,7 +39395,7 @@ async fn cmd_get(
             download_with_resume(
                 &mut *provider,
                 remote,
-                local_path,
+                write_path,
                 (total_size > 0).then_some(total_size),
                 cli,
                 progress_cb,
@@ -39016,8 +39415,9 @@ async fn cmd_get(
         // `ResumableFile` (SFTP on one stream, S3, WebDAV, Azure, the HTTP
         // resumable download) it stays, with or without `--partial`, and the
         // next download resumes from it. Only `--inplace` wrote the
-        // destination itself, if it got that far.
-        if cli.inplace && !cli.partial {
+        // destination itself, if it got that far. A staged download wrote
+        // only its stage, which goes with it.
+        if cli.inplace && !cli.partial && stage.is_none() {
             return interrupted_inplace_exit(
                 &mut *provider,
                 format,
@@ -39034,9 +39434,42 @@ async fn cmd_get(
         Ok(()) => {
             let read_time = provider.take_download_time(false);
             ftp_client_gui_lib::preserve_remote_mtime(
-                local_path,
+                write_path,
                 read_time.as_deref().or(remote_modified.as_deref()),
             );
+            // Ctrl-C while the bind session runs keeps the old file, as it
+            // does during the classic download.
+            let committed = match stage {
+                Some(stage) => {
+                    stage
+                        .commit_until(remote, || cancelled.load(Ordering::Relaxed))
+                        .await
+                }
+                None => Ok(Vec::new()),
+            };
+            match committed {
+                Ok(warnings) => {
+                    if !cli.quiet {
+                        for warning in warnings {
+                            eprintln!("Warning: {warning}");
+                        }
+                    }
+                }
+                Err(_) if cancelled.load(Ordering::Relaxed) => {
+                    if let Some(pb) = pb {
+                        pb.finish_and_clear();
+                    }
+                    return interrupted_exit(Some(&mut *provider), format, NOT_FINISHED).await;
+                }
+                Err(e) => {
+                    if let Some(pb) = pb {
+                        pb.finish_and_clear();
+                    }
+                    print_error(format, &format!("Download failed: {e}"), 4);
+                    let _ = provider.disconnect().await;
+                    return 4;
+                }
+            }
             let elapsed = start.elapsed();
             let file_size = std::fs::metadata(local_path).map(|m| m.len()).unwrap_or(0);
             session_transfer_add(file_size);
@@ -39088,8 +39521,9 @@ async fn cmd_get(
             // failure) and never touches the final path, so removing it here would
             // destroy a pre-existing file the download never wrote. Match the batch
             // download guard: clean up only when --inplace and --partial is off.
-            if cli.inplace && !cli.partial {
-                remove_inplace_leftover(local_path, before);
+            // A staged download never wrote the target.
+            if cli.inplace && !cli.partial && stage.is_none() {
+                remove_inplace_leftover(local_path, before).await;
             }
             print_error(
                 format,
@@ -39975,7 +40409,7 @@ async fn pget_fallback_single(
             // removing it here would erase a pre-existing file. Only clean up the
             // final path when --inplace wrote it directly and --partial is off.
             if cli.inplace && !cli.partial {
-                remove_inplace_leftover(local_path, before);
+                remove_inplace_leftover(local_path, before).await;
             }
             let code = provider_error_to_exit_code(&e);
             print_error(format, &format!("Download failed: {}", e), code);
@@ -40676,6 +41110,7 @@ async fn cmd_get_recursive(
                                 Some(aggregate),
                                 overall_pb,
                                 resolve_max_transfer(cli),
+                                Some(&*cancelled),
                             )
                             .await;
                             WorkerJobDone::from_transfer(conn, outcome, |_| size, |err| err)
@@ -40984,6 +41419,7 @@ async fn cmd_get_glob(
                             Some(aggregate),
                             overall_pb,
                             resolve_max_transfer(cli),
+                            Some(&*cancelled),
                         )
                         .await;
                         WorkerJobDone::from_transfer(conn, outcome, |_| remote_path, |err| err)
@@ -41617,9 +42053,19 @@ async fn cmd_put_recursive(
         .map(|d| d as usize)
         .unwrap_or(MAX_SCAN_DEPTH_PUT);
     let files_from_set = load_files_from(cli);
+    // A download's private stage folder is not uploaded: what it holds is not
+    // content yet.
     let walker = walkdir::WalkDir::new(local_dir)
         .follow_links(false)
-        .max_depth(scan_depth);
+        .max_depth(scan_depth)
+        .into_iter()
+        .filter_entry(|e| {
+            e.depth() == 0
+                || !(e.file_type().is_dir()
+                    && ftp_client_gui_lib::providers::atomic_write::is_download_staging_name(
+                        e.file_name(),
+                    ))
+        });
     let mut files: Vec<(String, String, u64)> = Vec::new(); // (local, remote, size)
     let mut dirs: Vec<String> = Vec::new();
 
@@ -41936,6 +42382,7 @@ async fn cmd_put_recursive(
                         Some(aggregate),
                         overall_pb,
                         resolve_max_transfer(cli),
+                        Some(&*cancelled),
                     )
                     .await;
                     WorkerJobDone::from_transfer(conn, outcome, |_| size, |err| err)
@@ -59940,7 +60387,12 @@ async fn cmd_sync_local_to_local(
         .max_depth(scan_depth)
         .into_iter()
         .filter_entry(|e| {
-            e.depth() == 0 || !exclude_matchers.is_excluded(&sync_relative_path(e.path(), local))
+            e.depth() == 0
+                || !((e.file_type().is_dir()
+                    && ftp_client_gui_lib::providers::atomic_write::is_download_staging_name(
+                        e.file_name(),
+                    ))
+                    || exclude_matchers.is_excluded(&sync_relative_path(e.path(), local)))
         });
 
     let mut stats = SyncCycleStats::default();
@@ -60248,13 +60700,49 @@ struct SyncLocalFilter<'a> {
     exclude: &'a SyncExcludes,
 }
 
+/// File keys have a leaf that may legitimately share the stage prefix.
+fn inside_download_stage(relative: &str) -> bool {
+    relative.rsplit_once('/').is_some_and(|(parents, _)| {
+        parents
+            .split('/')
+            .any(ftp_client_gui_lib::providers::atomic_write::is_download_staging_dir_name)
+    })
+}
+
+/// Check the type only for a stage-like leaf under the local root.
+fn local_stage_leaf(
+    local_root: &Path,
+    relative: &str,
+) -> Option<std::io::Result<std::fs::Metadata>> {
+    let path = Path::new(relative);
+    (path
+        .file_name()
+        .is_some_and(ftp_client_gui_lib::providers::atomic_write::is_download_staging_name)
+        && path
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_))))
+    .then(|| local_root.join(path).symlink_metadata())
+}
+
+/// A remote file can also have the exact name of a local stage directory.
+fn protected_stage_file(local_root: &Path, relative: &str) -> bool {
+    inside_download_stage(relative)
+        || local_stage_leaf(local_root, relative).is_some_and(|result| match result {
+            Ok(meta) => meta.is_dir(),
+            Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+        })
+}
+
 impl SyncLocalFilter<'_> {
     /// Whether the local file at `relative` (forward slashes, no leading
     /// slash) takes part in the sync. A walk bounded at `max_depth` yields
-    /// files at most that many components deep; the depth check repeats that
-    /// bound for paths that do not come from a walk.
+    /// files at most that many components deep, and none inside a download's
+    /// private stage folder; the checks repeat those bounds for paths that do
+    /// not come from a walk.
     fn keeps(&self, relative: &str) -> bool {
-        relative.split('/').count() <= self.max_depth && !self.exclude.is_excluded(relative)
+        relative.split('/').count() <= self.max_depth
+            && !inside_download_stage(relative)
+            && !self.exclude.is_excluded(relative)
     }
 }
 
@@ -60294,9 +60782,13 @@ fn scan_sync_local(local: &str, filter: &SyncLocalFilter) -> SyncScan {
         .into_iter()
         .filter_entry(|e| {
             e.depth() == 0
-                || !filter
-                    .exclude
-                    .is_excluded(&sync_relative_path(e.path(), local))
+                || !((e.file_type().is_dir()
+                    && ftp_client_gui_lib::providers::atomic_write::is_download_staging_name(
+                        e.file_name(),
+                    ))
+                    || filter
+                        .exclude
+                        .is_excluded(&sync_relative_path(e.path(), local)))
         });
     for entry in walker {
         if scan.entries.len() + scan.boundaries.links.len() + scan.boundaries.unseen.len()
@@ -61843,6 +62335,26 @@ mod sync_delta_login_order_tests {
         ] {
             assert!(download_stop < at(later), "{later}");
         }
+        // Greptile on #1666: the staged downloads' binds open native logins
+        // of their own after both legs, so a refusal there has its own stop,
+        // after those downloads and before every later step that writes.
+        let staged_leg = at("let bind_refusal = BindRefusal::default();");
+        let raised_by_bind = after(staged_leg, "login_refused = Some(refusal);");
+        let staged_stop = after(raised_by_bind, stop);
+        let returns = body[staged_stop..]
+            .find("return refused_login_stats(")
+            .unwrap();
+        let block_ends = body[staged_stop..].find('}').unwrap();
+        assert!(returns < block_ends, "the stop after the binds returns");
+        for later in [
+            "// Execute renames (--track-renames)",
+            "for path in &to_delete_remote {",
+            "for path in &to_delete_local {",
+            "for dir in &orphan_dirs {",
+            "// Save bisync snapshot after successful sync",
+        ] {
+            assert!(staged_stop < at(later), "after the binds: {later}");
+        }
     }
 
     #[test]
@@ -62024,6 +62536,7 @@ async fn cmd_sync(
     let (mut local_scan, mut remote_entries): (SyncScan, Vec<(String, u64, Option<String>)>) =
         if let Some(reconcile_path) = from_reconcile {
             match load_sync_plan_from_reconcile(
+                Path::new(local),
                 reconcile_path,
                 direction,
                 delete,
@@ -62196,6 +62709,8 @@ async fn cmd_sync(
 
             (local_scan, remote_entries)
         };
+
+    remote_entries.retain(|(path, _, _)| !protected_stage_file(Path::new(local), path));
 
     // `--files-from` bounds the run, not one side of it. The planner reads a
     // path present on one side only as a copy or an orphan, so a list applied
@@ -63531,6 +64046,7 @@ async fn cmd_sync(
                             Some(aggregate),
                             overall_pb,
                             resolve_max_transfer(cli),
+                            Some(&*cancelled),
                         )
                         .await;
                         let display_path = path.clone();
@@ -63627,6 +64143,7 @@ async fn cmd_sync(
                     None,
                     None,
                     resolve_max_transfer(cli),
+                    Some(&*cancelled),
                 )
                 .await;
                 let display_path = orig_path.clone();
@@ -63694,21 +64211,35 @@ async fn cmd_sync(
     // it: `sync --delta --direction download` therefore moved whole files
     // while `get --delta` on the very same file moved only the changed bytes.
     //
-    // Eligibility is narrower than on the upload side: reconstructing a file
-    // from a delta needs a local base, so only jobs whose relative path is
-    // already in `local_map` can win anything. A file absent locally would
-    // travel in full anyway, plus the cost of exchanging a signature, so it
-    // goes straight to the classic path below.
+    // Eligibility depends on the transport. One that keeps remote metadata
+    // (xattrs, ACL) takes every download, a file absent locally included:
+    // the native download carries that metadata, a classic one cannot.
+    // Otherwise only a local base can win anything: reconstructing a file
+    // from a delta needs one, and a file absent locally would travel in full
+    // anyway, plus the cost of exchanging a signature, so it goes straight
+    // to the classic path below.
     #[cfg(feature = "aerorsync")]
     let mut leftover_download_jobs: Vec<(String, String, String, u64)> = download_jobs;
+    // A delta download that fell back, or a file the delta path could not
+    // run for, may owe the classic download the remote xattrs and ACL. Such
+    // a file is downloaded into a stage and published only once that
+    // metadata is set (`download_staged_on`).
+    #[cfg(feature = "aerorsync")]
+    let mut owed_by_relative: HashMap<
+        String,
+        std::sync::Arc<dyn ftp_client_gui_lib::delta_transport::ClassicFallbackMetadata>,
+    > = HashMap::new();
     #[cfg(feature = "aerorsync")]
     if use_aerorsync_batch && !error_correction_enabled && !leftover_download_jobs.is_empty() {
         use ftp_client_gui_lib::delta_sync_rsync::{
-            open_delta_batch, try_delta_transfer_with_batch, SyncDirection as DeltaDir,
+            download_metadata_policy, open_delta_batch, owed_without_delta,
+            try_delta_transfer_with_batch, with_download_policy, SyncDirection as DeltaDir,
         };
+        let policy = download_metadata_policy(provider.as_mut());
+        let needs_base = policy.is_none();
         let eligible = leftover_download_jobs
             .iter()
-            .filter(|(rel, _, _, _)| local_map.contains_key(rel.as_str()))
+            .filter(|(rel, _, _, _)| !needs_base || local_map.contains_key(rel.as_str()))
             .count();
         if eligible > 0 {
             let opened = match preflight_batch.take() {
@@ -63769,18 +64300,21 @@ async fn cmd_sync(
                             pending.extend(queued);
                             break;
                         }
-                        if !local_map.contains_key(rel.as_str()) {
+                        if needs_base && !local_map.contains_key(rel.as_str()) {
                             pending.push((rel, local_path_s, remote_path, size));
                             continue;
                         }
                         let local_path = Path::new(&local_path_s);
-                        let res = try_delta_transfer_with_batch(
-                            batch.as_mut(),
-                            DeltaDir::Download,
-                            local_path,
-                            &remote_path,
-                        )
-                        .await;
+                        let res = with_download_policy(
+                            try_delta_transfer_with_batch(
+                                batch.as_mut(),
+                                DeltaDir::Download,
+                                local_path,
+                                &remote_path,
+                            )
+                            .await,
+                            policy.as_ref(),
+                        );
                         if res.used_delta {
                             downloaded += 1;
                             if let Some(state) = sync_local_state(&local_path_s) {
@@ -63802,9 +64336,13 @@ async fn cmd_sync(
                                 login_refused = Some(hard.clone());
                             }
                         } else {
-                            // Soft fallback (TooSmall, NoopBatch, a transport
-                            // that opted out): re-queue for the classic stream
-                            // below so the user still gets the file.
+                            // Soft fallback (NoopBatch, a transport that opted
+                            // out, a recoverable failure): re-queue for the
+                            // classic stream below so the user still gets the
+                            // file, with the metadata it is owed.
+                            if let Some(owed) = res.fallback_metadata.clone() {
+                                owed_by_relative.insert(rel.clone(), owed);
+                            }
                             pending.push((rel, local_path_s, remote_path, size));
                         }
                     }
@@ -63844,6 +64382,24 @@ async fn cmd_sync(
                              download for this batch"
                         );
                     }
+                    // The classic download owes each file the transport's
+                    // policy, with every value unknown; refused outright
+                    // when that loss is not allowed.
+                    if policy.is_some() {
+                        let mut kept = Vec::with_capacity(leftover_download_jobs.len());
+                        for (rel, local_path_s, remote_path, size) in leftover_download_jobs {
+                            match owed_without_delta("no delta batch", policy.as_ref()) {
+                                Ok(owed) => {
+                                    if let Some(owed) = owed {
+                                        owed_by_relative.insert(rel.clone(), owed);
+                                    }
+                                    kept.push((rel, local_path_s, remote_path, size));
+                                }
+                                Err(refusal) => errors.push(format!("download {rel}: {refusal}")),
+                            }
+                        }
+                        leftover_download_jobs = kept;
+                    }
                 }
             }
         } else if !quiet {
@@ -63867,8 +64423,39 @@ async fn cmd_sync(
         )
         .await;
     }
+    // Error correction keeps a sync's downloads off the delta batch, not out
+    // of what they owe: with a transport that keeps remote xattrs or ACLs,
+    // each download goes through its own stage and a native session binds
+    // the metadata before it is published, as a fallen-back one does.
     #[cfg(feature = "aerorsync")]
-    let download_jobs = leftover_download_jobs;
+    if use_aerorsync_batch && error_correction_enabled {
+        if let Some(policy) =
+            ftp_client_gui_lib::delta_sync_rsync::download_binding_policy(provider.as_mut())
+        {
+            for (relative, _, _, _) in &leftover_download_jobs {
+                owed_by_relative.insert(relative.clone(), policy.clone());
+            }
+        }
+    }
+    // The files that owe remote metadata leave the classic stream: each goes
+    // through its own stage below, published only with that metadata set.
+    // CodeRabbit review 6432985200 on #1666: the budget is cut once, over
+    // the whole plan in its order, before the split, so the files the cut
+    // admits run whatever the classic ones spent first (the staged run
+    // below checks no budget), and the files it leaves are counted in
+    // `over_budget`, as the classic paths count theirs.
+    #[cfg(feature = "aerorsync")]
+    let (download_jobs, owed_download_jobs, owed_cut) = split_owed_downloads(
+        leftover_download_jobs,
+        &mut owed_by_relative,
+        resolve_max_transfer(cli),
+        SESSION_TRANSFERRED_BYTES.load(Ordering::Relaxed),
+    );
+    #[cfg(feature = "aerorsync")]
+    {
+        note_max_transfer_skips(cli, owed_cut);
+        over_budget += owed_cut as u32;
+    }
     let relative_of_local: HashMap<String, String> = download_jobs
         .iter()
         .map(|(relative, local_path, _, _)| (local_path.clone(), relative.clone()))
@@ -63988,6 +64575,7 @@ async fn cmd_sync(
                         Some(aggregate),
                         overall_pb,
                         resolve_max_transfer(cli),
+                        Some(&*cancelled),
                     )
                     .await;
                     let display_path = path.clone();
@@ -64015,8 +64603,95 @@ async fn cmd_sync(
         }
     }
 
+    // The files that owe remote metadata, each through its own stage: the
+    // metadata is set on the staged file before it replaces the local one,
+    // so a refusal fails the file and keeps the old local file, as the
+    // native commit would have. Only a published file counts as downloaded
+    // and enters the sync baseline.
+    #[cfg(feature = "aerorsync")]
+    if !owed_download_jobs.is_empty() {
+        let bind_refusal = BindRefusal::default();
+        let staged_results = run_on_worker_connections_until(
+            None,
+            effective_parallel_workers(cli),
+            owed_download_jobs,
+            &cancelled,
+            // Admitted by the plan's cut above: no second budget check.
+            None,
+            || {
+                bind_refusal
+                    .current()
+                    .map(|refused| format!("refused: {refused}"))
+            },
+            || connect_transfer_worker_on_base(url, cli, format, &initial_path),
+            |conn, (path, local_path, remote_path, owed)| {
+                let cancelled = cancelled.clone();
+                let aggregate = aggregate.clone();
+                let overall_pb = overall_pb.clone();
+                let bind_refusal = bind_refusal.clone();
+                let remote_modified = remote_map
+                    .get(path.as_str())
+                    .and_then(|(_, modified)| *modified)
+                    .map(|modified| modified.to_string());
+                async move {
+                    staged_sync_download_job(
+                        conn,
+                        path,
+                        local_path,
+                        remote_path,
+                        owed,
+                        remote_modified,
+                        cli,
+                        Some(aggregate),
+                        overall_pb,
+                        &cancelled,
+                        &bind_refusal,
+                    )
+                    .await
+                }
+            },
+        )
+        .await;
+        for result in staged_results {
+            match result {
+                Ok((path, (state, warnings))) => {
+                    downloaded += 1;
+                    if let Some(state) = state {
+                        landed.insert(path, state);
+                    }
+                    if !quiet {
+                        for warning in warnings {
+                            eprintln!("Warning: {warning}");
+                        }
+                    }
+                }
+                Err(err) => errors.push(err),
+            }
+        }
+        // Greptile on #1666: a bind refused its pinned login ends the run
+        // here, as a refused delta login does: no rename, delete,
+        // empty-folder cleanup or bisync snapshot follows.
+        if let Some(refusal) = bind_refusal.take() {
+            login_refused = Some(refusal);
+        }
+    }
+
     if let Some(pb) = overall_pb {
         pb.finish_and_clear();
+    }
+
+    #[cfg(feature = "aerorsync")]
+    if let Some(refusal) = login_refused.take() {
+        return refused_login_stats(
+            provider.as_mut(),
+            format,
+            quiet,
+            &refusal,
+            uploaded,
+            downloaded,
+            &errors,
+        )
+        .await;
     }
 
     // Execute renames (--track-renames)
@@ -72271,7 +72946,10 @@ async fn cmd_crypt_put(
                     continue;
                 }
                 let name = ent.file_name().to_string_lossy().to_string();
-                if name.is_empty() {
+                // A download's private stage folder is not content yet.
+                if name.is_empty()
+                    || (meta.is_dir() && ftp_client_gui_lib::providers::atomic_write::is_download_staging_dir_name(&name))
+                {
                     continue;
                 }
                 if entries_seen >= MAX_SCAN_ENTRIES {
@@ -73320,6 +73998,7 @@ async fn cmd_put_glob(
                         Some(aggregate),
                         overall_pb,
                         resolve_max_transfer(cli),
+                        Some(&*cancelled),
                     )
                     .await;
                     WorkerJobDone::from_transfer(conn, outcome, |_| local_path, |err| err)
@@ -77227,6 +77906,7 @@ async fn check_report(
             return Err(6);
         }
     }
+    remotes.retain(|entry| !protected_stage_file(Path::new(local_path), &entry.rel_path));
     let diff = compare_trees(&locals, &remotes, one_way);
 
     let match_count = diff.match_count() as u32;
@@ -77943,6 +78623,7 @@ async fn cmd_reconcile(
             return 6;
         }
     }
+    remotes.retain(|entry| !protected_stage_file(Path::new(local_path), &entry.rel_path));
     // TX-01: an incomplete remote listing makes "missing_remote" unreliable; if a
     // later `sync --from-reconcile --delete` trusted this file it could delete
     // intact local files. Surface the partial state so a pipeline can stop here.
@@ -104517,6 +105198,7 @@ mod tests {
         .unwrap();
 
         let plan = load_sync_plan_from_reconcile(
+            Path::new("."),
             path.to_str().unwrap(),
             "upload",
             true,
@@ -104546,6 +105228,7 @@ mod tests {
         .unwrap();
 
         let err = load_sync_plan_from_reconcile(
+            Path::new("."),
             path.to_str().unwrap(),
             "upload",
             false,
@@ -104583,6 +105266,7 @@ mod tests {
 
         // --delete is refused on a partial reconcile.
         let err = load_sync_plan_from_reconcile(
+            Path::new("."),
             path.to_str().unwrap(),
             "download",
             true,
@@ -104597,6 +105281,7 @@ mod tests {
 
         // The same partial file is still usable for a non-delete transfer.
         let plan = load_sync_plan_from_reconcile(
+            Path::new("."),
             path.to_str().unwrap(),
             "download",
             false,
@@ -104631,6 +105316,7 @@ mod tests {
         std::fs::write(&path, &body).unwrap();
 
         let err = load_sync_plan_from_reconcile(
+            Path::new("."),
             path.to_str().unwrap(),
             "download",
             true,
@@ -104668,6 +105354,7 @@ mod tests {
         std::fs::write(&path, &body).unwrap();
 
         let plan = load_sync_plan_from_reconcile(
+            Path::new("."),
             path.to_str().unwrap(),
             "download",
             true,
@@ -104761,9 +105448,15 @@ mod tests {
         )
         .unwrap();
         let excludes = SyncExcludes::new(&["node_modules"]).unwrap();
-        let plan =
-            load_sync_plan_from_reconcile(path.to_str().unwrap(), "upload", true, None, &excludes)
-                .unwrap();
+        let plan = load_sync_plan_from_reconcile(
+            Path::new("."),
+            path.to_str().unwrap(),
+            "upload",
+            true,
+            None,
+            &excludes,
+        )
+        .unwrap();
         assert_eq!(plan.to_delete_remote, vec!["remote-only.txt"]);
         assert!(plan.to_upload.is_empty(), "{:?}", plan.to_upload);
     }
@@ -108964,6 +109657,7 @@ mod tests {
                     None,
                     None,
                     None,
+                    None,
                 )
                 .await;
                 i32::from(result.is_err())
@@ -110147,6 +110841,10 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
         /// Raised when a transfer starts, as Ctrl-C raises it: the batch is
         /// stopped while its first file is in flight.
         cancel_on_transfer: Option<Arc<AtomicBool>>,
+        /// A download, once its first chunk has arrived, never ends.
+        hang_download: bool,
+        /// An upload, once half of it has gone out, never ends.
+        hang_upload: bool,
     }
 
     /// A provider without a transfer pool (SFTP type, no `clone_for_transfer`),
@@ -110336,6 +111034,9 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
                 progress(1, 2);
             }
             self.record(remote_path)?;
+            if self.state.lock().unwrap().hang_download {
+                return std::future::pending().await;
+            }
             let bytes = self
                 .state
                 .lock()
@@ -110369,6 +111070,9 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
                     st.files.insert(remote_path.to_string(), half);
                 }
                 return Err(err);
+            }
+            if self.state.lock().unwrap().hang_upload {
+                return std::future::pending().await;
             }
             self.state
                 .lock()
@@ -110921,6 +111625,7 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
                 None,
                 None,
                 None,
+                None,
             )
             .await
             .unwrap_or_else(|err| panic!("{answer:?} must not block the upload: {}", err.message));
@@ -110947,6 +111652,7 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
             &cli,
             false,
             true,
+            None,
             None,
             None,
             None,
@@ -110980,6 +111686,7 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
             &cli,
             false,
             true,
+            None,
             None,
             None,
             None,
@@ -111028,6 +111735,7 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
             Some(aggregate.clone()),
             None,
             None,
+            None,
         )
         .await;
         assert!(up.is_err());
@@ -111040,6 +111748,7 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
             None,
             &cli,
             Some(aggregate.clone()),
+            None,
             None,
             None,
         )
@@ -111070,6 +111779,7 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
             None,
             None,
             None,
+            None,
         )
         .await;
         assert!(!up.expect_err("the file error").session_lost, "upload");
@@ -111082,9 +111792,626 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
             None,
             None,
             None,
+            None,
         )
         .await;
         assert!(!down.expect_err("the file error").session_lost, "download");
+    }
+
+    /// Ctrl-C while the bind of a staged sync download runs ends the bind:
+    /// the job fails with the worker loop's `cancelled`, the old local file
+    /// stays, the stage is gone and the session is kept. The bind never
+    /// returns on its own, so only the Stop can end the job; the timeout is
+    /// a ceiling that turns a missed Stop into a failure, not a speed check.
+    #[cfg(feature = "aerorsync")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn stop_during_the_bind_of_a_staged_sync_download_keeps_the_old_file() {
+        #[derive(Debug)]
+        struct BindUntilStopped {
+            entered: Arc<tokio::sync::Notify>,
+        }
+        #[async_trait::async_trait]
+        impl ftp_client_gui_lib::delta_transport::ClassicFallbackMetadata for BindUntilStopped {
+            fn kept(&self) -> &'static str {
+                "extended attributes"
+            }
+            fn can_bind(&self) -> bool {
+                true
+            }
+            fn fail_on_metadata_loss(&self) -> bool {
+                true
+            }
+            async fn bind(
+                &self,
+                _remote_path: &str,
+                _staged: &Path,
+            ) -> Result<
+                ftp_client_gui_lib::delta_transport::BoundMetadata,
+                ftp_client_gui_lib::rsync_over_ssh::RsyncError,
+            > {
+                self.entered.notify_one();
+                std::future::pending().await
+            }
+        }
+        let dir = tempfile::tempdir().expect("temp dir");
+        let local = dir.path().join("down.bin");
+        std::fs::write(&local, b"old").unwrap();
+        let state = WorkerFake::state();
+        state
+            .lock()
+            .unwrap()
+            .files
+            .insert("/root/down.bin".to_string(), vec![1u8; 10]);
+        let cli = test_cli();
+        let mut conn = WorkerFake::held(&state);
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let owed: Arc<dyn ftp_client_gui_lib::delta_transport::ClassicFallbackMetadata> =
+            Arc::new(BindUntilStopped {
+                entered: entered.clone(),
+            });
+        let cancelled = AtomicBool::new(false);
+        let job = download_staged_on(
+            conn.as_mut(),
+            &owed,
+            "/root/down.bin".to_string(),
+            local.to_string_lossy().into_owned(),
+            None,
+            &cli,
+            None,
+            None,
+            None,
+            &cancelled,
+            None,
+        );
+        let stop = async {
+            entered.notified().await;
+            cancelled.store(true, Ordering::Relaxed);
+        };
+        let (outcome, ()) =
+            tokio::time::timeout(Duration::from_secs(30), async { tokio::join!(job, stop) })
+                .await
+                .expect("Stop ends the job while the bind still waits");
+        let err = outcome.expect_err("a stopped bind publishes nothing");
+        assert_eq!(err.message, "cancelled");
+        assert!(!err.session_lost, "a Stop keeps the session");
+        assert_eq!(std::fs::read(&local).unwrap(), b"old");
+        let left: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(
+            left,
+            [std::ffi::OsString::from("down.bin")],
+            "the stage is gone"
+        );
+    }
+
+    /// What a staged download's bind does in the tests below: it records
+    /// that it ran, and may write the fresh read over the staged file.
+    #[cfg(feature = "aerorsync")]
+    #[derive(Debug, Default)]
+    struct RecordedBind {
+        ran: AtomicBool,
+        writes: Option<&'static [u8]>,
+    }
+
+    #[cfg(feature = "aerorsync")]
+    #[async_trait::async_trait]
+    impl ftp_client_gui_lib::delta_transport::ClassicFallbackMetadata for RecordedBind {
+        fn kept(&self) -> &'static str {
+            "extended attributes"
+        }
+        fn can_bind(&self) -> bool {
+            true
+        }
+        fn fail_on_metadata_loss(&self) -> bool {
+            true
+        }
+        async fn bind(
+            &self,
+            _remote_path: &str,
+            staged: &Path,
+        ) -> Result<
+            ftp_client_gui_lib::delta_transport::BoundMetadata,
+            ftp_client_gui_lib::rsync_over_ssh::RsyncError,
+        > {
+            self.ran.store(true, Ordering::Relaxed);
+            if let Some(bytes) = self.writes {
+                std::fs::write(staged, bytes)
+                    .map_err(ftp_client_gui_lib::rsync_over_ssh::RsyncError::Io)?;
+            }
+            Ok(ftp_client_gui_lib::delta_transport::BoundMetadata {
+                warnings: Vec::new(),
+                carried: self.writes.map_or(0, |bytes| bytes.len() as u64),
+            })
+        }
+    }
+
+    /// Ctrl-C on a worker while an upload is in flight ends that upload, as
+    /// it ends a download: it used to run the file to its end. The job fails
+    /// with the worker loop's `cancelled`, the progress it added is taken
+    /// back, the session is kept, nothing reaches the remote, and the path is
+    /// noted as possibly left incomplete, as after a failed upload. The
+    /// upload never ends on its own; the timeout is a ceiling.
+    #[tokio::test(flavor = "current_thread")]
+    async fn ctrl_c_during_an_upload_on_a_worker_ends_it() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let local = dir.path().join("up.bin");
+        std::fs::write(&local, vec![7u8; 10]).unwrap();
+        let state = WorkerFake::state();
+        state.lock().unwrap().hang_upload = true;
+        let cli = test_cli();
+        let mut conn = WorkerFake::held(&state);
+        let aggregate = Arc::new(AtomicU64::new(0));
+        let cancelled = AtomicBool::new(false);
+        let run = Arc::new(PutRun::default());
+        let (outcome, ()) = PUT_RUN
+            .scope(run.clone(), async {
+                let job = upload_transfer_on(
+                    conn.as_mut(),
+                    local.to_string_lossy().into_owned(),
+                    "/root/up.bin".to_string(),
+                    &cli,
+                    false,
+                    false,
+                    Some(aggregate.clone()),
+                    None,
+                    None,
+                    Some(&cancelled),
+                );
+                let stop = async {
+                    // Half of the file has been counted: the upload is in flight.
+                    while aggregate.load(Ordering::Relaxed) == 0 {
+                        tokio::task::yield_now().await;
+                    }
+                    cancelled.store(true, Ordering::Relaxed);
+                };
+                tokio::time::timeout(Duration::from_secs(30), async { tokio::join!(job, stop) })
+                    .await
+                    .expect("Ctrl-C ends the job while the upload still waits")
+            })
+            .await;
+        let err = outcome.expect_err("a stopped upload is not a success");
+        assert_eq!(err.message, "cancelled");
+        assert!(!err.session_lost, "Ctrl-C keeps the session");
+        assert_eq!(
+            aggregate.load(Ordering::Relaxed),
+            0,
+            "the progress is taken back"
+        );
+        assert!(!state.lock().unwrap().files.contains_key("/root/up.bin"));
+        assert!(
+            run.left_incomplete.lock().unwrap().contains("/root/up.bin"),
+            "the path is noted as possibly left incomplete"
+        );
+    }
+
+    /// CodeRabbit on #1666 (review 6431368305): Ctrl-C while the classic
+    /// read of a staged sync download waits ends the read, not only the
+    /// bind after it. The job fails with the worker loop's `cancelled`, the
+    /// progress the attempt added is taken back, nothing is bound, the old
+    /// local file stays, the stage is gone and the session is kept. The read
+    /// never ends on its own, so only Ctrl-C can end the job; the timeout is
+    /// a ceiling, not a speed check.
+    #[cfg(feature = "aerorsync")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn ctrl_c_during_the_classic_read_of_a_staged_download_ends_it() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let local = dir.path().join("down.bin");
+        std::fs::write(&local, b"old").unwrap();
+        let state = WorkerFake::state();
+        {
+            let mut st = state.lock().unwrap();
+            st.files.insert("/root/down.bin".to_string(), vec![1u8; 10]);
+            st.hang_download = true;
+        }
+        let cli = test_cli();
+        let mut conn = WorkerFake::held(&state);
+        let bind = Arc::new(RecordedBind::default());
+        let owed: Arc<dyn ftp_client_gui_lib::delta_transport::ClassicFallbackMetadata> =
+            bind.clone();
+        let aggregate = Arc::new(AtomicU64::new(0));
+        let cancelled = AtomicBool::new(false);
+        let job = download_staged_on(
+            conn.as_mut(),
+            &owed,
+            "/root/down.bin".to_string(),
+            local.to_string_lossy().into_owned(),
+            None,
+            &cli,
+            Some(aggregate.clone()),
+            None,
+            None,
+            &cancelled,
+            None,
+        );
+        let stop = async {
+            // The first chunk has been counted: the read is in flight.
+            while aggregate.load(Ordering::Relaxed) == 0 {
+                tokio::task::yield_now().await;
+            }
+            cancelled.store(true, Ordering::Relaxed);
+        };
+        let (outcome, ()) =
+            tokio::time::timeout(Duration::from_secs(30), async { tokio::join!(job, stop) })
+                .await
+                .expect("Ctrl-C ends the job while the read still waits");
+        let err = outcome.expect_err("a stopped read publishes nothing");
+        assert_eq!(err.message, "cancelled");
+        assert!(!err.session_lost, "Ctrl-C keeps the session");
+        assert_eq!(
+            aggregate.load(Ordering::Relaxed),
+            0,
+            "the progress is taken back"
+        );
+        assert!(!bind.ran.load(Ordering::Relaxed), "nothing was bound");
+        assert_eq!(std::fs::read(&local).unwrap(), b"old");
+        let left: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(
+            left,
+            [std::ffi::OsString::from("down.bin")],
+            "the stage is gone"
+        );
+    }
+
+    /// CodeRabbit on #1666 (review 6431368305): a 10-byte classic download
+    /// whose bind publishes 100 new bytes counts the 100 for --max-transfer
+    /// (on top of the 10 the classic read took, review 6434452413), so a
+    /// 50-byte budget refuses the next file. Downloads in tests that do
+    /// not take the lock may add bytes meanwhile, never remove them, so the
+    /// count is checked from below.
+    #[cfg(feature = "aerorsync")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_bind_that_grows_the_file_counts_against_the_budget() {
+        let _session = SESSION_TRANSFER_TEST_LOCK.lock().await;
+        SESSION_TRANSFERRED_BYTES.store(0, Ordering::Relaxed);
+        let dir = tempfile::tempdir().expect("temp dir");
+        let local = dir.path().join("down.bin");
+        let state = WorkerFake::state();
+        state
+            .lock()
+            .unwrap()
+            .files
+            .insert("/root/down.bin".to_string(), vec![1u8; 10]);
+        let cli = test_cli();
+        let mut conn = WorkerFake::held(&state);
+        let owed: Arc<dyn ftp_client_gui_lib::delta_transport::ClassicFallbackMetadata> =
+            Arc::new(RecordedBind {
+                writes: Some(&[2u8; 100]),
+                ..RecordedBind::default()
+            });
+        let cancelled = AtomicBool::new(false);
+        download_staged_on(
+            conn.as_mut(),
+            &owed,
+            "/root/down.bin".to_string(),
+            local.to_string_lossy().into_owned(),
+            None,
+            &cli,
+            None,
+            None,
+            Some(50),
+            &cancelled,
+            None,
+        )
+        .await
+        .expect("the staged download publishes");
+        assert_eq!(std::fs::metadata(&local).unwrap().len(), 100);
+        let counted = SESSION_TRANSFERRED_BYTES.load(Ordering::Relaxed);
+        assert!(counted >= 100, "the committed size is counted: {counted}");
+        let next = download_staged_on(
+            conn.as_mut(),
+            &owed,
+            "/root/down.bin".to_string(),
+            dir.path().join("next.bin").to_string_lossy().into_owned(),
+            None,
+            &cli,
+            None,
+            None,
+            Some(50),
+            &cancelled,
+            None,
+        )
+        .await
+        .expect_err("the budget is spent");
+        assert_eq!(next.message, "max-transfer limit reached");
+        SESSION_TRANSFERRED_BYTES.store(0, Ordering::Relaxed);
+    }
+
+    /// CodeRabbit review 6434452413 on #1666: the bind of a staged download
+    /// is a second read of the remote file, and what it carried never
+    /// reached the counter: the CLI took the published size in place of the
+    /// classic read's. The counter now holds both reads, each byte once: a
+    /// 10-byte classic read whose bind carries 4 new bytes counts 14, and a
+    /// bind that carries nothing adds nothing. Downloads in tests that do
+    /// not take the lock may add bytes meanwhile, never remove them, so the
+    /// counts are checked as a difference from below and the exact sum is
+    /// the classic read plus what the bind reported.
+    #[cfg(feature = "aerorsync")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_bind_counts_what_it_carried_on_top_of_the_classic_read() {
+        let _session = SESSION_TRANSFER_TEST_LOCK.lock().await;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let state = WorkerFake::state();
+        state
+            .lock()
+            .unwrap()
+            .files
+            .insert("/root/down.bin".to_string(), vec![1u8; 10]);
+        let cli = test_cli();
+        let mut conn = WorkerFake::held(&state);
+        let cancelled = AtomicBool::new(false);
+        for (writes, carried) in [(Some(&[2u8; 4][..]), 4), (None, 0)] {
+            SESSION_TRANSFERRED_BYTES.store(0, Ordering::Relaxed);
+            let owed: Arc<dyn ftp_client_gui_lib::delta_transport::ClassicFallbackMetadata> =
+                Arc::new(RecordedBind {
+                    writes,
+                    ..RecordedBind::default()
+                });
+            download_staged_on(
+                conn.as_mut(),
+                &owed,
+                "/root/down.bin".to_string(),
+                dir.path().join("down.bin").to_string_lossy().into_owned(),
+                None,
+                &cli,
+                None,
+                None,
+                None,
+                &cancelled,
+                None,
+            )
+            .await
+            .expect("the staged download publishes");
+            let counted = SESSION_TRANSFERRED_BYTES.load(Ordering::Relaxed);
+            assert!(counted >= 10 + carried, "both reads are counted: {counted}");
+        }
+        SESSION_TRANSFERRED_BYTES.store(0, Ordering::Relaxed);
+    }
+
+    /// CodeRabbit review 6432985200 on #1666: the files that owe remote
+    /// metadata left the classic stream before its budget cut and ran after
+    /// it, so a budget the classic files spent stopped them as errors, an
+    /// owed file early in the plan losing its place to classic files after
+    /// it. One cut over the whole plan, in its order, now comes before the
+    /// split: with a 50-byte budget the first classic file and the owed one
+    /// after it are admitted, the classic file after them is left behind
+    /// and counted. With no owed file nothing is cut here, and with no
+    /// budget nothing at all.
+    #[cfg(feature = "aerorsync")]
+    #[test]
+    fn the_budget_is_cut_in_plan_order_before_the_owed_downloads_leave() {
+        let job = |name: &str| {
+            (
+                name.to_string(),
+                format!("/local/{name}"),
+                format!("/root/{name}"),
+                40u64,
+            )
+        };
+        let plan = vec![job("a"), job("b"), job("c")];
+        let mut owed: HashMap<String, &str> = HashMap::from([("b".to_string(), "xattrs")]);
+        let (classic, staged, cut) = split_owed_downloads(plan.clone(), &mut owed, Some(50), 0);
+        let names = |jobs: &[(String, String, String, u64)]| {
+            jobs.iter().map(|j| j.0.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(names(&classic), ["a"]);
+        assert_eq!(staged.len(), 1);
+        assert_eq!((staged[0].0.as_str(), staged[0].3), ("b", "xattrs"));
+        assert_eq!(cut, 1, "c is left behind, and counted");
+
+        let mut none_owed: HashMap<String, &str> = HashMap::new();
+        let (classic, staged, cut) =
+            split_owed_downloads(plan.clone(), &mut none_owed, Some(50), 0);
+        assert_eq!(
+            (names(&classic), staged.len(), cut),
+            (vec!["a".into(), "b".into(), "c".into()], 0, 0)
+        );
+
+        let mut owed: HashMap<String, &str> = HashMap::from([("c".to_string(), "acl")]);
+        let (classic, staged, cut) = split_owed_downloads(plan, &mut owed, None, 0);
+        assert_eq!((classic.len(), staged.len(), cut), (2, 1, 0));
+    }
+
+    /// The same: a staged sync download the cut admitted runs once the
+    /// classic files have spent the budget, published, not stopped.
+    #[cfg(feature = "aerorsync")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_admitted_staged_download_runs_past_a_spent_budget() {
+        let _session = SESSION_TRANSFER_TEST_LOCK.lock().await;
+        SESSION_TRANSFERRED_BYTES.store(100, Ordering::Relaxed);
+        let dir = tempfile::tempdir().expect("temp dir");
+        let local = dir.path().join("down.bin");
+        let state = WorkerFake::state();
+        state
+            .lock()
+            .unwrap()
+            .files
+            .insert("/root/down.bin".to_string(), vec![1u8; 10]);
+        let mut cli = test_cli();
+        cli.max_transfer = Some("50".to_string());
+        let bind = Arc::new(RecordedBind::default());
+        let owed: Arc<dyn ftp_client_gui_lib::delta_transport::ClassicFallbackMetadata> =
+            bind.clone();
+        let cancelled = AtomicBool::new(false);
+        let done = staged_sync_download_job(
+            Ok(WorkerFake::held(&state)),
+            "down.bin".to_string(),
+            local.to_string_lossy().into_owned(),
+            "/root/down.bin".to_string(),
+            owed,
+            None,
+            &cli,
+            None,
+            None,
+            &cancelled,
+            &BindRefusal::default(),
+        )
+        .await;
+        let (path, _) = done.result.expect("admitted: published");
+        assert_eq!(path, "down.bin");
+        assert!(bind.ran.load(Ordering::Relaxed), "the bind ran");
+        assert_eq!(std::fs::read(&local).unwrap(), vec![1u8; 10]);
+        SESSION_TRANSFERRED_BYTES.store(0, Ordering::Relaxed);
+    }
+
+    /// Greptile on #1666: a staged sync download whose classic read lands
+    /// but whose bind is refused its pinned login keeps the refusal's type,
+    /// and the leg stops there. The job fails with the refusal and marks it,
+    /// the old local file stays, and the job taken after it ends refused
+    /// with no transfer and no bind: it never asks the server again for the
+    /// login it refused. A job already reading its file when the refusal is
+    /// noted stops before its own bind, and keeps its old file. `cmd_sync`
+    /// then ends the run before its renames and deletes
+    /// (`a_delta_login_refused_mid_run_ends_the_cli_sync_after_its_leg`).
+    #[cfg(feature = "aerorsync")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_bind_refused_its_login_stops_the_staged_downloads_of_a_sync() {
+        #[derive(Debug, Default)]
+        struct RefusingBind {
+            ran: AtomicBool,
+        }
+        #[async_trait::async_trait]
+        impl ftp_client_gui_lib::delta_transport::ClassicFallbackMetadata for RefusingBind {
+            fn kept(&self) -> &'static str {
+                "extended attributes"
+            }
+            fn can_bind(&self) -> bool {
+                true
+            }
+            fn fail_on_metadata_loss(&self) -> bool {
+                true
+            }
+            async fn bind(
+                &self,
+                _remote_path: &str,
+                _staged: &Path,
+            ) -> Result<
+                ftp_client_gui_lib::delta_transport::BoundMetadata,
+                ftp_client_gui_lib::rsync_over_ssh::RsyncError,
+            > {
+                self.ran.store(true, Ordering::Relaxed);
+                Err(
+                    ftp_client_gui_lib::rsync_over_ssh::RsyncError::HardRejection(
+                        "native hard rejection (PinnedLoginRefused): the server refused the key"
+                            .to_string(),
+                    ),
+                )
+            }
+        }
+        let _session = SESSION_TRANSFER_TEST_LOCK.lock().await;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let first = dir.path().join("first.bin");
+        std::fs::write(&first, b"old").unwrap();
+        let state = WorkerFake::state();
+        {
+            let mut fake = state.lock().unwrap();
+            fake.files
+                .insert("/root/first.bin".to_string(), vec![1u8; 10]);
+            fake.files
+                .insert("/root/second.bin".to_string(), vec![2u8; 10]);
+            fake.files
+                .insert("/root/third.bin".to_string(), vec![3u8; 10]);
+        }
+        let cli = test_cli();
+        let refusing = Arc::new(RefusingBind::default());
+        let refusing_owed: Arc<dyn ftp_client_gui_lib::delta_transport::ClassicFallbackMetadata> =
+            refusing.clone();
+        let refusal = BindRefusal::default();
+        let cancelled = AtomicBool::new(false);
+        let done = staged_sync_download_job(
+            Ok(WorkerFake::held(&state)),
+            "first.bin".to_string(),
+            first.to_string_lossy().into_owned(),
+            "/root/first.bin".to_string(),
+            refusing_owed,
+            None,
+            &cli,
+            None,
+            None,
+            &cancelled,
+            &refusal,
+        )
+        .await;
+        let failure = done.result.expect_err("a refused bind publishes nothing");
+        assert!(failure.contains("PinnedLoginRefused"), "{failure}");
+        assert!(
+            refusing.ran.load(Ordering::Relaxed),
+            "the classic read landed"
+        );
+        assert_eq!(std::fs::read(&first).unwrap(), b"old", "the old file stays");
+        let noted = refusal.current().expect("the leg notes the refusal");
+        assert!(noted.contains("PinnedLoginRefused"), "{noted}");
+        let served = state.lock().unwrap().served.len();
+
+        let next_bind = Arc::new(RecordedBind::default());
+        let next_owed: Arc<dyn ftp_client_gui_lib::delta_transport::ClassicFallbackMetadata> =
+            next_bind.clone();
+        let second = dir.path().join("second.bin");
+        let next = staged_sync_download_job(
+            Ok(WorkerFake::held(&state)),
+            "second.bin".to_string(),
+            second.to_string_lossy().into_owned(),
+            "/root/second.bin".to_string(),
+            next_owed,
+            None,
+            &cli,
+            None,
+            None,
+            &cancelled,
+            &refusal,
+        )
+        .await;
+        let skipped = next.result.expect_err("the next job is refused");
+        assert!(
+            skipped.starts_with("download second.bin: refused: "),
+            "{skipped}"
+        );
+        assert!(next.conn.is_some(), "the job gives its connection back");
+        assert_eq!(
+            state.lock().unwrap().served.len(),
+            served,
+            "no transfer ran"
+        );
+        assert!(!next_bind.ran.load(Ordering::Relaxed), "no bind ran");
+        assert!(!second.exists(), "nothing was written");
+
+        // A job in flight: its classic read runs, then the refusal another
+        // worker noted meanwhile stops it before its bind.
+        let late_bind = Arc::new(RecordedBind::default());
+        let late_owed: Arc<dyn ftp_client_gui_lib::delta_transport::ClassicFallbackMetadata> =
+            late_bind.clone();
+        let third = dir.path().join("third.bin");
+        std::fs::write(&third, b"old").unwrap();
+        let mut conn = WorkerFake::held(&state);
+        let late = download_staged_on(
+            &mut *conn,
+            &late_owed,
+            "/root/third.bin".to_string(),
+            third.to_string_lossy().into_owned(),
+            None,
+            &cli,
+            None,
+            None,
+            None,
+            &cancelled,
+            Some(&refusal),
+        )
+        .await
+        .expect_err("the refusal stops the job before its bind");
+        assert!(late.message.starts_with("refused: "), "{}", late.message);
+        assert!(!late.session_lost, "the connection stays usable");
+        assert_eq!(
+            state.lock().unwrap().served.len(),
+            served + 1,
+            "the classic read ran"
+        );
+        assert!(!late_bind.ran.load(Ordering::Relaxed), "no bind ran");
+        assert_eq!(std::fs::read(&third).unwrap(), b"old", "the old file stays");
+        SESSION_TRANSFERRED_BYTES.store(0, Ordering::Relaxed);
     }
 
     /// The `--immutable` size check compares only a size it can trust: not
@@ -111889,6 +113216,55 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
                 );
             }
         }
+    }
+
+    /// Codex L2 3536: `put -r` uploads no file from a download's private
+    /// stage folder, at any depth, and creates no remote folder for it.
+    #[test]
+    fn put_recursive_skips_a_download_stage_folder() {
+        let _session = SESSION_TRANSFER_TEST_LOCK.blocking_lock();
+        let dir = tempfile::tempdir().expect("temp dir");
+        let local = dir.path().join("up");
+        let stage = local.join(".aeroftp-fallback-dl-Ab12");
+        std::fs::create_dir_all(stage.join("nested")).unwrap();
+        std::fs::write(local.join(".aeroftp-fallback-dl-note"), b"published").unwrap();
+        std::fs::write(stage.join("file.bin"), b"staged").unwrap();
+        std::fs::write(stage.join("nested").join("deep.bin"), b"staged").unwrap();
+        let cli = Cli {
+            quiet: true,
+            parallel: 1,
+            ..test_cli()
+        };
+        let state = WorkerFake::state();
+        let local = local.to_string_lossy().into_owned();
+        let code = run_on_fake(&state, || async {
+            cmd_put_recursive(
+                "memory://",
+                &local,
+                Some("/root"),
+                false,
+                &cli,
+                OutputFormat::Text,
+                Arc::new(AtomicBool::new(false)),
+            )
+            .await
+        });
+        let st = state.lock().unwrap();
+        assert_eq!(code, 0, "{:?}", st.served);
+        assert_eq!(
+            st.files,
+            HashMap::from([(
+                "/root/.aeroftp-fallback-dl-note".to_string(),
+                b"published".to_vec()
+            )])
+        );
+        assert!(
+            !st.mkdirs
+                .iter()
+                .any(|(_, path, _)| path.contains(".aeroftp-")),
+            "{:?}",
+            st.mkdirs
+        );
     }
 
     /// `put -r` to a provider without a transfer pool (Internxt, MEGA, Filen
@@ -113025,6 +114401,63 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
             }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// A sync's staged downloads end on a bind refused its login before any
+    /// job takes a connection again. With one worker and more jobs than a
+    /// connection serves, the jobs after the refusal used to run their check
+    /// on the held connection and, past `WORKER_CONNECTION_MAX_JOBS`, the
+    /// worker dialled a new one: one more login on the server that refused
+    /// it. The queue reads the refusal first: one dial in all, and every job
+    /// after the refused one ends refused, with no connection.
+    #[cfg(feature = "aerorsync")]
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_refused_bind_ends_the_staged_queue_before_any_dial() {
+        let state = WorkerFake::state();
+        let refusal = BindRefusal::default();
+        let total = WORKER_CONNECTION_MAX_JOBS as usize + 1;
+        let ran_with_a_connection = std::cell::Cell::new(0usize);
+        let results = run_on_worker_connections_until(
+            None,
+            1,
+            job_paths(total),
+            &AtomicBool::new(false),
+            None,
+            || {
+                refusal
+                    .current()
+                    .map(|refused| format!("refused: {refused}"))
+            },
+            WorkerFake::dial(&state),
+            |conn, path| {
+                let refusal = refusal.clone();
+                let ran = &ran_with_a_connection;
+                async move {
+                    let conn = match conn {
+                        Ok(conn) => conn,
+                        Err(err) => return WorkerJobDone::without_transfer(None, err),
+                    };
+                    ran.set(ran.get() + 1);
+                    refusal.note("native hard rejection (PinnedLoginRefused): refused");
+                    WorkerJobDone::from_transfer(
+                        conn,
+                        Err::<(), _>(TransferOnError::about_the_file(format!(
+                            "{path}: PinnedLoginRefused"
+                        ))),
+                        |()| path,
+                        |err| err,
+                    )
+                }
+            },
+        )
+        .await;
+        assert_eq!(state.lock().unwrap().dial_attempts, 1, "one login in all");
+        assert_eq!(ran_with_a_connection.get(), 1, "only the first job ran");
+        let refused = results
+            .iter()
+            .filter(|r| r.as_ref().err().is_some_and(|e| e.starts_with("refused: ")))
+            .count();
+        assert_eq!(refused, total - 1, "{results:?}");
     }
 
     /// A worker's strikes count the failures since its last job that kept its
@@ -119176,6 +120609,45 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
         assert_eq!((same.uploaded, same.skipped), (0, 1));
     }
 
+    #[test]
+    fn upload_delete_keeps_the_stage_subtree_and_a_regular_file_with_its_prefix() {
+        let fixture = FilesFromFixture::new();
+        fixture.local_file(".aeroftp-fallback-dl-note", 1);
+        fixture.local_file("published", 1);
+        std::fs::create_dir(Path::new(&fixture.local()).join(".aeroftp-fallback-dl-active"))
+            .unwrap();
+        fixture.local_file(".aeroftp-fallback-dl-active/partial", 1);
+        std::fs::create_dir(Path::new(&fixture.local()).join(".aeroftp-fallback-dl-collision"))
+            .unwrap();
+        let remote = MemTreeProvider::tree(&[
+            (".aeroftp-fallback-dl-note", 1),
+            ("published", 1),
+            (".aeroftp-fallback-dl-active/remote-only", 3),
+            (".aeroftp-fallback-dl-collision", 5),
+        ]);
+        let stats =
+            plan_sync_with_delete(remote, &fixture.local(), "upload", &test_cli(), None, None);
+        assert_eq!(stats.exit_code, 0);
+        assert_eq!((stats.deleted, stats.uploaded, stats.skipped), (0, 0, 2));
+    }
+
+    #[test]
+    fn old_reconcile_cannot_delete_a_remote_copy_of_a_present_stage_named_file() {
+        let fixture = FilesFromFixture::new();
+        fixture.local_file(".aeroftp-fallback-dl-note", 1);
+        let plan = fixture.dir.path().join("old.json");
+        std::fs::write(&plan, r#"{"status":"ok","groups":{"missing_local":[{"path":".aeroftp-fallback-dl-note","remote_size":1}]}}"#).unwrap();
+        let stats = plan_sync_with_delete(
+            MemTreeProvider::root_files(&[(".aeroftp-fallback-dl-note", 1)]),
+            &fixture.local(),
+            "upload",
+            &test_cli(),
+            None,
+            plan.to_str(),
+        );
+        assert_eq!((stats.exit_code, stats.deleted), (0, 0));
+    }
+
     /// The data-loss case: `sync --direction upload --delete --files-from`
     /// must not plan a single remote delete outside the list. Remote a.txt and
     /// b.txt, local a.txt, the list a.txt: nothing is left to do. The pooled
@@ -120484,6 +121956,63 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
         assert_eq!(boundaries.unbounded, Some("invalid_exclude"));
     }
 
+    /// Codex L2 3536: a download's private stage folder holds files that are
+    /// not content yet (a classic fallback in flight, or one a crash left
+    /// behind). With no exclude configured, the sync scan, the reconcile scan
+    /// and the watch filter leave every file under it out, at any depth, and
+    /// keep its sibling.
+    #[test]
+    fn a_download_stage_folder_never_enters_a_local_scan() {
+        let dir = tempfile::tempdir().expect("scratch directory");
+        std::fs::create_dir_all(dir.path().join("sub")).expect("sub");
+        std::fs::write(
+            dir.path().join("sub").join(".aeroftp-fallback-dl-note"),
+            b"published",
+        )
+        .expect("file");
+        let mut staged = Vec::new();
+        for stage in [".aeroftp-fallback-dl-Ab12", ".aeroftp-proton-bulk-Cd34"] {
+            let folder = dir.path().join("sub").join(stage);
+            std::fs::create_dir_all(folder.join("nested")).expect("stage folder");
+            for relative in ["file.bin", "nested/deep.bin"] {
+                std::fs::write(folder.join(relative), b"staged").expect("staged file");
+                staged.push(folder.join(relative));
+            }
+        }
+        let root = dir.path().to_str().expect("utf-8 root");
+        let exclude = SyncExcludes::default();
+        let filter = SyncLocalFilter {
+            max_depth: 100,
+            exclude: &exclude,
+        };
+
+        let scan = scan_sync_local(root, &filter);
+        let synced: Vec<&str> = scan.entries.iter().map(|(p, _, _)| p.as_str()).collect();
+        assert_eq!(synced, vec!["sub/.aeroftp-fallback-dl-note"], "sync scan");
+        assert!(scan.completeness.is_complete());
+
+        let (entries, completeness, _) = scan_local_tree_with_progress(
+            root,
+            &ftp_client_gui_lib::sync_core::ScanOptions::default(),
+            &None,
+        );
+        assert!(completeness.is_complete());
+        assert!(
+            entries
+                .iter()
+                .any(|e| e.rel_path == "sub/.aeroftp-fallback-dl-note")
+                && !entries.iter().any(|e| inside_download_stage(&e.rel_path)),
+            "reconcile scan: {:?}",
+            entries.iter().map(|e| &e.rel_path).collect::<Vec<_>>()
+        );
+
+        assert!(filter.keeps("sub/.aeroftp-fallback-dl-note"));
+        assert!(!filter.keeps("sub/.aeroftp-fallback-dl-Ab12/file.bin"));
+        let cycle =
+            incremental_local_scan(dir.path(), &staged, &WatchLocalSnapshot::default(), &filter);
+        assert!(cycle.entries.is_empty(), "watch cycle: {:?}", cycle.entries);
+    }
+
     /// `reconcile` walks the local tree with `scan_local_tree_with_progress`.
     /// A directory it cannot read must leave that scan incomplete: its files
     /// would otherwise be reported as missing locally.
@@ -120960,9 +122489,15 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
             }),
         );
 
-        let loaded =
-            load_sync_plan_from_reconcile(&plan, "upload", true, None, &SyncExcludes::default())
-                .unwrap_or_else(|_| panic!("a summary in the earlier format must load"));
+        let loaded = load_sync_plan_from_reconcile(
+            Path::new("."),
+            &plan,
+            "upload",
+            true,
+            None,
+            &SyncExcludes::default(),
+        )
+        .unwrap_or_else(|_| panic!("a summary in the earlier format must load"));
 
         assert_eq!(loaded.to_delete_remote, vec!["b.txt"]);
     }

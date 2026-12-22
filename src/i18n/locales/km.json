@@ -2307,7 +2307,8 @@
             "discoverDosyaSftp": "Dosya តាម SFTP ជាមួយសោ API (5 GB ឥតគិតថ្លៃ, មិនត្រូវការកាត)",
             "dosyaDesc": "ឃ្លាំងផ្ទុកលើពពក ដែលមានធុងសំរាម កំណែ និងតំណចែករំលែក (5 GB ឥតគិតថ្លៃ, មិនត្រូវការកាត)",
             "dosyaTooltip": "API ដើមរបស់ Dosya: ភ្ជាប់ដោយប្រើសោ API dos_ ពី ប្រវត្តិរូប > សោ API",
-            "discoverDosyaApi": "Dosya តាម API ដើមរបស់វា ជាមួយសោ API: ធុងសំរាម កំណែ និងតំណចែករំលែក (5 GB ឥតគិតថ្លៃ, មិនត្រូវការកាត)"
+            "discoverDosyaApi": "Dosya តាម API ដើមរបស់វា ជាមួយសោ API: ធុងសំរាម កំណែ និងតំណចែករំលែក (5 GB ឥតគិតថ្លៃ, មិនត្រូវការកាត)",
+            "sponsorProgram": "{provider} គាំទ្រ AeroFTP តាមរយៈ {program}។"
         },
         "shortcuts": {
             "title": "ផ្លូវកាត់ក្តារចុច",

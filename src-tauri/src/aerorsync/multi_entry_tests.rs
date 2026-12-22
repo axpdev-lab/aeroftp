@@ -3613,6 +3613,13 @@ mod b3_2_reactive {
             tree_delta_grammar(&LiteralCompression::Deflate),
             TreeDeltaGrammar::Compressed
         );
+        // A compressor this client cannot decode still makes the stock
+        // sender use the compressed grammar (`token.c` `send_token`):
+        // parsing it as raw int32 tokens would misread every record.
+        assert_eq!(
+            tree_delta_grammar(&LiteralCompression::Unsupported("lz4".to_string())),
+            TreeDeltaGrammar::Compressed
+        );
     }
     /// Stall timeout of the reactive mock: when the generator waits for an
     /// event the capture cannot release, the read fails with this error
@@ -6288,11 +6295,12 @@ AERORSYNC_CASEFOLD_DIR="$1/cf" exec timeout -k 5 120 "$2" --exact "$3" --nocaptu
         async fn a_link_a_directory_cannot_replace_is_kept() {
             use crate::aerorsync::tree_driver::{
                 on_prepare, PrepareStage, FAIL_LINK_MKDIR, FAIL_LINK_RESTORE,
+                FAIL_PARKED_DIR_REMOVE,
             };
             let first = format!(".aerorsync-aside-{}-0", std::process::id());
             let filled = format!(".aerorsync-aside-{}-1", std::process::id());
             let used = format!(".aerorsync-aside-{}-2", std::process::id());
-            for case in ["free", "taken", "not restored"] {
+            for case in ["free", "taken", "not restored", "restored, directory left"] {
                 let content = b"child of the new directory".to_vec();
                 let dest = tempfile::tempdir().unwrap();
                 let elsewhere = tempfile::tempdir().unwrap();
@@ -6314,6 +6322,10 @@ AERORSYNC_CASEFOLD_DIR="$1/cf" exec timeout -k 5 120 "$2" --exact "$3" --nocaptu
                             // Something else takes the name: the mkdir fails.
                             "taken" => std::fs::write(&at, b"in the way").unwrap(),
                             "free" => FAIL_LINK_MKDIR.with(|f| f.set(true)),
+                            "restored, directory left" => {
+                                FAIL_LINK_MKDIR.with(|f| f.set(true));
+                                FAIL_PARKED_DIR_REMOVE.with(|f| f.set(true));
+                            }
                             _ => {
                                 FAIL_LINK_MKDIR.with(|f| f.set(true));
                                 FAIL_LINK_RESTORE.with(|f| f.set(true));
@@ -6369,6 +6381,23 @@ AERORSYNC_CASEFOLD_DIR="$1/cf" exec timeout -k 5 120 "$2" --exact "$3" --nocaptu
                     want.sort();
                     assert_eq!(names_in(s.dest.path()), want, "nothing parked is left");
                     assert!(outcome.warnings.is_empty(), "{:?}", outcome.warnings);
+                    continue;
+                }
+                // Internal review of the merge with main: the empty
+                // directory a put-back link leaves was removed without a
+                // word when the removal failed.
+                if case == "restored, directory left" {
+                    assert_eq!(std::fs::read_link(&d).unwrap(), elsewhere.path());
+                    let left = s.dest.path().join(&used);
+                    assert!(left.is_dir(), "{case}: the directory is left");
+                    assert_eq!(std::fs::read_dir(&left).unwrap().count(), 0, "{case}");
+                    assert_eq!(outcome.warnings.len(), 1, "{:?}", outcome.warnings);
+                    assert!(
+                        outcome.warnings[0].contains("could not be removed")
+                            && outcome.warnings[0].contains(&used),
+                        "{:?}",
+                        outcome.warnings
+                    );
                     continue;
                 }
                 if case == "taken" {
@@ -6504,14 +6533,19 @@ AERORSYNC_CASEFOLD_DIR="$1/cf" exec timeout -k 5 120 "$2" --exact "$3" --nocaptu
         #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
         #[tokio::test]
         async fn a_parked_link_is_removed_only_where_only_its_owner_writes() {
-            use crate::aerorsync::tree_driver::{on_prepare, PrepareStage};
+            use crate::aerorsync::tree_driver::{
+                on_prepare, PrepareStage, FAIL_PARKED_DIR_REMOVE, FAIL_PARKED_LINK_REMOVE,
+            };
             use std::os::unix::fs::PermissionsExt;
             let aside = format!(".aerorsync-aside-{}-0", std::process::id());
             for case in [
                 "owner only",
                 "opened to others",
                 "exposed when made",
+                "exposed, directory left",
                 "same user after the check",
+                "link removal fails",
+                "parking directory removal fails",
             ] {
                 let content = b"child of the new directory".to_vec();
                 let dest = tempfile::tempdir().unwrap();
@@ -6526,13 +6560,23 @@ AERORSYNC_CASEFOLD_DIR="$1/cf" exec timeout -k 5 120 "$2" --exact "$3" --nocaptu
                         std::fs::set_permissions(&held, std::fs::Permissions::from_mode(0o755))
                             .unwrap();
                     }
-                    PrepareStage::AsideMkdir if case == "exposed when made" => {
+                    PrepareStage::AsideMkdir if case.starts_with("exposed") => {
                         std::fs::set_permissions(&held, std::fs::Permissions::from_mode(0o755))
                             .unwrap();
+                        if case == "exposed, directory left" {
+                            FAIL_PARKED_DIR_REMOVE.with(|f| f.set(true));
+                        }
                     }
                     PrepareStage::ParkedChecked => {
                         let md = std::fs::metadata(&held).unwrap();
                         *seen.lock().unwrap() = Some(md.permissions().mode() & 0o777);
+                        match case {
+                            "link removal fails" => FAIL_PARKED_LINK_REMOVE.with(|f| f.set(true)),
+                            "parking directory removal fails" => {
+                                FAIL_PARKED_DIR_REMOVE.with(|f| f.set(true))
+                            }
+                            _ => {}
+                        }
                         if case == "same user after the check" {
                             let sentinel = held.join("sentinel");
                             std::fs::write(&sentinel, b"put there after the check").unwrap();
@@ -6551,7 +6595,7 @@ AERORSYNC_CASEFOLD_DIR="$1/cf" exec timeout -k 5 120 "$2" --exact "$3" --nocaptu
                     echo(0, DIR_ITEM_IFLAGS, &mut ns),
                 ));
                 // An entry whose parent failed is never requested.
-                if case != "exposed when made" {
+                if !case.starts_with("exposed") {
                     events.push(ReplayEvent::ItemAnswer(
                         1,
                         file_answer(1, &content, &mut ns),
@@ -6561,6 +6605,35 @@ AERORSYNC_CASEFOLD_DIR="$1/cf" exec timeout -k 5 120 "$2" --exact "$3" --nocaptu
                 let s = run_session_in(false, events, 3, dest).await;
                 let outcome = s.outcome.expect("the session completes");
                 let d = s.dest.path().join("d");
+                // Internal review of the merge with main: an exposed
+                // directory that cannot be removed is named, not passed over.
+                if case == "exposed, directory left" {
+                    assert_eq!(
+                        row(&outcome, 0),
+                        EntryResult::Failed(EntryFailure::LocalIo),
+                        "{case}"
+                    );
+                    assert_eq!(std::fs::read_link(&d).unwrap(), elsewhere.path(), "{case}");
+                    assert!(s.dest.path().join(&aside).is_dir(), "{case}: left");
+                    assert_eq!(outcome.warnings.len(), 2, "{:?}", outcome.warnings);
+                    assert!(
+                        outcome
+                            .warnings
+                            .iter()
+                            .any(|w| w.contains("could not be removed") && w.contains(&aside)),
+                        "{:?}",
+                        outcome.warnings
+                    );
+                    assert!(
+                        outcome
+                            .warnings
+                            .iter()
+                            .any(|w| w.contains("not closed to other users")),
+                        "{:?}",
+                        outcome.warnings
+                    );
+                    continue;
+                }
                 if case == "exposed when made" {
                     assert_eq!(
                         row(&outcome, 0),
@@ -6587,6 +6660,34 @@ AERORSYNC_CASEFOLD_DIR="$1/cf" exec timeout -k 5 120 "$2" --exact "$3" --nocaptu
                     assert_eq!(*checked.lock().unwrap(), Some(0o700), "checked at 0700");
                     assert_eq!(names_in(s.dest.path()), vec![std::ffi::OsString::from("d")]);
                     assert!(outcome.warnings.is_empty(), "{:?}", outcome.warnings);
+                    continue;
+                }
+                // Ally L2 on #1648: a removal that fails after the checks
+                // was taken for a clean one and its warning dropped.
+                if case == "link removal fails" {
+                    assert_eq!(*checked.lock().unwrap(), Some(0o700), "{case}");
+                    assert_eq!(std::fs::read_link(&parked).unwrap(), elsewhere.path());
+                    assert_eq!(outcome.warnings.len(), 1, "{:?}", outcome.warnings);
+                    assert!(
+                        outcome.warnings[0].contains("the link could not be removed")
+                            && outcome.warnings[0].contains(&aside),
+                        "{:?}",
+                        outcome.warnings
+                    );
+                    continue;
+                }
+                if case == "parking directory removal fails" {
+                    assert_eq!(*checked.lock().unwrap(), Some(0o700), "{case}");
+                    let held = s.dest.path().join(&aside);
+                    assert!(held.is_dir(), "{case}: the parking directory is left");
+                    assert_eq!(std::fs::read_dir(&held).unwrap().count(), 0, "{case}");
+                    assert_eq!(outcome.warnings.len(), 1, "{:?}", outcome.warnings);
+                    assert!(
+                        outcome.warnings[0].contains("the link was removed")
+                            && outcome.warnings[0].contains(&aside),
+                        "{:?}",
+                        outcome.warnings
+                    );
                     continue;
                 }
                 assert_eq!(*checked.lock().unwrap(), None, "{case}: never removed");

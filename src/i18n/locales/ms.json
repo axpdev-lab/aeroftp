@@ -2307,7 +2307,8 @@
             "discoverDosyaSftp": "Dosya melalui SFTP dengan kunci API (5 GB percuma, tanpa kad)",
             "dosyaDesc": "Storan awan dengan tong sampah, versi dan pautan kongsi (5 GB percuma, tanpa kad)",
             "dosyaTooltip": "API asli Dosya: sambung dengan kunci API dos_ daripada Profil > Kunci API",
-            "discoverDosyaApi": "Dosya melalui API aslinya dengan kunci API: tong sampah, versi dan pautan kongsi (5 GB percuma, tanpa kad)"
+            "discoverDosyaApi": "Dosya melalui API aslinya dengan kunci API: tong sampah, versi dan pautan kongsi (5 GB percuma, tanpa kad)",
+            "sponsorProgram": "{provider} menyokong AeroFTP melalui {program}."
         },
         "shortcuts": {
             "title": "Pintasan Papan Kekunci",

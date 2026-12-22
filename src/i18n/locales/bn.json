@@ -2307,7 +2307,8 @@
             "discoverDosyaSftp": "API কী সহ SFTP-এর মাধ্যমে Dosya (5 GB বিনামূল্যে, কার্ড লাগবে না)",
             "dosyaDesc": "ট্র্যাশ, সংস্করণ ও শেয়ার লিঙ্ক সহ ক্লাউড স্টোরেজ (5 GB বিনামূল্যে, কার্ড লাগবে না)",
             "dosyaTooltip": "Dosya নেটিভ API: প্রোফাইল > API কী থেকে একটি dos_ API কী দিয়ে সংযোগ করুন",
-            "discoverDosyaApi": "API কী সহ নেটিভ API-এর মাধ্যমে Dosya: ট্র্যাশ, সংস্করণ ও শেয়ার লিঙ্ক (5 GB বিনামূল্যে, কার্ড লাগবে না)"
+            "discoverDosyaApi": "API কী সহ নেটিভ API-এর মাধ্যমে Dosya: ট্র্যাশ, সংস্করণ ও শেয়ার লিঙ্ক (5 GB বিনামূল্যে, কার্ড লাগবে না)",
+            "sponsorProgram": "{provider} {program}-এর মাধ্যমে AeroFTP-কে সহায়তা করে।"
         },
         "shortcuts": {
             "title": "কীবোর্ড শর্টকাট",
