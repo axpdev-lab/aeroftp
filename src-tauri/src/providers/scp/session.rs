@@ -1087,6 +1087,18 @@ where
                 )));
             }
         }
+        // The command ends in `:`, so whatever `find` met on the way it exits
+        // with 0 once it ran: any other status is a search that did not
+        // happen, or not to the end (the server refused the command).
+        let status = tokio::time::timeout(self.io_timeout, &mut exec.exit_rx)
+            .await
+            .map_err(|_| ProviderError::Timeout)?
+            .unwrap_or(crate::ssh_exec::EXIT_ABNORMAL);
+        if status != 0 {
+            return Err(ProviderError::ServerError(format!(
+                "search {root}: the server did not run it to the end (exit status {status})"
+            )));
+        }
         Ok(found)
     }
 }
@@ -1129,7 +1141,119 @@ fn parse_df(stdout: &[u8]) -> Option<(u64, u64, u64)> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_df;
+    use super::*;
+
+    struct AnyHost;
+
+    impl Handler for AnyHost {
+        type Error = russh::Error;
+        async fn check_server_key(
+            &mut self,
+            _key: &russh::keys::PublicKeyOrCertificate,
+        ) -> Result<bool, Self::Error> {
+            Ok(true)
+        }
+    }
+
+    /// Runs the check of the folder; answers `find` with two paths and an
+    /// exit status, or, with `None`, refuses it.
+    #[derive(Clone, Copy)]
+    struct Finds(Option<u32>);
+
+    impl russh::server::Handler for Finds {
+        type Error = russh::Error;
+
+        async fn auth_none(&mut self, _user: &str) -> Result<russh::server::Auth, Self::Error> {
+            Ok(russh::server::Auth::Accept)
+        }
+
+        async fn channel_open_session(
+            &mut self,
+            _channel: russh::Channel<russh::server::Msg>,
+            reply: russh::server::ChannelOpenHandle,
+            _session: &mut russh::server::Session,
+        ) -> Result<(), Self::Error> {
+            reply.accept().await;
+            Ok(())
+        }
+
+        async fn exec_request(
+            &mut self,
+            channel: russh::ChannelId,
+            data: &[u8],
+            session: &mut russh::server::Session,
+        ) -> Result<(), Self::Error> {
+            let is_find = String::from_utf8_lossy(data).contains("find -H");
+            let status = match (is_find, self.0) {
+                (false, _) => 0,
+                (true, Some(status)) => status,
+                (true, None) => return session.channel_failure(channel),
+            };
+            session.channel_success(channel)?;
+            if is_find {
+                session.data(channel, b"/d/a.txt\0/d/b.txt\0".to_vec())?;
+            }
+            session.exit_status_request(channel, status)?;
+            session.eof(channel)?;
+            session.close(channel)
+        }
+    }
+
+    /// The search of `/d` on such a server, at most `limit` paths.
+    async fn search(server: Finds, limit: usize) -> Result<Vec<Vec<u8>>, ProviderError> {
+        let host_key =
+            russh::keys::PrivateKey::random(&mut rand_010::rng(), russh::keys::Algorithm::Ed25519)
+                .unwrap();
+        let config = Arc::new(russh::server::Config {
+            keys: vec![host_key],
+            ..Default::default()
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            if let Ok(running) = russh::server::run_stream(config, stream, server).await {
+                let _ = running.await;
+            }
+        });
+        let mut client =
+            russh::client::connect(Arc::new(russh::client::Config::default()), address, AnyHost)
+                .await
+                .unwrap();
+        client.authenticate_none("any").await.unwrap();
+        let session = ScpSession {
+            handle: Arc::new(TokioMutex::new(client)),
+            channels: Arc::new(Semaphore::new(CHANNELS_PER_CONNECTION)),
+            probe: Probe::default(),
+            io_timeout: Duration::from_secs(20),
+            upload_limit_bps: Arc::new(AtomicU64::new(0)),
+            download_limit_bps: Arc::new(AtomicU64::new(0)),
+        };
+        session.find_paths("/d", &mut |_| true, limit).await
+    }
+
+    /// A server that runs the check of the folder and then refuses `find`,
+    /// or ends it early, is an error and never a search with no matches.
+    #[tokio::test]
+    async fn a_search_the_server_does_not_run_is_an_error() {
+        for server in [Finds(None), Finds(Some(137))] {
+            let error = search(server, 500).await.unwrap_err();
+            assert!(matches!(error, ProviderError::ServerError(_)), "{error}");
+        }
+    }
+
+    /// The status counts only for a search read to its end.
+    #[tokio::test]
+    async fn a_search_returns_its_paths_and_stops_at_the_limit() {
+        assert_eq!(
+            search(Finds(Some(0)), 500).await.unwrap(),
+            [b"/d/a.txt".to_vec(), b"/d/b.txt".to_vec()]
+        );
+        assert_eq!(
+            search(Finds(Some(137)), 1).await.unwrap(),
+            [b"/d/a.txt".to_vec()]
+        );
+    }
 
     #[test]
     fn free_space_leaves_out_the_blocks_reserved_for_root() {
