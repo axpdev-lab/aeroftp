@@ -2729,6 +2729,8 @@ const App: React.FC = () => {
   // Wrapper: ActivityLog gets clean messages, Debug Panel gets full details via console
   // Built from functions that keep their identity, so `notify` changes only
   // with the toast setting: about 50 callbacks and effects of App depend on it.
+  // The setting governs success, info and warning toasts. An error always shows:
+  // without it a refused action looks as if nothing had happened.
   const notify = React.useMemo(() => ({
     success: (title: string, message?: string): string | null => {
       logActivity('INFO', message ? `${title}: ${message}` : title, 'success');
@@ -2746,7 +2748,7 @@ const App: React.FC = () => {
       // Activity log: short title only. Debug panel: full details via console.error
       logActivity('INFO', message ? `${safeTitle}: ${message}` : safeTitle, 'error');
       if (message) console.error(`[ERROR] ${safeTitle}: ${message}`);
-      return showToastNotifications ? toastError(safeTitle, message) : null;
+      return toastError(safeTitle, message);
     },
     // Toast + Debug panel only, NO Activity Log line: for failures whose log
     // line was already written, so the log keeps exactly one entry per failure.
@@ -2754,7 +2756,7 @@ const App: React.FC = () => {
       const safeTitle = sanitizeTransferErrorText(title);
       const message = rawMessage === undefined ? undefined : sanitizeTransferErrorText(rawMessage);
       if (message) console.error(`[ERROR] ${safeTitle}: ${message}`);
-      return showToastNotifications ? toastError(safeTitle, message) : null;
+      return toastError(safeTitle, message);
     },
     info: (title: string, message?: string): string | null => {
       logActivity('INFO', message ? `${title}: ${message}` : title, 'success');
@@ -3291,10 +3293,10 @@ const App: React.FC = () => {
           }
         | undefined;
       if (!detail?.title) return;
-      // Ambient toasts honour the user's notifications setting, but a direct
-      // user-action failure (e.g. eject failed) marked `important` must always
-      // surface, otherwise the click looks like it silently did nothing.
-      if (!showToastNotifications && !detail.important) return;
+      // Ambient toasts honour the user's notifications setting, but an error, or
+      // a notice marked `important`, must always surface, otherwise the click
+      // looks like it silently did nothing.
+      if (!showToastNotifications && !detail.important && detail.type !== 'error') return;
       const type = detail.type || 'info';
       if (detail.action) {
         addToastWithAction(
@@ -7948,8 +7950,6 @@ const App: React.FC = () => {
       // An empty list would read as "nothing matches".
       setRemoteSearchResults([]);
       notify.error(t('common.error'), String(error));
-      // With notifications off too: the empty panel alone would say the same.
-      if (!showToastNotifications) toastError(t('common.error'), String(error));
     } finally {
       finish();
     }
@@ -8854,13 +8854,12 @@ const App: React.FC = () => {
 
   // A failed connect says why on its own log row. It used to say "Check
   // credentials" for every failure, a server that refused SFTP included. The
-  // reason is logged once: the toast, when toasts are on, is the only other
-  // notice of it.
+  // reason is logged once: the toast is the only other notice of it.
   const reportConnectFailure = (logId: string, error: unknown) => {
     const reason = String(error);
     humanLog.updateEntry(logId, { status: 'error', message: t('toast.connectionFailed', { error: reason }) });
     console.error(`[ERROR] connect failed: ${reason}`);
-    if (showToastNotifications) toastError(t('connection.connectionFailed'), reason);
+    toastError(t('connection.connectionFailed'), reason);
   };
 
   const logConnectionSuccess = (
