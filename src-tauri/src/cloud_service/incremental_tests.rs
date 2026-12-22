@@ -1149,7 +1149,7 @@ async fn one_way_update_watcher_keeps_and_reports_untracked_destinations_every_p
                 preserve_remote_deletes: false,
                 ..pair(root.path())
             };
-            let remote = MemRemote::new();
+            let mut remote = MemRemote::new();
             remote.state().bulk = bulk;
             let mut index = empty_index(&config);
             synced(
@@ -1290,7 +1290,7 @@ async fn update_freshness_guard_covers_single_and_real_bulk_and_preserves_prior_
                 },
                 ..pair(root.path())
             };
-            let remote = MemRemote::new();
+            let mut remote = MemRemote::new();
             remote.state().bulk = bulk;
             let mut prior = empty_index(&config);
             for name in ["a", "b", "c"] {
@@ -1450,7 +1450,7 @@ async fn update_rechecks_local_parent_and_root_after_async_stat() {
                 sync_direction: CompareDirection::RemoteToLocal,
                 ..pair(&root)
             };
-            let remote = MemRemote::new();
+            let mut remote = MemRemote::new();
             if !delete {
                 remote.put("/remote/sub/f", b"new source", SYNCED_AT + 100);
             }
@@ -1730,7 +1730,7 @@ async fn update_watcher_skip_does_not_create_future_delete_authority() {
                 },
                 ..pair(root.path())
             };
-            let remote = MemRemote::new();
+            let mut remote = MemRemote::new();
             let mut index = empty_index(&config);
             synced(&mut index, &remote, root.path(), "keep", b"keep");
             std::fs::write(root.path().join("photo"), b"local").unwrap();
@@ -3315,7 +3315,7 @@ fn an_aerocloud_save_after_a_gui_sync_retires_a_path_is_refused() {
                     let root = tempfile::tempdir().unwrap();
                     let config = pair(root.path());
                     let local_str = config.local_folder.to_string_lossy().to_string();
-                    let remote = MemRemote::new();
+                    let mut remote = MemRemote::new();
                     let mut initial = empty_index(&config);
                     synced(&mut initial, &remote, root.path(), "kept.txt", b"v1");
                     synced(&mut initial, &remote, root.path(), "retired.txt", b"gone");
@@ -5942,7 +5942,7 @@ fn post_promotion_crash_recovery_preserves_backup_notice_across_prefer_remote_pr
             set_mtime(&target, SYNCED_AT);
             set_mtime(&sibling, SYNCED_AT);
 
-            let remote = MemRemote::new();
+            let mut remote = MemRemote::new();
             remote.put("/remote/report.txt", b"local-orig", SYNCED_AT);
             remote.put("/remote/other.txt", b"other-v1", SYNCED_AT);
 
@@ -6075,7 +6075,7 @@ fn post_promotion_crash_recovery_preserves_backup_notice_across_prefer_remote_pr
 
             let svc = CloudService::new();
             svc.init(cfg.clone()).await;
-            let remote = MemRemote::new();
+            let mut remote = MemRemote::new();
             let cmp = crate::sync::FileComparison {
                 relative_path: "same.txt".to_string(),
                 local_relative_path: Some("same.txt".to_string()),
@@ -6164,7 +6164,7 @@ fn round4_bulk_recovery_full_incremental_unsettled_sync_now_and_delete_local_mut
             .unwrap();
             assert_eq!(tok.len(), 1);
 
-            let remote = MemRemote::new();
+            let mut remote = MemRemote::new();
             remote.state().bulk = true;
             remote.put("/remote/fenced.txt", b"remote-fenced-v1", SYNCED_AT + 20);
 
@@ -6272,7 +6272,7 @@ fn round4_bulk_recovery_full_incremental_unsettled_sync_now_and_delete_local_mut
             set_mtime(&fenced_p, SYNCED_AT);
             set_mtime(&peer_p, SYNCED_AT);
 
-            let remote = MemRemote::new();
+            let mut remote = MemRemote::new();
             remote.put("/remote/fenced.txt", b"orig-fenced", SYNCED_AT);
             remote.put("/remote/peer.txt", b"orig-peer", SYNCED_AT);
 
@@ -6376,7 +6376,7 @@ fn round4_bulk_recovery_full_incremental_unsettled_sync_now_and_delete_local_mut
             )
             .unwrap();
 
-            let remote = MemRemote::new();
+            let mut remote = MemRemote::new();
             remote.state().bulk = true;
             remote.state().mutate_during_bulk =
                 Some((unsettled_p.clone(), b"mutated-while-uploading-v2".to_vec()));
@@ -6429,7 +6429,7 @@ fn round4_bulk_recovery_full_incremental_unsettled_sync_now_and_delete_local_mut
             set_mtime(&keep_p, SYNCED_AT);
             set_mtime(&gone_p, SYNCED_AT);
 
-            let remote = MemRemote::new();
+            let mut remote = MemRemote::new();
 
             let svc0 = CloudService::new();
             svc0.init(cfg.clone()).await;
@@ -6487,7 +6487,7 @@ fn round4_bulk_recovery_full_incremental_unsettled_sync_now_and_delete_local_mut
             std::fs::write(&blocker, b"file-blocks-mkdir").unwrap();
             let svc_dir_err = CloudService::new();
             svc_dir_err.init(cfg.clone()).await;
-            let remote = MemRemote::new();
+            let mut remote = MemRemote::new();
             let dir_cmp = crate::sync::FileComparison {
                 relative_path: "blocked_dir".to_string(),
                 local_relative_path: Some("blocked_dir".to_string()),
