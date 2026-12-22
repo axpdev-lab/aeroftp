@@ -2931,14 +2931,17 @@ describe('The quota refresh an upload schedules', () => {
 
     /** App's real upload refresh in the render that shows tab A, on one
      *  backend: `answer` is what its usage call says (B's once B is live). */
-    async function uploadRig(answer: { used: number; total: number }) {
+    async function uploadRig(answer: { used: number; total: number } | Error) {
         vi.useFakeTimers();
         const store = new Map<string, Record<string, unknown>>([['A', structuredClone(profileA)], ['B', structuredClone(profileB)]]);
         const refs = { quotaVersionRef: { current: 3 }, quotaConnectionRef: { current: 7 }, scanInFlightRef: { current: false }, quotaRefreshTimer: { current: null } };
         const shown: unknown[] = [];
         const backend = { answer };
         const invoke = vi.fn(async (command: string) => {
-            if (command === 'provider_storage_info') return { ...backend.answer, free: 0 };
+            if (command === 'provider_storage_info') {
+                if (backend.answer instanceof Error) throw backend.answer.message;
+                return { ...backend.answer, free: 0 };
+            }
             if (command === 'provider_bucket_encryption') return { state: 'unknown' };
             if (command === 'provider_scan_used') return { used: 10, file_count: 1, dir_count: 0, truncated: false, method: 'bfs' };
             return undefined;
@@ -3024,6 +3027,42 @@ describe('The quota refresh an upload schedules', () => {
         expect(rig.shown[rig.shown.length - 1]).toMatchObject({ used: 5, total: 100 });
         expect(rig.store.get('A')!.lastQuota).toMatchObject({ used: 5, total: 100, usedSource: 'api' });
         expect(rig.store.get('B')).toEqual(profileB);
+    });
+
+    // Review of the bundle (Bam, Q1): a server that reports no quota is
+    // refused by the backend, and still shows what the profile knows.
+    describe('on a WebDAV server that reports no quota', () => {
+        const refused = new Error('Failed to get storage info: Operation not supported: storage_info');
+        const cached = { used: 40, total: 0, usedSource: 'scan', fileCount: 3 };
+        async function connect(options: Record<string, unknown>, extra: Record<string, unknown> = {}, answer = refused) {
+            const params = { protocol: 'webdav', server: 'https://dav.example.test/', username: 'u', password: '', options, savedServerId: 'W', ...(extra.providerId ? { providerId: extra.providerId } : {}) } as ConnectionParams;
+            const profile = { id: 'W', name: 'W', protocol: 'webdav', host: 'https://dav.example.test/', username: 'u', options, ...extra };
+            const rig = await uploadRig(answer);
+            rig.store.set('W', structuredClone(profile));
+            await rig.slice.fetchStorageQuota('webdav', params, { newConnection: true,
+                tab: quotaTabOf({ id: 'w', savedServerId: 'W', connectionParams: params, remotePath: '/', scanCapture: scanCaptureOf(params, '/') } as Parameters<typeof quotaTabOf>[0]) });
+            await rig.settle();
+            return { first: rig.shown[0], last: rig.shown[rig.shown.length - 1], scans: rig.calls('provider_scan_used') };
+        }
+
+        it('shows the manual total', async () => {
+            expect(await connect({ manualTotalBytes: 100 })).toMatchObject({ last: { used: 0, total: 100, free: 100 }, scans: 0 });
+        });
+        it('shows the cached scan, under the manual total when there is one', async () => {
+            expect(await connect({}, { lastQuota: cached })).toMatchObject({ last: { used: 40, files: 3 }, scans: 0 });
+            expect(await connect({ manualTotalBytes: 100 }, { lastQuota: cached })).toMatchObject({ last: { used: 40, total: 100, free: 60 } });
+        });
+        it('starts the first scan the profile opted in to, once', async () => {
+            expect((await connect({ autoScanUsedOnConnect: true })).scans).toBe(1);
+            expect((await connect({ autoScanUsedOnConnect: true }, { lastQuota: cached })).scans).toBe(0);
+        });
+        it('ignores a leftover manual total where the provider serves its own quota', async () => {
+            expect((await connect({ manualTotalBytes: 100 }, { providerId: 'koofr' })).last).toBeNull();
+        });
+        it('shows nothing after any other failure', async () => {
+            const lost = new Error('Failed to get storage info: Connection failed: reset');
+            expect(await connect({ manualTotalBytes: 100, autoScanUsedOnConnect: true }, { lastQuota: cached }, lost)).toMatchObject({ last: null, scans: 0 });
+        });
     });
 
     it('is dropped by a switch, a park and a disconnect, which move the quota connection on', async () => {

@@ -4199,9 +4199,10 @@ const App: React.FC = () => {
 
     const asksBackendForUsage = !!protocol
       && (connectionSupportsStorageQuota(protocol as ProviderType, opts) || s3PresetReportsUsage(protocol, pid));
-    // An S3 preset that reports usage on request may still refuse it (a key
-    // that cannot read the stats, a gateway without the extension): that
-    // connection then behaves as plain S3, with the cached scan, the manual
+    // A server may not report usage although its protocol can (WebDAV without
+    // the quota properties), and an S3 preset may refuse it (a key that cannot
+    // read the stats, a gateway without the extension): that connection then
+    // behaves as a backend without a quota, with the cached scan, the manual
     // cap and the opt-in first scan below, instead of an empty bar.
     let usageUnavailable = false;
     if (asksBackendForUsage) {
@@ -4290,7 +4291,8 @@ const App: React.FC = () => {
         }
       } catch (e) {
         console.warn('[StorageQuota] Failed to fetch:', e);
-        if (s3PresetReportsUsage(protocol, pid) && !connectionSupportsStorageQuota(protocol as ProviderType, opts)) {
+        const notReported = String(e).includes('Operation not supported');
+        if (notReported || (s3PresetReportsUsage(protocol, pid) && !connectionSupportsStorageQuota(protocol as ProviderType, opts))) {
           usageUnavailable = true;
         } else if (version === quotaVersionRef.current) {
           setStorageQuota(null);
@@ -4319,10 +4321,13 @@ const App: React.FC = () => {
           // The saved profile is the source of truth for the manual cap
           // and the opt-in (the form persists them there), not the live
           // session options which may be stale after edit+reconnect.
-          const manualTotal = (typeof prof.options?.manualTotalBytes === 'number'
-            && prof.options.manualTotalBytes > 0)
-            ? prof.options.manualTotalBytes
-            : opts?.manualTotalBytes;
+          // As above, never for a provider that serves its own quota.
+          const manualTotal = effectiveManualCap(
+            (typeof prof.options?.manualTotalBytes === 'number' && prof.options.manualTotalBytes > 0)
+              ? prof.options.manualTotalBytes
+              : opts?.manualTotalBytes,
+            prof.protocol, prof.providerId, prof.host, prof.options,
+          );
           const autoScan = !!(prof.options?.autoScanUsedOnConnect || opts?.autoScanUsedOnConnect);
           // After a refused usage call the cached figure may be the one the API
           // gave before, which is no scan: only a real scan counts as the
