@@ -97,8 +97,8 @@ export function fixture(options: { hold?: { holdFileCompletions: (ids: readonly 
   };
   const toastError = vi.fn();
   const showToastNotifications = options.toastNotifications ?? true;
-  // Mirrors App's notify.errorToastOnly: toast only when notifications are on.
-  const notify = { info: vi.fn(), error: vi.fn(), errorToastOnly: vi.fn((title: string, msg?: string) => (showToastNotifications ? toastError(title, msg) : null)) };
+  // Mirrors App's notify.errorToastOnly: an error toast shows whatever the setting.
+  const notify = { info: vi.fn(), error: vi.fn(), errorToastOnly: vi.fn((title: string, msg?: string) => toastError(title, msg)) };
   const withoutErrorTag = (s: string) => s;
   const resetOverwriteSettings = vi.fn();
   const context = {
