@@ -1416,7 +1416,9 @@ impl ZohoWorkdriveProvider {
                 retry = retry.max_retries.saturating_sub(remaining_retries),
                 "Waiting on Zoho WorkDrive after HTTP 429"
             );
-            tokio::time::sleep(wait).await;
+            if super::copy_stop::stopped_during(wait).await {
+                return Err(ProviderError::Cancelled);
+            }
         }
     }
 
@@ -12465,6 +12467,31 @@ mod tests {
                 text.trim()
             );
         }
+    }
+
+    /// WorkDrive asks for a minute's wait after a 429: a Stop ends it, and the
+    /// upload is not sent again.
+    #[tokio::test]
+    async fn a_stop_during_a_refused_upload_does_not_wait_the_minute() {
+        use crate::providers::copy_stop::{fixture, stoppable};
+        let (base, seen) = fixture::serve(|_, _| fixture::reply(429, "")).await;
+        let mut provider = ZohoWorkdriveProvider::new(config("com"));
+        provider.test_access_token = Some("test-token".into());
+        seen.stop_on(Some("POST"));
+        let client = reqwest::Client::new();
+        let retry = HttpRetryConfig::default();
+        let upload = provider.send_paced_upload(
+            |auth| std::future::ready(Ok(client.post(&base).header(AUTHORIZATION, auth))),
+            &retry,
+        );
+        let started = std::time::Instant::now();
+        let outcome = stoppable(seen.as_ref(), upload).await;
+        assert!(
+            matches!(outcome, Err(ProviderError::Cancelled)),
+            "{outcome:?}"
+        );
+        assert_eq!(seen.count("POST"), 1);
+        assert!(started.elapsed() < std::time::Duration::from_secs(30));
     }
 
     /// A Stop pressed while the copy still looks things up sends no write;

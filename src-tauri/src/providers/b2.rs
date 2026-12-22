@@ -1255,11 +1255,14 @@ impl B2Provider {
                         && !error.is_body()
                         && !error.is_builder() =>
                 {
-                    tokio::time::sleep(super::http_retry::calculate_delay(
+                    if super::copy_stop::stopped_during(super::http_retry::calculate_delay(
                         attempt,
                         &self.retry_config,
                     ))
-                    .await;
+                    .await
+                    {
+                        return Err(ProviderError::Cancelled);
+                    }
                     continue;
                 }
                 Err(error) => {
@@ -1270,7 +1273,9 @@ impl B2Provider {
             };
             if let Some(delay) = b2_upload_retry_delay(&resp, attempt, &self.retry_config) {
                 drop(resp);
-                tokio::time::sleep(delay).await;
+                if super::copy_stop::stopped_during(delay).await {
+                    return Err(ProviderError::Cancelled);
+                }
                 continue;
             }
             let status = resp.status();
@@ -3530,7 +3535,9 @@ impl StorageProvider for B2Provider {
                     }
                 }
             };
-            tokio::time::sleep(delay).await;
+            if super::copy_stop::stopped_during(delay).await {
+                return Err(ProviderError::Cancelled);
+            }
             attempt += 1;
             upload = match self.get_upload_url().await {
                 Err(error) if is_b2_token_failure(&error) => {
@@ -9374,6 +9381,64 @@ mod tests {
             "{:?}",
             seen.lock().unwrap()
         );
+    }
+
+    /// A Stop while B2 asks for a new upload address ends the wait: neither a
+    /// small file nor a part of a large one is sent again.
+    #[tokio::test]
+    async fn a_stop_during_a_refused_upload_does_not_send_it_again() {
+        use crate::providers::copy_stop::{fixture, stoppable};
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), b"contents").unwrap();
+        let path = file.path().to_str().unwrap();
+        let address = std::sync::Arc::new(std::sync::OnceLock::<String>::new());
+        let own = std::sync::Arc::clone(&address);
+        let (base, seen) = fixture::serve(move |request, nth| {
+            if request.contains("b2_get_upload") {
+                let url = format!("{}/pod", own.get().unwrap());
+                let body = serde_json::json!({"uploadUrl": url, "authorizationToken": "t"});
+                return fixture::reply(200, body.to_string());
+            }
+            if nth == 1 {
+                return fixture::reply(503, r#"{"status":503,"code":"busy","message":"no"}"#);
+            }
+            fixture::reply(
+                200,
+                r#"{"fileId":"F","fileName":"a.txt","partNumber":1,"contentSha1":"s","contentLength":8}"#,
+            )
+        })
+        .await;
+        address.set(base.clone()).unwrap();
+        let mut provider = empty_provider();
+        provider.api_url = base.clone();
+        provider.download_url = base;
+        provider.auth_token = SecretString::new("master-token".into());
+        provider.bucket_id = "bucket".into();
+        provider.connected = true;
+        for part in [false, true] {
+            for (stop_on, sent) in [(None, 2), (Some("/pod"), 1)] {
+                seen.stop_on(stop_on);
+                let upload = async {
+                    if part {
+                        let data = b"contents".to_vec();
+                        provider
+                            .upload_part_internal("L", 1, data)
+                            .await
+                            .map(|_| ())
+                    } else {
+                        provider.upload(path, "/a.txt", None).await
+                    }
+                };
+                let outcome = stoppable(seen.as_ref(), upload).await;
+                assert_eq!(seen.count("POST /pod"), sent, "{part}: {outcome:?}");
+                assert_eq!(outcome.is_ok(), stop_on.is_none(), "{part}: {outcome:?}");
+                assert_eq!(
+                    matches!(outcome, Err(ProviderError::Cancelled)),
+                    stop_on.is_some(),
+                    "{part}: {outcome:?}"
+                );
+            }
+        }
     }
 
     /// A Stop pressed while the copy still looks things up sends no write;

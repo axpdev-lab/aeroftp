@@ -1070,8 +1070,13 @@ impl YandexDiskProvider {
                                     YANDEX_UPLOAD_CHUNK_MAX_RETRIES,
                                     backoff_ms
                                 ));
-                                tokio::time::sleep(std::time::Duration::from_millis(backoff_ms))
-                                    .await;
+                                if super::copy_stop::stopped_during(
+                                    std::time::Duration::from_millis(backoff_ms),
+                                )
+                                .await
+                                {
+                                    return Err(ProviderError::Cancelled);
+                                }
                                 continue;
                             } else {
                                 return Err(ProviderError::TransferFailed(format!(
@@ -1093,8 +1098,13 @@ impl YandexDiskProvider {
                                     e,
                                     backoff_ms
                                 ));
-                                tokio::time::sleep(std::time::Duration::from_millis(backoff_ms))
-                                    .await;
+                                if super::copy_stop::stopped_during(
+                                    std::time::Duration::from_millis(backoff_ms),
+                                )
+                                .await
+                                {
+                                    return Err(ProviderError::Cancelled);
+                                }
                                 continue;
                             }
                             return Err(crate::providers::http_send_error(e, |e| {
@@ -1577,7 +1587,13 @@ impl StorageProvider for YandexDiskProvider {
                         attempt, YANDEX_UPLOAD_MAX_ATTEMPTS, e, backoff_ms,
                     ));
                     last_error = Some(e);
-                    tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
+                    if super::copy_stop::stopped_during(std::time::Duration::from_millis(
+                        backoff_ms,
+                    ))
+                    .await
+                    {
+                        return Err(ProviderError::Cancelled);
+                    }
                     continue;
                 }
                 Err(e) => return Err(e),
@@ -1638,7 +1654,13 @@ impl StorageProvider for YandexDiskProvider {
                             status, attempt, YANDEX_UPLOAD_MAX_ATTEMPTS, backoff_ms,
                         ));
                         last_error = Some(err);
-                        tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
+                        if super::copy_stop::stopped_during(std::time::Duration::from_millis(
+                            backoff_ms,
+                        ))
+                        .await
+                        {
+                            return Err(ProviderError::Cancelled);
+                        }
                         continue;
                     }
                     return Err(err);
@@ -1655,7 +1677,13 @@ impl StorageProvider for YandexDiskProvider {
                             attempt, YANDEX_UPLOAD_MAX_ATTEMPTS, detail, backoff_ms,
                         ));
                         last_error = Some(err);
-                        tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
+                        if super::copy_stop::stopped_during(std::time::Duration::from_millis(
+                            backoff_ms,
+                        ))
+                        .await
+                        {
+                            return Err(ProviderError::Cancelled);
+                        }
                         continue;
                     }
                     return Err(err);

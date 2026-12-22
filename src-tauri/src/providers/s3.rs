@@ -5392,12 +5392,12 @@ impl S3Provider {
                 let key_owned = key.to_string();
                 let uid = upload_id.clone();
                 let data_len = data.len() as u64;
-                joinset.spawn(async move {
+                joinset.spawn(super::copy_stop::carried(async move {
                     let etag = provider
                         .upload_part_internal(&key_owned, &uid, pn, data)
                         .await?;
                     Ok::<(u32, String, u64), ProviderError>((pn, etag, data_len))
-                });
+                }));
             }
 
             while let Some(joined) = joinset.join_next().await {
@@ -5926,7 +5926,7 @@ impl S3Provider {
                 let etag_owned = baseline_etag.to_string();
                 let local_path_owned = local_path.to_string();
                 let verification = verification.clone();
-                joinset.spawn(async move {
+                joinset.spawn(super::copy_stop::carried(async move {
                     match part {
                         crate::providers::s3_delta_plan::DeltaPart::Copy {
                             part_number,
@@ -5980,7 +5980,7 @@ impl S3Provider {
                             Ok::<(u32, String, u64), S3DeltaError>((part_number, etag, len))
                         }
                     }
-                });
+                }));
             }
 
             if joinset.is_empty() {
@@ -6179,7 +6179,7 @@ impl S3Provider {
             let temp = temp_path.clone();
             let bytes = bytes.clone();
             let etag = validator.clone();
-            joinset.spawn(async move {
+            joinset.spawn(super::copy_stop::carried(async move {
                 let write_one_range =
                     move |start: u64,
                           end: u64,
@@ -6208,7 +6208,7 @@ impl S3Provider {
                 )
                 .await
                 .map(|_| ())
-            });
+            }));
         }
 
         let mut first_error: Option<ProviderError> = None;
@@ -15162,6 +15162,55 @@ mod tests {
         assert_eq!(seen.count("partNumber=1&"), 1);
         assert!(seen.count("PUT") <= group);
         assert_eq!(seen.count("DELETE"), 2);
+    }
+
+    /// The parts of an upload go out on tasks of their own. A Stop while a
+    /// refused one waits to be sent again reaches it: the part is not sent
+    /// again and the upload is removed. Fastly's 408 has a wait of its own.
+    #[tokio::test]
+    async fn a_stop_during_a_refused_part_of_an_upload_removes_the_upload() {
+        use crate::providers::copy_stop::{fixture, stoppable};
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), b"contents").unwrap();
+        let path = file.path().to_str().unwrap();
+        for (fastly, refused) in [(false, 429), (true, 408)] {
+            let (base, seen) = fixture::serve(move |request, nth| {
+                if request.starts_with("POST") && request.contains("uploadId=") {
+                    return fixture::reply(200, "<CompleteMultipartUploadResult/>");
+                }
+                if request.starts_with("POST") {
+                    let id = "<UploadId>U1</UploadId>";
+                    let xml = format!(
+                        "<InitiateMultipartUploadResult>{id}</InitiateMultipartUploadResult>"
+                    );
+                    return fixture::reply(200, xml);
+                }
+                if request.starts_with("DELETE") {
+                    return fixture::reply(204, "");
+                }
+                let mut answer = fixture::reply(if nth == 1 { refused } else { 200 }, "");
+                let tag = axum::http::HeaderValue::from_static("\"e\"");
+                answer.headers_mut().insert("etag", tag);
+                answer
+            })
+            .await;
+            let mut provider = make_provider(Some(&base));
+            provider.connected = true;
+            provider.force_fastly = fastly;
+            for (stop_on, parts, removed) in [(None, 2, 0), (Some("partNumber=1"), 1, 1)] {
+                seen.stop_on(stop_on);
+                let upload = provider.upload_multipart_streaming("big.bin", path, 8, None);
+                let outcome = stoppable(seen.as_ref(), upload).await;
+                assert_eq!(seen.count("partNumber=1"), parts, "{refused}: {outcome:?}");
+                assert_eq!(seen.count("DELETE"), removed, "{refused}: {outcome:?}");
+                assert_eq!(outcome.is_ok(), stop_on.is_none(), "{outcome:?}");
+                assert_eq!(
+                    matches!(outcome, Err(ProviderError::Cancelled)),
+                    stop_on.is_some(),
+                    "{refused}: {outcome:?}"
+                );
+            }
+        }
     }
 
     /// A Stop while the refused look at an object of a folder waits to be sent

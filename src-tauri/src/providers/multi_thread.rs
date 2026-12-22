@@ -1608,7 +1608,7 @@ where
         let bytes = bytes.clone();
         let temp_path = temp_path.to_path_buf();
         let cancel = cancel.clone();
-        join_set.spawn(async move {
+        join_set.spawn(super::copy_stop::carried(async move {
             let _permit = semaphore
                 .acquire_owned()
                 .await
@@ -1619,7 +1619,7 @@ where
                 ));
             }
             write_range_resuming(&*write_one_range, start, end, &temp_path, bytes, &cancel).await
-        });
+        }));
     }
 
     while let Some(joined) = join_set.join_next().await {
@@ -2008,7 +2008,7 @@ where
         let aggregate = aggregate.clone();
         let local_path = local_path.clone();
         let cancel = cancel.clone();
-        join_set.spawn(async move {
+        join_set.spawn(super::copy_stop::carried(async move {
             let _permit = semaphore
                 .acquire_owned()
                 .await
@@ -2031,7 +2031,7 @@ where
             };
             aggregate.fetch_add(len, Ordering::Relaxed);
             Ok((part_number, part_id))
-        });
+        }));
     }
 
     let mut completed: Vec<(u32, String)> = Vec::new();
@@ -3282,6 +3282,51 @@ pub(crate) mod pin_server {
 mod tests {
     use super::*;
     use crate::providers::HttpResultExt;
+
+    /// Ranges and parts run on tasks of their own, which see the Stop of the
+    /// copy they are a piece of.
+    #[tokio::test]
+    async fn a_stop_is_seen_by_every_range_and_part() {
+        use crate::providers::copy_stop::{fixture, stop_if_requested, stoppable};
+        let (_, seen) = fixture::serve(|_, _| fixture::reply(200, "")).await;
+        seen.press_stop();
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        std::fs::write(&source, b"contents").unwrap();
+        let ranges = run_ranges_via_joinset(
+            &[(0, 7)],
+            &source,
+            8,
+            1,
+            Arc::new(|_, _, _, _, _, _| async {
+                stop_if_requested().map(|()| ConcurrentRangeOutcome::Completed)
+            }),
+            CancellationToken::new(),
+            None,
+        );
+        let outcome = stoppable(seen.as_ref(), ranges).await;
+        assert!(
+            matches!(outcome, Err(ProviderError::Cancelled)),
+            "ranges ran on"
+        );
+        let parts = run_concurrent_part_upload(
+            ConcurrentPartUploadConfig {
+                local_path: source.clone(),
+                total_size: 8,
+                part_size: 8,
+                max_parts: 1,
+                max_parallel: 1,
+            },
+            |_, _| async { stop_if_requested().map(|()| String::new()) },
+            CancellationToken::new(),
+            None,
+        );
+        let outcome = stoppable(seen.as_ref(), parts).await;
+        assert!(
+            matches!(outcome, Err(ProviderError::Cancelled)),
+            "{outcome:?}"
+        );
+    }
 
     /// Ctrl-C drops a segmented transfer while its temporary is being created
     /// in the blocking pool. The step finishes on its own; the guard it

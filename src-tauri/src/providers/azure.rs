@@ -3119,10 +3119,10 @@ impl AzureProvider {
                     let url = blob_url.to_string();
                     let id_owned = id.clone();
                     let data_len = data.len() as u64;
-                    joinset.spawn(async move {
+                    joinset.spawn(super::copy_stop::carried(async move {
                         provider.put_block(&url, &id_owned, data).await?;
                         Ok::<(u32, String, u64), ProviderError>((idx, id_owned, data_len))
-                    });
+                    }));
                 }
                 // Collect results, reassemble in monotonic index order.
                 let mut completed: Vec<(u32, String, u64)> = Vec::new();
@@ -6244,6 +6244,41 @@ Time:2026-01-01</Message>
         );
         assert_eq!(seen.count("HEAD"), 1);
         assert_eq!(seen.continues.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// Blocks sent in parallel go out on tasks of their own. A Stop while a
+    /// refused one waits to be sent again reaches it: the block is not sent
+    /// again and the list that would publish the blob is not sent.
+    #[tokio::test]
+    async fn a_stop_during_a_refused_block_publishes_nothing() {
+        use crate::providers::copy_stop::{fixture, stoppable};
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), b"contents").unwrap();
+        let path = file.path().to_str().unwrap();
+        let (base, seen) = fixture::serve(|request, nth| {
+            let refused = request.contains("comp=block&") && nth == 1;
+            fixture::reply(if refused { 429 } else { 201 }, "")
+        })
+        .await;
+        let url = format!("{base}/mycontainer/big.bin");
+        let mut config = test_config();
+        config.endpoint = Some(base);
+        let mut provider = AzureProvider::new(config);
+        provider.connected = true;
+        provider.set_upload_concurrency(2);
+        for (stop_on, blocks, lists) in [(None, 2, 1), (Some("comp=block&"), 1, 0)] {
+            seen.stop_on(stop_on);
+            let upload = provider.upload_blocks(path, &url, 8, None);
+            let outcome = stoppable(seen.as_ref(), upload).await;
+            assert_eq!(seen.count("comp=block&"), blocks, "{outcome:?}");
+            assert_eq!(seen.count("comp=blocklist"), lists, "{outcome:?}");
+            assert_eq!(outcome.is_ok(), stop_on.is_none(), "{outcome:?}");
+            assert_eq!(
+                matches!(outcome, Err(ProviderError::Cancelled)),
+                stop_on.is_some(),
+                "{outcome:?}"
+            );
+        }
     }
 
     /// A Stop while a refused folder marker waits to be written again ends the

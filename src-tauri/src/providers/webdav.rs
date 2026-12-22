@@ -3112,7 +3112,9 @@ impl WebDavProvider {
                 attempt + 1,
                 pause
             );
-            tokio::time::sleep(pause).await;
+            if super::copy_stop::stopped_during(pause).await {
+                return Err(ProviderError::Cancelled);
+            }
             waited += pause;
             attempt += 1;
         }
@@ -3638,7 +3640,9 @@ impl WebDavProvider {
                 {
                     let delay = calculate_delay(retries, &config);
                     retries += 1;
-                    tokio::time::sleep(delay).await;
+                    if super::copy_stop::stopped_during(delay).await {
+                        return Err(ProviderError::Cancelled);
+                    }
                     continue;
                 }
                 Err(error) => return Err(send_error(error)),
@@ -3664,7 +3668,9 @@ impl WebDavProvider {
             retries += 1;
             // Release the connection/body before a possibly long server wait.
             drop(response);
-            tokio::time::sleep(delay).await;
+            if super::copy_stop::stopped_during(delay).await {
+                return Err(ProviderError::Cancelled);
+            }
         }
     }
 
@@ -17482,6 +17488,37 @@ exit 1
             "rotated",
             "the sibling must not still be presenting the dead nonce"
         );
+    }
+
+    /// A Stop while a refused listing or a refused chunk waits to be sent
+    /// again ends the wait, and the request is not sent again.
+    #[tokio::test]
+    async fn a_stop_during_a_refused_listing_or_chunk_does_not_send_it_again() {
+        use crate::providers::copy_stop::{fixture, stoppable};
+        let (base, seen) =
+            fixture::serve(|_, nth| fixture::reply(if nth == 1 { 429 } else { 201 }, "")).await;
+        let provider = digest_provider(&base);
+        let chunk = format!("{base}/chunk");
+        for method in ["PROPFIND", "PUT"] {
+            for (stop_on, sent) in [(None, 2), (Some(method), 1)] {
+                seen.stop_on(stop_on);
+                let request = async {
+                    if method == "PUT" {
+                        let body = crate::transfer_multipart::PartBody::Owned("part".into());
+                        provider.send_nextcloud_chunk(&chunk, 4, body).await
+                    } else {
+                        provider.send_propfind_paced("/d", "1", "<propfind/>").await
+                    }
+                };
+                let outcome = stoppable(seen.as_ref(), request).await;
+                assert_eq!(seen.count(method), sent, "{outcome:?}");
+                assert_eq!(
+                    matches!(outcome, Err(ProviderError::Cancelled)),
+                    stop_on.is_some(),
+                    "{method}: {outcome:?}"
+                );
+            }
+        }
     }
 
     /// A Stop pressed while the server asks for a new digest does not send

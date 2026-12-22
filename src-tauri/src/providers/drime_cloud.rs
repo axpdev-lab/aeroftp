@@ -1360,7 +1360,9 @@ impl DrimeCloudProvider {
                         attempt + 1,
                         MAX_RETRIES
                     );
-                    tokio::time::sleep(wait).await;
+                    if super::copy_stop::stopped_during(wait).await {
+                        return Err(ProviderError::Cancelled);
+                    }
                     delay *= 2; // exponential backoff: 1s, 2s, 4s
                     continue;
                 }
@@ -5139,6 +5141,27 @@ mod tests {
             drime_last_page(None, 1, 100, 100),
             Err(ProviderError::ParseError(_))
         ));
+    }
+
+    /// A Stop while a refused request waits to be sent again ends the wait;
+    /// without one the request is sent again.
+    #[tokio::test]
+    async fn a_stop_during_a_refused_request_does_not_send_it_again() {
+        use crate::providers::copy_stop::{fixture, stoppable};
+        let (base, seen) =
+            fixture::serve(|_, nth| fixture::reply(if nth == 1 { 429 } else { 200 }, "")).await;
+        let provider = test_provider();
+        for (stop_on, sent) in [(None, 2), (Some("GET"), 1)] {
+            seen.stop_on(stop_on);
+            let request = provider.request_with_retry(|| provider.client.get(&base));
+            let outcome = stoppable(seen.as_ref(), request).await;
+            assert_eq!(seen.count("GET"), sent, "{outcome:?}");
+            assert_eq!(
+                matches!(outcome, Err(ProviderError::Cancelled)),
+                stop_on.is_some(),
+                "{outcome:?}"
+            );
+        }
     }
 
     /// A Stop pressed while the copy still looks things up sends no write;
