@@ -1697,6 +1697,7 @@ impl AzureProvider {
             NotFound(m) => NotFound(self.withhold_session(&m)),
             AlreadyExists(m) => AlreadyExists(self.withhold_session(&m)),
             PartialCopy(m) => PartialCopy(self.withhold_session(&m)),
+            ConnectionFailed(m) => ConnectionFailed(self.withhold_session(&m)),
             NetworkError(m) => NetworkError(self.withhold_session(&m)),
             TransferFailed(m) => TransferFailed(self.withhold_session(&m)),
             other => other,
@@ -1787,7 +1788,12 @@ impl AzureProvider {
             };
             // Written only where nothing is: the emptiness check above does
             // not reserve the destination against another writer.
-            if let Err(error) = self.put_marker(&path, true).await {
+            let marked = self.put_marker(&path, true).await;
+            if matches!(marked, Err(ProviderError::Cancelled)) {
+                info!("Server copy of {source} stopped before its folders were all created");
+                return Err(ProviderError::Cancelled);
+            }
+            if let Err(error) = marked {
                 return Err(partial_blob_copy(
                     copied, total, &source, &target, &path, error,
                 ));
@@ -2548,7 +2554,9 @@ impl StorageProvider for AzureProvider {
         // semantics.
         if upload_result.is_ok() {
             if let Some(tier) = self.effective_access_tier().map(str::to_string) {
-                if let Err(e) = self.set_blob_tier(&blob_path, &tier).await {
+                if let Err(e) =
+                    super::copy_stop::finish_anyway(self.set_blob_tier(&blob_path, &tier)).await
+                {
                     warn!(
                         "azure --azure-access-tier {}: post-upload Set Blob Tier failed for {}: {}",
                         tier, blob_path, e
@@ -2840,7 +2848,7 @@ impl StorageProvider for AzureProvider {
                 self.copy_folder_blobs(from, to, observer).await?;
                 Ok(None)
             }
-            Err(error) => Err(error),
+            Err(error) => Err(self.withhold_session_in(error)),
         }
     }
 
@@ -6236,6 +6244,73 @@ Time:2026-01-01</Message>
         );
         assert_eq!(seen.count("HEAD"), 1);
         assert_eq!(seen.continues.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// A Stop while a refused folder marker waits to be written again ends the
+    /// folder copy as stopped, and the marker is not sent again.
+    #[tokio::test]
+    async fn a_stop_during_a_refused_marker_is_a_stop() {
+        use crate::providers::copy_stop::{fixture, stoppable};
+        let (base, seen) = fixture::serve(|request, _| {
+            if request.starts_with("PUT") {
+                return fixture::reply(429, "");
+            }
+            if !request.starts_with("GET") {
+                return fixture::reply(404, "");
+            }
+            let source = request.replace("%2F", "/").contains("prefix=d/");
+            fixture::reply(
+                200,
+                if source {
+                    "<EnumerationResults><Blobs><Blob><Name>d/a.txt</Name><Properties><Content-Length>4</Content-Length></Properties></Blob></Blobs></EnumerationResults>"
+                } else {
+                    "<EnumerationResults><Blobs></Blobs></EnumerationResults>"
+                },
+            )
+        })
+        .await;
+        let mut config = test_config();
+        config.endpoint = Some(base);
+        let mut provider = AzureProvider::new(config);
+        provider.connected = true;
+        seen.stop_on(Some("PUT"));
+        let copy = provider.server_side_copy_observed("/d", "/e", seen.as_ref());
+        let outcome = stoppable(seen.as_ref(), copy).await;
+        assert!(
+            matches!(outcome, Err(ProviderError::Cancelled)),
+            "{outcome:?}"
+        );
+        assert_eq!(seen.count("PUT"), 1);
+    }
+
+    /// An uploaded blob still gets its access tier after a Stop, also when
+    /// that request is refused at first.
+    #[tokio::test]
+    async fn a_stop_after_an_upload_still_sets_the_tier() {
+        use crate::providers::copy_stop::{fixture, stoppable};
+        let (base, seen) = fixture::serve(|request, nth| {
+            let refused = request.contains("comp=tier") && nth == 1;
+            fixture::reply(
+                match (refused, request.contains("comp=tier")) {
+                    (true, _) => 429,
+                    (_, true) => 200,
+                    _ => 201,
+                },
+                "",
+            )
+        })
+        .await;
+        let mut config = test_config();
+        config.endpoint = Some(base);
+        let mut provider = AzureProvider::new(config);
+        provider.connected = true;
+        provider.set_access_tier(Some("Cool".into()));
+        let local = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(local.path(), b"x").unwrap();
+        seen.stop_on(Some("comp=tier"));
+        let upload = provider.upload(local.path().to_str().unwrap(), "/f.txt", None);
+        stoppable(seen.as_ref(), upload).await.expect("uploaded");
+        assert_eq!(seen.count("comp=tier"), 2);
     }
 }
 

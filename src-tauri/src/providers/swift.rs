@@ -1011,6 +1011,9 @@ impl SwiftProvider {
             NotFound(m) => NotFound(self.withhold_session(&m)),
             AlreadyExists(m) => AlreadyExists(self.withhold_session(&m)),
             PartialCopy(m) => PartialCopy(self.withhold_session(&m)),
+            ConnectionFailed(m) => ConnectionFailed(self.withhold_session(&m)),
+            NetworkError(m) => NetworkError(self.withhold_session(&m)),
+            TransferFailed(m) => TransferFailed(self.withhold_session(&m)),
             other => other,
         }
     }
@@ -1069,6 +1072,40 @@ impl SwiftProvider {
             .iter()
             .filter_map(|entry| entry.name.as_deref())
             .any(|name| name.starts_with(&prefix)))
+    }
+
+    /// Copy one object, or every object of a folder. Its errors still hold the
+    /// remote names as they are: the caller withholds the session's values.
+    async fn copy_unwithheld(
+        &mut self,
+        from: &str,
+        to: &str,
+        observer: &dyn super::ServerCopyObserver,
+    ) -> Result<(), ProviderError> {
+        // A trailing slash names the folder. Without it, an object of exactly
+        // that name is the file even when a folder shares the name.
+        let names_a_folder = from.len() > 1 && from.ends_with('/');
+        let from_clean = Self::normalize_path(from);
+        let to_clean = Self::normalize_path(to);
+        if !from_clean.is_empty()
+            && (names_a_folder
+                || (!self.object_exists(&from_clean).await?
+                    && self.is_a_folder(&from_clean).await?))
+        {
+            return self
+                .copy_folder_objects(&from_clean, &to_clean, observer)
+                .await;
+        }
+        observer.planned(1, None);
+        if observer.should_stop() {
+            return Err(ProviderError::Cancelled);
+        }
+        let status = self.copy_object(&from_clean, &to_clean).await?;
+        if !status.is_success() {
+            return Err(copy_status_error(status));
+        }
+        observer.object_done(&from_clean, None);
+        Ok(())
     }
 
     /// Every object name under `prefix/`, all listing pages, in listing
@@ -1205,6 +1242,12 @@ impl SwiftProvider {
                 ),
                 Err(error) => (false, Err(error)),
             };
+            // A Stop while a refused request waited is a stop, not a failed
+            // object: the refused write was not sent again.
+            if matches!(outcome, Err(ProviderError::Cancelled)) {
+                info!("Server copy of {from} stopped after {copied} of {total} objects");
+                return Err(ProviderError::Cancelled);
+            }
             if let Err(error) = outcome {
                 // Nothing was written when the first object was never sent,
                 // or was refused for certain: the error stands as it is, so a
@@ -1547,9 +1590,15 @@ impl SwiftProvider {
             .map_err(|e| ProviderError::ServerError(format!("Manifest JSON failed: {e}")))?;
 
         let headers = vec![("Content-Type".to_string(), "application/json".to_string())];
-        let resp = self
-            .swift_request(Method::PUT, &manifest_url, Some(manifest_json), &headers)
-            .await?;
+        // Every segment is stored: the manifest that makes them a file is not
+        // held back by a Stop, which would leave them as hidden leftovers.
+        let resp = super::copy_stop::finish_anyway(self.swift_request(
+            Method::PUT,
+            &manifest_url,
+            Some(manifest_json),
+            &headers,
+        ))
+        .await?;
         if !resp.status().is_success() {
             return Err(ProviderError::ServerError(format!(
                 "SLO manifest upload failed: HTTP {}",
@@ -2315,30 +2364,9 @@ impl StorageProvider for SwiftProvider {
         to: &str,
         observer: &dyn super::ServerCopyObserver,
     ) -> Result<(), ProviderError> {
-        // A trailing slash names the folder. Without it, an object of exactly
-        // that name is the file even when a folder shares the name.
-        let names_a_folder = from.len() > 1 && from.ends_with('/');
-        let from_clean = Self::normalize_path(from);
-        let to_clean = Self::normalize_path(to);
-        if !from_clean.is_empty()
-            && (names_a_folder
-                || (!self.object_exists(&from_clean).await?
-                    && self.is_a_folder(&from_clean).await?))
-        {
-            return self
-                .copy_folder_objects(&from_clean, &to_clean, observer)
-                .await;
-        }
-        observer.planned(1, None);
-        if observer.should_stop() {
-            return Err(ProviderError::Cancelled);
-        }
-        let status = self.copy_object(&from_clean, &to_clean).await?;
-        if !status.is_success() {
-            return Err(copy_status_error(status));
-        }
-        observer.object_done(&from_clean, None);
-        Ok(())
+        self.copy_unwithheld(from, to, observer)
+            .await
+            .map_err(|e| self.withhold_session_in(e))
     }
 
     /// HEAD {storage_url} -> X-Account-Bytes-Used + X-Account-Meta-Quota-Bytes.
@@ -2976,6 +3004,30 @@ mod tests {
         assert!(!crate::copy_fallback::should_attempt_copy_fallback(
             &ProviderError::PartialCopy(message)
         ));
+    }
+
+    /// The look that tells a file from a folder names the source too: a
+    /// session token that name reflects is withheld from its error.
+    #[tokio::test]
+    async fn a_failed_look_at_the_source_withholds_the_session_token() {
+        use crate::providers::copy_stop::fixture;
+        let (base, seen) = fixture::serve(|request, _| {
+            let marker = request.starts_with("HEAD /v1/AUTH_a/c/d/tok-SECRET-123456/ ");
+            fixture::reply(if marker { 403 } else { 404 }, "")
+        })
+        .await;
+        let mut provider = cleartext_opted_in_provider();
+        provider.auth = Some(SwiftAuth {
+            token: SecretString::from("tok-SECRET-123456".to_string()),
+            storage_url: format!("{base}/v1/AUTH_a"),
+            obtained_at: Instant::now(),
+        });
+        provider.container = "c".to_string();
+        let copy = provider.server_side_copy_observed("/d/tok-SECRET-123456", "/e", seen.as_ref());
+        let error = copy.await.unwrap_err().to_string();
+        assert!(error.contains("Looking at d/[redacted]/"), "{error}");
+        assert!(!error.contains("tok-SECRET-123456"), "{error}");
+        assert_eq!(seen.count("PUT"), 0);
     }
 
     /// CodeRabbit on #1752: a server that refuses the first object (HTTP
@@ -4332,6 +4384,79 @@ mod tests {
                 sent == 1,
                 "{outcome:?}"
             );
+        }
+    }
+
+    /// A Stop while a refused object of a folder waits to be sent again ends
+    /// the walk as stopped, not as a partial copy, on the first object and on
+    /// a later one, and the object is not sent again.
+    #[tokio::test]
+    async fn a_stop_during_a_refused_object_of_a_folder_is_a_stop() {
+        use crate::providers::copy_stop::{fixture, stoppable};
+        for (refused, sent) in [
+            ("PUT /v1/AUTH_a/c/e/a.txt", 1),
+            ("PUT /v1/AUTH_a/c/e/b.txt", 2),
+        ] {
+            let (base, seen) = fixture::serve(move |request, _| {
+                if request.starts_with("HEAD") {
+                    return fixture::reply(404, "");
+                }
+                if request.starts_with("PUT") {
+                    return fixture::reply(if request.contains(refused) { 429 } else { 201 }, "");
+                }
+                let source = request.contains("prefix=d") && !request.contains("marker=");
+                fixture::reply(
+                    200,
+                    if source {
+                        r#"[{"name":"d/a.txt","bytes":1},{"name":"d/b.txt","bytes":1}]"#
+                    } else {
+                        "[]"
+                    },
+                )
+            })
+            .await;
+            let mut provider = cleartext_opted_in_provider();
+            provider.auth = Some(SwiftAuth {
+                token: SecretString::from("t".to_string()),
+                storage_url: format!("{base}/v1/AUTH_a"),
+                obtained_at: Instant::now(),
+            });
+            provider.container = "c".to_string();
+            seen.stop_on(Some(refused));
+            let copy = provider.server_side_copy_observed("/d", "/e", seen.as_ref());
+            let outcome = stoppable(seen.as_ref(), copy).await;
+            assert!(
+                matches!(outcome, Err(ProviderError::Cancelled)),
+                "{outcome:?}"
+            );
+            assert_eq!(seen.count("PUT"), sent);
+        }
+    }
+
+    /// Once every segment is stored, a Stop does not keep back the manifest
+    /// that makes them a file, also when it is refused at first.
+    #[tokio::test]
+    async fn a_stop_after_the_segments_still_writes_the_manifest() {
+        use crate::providers::copy_stop::{fixture, stoppable};
+        let (base, seen) = fixture::serve(|request, nth| {
+            let refused = request.contains("multipart-manifest=put") && nth == 1;
+            fixture::reply(if refused { 429 } else { 201 }, "")
+        })
+        .await;
+        {
+            let mut provider = cleartext_opted_in_provider();
+            provider.auth = Some(SwiftAuth {
+                token: SecretString::from("t".to_string()),
+                storage_url: format!("{base}/v1/AUTH_a"),
+                obtained_at: Instant::now(),
+            });
+            provider.container = "c".to_string();
+            let local = tempfile::NamedTempFile::new().unwrap();
+            std::fs::write(local.path(), b"x").unwrap();
+            seen.stop_on(Some("multipart-manifest=put"));
+            let upload = provider.upload_slo(local.path().to_str().unwrap(), "/big.bin", None);
+            stoppable(seen.as_ref(), upload).await.expect("uploaded");
+            assert_eq!(seen.count("multipart-manifest=put"), 2);
         }
     }
 }

@@ -2178,9 +2178,15 @@ impl StorageProvider for InternxtProvider {
             ));
         }
         let (name, ext) = Self::split_name_ext(&filename);
-        self.create_file_meta(Some(&finish_data.id), &parent_uuid, &name, &ext, plain_size)
-            .await
-            .map_err(Self::annotate_stored_create_meta)?;
+        super::copy_stop::finish_anyway(self.create_file_meta(
+            Some(&finish_data.id),
+            &parent_uuid,
+            &name,
+            &ext,
+            plain_size,
+        ))
+        .await
+        .map_err(Self::annotate_stored_create_meta)?;
 
         progress.complete();
         internxt_log(&format!("Uploaded {} OK", filename));
@@ -5153,5 +5159,44 @@ mod tests {
                 other => panic!("{status}: {other:?}"),
             }
         }
+    }
+
+    /// Once the contents are stored, a Stop does not keep the file from being
+    /// published, also when that is refused at first.
+    #[tokio::test]
+    async fn a_stop_after_the_contents_still_publishes_the_file() {
+        use crate::providers::copy_stop::{fixture, stoppable};
+        let origin = std::sync::Arc::new(std::sync::OnceLock::<String>::new());
+        let shard = std::sync::Arc::clone(&origin);
+        let (base, seen) = fixture::serve(move |request, nth| {
+            if request.contains("/files/start") {
+                let url = shard.get().unwrap();
+                let body =
+                    format!(r#"{{"uploads":[{{"index":0,"uuid":"P","url":"{url}/shard"}}]}}"#);
+                return fixture::reply(200, body);
+            }
+            if request.contains("/files/finish") {
+                return fixture::reply(200, r#"{"id":"NEW"}"#);
+            }
+            if request.starts_with("POST /drive/files ") {
+                let status = if nth == 1 { 429 } else { 200 };
+                return fixture::reply(status, r#"{"uuid":"NEW_FILE"}"#);
+            }
+            fixture::reply(200, r#"{"files":[]}"#)
+        })
+        .await;
+        origin.set(base.clone()).unwrap();
+        let mut provider = test_provider();
+        provider.connected = true;
+        provider.root_folder_id = "R".into();
+        provider.bucket = "BUCKET".into();
+        provider.api_base = base.clone();
+        provider.network_base_override = Some(base);
+        let local = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(local.path(), b"newbytes").unwrap();
+        seen.stop_on(Some("POST /drive/files "));
+        let upload = provider.upload(local.path().to_str().unwrap(), "/new.txt", None);
+        stoppable(seen.as_ref(), upload).await.expect("published");
+        assert_eq!(seen.count("POST /drive/files "), 2);
     }
 }

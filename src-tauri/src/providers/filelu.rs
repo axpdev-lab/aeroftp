@@ -2769,8 +2769,14 @@ impl StorageProvider for FileLuProvider {
             })?;
 
         self.invalidate_cache_under(&dest_dir);
-        self.settle_upload(&dest_dir, &filename, &uploaded_file_code, replaced_code)
-            .await?;
+        // The file is stored: a Stop does not keep it from its name.
+        super::copy_stop::finish_anyway(self.settle_upload(
+            &dest_dir,
+            &filename,
+            &uploaded_file_code,
+            replaced_code,
+        ))
+        .await?;
 
         progress.complete();
         filelu_log(&format!("Uploaded: {}", filename));
@@ -7236,5 +7242,56 @@ mod tests {
         stoppable(seen.as_ref(), copy).await.expect("a whole copy");
         assert_eq!(seen.count("/file/set_folder"), 2);
         assert_eq!(seen.count("/file/rename"), 1);
+    }
+
+    /// A file stored under another name is still removed after a Stop, also
+    /// when the removal is refused at first, and the error says what happened
+    /// instead of only that the copy was stopped.
+    #[tokio::test]
+    async fn a_stop_after_an_upload_still_settles_it() {
+        use crate::providers::copy_stop::{fixture, stoppable};
+        let origin = std::sync::Arc::new(std::sync::OnceLock::<String>::new());
+        let server = std::sync::Arc::clone(&origin);
+        let arrived = std::sync::atomic::AtomicBool::new(false);
+        let (base, seen) = fixture::serve(move |request, nth| {
+            use std::sync::atomic::Ordering;
+            if request.contains("/upload/server") {
+                let url = server.get().unwrap();
+                let body = format!(r#"{{"status":200,"sess_id":"s","result":"{url}/up"}}"#);
+                return fixture::reply(200, body);
+            }
+            if request.starts_with("POST /up") {
+                arrived.store(true, Ordering::SeqCst);
+                return fixture::reply(200, r#"[{"file_code":"NEW","file_status":"OK"}]"#);
+            }
+            if request.contains("/file/remove") {
+                let status = if nth == 1 { 429 } else { 200 };
+                return fixture::reply(status, r#"{"status":200,"msg":"OK"}"#);
+            }
+            let files = if arrived.load(Ordering::SeqCst) {
+                r#"{"status":200,"result":{"files":[{"name":"g.txt","file_code":"NEW","size":1}],"folders":[]}}"#
+            } else {
+                r#"{"status":200,"result":{"files":[],"folders":[]}}"#
+            };
+            fixture::reply(200, files)
+        })
+        .await;
+        origin.set(base.clone()).unwrap();
+        let mut provider = FileLuProvider::new(FileLuConfig {
+            api_key: secrecy::SecretString::from("k".to_string()),
+            initial_path: None,
+        });
+        provider.connected = true;
+        provider.api_origin_override = Some(base);
+        let local = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(local.path(), b"x").unwrap();
+        seen.stop_on(Some("/file/remove"));
+        let upload = provider.upload(local.path().to_str().unwrap(), "/f.txt", None);
+        let outcome = stoppable(seen.as_ref(), upload).await;
+        assert!(
+            matches!(&outcome, Err(ProviderError::InvalidPath(m)) if m.contains("moved to the FileLu trash")),
+            "{outcome:?}"
+        );
+        assert_eq!(seen.count("/file/remove"), 2);
     }
 }

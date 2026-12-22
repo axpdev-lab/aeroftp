@@ -420,9 +420,16 @@ impl CopyProviderHandle {
             CopyProviderSlot::Optional(provider) => {
                 let mut guard = provider.lock().await;
                 let provider = guard.as_mut()?;
-                provider.size(path).await.ok()
+                stoppable(self.server_copy_observer.as_ref(), provider.size(path))
+                    .await
+                    .ok()
             }
-            CopyProviderSlot::Required(provider) => provider.lock().await.size(path).await.ok(),
+            CopyProviderSlot::Required(provider) => {
+                let mut provider = provider.lock().await;
+                stoppable(self.server_copy_observer.as_ref(), provider.size(path))
+                    .await
+                    .ok()
+            }
         }
     }
 
@@ -489,9 +496,12 @@ impl CopyProviderHandle {
             CopyProviderSlot::Optional(provider) => {
                 let mut guard = provider.lock().await;
                 let provider = guard.as_mut().ok_or(ProviderError::NotConnected)?;
-                provider.stat(path).await
+                stoppable(self.server_copy_observer.as_ref(), provider.stat(path)).await
             }
-            CopyProviderSlot::Required(provider) => provider.lock().await.stat(path).await,
+            CopyProviderSlot::Required(provider) => {
+                let mut provider = provider.lock().await;
+                stoppable(self.server_copy_observer.as_ref(), provider.stat(path)).await
+            }
         }
     }
 
@@ -500,9 +510,12 @@ impl CopyProviderHandle {
             CopyProviderSlot::Optional(provider) => {
                 let mut guard = provider.lock().await;
                 let provider = guard.as_mut().ok_or(ProviderError::NotConnected)?;
-                provider.list(path).await
+                stoppable(self.server_copy_observer.as_ref(), provider.list(path)).await
             }
-            CopyProviderSlot::Required(provider) => provider.lock().await.list(path).await,
+            CopyProviderSlot::Required(provider) => {
+                let mut provider = provider.lock().await;
+                stoppable(self.server_copy_observer.as_ref(), provider.list(path)).await
+            }
         }
     }
 
@@ -3416,6 +3429,7 @@ mod tests {
         }
 
         async fn list(&mut self, path: &str) -> Result<Vec<RemoteEntry>, ProviderError> {
+            self.state.step("list");
             self.state
                 .listed
                 .lock()
@@ -3553,6 +3567,7 @@ mod tests {
         }
 
         async fn stat(&mut self, path: &str) -> Result<RemoteEntry, ProviderError> {
+            self.state.step("stat");
             if let Some(denied) = self
                 .state
                 .stat_denied
@@ -3581,6 +3596,7 @@ mod tests {
         }
 
         async fn size(&mut self, _path: &str) -> Result<u64, ProviderError> {
+            self.state.step("size");
             Ok(self.reported_size)
         }
 

@@ -869,9 +869,10 @@ impl PCloudProvider {
         staging_path: &str,
         error: ProviderError,
     ) -> ProviderError {
-        match self
-            .delete_folder_by_id("deletefolderrecursive", staging_id)
-            .await
+        match super::copy_stop::finish_anyway(
+            self.delete_folder_by_id("deletefolderrecursive", staging_id),
+        )
+        .await
         {
             Ok(()) => error,
             Err(_) => error_with_note(
@@ -4964,5 +4965,44 @@ mod tests {
         .expect("a whole copy");
         assert_eq!(seen.count("/renamefolder"), 2);
         assert_eq!(seen.count("/deletefolderrecursive"), 0);
+    }
+
+    /// A copy pCloud refuses still loses its staging folder after a Stop,
+    /// also when the removal is refused at first, and keeps its own error.
+    #[tokio::test]
+    async fn a_stop_during_a_failed_copy_still_removes_the_staging_folder() {
+        use crate::providers::copy_stop::{fixture, stoppable};
+        let (base, seen) = fixture::serve(|request, nth| {
+            let folder = |id: u32| {
+                format!(
+                    r#"{{"result":0,"metadata":{{"name":"x","isfolder":true,"folderid":{id}}}}}"#
+                )
+            };
+            let request = urlencoding::decode(request).unwrap().to_string();
+            if request.contains("/listfolder?") && !request.contains("/dest/src") {
+                return fixture::reply(200, folder(1));
+            }
+            if request.contains("/createfolder?") {
+                return fixture::reply(200, folder(3));
+            }
+            if request.contains("/copyfolder?") {
+                return fixture::reply(200, r#"{"result":2008,"error":"User is over quota."}"#);
+            }
+            if request.contains("/deletefolderrecursive?") {
+                return fixture::reply(if nth == 1 { 429 } else { 200 }, r#"{"result":0}"#);
+            }
+            fixture::reply(
+                200,
+                r#"{"result":2055,"error":"File or folder not found."}"#,
+            )
+        })
+        .await;
+        let mut provider = fixture_connected();
+        provider.api_base_override = Some(base);
+        seen.stop_on(Some("/copyfolder?"));
+        let copy = provider.server_side_copy("/src", "/dest/src");
+        let error = stoppable(seen.as_ref(), copy).await.unwrap_err();
+        assert!(error.to_string().contains("over quota"), "{error:?}");
+        assert_eq!(seen.count("/deletefolderrecursive?folderid=3"), 2);
     }
 }

@@ -893,17 +893,27 @@ impl ImageKitProvider {
             return Err(self.parse_error(resp).await);
         }
 
+        // Accepted: a copy may be made from here on, so no other way of
+        // copying may be tried.
+        let unfollowable = |error: ProviderError| {
+            if endpoint == "copyFolder" {
+                return ProviderError::PartialCopy(format!(
+                    "ImageKit accepted the folder copy, but it cannot be followed ({error}); it \
+                     may still complete, check the destination before copying again"
+                ));
+            }
+            error
+        };
         // The POST answers as soon as the job is queued. Returning then told
         // the caller a folder had moved while it still sat at the source.
-        let job = resp
-            .json::<IkBulkJob>()
-            .await
-            .map_http_err(|e| ProviderError::ParseError(format!("bulk job response: {e}")))?;
+        let job = resp.json::<IkBulkJob>().await.map_http_err(|e| {
+            unfollowable(ProviderError::ParseError(format!("bulk job response: {e}")))
+        })?;
         if job.job_id.is_empty() {
-            return Err(ProviderError::ParseError(
+            return Err(unfollowable(ProviderError::ParseError(
                 "ImageKit queued the folder job without a jobId, so its outcome cannot be checked"
                     .to_string(),
-            ));
+            )));
         }
         tracing::debug!("ImageKit folder job started: {}", job.job_id);
         let watch = self.watch_folder_job(Self::folder_job_key(endpoint, from, to), job.job_id);
@@ -3365,6 +3375,39 @@ mod tests {
             let outcome = stoppable(seen.as_ref(), copy).await;
             assert_eq!(seen.count("POST"), copies, "{outcome:?}");
             assert_eq!(outcome.is_ok(), copies == 1, "{outcome:?}");
+        }
+    }
+
+    /// A folder copy ImageKit accepted without saying which job runs it may
+    /// still be made: a partial copy, which is never tried another way.
+    #[tokio::test]
+    async fn an_accepted_copy_without_a_job_is_partial() {
+        use crate::providers::copy_stop::fixture;
+        for answer in ["{}", "not json"] {
+            let (base, seen) = fixture::serve(move |request, _| {
+                if request.starts_with("POST") {
+                    return fixture::reply(200, answer);
+                }
+                fixture::reply(
+                    200,
+                    if request.contains("path=%2Fsrc&") {
+                        r#"[{"folderId":"F","name":"photos","folderPath":"/src/photos","type":"folder"}]"#
+                    } else {
+                        "[]"
+                    },
+                )
+            })
+            .await;
+            let mut provider = empty_provider();
+            provider.connected = true;
+            provider.api_base_override = Some(base);
+            let start =
+                provider.start_server_side_copy("/src/photos", "/dst/photos", seen.as_ref());
+            let outcome = start.await.map(|job| job.is_some());
+            assert!(
+                matches!(outcome, Err(ProviderError::PartialCopy(_))),
+                "{answer}: {outcome:?}"
+            );
         }
     }
 }

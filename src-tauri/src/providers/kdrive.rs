@@ -3318,7 +3318,7 @@ impl KDriveProvider {
     /// Cancel `session` after another error, which stays the one reported.
     /// The cancel's own text is not logged: it can carry the session URL.
     async fn drop_chunk_session(&self, session: &KDriveChunkSession) -> SessionCleanup {
-        match self.cancel_chunk_session(session).await {
+        match super::copy_stop::finish_anyway(self.cancel_chunk_session(session)).await {
             Ok(()) => SessionCleanup::Confirmed,
             Err(_) => {
                 kdrive_log("Upload session cancellation could not be confirmed after an error");
@@ -8371,5 +8371,33 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// An upload session is still closed after a Stop, also when that is
+    /// refused at first.
+    #[tokio::test]
+    async fn a_stop_still_closes_the_upload_session() {
+        use crate::providers::copy_stop::{fixture, stoppable};
+        let (base, seen) = fixture::serve(|_, nth| {
+            fixture::reply(
+                if nth == 1 { 429 } else { 200 },
+                r#"{"result":"success","data":true}"#,
+            )
+        })
+        .await;
+        let mut provider = test_provider();
+        provider.connected = true;
+        provider.api_base_override = Some(base.clone());
+        let session = KDriveChunkSession {
+            token: "T".into(),
+            upload_url: base,
+            part: 1,
+            total: 1,
+        };
+        seen.stop_on(Some("DELETE"));
+        let closed = async { Ok(provider.drop_chunk_session(&session).await) };
+        let outcome = stoppable(seen.as_ref(), closed).await.expect("closed");
+        assert!(matches!(outcome, SessionCleanup::Confirmed));
+        assert_eq!(seen.count("DELETE"), 2);
     }
 }

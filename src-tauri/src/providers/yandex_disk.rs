@@ -37,6 +37,8 @@ const YANDEX_OPERATION_TIMEOUT: std::time::Duration = std::time::Duration::from_
 /// How long a copy is followed once the provider was given back: nothing
 /// waits for it but the copy itself.
 const YANDEX_COPY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+/// Failed status reads in a row after which a copy is no longer followed.
+const YANDEX_COPY_FAILED_READS: u32 = 5;
 
 /// Budget for upload-by-url, where the queued operation is Yandex fetching a
 /// third-party URL. Sized for a real download, not for an API round trip.
@@ -1140,32 +1142,54 @@ struct YandexCopyJob {
 }
 
 impl YandexCopyJob {
+    /// Follow the operation to its end. A status read that failed in
+    /// transport, or for a busy server, says nothing of the copy: it is read
+    /// again, up to `YANDEX_COPY_FAILED_READS` times in a row.
     async fn finished(&self) -> Result<(), ProviderError> {
+        let mut failed_reads = 0;
         loop {
-            let response = self
-                .client
-                .get(self.url.clone())
-                .header(AUTHORIZATION, self.auth.clone())
-                .send()
-                .await
-                .map_http_err(|e| ProviderError::NetworkError(e.to_string()))?;
-            let status = response.status();
-            if !status.is_success() {
-                let body = response.text().await.unwrap_or_default();
-                return Err(YandexDiskProvider::classify_yandex_error(
-                    status.as_u16(),
-                    &body,
-                ));
-            }
-            let result: serde_json::Value = response
-                .json()
-                .await
-                .map_http_err(|e| ProviderError::ParseError(e.to_string()))?;
-            if yandex_operation_done(result.get("status").and_then(|v| v.as_str()).unwrap_or(""))? {
-                return Ok(());
+            match self.read_status().await {
+                Ok(done) => {
+                    if done? {
+                        return Ok(());
+                    }
+                    failed_reads = 0;
+                }
+                Err(error) => {
+                    failed_reads += 1;
+                    if failed_reads >= YANDEX_COPY_FAILED_READS {
+                        return Err(error);
+                    }
+                }
             }
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         }
+    }
+
+    /// Whether the operation ended, as one read says; the outer error is a
+    /// read worth repeating.
+    async fn read_status(&self) -> Result<Result<bool, ProviderError>, ProviderError> {
+        let response = self
+            .client
+            .get(self.url.clone())
+            .header(AUTHORIZATION, self.auth.clone())
+            .send()
+            .await
+            .map_http_err(|e| ProviderError::NetworkError(e.to_string()))?;
+        let status = response.status();
+        if !status.is_success() {
+            let body = response.text().await.unwrap_or_default();
+            let error = YandexDiskProvider::classify_yandex_error(status.as_u16(), &body);
+            let busy = status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS;
+            return if busy { Err(error) } else { Ok(Err(error)) };
+        }
+        let result: serde_json::Value = response
+            .json()
+            .await
+            .map_http_err(|e| ProviderError::ParseError(e.to_string()))?;
+        Ok(yandex_operation_done(
+            result.get("status").and_then(|v| v.as_str()).unwrap_or(""),
+        ))
     }
 }
 
@@ -2828,5 +2852,32 @@ mod tests {
             "{outcome:?}"
         );
         assert_eq!(seen.continues.load(Ordering::SeqCst), 1);
+    }
+
+    /// A copy is still followed after a few failed status reads, and given up
+    /// as partial when they go on.
+    #[tokio::test]
+    async fn a_queued_copy_survives_a_few_failed_reads() {
+        use crate::providers::copy_stop::fixture;
+        use crate::providers::{ProviderError, ServerCopyJob};
+        let (base, seen) = fixture::serve(|request, nth| {
+            if request.contains("/recovers") && nth > 2 {
+                return fixture::reply(200, r#"{"status":"success"}"#);
+            }
+            fixture::reply(503, "")
+        })
+        .await;
+        for (path, reads, copied) in [("/recovers", 3, true), ("/down", 5, false)] {
+            let job = Box::new(super::YandexCopyJob {
+                client: reqwest::Client::new(),
+                auth: reqwest::header::HeaderValue::from_static("OAuth t"),
+                url: format!("{base}{path}").parse().unwrap(),
+                budget: std::time::Duration::from_secs(30),
+            });
+            let outcome = job.wait(seen.as_ref()).await;
+            assert_eq!(seen.count(path), reads);
+            assert_eq!(outcome.is_ok(), copied, "{outcome:?}");
+            assert!(copied || matches!(outcome, Err(ProviderError::PartialCopy(_))));
+        }
     }
 }
