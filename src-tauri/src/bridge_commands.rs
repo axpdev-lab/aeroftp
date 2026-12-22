@@ -2797,8 +2797,7 @@ async fn export_bridge_profiles_for_owner(
                 // access key goes out empty, never the label nor the key.
                 let mut entry = entry.clone();
                 let secret = match crate::bridge_shared::telnyx_export_credentials(
-                    entry.get("providerId").and_then(Value::as_str),
-                    Some(proto.as_str()),
+                    &entry,
                     include_credentials,
                     secret.as_deref(),
                 ) {

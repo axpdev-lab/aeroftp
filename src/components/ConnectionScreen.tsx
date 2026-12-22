@@ -16,7 +16,7 @@ import { protonModeOf, runProtonModeSwitch, type ProtonSwitchPlan } from '../uti
 import { pickFile, pickSave } from '../utils/pickPath';
 import { gitlabInstanceOf, gitlabOptionsForServer, namesSelfHostedGitLab } from '../utils/gitlabWeb';
 import { FolderOpen, ChevronDown, Save, Copy, Cloud, Check, Settings, Clock, Folder, X, Lock, Eye, EyeOff, ExternalLink, Shield, ShieldCheck, KeyRound, Loader2, Image, Info, Pencil, Link2, ArrowRightLeft, RefreshCw, Usb } from 'lucide-react';
-import { ConnectionParams, ProviderType, ProviderOptions, DeviceFingerprint, isOAuthProvider, isAeroCloudProvider, isFourSharedProvider, isNativeApiProtocol, isSshProtocol, providerServesQuota, providerSupportsCryptOverlay, ServerProfile, telnyxProfileLabel } from '../types';
+import { ConnectionParams, ProviderType, ProviderOptions, DeviceFingerprint, isOAuthProvider, isAeroCloudProvider, isFourSharedProvider, isNativeApiProtocol, isSshProtocol, providerServesQuota, providerSupportsCryptOverlay, ServerProfile, telnyxFormCredentials } from '../types';
 import type { CryptSecretForm } from '../types';
 import { cryptSecretForms, hydratedSecretForms, secretFormsHalfRecorded } from '../utils/cryptSecretForm';
 import { expandUsernameInPath, hasUnresolvedUsernameTemplate, USERNAME_TEMPLATE_UNRESOLVED } from '../utils/usernameTemplate';
@@ -465,16 +465,17 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
     useLayoutEffect(() => { latestParamsRef.current = connectionParams; }, [connectionParams]);
     useEffect(() => {
         if (!telnyxKeyOnly) return;
-        const key = connectionParams.password.trim();
+        const { username, password } = connectionParams;
         let live = true;
-        void telnyxProfileLabel(key).then((label) => {
+        void telnyxFormCredentials(username, password).then((credentials) => {
             const latest = latestParamsRef.current;
-            if (!live || latest.password.trim() !== key || latest.username === label) return;
-            onConnectionParamsChange({ ...latest, username: label });
+            if (!live || !credentials || latest.password !== password || latest.username !== username) return;
+            if (credentials.username === username && credentials.password === password) return;
+            onConnectionParamsChange({ ...latest, ...credentials });
         });
         return () => { live = false; };
-        // eslint-disable-next-line react-hooks/exhaustive-deps -- relabel only when the key or the preset changes
-    }, [telnyxKeyOnly, connectionParams.password]);
+        // eslint-disable-next-line react-hooks/exhaustive-deps -- relabel only when the credentials or the preset change
+    }, [telnyxKeyOnly, connectionParams.username, connectionParams.password]);
     const usernamePatternIssue = fieldPatternIssue(usernameField, connectionParams.username);
     const passwordPatternIssue = fieldPatternIssue(passwordField, connectionParams.password);
     // A preset's own text names a control of this form by reference, resolved

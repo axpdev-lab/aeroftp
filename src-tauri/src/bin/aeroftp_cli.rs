@@ -27806,6 +27806,26 @@ async fn proton_sign_out(format: OutputFormat, id: &str, name: &str, user_id: Op
     0
 }
 
+/// Gives a new Telnyx profile the shape an import gives it: the API key as
+/// the secret, whichever way it was passed, and its label as the username,
+/// which the lists show.
+fn move_new_telnyx_key(
+    provider_id: Option<&str>,
+    protocol: Option<&str>,
+    hosts: [Option<&str>; 2],
+    username: &mut Option<String>,
+    credential: &mut Option<String>,
+) {
+    use ftp_client_gui_lib::bridge_shared::{
+        is_telnyx_s3_profile, move_telnyx_key_into_credential,
+    };
+    if is_telnyx_s3_profile(provider_id, protocol, hosts) {
+        let mut name = username.take().unwrap_or_default();
+        move_telnyx_key_into_credential(&mut name, credential);
+        *username = Some(name).filter(|name| !name.is_empty());
+    }
+}
+
 /// Create a brand-new profile entry from a set of CLI flags. Validates
 /// the protocol against the registry the GUI uses, applies the same
 /// default port table, and writes the resulting JSON object straight
@@ -27978,7 +27998,7 @@ fn cmd_profile_add(
     // leaving an orphan profile behind. `--password-stdin` is the global flag;
     // --credential-json[-file] cover token/API-key providers whose credential is
     // a JSON blob. No source given => Ok(None) => profile stays credential-free.
-    let credential_value = match read_credential_source(
+    let mut credential_value = match read_credential_source(
         format,
         None,
         None,
@@ -28002,6 +28022,17 @@ fn cmd_profile_add(
         }
     }
     let resolved_port = resolved["port"].as_u64().unwrap_or(443) as u16;
+    let mut resolved_username = resolved["username"].as_str().map(str::to_string);
+    move_new_telnyx_key(
+        resolved["providerId"].as_str(),
+        resolved["protocol"].as_str(),
+        [
+            resolved["host"].as_str(),
+            resolved["options"]["endpoint"].as_str(),
+        ],
+        &mut resolved_username,
+        &mut credential_value,
+    );
     let store = match open_vault(cli) {
         Ok(s) => s,
         Err(e) => {
@@ -28019,7 +28050,7 @@ fn cmd_profile_add(
         stored_protocol,
         resolved["host"].as_str(),
         resolved_port,
-        resolved["username"].as_str(),
+        resolved_username.as_deref(),
         resolved_initial_path,
         local_initial_path,
         color,
@@ -28727,7 +28758,15 @@ fn interactive_new_profile(
     apply_proton_creation_mode(&protocol, None, &mut profile_options)?;
     let native_proton = is_native_proton_options(Some(&profile_options));
     let profile_options = serde_json::Value::Object(profile_options);
-    let (id, name, _) = persist_new_profile_entry(
+    let mut credential = None;
+    move_new_telnyx_key(
+        provider_id.as_deref(),
+        Some(&protocol),
+        [host.as_deref(), None],
+        &mut username,
+        &mut credential,
+    );
+    let (id, name, target_uid) = persist_new_profile_entry(
         cli,
         store,
         &name,
@@ -28747,7 +28786,20 @@ fn interactive_new_profile(
         false,
         Some(&profile_options),
     )?;
-    let next_step = if native_proton {
+    if let Some(credential) = &credential {
+        store_profile_secret_for_resolved_user(
+            store,
+            Ok(target_uid),
+            &format!("server_{id}"),
+            credential,
+        )
+        .map_err(|e| {
+            format!("Profile '{name}' created (id={id}) but credential write failed: {e}")
+        })?;
+    }
+    let next_step = if credential.is_some() {
+        "Its API key is saved.".to_string()
+    } else if native_proton {
         format!("Sign in with `aeroftp-cli proton sign-in {id}`.")
     } else if protocol == "proton" {
         "Sign in with `proton-drive auth login`.".to_string()
@@ -46019,8 +46071,7 @@ fn collect_export_scaffold_with(
         // takes as its access key id; the secret goes out as the placeholder
         // Telnyx ignores.
         let (username, secret) = match ftp_client_gui_lib::bridge_shared::telnyx_export_credentials(
-            provider_id.as_deref(),
-            Some(protocol.as_str()),
+            entry,
             true,
             Some(secret.as_str()),
         ) {
@@ -48211,6 +48262,41 @@ mod telnyx_bridge_cli_tests {
         assert!(!servers[0].username.contains("KEY123"));
         assert_eq!(servers[1].username, "AKID");
         assert_eq!(servers[1].credential.as_deref(), Some("secret"));
+    }
+
+    /// `profile-add` with the key as `--username`, as the password, or as
+    /// both with a dummy: the saved profile holds the label and the secret.
+    #[test]
+    fn a_new_telnyx_profile_keeps_its_key_only_as_the_secret() {
+        let label = ftp_client_gui_lib::bridge_shared::telnyx_profile_label("KEY123");
+        for (username, credential) in [
+            (Some("KEY123"), None),
+            (Some("KEY123"), Some("dummy")),
+            (None, Some("KEY123")),
+        ] {
+            let mut username = username.map(str::to_string);
+            let mut credential = credential.map(str::to_string);
+            super::move_new_telnyx_key(
+                Some("telnyx"),
+                Some("s3"),
+                [None, None],
+                &mut username,
+                &mut credential,
+            );
+            assert_eq!(username.as_deref(), Some(label.as_str()));
+            assert_eq!(credential.as_deref(), Some("KEY123"));
+        }
+        let mut username = Some("AKID".to_string());
+        let mut credential = Some("secret".to_string());
+        super::move_new_telnyx_key(
+            Some("wasabi"),
+            Some("s3"),
+            [None, None],
+            &mut username,
+            &mut credential,
+        );
+        assert_eq!(username.as_deref(), Some("AKID"));
+        assert_eq!(credential.as_deref(), Some("secret"));
     }
 
     /// `export rclone` (and every CLI writer that reads the scaffold) writes

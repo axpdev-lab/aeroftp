@@ -39,7 +39,11 @@ export function discoveryResetKey(...parts: Array<string | undefined>): string {
 interface DiscoverableTargetFieldProps {
     label: string;
     value: string;
-    /** `target` is the discovered entry the value names, when it names one. */
+    /**
+     * `target` is the discovered entry the value names, given once the value is
+     * settled (picked by Fetch, or left with Enter or blur): while typing
+     * `app-backup`, a bucket `app` is only on the way.
+     */
     onChange: (value: string, target?: ConnectionTarget) => void;
     onDiscover: () => Promise<ConnectionTarget[]>;
     canDiscover: boolean;
@@ -120,6 +124,11 @@ export const DiscoverableTargetField: React.FC<DiscoverableTargetFieldProps> = (
         }
     };
 
+    const settle = () => {
+        const target = targets.find((entry) => entry.value === value);
+        if (target) onChange(value, target);
+    };
+
     return (
         <div>
             <label className="block text-sm font-medium mb-1.5">{label}</label>
@@ -128,7 +137,9 @@ export const DiscoverableTargetField: React.FC<DiscoverableTargetFieldProps> = (
                     type="text"
                     list={targets.length > 0 ? listId : undefined}
                     value={value}
-                    onChange={(event) => onChange(event.target.value, targets.find((target) => target.value === event.target.value))}
+                    onChange={(event) => onChange(event.target.value)}
+                    onBlur={settle}
+                    onKeyDown={(event) => { if (event.key === 'Enter') settle(); }}
                     disabled={disabled}
                     className="min-w-0 flex-1 px-4 py-2.5 bg-gray-50 dark:bg-gray-700 border border-gray-300 dark:border-gray-600 rounded-lg text-sm"
                     placeholder={placeholder}

@@ -397,6 +397,26 @@ export const s3OffersShareLinks = (providerId?: string | null, server?: string |
   canonicalPresetId(providerId) !== 'telnyx' && !isTelnyxEndpoint(server);
 
 /**
+ * What the Telnyx form writes when the key or the preset changes, or null for
+ * nothing: the key as the secret and its label as `username`. A key saved in
+ * `username` (a Custom S3 profile, `profile-add`) is moved, never replaced by
+ * a label of the dummy secret next to it, and with no key nothing is written.
+ */
+export const telnyxFormCredentials = async (
+  username: string,
+  password: string,
+): Promise<{ username: string; password: string } | null> => {
+  const name = username.trim();
+  const secret = password.trim();
+  const named = name !== '' && !/^telnyx-[0-9a-f]{12}$/.test(name);
+  if (named && name.startsWith('KEY') && !secret.startsWith('KEY')) {
+    return { username: await telnyxProfileLabel(name), password: name };
+  }
+  if (!secret || (named && !secret.startsWith('KEY'))) return null;
+  return { username: await telnyxProfileLabel(secret), password };
+};
+
+/**
  * The non-secret `username` of a Telnyx profile: `telnyx-` and the first 12
  * hex characters of SHA-256 of the trimmed API key, the label the Rust
  * `bridge_shared::telnyx_profile_label` gives an imported profile. The form

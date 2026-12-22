@@ -1899,22 +1899,22 @@ pub const TELNYX_PLACEHOLDER_SECRET: &str = "telnyx";
 
 /// The access key id and secret the S3 client signs with.
 ///
-/// Telnyx authenticates with the account API key as the access key id. The
-/// profile keeps that key only in `password` (the vault secret) and a
-/// non-secret label in `username`, so lists, search and exports never show
-/// the key. Every other provider signs with `username` / `password` as stored.
+/// Telnyx authenticates with the account API key as the access key id: see
+/// [`crate::bridge_shared::telnyx_api_key`] for where a profile keeps it.
+/// Every other provider signs with `username` / `password` as stored.
 fn s3_access_key_pair(config: &ProviderConfig) -> (String, secrecy::SecretString) {
-    if s3_provider_id(config) == Some("telnyx") {
-        // A profile with no secret at all (`profile add --username <key>` and
-        // no password) has its key in `username`: the only candidate there is.
-        let api_key = config
-            .password
-            .as_deref()
-            .map(str::trim)
-            .filter(|key| !key.is_empty())
-            .or_else(|| config.username.as_deref().map(str::trim))
-            .unwrap_or_default()
-            .to_string();
+    let endpoint = config.extra.get("endpoint").map(String::as_str);
+    if crate::bridge_shared::is_telnyx_s3_profile(
+        s3_provider_id(config),
+        Some("s3"),
+        [Some(config.host.as_str()), endpoint],
+    ) {
+        let api_key = crate::bridge_shared::telnyx_api_key(
+            config.username.as_deref().unwrap_or_default(),
+            config.password.as_deref(),
+        )
+        .unwrap_or_default()
+        .to_string();
         return (
             api_key,
             secrecy::SecretString::from(TELNYX_PLACEHOLDER_SECRET.to_string()),
@@ -4413,11 +4413,24 @@ mod s3_config_telnyx_credential_tests {
         );
     }
 
+    /// Review B2, B3, B5: the key goes first wherever it is. A URL
+    /// (`s3://KEY:anything@host`) and `profile-add` put it in `username`,
+    /// next to a secret Telnyx ignores.
+    #[test]
+    fn a_telnyx_key_in_the_username_wins_over_a_dummy_secret() {
+        for provider_id in [None, Some("custom-s3"), Some("telnyx")] {
+            let cfg =
+                S3Config::from_provider_config(&config(provider_id, "KEY123", "anything")).unwrap();
+            assert_eq!(cfg.access_key_id, "KEY123", "{provider_id:?}");
+        }
+    }
+
     #[test]
     fn other_s3_profiles_keep_username_and_password() {
         for provider_id in [None, Some("custom-s3"), Some("wasabi")] {
-            let cfg =
-                S3Config::from_provider_config(&config(provider_id, "AKID", "secret")).unwrap();
+            let mut other = config(provider_id, "AKID", "secret");
+            other.host = "s3.example.com".to_string();
+            let cfg = S3Config::from_provider_config(&other).unwrap();
             assert_eq!(cfg.access_key_id, "AKID", "{provider_id:?}");
             assert_eq!(
                 cfg.secret_access_key.expose_secret(),

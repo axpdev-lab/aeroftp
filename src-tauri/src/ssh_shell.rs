@@ -224,6 +224,31 @@ impl OwedAnswers {
     }
 }
 
+/// [`SHELL_REFUSED`] with what the server wrote before it, which is often the
+/// reason ("This service allows sftp connections only."), on one line, without
+/// control characters and cut to a length an error message can hold.
+fn refusal_with_reason(early: &[ChannelMsg]) -> String {
+    const LIMIT: usize = 300;
+    let mut said = Vec::new();
+    for msg in early {
+        if let ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. } = msg {
+            said.extend(data.iter().take(4 * LIMIT - said.len().min(4 * LIMIT)));
+        }
+    }
+    let said: String = String::from_utf8_lossy(&said)
+        .split(|c: char| c.is_whitespace() || c.is_control())
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(LIMIT)
+        .collect();
+    match said.as_str() {
+        "" => SHELL_REFUSED.to_string(),
+        said => format!("{SHELL_REFUSED}: {said}"),
+    }
+}
+
 /// Wait for the server's answers to the PTY and the shell request, and
 /// return what it sent before them, for the reader to show, with the answers
 /// not given within `limit`, for the reader to watch for.
@@ -242,7 +267,7 @@ async fn await_shell(
             Some(ChannelMsg::Eof | ChannelMsg::Close) | None => {
                 return Err("The server closed the channel without opening a shell".to_string())
             }
-            Some(msg) if owed.refuses_shell(&msg) => return Err(SHELL_REFUSED.to_string()),
+            Some(msg) if owed.refuses_shell(&msg) => return Err(refusal_with_reason(&early)),
             Some(msg) => early.push(msg),
         }
     }
@@ -519,8 +544,23 @@ mod tests {
         for pty in [true, false] {
             let (_client, mut channel) = requested(Answers::new(Some(pty), Some(false))).await;
             let error = await_shell(&mut channel, PLENTY).await.err();
-            assert_eq!(error.as_deref(), Some(SHELL_REFUSED));
+            // The test server writes "motd" before it answers.
+            assert_eq!(error, Some(format!("{SHELL_REFUSED}: motd")));
         }
+    }
+
+    #[test]
+    fn a_refusal_carries_a_short_clean_reason() {
+        let data = |text: &str| ChannelMsg::Data {
+            data: text.as_bytes().to_vec().into(),
+        };
+        assert_eq!(refusal_with_reason(&[]), SHELL_REFUSED);
+        assert_eq!(
+            refusal_with_reason(&[data("This service\x07 allows\r\n"), data("sftp only.\n")]),
+            format!("{SHELL_REFUSED}: This service allows sftp only.")
+        );
+        let long = refusal_with_reason(&[data(&"x".repeat(9000)), data("y")]);
+        assert_eq!(long.len(), SHELL_REFUSED.len() + 2 + 300);
     }
 
     /// A shell without a PTY is usable, and a server that leaves a request

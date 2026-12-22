@@ -2021,23 +2021,62 @@ fn is_telnyx_profile_label(username: &str) -> bool {
         })
 }
 
-/// Whether a profile is the Telnyx S3 preset.
-pub fn is_telnyx_s3_profile(provider_id: Option<&str>, protocol: Option<&str>) -> bool {
-    provider_id.map(str::trim) == Some(TELNYX_PROVIDER_ID)
-        && protocol.is_some_and(|p| p.trim().eq_ignore_ascii_case("s3"))
+/// Whether a profile is a Telnyx S3 one: by its preset, or by a host in
+/// `hosts` (the profile's host and its `endpoint` option), which a profile
+/// saved as Custom S3 still names.
+pub fn is_telnyx_s3_profile(
+    provider_id: Option<&str>,
+    protocol: Option<&str>,
+    hosts: [Option<&str>; 2],
+) -> bool {
+    protocol.is_some_and(|p| p.trim().eq_ignore_ascii_case("s3"))
+        && (provider_id.map(str::trim) == Some(TELNYX_PROVIDER_ID)
+            || hosts
+                .into_iter()
+                .flatten()
+                .any(|host| map_s3_provider_from_endpoint(host.trim()) == TELNYX_PROVIDER_ID))
 }
 
-/// Moves an imported Telnyx API key from `username` (where the source tool
-/// keeps it as the access key id) into `credential`, and puts the label in
-/// `username`. A credential the source carried is Telnyx's ignored
-/// placeholder and is dropped. An empty username, or one that is already a
-/// label, is left as it is. Returns whether the profile changed.
-fn move_telnyx_key_into_credential(username: &mut String, credential: &mut Option<String>) -> bool {
-    let key = username.trim();
-    if key.is_empty() || is_telnyx_profile_label(key) {
+/// The `endpoint` option of a saved or imported profile.
+fn endpoint_option(options: Option<&serde_json::Value>) -> Option<&str> {
+    options?.get("endpoint")?.as_str()
+}
+
+/// The API key of a Telnyx profile, from its `username` and its secret, or
+/// `None` when it holds none. A profile saved by the form or an import has
+/// it as the secret, next to a label. Other tools, a URL and `profile-add`
+/// give it as the access key id, next to a secret Telnyx ignores: of two
+/// values the one with the shape of a key (`KEY...`) is taken, and with
+/// neither shaped so, the access key id.
+pub fn telnyx_api_key<'a>(username: &'a str, secret: Option<&'a str>) -> Option<&'a str> {
+    let shaped = |value: &str| value.starts_with("KEY");
+    let username = Some(username.trim()).filter(|u| !u.is_empty() && !is_telnyx_profile_label(u));
+    let secret = secret.map(str::trim).filter(|s| !s.is_empty());
+    match (username, secret) {
+        (Some(username), Some(secret)) if shaped(secret) && !shaped(username) => Some(secret),
+        (Some(username), _) => Some(username),
+        (None, secret) => secret,
+    }
+}
+
+/// Moves the API key of a Telnyx profile into `credential` (see
+/// [`telnyx_api_key`]) and puts its label in `username`; the other value is
+/// ignored by Telnyx and dropped. A profile that holds no key, or already has
+/// a label, is left as it is. Returns whether the profile changed.
+pub fn move_telnyx_key_into_credential(
+    username: &mut String,
+    credential: &mut Option<String>,
+) -> bool {
+    if is_telnyx_profile_label(username.trim()) {
         return false;
     }
-    let key = key.to_string();
+    let Some(key) = telnyx_api_key(username, credential.as_deref()).map(str::to_string) else {
+        return false;
+    };
+    // An export without credentials can leave the placeholder alone.
+    if key == crate::providers::TELNYX_PLACEHOLDER_SECRET {
+        return false;
+    }
     *username = telnyx_profile_label(&key);
     *credential = Some(key);
     true
@@ -2046,7 +2085,11 @@ fn move_telnyx_key_into_credential(username: &mut String, credential: &mut Optio
 /// [`move_telnyx_key_into_credential`] for a typed import record; other
 /// profiles are untouched. Returns whether the profile changed.
 pub fn normalize_telnyx_import(server: &mut crate::profile_export::ServerProfileExport) -> bool {
-    if !is_telnyx_s3_profile(server.provider_id.as_deref(), server.protocol.as_deref()) {
+    if !is_telnyx_s3_profile(
+        server.provider_id.as_deref(),
+        server.protocol.as_deref(),
+        [Some(&server.host), endpoint_option(server.options.as_ref())],
+    ) {
         return false;
     }
     move_telnyx_key_into_credential(&mut server.username, &mut server.credential)
@@ -2058,6 +2101,10 @@ pub fn normalize_telnyx_import_json(server: &mut serde_json::Value) -> bool {
     let is_telnyx = is_telnyx_s3_profile(
         server.get("providerId").and_then(serde_json::Value::as_str),
         server.get("protocol").and_then(serde_json::Value::as_str),
+        [
+            server.get("host").and_then(serde_json::Value::as_str),
+            endpoint_option(server.get("options")),
+        ],
     );
     let Some(object) = server.as_object_mut().filter(|_| is_telnyx) else {
         return false;
@@ -2086,19 +2133,23 @@ pub fn normalize_telnyx_import_json(server: &mut serde_json::Value) -> bool {
 /// profile, or `None` for any other profile. With credentials and the API key
 /// from the vault, the access key is the API key and the secret is the
 /// placeholder Telnyx ignores. Otherwise the access key is empty: the label
-/// is not an access key, and the key is a credential.
+/// is not an access key, and the key is a credential, also in the `username`
+/// of a profile saved with it there.
 pub fn telnyx_export_credentials(
-    provider_id: Option<&str>,
-    protocol: Option<&str>,
+    entry: &serde_json::Value,
     include_credentials: bool,
     vault_secret: Option<&str>,
 ) -> Option<(String, Option<String>)> {
-    if !is_telnyx_s3_profile(provider_id, protocol) {
+    let field = |name: &str| entry.get(name).and_then(serde_json::Value::as_str);
+    if !is_telnyx_s3_profile(
+        field("providerId"),
+        field("protocol"),
+        [field("host"), endpoint_option(entry.get("options"))],
+    ) {
         return None;
     }
-    let api_key = vault_secret
-        .map(str::trim)
-        .filter(|key| include_credentials && !key.is_empty());
+    let api_key = telnyx_api_key(field("username").unwrap_or_default(), vault_secret)
+        .filter(|_| include_credentials);
     Some(match api_key {
         Some(key) => (
             key.to_string(),
@@ -3247,9 +3298,12 @@ mod tests {
         assert_eq!(server.username, label);
         assert_eq!(server.credential.as_deref(), Some("KEY123"));
         // No key to move.
-        let mut server = telnyx_import("", Some("x"));
-        assert!(!normalize_telnyx_import(&mut server));
-        assert_eq!(server.credential.as_deref(), Some("x"));
+        for credential in [None, Some(" "), Some("telnyx")] {
+            let mut server = telnyx_import("", credential);
+            assert!(!normalize_telnyx_import(&mut server));
+            assert_eq!(server.username, "");
+            assert_eq!(server.credential.as_deref(), credential);
+        }
         // Another preset, or Telnyx over another protocol.
         let mut server = telnyx_import("AKID", Some("secret"));
         server.provider_id = Some("wasabi".into());
@@ -3259,6 +3313,40 @@ mod tests {
         server.protocol = Some("webdav".into());
         assert!(!normalize_telnyx_import(&mut server));
         assert_eq!(server.credential.as_deref(), Some("secret"));
+    }
+
+    /// Reviews B4 and B5: a Custom S3 profile on a Telnyx host is one too, a
+    /// key given only as the secret gets its label, and a name typed by hand
+    /// next to the key is not taken for the key.
+    #[test]
+    fn a_telnyx_key_is_found_by_host_and_by_shape() {
+        let label = telnyx_profile_label("KEY123");
+        for (username, credential) in [
+            ("KEY123", Some("dummy")),
+            ("KEY123", None),
+            ("", Some("KEY123")),
+            ("mine", Some("KEY123")),
+        ] {
+            let mut server = telnyx_import(username, credential);
+            server.provider_id = Some("custom-s3".into());
+            server.host = "https://us-central-1.telnyxcloudstorage.com".into();
+            assert!(normalize_telnyx_import(&mut server), "{username}");
+            assert_eq!(server.username, label);
+            assert_eq!(server.credential.as_deref(), Some("KEY123"));
+        }
+        assert!(!is_telnyx_s3_profile(
+            Some("custom-s3"),
+            Some("s3"),
+            [Some("telnyxcloudstorage.com.evil.net"), None]
+        ));
+        assert!(is_telnyx_s3_profile(
+            None,
+            Some("s3"),
+            [
+                Some(""),
+                Some("https://eu-central-1.telnyxcloudstorage.com")
+            ]
+        ));
     }
 
     #[test]
@@ -3285,19 +3373,33 @@ mod tests {
 
     #[test]
     fn telnyx_export_writes_the_key_as_access_key_only_with_credentials() {
-        assert_eq!(
-            telnyx_export_credentials(Some("telnyx"), Some("s3"), true, Some("KEY123")),
-            Some(("KEY123".to_string(), Some("telnyx".to_string())))
-        );
-        for (include, secret) in [(false, Some("KEY123")), (true, None), (true, Some("  "))] {
+        let entry = |provider: &str, host: &str, username: &str| {
+            serde_json::json!({
+                "providerId": provider, "protocol": "s3", "host": host, "username": username
+            })
+        };
+        let label = telnyx_profile_label("KEY123");
+        let host = "us-central-1.telnyxcloudstorage.com";
+        let exported = Some(("KEY123".to_string(), Some("telnyx".to_string())));
+        for (entry, secret) in [
+            (entry("telnyx", "", &label), Some("KEY123")),
+            (entry("custom-s3", host, "KEY123"), Some("dummy")),
+            (entry("custom-s3", host, "KEY123"), None),
+        ] {
+            assert_eq!(telnyx_export_credentials(&entry, true, secret), exported);
             assert_eq!(
-                telnyx_export_credentials(Some("telnyx"), Some("s3"), include, secret),
-                Some((String::new(), None)),
-                "{include} {secret:?}"
+                telnyx_export_credentials(&entry, false, secret),
+                Some((String::new(), None))
+            );
+        }
+        for secret in [None, Some("  ")] {
+            assert_eq!(
+                telnyx_export_credentials(&entry("telnyx", "", &label), true, secret),
+                Some((String::new(), None))
             );
         }
         assert_eq!(
-            telnyx_export_credentials(Some("wasabi"), Some("s3"), true, Some("secret")),
+            telnyx_export_credentials(&entry("wasabi", "", "AKID"), true, Some("secret")),
             None
         );
     }

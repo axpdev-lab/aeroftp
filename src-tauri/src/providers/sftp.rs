@@ -3089,9 +3089,10 @@ impl StorageProvider for SftpProvider {
     }
 
     /// `SSH_FXP_RMDIR` (and `rmdir` in SCP mode) is refused by the server for
-    /// a directory that is not empty, and SFTP keeps no trash.
+    /// a directory that is not empty, and SFTP keeps no trash. Not on a server
+    /// whose RMDIR takes the content along ([`rmdir_takes_contents`]).
     fn rmdir_is_final_and_empty_only(&self) -> bool {
-        true
+        !rmdir_takes_contents(&self.config.host)
     }
 
     fn provider_type(&self) -> ProviderType {
