@@ -2293,7 +2293,8 @@
             "discoverMegacmdWebdav": "Տեղային WebDAV կամուրջ դեպի MEGA պաշտոնական MEGAcmd CLI-ի միջոցով։ Անանուն, աշխատում է 127.0.0.1-ում։",
             "discoverOpenDriveWebdav": "OpenDrive ամպային պահոց WebDAV-ի միջոցով",
             "discoverS3Drive": "Storj-ի վրա կառուցված S3-համատեղելի ամպ (12 GB անվճար)։ Պահոցի քվոտան չի տրամադրվում ստանդարտ S3 API-ի կողմից։",
-            "discoverYandexDiskWebdav": "Yandex Disk ամպային պահոց WebDAV-ի միջոցով (5 GB անվճար)"
+            "discoverYandexDiskWebdav": "Yandex Disk ամպային պահոց WebDAV-ի միջոցով (5 GB անվճար)",
+            "sponsorProgram": "{provider}-ն աջակցում է AeroFTP-ին {program} ծրագրի միջոցով։"
         },
         "shortcuts": {
             "title": "Ստեղնաշարի դյուրանցումներ",

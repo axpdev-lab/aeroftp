@@ -2293,7 +2293,8 @@
             "discoverMegacmdWebdav": "Lokāls WebDAV tilts uz MEGA caur oficiālo MEGAcmd CLI. Anonīms, darbojas uz 127.0.0.1.",
             "discoverOpenDriveWebdav": "OpenDrive mākoņkrātuve caur WebDAV",
             "discoverS3Drive": "Ar S3 saderīgs mākonis, veidots uz Storj (12 GB bez maksas). Standarta S3 API neatklāj krātuves kvotu.",
-            "discoverYandexDiskWebdav": "Yandex Disk mākoņkrātuve caur WebDAV (5 GB bez maksas)"
+            "discoverYandexDiskWebdav": "Yandex Disk mākoņkrātuve caur WebDAV (5 GB bez maksas)",
+            "sponsorProgram": "{provider} atbalsta AeroFTP, izmantojot programmu {program}."
         },
         "shortcuts": {
             "title": "Tastatūras saīsnes",

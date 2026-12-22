@@ -2293,7 +2293,8 @@
             "discoverMegacmdWebdav": "Resmi MEGAcmd CLI aracılığıyla MEGA'ya yerel WebDAV köprüsü. Anonim, 127.0.0.1 adresinde çalışır.",
             "discoverOpenDriveWebdav": "WebDAV üzerinden OpenDrive bulut depolama",
             "discoverS3Drive": "Storj üzerine kurulu S3 uyumlu bulut (12 GB ücretsiz). Depolama kotası standart S3 API tarafından sunulmaz.",
-            "discoverYandexDiskWebdav": "WebDAV üzerinden Yandex Disk bulut depolama (5 GB ücretsiz)"
+            "discoverYandexDiskWebdav": "WebDAV üzerinden Yandex Disk bulut depolama (5 GB ücretsiz)",
+            "sponsorProgram": "{provider}, {program} aracılığıyla AeroFTP'yi destekliyor."
         },
         "shortcuts": {
             "title": "Klavye Kısayolları",

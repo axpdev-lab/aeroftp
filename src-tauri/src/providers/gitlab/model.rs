@@ -10,6 +10,8 @@ use serde::{Deserialize, Serialize};
 /// Authenticated user (from `GET /user`)
 #[derive(Debug, Deserialize)]
 pub struct GitLabUser {
+    #[serde(default)]
+    pub id: Option<u64>,
     pub username: String,
     pub name: Option<String>,
     pub email: Option<String>,

@@ -2293,7 +2293,8 @@
             "discoverMegacmdWebdav": "Локальний WebDAV-міст до MEGA через офіційний MEGAcmd CLI. Анонімний, працює на 127.0.0.1.",
             "discoverOpenDriveWebdav": "Хмарне сховище OpenDrive через WebDAV",
             "discoverS3Drive": "S3-сумісна хмара на основі Storj (12 GB безкоштовно). Квота сховища не надається стандартним S3 API.",
-            "discoverYandexDiskWebdav": "Хмарне сховище Yandex Disk через WebDAV (5 GB безкоштовно)"
+            "discoverYandexDiskWebdav": "Хмарне сховище Yandex Disk через WebDAV (5 GB безкоштовно)",
+            "sponsorProgram": "{provider} підтримує AeroFTP у межах програми {program}."
         },
         "shortcuts": {
             "title": "Грячі клавіші",

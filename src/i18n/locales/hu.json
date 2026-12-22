@@ -2293,7 +2293,8 @@
             "discoverMegacmdWebdav": "Helyi WebDAV-híd a MEGA-hoz a hivatalos MEGAcmd CLI-n keresztül. Névtelen, a 127.0.0.1 címen fut.",
             "discoverOpenDriveWebdav": "OpenDrive felhőtárhely WebDAV-on keresztül",
             "discoverS3Drive": "Storjra épülő S3-kompatibilis felhő (12 GB ingyenes). A tárhelykvótát a szabványos S3 API nem teszi elérhetővé.",
-            "discoverYandexDiskWebdav": "Yandex Disk felhőtárhely WebDAV-on keresztül (5 GB ingyenes)"
+            "discoverYandexDiskWebdav": "Yandex Disk felhőtárhely WebDAV-on keresztül (5 GB ingyenes)",
+            "sponsorProgram": "A(z) {provider} a(z) {program} keretében támogatja az AeroFTP-t."
         },
         "shortcuts": {
             "title": "Billentyűparancsok",

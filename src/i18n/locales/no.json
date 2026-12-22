@@ -2293,7 +2293,8 @@
             "discoverMegacmdWebdav": "Lokal WebDAV-bro til MEGA via den offisielle MEGAcmd CLI. Anonym, kjører på 127.0.0.1.",
             "discoverOpenDriveWebdav": "OpenDrive skylagring via WebDAV",
             "discoverS3Drive": "S3-kompatibel sky bygget på Storj (12 GB gratis). Lagringskvoten eksponeres ikke av standard S3 API.",
-            "discoverYandexDiskWebdav": "Yandex Disk skylagring via WebDAV (5 GB gratis)"
+            "discoverYandexDiskWebdav": "Yandex Disk skylagring via WebDAV (5 GB gratis)",
+            "sponsorProgram": "{provider} støtter AeroFTP gjennom {program}."
         },
         "shortcuts": {
             "title": "Tastatursnarveier",

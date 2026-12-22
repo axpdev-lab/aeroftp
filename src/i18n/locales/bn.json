@@ -2293,7 +2293,8 @@
             "discoverMegacmdWebdav": "অফিসিয়াল MEGAcmd CLI-এর মাধ্যমে MEGA-তে স্থানীয় WebDAV ব্রিজ। বেনামী, 127.0.0.1-এ চলে।",
             "discoverOpenDriveWebdav": "WebDAV-এর মাধ্যমে OpenDrive ক্লাউড স্টোরেজ",
             "discoverS3Drive": "Storj-এর উপর নির্মিত S3-সামঞ্জস্যপূর্ণ ক্লাউড (12 GB বিনামূল্যে)। স্টোরেজ কোটা স্ট্যান্ডার্ড S3 API দ্বারা প্রকাশ করা হয় না।",
-            "discoverYandexDiskWebdav": "WebDAV-এর মাধ্যমে Yandex Disk ক্লাউড স্টোরেজ (5 GB বিনামূল্যে)"
+            "discoverYandexDiskWebdav": "WebDAV-এর মাধ্যমে Yandex Disk ক্লাউড স্টোরেজ (5 GB বিনামূল্যে)",
+            "sponsorProgram": "{provider} {program}-এর মাধ্যমে AeroFTP-কে সহায়তা করে।"
         },
         "shortcuts": {
             "title": "কীবোর্ড শর্টকাট",

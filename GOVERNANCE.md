@@ -8,7 +8,7 @@ This document describes how AeroFTP is run: who decides, how changes are propose
 
 AeroFTP is a maintainer-led open-source project. It lives in the [axpdev-lab](https://github.com/axpdev-lab) GitHub organization and is licensed under [GPL-3.0](LICENSE). It has one maintainer, who has the final say on what is built, what is merged and what is released. Decisions are made in the open wherever possible: proposals, design discussions, review threads and the record of every finding are public on GitHub.
 
-The project has no external funding, no sponsor with a say in its direction, and no commercial owner. The desktop app is free, with no paid tier, license gating or telemetry.
+The project has no commercial owner, and no sponsor has a say in its direction. Sponsors are listed in the [README](README.md#sponsors). The desktop app is free, with no paid tier, license gating or telemetry.
 
 ## Roles
 
@@ -51,7 +51,7 @@ Each release is recorded in the [CHANGELOG](CHANGELOG.md), including its pre-tag
 
 ## Security
 
-Vulnerabilities are reported privately, never in public issues, through [GitHub Security Advisories](https://github.com/axpdev-lab/aeroftp/security/advisories/new) or by email to dev@aeroftp.app. The maintainer responds to a report within 48 hours; a valid report is fixed, published as an advisory and credited to the reporter. Supported versions, the security architecture and the disclosure policy are in [SECURITY.md](SECURITY.md).
+Vulnerabilities are reported privately, never in public issues, through [GitHub Security Advisories](https://github.com/axpdev-lab/aeroftp/security/advisories/new) or by email to dev@aeroftp.app. The maintainer responds to a report within 48 hours; a valid report is fixed and published as an advisory, with credit to the first reporter of each unique vulnerability. Supported versions, the security architecture and the disclosure policy are in [SECURITY.md](SECURITY.md).
 
 ## Code of conduct
 

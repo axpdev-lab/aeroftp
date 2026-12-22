@@ -193,6 +193,14 @@ export interface ProviderConfig {
 
     /** Whether AeroFTP has established direct contact with this provider */
     contactVerified?: boolean;
+
+    /**
+     * The open source program through which this provider sponsors AeroFTP
+     * (e.g. "Neon Open Source Program"). A disclosure only: shown under the
+     * connection form, never used for ordering, search, badges or defaults.
+     * Remove it in the registry when the sponsorship ends.
+     */
+    sponsorProgram?: string;
 }
 
 // ============================================================================

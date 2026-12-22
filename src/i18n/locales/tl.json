@@ -2293,7 +2293,8 @@
             "discoverMegacmdWebdav": "Lokal na WebDAV na tulay papunta sa MEGA sa pamamagitan ng opisyal na MEGAcmd CLI. Anonymous, tumatakbo sa 127.0.0.1.",
             "discoverOpenDriveWebdav": "OpenDrive cloud storage sa pamamagitan ng WebDAV",
             "discoverS3Drive": "S3-compatible na cloud na binuo sa Storj (12 GB libre). Hindi inilalantad ng karaniwang S3 API ang storage quota.",
-            "discoverYandexDiskWebdav": "Yandex Disk cloud storage sa pamamagitan ng WebDAV (5 GB libre)"
+            "discoverYandexDiskWebdav": "Yandex Disk cloud storage sa pamamagitan ng WebDAV (5 GB libre)",
+            "sponsorProgram": "Sinusuportahan ng {provider} ang AeroFTP sa pamamagitan ng {program}."
         },
         "shortcuts": {
             "title": "Keyboard Shortcuts",

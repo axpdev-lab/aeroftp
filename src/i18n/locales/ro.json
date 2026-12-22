@@ -2293,7 +2293,8 @@
             "discoverMegacmdWebdav": "Punte WebDAV locală către MEGA prin CLI-ul oficial MEGAcmd. Anonimă, rulează pe 127.0.0.1.",
             "discoverOpenDriveWebdav": "Stocare în cloud OpenDrive prin WebDAV",
             "discoverS3Drive": "Cloud compatibil S3 construit pe Storj (12 GB gratuit). Cota de stocare nu este expusă de API-ul S3 standard.",
-            "discoverYandexDiskWebdav": "Stocare în cloud Yandex Disk prin WebDAV (5 GB gratuit)"
+            "discoverYandexDiskWebdav": "Stocare în cloud Yandex Disk prin WebDAV (5 GB gratuit)",
+            "sponsorProgram": "{provider} sprijină AeroFTP prin programul {program}."
         },
         "shortcuts": {
             "title": "Scurtături tastatură",
