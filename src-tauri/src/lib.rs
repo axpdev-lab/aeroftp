@@ -3791,8 +3791,13 @@ async fn keep_only_verified_download(
         Ok(info) => info.message,
         Err(error) => error,
     };
-    let _ = tokio::fs::remove_file(artifact_path).await;
+    // The bundle goes first. A concurrent attempt for the same release picks
+    // its artifact name with `unique_download_path` and derives the bundle
+    // name from it, so the artifact name must stay taken until the sidecar
+    // that belongs to it is gone; otherwise the new attempt could reuse the
+    // name and lose its fresh bundle to this cleanup.
     let _ = tokio::fs::remove_file(bundle_path).await;
+    let _ = tokio::fs::remove_file(artifact_path).await;
     Err(refusal)
 }
 
