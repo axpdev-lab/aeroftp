@@ -1807,6 +1807,10 @@ impl StorageProvider for ProtonCliProvider {
         self.account_email.clone()
     }
 
+    fn durable_account_identity(&self) -> Option<String> {
+        self.connected.then(|| self.account_email.clone()).flatten()
+    }
+
     fn used_scan_roots(&self, root: &str) -> Vec<String> {
         if normalize_abs(root) == "/" {
             OWN_STORAGE_SECTIONS.iter().map(|s| s.to_string()).collect()
@@ -1816,6 +1820,8 @@ impl StorageProvider for ProtonCliProvider {
     }
 
     async fn connect(&mut self) -> Result<(), ProviderError> {
+        self.connected = false;
+        self.account_email = None;
         // A new session may be another account: no listing carries over.
         self.forget_listing();
         self.binary = resolve_proton_drive(self.config.binary_path.as_deref());
@@ -1829,26 +1835,24 @@ impl StorageProvider for ProtonCliProvider {
         // login and names the account, the identity AeroCloud keeps sync
         // state apart by. Every launch costs a second or more of start-up, so
         // the root listing runs only when that fails, for the error to show.
-        match self
+        let discovered_email = match self
             .run_cli(
                 &["filesystem", "info", "/my-files", "-j"],
                 META_TIMEOUT_SECS,
             )
             .await
         {
-            Ok(info) => {
-                if let Some(email) = extract_email(&info) {
-                    self.account_email = Some(email);
-                }
-            }
+            Ok(info) => extract_email(&info),
             Err(_) => {
                 let listed = self
                     .run_cli(&["filesystem", "list", "/", "-j"], META_TIMEOUT_SECS)
                     .await?;
                 let _roots = parse_list_json(&listed, "/")?;
+                None
             }
-        }
+        };
 
+        self.account_email = discovered_email;
         self.current_path = START_DIR.to_string();
         self.connected = true;
         tracing::info!("[Proton CLI] Connected as {}", self.display_name());
@@ -2586,6 +2590,91 @@ mod tests {
         });
         assert!(!p.supports_atomic_replace().await.unwrap());
         assert!(!p.replace_sets_aside());
+    }
+
+    #[test]
+    fn proton_cli_durable_identity_uses_email_only_when_connected() {
+        let mut provider = ProtonCliProvider::new(ProtonConfig {
+            display_name: "t".into(),
+            binary_path: None,
+            connection_mode: ProtonConnectionMode::Cli,
+            profile_id: None,
+            username: None,
+        });
+        provider.account_email = Some("actual@example.test".into());
+        assert!(provider.durable_account_identity().is_none());
+        provider.connected = true;
+        assert_eq!(
+            provider.durable_account_identity().as_deref(),
+            Some("actual@example.test")
+        );
+        provider.connected = false;
+        assert!(provider.durable_account_identity().is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn proton_cli_reconnect_never_keeps_the_previous_email() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("proton-drive");
+        std::fs::write(
+            &script,
+            r#"#!/usr/bin/env python3
+import json, pathlib, sys
+counter = pathlib.Path(__file__).with_name('count')
+n = int(counter.read_text()) + 1 if counter.exists() else 1
+counter.write_text(str(n))
+args = sys.argv[1:]
+if 'info' in args:
+    if n == 1:
+        print(json.dumps({'ownedBy': {'email': 'a@example.test'}}))
+    elif n == 2:
+        print('{}')
+    elif n < 5:
+        print('fatal', file=sys.stderr)
+        sys.exit(1)
+    else:
+        print(json.dumps({'ownedBy': {'email': 'b@example.test'}}))
+elif 'list' in args:
+    if n == 4:
+        print('fatal', file=sys.stderr)
+        sys.exit(1)
+    print('[]')
+"#,
+        )
+        .unwrap();
+        let mut permissions = std::fs::metadata(&script).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&script, permissions).unwrap();
+        let mut provider = ProtonCliProvider::new(ProtonConfig {
+            display_name: "t".into(),
+            binary_path: Some(script.to_string_lossy().into_owned()),
+            connection_mode: ProtonConnectionMode::Cli,
+            profile_id: None,
+            username: None,
+        });
+
+        provider.connect().await.unwrap();
+        assert_eq!(
+            provider.durable_account_identity().as_deref(),
+            Some("a@example.test")
+        );
+        provider.connect().await.unwrap();
+        assert!(provider.is_connected());
+        assert!(provider.account_email().is_none());
+        assert!(provider.durable_account_identity().is_none());
+
+        assert!(provider.connect().await.is_err());
+        assert!(!provider.is_connected());
+        assert!(provider.account_email().is_none());
+        assert!(provider.durable_account_identity().is_none());
+
+        provider.connect().await.unwrap();
+        assert_eq!(
+            provider.durable_account_identity().as_deref(),
+            Some("b@example.test")
+        );
     }
 
     #[test]

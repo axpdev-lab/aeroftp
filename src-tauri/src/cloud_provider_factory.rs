@@ -3557,6 +3557,135 @@ mod tests {
         server.abort();
     }
 
+    #[tokio::test]
+    async fn direct_factory_keeps_durable_identity_for_compatibility_providers() {
+        use crate::credential_store::CredentialStore;
+        use crate::user_partitions as partitions;
+        if !crate::provider_commands::isolated_account_fixture::in_isolated_child(
+            "cloud_provider_factory::tests::direct_factory_keeps_durable_identity_for_compatibility_providers",
+        ) {
+            return;
+        }
+        let _env = crate::test_env::lock();
+        let _partition = partitions::test_lock();
+        let temporary = tempfile::TempDir::new().expect("temporary config");
+        std::env::set_var("XDG_CONFIG_HOME", temporary.path());
+        std::env::remove_var("AEROFTP_USER_PASSPHRASE");
+        CredentialStore::clear_cache();
+        CredentialStore::bootstrap_master_password("factory-durable-test-pass")
+            .expect("bootstrap vault");
+        CredentialStore::unlock_with_master("factory-durable-test-pass", None)
+            .expect("unlock vault");
+        let store = CredentialStore::from_cache().expect("cached vault");
+        partitions::init_or_migrate_cli(&store).expect("init partitions");
+        let user = partitions::cli_get_active_user(&store)
+            .expect("active user")
+            .expect("fixture account")
+            .id;
+
+        let app = axum::Router::new()
+            .route(
+                "/api/account/info",
+                axum::routing::get(|| async {
+                    axum::Json(serde_json::json!({
+                        "status": 200,
+                        "result": {"email": "actual@example.test"}
+                    }))
+                }),
+            )
+            .route(
+                "/v1_1/actual/usage",
+                axum::routing::get(|| async { axum::Json(serde_json::json!({})) }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        for profile in ["filelu-compat", "cloudinary-compat", "proton-compat"] {
+            partitions::store_credential_for_user(
+                &store,
+                user,
+                &format!("server_{profile}"),
+                "server",
+                &serde_json::json!({
+                    "server": origin,
+                    "username": "key",
+                    "password": "secret"
+                })
+                .to_string(),
+            )
+            .expect("store provider credential");
+        }
+
+        crate::providers::filelu::set_api_origin_override_for_test(Some(origin.clone()));
+        let filelu_config = CloudConfig {
+            protocol_type: "filelu".into(),
+            server_profile: "filelu-compat".into(),
+            remote_folder: "/".into(),
+            ..CloudConfig::default()
+        };
+        let first = create_via_factory(&filelu_config, ProviderType::FileLu, Some(user))
+            .await
+            .unwrap();
+        let second = create_via_factory(&filelu_config, ProviderType::FileLu, Some(user))
+            .await
+            .unwrap();
+        assert!(first.identity.is_some());
+        assert_eq!(first.identity, second.identity);
+        crate::providers::filelu::set_api_origin_override_for_test(None);
+
+        crate::providers::cloudinary::set_api_origin_override_for_test(Some(format!(
+            "{origin}/v1_1/actual"
+        )));
+        let cloudinary_config = CloudConfig {
+            protocol_type: "cloudinary".into(),
+            server_profile: "cloudinary-compat".into(),
+            remote_folder: "/".into(),
+            connection_params: serde_json::json!({"cloud_name": "actual"}),
+            ..CloudConfig::default()
+        };
+        let first = create_via_factory(&cloudinary_config, ProviderType::Cloudinary, Some(user))
+            .await
+            .unwrap();
+        let second = create_via_factory(&cloudinary_config, ProviderType::Cloudinary, Some(user))
+            .await
+            .unwrap();
+        assert!(first.identity.is_some());
+        assert_eq!(first.identity, second.identity);
+        crate::providers::cloudinary::set_api_origin_override_for_test(None);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let script = temporary.path().join("proton-drive");
+            std::fs::write(
+                &script,
+                "#!/bin/sh\nprintf '%s\\n' '{\"ownedBy\":{\"email\":\"actual@example.test\"}}'\n",
+            )
+            .unwrap();
+            let mut permissions = std::fs::metadata(&script).unwrap().permissions();
+            permissions.set_mode(0o755);
+            std::fs::set_permissions(&script, permissions).unwrap();
+            std::env::set_var("AEROFTP_PROTON_CLI", &script);
+            let proton_config = CloudConfig {
+                protocol_type: "proton".into(),
+                server_profile: "proton-compat".into(),
+                remote_folder: "/".into(),
+                ..CloudConfig::default()
+            };
+            let first = create_via_factory(&proton_config, ProviderType::Proton, Some(user))
+                .await
+                .unwrap();
+            let second = create_via_factory(&proton_config, ProviderType::Proton, Some(user))
+                .await
+                .unwrap();
+            assert!(first.identity.is_some());
+            assert_eq!(first.identity, second.identity);
+            std::env::remove_var("AEROFTP_PROTON_CLI");
+        }
+        server.abort();
+        CredentialStore::clear_cache();
+    }
+
     /// A full URL keeps its port inside its authority: the WebDAV builder
     /// ignores a separate port for a host that carries its own scheme, so a
     /// split here would connect `https://host:8443` to port 443 (review on

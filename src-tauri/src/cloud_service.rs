@@ -5766,6 +5766,55 @@ pub(crate) mod baseline_tests {
         assert!(svc.cloud_receipt_for(&config, &row).is_none());
     }
 
+    #[test]
+    fn a_durable_identity_receipt_authorizes_update_only_cleanup() {
+        let root = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let config = CloudConfig {
+            local_folder: root.path().into(),
+            update_only: true,
+            preserve_remote_deletes: false,
+            sync_direction: CompareDirection::LocalToRemote,
+            ..Default::default()
+        };
+        let mut svc = CloudService::new();
+        svc.connection_identity = Some(Some("durable@example.test".into()));
+        svc.cloud_receipts.lock().unwrap().insert(
+            "f.txt".into(),
+            CloudTransferReceipt {
+                scope: svc.effective_receipt_scope(&config).unwrap(),
+                remote_key: "f.txt".into(),
+                destination_side: CompareDirection::LocalToRemote,
+                utc_remote_time: true,
+                destination: SyncIndexEntry {
+                    size: 7,
+                    modified: fi(7, 1000).modified,
+                    is_dir: false,
+                    uploaded_at: None,
+                },
+            },
+        );
+        let mut rows = vec![cmp(
+            SyncStatus::RemoteOnly,
+            None,
+            Some(fi(7, 1000)),
+            false,
+            false,
+        )];
+        svc.apply_cloud_authority(&config, &mut rows);
+        assert!(rows[0].previously_synced);
+        assert_eq!(
+            svc.resolve_action(
+                &config,
+                &rows[0],
+                UpdatePolicy {
+                    allow_orphan_deletes: true,
+                    ..UpdatePolicy::default()
+                }
+            ),
+            SyncAction::DeleteRemote
+        );
+    }
+
     /// A FileLu upload receipt saved before the fix still proves the unchanged
     /// remote file; a marked receipt, another gap, another provider or a local
     /// destination does not.
