@@ -803,6 +803,22 @@ fn s3_error_code_and_message(body: &str) -> Option<String> {
     }
 }
 
+/// What a bucket answers when asked about its versions.
+enum VersionAnswer {
+    Body(String),
+    /// The server has no such call.
+    NotImplemented,
+    /// Denied, unreachable or unreadable: nothing is known.
+    Unknown,
+}
+
+/// Whether `xml` has an element `tag` with some text in it.
+fn xml_has_text(xml: &str, tag: &str) -> bool {
+    xml.split(&format!("<{tag}>"))
+        .skip(1)
+        .any(|rest| !rest.split('<').next().unwrap_or("").trim().is_empty())
+}
+
 /// S3 Storage Provider
 #[derive(Clone)]
 pub struct S3Provider {
@@ -2709,6 +2725,24 @@ impl S3Provider {
             .body(body)
             .map(reqwest::Response::from)
             .map_err(|error| ProviderError::ServerError(error.to_string()))
+    }
+
+    /// Ask the bucket one of the version questions of
+    /// [`StorageProvider::versions_kept`].
+    async fn version_answer(&self, query: &[(&str, &str)]) -> VersionAnswer {
+        let Ok(response) = self.s3_request(Method::GET, "", Some(query), None).await else {
+            return VersionAnswer::Unknown;
+        };
+        let status = response.status();
+        let body = super::version_listing_text(response).await;
+        debug!("S3 ?{} answered {status}", query[0].0);
+        match body {
+            Ok(xml) if status.is_success() => VersionAnswer::Body(xml),
+            Ok(xml) if status == StatusCode::NOT_IMPLEMENTED || xml.contains("NotImplemented") => {
+                VersionAnswer::NotImplemented
+            }
+            _ => VersionAnswer::Unknown,
+        }
     }
 
     /// Fastly Object Storage answers 501 NotImplemented to `GetBucketVersioning`
@@ -9008,16 +9042,41 @@ impl StorageProvider for S3Provider {
     }
 
     fn supports_versions(&self) -> bool {
-        // MEGA S4, Filebase and Fastly do not support object versioning, nor
-        // do the gateways of `is_unversioned_gateway`
-        !self.is_mega_s4_endpoint()
-            && !self.is_filebase_endpoint()
-            && !self.is_fastly_endpoint()
-            && !self
-                .config
-                .endpoint
-                .as_deref()
-                .is_some_and(is_unversioned_gateway)
+        // MEGA S4, Filebase and Fastly do not support object versioning
+        !self.is_mega_s4_endpoint() && !self.is_filebase_endpoint() && !self.is_fastly_endpoint()
+    }
+
+    /// Whether this bucket keeps versions: it was asked to (versioning on, or
+    /// suspended with the old ones still there), or its listing shows some.
+    /// A server that does not say, or a key that may not ask, counts as yes:
+    /// a feature is hidden only when it is known to be missing.
+    async fn versions_kept(&self) -> bool {
+        if !self.supports_versions() {
+            return false;
+        }
+        // Tigris keeps deleted objects in a bin of its own, versioning or not.
+        if self.is_tigris_endpoint() {
+            return true;
+        }
+        let configured = self.version_answer(&[("versioning", "")]).await;
+        if let VersionAnswer::Body(xml) = &configured {
+            if xml_has_text(xml, "Status") {
+                return true;
+            }
+        }
+        let listed = self
+            .version_answer(&[("versions", ""), ("max-keys", "50")])
+            .await;
+        match listed {
+            VersionAnswer::Body(xml) => {
+                xml.contains("<DeleteMarker>")
+                    || xml.split("<VersionId>").skip(1).any(|rest| {
+                        !matches!(rest.split('<').next().unwrap_or("").trim(), "" | "null")
+                    })
+            }
+            VersionAnswer::NotImplemented => false,
+            VersionAnswer::Unknown => !matches!(configured, VersionAnswer::Body(_)),
+        }
     }
 
     fn supports_version_delete(&self) -> bool {
@@ -11078,18 +11137,6 @@ fn fastly_host(endpoint: &str) -> Option<String> {
         .ok()
         .and_then(|url| url.host_str().map(str::to_ascii_lowercase))
         .filter(|host| host.len() > FASTLY_HOST_SUFFIX.len() && host.ends_with(FASTLY_HOST_SUFFIX))
-}
-
-/// Gateways found live to keep no object versions (2026-12-22): Altare U3
-/// answers 501 to `ListObjectVersions`, and Dosya answers it with nothing even
-/// after a delete, which goes to Dosya's own trash.
-fn is_unversioned_gateway(endpoint: &str) -> bool {
-    url::Url::parse(endpoint)
-        .ok()
-        .filter(|url| url.has_host())
-        .or_else(|| url::Url::parse(&format!("https://{endpoint}")).ok())
-        .and_then(|url| url.host_str().map(str::to_ascii_lowercase))
-        .is_some_and(|host| matches!(host.as_str(), "u3.altare.global" | "api.dosya.dev"))
 }
 
 fn is_fastly_host(endpoint: &str) -> bool {
@@ -23011,6 +23058,62 @@ mod tests {
         );
     }
 
+    /// The trash and the file versions are offered only on a bucket that keeps
+    /// versions, and hidden only when that is known.
+    #[tokio::test]
+    async fn versions_are_kept_unless_the_bucket_says_otherwise() {
+        const ON: &str =
+            "<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>";
+        const OFF_BEFORE: &str =
+            "<VersioningConfiguration><Status>Suspended</Status></VersioningConfiguration>";
+        const NEVER: &str = "<VersioningConfiguration xmlns=\"x\"/>";
+        const NONE: &str = "<ListVersionsResult></ListVersionsResult>";
+        const PLAIN: &str = "<ListVersionsResult><Version><Key>a</Key><VersionId>null</VersionId></Version></ListVersionsResult>";
+        const OLD: &str = "<ListVersionsResult><Version><Key>a</Key><VersionId>v1</VersionId></Version></ListVersionsResult>";
+        const MARKER: &str =
+            "<ListVersionsResult><DeleteMarker><Key>a</Key></DeleteMarker></ListVersionsResult>";
+        const REFUSED: &str = "<Error><Code>NotImplemented</Code></Error>";
+        const DENIED: &str = "<Error><Code>AccessDenied</Code></Error>";
+        for (versioning, versions, kept) in [
+            ((200, ON), (200, NONE), true),
+            ((200, OFF_BEFORE), (200, NONE), true),
+            ((200, NEVER), (200, NONE), false),
+            ((200, NEVER), (200, PLAIN), false),
+            ((200, NEVER), (403, DENIED), false),
+            ((200, NEVER), (200, OLD), true),
+            ((200, NEVER), (200, MARKER), true),
+            ((501, REFUSED), (501, REFUSED), false),
+            ((501, REFUSED), (200, NONE), false),
+            ((403, DENIED), (501, REFUSED), false),
+            ((403, DENIED), (403, DENIED), true),
+        ] {
+            let app = axum::Router::new().fallback(axum::routing::any(
+                move |req: axum::extract::Request| async move {
+                    let query = req.uri().query().unwrap_or("").to_string();
+                    let (status, body) = if query.contains("versioning") {
+                        versioning
+                    } else {
+                        versions
+                    };
+                    (axum::http::StatusCode::from_u16(status).unwrap(), body)
+                },
+            ));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                axum::serve(listener, app).await.ok();
+            });
+            let mut provider = make_provider(Some(&format!("http://{addr}")));
+            provider.connected = true;
+            assert_eq!(
+                provider.versions_kept().await,
+                kept,
+                "{versioning:?} {versions:?}"
+            );
+            server.abort();
+        }
+    }
+
     // ---- Filebase (APPENDIX-FILEBASE FB1/FB-05) ---------------------------
     //
     // Filebase speaks S3 except for two corners: `UploadPartCopy` answers
@@ -23061,18 +23164,6 @@ mod tests {
     #[test]
     fn filebase_disables_versioning_like_mega_s4() {
         assert!(!make_provider(Some("https://s3.filebase.io")).supports_versions());
-        for unversioned in [
-            "https://u3.altare.global",
-            "u3.altare.global",
-            "https://api.dosya.dev/s3",
-            "API.dosya.dev:443/s3",
-        ] {
-            assert!(
-                !make_provider(Some(unversioned)).supports_versions(),
-                "{unversioned}"
-            );
-        }
-        assert!(make_provider(Some("https://api.dosya.dev.example.com")).supports_versions());
         assert!(!make_provider(Some("https://eu-central-1.s4.mega.io")).supports_versions());
         assert!(make_provider(Some("https://s3.us-east-1.amazonaws.com")).supports_versions());
         assert!(make_provider(None).supports_versions());

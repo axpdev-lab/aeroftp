@@ -3,7 +3,7 @@
 
 import { transformWithOxc } from 'vite';
 import { describe, expect, it, vi } from 'vitest';
-import { s3PresetOffersObjectTags, s3PresetOffersTrash } from './types';
+import { s3PresetOffersObjectTags } from './types';
 import appSource from './App.tsx?raw';
 
 // Fastly Object Storage answers 501 to the object tagging calls, so the file
@@ -24,15 +24,8 @@ describe('Object Tags in the S3 file menu', () => {
         );
     });
 
-    it('hides the version-based trash view for both Fastly ids', () => {
-        expect(s3PresetOffersTrash('fastly')).toBe(false);
-        expect(s3PresetOffersTrash('fastly-object-storage')).toBe(false);
-        for (const id of ['dosya-s3', 'altare-u3', 'mega-s4', 'filebase']) {
-            expect(s3PresetOffersTrash(id), id).toBe(false);
-        }
-        expect(s3PresetOffersTrash('amazon-s3')).toBe(true);
-        expect(s3PresetOffersTrash(undefined)).toBe(true);
-        expect(appSource).toMatch(/if \(proto === 's3' && !s3PresetOffersTrash\(activeProviderId\)\) \{\s*handler = undefined;/);
+    it('offers the S3 trash only on a bucket that keeps versions', () => {
+        expect(appSource).toMatch(/if \(proto === 's3' && !providerCaps\.versions\) \{\s*handler = undefined;/);
     });
 
     it('refreshes provider capabilities when switching between two connected S3 sessions and discards stale responses', async () => {

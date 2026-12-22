@@ -43,7 +43,7 @@ import { getVersion } from '@tauri-apps/api/app';
 import {
   FileListResponse, ConnectionParams, DownloadParams, UploadParams,
   LocalFile, TransferEvent, TransferProgress, RemoteFile, FtpSession, ServerProfile,
-  ProviderType, isOAuthProvider, isFourSharedProvider, isNativeApiProtocol, isNonFtpProvider, usesProviderApi, isFtpProtocol, isSshProtocol, providerSupportsCryptOverlay, connectionSupportsStorageQuota, s3PresetReportsUsage, s3PresetOffersObjectTags, s3PresetOffersTrash, s3OffersShareLinks, supportsNativeShareLink, deleteMovesToTrash, sharesFoldersByLink,
+  ProviderType, isOAuthProvider, isFourSharedProvider, isNativeApiProtocol, isNonFtpProvider, usesProviderApi, isFtpProtocol, isSshProtocol, providerSupportsCryptOverlay, connectionSupportsStorageQuota, s3PresetReportsUsage, s3PresetOffersObjectTags, s3OffersShareLinks, supportsNativeShareLink, deleteMovesToTrash, sharesFoldersByLink,
   resolveEffectiveQuota, effectiveManualCap,
   AeroVaultOverlaySession,
   DeltaEligibilityProbeResult,
@@ -24215,7 +24215,8 @@ const App: React.FC = () => {
                         s3: () => setShowS3Trash(true),
                       };
                       let handler: (() => void) | undefined = trashMap[proto || ''];
-                      if (proto === 's3' && !s3PresetOffersTrash(activeProviderId)) {
+                      // The S3 trash is made of versions: none on a bucket that keeps none.
+                      if (proto === 's3' && !providerCaps.versions) {
                         handler = undefined;
                       }
                       // Azure rides on the s3 protocol key: its own trash view wins

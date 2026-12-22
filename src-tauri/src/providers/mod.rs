@@ -4442,6 +4442,13 @@ pub trait StorageProvider: Send + Sync {
         false
     }
 
+    /// Whether the place this session is connected to keeps versions: the
+    /// provider can, and what it is connected to (an S3 bucket) does. Decides
+    /// what the interface offers.
+    async fn versions_kept(&self) -> bool {
+        self.supports_versions()
+    }
+
     /// List versions of a file
     async fn list_versions(&mut self, _path: &str) -> Result<Vec<FileVersion>, ProviderError> {
         Err(ProviderError::NotSupported("list_versions".to_string()))

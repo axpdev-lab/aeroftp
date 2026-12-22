@@ -44039,6 +44039,12 @@ async fn cmd_versions_trash(
     let code = match provider.list_object_versions(&rprefix, all).await {
         Ok(entries) => {
             print_trash(&entries, &rprefix, format);
+            if entries.is_empty()
+                && matches!(format, OutputFormat::Text)
+                && !provider.versions_kept().await
+            {
+                eprintln!("This bucket keeps no versions, so it has no S3 trash.");
+            }
             0
         }
         Err(e) => {

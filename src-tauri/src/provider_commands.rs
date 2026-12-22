@@ -11206,7 +11206,7 @@ pub async fn provider_supports_versions(state: State<'_, ProviderState>) -> Resu
     let provider = provider_guard
         .as_ref()
         .ok_or_else(|| "Not connected to any provider".to_string())?;
-    Ok(provider.supports_versions())
+    Ok(provider.versions_kept().await)
 }
 
 #[tauri::command]
