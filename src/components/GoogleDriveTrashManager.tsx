@@ -9,6 +9,7 @@ import { useDraggableModal } from '../hooks/useDraggableModal';
 import { useGuardedClose } from '../hooks/useGuardedClose';
 import { GuardedCloseConfirm } from './GuardedCloseConfirm';
 import { TrashTable, type TrashRow } from './Trash/TrashTable';
+import { TrashError } from './Trash/TrashError';
 import { TrashConfirmDialog } from './Trash/TrashConfirmDialog';
 import { useHumanizedLog } from '../hooks/useHumanizedLog';
 
@@ -81,6 +82,7 @@ export function GoogleDriveTrashManager({ onClose, onRefreshFiles }: GoogleDrive
       onRefreshFiles?.();
     } catch (err) {
       humanLog.updateEntry(logId, { status: 'error', message: t('activity.trash_restore_error', { provider: 'Google Drive' }) });
+      await loadTrash();
       setError(String(err));
     } finally {
       setActionLoading(null);
@@ -111,6 +113,7 @@ export function GoogleDriveTrashManager({ onClose, onRefreshFiles }: GoogleDrive
       onRefreshFiles?.();
     } catch (err) {
       humanLog.updateEntry(logId, { status: 'error', message: t('activity.trash_delete_error', { provider: 'Google Drive' }) });
+      await loadTrash();
       setError(String(err));
     } finally {
       setActionLoading(null);
@@ -213,12 +216,13 @@ export function GoogleDriveTrashManager({ onClose, onRefreshFiles }: GoogleDrive
 
         {/* Content */}
         <div className="flex-1 overflow-y-auto min-h-0">
+          {error && items.length > 0 && !loading && <TrashError message={error} />}
           {loading ? (
             <div className="flex items-center justify-center py-12 text-gray-600 dark:text-gray-400">
               <Loader2 size={20} className="animate-spin mr-2" />
               {t('contextMenu.trashLoading')}
             </div>
-          ) : error ? (
+          ) : error && items.length === 0 ? (
             <div className="flex items-center justify-center py-12 text-red-500">
               <AlertTriangle size={16} className="mr-2" />
               {error}
