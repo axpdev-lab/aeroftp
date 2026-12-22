@@ -54,6 +54,11 @@ pub(super) fn parse_location_constraint(xml: &str) -> Option<String> {
             Ok(Event::Text(text)) if inside => {
                 value.push_str(text.as_ref());
             }
+            Ok(Event::GeneralRef(name)) if inside => {
+                if let Some(text) = super::super::xml_text::xml_entity_to_str(name.as_ref()) {
+                    value.push_str(&text);
+                }
+            }
             Ok(Event::End(event)) if event.name().as_ref() == "LocationConstraint" => break,
             Ok(Event::Eof) | Err(_) => return None,
             _ => {}
@@ -195,6 +200,13 @@ mod tests {
             parse_location_constraint(
                 "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
                  <LocationConstraint xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">eu-central-1</LocationConstraint>"
+            ),
+            Some("eu-central-1".to_string())
+        );
+        // Any character may come as a reference.
+        assert_eq!(
+            parse_location_constraint(
+                "<LocationConstraint>eu&#45;central&#x2d;1</LocationConstraint>"
             ),
             Some("eu-central-1".to_string())
         );
