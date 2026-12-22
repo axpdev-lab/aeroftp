@@ -9,6 +9,7 @@ import { useDraggableModal } from '../hooks/useDraggableModal';
 import { useGuardedClose } from '../hooks/useGuardedClose';
 import { GuardedCloseConfirm } from './GuardedCloseConfirm';
 import { TrashTable, type TrashRow } from './Trash/TrashTable';
+import { TrashError } from './Trash/TrashError';
 import { TrashConfirmDialog } from './Trash/TrashConfirmDialog';
 import { fileLuDeletedAtLabel } from './Trash/fileLuDeletedLabel';
 import { useHumanizedLog } from '../hooks/useHumanizedLog';
@@ -75,6 +76,7 @@ export function FileLuTrashManager({ onClose, onRefreshFiles }: FileLuTrashManag
       onRefreshFiles?.();
     } catch (err) {
       humanLog.updateEntry(logId, { status: 'error', message: t('activity.trash_restore_error', { provider: 'FileLu' }) });
+      await loadTrash();
       setError(String(err));
     } finally {
       setActionLoading(null);
@@ -104,6 +106,7 @@ export function FileLuTrashManager({ onClose, onRefreshFiles }: FileLuTrashManag
       await loadTrash();
     } catch (err) {
       humanLog.updateEntry(logId, { status: 'error', message: t('activity.trash_delete_error', { provider: 'FileLu' }) });
+      await loadTrash();
       setError(String(err));
     } finally {
       setActionLoading(null);
@@ -160,6 +163,7 @@ export function FileLuTrashManager({ onClose, onRefreshFiles }: FileLuTrashManag
       onRefreshFiles?.();
     } catch (err) {
       humanLog.updateEntry(logId, { status: 'error', message: t('activity.trash_restore_error', { provider: 'FileLu' }) });
+      await loadTrash();
       setError(String(err));
     } finally {
       setActionLoading(null);
@@ -277,11 +281,12 @@ export function FileLuTrashManager({ onClose, onRefreshFiles }: FileLuTrashManag
 
         {/* Body */}
         <div className="max-h-[50vh] overflow-y-auto">
+          {error && items.length > 0 && !loading && <TrashError message={error} />}
           {loading ? (
             <div className="flex items-center justify-center py-12">
               <Loader2 size={22} className="animate-spin text-blue-500" />
             </div>
-          ) : error ? (
+          ) : error && items.length === 0 ? (
             <div className="flex flex-col items-center gap-2 py-10 text-sm text-red-500 px-6 text-center">
               <span>{error}</span>
               <button onClick={loadTrash} className="mt-2 text-xs underline text-gray-500 dark:text-gray-400">{t('common.retry')}</button>
