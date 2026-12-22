@@ -125,7 +125,7 @@ fn assert_refused_cleanly<T: std::fmt::Debug>(
         "no fragment of the injected command may cross the wire: {commands:?}"
     );
     // The name is refused before any data channel is asked for. suppaftp
-    // 12.2.1 negotiates PASV and connects the data socket before it builds the
+    // 13.1.0 negotiates PASV and connects the data socket before it builds the
     // command line, so a refusal left to the library cost a round trip, a
     // passive connection left open on the server and the session.
     assert!(

@@ -2307,7 +2307,8 @@
             "discoverDosyaSftp": "Dosya prin SFTP cu o cheie API (5 GB gratuit, fără card)",
             "dosyaDesc": "Stocare în cloud cu coș de gunoi, versiuni și linkuri de partajare (5 GB gratuit, fără card)",
             "dosyaTooltip": "API nativ Dosya: conectați-vă cu o cheie API dos_ din Profil > Chei API",
-            "discoverDosyaApi": "Dosya prin API-ul său nativ cu o cheie API: coș de gunoi, versiuni și linkuri de partajare (5 GB gratuit, fără card)"
+            "discoverDosyaApi": "Dosya prin API-ul său nativ cu o cheie API: coș de gunoi, versiuni și linkuri de partajare (5 GB gratuit, fără card)",
+            "sponsorProgram": "{provider} sprijină AeroFTP prin programul {program}."
         },
         "shortcuts": {
             "title": "Scurtături tastatură",

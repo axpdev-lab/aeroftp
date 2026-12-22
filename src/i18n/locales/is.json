@@ -2307,7 +2307,8 @@
             "discoverDosyaSftp": "Dosya yfir SFTP með API-lykli (5 GB ókeypis, ekkert greiðslukort nauðsynlegt)",
             "dosyaDesc": "Skýjageymsla með rusli, útgáfum og deilitenglum (5 GB ókeypis, ekkert greiðslukort nauðsynlegt)",
             "dosyaTooltip": "Innbyggt API Dosya: tengstu með dos_ API-lykli úr Prófíll > API-lyklar",
-            "discoverDosyaApi": "Dosya yfir innbyggt API með API-lykli: rusl, útgáfur og deilitenglar (5 GB ókeypis, ekkert greiðslukort nauðsynlegt)"
+            "discoverDosyaApi": "Dosya yfir innbyggt API með API-lykli: rusl, útgáfur og deilitenglar (5 GB ókeypis, ekkert greiðslukort nauðsynlegt)",
+            "sponsorProgram": "{provider} styður AeroFTP í gegnum verkefnið {program}."
         },
         "shortcuts": {
             "title": "Flýtilyklar",

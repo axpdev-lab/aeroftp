@@ -2307,7 +2307,8 @@
             "discoverDosyaSftp": "Dosya via SFTP met een API-sleutel (5 GB gratis, geen kaart vereist)",
             "dosyaDesc": "Cloudopslag met prullenbak, versies en deellinks (5 GB gratis, geen kaart vereist)",
             "dosyaTooltip": "Native API van Dosya: maak verbinding met een dos_ API-sleutel uit Profiel > API-sleutels",
-            "discoverDosyaApi": "Dosya via de native API met een API-sleutel: prullenbak, versies en deellinks (5 GB gratis, geen kaart vereist)"
+            "discoverDosyaApi": "Dosya via de native API met een API-sleutel: prullenbak, versies en deellinks (5 GB gratis, geen kaart vereist)",
+            "sponsorProgram": "{provider} ondersteunt AeroFTP via het {program}."
         },
         "shortcuts": {
             "title": "Sneltoetsen",

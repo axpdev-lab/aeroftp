@@ -2307,7 +2307,8 @@
             "discoverDosyaSftp": "Dosya mitjançant SFTP amb una clau API (5 GB gratis, sense targeta)",
             "dosyaDesc": "Emmagatzematge al núvol amb paperera, versions i enllaços per compartir (5 GB gratis, sense targeta)",
             "dosyaTooltip": "API nativa de Dosya: connecteu-vos amb una clau API dos_ de Perfil > Claus API",
-            "discoverDosyaApi": "Dosya mitjançant la seva API nativa amb una clau API: paperera, versions i enllaços per compartir (5 GB gratis, sense targeta)"
+            "discoverDosyaApi": "Dosya mitjançant la seva API nativa amb una clau API: paperera, versions i enllaços per compartir (5 GB gratis, sense targeta)",
+            "sponsorProgram": "{provider} dona suport a AeroFTP a través del programa {program}."
         },
         "shortcuts": {
             "title": "Dreceres de Teclat",

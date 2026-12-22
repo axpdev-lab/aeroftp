@@ -2307,7 +2307,8 @@
             "discoverDosyaSftp": "Dosya dros SFTP gydag allwedd API (5 GB am ddim, dim angen cerdyn)",
             "dosyaDesc": "Storfa cwmwl gyda sbwriel, fersiynau a dolenni rhannu (5 GB am ddim, dim angen cerdyn)",
             "dosyaTooltip": "API brodorol Dosya: cysylltwch ag allwedd API dos_ o Proffil > Allweddi API",
-            "discoverDosyaApi": "Dosya dros ei API brodorol gydag allwedd API: sbwriel, fersiynau a dolenni rhannu (5 GB am ddim, dim angen cerdyn)"
+            "discoverDosyaApi": "Dosya dros ei API brodorol gydag allwedd API: sbwriel, fersiynau a dolenni rhannu (5 GB am ddim, dim angen cerdyn)",
+            "sponsorProgram": "Mae {provider} yn cefnogi AeroFTP drwy'r rhaglen {program}."
         },
         "shortcuts": {
             "title": "Llwybrau Byr Bysellfwrdd",

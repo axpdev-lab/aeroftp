@@ -683,7 +683,7 @@ Create and browse Cryptomator vaults via context menu:
 - **Implicit TLS**: Direct TLS connection on port 990
 - **Explicit if available**: Tries AUTH TLS. If the server rejects it, the connection stops. Credentials are not sent over plaintext. Choose None when you intend to connect without TLS.
 - **Certificate verification**: Configurable per-connection. When verification is enabled, invalid, self-signed, or hostname-mismatched certificates are rejected. Disabling verification explicitly accepts those certificates and weakens MITM protection.
-- **Backend**: suppaftp 12.2.1, with the `tokio` and `tokio-rustls-aws-lc-rs` features
+- **Backend**: suppaftp 13.1.0, with the `tokio` and `tokio-rustls-aws-lc-rs` features
 
 The connection form defaults FTP to Explicit TLS and FTPS to Implicit TLS. Explicit TLS if available is a separate mode. In both explicit modes a failed `AUTH TLS` stops the connection. Plain FTP is only None.
 

@@ -2307,7 +2307,8 @@
             "discoverDosyaSftp": "Dosya via SFTP med en API-nyckel (5 GB gratis, inget kort krävs)",
             "dosyaDesc": "Molnlagring med papperskorg, versioner och delningslänkar (5 GB gratis, inget kort krävs)",
             "dosyaTooltip": "Dosyas inbyggda API: anslut med en dos_ API-nyckel från Profil > API-nycklar",
-            "discoverDosyaApi": "Dosya via dess inbyggda API med en API-nyckel: papperskorg, versioner och delningslänkar (5 GB gratis, inget kort krävs)"
+            "discoverDosyaApi": "Dosya via dess inbyggda API med en API-nyckel: papperskorg, versioner och delningslänkar (5 GB gratis, inget kort krävs)",
+            "sponsorProgram": "{provider} stöder AeroFTP genom {program}."
         },
         "shortcuts": {
             "title": "Kortkommandon",

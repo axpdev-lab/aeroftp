@@ -2307,7 +2307,8 @@
             "discoverDosyaSftp": "Dosya чрез SFTP с API ключ (5 GB безплатно, без карта)",
             "dosyaDesc": "Облачно хранилище с кошче, версии и връзки за споделяне (5 GB безплатно, без карта)",
             "dosyaTooltip": "Нативно API на Dosya: свържете се с API ключ dos_ от Профил > API ключове",
-            "discoverDosyaApi": "Dosya чрез нативното му API с API ключ: кошче, версии и връзки за споделяне (5 GB безплатно, без карта)"
+            "discoverDosyaApi": "Dosya чрез нативното му API с API ключ: кошче, версии и връзки за споделяне (5 GB безплатно, без карта)",
+            "sponsorProgram": "{provider} подкрепя AeroFTP чрез {program}."
         },
         "shortcuts": {
             "title": "Клавишни комбинации",

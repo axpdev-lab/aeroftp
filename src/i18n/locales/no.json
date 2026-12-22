@@ -2307,7 +2307,8 @@
             "discoverDosyaSftp": "Dosya via SFTP med en API-nøkkel (5 GB gratis, uten kort)",
             "dosyaDesc": "Skylagring med papirkurv, versjoner og delingslenker (5 GB gratis, uten kort)",
             "dosyaTooltip": "Dosyas innebygde API: koble til med en dos_ API-nøkkel fra Profil > API-nøkler",
-            "discoverDosyaApi": "Dosya via det innebygde API-et med en API-nøkkel: papirkurv, versjoner og delingslenker (5 GB gratis, uten kort)"
+            "discoverDosyaApi": "Dosya via det innebygde API-et med en API-nøkkel: papirkurv, versjoner og delingslenker (5 GB gratis, uten kort)",
+            "sponsorProgram": "{provider} støtter AeroFTP gjennom {program}."
         },
         "shortcuts": {
             "title": "Tastatursnarveier",

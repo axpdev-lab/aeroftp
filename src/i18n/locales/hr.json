@@ -2307,7 +2307,8 @@
             "discoverDosyaSftp": "Dosya putem SFTP-a s API ključem (5 GB besplatno, bez kartice)",
             "dosyaDesc": "Pohrana u oblaku sa smećem, verzijama i poveznicama za dijeljenje (5 GB besplatno, bez kartice)",
             "dosyaTooltip": "Izvorni API za Dosya: povežite se API ključem dos_ iz Profil > API ključevi",
-            "discoverDosyaApi": "Dosya putem izvornog API-ja s API ključem: smeće, verzije i poveznice za dijeljenje (5 GB besplatno, bez kartice)"
+            "discoverDosyaApi": "Dosya putem izvornog API-ja s API ključem: smeće, verzije i poveznice za dijeljenje (5 GB besplatno, bez kartice)",
+            "sponsorProgram": "{provider} podržava AeroFTP putem programa {program}."
         },
         "shortcuts": {
             "title": "Tipkovnički prečaci",

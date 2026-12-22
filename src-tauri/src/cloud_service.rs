@@ -2768,6 +2768,8 @@ impl CloudService {
         // such subtree stay out of this cycle (their baseline entries are
         // carried forward), and a scan that missed a part it cannot name
         // refuses the cycle, as the GUI Compare does.
+        // Baseline cleanup below keeps what the remote scan did not see.
+        let unseen_remote = remote_boundaries.clone();
         Self::bound_scan_paths(
             &local_str,
             &mut local_files,
@@ -2791,6 +2793,7 @@ impl CloudService {
                 &local_files,
                 &remote_files,
                 index.as_ref(),
+                &unseen_remote,
             )?
         } else {
             Vec::new()
@@ -3429,13 +3432,17 @@ impl CloudService {
     /// unreadable local folder, is absent from both by design and keeps its
     /// entry. Forgetting a path never deletes anything: a file the scans
     /// missed without saying so is at worst copied back where it was deleted,
-    /// which is the side the delete safety gate errs on too.
+    /// which is the side the delete safety gate errs on too. A path under
+    /// what the remote scan left unseen (`remote_boundaries`, a remote
+    /// download stage folder among them) or under a local stage folder keeps
+    /// its entry too: neither scan looked there.
     fn gone_on_both(
         config: &CloudConfig,
         local_root: &str,
         locals: &HashMap<String, FileInfo>,
         remotes: &HashMap<String, FileInfo>,
         index: Option<&SyncIndex>,
+        remote_boundaries: &crate::sync_core::ScanBoundaries,
     ) -> Result<Vec<String>, String> {
         let Some(index) = index else {
             return Ok(Vec::new());
@@ -3454,19 +3461,36 @@ impl CloudService {
         if candidates.is_empty() {
             return Ok(Vec::new());
         }
-        // What `bound_local_scan_paths` leaves out, for these paths: a local
-        // link or unreadable folder above one, or the path itself a link. The
-        // scans' own bound probes only the paths the remote lists.
-        let bound = crate::sync_core::ScanBound::for_sync(
+        // What `bound_scan_paths` leaves out, for these paths: a local link,
+        // stage or unreadable folder above one, or the path itself a link,
+        // asked of the disk in the local spelling; and what the remote scan
+        // did not see, asked in the spelling the remote has the path in (a
+        // key `cafe\u{301}/...` recorded as `café/...` there sits under a
+        // remote boundary named `café/...`). The scans' own bound probes only
+        // the paths the remote lists.
+        let local_bound = crate::sync_core::ScanBound::for_sync(
             local_root,
             std::iter::empty(),
             candidates.iter().copied(),
             &crate::sync_core::ScanBoundaries::default(),
             crate::sync_core::ScanBoundaries::default(),
         );
+        let remote_bound = crate::sync_core::ScanBound::for_sync(
+            local_root,
+            std::iter::empty(),
+            std::iter::empty(),
+            &crate::sync_core::ScanBoundaries::default(),
+            remote_boundaries.clone(),
+        );
         Ok(candidates
             .into_iter()
-            .filter(|key| !bound.covers(key))
+            .filter(|key| {
+                let remote = index
+                    .remote_spellings
+                    .get(*key)
+                    .map_or(*key, String::as_str);
+                !local_bound.covers(key) && !remote_bound.covers(remote)
+            })
             .map(str::to_string)
             .collect())
     }
@@ -3528,7 +3552,6 @@ impl CloudService {
                     }
                 };
                 let path = entry.path();
-
                 // Use symlink_metadata to avoid following symlinks (CF-007)
                 let metadata = match path.symlink_metadata() {
                     Ok(m) => m,
@@ -3541,6 +3564,12 @@ impl CloudService {
                         continue;
                     }
                 };
+
+                if metadata.is_dir()
+                    && crate::providers::atomic_write::is_download_staging_name(&entry.file_name())
+                {
+                    continue;
+                }
 
                 // Skip symlinks entirely to prevent symlink-following attacks
                 if metadata.file_type().is_symlink() {
@@ -3742,6 +3771,20 @@ impl CloudService {
                     }
                 }
 
+                // A download's private stage folder is left out of the local
+                // scan. Read here it would hold files present on this side
+                // only, and a send-only cycle would delete them: it is a
+                // boundary instead, which keeps both sides of it, and their
+                // baseline entries, out of the cycle.
+                if entry.is_dir
+                    && crate::providers::atomic_write::is_download_staging_name(
+                        std::ffi::OsStr::new(&entry.name),
+                    )
+                {
+                    boundaries.unseen(&relative_path, "download_stage", Some(true));
+                    continue;
+                }
+
                 // Check exclusions: .aeroignore first, then config patterns
                 let decision = crate::sync_ignore::scan_decision(
                     aeroignore.as_ref(),
@@ -3920,6 +3963,11 @@ impl CloudService {
                 let Some(name) = entry.file_name().to_str().map(str::to_string) else {
                     continue;
                 };
+                if crate::providers::atomic_write::is_download_staging_dir_name(&name)
+                    && entry.file_type().map_err(|e| e.to_string())?.is_dir()
+                {
+                    continue;
+                }
                 let key = if prefix.is_empty() {
                     name
                 } else {
@@ -5718,6 +5766,55 @@ pub(crate) mod baseline_tests {
         assert!(svc.cloud_receipt_for(&config, &row).is_none());
     }
 
+    #[test]
+    fn a_durable_identity_receipt_authorizes_update_only_cleanup() {
+        let root = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let config = CloudConfig {
+            local_folder: root.path().into(),
+            update_only: true,
+            preserve_remote_deletes: false,
+            sync_direction: CompareDirection::LocalToRemote,
+            ..Default::default()
+        };
+        let mut svc = CloudService::new();
+        svc.connection_identity = Some(Some("durable@example.test".into()));
+        svc.cloud_receipts.lock().unwrap().insert(
+            "f.txt".into(),
+            CloudTransferReceipt {
+                scope: svc.effective_receipt_scope(&config).unwrap(),
+                remote_key: "f.txt".into(),
+                destination_side: CompareDirection::LocalToRemote,
+                utc_remote_time: true,
+                destination: SyncIndexEntry {
+                    size: 7,
+                    modified: fi(7, 1000).modified,
+                    is_dir: false,
+                    uploaded_at: None,
+                },
+            },
+        );
+        let mut rows = vec![cmp(
+            SyncStatus::RemoteOnly,
+            None,
+            Some(fi(7, 1000)),
+            false,
+            false,
+        )];
+        svc.apply_cloud_authority(&config, &mut rows);
+        assert!(rows[0].previously_synced);
+        assert_eq!(
+            svc.resolve_action(
+                &config,
+                &rows[0],
+                UpdatePolicy {
+                    allow_orphan_deletes: true,
+                    ..UpdatePolicy::default()
+                }
+            ),
+            SyncAction::DeleteRemote
+        );
+    }
+
     /// A FileLu upload receipt saved before the fix still proves the unchanged
     /// remote file; a marked receipt, another gap, another provider or a local
     /// destination does not.
@@ -6102,10 +6199,69 @@ pub(crate) mod baseline_tests {
             &root.path().display().to_string(),
             &HashMap::new(),
             &remote,
-            Some(&index)
+            Some(&index),
+            &crate::sync_core::ScanBoundaries::default(),
         )
         .unwrap()
         .is_empty());
+    }
+
+    /// CodeRabbit review 6432505740 on #1666: a baseline key spelled one way
+    /// here (`cafe\u{301}`, decomposed) and recorded the other way on the
+    /// remote (`café`) sits under a remote stage folder named in the remote
+    /// spelling. The cleanup asked the remote boundaries in the local
+    /// spelling, missed it, and a clean save dropped the entry. It now asks
+    /// them in the remote spelling the baseline recorded; without that
+    /// record the key is read in its own spelling, and is forgotten.
+    #[test]
+    fn a_remote_stage_bounds_a_baseline_key_spelled_differently_on_the_remote() {
+        let root = tempfile::tempdir().unwrap();
+        let config = CloudConfig {
+            local_folder: root.path().into(),
+            ..Default::default()
+        };
+        let key = "cafe\u{301}/.aeroftp-fallback-dl-x/photo.jpg";
+        let mut boundaries = crate::sync_core::ScanBoundaries::default();
+        boundaries.unseen(
+            "caf\u{e9}/.aeroftp-fallback-dl-x",
+            "download_stage",
+            Some(true),
+        );
+        for recorded in [true, false] {
+            let mut index = SyncIndex::new(root.path().display().to_string(), "/remote".into());
+            index.files.insert(
+                key.into(),
+                SyncIndexEntry {
+                    size: 5,
+                    modified: None,
+                    is_dir: false,
+                    uploaded_at: None,
+                },
+            );
+            if recorded {
+                index.remote_spellings.insert(
+                    key.into(),
+                    "caf\u{e9}/.aeroftp-fallback-dl-x/photo.jpg".into(),
+                );
+            }
+            let gone = CloudService::gone_on_both(
+                &config,
+                &root.path().display().to_string(),
+                &HashMap::new(),
+                &HashMap::new(),
+                Some(&index),
+                &boundaries,
+            )
+            .unwrap();
+            if recorded {
+                assert!(
+                    gone.is_empty(),
+                    "the remote stage keeps the entry: {gone:?}"
+                );
+            } else {
+                assert_eq!(gone, vec![key.to_string()], "the control");
+            }
+        }
     }
 
     #[test]
@@ -11411,6 +11567,42 @@ pub(crate) mod baseline_tests {
         // No prior baseline still wins: nothing was ever baselined, so there is
         // nothing to delete and nothing to protect.
         assert!(!CloudService::delete_safety_trips(0, false, false, 0, true));
+    }
+
+    /// Codex L2 3536: the full AeroCloud scan, and the probe that looks for a
+    /// real source file before a delete, leave a download's private stage
+    /// folder out at any depth, as the incremental scan and the watchers do.
+    /// No exclude is configured.
+    #[tokio::test]
+    async fn the_full_scan_and_the_source_probe_skip_a_download_stage_folder() {
+        let root = tempfile::tempdir().unwrap();
+        let stage = root.path().join("album").join(".aeroftp-fallback-dl-Ab12");
+        std::fs::create_dir_all(stage.join("nested")).unwrap();
+        std::fs::write(stage.join("photo.jpg"), b"staged").unwrap();
+        std::fs::write(stage.join("nested").join("deep.jpg"), b"staged").unwrap();
+        let config = CloudConfig {
+            local_folder: root.path().to_path_buf(),
+            exclude_patterns: Vec::new(),
+            ..Default::default()
+        };
+        assert!(
+            !CloudService::local_source_has_syncable_file(&config).unwrap(),
+            "a staged file is no source"
+        );
+
+        std::fs::write(root.path().join("album").join("photo.jpg"), b"published").unwrap();
+        let (files, complete) = CloudService::new()
+            .scan_local_folder(&config)
+            .await
+            .unwrap();
+        assert!(complete);
+        assert!(files.contains_key("album/photo.jpg"), "{:?}", files.keys());
+        assert!(
+            files.keys().all(|key| !key.contains(".aeroftp-")),
+            "{:?}",
+            files.keys()
+        );
+        assert!(CloudService::local_source_has_syncable_file(&config).unwrap());
     }
 
     // ---- CLAUDE-AV-B3-16: local scan completeness ----
@@ -17777,6 +17969,7 @@ pub(crate) mod baseline_tests {
             &HashMap::new(),
             &HashMap::new(),
             Some(&index),
+            &crate::sync_core::ScanBoundaries::default(),
         )
         .unwrap();
         assert_eq!(gone, vec!["gone.txt".to_string()]);
@@ -18320,6 +18513,297 @@ mod secval_b_tests {
 #[cfg(test)]
 mod walk_scope_tests {
     use super::*;
+
+    /// CodeRabbit CLI on #1666: the local scan leaves a download stage folder
+    /// out. The remote scan read the folder of the same name, so its files
+    /// were present on the remote only and a send-only cycle with a baseline
+    /// would delete them. The remote scan bounds the folder instead: neither
+    /// side plans anything under it, and the file next to it still syncs.
+    #[tokio::test]
+    async fn a_stage_folder_bounds_both_sides_of_a_cycle() {
+        use crate::providers::RemoteEntry;
+        let local = tempfile::tempdir().expect("temp dir");
+        std::fs::write(local.path().join("keep.txt"), b"data").unwrap();
+        let stage = local.path().join("album").join(".aeroftp-fallback-dl-x");
+        std::fs::create_dir_all(&stage).unwrap();
+        std::fs::write(stage.join("photo.jpg"), b"data").unwrap();
+        let dirs = [
+            (
+                "/root",
+                vec![
+                    RemoteEntry::file("keep.txt".into(), "/root/keep.txt".into(), 4),
+                    RemoteEntry::directory("album".into(), "/root/album".into()),
+                ],
+            ),
+            (
+                "/root/album",
+                vec![RemoteEntry::directory(
+                    ".aeroftp-fallback-dl-x".into(),
+                    "/root/album/.aeroftp-fallback-dl-x".into(),
+                )],
+            ),
+            (
+                "/root/album/.aeroftp-fallback-dl-x",
+                vec![RemoteEntry::file(
+                    "photo.jpg".into(),
+                    "/root/album/.aeroftp-fallback-dl-x/photo.jpg".into(),
+                    4,
+                )],
+            ),
+        ]
+        .into_iter()
+        .map(|(path, entries)| (path.to_string(), entries))
+        .collect();
+        let mut provider = crate::sync_core::scan::tests::WalkTreeProvider::new(dirs, false);
+        let config = CloudConfig {
+            local_folder: local.path().to_path_buf(),
+            remote_folder: "/root".into(),
+            ..Default::default()
+        };
+        let svc = CloudService::new();
+        let (mut locals, local_complete) = svc.scan_local_folder(&config).await.unwrap();
+        let RemoteScan {
+            files: mut remotes,
+            complete,
+            boundaries,
+        } = svc
+            .scan_remote_folder_with_provider(&mut provider, &config)
+            .await
+            .unwrap();
+        assert!(local_complete && complete);
+        assert!(
+            boundaries
+                .unseen
+                .iter()
+                .any(|unseen| unseen.rel_path == "album/.aeroftp-fallback-dl-x"),
+            "{:?}",
+            boundaries.unseen
+        );
+        CloudService::bound_scan_paths(
+            &local.path().to_string_lossy(),
+            &mut locals,
+            &mut remotes,
+            boundaries,
+        )
+        .unwrap();
+        for side in [&locals, &remotes] {
+            assert!(
+                side.keys().all(|path| !path.contains(".aeroftp-")),
+                "{:?}",
+                side.keys()
+            );
+        }
+        assert!(locals.contains_key("keep.txt") && remotes.contains_key("keep.txt"));
+    }
+
+    /// CodeRabbit on #1666 (review 6431368305): a remote regular file named
+    /// like a local download stage folder has no counterpart in the local
+    /// scan, which leaves the stage out, and read as remote only, which a
+    /// cycle with a baseline deletes. The local stage now bounds that path on
+    /// both sides; the companion file still syncs. With the baseline entry
+    /// seeded, the unbounded scans plan the remote delete (the control), the
+    /// bounded ones plan nothing at that path, and the baseline cleanup keeps
+    /// the entry, which neither scan looked at.
+    #[tokio::test]
+    async fn a_local_stage_folder_bounds_a_remote_file_of_its_name() {
+        use crate::providers::RemoteEntry;
+        let local = tempfile::tempdir().expect("temp dir");
+        std::fs::write(local.path().join("keep.txt"), b"data").unwrap();
+        let stage = local.path().join("album").join(".aeroftp-fallback-dl-x");
+        std::fs::create_dir_all(&stage).unwrap();
+        std::fs::write(stage.join("photo.jpg"), b"data").unwrap();
+        let dirs = [
+            (
+                "/root",
+                vec![
+                    RemoteEntry::file("keep.txt".into(), "/root/keep.txt".into(), 4),
+                    RemoteEntry::directory("album".into(), "/root/album".into()),
+                ],
+            ),
+            (
+                "/root/album",
+                vec![RemoteEntry::file(
+                    ".aeroftp-fallback-dl-x".into(),
+                    "/root/album/.aeroftp-fallback-dl-x".into(),
+                    4,
+                )],
+            ),
+        ]
+        .into_iter()
+        .map(|(path, entries)| (path.to_string(), entries))
+        .collect();
+        let mut provider = crate::sync_core::scan::tests::WalkTreeProvider::new(dirs, false);
+        let config = CloudConfig {
+            local_folder: local.path().to_path_buf(),
+            remote_folder: "/root".into(),
+            ..Default::default()
+        };
+        let svc = CloudService::new();
+        let (mut locals, _) = svc.scan_local_folder(&config).await.unwrap();
+        let RemoteScan {
+            files: mut remotes,
+            boundaries,
+            ..
+        } = svc
+            .scan_remote_folder_with_provider(&mut provider, &config)
+            .await
+            .unwrap();
+        assert!(remotes.contains_key("album/.aeroftp-fallback-dl-x"));
+        let root = local.path().to_string_lossy().into_owned();
+        let mut index = SyncIndex::new(root.clone(), "/root".into());
+        for key in ["keep.txt", "album/.aeroftp-fallback-dl-x"] {
+            index.files.insert(
+                key.into(),
+                SyncIndexEntry {
+                    size: 4,
+                    modified: None,
+                    is_dir: false,
+                    uploaded_at: None,
+                },
+            );
+        }
+        let delete_config = CloudConfig {
+            sync_direction: CompareDirection::Bidirectional,
+            preserve_remote_deletes: false,
+            conflict_strategy: ConflictStrategy::AskUser,
+            ..Default::default()
+        };
+        let options = CompareOptions::default();
+        let planned = |locals: &HashMap<String, FileInfo>, remotes: &HashMap<String, FileInfo>| {
+            classify_with_summary(locals.clone(), remotes.clone(), &options, Some(&index))
+                .differences
+                .into_iter()
+                .map(|row| {
+                    let action = svc.resolve_action(&delete_config, &row, UpdatePolicy::default());
+                    (row.relative_path, action)
+                })
+                .collect::<Vec<_>>()
+        };
+        let blind = planned(&locals, &remotes);
+        assert!(
+            blind
+                .iter()
+                .any(|(path, action)| path == "album/.aeroftp-fallback-dl-x"
+                    && *action == SyncAction::DeleteRemote),
+            "the control: unbounded, the baseline deletes the remote file: {blind:?}"
+        );
+        let unseen_remote = boundaries.clone();
+        CloudService::bound_scan_paths(&root, &mut locals, &mut remotes, boundaries).unwrap();
+        assert!(
+            !remotes.contains_key("album/.aeroftp-fallback-dl-x"),
+            "{:?}",
+            remotes.keys()
+        );
+        assert!(locals.contains_key("keep.txt") && remotes.contains_key("keep.txt"));
+        let bounded = planned(&locals, &remotes);
+        assert!(
+            bounded
+                .iter()
+                .all(|(path, action)| path != "album/.aeroftp-fallback-dl-x"
+                    && !matches!(action, SyncAction::DeleteRemote | SyncAction::DeleteLocal)),
+            "{bounded:?}"
+        );
+        let gone = CloudService::gone_on_both(
+            &config,
+            &root,
+            &locals,
+            &remotes,
+            Some(&index),
+            &unseen_remote,
+        )
+        .unwrap();
+        assert!(
+            gone.is_empty(),
+            "the local stage keeps its baseline entry: {gone:?}"
+        );
+    }
+
+    /// CodeRabbit on #1666 (review 6431368305): a remote download stage
+    /// folder bounds both scans, but the baseline cleanup asked only about
+    /// local links and unreadable folders, so the baseline entries under the
+    /// stage read as gone on both sides and a clean save dropped them. The
+    /// cleanup now keeps what the remote scan did not see.
+    #[tokio::test]
+    async fn a_remote_stage_folder_keeps_its_baseline_entries() {
+        use crate::providers::RemoteEntry;
+        let local = tempfile::tempdir().expect("temp dir");
+        std::fs::write(local.path().join("keep.txt"), b"data").unwrap();
+        let dirs = [
+            (
+                "/root",
+                vec![
+                    RemoteEntry::file("keep.txt".into(), "/root/keep.txt".into(), 4),
+                    RemoteEntry::directory(
+                        ".aeroftp-fallback-dl-x".into(),
+                        "/root/.aeroftp-fallback-dl-x".into(),
+                    ),
+                ],
+            ),
+            (
+                "/root/.aeroftp-fallback-dl-x",
+                vec![RemoteEntry::file(
+                    "photo.jpg".into(),
+                    "/root/.aeroftp-fallback-dl-x/photo.jpg".into(),
+                    4,
+                )],
+            ),
+        ]
+        .into_iter()
+        .map(|(path, entries)| (path.to_string(), entries))
+        .collect();
+        let mut provider = crate::sync_core::scan::tests::WalkTreeProvider::new(dirs, false);
+        let config = CloudConfig {
+            local_folder: local.path().to_path_buf(),
+            remote_folder: "/root".into(),
+            ..Default::default()
+        };
+        let svc = CloudService::new();
+        let (mut locals, _) = svc.scan_local_folder(&config).await.unwrap();
+        let RemoteScan {
+            files: mut remotes,
+            boundaries,
+            ..
+        } = svc
+            .scan_remote_folder_with_provider(&mut provider, &config)
+            .await
+            .unwrap();
+        let unseen_remote = boundaries.clone();
+        let root = local.path().to_string_lossy().into_owned();
+        CloudService::bound_scan_paths(&root, &mut locals, &mut remotes, boundaries).unwrap();
+        let mut index = SyncIndex::new(root.clone(), "/root".into());
+        for key in ["keep.txt", ".aeroftp-fallback-dl-x/photo.jpg"] {
+            index.files.insert(
+                key.into(),
+                SyncIndexEntry {
+                    size: 4,
+                    modified: None,
+                    is_dir: false,
+                    uploaded_at: None,
+                },
+            );
+        }
+        let gone = CloudService::gone_on_both(
+            &config,
+            &root,
+            &locals,
+            &remotes,
+            Some(&index),
+            &unseen_remote,
+        )
+        .unwrap();
+        assert!(gone.is_empty(), "{gone:?}");
+        // Without what the remote scan left unseen, the entry is gone.
+        let blind = CloudService::gone_on_both(
+            &config,
+            &root,
+            &locals,
+            &remotes,
+            Some(&index),
+            &crate::sync_core::ScanBoundaries::default(),
+        )
+        .unwrap();
+        assert_eq!(blind, vec![".aeroftp-fallback-dl-x/photo.jpg".to_string()]);
+    }
 
     /// The AeroCloud remote scan builds each folder's path from its parent
     /// and the name the listing gives, and its visited set compared those

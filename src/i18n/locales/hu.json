@@ -2307,7 +2307,8 @@
             "discoverDosyaSftp": "Dosya SFTP-on keresztül API-kulccsal (5 GB ingyenes, kártya nélkül)",
             "dosyaDesc": "Felhőtárhely lomtárral, verziókkal és megosztási linkekkel (5 GB ingyenes, kártya nélkül)",
             "dosyaTooltip": "Dosya natív API: csatlakozzon egy dos_ API-kulccsal a Profil > API-kulcsok menüből",
-            "discoverDosyaApi": "Dosya a natív API-ján keresztül API-kulccsal: lomtár, verziók és megosztási linkek (5 GB ingyenes, kártya nélkül)"
+            "discoverDosyaApi": "Dosya a natív API-ján keresztül API-kulccsal: lomtár, verziók és megosztási linkek (5 GB ingyenes, kártya nélkül)",
+            "sponsorProgram": "A(z) {provider} a(z) {program} keretében támogatja az AeroFTP-t."
         },
         "shortcuts": {
             "title": "Billentyűparancsok",

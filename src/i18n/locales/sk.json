@@ -2307,7 +2307,8 @@
             "discoverDosyaSftp": "Dosya cez SFTP s API kľúčom (5 GB zadarmo, bez karty)",
             "dosyaDesc": "Cloudové úložisko s košom, verziami a odkazmi na zdieľanie (5 GB zadarmo, bez karty)",
             "dosyaTooltip": "Natívne API Dosya: pripojte sa pomocou API kľúča dos_ z Profil > API kľúče",
-            "discoverDosyaApi": "Dosya cez natívne API s API kľúčom: kôš, verzie a odkazy na zdieľanie (5 GB zadarmo, bez karty)"
+            "discoverDosyaApi": "Dosya cez natívne API s API kľúčom: kôš, verzie a odkazy na zdieľanie (5 GB zadarmo, bez karty)",
+            "sponsorProgram": "{provider} podporuje AeroFTP prostredníctvom programu {program}."
         },
         "shortcuts": {
             "title": "Klávesové skratky",
