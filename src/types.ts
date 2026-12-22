@@ -400,7 +400,8 @@ export const s3OffersShareLinks = (providerId?: string | null, server?: string |
  * What the Telnyx form writes when the key or the preset changes, or null for
  * nothing: the key as the secret and its label as `username`. A key saved in
  * `username` (a Custom S3 profile, `profile-add`) is moved, never replaced by
- * a label of the dummy secret next to it, and with no key nothing is written.
+ * a label of the secret next to it: it is the one the profile signs with
+ * (`bridge_shared::telnyx_api_key`). With no key nothing is written.
  */
 export const telnyxFormCredentials = async (
   username: string,
@@ -409,7 +410,7 @@ export const telnyxFormCredentials = async (
   const name = username.trim();
   const secret = password.trim();
   const named = name !== '' && !/^telnyx-[0-9a-f]{12}$/.test(name);
-  if (named && name.startsWith('KEY') && !secret.startsWith('KEY')) {
+  if (named && name.startsWith('KEY')) {
     return { username: await telnyxProfileLabel(name), password: name };
   }
   if (!secret || (named && !secret.startsWith('KEY'))) return null;

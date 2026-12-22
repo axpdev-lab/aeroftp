@@ -37,6 +37,8 @@ describe('Telnyx form asks only the API key', () => {
         await expect(telnyxFormCredentials('', 'KEY123')).resolves.toEqual(key);
         await expect(telnyxFormCredentials('KEY123', '')).resolves.toEqual(key);
         await expect(telnyxFormCredentials('KEY123', 'dummy')).resolves.toEqual(key);
+        // Two keys: the one the backend signs with is kept.
+        await expect(telnyxFormCredentials('KEY123', 'KEY999')).resolves.toEqual(key);
         await expect(telnyxFormCredentials('telnyx-000000000000', 'KEY123')).resolves.toEqual(key);
         await expect(telnyxFormCredentials('mine', 'KEY123')).resolves.toEqual(key);
         // No key typed, or two values that do not look like one: nothing is written.
