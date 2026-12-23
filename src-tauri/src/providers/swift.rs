@@ -2347,6 +2347,16 @@ impl StorageProvider for SwiftProvider {
         true
     }
 
+    fn session_values(&self) -> Option<Vec<String>> {
+        let values = self.auth.as_ref().map(|auth| {
+            vec![
+                auth.storage_url.clone(),
+                auth.token.expose_secret().to_string(),
+            ]
+        });
+        Some(values.unwrap_or_default())
+    }
+
     fn supports_server_side_copy(&self) -> bool {
         true
     }

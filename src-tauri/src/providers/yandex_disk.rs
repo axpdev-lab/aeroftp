@@ -1175,11 +1175,19 @@ struct YandexCopyJob {
 impl YandexCopyJob {
     /// Follow the operation to its end. A status read that failed in
     /// transport, or for a busy server, says nothing of the copy: it is read
-    /// again, up to `YANDEX_COPY_FAILED_READS` times in a row.
+    /// again, up to `YANDEX_COPY_FAILED_READS` times in a row. A 401 is read
+    /// once more after a pause, as the provider's `with_reauth` does: the
+    /// token is the user's own and has no refresh.
     async fn finished(&self) -> Result<(), ProviderError> {
         let mut failed_reads = 0;
+        let mut login_retried = false;
         loop {
             match self.read_status().await {
+                Ok(Err(error)) if !login_retried && is_yandex_retryable_auth_error(&error) => {
+                    login_retried = true;
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                    continue;
+                }
                 Ok(done) => {
                     if done? {
                         return Ok(());
@@ -3045,6 +3053,35 @@ mod tests {
             });
             let outcome = job.wait(seen.as_ref()).await;
             assert_eq!(seen.count(path), reads);
+            assert_eq!(outcome.is_ok(), copied, "{outcome:?}");
+            assert!(copied || matches!(outcome, Err(ProviderError::PartialCopy(_))));
+        }
+    }
+
+    /// Greptile on #1752: one refused login ended the wait of a copy that went
+    /// on. It is read once more, as every other request of the provider is;
+    /// a second refusal is final.
+    #[tokio::test]
+    async fn a_queued_copy_survives_one_refused_login() {
+        use crate::providers::copy_stop::fixture;
+        use crate::providers::{ProviderError, ServerCopyJob};
+        let refused = r#"{"error":"UnauthorizedError","description":"no"}"#;
+        let (base, seen) = fixture::serve(move |request, nth| {
+            if nth == 1 || request.contains("/refused") {
+                return fixture::reply(401, refused);
+            }
+            fixture::reply(200, r#"{"status":"success"}"#)
+        })
+        .await;
+        for (path, copied) in [("/once", true), ("/refused", false)] {
+            let job = Box::new(super::YandexCopyJob {
+                client: reqwest::Client::new(),
+                auth: reqwest::header::HeaderValue::from_static("OAuth t"),
+                url: format!("{base}{path}").parse().unwrap(),
+                budget: std::time::Duration::from_secs(30),
+            });
+            let outcome = job.wait(seen.as_ref()).await;
+            assert_eq!(seen.count(path), 2);
             assert_eq!(outcome.is_ok(), copied, "{outcome:?}");
             assert!(copied || matches!(outcome, Err(ProviderError::PartialCopy(_))));
         }

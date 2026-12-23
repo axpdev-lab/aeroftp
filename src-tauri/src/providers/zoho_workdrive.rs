@@ -5552,7 +5552,9 @@ impl StorageProvider for ZohoWorkdriveProvider {
 
 /// The id of the item a WorkDrive copy created, from the copy's answer:
 /// `data` is one resource object or a list of them, and the id is the
-/// object's `id` (some answers carry it as `attributes.resource_id`).
+/// object's `id` (some answers carry it as `attributes.resource_id`). It
+/// becomes a path segment of the rename, so anything but a plain id names no
+/// item: `../files/other` would rename another one.
 fn copied_item_id(body: &str) -> Option<String> {
     let value: serde_json::Value = serde_json::from_str(body).ok()?;
     let item = match &value["data"] {
@@ -5562,7 +5564,12 @@ fn copied_item_id(body: &str) -> Option<String> {
     item["id"]
         .as_str()
         .or_else(|| item["attributes"]["resource_id"].as_str())
-        .filter(|id| !id.is_empty())
+        .filter(|id| {
+            !id.is_empty()
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        })
         .map(str::to_string)
 }
 
@@ -8202,6 +8209,10 @@ mod tests {
     async fn a_failure_after_the_server_copied_is_partial_and_never_falls_back() {
         for (answer, renamed) in [
             (r#"{"data":{}}"#, 0),
+            // Greptile on #1752: an id that is no plain id would send the
+            // rename to another item, here the original.
+            (r#"{"data":[{"id":"../files/F"}]}"#, 0),
+            (r#"{"data":[{"id":"F?x=1"}]}"#, 0),
             (r#"{"data":[{"id":"F"}]}"#, 0),
             (r#"{"data":[{"id":"REFUSED"}]}"#, 1usize),
             (r#"{"data":[{"id":"DROPPED"}]}"#, 1usize),

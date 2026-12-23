@@ -9,6 +9,8 @@ describe('serverCopySource', () => {
     // one name, and its backend copies the object unless the slash is sent.
     expect(serverCopySource('/docs', true, 'swift', false)).toBe('/docs/');
     expect(serverCopySource('/docs', false, 'swift', false)).toBe('/docs');
+    expect(serverCopySource('/docs', true, 'azure', false)).toBe('/docs/');
+    expect(serverCopySource('/docs', false, 'azure', false)).toBe('/docs');
   });
   it('leaves files, other protocols, the crypt overlay and the root alone', () => {
     expect(serverCopySource('/docs', false, 's3', false)).toBe('/docs');

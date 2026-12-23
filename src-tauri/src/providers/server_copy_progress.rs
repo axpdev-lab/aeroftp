@@ -50,6 +50,11 @@ pub trait ServerCopyObserver: Send + Sync {
     /// computer (a download and an upload) and was then counted done: the end
     /// of the copy must not say it all happened on the server.
     fn object_relayed(&self) {}
+
+    /// The copy ended with an upload of its own the server did not confirm as
+    /// aborted: parts of it may stay in the bucket, unseen in a listing, and
+    /// the end of the copy must say so.
+    fn unfinished_upload_remains(&self) {}
 }
 
 /// A copy the server accepted as a job of its own and still has to finish.
@@ -78,21 +83,24 @@ pub fn stop_before_write(observer: &dyn ServerCopyObserver) -> Result<(), super:
     Ok(())
 }
 
+/// Shown in place of a text that holds a sign-in value of this session.
+pub const WITHHELD: &str = "[withheld: it contains a sign-in value of this session]";
+
+/// [`WITHHELD`] for a partial copy, which still says what to do.
+pub const WITHHELD_PARTIAL_COPY: &str = "The copy stopped partway, and the source is unchanged. The details are withheld, because they contain a sign-in value of this session: check the destination before removing anything or copying again";
+
 /// `text` of a copy diagnostic without the values in `secrets`, for the
 /// Activity Log and the webview: a remote name can hold any bytes, a reflected
 /// token included. A value shorter than eight bytes cannot be cut out of the
 /// word it touches, so text that holds one is withheld whole.
 pub fn diagnostic_without(text: &str, secrets: &[String]) -> String {
-    super::without_sent_values(text, secrets)
-        .unwrap_or_else(|| "[withheld: it contains a sign-in value of this session]".to_string())
+    super::without_sent_values(text, secrets).unwrap_or_else(|| WITHHELD.to_string())
 }
 
 /// [`diagnostic_without`] for the message of a partial copy, which still says
 /// what to do when its details are withheld.
 pub fn partial_copy_without(text: &str, secrets: &[String]) -> String {
-    super::without_sent_values(text, secrets).unwrap_or_else(|| {
-        "The copy stopped partway, and the source is unchanged. The details are withheld, because they contain a sign-in value of this session: check the destination before removing anything or copying again".to_string()
-    })
+    super::without_sent_values(text, secrets).unwrap_or_else(|| WITHHELD_PARTIAL_COPY.to_string())
 }
 
 /// Whether an HTTP `status` that answered a write proves nothing was written.

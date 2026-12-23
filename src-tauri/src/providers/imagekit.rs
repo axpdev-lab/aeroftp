@@ -991,12 +991,14 @@ impl ImageKitProvider {
             ));
         }
         tracing::debug!("ImageKit folder rename job started: {}", job.job_id);
-        self.watch_folder_job(
+        let watch = self.watch_folder_job(
             Self::folder_job_key("renameFolder", source, &renamed),
             job.job_id,
-        )
-        .wait(FOLDER_JOB_WAIT, &super::NoopServerCopyObserver)
-        .await
+        );
+        watch.remember();
+        watch
+            .wait(FOLDER_JOB_WAIT, &super::NoopServerCopyObserver)
+            .await
     }
 
     fn folder_job_key(endpoint: &str, source: &str, destination: &str) -> String {
@@ -1021,6 +1023,8 @@ struct FolderJobWatch {
 }
 
 impl FolderJobWatch {
+    /// Called once, when the job is queued: the only moment it is surely the
+    /// latest one for its request.
     fn remember(&self) {
         if let Ok(mut jobs) = self.unfinished.lock() {
             jobs.insert(self.key.clone(), self.job_id.clone());
@@ -1036,7 +1040,9 @@ impl FolderJobWatch {
         }
     }
 
-    /// Wait for the job. It stays remembered only while it may still
+    /// Wait for the job, remembered since it was queued. It is not remembered
+    /// again here: two watchers can follow one job, and when the other one
+    /// settled it a newer job may have its place. It stays only while it may still
     /// complete (still pending, a Stop, or a poll that failed in transport or
     /// with a server error); it is forgotten once it completed or is over for
     /// good (a job ImageKit does not know, a status it does not document), so
@@ -1053,11 +1059,8 @@ impl FolderJobWatch {
             () = super::copy_stop::stop_asked(observer) => FolderJob::Stopped,
             outcome = self.poll(budget) => outcome,
         };
-        match &outcome {
-            FolderJob::Unfinished(_) | FolderJob::Stopped => self.remember(),
-            FolderJob::Completed | FolderJob::Over(_) => {
-                self.forget();
-            }
+        if matches!(outcome, FolderJob::Completed | FolderJob::Over(_)) {
+            self.forget();
         }
         match outcome {
             FolderJob::Completed => Ok(()),
@@ -2828,6 +2831,36 @@ mod tests {
             .poll(std::time::Duration::ZERO)
             .await;
         assert!(matches!(outcome, FolderJob::Unfinished(_)), "{outcome:?}");
+    }
+
+    /// Greptile on #1752: two pastes can follow one job. When the other one
+    /// settled it, and a newer job may have its place, a failed last read must
+    /// not put the old job back.
+    #[tokio::test]
+    async fn a_late_watcher_does_not_put_its_old_job_back() {
+        for newer in [Some("J2"), None] {
+            let (provider, _) = provider_on_tree(&[], &[500]).await;
+            // `J` is the job the double knows, so the read fails with its 500.
+            let late = provider.watch_folder_job("key".to_string(), "J".to_string());
+            late.remember();
+            let other = provider.watch_folder_job("key".to_string(), "J".to_string());
+            other.forget();
+            if let Some(job) = newer {
+                provider
+                    .watch_folder_job("key".to_string(), job.to_string())
+                    .remember();
+            }
+            let outcome = late
+                .wait(
+                    std::time::Duration::ZERO,
+                    &crate::providers::NoopServerCopyObserver,
+                )
+                .await;
+            let error = outcome.unwrap_err().to_string();
+            assert!(error.contains("may still complete"), "{error}");
+            let jobs = provider.unfinished_folder_jobs.lock().unwrap().clone();
+            assert_eq!(jobs.get("key").map(String::as_str), newer);
+        }
     }
 
     /// A file moved onto a folder at the destination is refused, like a move

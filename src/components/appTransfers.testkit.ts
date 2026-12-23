@@ -274,9 +274,10 @@ export function fixture(options: Options = {}) {
     activityLogEntries.push({ id, operation, status, message });
     return id;
   };
-  const updateEntry = vi.fn((id: string, updates: Partial<{ status: string; message: string }>) => {
+  const updateEntry = vi.fn((id: string, updates: Partial<{ status: string; message: string }>, goneAs?: string) => {
     const entry = activityLogEntries.find(e => e.id === id);
     if (entry) Object.assign(entry, updates);
+    else if (goneAs) activityLogEntries.push({ id, operation: goneAs, status: 'success', message: '', ...updates });
   });
   const humanLog = {
     logStart: vi.fn((op: string, params?: Record<string, string>) => logActivity(op, `${op} ${params?.filename ?? ''}`, 'running')),

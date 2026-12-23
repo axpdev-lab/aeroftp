@@ -4325,6 +4325,14 @@ pub trait StorageProvider: Send + Sync {
         self.server_side_copy(from, to).await
     }
 
+    /// The values this session sent its server that a diagnostic must not
+    /// show: a path can hold any text, one of them included. `None` when one
+    /// of them is no longer known, so no text can be checked for it. Read once
+    /// when a copy starts, for the messages composed outside the provider.
+    fn session_values(&self) -> Option<Vec<String>> {
+        Some(Vec::new())
+    }
+
     /// [`Self::server_side_copy_observed`] up to the point where only a job
     /// the server accepted is left to wait for: that job is returned, for the
     /// caller to wait on without holding this provider. `None` means the copy

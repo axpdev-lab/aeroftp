@@ -2225,6 +2225,10 @@ impl StorageProvider for CryptOverlayProvider {
             .await
     }
 
+    fn session_values(&self) -> Option<Vec<String>> {
+        self.inner.session_values()
+    }
+
     async fn start_server_side_copy(
         &mut self,
         from: &str,

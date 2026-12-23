@@ -5,6 +5,7 @@
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { ActivityLogProvider, useActivityLog, type ActivityLogContextValue } from '../hooks/useActivityLog';
 import { useTransferEvents } from '../hooks/useTransferEvents';
 import { INBOX, REMOTE, fixture, remote } from './appTransfers.testkit';
 
@@ -178,4 +179,29 @@ describe('one Activity Log entry for each server copy', () => {
         expect(await paste(f)).toEqual([expect.objectContaining({ status: 'error', message: expect.stringContaining('Vault entry is locked') })]);
         expect(f.notify.errorToastOnly).toHaveBeenCalledWith('toast.copyFailed', expect.stringContaining('Vault entry is locked'));
     });
+});
+
+// Greptile on #1752: the paste leaves the outcome to the copy's own entry, so
+// a copy whose entry was cleared or evicted while it ran left no outcome.
+it.each(['cleared', 'evicted'])('writes the outcome anew when the running entry was %s', async (how) => {
+    let log!: ActivityLogContextValue;
+    const Probe = () => {
+        log = useActivityLog();
+        return null;
+    };
+    await act(async () => root.render(createElement(ActivityLogProvider, null, createElement(Probe))));
+    let id = '';
+    await act(async () => { id = log.log('INFO', 'copying', 'running'); });
+    await act(async () => {
+        if (how === 'cleared') log.clear();
+        else for (let i = 0; i < 500; i += 1) log.log('INFO', `other ${i}`);
+    });
+    // Progress does not bring back a row the user cleared; the end does.
+    await act(async () => log.updateEntry(id, { message: 'copying 1/2' }));
+    expect(log.entries.some(entry => entry.id === id)).toBe(false);
+    await act(async () => log.updateEntry(id, { status: 'error', message: 'failed' }, 'INFO'));
+    expect(log.entries.filter(entry => entry.id === id)).toEqual([expect.objectContaining({ operation: 'INFO', status: 'error', message: 'failed' })]);
+    expect(log.entries.length).toBeLessThanOrEqual(500);
+    await act(async () => log.updateEntry(id, { message: 'once' }, 'INFO'));
+    expect(log.entries.filter(entry => entry.id === id)).toHaveLength(1);
 });

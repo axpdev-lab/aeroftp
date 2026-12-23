@@ -21,7 +21,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use crate::providers::server_copy_progress::{
-    stopped_copy_message, stopped_mid_object_message, stopped_waiting_message,
+    diagnostic_without, partial_copy_without, stopped_copy_message, stopped_mid_object_message,
+    stopped_waiting_message, WITHHELD, WITHHELD_PARTIAL_COPY,
 };
 use crate::providers::{ProviderError, ServerCopyObserver};
 use crate::transfer_dag_single_file::CopyDecision;
@@ -85,6 +86,10 @@ pub struct ServerCopyEvents {
     job_continues: std::sync::atomic::AtomicBool,
     /// Objects the server would not copy, sent through this computer.
     relayed: AtomicU64,
+    /// An unfinished upload of the copy may remain on the server.
+    upload_remains: AtomicBool,
+    /// The provider's `session_values`: no event or answer shows one.
+    secrets: Option<Vec<String>>,
     /// Told once only the wait for a job on the server is left.
     accepted: tokio::sync::Notify,
 }
@@ -110,8 +115,44 @@ impl ServerCopyEvents {
             copied: AtomicU64::new(0),
             job_continues: std::sync::atomic::AtomicBool::new(false),
             relayed: AtomicU64::new(0),
+            upload_remains: AtomicBool::new(false),
+            secrets: Some(Vec::new()),
             accepted: tokio::sync::Notify::new(),
         }
+    }
+
+    /// Withhold `secrets` (the provider's `session_values`) from the names and
+    /// messages of this copy: a path the user copies can repeat one.
+    pub fn withholding(mut self, secrets: Option<Vec<String>>) -> Self {
+        self.secrets = secrets;
+        self.from = self.shown(&self.from);
+        self.to = self.shown(&self.to);
+        // Of the shown path: a value that holds a `/` ends in a leaf that is
+        // no longer recognized as a part of it.
+        self.filename = leaf_name(&self.from);
+        self
+    }
+
+    fn shown(&self, text: &str) -> String {
+        match &self.secrets {
+            Some(secrets) => diagnostic_without(text, secrets),
+            None => WITHHELD.to_string(),
+        }
+    }
+
+    /// The copy as a message may show it: `<from> -> <to>`.
+    pub fn shown_paths(&self) -> String {
+        format!("{} -> {}", self.from, self.to)
+    }
+
+    /// `message` of the copy's end, saying what an upload may have left.
+    fn end(&self, message: String) -> String {
+        if self.upload_remains.load(Ordering::SeqCst) {
+            return format!(
+                "{message}. An unfinished multipart upload may remain in the bucket: the server did not confirm it was aborted, and its parts take space until it is"
+            );
+        }
+        message
     }
 
     /// Resolves once the server has the whole copy as a job of its own, and
@@ -153,9 +194,8 @@ impl ServerCopyEvents {
 
     /// Send `start`, before the copy reaches the provider.
     pub fn started(&self) {
-        let message = format!("{} -> {}", self.from, self.to);
         self.sink
-            .emit_transfer_event(self.event("start", Some(message), None));
+            .emit_transfer_event(self.event("start", Some(self.shown_paths()), None));
     }
 
     /// Send the terminal event of `result` and return what the command
@@ -172,6 +212,10 @@ impl ServerCopyEvents {
                         "Copied through this computer: the server did not copy it itself"
                             .to_string()
                     }
+                    CopyDecision::FileByFile { server_side, relayed, .. } => format!(
+                        "Copied {} files: {relayed} through this computer, because the server would not copy them itself, the others server-side",
+                        server_side + relayed
+                    ),
                     CopyDecision::ServerSide if total > 0 && relayed > 0 && relayed >= copied => format!(
                         "Copied {copied} of {total} objects through this computer: the server would not copy them itself"
                     ),
@@ -183,8 +227,11 @@ impl ServerCopyEvents {
                     }
                     CopyDecision::ServerSide => "Copied server-side".to_string(),
                 };
-                self.sink
-                    .emit_transfer_event(self.event("complete", Some(message), None));
+                self.sink.emit_transfer_event(self.event(
+                    "complete",
+                    Some(self.end(message)),
+                    None,
+                ));
                 Ok(())
             }
             Err(ProviderError::Cancelled) => {
@@ -196,6 +243,7 @@ impl ServerCopyEvents {
                 } else {
                     stopped_copy_message(copied, total, &self.from, &self.to)
                 };
+                let message = self.end(message);
                 self.sink.emit_transfer_event(self.event(
                     "cancelled",
                     Some(message.clone()),
@@ -210,7 +258,17 @@ impl ServerCopyEvents {
                 Err(message)
             }
             Err(error) => {
-                let message = format!("Failed to copy: {error}");
+                // An error composed outside the provider names the paths too.
+                let error = match (error, &self.secrets) {
+                    (ProviderError::PartialCopy(text), Some(secrets)) => {
+                        ProviderError::PartialCopy(partial_copy_without(&text, secrets)).to_string()
+                    }
+                    (ProviderError::PartialCopy(_), None) => {
+                        ProviderError::PartialCopy(WITHHELD_PARTIAL_COPY.to_string()).to_string()
+                    }
+                    (error, _) => self.shown(&error.to_string()),
+                };
+                let message = self.end(format!("Failed to copy: {error}"));
                 self.sink
                     .emit_transfer_event(self.event("error", Some(message.clone()), None));
                 Err(message)
@@ -232,6 +290,10 @@ impl ServerCopyObserver for ServerCopyEvents {
 
     fn should_stop(&self) -> bool {
         self.stop.load(Ordering::Relaxed)
+    }
+
+    fn unfinished_upload_remains(&self) {
+        self.upload_remains.store(true, Ordering::SeqCst);
     }
 
     fn count_abandoned(&self) {
@@ -257,6 +319,7 @@ impl ServerCopyObserver for ServerCopyEvents {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::transfer_dag_single_file::CopyFallbackTrigger;
     use std::sync::Mutex;
 
     #[derive(Default)]
@@ -495,5 +558,87 @@ mod tests {
         assert_eq!(leaf_name("/a/b/docs/"), "docs");
         assert_eq!(leaf_name("/a/file.txt"), "file.txt");
         assert_eq!(leaf_name("/"), "/");
+    }
+
+    /// Greptile on #1752: a pasted path can repeat a value the session sent,
+    /// and the events and the answer named it raw. A value with a `/` in it
+    /// leaves no tail in the shown name, and an error composed outside the
+    /// provider is covered too.
+    #[test]
+    fn no_event_or_answer_shows_a_session_value() {
+        const TOKEN: &str = "AbC/dEf+GhIjK/tailOfToken";
+        let run = |secrets: Option<Vec<String>>, end: Result<CopyDecision, ProviderError>| {
+            let sink = Arc::new(RecordingSink::default());
+            let events = ServerCopyEvents::new(
+                Arc::clone(&sink) as Arc<dyn TransferEventSink>,
+                "copy-1".to_string(),
+                &format!("/bucket/{TOKEN}"),
+                &format!("/dest/{TOKEN}"),
+                Arc::new(AtomicBool::new(false)),
+            )
+            .withholding(secrets);
+            events.started();
+            events.planned(2, None);
+            let answer = events.finished(end);
+            let sent = serde_json::to_string(&*sink.events.lock().unwrap()).unwrap();
+            // The page takes the destination from what follows the source.
+            let start = sink.events.lock().unwrap()[0].clone();
+            let source = format!("{} -> ", start.path.unwrap());
+            assert!(start.message.unwrap().starts_with(&source));
+            (answer, sent)
+        };
+        for known in [true, false] {
+            for end in [
+                Err(ProviderError::Cancelled),
+                Err(ProviderError::AlreadyExists(format!(
+                    "/dest/{TOKEN}: taken"
+                ))),
+                Err(ProviderError::PartialCopy(format!("{TOKEN} was left"))),
+                Ok(CopyDecision::ServerSide),
+            ] {
+                let (answer, sent) = run(known.then(|| vec![TOKEN.to_string()]), end);
+                for text in [format!("{answer:?}"), sent] {
+                    assert!(!text.contains("tailOfToken"), "{text}");
+                    assert!(!text.contains("AbC"), "{text}");
+                }
+            }
+        }
+        let (answer, sent) = run(Some(Vec::new()), Err(ProviderError::Cancelled));
+        assert!(answer.unwrap_err().contains(TOKEN));
+        assert!(sent.contains(TOKEN));
+    }
+
+    /// Greptile on #1752: parts the server did not confirm as removed are
+    /// told at the end, which is still a stop for the page.
+    #[test]
+    fn an_upload_that_may_remain_is_told_at_the_end() {
+        let (sink, events) = events_for(true);
+        events.unfinished_upload_remains();
+        let message = events.finished(Err(ProviderError::Cancelled)).unwrap_err();
+        assert!(
+            message.starts_with("Copy of /bucket/docs/ stopped"),
+            "{message}"
+        );
+        assert!(message.contains("multipart upload may remain"), "{message}");
+        let sent = sink.events.lock().unwrap()[0].message.clone();
+        assert_eq!(sent, Some(message));
+    }
+
+    /// Greptile on #1752: a folder copied file by file says how its files
+    /// were really copied.
+    #[test]
+    fn a_file_by_file_copy_says_how_many_went_through_this_computer() {
+        let (sink, events) = events_for(false);
+        let decision = CopyDecision::FileByFile {
+            trigger: CopyFallbackTrigger::CapabilityUnavailable,
+            server_side: 3,
+            relayed: 1,
+        };
+        assert_eq!(events.finished(Ok(decision)), Ok(()));
+        let message = sink.events.lock().unwrap()[0].message.clone().unwrap();
+        assert!(
+            message.starts_with("Copied 4 files: 1 through this computer"),
+            "{message}"
+        );
     }
 }

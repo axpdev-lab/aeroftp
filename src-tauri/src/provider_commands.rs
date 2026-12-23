@@ -10118,19 +10118,22 @@ async fn run_server_copy(
     crate::restricted_chars::validate_path(provider_lock.as_ref().unwrap().provider_type(), &to)
         .map_err(|e| e.to_string())?;
 
-    info!("Server copy: {} -> {}", from, to);
-
+    let secrets = provider_lock.as_ref().unwrap().session_values();
     let provider = Arc::clone(&state.provider);
     let op_guard = TransferOperationGuard::acquire(state);
     drop(provider_lock);
 
-    let events = Arc::new(crate::server_copy_events::ServerCopyEvents::new(
-        sink,
-        transfer_id,
-        &from,
-        &to,
-        Arc::clone(&stop.flag),
-    ));
+    let events = Arc::new(
+        crate::server_copy_events::ServerCopyEvents::new(
+            sink,
+            transfer_id,
+            &from,
+            &to,
+            Arc::clone(&stop.flag),
+        )
+        .withholding(secrets),
+    );
+    info!("Server copy: {}", events.shown_paths());
     events.started();
     // Stopped while it waited: nothing reaches the provider, whatever kind
     // of copy it would have made.
@@ -19469,6 +19472,8 @@ mod tests {
         /// A server-side copy is accepted as a job that ends here:
         /// (the wait began, let it end).
         copy_job: Option<Arc<(Notify, Notify)>>,
+        /// What this session sent its server.
+        session_values: Vec<String>,
     }
 
     struct WaitingCopyJob(Arc<(Notify, Notify)>);
@@ -19498,6 +19503,7 @@ mod tests {
                     hold: None,
                     restore_waits: None,
                     copy_job: None,
+                    session_values: Vec::new(),
                 },
                 log,
             )
@@ -19524,6 +19530,9 @@ mod tests {
         }
         fn supports_server_copy(&self) -> bool {
             self.copy_job.is_some()
+        }
+        fn session_values(&self) -> Option<Vec<String>> {
+            Some(self.session_values.clone())
         }
         async fn start_server_side_copy(
             &mut self,
@@ -26208,6 +26217,46 @@ mod tests {
         copied.expect("the copy ends with its job");
         assert_eq!(log.disconnects.load(Ordering::SeqCst), 1);
         assert!(state.provider.lock().await.is_none());
+    }
+
+    /// Greptile on #1752: the command takes the provider's session values for
+    /// its events, and the provider still gets the real paths.
+    #[tokio::test]
+    async fn a_server_copy_withholds_the_session_values_in_its_paths() {
+        struct Sent(std::sync::Mutex<Vec<String>>);
+        impl TransferEventSink for Sent {
+            fn emit_transfer_event(&self, event: crate::TransferEvent) {
+                let event = serde_json::to_string(&event).unwrap();
+                self.0.lock().unwrap().push(event);
+            }
+        }
+        let (mut wanderer, log) = Wanderer::in_folder(ProviderType::Sftp, "/work");
+        let gates = Arc::new((Notify::new(), Notify::new()));
+        gates.1.notify_one();
+        wanderer.copy_job = Some(gates);
+        wanderer.session_values = vec!["s3cr3t-t0ken".to_string()];
+        let state = ProviderState::new();
+        *state.provider.lock().await = Some(Box::new(wanderer));
+        let sent = Arc::new(Sent(std::sync::Mutex::new(Vec::new())));
+        run_server_copy(
+            &state,
+            Arc::clone(&sent) as _,
+            "/work/s3cr3t-t0ken.txt".to_string(),
+            "/work/b-s3cr3t-t0ken.txt".to_string(),
+            Some("copy-withheld".to_string()),
+            None,
+        )
+        .await
+        .expect("copied");
+        let sent = sent.0.lock().unwrap().join("\n");
+        assert!(sent.contains("[REDACTED].txt"), "{sent}");
+        assert!(!sent.contains("s3cr3t"), "{sent}");
+        let requests = log.requests();
+        assert!(
+            requests
+                .contains(&"copy /work/s3cr3t-t0ken.txt to /work/b-s3cr3t-t0ken.txt".to_string()),
+            "{requests:?}"
+        );
     }
 
     /// CodeRabbit on #1752: two commands that overlap with one transfer id

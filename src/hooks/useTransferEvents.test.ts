@@ -203,7 +203,7 @@ describe('server-copy events', () => {
         // The count of the progress updated the running entry; the terminal
         // event closes it once.
         const closing = () => vi.mocked(options.activityLog.updateEntry).mock.calls.filter(([, update]) => 'status' in update);
-        expect(closing()).toEqual([['log', { status, message: `${named}Copy of a stopped after 2 of 10 objects` }]]);
+        expect(closing()).toEqual([['log', { status, message: `${named}Copy of a stopped after 2 of 10 objects` }, 'INFO']]);
         // A late duplicate updates nothing.
         const calls = vi.mocked(options.activityLog.updateEntry).mock.calls.length;
         await emit({ ...copy, event_type: 'complete' });
@@ -338,12 +338,48 @@ describe('server-copy events', () => {
         // The card stays on the copy that owns it.
         expect(lastSummary()).toMatchObject({ transfer_id: copyB.transfer_id, transferred: 0, total: 0 });
         await emit({ ...copy, event_type: 'complete', message: 'Copied 10 of 10 objects' });
-        expect(updates()[1]).toEqual(['log /bucket/docs', { status: 'success', message: '/bucket/docs -> /backup/docs: Copied 10 of 10 objects' }]);
+        expect(updates()[1]).toEqual(['log /bucket/docs', { status: 'success', message: '/bucket/docs -> /backup/docs: Copied 10 of 10 objects' }, 'INFO']);
         // A progress of A after its terminal event leaves its closed entry.
         await emit(progress(7, 10));
         expect(updates()).toHaveLength(2);
         expect(updates().every(([id]) => id === 'log /bucket/docs')).toBe(true);
         expect(lastSummary()).toMatchObject({ transfer_id: copyB.transfer_id, transferred: 0, total: 0 });
+    });
+
+    // Greptile on #1752: a second copy took the card, and its end cleared the
+    // card (and its Stop) while the first copy still ran.
+    it('gives the card back to a copy still running when a later one ends', async () => {
+        const active = vi.fn();
+        await mount(queueWith({ id: 'q1', filename: 'x', status: 'pending' }), { setActiveTransfer: active } as Partial<Options>);
+        const copyB = { transfer_id: 'server-copy-2', filename: 'pics', direction: 'server-copy', path: '/bucket/pics' };
+        await emit({ ...copy, event_type: 'start', message: '/bucket/docs -> /backup/docs' });
+        await emit({ ...copyB, event_type: 'start', message: '/bucket/pics -> /backup/pics' });
+        // The count of the copy without the card is not lost.
+        await emit(progress(3, 10));
+        await emit({ ...copyB, event_type: 'complete', message: 'Copied server-side' });
+        expect(lastSummary()).toMatchObject({ transfer_id: copy.transfer_id, transferred: 3, total: 10, path: '/bucket/docs' });
+        expect(active).toHaveBeenLastCalledWith(expect.objectContaining({ transfer_id: copy.transfer_id }));
+        await emit(progress(4, 10));
+        expect(lastSummary()).toMatchObject({ transfer_id: copy.transfer_id, transferred: 4 });
+        await emit({ ...copy, event_type: 'complete', message: 'Copied 10 of 10 objects server-side' });
+        expect(toastStates[toastStates.length - 1]).toBeNull();
+        expect(active).toHaveBeenLastCalledWith(null);
+    });
+
+    // Greptile on #1752: names and messages reached the Activity Log raw.
+    it('redacts credential parameters in every line of the Activity Log', async () => {
+        const logRaw = vi.fn((_key: string, _type: string, _params: Record<string, string>) => 'copy-log');
+        const t = (key: string, params?: Record<string, string | number>) => (params ? `${key} ${JSON.stringify(params)}` : key);
+        const options = await mount(queueWith({ id: 'q1', filename: 'x', status: 'pending' }), { t } as Partial<Options>);
+        (options.humanLog as unknown as { logRaw: typeof logRaw }).logRaw = logRaw;
+        const from = '/bucket/a?sig=FROMSECRET';
+        await emit({ ...copy, path: from, event_type: 'start', message: `${from} -> /backup/a?sig=TOSECRET` });
+        await emit(progress(1, 2));
+        await emit({ ...copy, path: from, event_type: 'error', message: 'Failed to copy: https://h/x?token=MSGSECRET' });
+        expect(logRaw.mock.calls[0][2]).toEqual({ source: '/bucket/a?sig=[redacted]', dest: '/backup/a?sig=[redacted]' });
+        const lines = JSON.stringify([...logRaw.mock.calls, ...vi.mocked(options.activityLog.updateEntry).mock.calls]);
+        expect(lines).toContain('token=[redacted]');
+        expect(lines).not.toMatch(/SECRET/);
     });
 
     it('ignores the progress of a copy whose card is no longer shown', async () => {

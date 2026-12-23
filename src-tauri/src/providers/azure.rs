@@ -373,6 +373,57 @@ fn copy_id_of(resp: &reqwest::Response) -> Option<String> {
         .map(str::to_string)
 }
 
+/// What the answer to an accepted Copy Blob says of the copy.
+enum CopyAnswer {
+    Done,
+    Pending {
+        copy_id: String,
+    },
+    /// Nothing in the answer says the copy was made, or it says it was not.
+    Unconfirmed(String),
+}
+
+/// Reads the success answer of a Copy Blob. Only `success` confirms a copy: a
+/// 202 is an acceptance, so one whose status is missing, unreadable or unknown
+/// confirms nothing. An answer other than 202 that names no status at all is a
+/// finished request.
+fn copy_answer(resp: &reqwest::Response) -> CopyAnswer {
+    let header = |name: &str| {
+        resp.headers()
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .map(|value| value.trim().to_ascii_lowercase())
+    };
+    match header("x-ms-copy-status").as_deref() {
+        Some("success") => CopyAnswer::Done,
+        Some("pending") => match copy_id_of(resp) {
+            Some(copy_id) => CopyAnswer::Pending { copy_id },
+            // A pending copy is confirmed only by its own id: an answer
+            // without one leaves nothing to tell this copy from another write.
+            None => CopyAnswer::Unconfirmed(
+                "The copy could not be confirmed: the service accepted it as pending without naming its copy id".to_string(),
+            ),
+        },
+        Some("failed") => {
+            let reason = resp
+                .headers()
+                .get("x-ms-copy-status-description")
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or("unknown reason");
+            CopyAnswer::Unconfirmed(format!("Copy failed: {reason}"))
+        }
+        Some("aborted") => CopyAnswer::Unconfirmed("The copy was aborted".to_string()),
+        None if resp.status() != reqwest::StatusCode::ACCEPTED
+            && !resp.headers().contains_key("x-ms-copy-status") =>
+        {
+            CopyAnswer::Done
+        }
+        _ => CopyAnswer::Unconfirmed(
+            "The copy could not be confirmed: the service accepted it without a copy status this client knows".to_string(),
+        ),
+    }
+}
+
 /// `ResourceType` wins, then `hdi_isfolder=true`. Same order as `stat`.
 /// An empty element is absent. Size is not consulted.
 fn blob_lists_as_directory(resource_type: Option<&str>, hdi_isfolder: Option<bool>) -> bool {
@@ -856,32 +907,16 @@ impl AzureProvider {
             )));
         }
 
-        // AZ-016: Check copy status: may be async for large blobs
-        let copy_status = resp
-            .headers()
-            .get("x-ms-copy-status")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("success")
-            .to_lowercase();
-
-        if copy_status == "pending" {
-            debug!("Azure copy is async (pending), polling for completion");
-            // A pending copy is confirmed only by its own id: an answer
-            // without one leaves nothing to tell this copy from another write.
-            let copy_id = copy_id_of(&resp).ok_or_else(|| {
-                ProviderError::Other(
-                    "The copy could not be confirmed: the service accepted it as pending without naming its copy id".to_string(),
-                )
-            })?;
-            self.poll_copy_status(&dest_url, &copy_id, &super::NoopServerCopyObserver)
-                .await?;
-        } else if copy_status == "failed" {
-            let desc = resp
-                .headers()
-                .get("x-ms-copy-status-description")
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("unknown reason");
-            return Err(ProviderError::Other(format!("Copy failed: {}", desc)));
+        // AZ-016: may be async for large blobs. Only a confirmed copy lets
+        // the source be deleted below.
+        match copy_answer(&resp) {
+            CopyAnswer::Done => {}
+            CopyAnswer::Pending { copy_id } => {
+                debug!("Azure copy is async (pending), polling for completion");
+                self.poll_copy_status(&dest_url, &copy_id, &super::NoopServerCopyObserver)
+                    .await?;
+            }
+            CopyAnswer::Unconfirmed(why) => return Err(ProviderError::Other(why)),
         }
 
         // Delete original only after copy is confirmed: the blob copied, by
@@ -1607,28 +1642,18 @@ impl AzureProvider {
             ));
         }
         if status.is_success() || status.as_u16() == 202 {
-            // 202 with `x-ms-copy-status: pending`: the copy is still running
-            // on the service, and a blob being copied is not the copy yet.
-            let pending = resp
-                .headers()
-                .get("x-ms-copy-status")
-                .and_then(|v| v.to_str().ok())
-                .is_some_and(|status| status.eq_ignore_ascii_case("pending"));
-            if pending {
-                // A pending copy is confirmed only by its own id: an answer
-                // without one leaves nothing to tell this copy from another write.
-                let copy_id = copy_id_of(&resp).ok_or_else(|| {
-                    ProviderError::PartialCopy(
-                        "The copy could not be confirmed: the service accepted it as pending without naming its copy id".to_string(),
-                    )
-                })?;
-                return Ok(Some(PendingBlobCopy {
+            // A pending copy is still running on the service, and a blob
+            // being copied is not the copy yet. One the service accepted but
+            // does not confirm may have been written all the same.
+            match copy_answer(&resp) {
+                CopyAnswer::Done => Ok(None),
+                CopyAnswer::Pending { copy_id } => Ok(Some(PendingBlobCopy {
                     reader: self.clone(),
                     dest_url,
                     copy_id,
-                }));
+                })),
+                CopyAnswer::Unconfirmed(why) => Err(ProviderError::PartialCopy(why)),
             }
-            Ok(None)
         } else {
             let body = resp.text().await.unwrap_or_default();
             Err(ProviderError::ServerError(format!(
@@ -1835,27 +1860,43 @@ impl AzureProvider {
     /// be that copy, so a blob another writer put there in between, or one
     /// that carries no copy status at all, does not confirm it.
     /// Azure Copy Blob can be async for large blobs: must confirm completion before deleting source.
-    /// A Stop ends the wait between two reads, not the copy, which is told to
-    /// `observer`.
+    /// A Stop ends the wait, even during a read, not the copy, which is told
+    /// to `observer`.
     async fn poll_copy_status(
         &self,
         dest_url: &str,
         copy_id: &str,
         observer: &dyn super::ServerCopyObserver,
     ) -> Result<(), ProviderError> {
-        let start = std::time::Instant::now();
         let timeout = std::time::Duration::from_secs(COPY_POLL_TIMEOUT_SECS);
+        self.poll_copy_status_within(dest_url, copy_id, observer, timeout)
+            .await
+    }
+
+    /// [`Self::poll_copy_status`] with its bound given, which holds for a read
+    /// that does not answer too.
+    async fn poll_copy_status_within(
+        &self,
+        dest_url: &str,
+        copy_id: &str,
+        observer: &dyn super::ServerCopyObserver,
+        timeout: std::time::Duration,
+    ) -> Result<(), ProviderError> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let timed_out = || {
+            ProviderError::Other(format!(
+                "Copy operation timed out after {}s",
+                timeout.as_secs()
+            ))
+        };
 
         loop {
             if observer.should_stop() {
                 observer.server_job_continues();
                 return Err(ProviderError::Cancelled);
             }
-            if start.elapsed() > timeout {
-                return Err(ProviderError::Other(format!(
-                    "Copy operation timed out after {}s",
-                    COPY_POLL_TIMEOUT_SECS
-                )));
+            if tokio::time::Instant::now() > deadline {
+                return Err(timed_out());
             }
 
             let mut headers = HeaderMap::new();
@@ -1869,12 +1910,18 @@ impl AzureProvider {
             );
             headers.insert("x-ms-version", HeaderValue::from_static(API_VERSION));
 
-            let resp = match self
-                .send_with_auth_and_retry(reqwest::Method::HEAD, dest_url, headers, 0, None)
-                .await
-            {
-                // A Stop while a refused read waited to be sent again: the
-                // service goes on with the copy all the same.
+            // Only a read is dropped when the wait ends during it.
+            let read = tokio::select! {
+                biased;
+                () = super::copy_stop::stop_asked(observer) => Err(ProviderError::Cancelled),
+                read = tokio::time::timeout_at(
+                    deadline,
+                    self.send_with_auth_and_retry(reqwest::Method::HEAD, dest_url, headers, 0, None),
+                ) => read.unwrap_or_else(|_| Err(timed_out())),
+            };
+            let resp = match read {
+                // A Stop during the read, or while a refused one waited to be sent
+                // again: the service goes on with the copy all the same.
                 Err(ProviderError::Cancelled) => {
                     observer.server_job_continues();
                     return Err(ProviderError::Cancelled);
@@ -1900,7 +1947,8 @@ impl AzureProvider {
                 .headers()
                 .get("x-ms-copy-status")
                 .and_then(|v| v.to_str().ok())
-                .unwrap_or("success")
+                .unwrap_or("")
+                .trim()
                 .to_lowercase();
 
             match copy_status.as_str() {
@@ -1924,9 +1972,11 @@ impl AzureProvider {
                     tokio::time::sleep(std::time::Duration::from_millis(COPY_POLL_INTERVAL_MS))
                         .await;
                 }
-                other => {
-                    debug!("Unknown copy status '{}', treating as success", other);
-                    return Ok(());
+                // Only `success` confirms: a rename deletes its source on it.
+                _ => {
+                    return Err(ProviderError::Other(
+                        "The copy could not be confirmed: the service reports a copy status this client does not know".to_string(),
+                    ));
                 }
             }
         }
@@ -2731,7 +2781,10 @@ impl StorageProvider for AzureProvider {
                 .and_then(|v| v.to_str().ok())
                 .map(str::trim)
         };
+        // A path asked for with its trailing slash is the folder marker
+        // `mkdir` writes, never a file.
         let is_dir = match header("x-ms-resource-type") {
+            _ if path.ends_with('/') => true,
             Some(kind) => kind.eq_ignore_ascii_case("directory"),
             None => {
                 header("x-ms-meta-hdi_isfolder").is_some_and(|v| v.eq_ignore_ascii_case("true"))
@@ -2782,6 +2835,10 @@ impl StorageProvider for AzureProvider {
             "Azure Blob Storage: {}/{}",
             self.config.account_name, self.config.container
         ))
+    }
+
+    fn session_values(&self) -> Option<Vec<String>> {
+        Some(self.session_secrets())
     }
 
     fn supports_server_copy(&self) -> bool {
@@ -4400,7 +4457,7 @@ mod tests {
             crate::transfer_dag_single_file::CopyProviderHandle::required(std::sync::Arc::new(
                 tokio::sync::Mutex::new(Box::new(provider) as Box<dyn StorageProvider>),
             ));
-        crate::transfer_dag_single_file::execute_copy_dag(
+        let outcome = crate::transfer_dag_single_file::execute_copy_dag(
             handle,
             "/d".to_string(),
             "/NOCONDITION".to_string(),
@@ -4408,6 +4465,12 @@ mod tests {
         )
         .await
         .expect("file-by-file copy");
+        // Greptile on #1752: every file was copied by the server, and the
+        // copy said it had all gone through this computer.
+        assert_eq!(
+            outcome.decision,
+            crate::transfer_dag_single_file::CopyDecision::ServerSide
+        );
         let puts = puts.lock().unwrap().clone();
         for (target, source) in [
             ("/mycontainer/NOCONDITION/a.txt", "/mycontainer/d/a.txt"),
@@ -4509,6 +4572,225 @@ mod tests {
                 assert!(!sent.contains(secret), "{case}: {sent}");
             }
         }
+    }
+
+    /// Greptile on #1752: only `success` confirms a copy. A 202 whose copy
+    /// status is missing, unknown, failed or aborted, and a poll that reads an
+    /// unknown one, counted as done, and a rename then deleted its source.
+    #[tokio::test]
+    async fn only_a_confirmed_copy_is_done_and_lets_a_rename_delete_its_source() {
+        for (status, answered, polled, confirmed) in [
+            (202, Some("success"), "", true),
+            (202, Some("pending"), "success", true),
+            // No status at all, on an answer that is not an acceptance.
+            (201, None, "", true),
+            (202, None, "", false),
+            (202, Some("queued"), "", false),
+            (202, Some("failed"), "", false),
+            (202, Some("aborted"), "", false),
+            (202, Some("pending"), "queued", false),
+            (202, Some("pending"), "aborted", false),
+        ] {
+            let deletes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let deleted = std::sync::Arc::clone(&deletes);
+            let app = axum::Router::new().fallback(axum::routing::any(
+                move |req: axum::extract::Request| {
+                    let deleted = std::sync::Arc::clone(&deleted);
+                    async move {
+                        let builder =
+                            axum::response::Response::builder().header("x-ms-copy-id", "C1");
+                        let builder = match (req.method().as_str(), answered) {
+                            ("PUT", Some(named)) => {
+                                builder.status(status).header("x-ms-copy-status", named)
+                            }
+                            ("PUT", None) => builder.status(status),
+                            ("DELETE", _) => {
+                                deleted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                builder.status(202)
+                            }
+                            ("HEAD", _) => builder.status(200).header("x-ms-copy-status", polled),
+                            _ => builder.status(200),
+                        };
+                        let empty = "<EnumerationResults><Blobs></Blobs></EnumerationResults>";
+                        builder.body(axum::body::Body::from(empty)).unwrap()
+                    }
+                },
+            ));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move { axum::serve(listener, app).await.ok() });
+            let mut config = test_config();
+            config.endpoint = Some(format!("http://{addr}"));
+            let mut provider = AzureProvider::new(config);
+            provider.connected = true;
+            let case = format!("{status} {answered:?} {polled}");
+            let copied = provider.server_side_copy("/a.txt", "/b.txt").await;
+            assert_eq!(copied.is_ok(), confirmed, "{case}: {copied:?}");
+            assert!(
+                confirmed || matches!(copied, Err(ProviderError::PartialCopy(_))),
+                "{case}: {copied:?}"
+            );
+            let renamed = provider.copy_then_delete("/a.txt", "/b.txt", true).await;
+            assert_eq!(renamed.is_ok(), confirmed, "{case}: {renamed:?}");
+            assert_eq!(
+                deletes.load(std::sync::atomic::Ordering::SeqCst),
+                usize::from(confirmed),
+                "{case}: the source goes only after a confirmed copy"
+            );
+        }
+    }
+
+    /// Greptile on #1752: a status read that does not answer held the wait
+    /// past a Stop and past its bound, which were looked at only between
+    /// two reads.
+    #[tokio::test]
+    async fn a_stalled_status_read_ends_with_a_stop_or_at_the_bound() {
+        use crate::providers::copy_stop::fixture::Seen;
+        use std::sync::atomic::Ordering;
+        let reading = std::sync::Arc::new(tokio::sync::Notify::new());
+        let started = std::sync::Arc::clone(&reading);
+        let app = axum::Router::new().fallback(axum::routing::any(move || {
+            let started = std::sync::Arc::clone(&started);
+            async move {
+                started.notify_one();
+                std::future::pending::<()>().await;
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.ok() });
+        let provider = AzureProvider::new(test_config());
+        let url = format!("http://{addr}/mycontainer/b.txt");
+        let within = |secs| std::time::Duration::from_secs(secs);
+
+        let seen = Seen::default();
+        let wait = provider.poll_copy_status_within(&url, "C1", &seen, within(60));
+        let press = async {
+            reading.notified().await;
+            seen.press_stop();
+        };
+        let (outcome, ()) = tokio::time::timeout(within(10), async { tokio::join!(wait, press) })
+            .await
+            .expect("the Stop ends the read");
+        assert!(
+            matches!(outcome, Err(ProviderError::Cancelled)),
+            "{outcome:?}"
+        );
+        assert_eq!(seen.continues.load(Ordering::SeqCst), 1);
+
+        let seen = Seen::default();
+        let wait = provider.poll_copy_status_within(&url, "C1", &seen, within(1));
+        let error = tokio::time::timeout(within(10), wait)
+            .await
+            .expect("the bound ends the read")
+            .unwrap_err();
+        assert!(error.to_string().contains("timed out after 1s"), "{error}");
+        assert_eq!(seen.continues.load(Ordering::SeqCst), 0);
+    }
+
+    /// A blob `d/x` beside a folder `d/x/`: two things of one path.
+    const TWINS: &[(&str, &[&str])] = &[("d/", &["d/x", "d/x/"]), ("d/x/", &["d/x/b.txt"])];
+
+    /// Greptile on #1752: a blob and a folder of one name are both copied, and
+    /// both deleted: the second one listed was dropped as a repeat, and the
+    /// copy or the delete still ended as a success.
+    #[tokio::test]
+    async fn a_blob_and_a_folder_of_one_name_are_both_copied_and_both_deleted() {
+        let (mut provider, puts) = provider_on_copy_listings(TWINS).await;
+        provider.server_side_copy("/d", "/e").await.expect("copied");
+        let copied: Vec<String> = puts
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, source)| source.is_some())
+            .map(|(path, _)| path.clone())
+            .collect();
+        assert_eq!(copied.len(), 2, "{copied:?}");
+        for blob in ["/mycontainer/e/x", "/mycontainer/e/x/b.txt"] {
+            assert!(copied.iter().any(|path| path == blob), "{copied:?}");
+        }
+
+        let (mut provider, deletes) = provider_on_prefix_listings(TWINS).await;
+        provider.rmdir_recursive("/d").await.expect("deleted");
+        let deletes = deletes.lock().unwrap().clone();
+        for blob in ["/mycontainer/d/x", "/mycontainer/d/x/b.txt"] {
+            assert!(deletes.iter().any(|path| path == blob), "{deletes:?}");
+        }
+    }
+
+    /// Greptile on #1752: with a blob `d` beside the folder `d/`, the folder's
+    /// row copied the blob. Its trailing slash names the folder, whether or
+    /// not the folder has its marker.
+    #[tokio::test]
+    async fn a_trailing_slash_copies_the_folder_beside_a_blob_of_its_name() {
+        const BLOB: &[&str] = &["/mycontainer/d"];
+        const BLOB_AND_MARKER: &[&str] = &["/mycontainer/d", "/mycontainer/d/"];
+        for existing in [BLOB, BLOB_AND_MARKER] {
+            let (provider, puts) = provider_on_copy_storage(FOLDER, existing, None).await;
+            let handle =
+                crate::transfer_dag_single_file::CopyProviderHandle::required(std::sync::Arc::new(
+                    tokio::sync::Mutex::new(Box::new(provider) as Box<dyn StorageProvider>),
+                ));
+            crate::transfer_dag_single_file::execute_copy_dag(
+                handle,
+                "/d/".to_string(),
+                "/e".to_string(),
+                std::sync::Arc::new(crate::transfer_dag::NoopDagObserver),
+            )
+            .await
+            .expect("folder copy");
+            let mut copied: Vec<String> = puts
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, source)| source.is_some())
+                .map(|(path, _)| path.clone())
+                .collect();
+            copied.sort();
+            assert_eq!(
+                copied,
+                ["/mycontainer/e/a.txt", "/mycontainer/e/sub/b.txt"],
+                "{existing:?}"
+            );
+        }
+    }
+
+    /// Greptile on #1752: on a service without conditional writes the folder
+    /// is copied file by file, and a blob another writer put at the
+    /// destination after the check was overwritten.
+    #[tokio::test]
+    async fn a_file_by_file_copy_leaves_a_blob_that_appeared_meanwhile() {
+        let (provider, puts) = provider_on_copy_storage(
+            FOLDER,
+            &[
+                "/mycontainer/d/a.txt",
+                "/mycontainer/d/sub/b.txt",
+                "/mycontainer/NOCONDITION/a.txt",
+            ],
+            None,
+        )
+        .await;
+        let handle =
+            crate::transfer_dag_single_file::CopyProviderHandle::required(std::sync::Arc::new(
+                tokio::sync::Mutex::new(Box::new(provider) as Box<dyn StorageProvider>),
+            ));
+        let outcome = crate::transfer_dag_single_file::execute_copy_dag(
+            handle,
+            "/d".to_string(),
+            "/NOCONDITION".to_string(),
+            std::sync::Arc::new(crate::transfer_dag::NoopDagObserver),
+        )
+        .await;
+        assert!(
+            matches!(outcome, Err(ProviderError::AlreadyExists(ref why)) if why.contains("/NOCONDITION/a.txt appeared")),
+            "{outcome:?}"
+        );
+        let puts = puts.lock().unwrap().clone();
+        assert!(
+            puts.iter()
+                .all(|(path, _)| path != "/mycontainer/NOCONDITION/a.txt"),
+            "{puts:?}"
+        );
     }
 
     /// CodeRabbit on #1752: a copy Azure left pending does not keep the

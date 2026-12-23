@@ -43539,11 +43539,24 @@ async fn cmd_cp(url: &str, from: &str, to: &str, cli: &Cli, format: OutputFormat
         Ok(outcome) => {
             let (suffix, decision) = match &outcome.decision {
                 ftp_client_gui_lib::transfer_dag_single_file::CopyDecision::ServerSide => {
-                    ("", "server_side")
+                    (String::new(), "server_side")
                 }
+                ftp_client_gui_lib::transfer_dag_single_file::CopyDecision::FileByFile {
+                    server_side,
+                    relayed,
+                    ..
+                } => (
+                    format!(
+                        " (file by file: {server_side} server-side, {relayed} download->upload)"
+                    ),
+                    "file_by_file",
+                ),
                 ftp_client_gui_lib::transfer_dag_single_file::CopyDecision::DownloadUpload {
                     ..
-                } => (" (fallback: download->upload)", "download_upload"),
+                } => (
+                    " (fallback: download->upload)".to_string(),
+                    "download_upload",
+                ),
             };
             match format {
                 OutputFormat::Text => {

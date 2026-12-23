@@ -2854,17 +2854,18 @@ impl StorageProvider for OneDriveProvider {
                 sanitize_api_error(&text)
             )));
         }
+        // Accepted: from here on Graph may make the copy, so one that cannot
+        // be followed is neither done nor refused.
         let monitor = response
             .headers()
             .get("Location")
             .and_then(|value| value.to_str().ok())
-            .map(str::to_string);
+            .and_then(|location| copy_monitor_url(location, &self.graph_api()));
         match monitor {
             Some(monitor) => Ok(Some(Box::new(GraphCopyJob { monitor }))),
-            None => {
-                warn!("Graph accepted the copy of {from} without a monitor URL: not awaited");
-                Ok(None)
-            }
+            None => Err(ProviderError::PartialCopy(
+                "OneDrive accepted the copy, but did not say where on a Microsoft server its progress can be read, so its end was not confirmed; check the destination before copying again".to_string(),
+            )),
         }
     }
 
@@ -3734,6 +3735,41 @@ const COPY_MONITOR_STALL: std::time::Duration = if cfg!(test) {
     std::time::Duration::from_secs(600)
 };
 
+/// The domains Graph serves copy monitors from: the tenant's SharePoint, the
+/// consumer OneDrive hosts and Graph itself, national clouds included.
+const COPY_MONITOR_DOMAINS: &[&str] = &[
+    "sharepoint.com",
+    "sharepoint.us",
+    "sharepoint-mil.us",
+    "sharepoint.cn",
+    "sharepoint.de",
+    "microsoftpersonalcontent.com",
+    "onedrive.com",
+    "live.com",
+    "live.net",
+    "microsoft.com",
+    "microsoft.us",
+    "microsoftgraph.chinacloudapi.cn",
+];
+
+/// The monitor URL a copy's `Location` names, when it is on the API's own
+/// origin or, over https, on a Microsoft host: an answer must not be able to
+/// send this computer's request to an unrelated or a local service.
+fn copy_monitor_url(location: &str, api: &str) -> Option<String> {
+    let api = reqwest::Url::parse(api).ok()?;
+    let url = api.join(location).ok()?;
+    let host = url.host_str()?;
+    let on_microsoft = url.scheme() == "https"
+        && url.port_or_known_default() == Some(443)
+        && COPY_MONITOR_DOMAINS.iter().any(|domain| {
+            host == *domain
+                || host
+                    .strip_suffix(domain)
+                    .is_some_and(|sub| sub.ends_with('.'))
+        });
+    (url.origin() == api.origin() || on_microsoft).then(|| url.to_string())
+}
+
 /// A copy Graph accepted, known by its monitor URL.
 struct GraphCopyJob {
     monitor: String,
@@ -4301,6 +4337,82 @@ mod tests {
     /// `Location`.
     const ITEM_THEN_STALL: u16 = 597;
     const NO_LOCATION: u16 = 596;
+
+    /// Greptile on #1752: the monitor is read only on the API's own origin or,
+    /// over https, on a Microsoft host.
+    #[test]
+    fn a_copy_monitor_is_followed_only_on_a_microsoft_host() {
+        let api = "https://graph.microsoft.com/v1.0";
+        for followed in [
+            "https://contoso.sharepoint.com/_api/v2.0/monitor/4A3407B5?tempauth=x",
+            "https://api.onedrive.com/monitor/4sCRX",
+            "https://my.microsoftpersonalcontent.com/_api/v2.0/monitor/1",
+            "https://graph.microsoft.com/v1.0/monitor/1",
+            "/v1.0/monitor/1",
+        ] {
+            assert!(
+                super::copy_monitor_url(followed, api).is_some(),
+                "{followed}"
+            );
+        }
+        for refused in [
+            "http://contoso.sharepoint.com/monitor/1",
+            "http://contoso.sharepoint.com:443/monitor/1",
+            "https://contoso.sharepoint.com:8443/monitor/1",
+            "https://evilsharepoint.com/monitor/1",
+            "https://sharepoint.com.example.org/monitor/1",
+            "https://user@example.org/monitor/1",
+            "https://contoso.sharepoint.com@example.org/monitor/1",
+            "http://127.0.0.1:8080/monitor/1",
+            "https://169.254.169.254/latest/meta-data",
+            "file:///etc/passwd",
+            "https://",
+        ] {
+            assert_eq!(super::copy_monitor_url(refused, api), None, "{refused}");
+        }
+    }
+
+    /// Greptile on #1752: a copy Graph accepted without a monitor that can be
+    /// followed was a success nobody had confirmed. It is a partial copy,
+    /// never retried another way, and no unknown host is asked.
+    #[tokio::test]
+    async fn an_accepted_copy_that_cannot_be_followed_is_not_a_success() {
+        use crate::providers::copy_stop::fixture;
+        let (elsewhere, strangers) =
+            fixture::serve(|_, _| fixture::reply(200, r#"{"status":"completed"}"#)).await;
+        for location in [None, Some(format!("{elsewhere}/monitor/1"))] {
+            let (base, _) = fixture::serve(move |request, _| {
+                if request.starts_with("POST") {
+                    let mut accepted = fixture::reply(202, "");
+                    if let Some(location) = &location {
+                        accepted
+                            .headers_mut()
+                            .insert("Location", location.parse().unwrap());
+                    }
+                    return accepted;
+                }
+                let mut item = fixture::reply(
+                    200,
+                    r#"{"id":"A","name":"a.txt","size":3,"file":{},"parentReference":{"path":"/drive/root:"}}"#,
+                );
+                item.headers_mut()
+                    .insert("Content-Type", "application/json".parse().unwrap());
+                item
+            })
+            .await;
+            let mut provider = test_provider();
+            provider.connected = true;
+            provider.api_origin_override = Some(base);
+            provider.test_access_token = Some("t".to_string());
+            let error = provider
+                .server_side_copy("/a.txt", "/b.txt")
+                .await
+                .unwrap_err();
+            assert!(matches!(error, ProviderError::PartialCopy(_)), "{error:?}");
+            assert!(!crate::copy_fallback::should_attempt_copy_fallback(&error));
+        }
+        assert_eq!(strangers.count("GET"), 0);
+    }
 
     /// CodeRabbit on #1752: a monitor read that stalls, on its headers or on
     /// its body, ends at its own bound and counts as unreadable; the wait

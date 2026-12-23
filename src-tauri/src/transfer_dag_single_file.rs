@@ -398,6 +398,10 @@ impl ServerCopyObserver for StopOnlyObserver {
     fn server_job_continues(&self) {
         self.0.server_job_continues();
     }
+
+    fn unfinished_upload_remains(&self) {
+        self.0.unfinished_upload_remains();
+    }
 }
 
 impl CopyProviderHandle {
@@ -595,6 +599,13 @@ pub enum CopyDecision {
     ServerSide,
     /// The shaped graph exposed both payload legs.
     DownloadUpload { trigger: CopyFallbackTrigger },
+    /// A folder went file by file: the server copied some of its files, and
+    /// the others passed through this host.
+    FileByFile {
+        trigger: CopyFallbackTrigger,
+        server_side: u64,
+        relayed: u64,
+    },
 }
 
 /// Why the production copy path selected the download-upload subgraph.
@@ -995,6 +1006,7 @@ async fn copy_folder_by_files(
     let folder_observer = Arc::new(FolderCopyObserver::new(Arc::clone(&observer), node_base));
     let mut metrics = TransferDagMetrics::default();
     let mut copied_files: u64 = 0;
+    let mut relayed: u64 = 0;
     let mut root_created = false;
     let mut pending = vec![(from_root.to_string(), to_root.to_string())];
     let result: Result<(), ProviderError> = async {
@@ -1006,12 +1018,32 @@ async fn copy_folder_by_files(
             }
             provider.mkdir(&target_dir).await?;
             root_created = true;
+            let mut listed = std::collections::HashMap::new();
             for entry in provider.list(&source_dir).await? {
                 // The listing's own entries, not children.
                 if entry.name == "." || entry.name == ".." {
                     continue;
                 }
                 listed_name_is_one_component(&source_dir, &entry.name)?;
+                // Named twice, copied once: the second time its own copy would
+                // be found at the destination. Two different items of one name
+                // (Google Drive keeps them) have one path, which reaches only
+                // one of them: the other would be left out without a word.
+                let item = (entry.size, entry.modified.clone(), entry.metadata.clone());
+                match listed.entry((entry.name.clone(), entry.is_dir)) {
+                    std::collections::hash_map::Entry::Vacant(first) => {
+                        first.insert(item);
+                    }
+                    std::collections::hash_map::Entry::Occupied(first) if *first.get() == item => {
+                        continue;
+                    }
+                    std::collections::hash_map::Entry::Occupied(_) => {
+                        return Err(ProviderError::InvalidPath(format!(
+                            "{source_dir} holds two different items named {:?}, and a copy by path cannot tell them apart: rename one of them first",
+                            entry.name
+                        )))
+                    }
+                }
                 let source = format!("{source_dir}/{}", entry.name);
                 let target = format!("{target_dir}/{}", entry.name);
                 if entry.is_dir && !entry.is_walkable_dir() {
@@ -1030,12 +1062,28 @@ async fn copy_folder_by_files(
                 if provider.stop_requested() {
                     return Err(ProviderError::Cancelled);
                 }
+                // The preflight found the destination empty, but reserved
+                // nothing: a file another writer put there since is looked
+                // for right before this one is written, because not every
+                // server can refuse an existing name in the write itself.
+                match provider.stat(&target).await {
+                    Err(ProviderError::NotFound(_)) => {}
+                    Ok(_) => {
+                        return Err(ProviderError::AlreadyExists(format!(
+                            "{target} appeared at the destination while copying, written by someone else, and was left untouched"
+                        )))
+                    }
+                    Err(error) => return Err(error),
+                }
                 let child: Arc<dyn DagObserver> = Arc::clone(&folder_observer) as _;
                 let outcome =
                     execute_copy_file_dag(provider.clone(), source, target, child).await?;
                 metrics.absorb(&outcome.metrics);
                 folder_observer.file_done(&outcome.metrics);
                 copied_files += 1;
+                if outcome.decision != CopyDecision::ServerSide {
+                    relayed += 1;
+                }
             }
         }
         Ok(())
@@ -1044,10 +1092,19 @@ async fn copy_folder_by_files(
     match result {
         Ok(()) => {
             observer.on_metrics(&metrics);
-            Ok(CopyDagOutcome {
-                decision: CopyDecision::DownloadUpload { trigger },
-                metrics,
-            })
+            let decision = if relayed == copied_files && relayed > 0 {
+                CopyDecision::DownloadUpload { trigger }
+            } else if relayed > 0 {
+                CopyDecision::FileByFile {
+                    trigger,
+                    server_side: copied_files - relayed,
+                    relayed,
+                }
+            } else {
+                // No file, or none that left the server.
+                CopyDecision::ServerSide
+            };
+            Ok(CopyDagOutcome { decision, metrics })
         }
         Err(error @ ProviderError::Cancelled) => Err(error),
         Err(error) => {
@@ -3340,6 +3397,8 @@ mod tests {
         blind_steps: StdMutex<Vec<&'static str>>,
         /// Answer the copy with a job, which counts as a step too.
         copies_as_job: std::sync::atomic::AtomicBool,
+        /// Sources the server refuses to copy, every time.
+        refused_copies: StdMutex<Vec<String>>,
     }
 
     impl CopyMockState {
@@ -3643,6 +3702,16 @@ mod tests {
                 .take()
             {
                 return Err(error);
+            }
+            if self
+                .state
+                .refused_copies
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|path| path == from)
+            {
+                return Err(ProviderError::NotSupported(from.to_string()));
             }
             let mut files = self.state.files.lock().expect("copy mock files poisoned");
             if let Some(data) = files.get(from).cloned() {
@@ -4100,12 +4169,46 @@ mod tests {
                 Some(&b"beta"[..])
             );
         }
-        assert!(matches!(
-            outcome.decision,
-            CopyDecision::DownloadUpload {
-                trigger: CopyFallbackTrigger::ServerRejected { .. }
-            }
-        ));
+        // The server copied each file itself: nothing passed through here.
+        assert_eq!(outcome.decision, CopyDecision::ServerSide);
+        assert_eq!(state.download_calls.load(Ordering::SeqCst), 0);
+    }
+
+    /// Greptile on #1752: a folder that went file by file said that all of it
+    /// passed through this host, however its files were copied.
+    #[tokio::test]
+    async fn a_file_by_file_copy_tells_how_each_file_was_copied() {
+        for (refused, server_side, relayed) in [
+            (vec!["/src", "/src/a.txt"], 1, 1),
+            (vec!["/src", "/src/a.txt", "/src/sub/b.txt"], 0, 2),
+        ] {
+            let (provider, state) = DagCopyMockProvider::new(true, None, 0);
+            seed_tree(&state);
+            *state.refused_copies.lock().unwrap() =
+                refused.iter().map(|path| path.to_string()).collect();
+            let outcome = execute_copy_dag(
+                copy_handle(provider),
+                "/src".to_string(),
+                "/dst".to_string(),
+                Arc::new(CollectingDagObserver::default()) as Arc<dyn DagObserver>,
+            )
+            .await
+            .expect("copied file by file");
+            let trigger = CopyFallbackTrigger::ServerRejected {
+                kind: TransferErrorKind::RemoteIo,
+            };
+            let expected = if server_side == 0 {
+                CopyDecision::DownloadUpload { trigger }
+            } else {
+                CopyDecision::FileByFile {
+                    trigger,
+                    server_side,
+                    relayed,
+                }
+            };
+            assert_eq!(outcome.decision, expected);
+            assert_eq!(state.download_calls.load(Ordering::SeqCst), relayed);
+        }
     }
 
     #[tokio::test]
@@ -4455,6 +4558,52 @@ mod tests {
         .expect("ordinary name with a backslash is copied");
         let files = state.files.lock().expect("copy mock files poisoned");
         assert_eq!(files.get("/dst/a\\b").map(Vec::as_slice), Some(&b"ab"[..]));
+    }
+
+    /// A listing that names an item twice copies it once; before, its own copy
+    /// was taken for one another writer had made. Two different items of one
+    /// name are refused, because the path reaches only one of them.
+    #[tokio::test]
+    async fn an_item_listed_twice_is_copied_once_and_two_of_one_name_are_refused() {
+        let file = |size| RemoteEntry::file("a.txt".to_string(), "/src/a.txt".to_string(), size);
+        let folder = || RemoteEntry::directory("sub".to_string(), "/src/sub".to_string());
+        let mut other_folder = folder();
+        other_folder
+            .metadata
+            .insert("id".to_string(), "2".to_string());
+        for (extra, refused) in [
+            (vec![file(5), folder(), file(5)], None),
+            (vec![file(6)], Some("a.txt")),
+            (vec![other_folder], Some("sub")),
+        ] {
+            let (provider, state) = DagCopyMockProvider::new(false, None, 0);
+            seed_tree(&state);
+            state
+                .extra_entries
+                .lock()
+                .unwrap()
+                .insert("/src".to_string(), extra);
+            let outcome = execute_copy_dag(
+                copy_handle(provider),
+                "/src".to_string(),
+                "/dst".to_string(),
+                Arc::new(CollectingDagObserver::default()) as Arc<dyn DagObserver>,
+            )
+            .await;
+            match refused {
+                None => {
+                    outcome.expect("copied once");
+                    assert_eq!(state.upload_calls.load(Ordering::SeqCst), 2);
+                }
+                Some(name) => {
+                    let error = outcome.unwrap_err().to_string();
+                    assert!(
+                        error.contains(&format!("two different items named \"{name}\"")),
+                        "{error}"
+                    );
+                }
+            }
+        }
     }
 
     #[tokio::test]

@@ -5457,14 +5457,45 @@ impl S3Provider {
         upload_id: &str,
     ) -> Result<(), ProviderError> {
         // The abort of a stopped copy is still sent again when refused.
-        let _ = super::copy_stop::finish_anyway(self.s3_request(
+        let answer = super::copy_stop::finish_anyway(self.s3_request(
             Method::DELETE,
             key,
             Some(&[("uploadId", upload_id)]),
             None,
         ))
         .await;
-        Ok(())
+        let refused = match answer {
+            // 404: the server holds no such upload, so no part of it either.
+            Ok(response)
+                if response.status().is_success() || response.status() == StatusCode::NOT_FOUND =>
+            {
+                return Ok(());
+            }
+            Ok(response) => format!("HTTP {}", response.status()),
+            Err(error) => error.to_string(),
+        };
+        let error = ProviderError::TransferFailed(format!(
+            "The server did not confirm that an unfinished multipart upload was aborted ({refused}): its parts may remain in the bucket"
+        ));
+        warn!("{error}");
+        Err(error)
+    }
+
+    /// Abort the upload of a copy that ends unfinished. Parts the server may
+    /// still hold are told to `observer`, so the end of the copy says so.
+    async fn abort_copy_upload(
+        &self,
+        to_key: &str,
+        upload_id: &str,
+        observer: &dyn ServerCopyObserver,
+    ) {
+        if self
+            .abort_multipart_upload_internal(to_key, upload_id)
+            .await
+            .is_err()
+        {
+            observer.unfinished_upload_remains();
+        }
     }
 
     /// A plain single CopyObject, for the tests that check its request. The
@@ -5651,9 +5682,7 @@ impl S3Provider {
 
         loop {
             if let Err(stopped) = stop_before_write(observer) {
-                let _ = self
-                    .abort_multipart_upload_internal(to_key, &upload_id)
-                    .await;
+                self.abort_copy_upload(to_key, &upload_id, observer).await;
                 return Err(stopped);
             }
             let mut joinset = tokio::task::JoinSet::new();
@@ -5694,17 +5723,13 @@ impl S3Provider {
                     Ok(Err(e)) => {
                         joinset.abort_all();
                         while joinset.join_next().await.is_some() {}
-                        let _ = self
-                            .abort_multipart_upload_internal(to_key, &upload_id)
-                            .await;
+                        self.abort_copy_upload(to_key, &upload_id, observer).await;
                         return Err(e);
                     }
                     Err(e) => {
                         joinset.abort_all();
                         while joinset.join_next().await.is_some() {}
-                        let _ = self
-                            .abort_multipart_upload_internal(to_key, &upload_id)
-                            .await;
+                        self.abort_copy_upload(to_key, &upload_id, observer).await;
                         return Err(ProviderError::TransferFailed(format!(
                             "UploadPartCopy task panicked: {e}"
                         )));
@@ -5719,9 +5744,7 @@ impl S3Provider {
             .complete_multipart_upload_internal(to_key, &upload_id, &parts)
             .await
         {
-            let _ = self
-                .abort_multipart_upload_internal(to_key, &upload_id)
-                .await;
+            self.abort_copy_upload(to_key, &upload_id, observer).await;
             return Err(e);
         }
 
@@ -8566,6 +8589,11 @@ impl StorageProvider for S3Provider {
 
     fn supports_server_copy(&self) -> bool {
         true
+    }
+
+    fn session_values(&self) -> Option<Vec<String>> {
+        let sent = self.sent_secrets();
+        (!sent.missing_token).then_some(sent.values)
     }
 
     fn supports_server_side_copy(&self) -> bool {
@@ -15129,6 +15157,76 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Greptile on #1752: the abort of a multipart copy's upload was taken for
+    /// done whatever the server answered. A refused one is an error, so a
+    /// checkpoint keeps the upload to abort later, and the copy says that
+    /// parts may remain; a 404 means that nothing does.
+    #[tokio::test]
+    async fn an_abort_the_server_refuses_is_told() {
+        use crate::providers::copy_stop::fixture;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct Watch(std::sync::Arc<fixture::Seen>, AtomicBool);
+        impl ServerCopyObserver for Watch {
+            fn planned(&self, _: u64, _: Option<u64>) {}
+            fn object_done(&self, _: &str, _: Option<u64>) {}
+            fn should_stop(&self) -> bool {
+                self.0.count("PUT") > 0
+            }
+            fn unfinished_upload_remains(&self) {
+                self.1.store(true, Ordering::SeqCst);
+            }
+        }
+        for (answer, remains) in [(204, false), (404, false), (403, true)] {
+            let (base, seen) = fixture::serve(move |request, _| {
+                if request.starts_with("POST") {
+                    return fixture::reply(
+                        200,
+                        "<InitiateMultipartUploadResult><UploadId>U1</UploadId></InitiateMultipartUploadResult>",
+                    );
+                }
+                if request.starts_with("DELETE") {
+                    return fixture::reply(answer, "");
+                }
+                fixture::reply(200, "<CopyPartResult><ETag>\"part\"</ETag></CopyPartResult>")
+            })
+            .await;
+            let mut provider = make_provider(Some(&base));
+            provider.connected = true;
+            let size = S3Provider::COPY_MULTIPART_PART_SIZE
+                * (provider.effective_upload_concurrency() as u64 * 2);
+            let watch = Watch(std::sync::Arc::clone(&seen), AtomicBool::new(false));
+            let outcome = provider
+                .server_side_copy_multipart("big", "copy", size, None, None, &watch)
+                .await;
+            assert!(
+                matches!(outcome, Err(ProviderError::Cancelled)),
+                "{outcome:?}"
+            );
+            assert_eq!(watch.1.load(Ordering::SeqCst), remains, "{answer}");
+            let handle = MultipartHandle {
+                upload_id: "U1".to_string(),
+                remote_path: "/big".to_string(),
+            };
+            let aborted = provider.abort_multipart_upload(handle).await;
+            assert_eq!(aborted.is_err(), remains, "{answer}: {aborted:?}");
+        }
+    }
+
+    /// The values an event of a copy must not show: this session's token, and
+    /// nothing checkable once one it sent is no longer known.
+    #[test]
+    fn the_session_values_are_the_tokens_sent() {
+        let mut provider = make_provider(None);
+        assert_eq!(provider.session_values(), Some(Vec::new()));
+        provider.config.session_token = Some(secrecy::SecretString::from("tok/en=="));
+        assert_eq!(
+            provider.session_values(),
+            Some(vec!["tok/en==".to_string()])
+        );
+        provider.retired_session_tokens.lock().unwrap().lost = true;
+        assert_eq!(provider.session_values(), None);
     }
 
     /// A Stop while refused parts wait to be sent again sends none of them

@@ -206,6 +206,9 @@ export function useTransferEvents(options: UseTransferEventsOptions) {
   // the ordinary transfer state above: a download that starts or ends while
   // the copy runs does not take the card from it.
   const serverCopyCard = useRef<TransferProgress | null>(null);
+  // Every running server copy's last card, oldest first: when the copy that
+  // owns the card ends, the latest one still running gets it, and its Stop.
+  const serverCopyCards = useRef<Map<string, TransferProgress>>(new Map());
   // transfer_id -> what a running server copy's Activity Log entry shows, so
   // a change of its object count updates that entry.
   const serverCopyLogs = useRef<Map<string, { source: string; dest: string; done: number; total: number }>>(new Map());
@@ -616,6 +619,7 @@ export function useTransferEvents(options: UseTransferEventsOptions) {
       if (data.direction === 'server-copy') {
         const showCard = (summary: TransferProgress) => {
           serverCopyCard.current = summary;
+          serverCopyCards.current.set(summary.transfer_id, summary);
           optRef.current.setActiveTransfer(summary);
           dispatchTransferToast({ summary });
         };
@@ -628,9 +632,13 @@ export function useTransferEvents(options: UseTransferEventsOptions) {
           // The backend sends `<from> -> <to>` with `path` = `<from>`: the
           // destination is what follows that exact prefix, so a " -> " inside
           // either name stays part of the name.
-          const source = data.path || data.filename;
-          const prefix = `${source} -> `;
-          const dest = data.message?.startsWith(prefix) ? data.message.slice(prefix.length) : '';
+          const from = data.path || data.filename;
+          const prefix = `${from} -> `;
+          const to = data.message?.startsWith(prefix) ? data.message.slice(prefix.length) : '';
+          // As every writer of the Activity Log does: a name can hold a
+          // signed URL's credential parameters.
+          const source = redactCredentialParams(from);
+          const dest = redactCredentialParams(to);
           const logId = humanLog.logRaw(
             'activity.servercopy_start',
             'INFO',
@@ -671,35 +679,45 @@ export function useTransferEvents(options: UseTransferEventsOptions) {
                 : t('activity.servercopy_start', { source: entry.source, dest: entry.dest }),
             });
           }
-          // Only the copy that owns the card updates it.
-          if (serverCopyCard.current?.transfer_id !== data.transfer_id) return;
-          showCard({
+          const summary: TransferProgress = {
             ...data.progress,
             direction: 'server-copy',
             total_files: counted ? data.progress.total_files : undefined,
             transferred: counted ? data.progress.transferred : 0,
             total: counted ? data.progress.total : 0,
             percentage: counted ? data.progress.percentage : 0,
-            path: serverCopyCard.current?.path || data.progress.path || data.path,
-          });
+            path: serverCopyCards.current.get(data.transfer_id)?.path || data.progress.path || data.path,
+          };
+          // Only the copy that owns the card updates it; the others keep
+          // their count for when they get it back.
+          if (serverCopyCard.current?.transfer_id === data.transfer_id) showCard(summary);
+          else serverCopyCards.current.set(data.transfer_id, summary);
         } else if (data.event_type === 'complete' || data.event_type === 'cancelled' || data.event_type === 'error') {
           const logId = transferIdToLogId.current.get(data.transfer_id);
           if (logId) {
             // The outcome replaces the text of the running entry, so it says
             // which copy it is. The message of a stop names both paths itself.
             const entry = serverCopyLogs.current.get(data.transfer_id);
-            const outcome = data.message || '';
+            const outcome = sanitizeTransferErrorText(data.message || '');
             const named = entry && data.event_type !== 'cancelled';
             activityLog.updateEntry(logId, {
               // A Stop the user asked for is not a failure.
               status: data.event_type === 'complete' ? 'success' : data.event_type,
               message: named ? `${entry.source} -> ${entry.dest}: ${outcome}` : outcome,
-            });
+              // The paste leaves the outcome to this entry: cleared or evicted
+              // meanwhile, it is written anew.
+            }, 'INFO');
             transferIdToLogId.current.delete(data.transfer_id);
           }
           serverCopyLogs.current.delete(data.transfer_id);
+          serverCopyCards.current.delete(data.transfer_id);
           if (serverCopyCard.current?.transfer_id === data.transfer_id) {
             serverCopyCard.current = null;
+            const running = [...serverCopyCards.current.values()].pop();
+            if (running) {
+              showCard(running);
+              return;
+            }
             // An ordinary transfer that is still running gets the card back.
             if (toastSummaryRef.current) {
               optRef.current.setActiveTransfer(toastSummaryRef.current);

@@ -351,7 +351,8 @@ impl WalkScope {
 }
 
 /// The entries of `folder`'s listing that a recursive delete of `folder` may
-/// act on: each path once, every one strictly under `folder`. A listing that
+/// act on: each path once (twice when an object store holds both a file and a
+/// folder of that name), every one strictly under `folder`. A listing that
 /// names an entry anywhere else (`folder` itself, one of its ancestors, or a
 /// path outside it) is refused whole, before anything in it is deleted.
 ///
@@ -376,12 +377,13 @@ pub fn listing_to_remove(
     if !folder.starts_with('/') {
         scope.learn_root_listing(&entries);
     }
-    let mut seen: HashSet<String> = HashSet::with_capacity(entries.len());
+    let mut seen: HashSet<(String, bool)> = HashSet::with_capacity(entries.len());
     let mut kept = Vec::with_capacity(entries.len());
     for entry in entries {
         // Named twice, deleted once: a second delete of the same path fails
-        // on a path that is already gone.
-        if !seen.insert(walk_path_key(&entry.path)) {
+        // on a path that is already gone. On Azure the blob `x` and the
+        // folder `x/` are two things of one path, and both are there.
+        if !seen.insert((walk_path_key(&entry.path), entry.is_dir)) {
             continue;
         }
         match scope.locate(folder, &entry.path) {
@@ -896,6 +898,12 @@ mod tests {
         )
         .expect("everything is inside /x");
         assert_eq!(paths(&kept), ["/x/a.txt", "/x/d", "/x/d/deep"]);
+
+        // A file and a folder of one name (an object store) are two entries.
+        let twins = || vec![file("d", "/x/d"), dir("d", "/x/d")];
+        let kept = listing_to_remove("/x", [twins(), twins()].concat()).expect("inside /x");
+        assert_eq!(paths(&kept), ["/x/d", "/x/d"]);
+        assert_eq!((kept[0].is_dir, kept[1].is_dir), (false, true));
 
         for (stray, reason) in [
             (dir("d1", "/"), "loops_back"),
