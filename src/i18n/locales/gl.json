@@ -1349,6 +1349,8 @@
                 "stopShell": "Deter shell",
                 "closed": "Terminal pechado.",
                 "commandInsertedReview": "Comando inserido no Terminal. Preme Enter para executar.",
+                "commandNotSent": "O comando non se enviou ao terminal.",
+                "commandUnconfirmed": "É posible que o comando chegase ao terminal só en parte, ou que non chegase. Comproba o terminal antes de envialo de novo.",
                 "decreaseFont": "Reducir tamaño da letra (Ctrl+-)",
                 "emptyClickPlus": "Preme {plus} para abrir un terminal",
                 "emptySshHint": "ou {ssh} para unha shell remota en {host}",

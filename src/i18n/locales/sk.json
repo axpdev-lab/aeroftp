@@ -1349,6 +1349,8 @@
                 "stopShell": "Zastaviť shell",
                 "closed": "Terminál zatvorený.",
                 "commandInsertedReview": "Príkaz vložený do Terminalu. Stlačte Enter pre spustenie.",
+                "commandNotSent": "Príkaz nebol odoslaný do terminálu.",
+                "commandUnconfirmed": "Príkaz sa do terminálu mohol dostať len čiastočne alebo vôbec. Skôr než ho odošlete znova, skontrolujte terminál.",
                 "decreaseFont": "Zmenšiť písmo (Ctrl+-)",
                 "emptyClickPlus": "Kliknutím na {plus} otvoríte terminál",
                 "emptySshHint": "alebo {ssh} pre vzdialený shell na {host}",

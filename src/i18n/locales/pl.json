@@ -1349,6 +1349,8 @@
                 "stopShell": "Zatrzymaj powłokę",
                 "closed": "Terminal zamknięty.",
                 "commandInsertedReview": "Polecenie wstawione do Terminalu. Naciśnij Enter, aby uruchomić.",
+                "commandNotSent": "Polecenie nie zostało wysłane do terminala.",
+                "commandUnconfirmed": "Polecenie mogło dotrzeć do terminala tylko częściowo albo wcale. Sprawdź terminal, zanim wyślesz je ponownie.",
                 "decreaseFont": "Zmniejsz rozmiar czcionki (Ctrl+-)",
                 "emptyClickPlus": "Kliknij {plus}, aby otworzyć terminal",
                 "emptySshHint": "lub {ssh}, aby otworzyć zdalną powłokę na {host}",

@@ -1349,6 +1349,8 @@
                 "stopShell": "Stop shell",
                 "closed": "Terminal lukket.",
                 "commandInsertedReview": "Kommando indsat i Terminal. Tryk Enter for at køre.",
+                "commandNotSent": "Kommandoen blev ikke sendt til terminalen.",
+                "commandUnconfirmed": "Kommandoen er måske kun nået delvist frem til terminalen eller slet ikke. Tjek terminalen, før du sender den igen.",
                 "decreaseFont": "Formindsk skriftstørrelse (Ctrl+-)",
                 "emptyClickPlus": "Klik på {plus} for at åbne en terminal",
                 "emptySshHint": "eller {ssh} for fjern-shell til {host}",
