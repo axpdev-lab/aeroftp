@@ -1115,6 +1115,8 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ isOpen, isAppLocke
     useEffect(() => {
         if (!isOpen) return;
         const handle = window.setTimeout(() => {
+            // A field that took the focus as it opened keeps it.
+            if (panelRef.current?.contains(document.activeElement)) return;
             const activeIndex = Math.max(0, tabs.findIndex((tab) => tab.id === activeTab));
             sidebarButtonRefs.current[activeIndex]?.focus();
         }, 0);

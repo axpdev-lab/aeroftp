@@ -107,6 +107,18 @@ describe('Settings > OAuth Providers', () => {
         expect(cards()).toEqual(['Google API']);
     });
 
+    it('keeps that provider first and ready to type when the keys of the others load', async () => {
+        await render(null);
+        await render(empty, { openFor: 'fourshared' });
+        const id = host.querySelector('input');
+        expect(document.activeElement).toBe(id);
+        await render({ ...apps, fourshared: empty.fourshared }, { openFor: 'fourshared' });
+        expect(cards()[0]).toBe('4shared');
+        expect(cards()).toHaveLength(8);
+        expect(document.activeElement).toBe(id);
+        expect(host.querySelector('input')).toBe(id);
+    });
+
     it('keeps a card whose keys are being emptied, and one just added in its place', async () => {
         await render(null);
         await render({ ...empty, box: { clientId: 'x', clientSecret: '' } });

@@ -132,11 +132,12 @@ export const SettingsOAuthApps: React.FC<{
     openFor?: string;
 }> = ({ apps, onChange, usedProtocols, openFor }) => {
     const t = useTranslation();
-    // Added in this visit, newest last. Google Photos opens the Google pair.
-    const [added, setAdded] = useState<CardId[]>(() => {
-        const id = openFor ? oauthCredentialProvider(openFor) : '';
-        return isCardId(id) ? [id] : [];
-    });
+    // First on the page: the others load later and would push it out of view.
+    // Google Photos opens the Google pair.
+    const openedId = openFor ? oauthCredentialProvider(openFor) : '';
+    const opened: CardId[] = isCardId(openedId) ? [openedId] : [];
+    // Added in this visit, newest last.
+    const [added, setAdded] = useState<CardId[]>([]);
     // A card whose keys are being emptied stays until the user leaves the tab.
     const [edited, setEdited] = useState<CardId[]>([]);
     const [picking, setPicking] = useState(false);
@@ -144,8 +145,8 @@ export const SettingsOAuthApps: React.FC<{
     const used = new Set(usedProtocols.map(oauthCredentialProvider));
     const hasKeys = (id: CardId) => id !== 'github' && Boolean(apps[id].clientId || apps[id].clientSecret);
     const listed = CARD_NAMES.map((card) => card.id)
-        .filter((id) => !added.includes(id) && (used.has(id) || hasKeys(id) || edited.includes(id)));
-    const shown = [...listed, ...added];
+        .filter((id) => !opened.includes(id) && !added.includes(id) && (used.has(id) || hasKeys(id) || edited.includes(id)));
+    const shown = [...opened, ...listed, ...added];
     const others = CARD_NAMES.filter((card) => !shown.includes(card.id));
     const pickerOpen = picking || shown.length === 0;
 
@@ -163,7 +164,7 @@ export const SettingsOAuthApps: React.FC<{
             </AppHeader>
             <div className="grid grid-cols-2 gap-3">
                 <KeyField
-                    autoFocus={added.includes(app.id)}
+                    autoFocus={opened.includes(app.id) || added.includes(app.id)}
                     label={t(app.idLabelKey ?? 'settings.clientId')}
                     value={apps[app.id].clientId}
                     placeholder={app.placeholders?.clientId ?? t(`settings.${app.placeholderKey}ClientIdPlaceholder`)}
