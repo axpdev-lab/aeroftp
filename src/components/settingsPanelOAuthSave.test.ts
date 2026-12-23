@@ -40,7 +40,7 @@ const panel = (stored: Record<string, Pair>) => {
     const general = { theme: 'dark' };
     const scope = {
         saveState: 'idle', settings: general, oauthSettings: { ...empty, ...structuredClone(stored) } as Record<string, Pair>,
-        settingsBase: { current: general }, settingsDraft: { current: general }, panelOpen: { current: true },
+        settingsBase: { current: general }, settingsDraft: { current: general }, panelOpen: { current: true }, panelOpening: { current: 1 },
         oauthEdits: { current: {} as Edits }, oauthWrites: { current: Promise.resolve() },
         autostartEditRevision: { current: 0 }, autostartTouched: { current: false }, autostartAtOpen: { current: null },
         portableMode: false, hasChanges: false, defaultOAuthSettings: empty, OAUTH_SETTINGS_KEY: 'k',
@@ -73,7 +73,7 @@ const panel = (stored: Record<string, Pair>) => {
         scope, vault, type, release: () => release(),
         // The panel saves what it showed when Save was clicked.
         save: () => run('handleSave', saveCode, Object.create(scope, { oauthSettings: { value: scope.oauthSettings } })),
-        reopen: () => { scope.oauthEdits.current = {}; return run('load', loadCode, scope); },
+        reopen: () => { scope.panelOpening.current += 1; scope.oauthEdits.current = {}; return run('load', loadCode, scope); },
         stored: () => scope.invoke.mock.calls.filter(([command]) => command === 'store_oauth_app').map(([, args]) => args),
     };
 };
@@ -117,6 +117,19 @@ describe('the OAuth keys while Settings is saving', () => {
         await Promise.all([saving, loading]);
         expect(p.vault.fourshared.clientId).toBe('new-id');
         expect(p.scope.oauthSettings.fourshared).toEqual({ clientId: 'new-id', clientSecret: 'old-secret' });
+    });
+
+    it('leaves a panel reopened meanwhile open when the save ends', async () => {
+        const p = panel(KEYS);
+        p.type('fourshared', 'clientId', 'new-id');
+        const saving = p.save();
+        await settle();
+        const loading = p.reopen();
+        p.release();
+        await Promise.all([saving, loading]);
+        await vi.advanceTimersByTimeAsync(2000);
+        expect(p.scope.saveState).toBe('idle');
+        expect(p.scope.onClose).not.toHaveBeenCalled();
     });
 
     it('loads the stored keys in a reopened panel when the save failed', async () => {

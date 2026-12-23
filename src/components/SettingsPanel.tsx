@@ -388,7 +388,12 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ isOpen, isAppLocke
     const settingsDraft = useRef<AppSettings>(defaultSettings);
     useLayoutEffect(() => { settingsDraft.current = settings; }, [settings]);
     const panelOpen = useRef(isOpen);
-    useLayoutEffect(() => { panelOpen.current = isOpen; }, [isOpen]);
+    // Which opening this is: a save closes only the one it was started in.
+    const panelOpening = useRef(0);
+    useLayoutEffect(() => {
+        panelOpen.current = isOpen;
+        if (isOpen) panelOpening.current++;
+    }, [isOpen]);
     const settingsLoadRevision = useRef(0);
     const [portableMode, setPortableMode] = useState<boolean | null>(null);
     // Install source from portable_info; 'msix' drives the StartupTask commands
@@ -912,6 +917,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ isOpen, isAppLocke
         // The same for the OAuth fields. A copy: typing adds to the live record,
         // and reopening the panel starts a new one.
         const oauthEditsAtCapture = { ...oauthEdits.current };
+        const openingAtCapture = panelOpening.current;
         let oauthWritten = () => {};
         oauthWrites.current = new Promise<void>(resolve => { oauthWritten = resolve; });
         try {
@@ -1035,7 +1041,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ isOpen, isAppLocke
                 // Brief "saved" feedback then close
                 setTimeout(() => {
                     setSaveState('idle');
-                    if (!editedSinceSave()) onClose();
+                    if (openingAtCapture === panelOpening.current && !editedSinceSave()) onClose();
                 }, 600);
             }
         } catch (e) {
