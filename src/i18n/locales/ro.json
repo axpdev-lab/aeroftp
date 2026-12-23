@@ -813,6 +813,7 @@
             "lockScreenPattern": "Fundal ecran de blocare",
             "saved": "Salvat",
             "saving": "Se salvează...",
+            "oauthAddProvider": "Adăugați un furnizor",
             "oauthKeysShared": "Cheile propriei aplicații de dezvoltator pentru fiecare furnizor. O pereche de chei este valabilă pentru toate profilurile furnizorului respectiv; Google Drive și Google Photos folosesc aceeași pereche.",
             "oauthNote": "Credențialele OAuth2 sunt stocate local în seiful criptat și nu sunt trimise niciodată la serverele AeroFTP.",
             "appBackgroundPattern": "Model fundal aplicație",

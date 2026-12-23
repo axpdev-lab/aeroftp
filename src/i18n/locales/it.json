@@ -1330,6 +1330,7 @@
             "imagePreviewBgCustom": "Personalizzato",
             "appBackgroundPattern": "Pattern sfondo app",
             "appBackgroundPatternDesc": "Scegli un pattern sottile per lo sfondo dell'applicazione",
+            "oauthAddProvider": "Aggiungi un provider",
             "oauthKeysShared": "Le chiavi della tua app sviluppatore per ogni provider. Una coppia di chiavi vale per tutti i profili di quel provider; Google Drive e Google Photos usano la stessa coppia.",
             "oauthNote": "Le credenziali OAuth2 sono salvate localmente nel vault crittografato e non vengono mai inviate ai server di AeroFTP.",
             "keystoreBackup": "Backup Vault",

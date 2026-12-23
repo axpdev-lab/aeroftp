@@ -813,6 +813,7 @@
             "lockScreenPattern": "Mandhari ya Skrini ya Kufunga",
             "saved": "Imehifadhiwa",
             "saving": "Inahifadhi...",
+            "oauthAddProvider": "Ongeza mtoa huduma",
             "oauthKeysShared": "Funguo za programu yako mwenyewe ya msanidi kwa kila mtoa huduma. Jozi moja ya funguo hutumika kwa wasifu wote wa mtoa huduma huyo; Google Drive na Google Photos hutumia jozi ileile.",
             "oauthNote": "Vitambulisho vya OAuth2 vinahifadhiwa kwenye hazina yako iliyosimbwa na havitumiwi kamwe kwa seva za AeroFTP.",
             "appBackgroundPattern": "Muundo wa Mandhari ya Programu",

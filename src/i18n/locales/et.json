@@ -813,6 +813,7 @@
             "lockScreenPattern": "Lukustuskuva taust",
             "saved": "Salvestatud",
             "saving": "Salvestamine...",
+            "oauthAddProvider": "Lisa pakkuja",
             "oauthKeysShared": "Teie enda arendajarakenduse võtmed iga pakkuja jaoks. Üks võtmepaar kehtib kõigile selle pakkuja profiilidele; Google Drive ja Google Photos kasutavad sama paari.",
             "oauthNote": "OAuth2 mandaadid salvestatakse kohalikult teie krüpteeritud hoidlas ega saadeta kunagi AeroFTP serveritesse.",
             "appBackgroundPattern": "Rakenduse taustamuster",

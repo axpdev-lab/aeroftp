@@ -101,6 +101,8 @@ interface SettingsPanelProps {
      *  the life of the app, so its sub-tab remembers the last visit; a caller
      *  that wants a specific pane has to say so. */
     initialAppearanceSubTab?: AppearanceSubTabId;
+    /** Provider whose card to open on the OAuth tab (its keys are missing). */
+    initialOAuthProvider?: string;
     /** Path of a .aeroftp-keystore opened via OS file association. When
      *  set (and the panel is open) the Backup tab is selected and the
      *  keystore is preloaded for import, so a double-clicked keystore
@@ -366,7 +368,7 @@ const CheckUpdateButton: React.FC<CheckUpdateButtonProps> = ({ onActivityLog }) 
     );
 };
 
-export const SettingsPanel: React.FC<SettingsPanelProps> = ({ isOpen, isAppLocked = false, onClose, onOpenCloudPanel, onActivityLog, initialTab, initialAppearanceSubTab, initialKeystoreImportPath, onServersChanged, theme: appThemeProp = 'auto', setTheme: setAppTheme }) => {
+export const SettingsPanel: React.FC<SettingsPanelProps> = ({ isOpen, isAppLocked = false, onClose, onOpenCloudPanel, onActivityLog, initialTab, initialAppearanceSubTab, initialOAuthProvider, initialKeystoreImportPath, onServersChanged, theme: appThemeProp = 'auto', setTheme: setAppTheme }) => {
     const { effectiveTheme: previewTheme, mode: appearanceMode } = useAppearance();
     const [activeTab, setActiveTab] = useState<TabId>((initialTab as string) === 'servers' ? 'backup' : initialTab || 'general');
     const [appearanceSubTab, setAppearanceSubTab] = useState<AppearanceSubTabId>('interface');
@@ -1891,7 +1893,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ isOpen, isAppLocke
                             {activeTab === 'aerocloud' && <SettingsAeroCloudTab onClose={onClose} onOpenCloudPanel={onOpenCloudPanel} />}
 
                             {/* Not under the lock screen: the keys leave the page while the vault is locked. */}
-                            {activeTab === 'cloudproviders' && !isAppLocked && <SettingsOAuthApps apps={oauthSettings} onChange={updateOAuthSetting} />}
+                            {activeTab === 'cloudproviders' && !isAppLocked && <SettingsOAuthApps key={initialOAuthProvider} openFor={initialOAuthProvider} usedProtocols={servers.map(server => server.protocol ?? '')} apps={oauthSettings} onChange={updateOAuthSetting} />}
 
                             {activeTab === 'ui' && (
                                 <div className="space-y-4">

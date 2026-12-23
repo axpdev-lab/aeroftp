@@ -813,6 +813,7 @@
             "lockScreenPattern": "Arrière-plan de l'écran de verrouillage",
             "saved": "Enregistré",
             "saving": "Enregistrement en cours...",
+            "oauthAddProvider": "Ajouter un fournisseur",
             "oauthKeysShared": "Les clés de votre propre application développeur pour chaque fournisseur. Une paire de clés sert à tous les profils de ce fournisseur ; Google Drive et Google Photos partagent la même paire.",
             "oauthNote": "Les identifiants OAuth2 sont stockés localement dans votre coffre-fort chiffré et ne sont jamais envoyés aux serveurs AeroFTP.",
             "appBackgroundPattern": "Motif d'arrière-plan de l'application",

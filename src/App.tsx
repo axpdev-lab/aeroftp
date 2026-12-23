@@ -865,6 +865,7 @@ const App: React.FC = () => {
     return 'checking';
   });
   const [showMigrationWizard, setShowMigrationWizard] = useState(false);
+  const [settingsInitialOAuthProvider, setSettingsInitialOAuthProvider] = useState<string | undefined>(undefined);
   const [settingsInitialTab, setSettingsInitialTab] = useState<'general' | 'connection' | 'filehandling' | 'transfers' | 'cloudproviders' | 'ui' | 'security' | 'privacy' | undefined>(undefined);
   // Sub-tab for the Appearance pane. The Settings panel stays mounted, so its
   // sub-tab remembers the last visit: the status bar language chip has to name
@@ -3312,7 +3313,8 @@ const App: React.FC = () => {
   // Action of the "app keys missing" toast (notifyOAuthKeysUnavailable): open
   // Settings on the tab where the user's own OAuth app keys are entered.
   useEffect(() => {
-    const openOAuthSettings = () => {
+    const openOAuthSettings = (event: Event) => {
+      setSettingsInitialOAuthProvider((event as CustomEvent<{ provider?: string } | null>).detail?.provider);
       setSettingsInitialTab('cloudproviders');
       setShowSettingsPanel(true);
     };
@@ -22419,10 +22421,11 @@ const App: React.FC = () => {
         <SettingsPanel
           isOpen={showSettingsPanel}
           isAppLocked={isAppLocked || accountLockState === 'needed'}
-          onClose={() => { setShowSettingsPanel(false); setSettingsInitialTab(undefined); setSettingsInitialAppearanceSubTab(undefined); setSettingsInitialKeystorePath(undefined); }}
+          onClose={() => { setShowSettingsPanel(false); setSettingsInitialTab(undefined); setSettingsInitialAppearanceSubTab(undefined); setSettingsInitialOAuthProvider(undefined); setSettingsInitialKeystorePath(undefined); }}
           onOpenCloudPanel={() => setShowCloudPanel(true)}
           onActivityLog={{ logRaw: humanLog.logRaw }}
           initialTab={settingsInitialTab}
+          initialOAuthProvider={settingsInitialOAuthProvider}
           initialAppearanceSubTab={settingsInitialAppearanceSubTab}
           initialKeystoreImportPath={settingsInitialKeystorePath}
           onServersChanged={() => setServersRefreshKey(k => k + 1)}

@@ -813,6 +813,7 @@
             "lockScreenPattern": "Plano de Fundo da Tela de Bloqueio",
             "saved": "Salvo",
             "saving": "Salvando...",
+            "oauthAddProvider": "Adicionar um provedor",
             "oauthKeysShared": "As chaves do seu próprio aplicativo de desenvolvedor para cada provedor. Um par de chaves serve para todos os perfis desse provedor; o Google Drive e o Google Photos compartilham o mesmo par.",
             "oauthNote": "As credenciais OAuth2 são armazenadas localmente no seu cofre criptografado e nunca são enviadas aos servidores do AeroFTP.",
             "appBackgroundPattern": "Padrão de Fundo do Aplicativo",

@@ -813,6 +813,7 @@
             "lockScreenPattern": "Tło ekranu blokady",
             "saved": "Zapisano",
             "saving": "Zapisywanie...",
+            "oauthAddProvider": "Dodaj dostawcę",
             "oauthKeysShared": "Klucze Twojej własnej aplikacji deweloperskiej dla każdego dostawcy. Jedna para kluczy służy wszystkim profilom tego dostawcy; Google Drive i Google Photos korzystają z tej samej pary.",
             "oauthNote": "Dane uwierzytelniające OAuth2 są przechowywane lokalnie w zaszyfrowanym magazynie i nigdy nie są wysyłane na serwery AeroFTP.",
             "appBackgroundPattern": "Wzór tła aplikacji",

@@ -813,6 +813,7 @@
             "lockScreenPattern": "Latar Belakang Skrin Kunci",
             "saved": "Disimpan",
             "saving": "Menyimpan...",
+            "oauthAddProvider": "Tambah penyedia",
             "oauthKeysShared": "Kunci aplikasi pembangun anda sendiri untuk setiap penyedia. Sepasang kunci digunakan untuk semua profil penyedia itu; Google Drive dan Google Photos berkongsi pasangan yang sama.",
             "oauthNote": "Kelayakan OAuth2 disimpan secara setempat dalam peti besi disulitkan anda dan tidak pernah dihantar ke pelayan AeroFTP.",
             "appBackgroundPattern": "Corak Latar Belakang Aplikasi",

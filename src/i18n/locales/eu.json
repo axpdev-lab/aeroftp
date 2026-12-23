@@ -830,6 +830,7 @@
             "lockScreenPattern": "Blokeo-pantailaren atzeko planoa",
             "appBackgroundPattern": "Aplikazioaren atzeko eredua",
             "appBackgroundPatternDesc": "Aukeratu eredu sotil bat aplikazioaren atzealderako",
+            "oauthAddProvider": "Gehitu hornitzaile bat",
             "oauthKeysShared": "Zure garatzaile-aplikazioaren gakoak hornitzaile bakoitzerako. Gako pare batek hornitzaile horren profil guztietarako balio du; Google Drive-k eta Google Photos-ek pare bera erabiltzen dute.",
             "oauthNote": "OAuth2 kredentzialak lokalean gordetzen dira zure ganga enkriptatuan eta ez dira inoiz AeroFTP zerbitzarietara bidaltzen.",
             "keystoreBackup": "Ganga babeskopia",

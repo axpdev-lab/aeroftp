@@ -813,6 +813,7 @@
             "lockScreenPattern": "Sperrbildschirm-Hintergrund",
             "saved": "Gespeichert",
             "saving": "Speichere...",
+            "oauthAddProvider": "Anbieter hinzufügen",
             "oauthKeysShared": "Die Schlüssel Ihrer eigenen Entwickler-App für jeden Anbieter. Ein Schlüsselpaar gilt für alle Profile dieses Anbieters; Google Drive und Google Photos verwenden dasselbe Paar.",
             "oauthNote": "OAuth2-Anmeldedaten werden lokal in Ihrem verschlüsselten Tresor gespeichert und niemals an AeroFTP-Server gesendet.",
             "appBackgroundPattern": "App-Hintergrundmuster",

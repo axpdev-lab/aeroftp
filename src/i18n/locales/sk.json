@@ -813,6 +813,7 @@
             "lockScreenPattern": "Pozadie zamykacej obrazovky",
             "saved": "Uložené",
             "saving": "Ukladanie...",
+            "oauthAddProvider": "Pridať poskytovateľa",
             "oauthKeysShared": "Kľúče vašej vlastnej vývojárskej aplikácie pre každého poskytovateľa. Jeden pár kľúčov slúži všetkým profilom daného poskytovateľa; Google Drive a Google Photos zdieľajú rovnaký pár.",
             "oauthNote": "Overovacie údaje OAuth2 sú uložené lokálne vo vašom šifrovanom trezore a nikdy nie sú odosielané na servery AeroFTP.",
             "appBackgroundPattern": "Vzor pozadia aplikácie",

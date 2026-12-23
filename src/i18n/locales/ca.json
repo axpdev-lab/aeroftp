@@ -813,6 +813,7 @@
             "lockScreenPattern": "Fons de la pantalla de bloqueig",
             "saved": "Desat",
             "saving": "Desant...",
+            "oauthAddProvider": "Afegeix un proveïdor",
             "oauthKeysShared": "Les claus de la seva aplicació de desenvolupador per a cada proveïdor. Un parell de claus serveix per a tots els perfils d'aquell proveïdor; Google Drive i Google Photos comparteixen el mateix parell.",
             "oauthNote": "Les credencials OAuth2 s'emmagatzemen localment a la seva caixa forta xifrada i mai s'envien als servidors d'AeroFTP.",
             "appBackgroundPattern": "Patró de fons de l'aplicació",

@@ -813,6 +813,7 @@
             "lockScreenPattern": "Låsskärmsbakgrund",
             "saved": "Sparat",
             "saving": "Sparar...",
+            "oauthAddProvider": "Lägg till en leverantör",
             "oauthKeysShared": "Nycklarna för din egen utvecklarapp hos varje leverantör. Ett nyckelpar gäller för alla profiler hos den leverantören; Google Drive och Google Photos delar samma par.",
             "oauthNote": "OAuth2-uppgifter lagras lokalt i ditt krypterade valv och skickas aldrig till AeroFTP-servrar.",
             "appBackgroundPattern": "Appens bakgrundsmönster",

@@ -813,6 +813,7 @@
             "lockScreenPattern": "Lukitusnäytön tausta",
             "saved": "Tallennettu",
             "saving": "Tallennetaan...",
+            "oauthAddProvider": "Lisää palveluntarjoaja",
             "oauthKeysShared": "Oman kehittäjäsovelluksesi avaimet kullekin palveluntarjoajalle. Yksi avainpari palvelee kaikkia kyseisen palveluntarjoajan profiileja; Google Drive ja Google Photos käyttävät samaa paria.",
             "oauthNote": "OAuth2-tunnistetiedot tallennetaan paikallisesti salattuun holviisi eikä niitä lähetetä AeroFTP-palvelimille.",
             "appBackgroundPattern": "Sovelluksen taustakaavio",

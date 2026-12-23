@@ -813,6 +813,7 @@
             "lockScreenPattern": "Bakgrunnur læsiskjás",
             "saved": "Vistað",
             "saving": "Vistar...",
+            "oauthAddProvider": "Bæta við veitu",
             "oauthKeysShared": "Lyklar þíns eigin þróunarforrits fyrir hverja veitu. Eitt lyklapar gildir fyrir öll snið þeirrar veitu; Google Drive og Google Photos nota sama parið.",
             "oauthNote": "OAuth2 skilríki eru geymd staðbundið í dulkóðuðu hvelfingunni þinni og eru aldrei send til AeroFTP netþjóna.",
             "appBackgroundPattern": "Bakgrunnsmynstur forrits",

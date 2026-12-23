@@ -813,6 +813,7 @@
             "lockScreenPattern": "ロック画面の背景",
             "saved": "保存しました",
             "saving": "保存中...",
+            "oauthAddProvider": "プロバイダーを追加",
             "oauthKeysShared": "各プロバイダー用の、あなた自身の開発者アプリのキーです。1 組のキーがそのプロバイダーのすべてのプロファイルで使われます。Google Drive と Google Photos は同じ組を共有します。",
             "oauthNote": "OAuth2資格情報は暗号化された保管庫にローカル保存され、AeroFTPサーバーには送信されません。",
             "appBackgroundPattern": "アプリの背景パターン",

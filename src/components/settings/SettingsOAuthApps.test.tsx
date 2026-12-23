@@ -19,9 +19,14 @@ const onChange = vi.fn();
 
 let root: Root;
 let host: HTMLDivElement;
-const render = (keys: OAuthAppKeys | null = apps) => act(async () => {
-    root.render(keys && h(SettingsOAuthApps, { apps: keys, onChange }));
+const render = (keys: OAuthAppKeys | null = apps, props: { usedProtocols?: string[]; openFor?: string } = {}) => act(async () => {
+    root.render(keys && h(SettingsOAuthApps, { apps: keys, onChange, usedProtocols: [], ...props }));
 });
+const empty = Object.fromEntries(IDS.map(id => [id, { clientId: '', clientSecret: '' }])) as OAuthAppKeys;
+/** Provider cards on the page, in order. */
+const cards = () => [...host.querySelectorAll('h4')].map(title => title.textContent);
+const named = (text: string) => [...host.querySelectorAll('button')].find(b => b.textContent?.trim() === text)!;
+const click = (button: HTMLButtonElement) => act(async () => { button.click(); });
 const field = (value: string) => [...host.querySelectorAll('input')].find(input => input.value === value)!;
 const buttons = (value: string) => [...field(value).parentElement!.querySelectorAll('button')];
 const eye = (value: string) => buttons(value).find(b => b.title.endsWith('Secrets'))!;
@@ -73,6 +78,48 @@ describe('Settings > OAuth Providers', () => {
         for (const button of host.querySelectorAll('button[title="common.copy"], button[title^="settings.showSecrets"]')) {
             expect(button.getAttribute('data-agent')).toBe('deny');
         }
+    });
+
+    it('lists only the providers with keys and those a saved profile uses', async () => {
+        await render(null);
+        await render({ ...empty, box: apps.box }, { usedProtocols: ['sftp', 'googlephotos', 'yandexdisk', 'github'] });
+        expect(cards()).toEqual(['Google API', 'Box', 'Yandex Disk', 'GitHub']);
+        expect(named('Dropbox')).toBeUndefined();
+        await click(named('settings.oauthAddProvider'));
+        await click(named('Dropbox'));
+        expect(cards()).toEqual(['Google API', 'Box', 'Yandex Disk', 'GitHub', 'Dropbox']);
+        // Ready to type, and the choices are folded away again.
+        expect(document.activeElement?.closest('.space-y-3')?.querySelector('h4')?.textContent).toBe('Dropbox');
+        expect(named('OneDrive')).toBeUndefined();
+    });
+
+    it('offers the choices at once when no provider is in use', async () => {
+        await render(null);
+        await render(empty);
+        expect(cards()).toEqual([]);
+        expect(named('Google API')).toBeDefined();
+        expect(named('GitHub')).toBeDefined();
+    });
+
+    it('opens on the provider whose keys are missing, Google for Google Photos', async () => {
+        await render(null);
+        await render(empty, { openFor: 'googlephotos' });
+        expect(cards()).toEqual(['Google API']);
+    });
+
+    it('keeps a card whose keys are being emptied, and one just added in its place', async () => {
+        await render(null);
+        await render({ ...empty, box: { clientId: 'x', clientSecret: '' } });
+        await click(named('settings.oauthAddProvider'));
+        await click(named('Google API'));
+        const input = field('x');
+        await act(async () => {
+            Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, '');
+            input.dispatchEvent(new Event('input', { bubbles: true }));
+        });
+        expect(onChange).toHaveBeenCalledWith('box', 'clientId', '');
+        await render({ ...empty, googledrive: apps.googledrive });
+        expect(cards()).toEqual(['Box', 'Google API']);
     });
 
     it('is taken off the page while the app is locked', () => {

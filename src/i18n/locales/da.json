@@ -813,6 +813,7 @@
             "lockScreenPattern": "Låseskærmsbaggrund",
             "saved": "Gemt",
             "saving": "Gemmer...",
+            "oauthAddProvider": "Tilføj en udbyder",
             "oauthKeysShared": "Nøglerne til din egen udviklerapp for hver udbyder. Ét nøglepar gælder for alle profiler hos den udbyder; Google Drive og Google Photos deler det samme par.",
             "oauthNote": "OAuth2-legitimationsoplysninger gemmes lokalt i din krypterede boks og sendes aldrig til AeroFTP-servere.",
             "appBackgroundPattern": "App-baggrundsmønster",

@@ -813,6 +813,7 @@
             "lockScreenPattern": "Hình nền màn hình khóa",
             "saved": "Đã lưu",
             "saving": "Đang lưu...",
+            "oauthAddProvider": "Thêm nhà cung cấp",
             "oauthKeysShared": "Khóa của ứng dụng nhà phát triển riêng của bạn cho từng nhà cung cấp. Một cặp khóa dùng cho mọi hồ sơ của nhà cung cấp đó; Google Drive và Google Photos dùng chung một cặp.",
             "oauthNote": "Thông tin xác thực OAuth2 được lưu trữ cục bộ trong kho mã hóa của bạn và không bao giờ được gửi đến máy chủ AeroFTP.",
             "appBackgroundPattern": "Hình nền ứng dụng",

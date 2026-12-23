@@ -813,6 +813,7 @@
             "lockScreenPattern": "Achtergrond vergrendelscherm",
             "saved": "Opgeslagen",
             "saving": "Opslaan...",
+            "oauthAddProvider": "Provider toevoegen",
             "oauthKeysShared": "De sleutels van uw eigen ontwikkelaarsapp voor elke provider. Eén sleutelpaar geldt voor alle profielen van die provider; Google Drive en Google Photos delen hetzelfde paar.",
             "oauthNote": "OAuth2-inloggegevens worden lokaal opgeslagen in uw versleutelde kluis en nooit naar AeroFTP-servers verzonden.",
             "appBackgroundPattern": "App-achtergrondpatroon",

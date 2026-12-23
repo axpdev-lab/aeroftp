@@ -813,6 +813,7 @@
             "lockScreenPattern": "Zár képernyő háttér",
             "saved": "Mentve",
             "saving": "Mentés...",
+            "oauthAddProvider": "Szolgáltató hozzáadása",
             "oauthKeysShared": "A saját fejlesztői alkalmazásának kulcsai az egyes szolgáltatókhoz. Egy kulcspár az adott szolgáltató összes profiljához érvényes; a Google Drive és a Google Photos ugyanazt a párt használja.",
             "oauthNote": "Az OAuth2 hitelesítő adatok helyben, a titkosított tárolóban vannak tárolva, és soha nem kerülnek az AeroFTP szervereire.",
             "appBackgroundPattern": "Alkalmazás háttérmintája",

@@ -813,6 +813,7 @@
             "lockScreenPattern": "Background ng Lock Screen",
             "saved": "Na-save",
             "saving": "Nag-se-save...",
+            "oauthAddProvider": "Magdagdag ng provider",
             "oauthKeysShared": "Ang mga key ng sarili mong developer app para sa bawat provider. Isang pares ng key ang ginagamit ng lahat ng profile ng provider na iyon; iisang pares ang gamit ng Google Drive at Google Photos.",
             "oauthNote": "Ang OAuth2 credentials ay nakaimbak nang lokal sa iyong naka-encrypt na vault at hindi ipinapadala sa mga server ng AeroFTP.",
             "appBackgroundPattern": "Background Pattern ng App",

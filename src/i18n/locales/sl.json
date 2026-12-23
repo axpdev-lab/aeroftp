@@ -813,6 +813,7 @@
             "lockScreenPattern": "Ozadje zaklenjenega zaslona",
             "saved": "Shranjeno",
             "saving": "Shranjevanje...",
+            "oauthAddProvider": "Dodaj ponudnika",
             "oauthKeysShared": "Ključi vaše lastne razvijalske aplikacije za vsakega ponudnika. En par ključev velja za vse profile tega ponudnika; Google Drive in Google Photos si delita isti par.",
             "oauthNote": "Poverilnice OAuth2 so shranjene lokalno v vašem šifriranem trezorju in nikoli poslane na strežnike AeroFTP.",
             "appBackgroundPattern": "Vzorec ozadja aplikacije",

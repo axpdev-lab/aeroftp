@@ -813,6 +813,7 @@
             "lockScreenPattern": "Bloķēšanas ekrāna fons",
             "saved": "Saglabāts",
             "saving": "Saglabā...",
+            "oauthAddProvider": "Pievienot pakalpojumu sniedzēju",
             "oauthKeysShared": "Jūsu izstrādātāja lietotnes atslēgas katram pakalpojumu sniedzējam. Viens atslēgu pāris der visiem šī pakalpojumu sniedzēja profiliem; Google Drive un Google Photos izmanto vienu un to pašu pāri.",
             "oauthNote": "OAuth2 akreditācijas dati tiek glabāti lokāli jūsu šifrētajā glabātuvē un nekad netiek nosūtīti uz AeroFTP serveriem.",
             "appBackgroundPattern": "Lietotnes fona raksts",

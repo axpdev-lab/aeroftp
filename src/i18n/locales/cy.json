@@ -813,6 +813,7 @@
             "lockScreenPattern": "Cefndir Sgrin Cloi",
             "saved": "Wedi cadw",
             "saving": "Yn cadw...",
+            "oauthAddProvider": "Ychwanegu darparwr",
             "oauthKeysShared": "Allweddi eich ap datblygwr eich hun ar gyfer pob darparwr. Mae un pâr o allweddi'n gwasanaethu holl broffiliau'r darparwr hwnnw; mae Google Drive a Google Photos yn rhannu'r un pâr.",
             "oauthNote": "Mae manylion adnabod OAuth2 yn cael eu storio'n lleol yn eich coffor amgryptiedig a byth yn cael eu hanfon i weinyddion AeroFTP.",
             "appBackgroundPattern": "Patrwm Cefndir yr Ap",

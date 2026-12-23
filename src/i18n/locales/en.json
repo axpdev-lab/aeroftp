@@ -4003,6 +4003,7 @@
             "noRetries": "No retries",
             "nSeconds": "{n} seconds",
             "oauthProviders": "OAuth Providers",
+            "oauthAddProvider": "Add a provider",
             "oauthKeysShared": "Your own developer app keys for each provider. One pair of keys serves all the profiles of that provider; Google Drive and Google Photos share the same pair.",
             "oauthNote": "OAuth2 credentials are stored locally in your encrypted vault and never sent to AeroFTP servers.",
             "githubOauthDesc": "Device Flow OAuth - no Client ID needed",

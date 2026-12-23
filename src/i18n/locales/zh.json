@@ -813,6 +813,7 @@
             "lockScreenPattern": "锁屏背景",
             "saved": "已保存",
             "saving": "正在保存...",
+            "oauthAddProvider": "添加提供商",
             "oauthKeysShared": "您在各提供商处自己的开发者应用的密钥。一对密钥适用于该提供商的所有配置文件；Google Drive 和 Google Photos 共用同一对密钥。",
             "oauthNote": "OAuth2 凭据存储在本地加密保险库中，绝不会发送到 AeroFTP 服务器。",
             "appBackgroundPattern": "应用背景图案",

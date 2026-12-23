@@ -813,6 +813,7 @@
             "lockScreenPattern": "Užrakinimo ekrano fonas",
             "saved": "Išsaugota",
             "saving": "Saugoma...",
+            "oauthAddProvider": "Pridėti teikėją",
             "oauthKeysShared": "Jūsų pačių kūrėjo programos raktai kiekvienam teikėjui. Viena raktų pora tinka visiems to teikėjo profiliams; „Google Drive“ ir „Google Photos“ naudoja tą pačią porą.",
             "oauthNote": "OAuth2 prisijungimo duomenys saugomi lokaliai jūsų užšifruotoje saugykloje ir niekada nesiunčiami į AeroFTP serverius.",
             "appBackgroundPattern": "Programos fono raštas",

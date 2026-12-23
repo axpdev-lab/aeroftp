@@ -813,6 +813,7 @@
             "lockScreenPattern": "Kilit Ekranı Arka Planı",
             "saved": "Kaydedildi",
             "saving": "Kaydediliyor...",
+            "oauthAddProvider": "Sağlayıcı ekle",
             "oauthKeysShared": "Her sağlayıcı için kendi geliştirici uygulamanızın anahtarları. Bir anahtar çifti o sağlayıcının tüm profilleri için geçerlidir; Google Drive ve Google Photos aynı çifti kullanır.",
             "oauthNote": "OAuth2 kimlik bilgileri şifreli kasanızda yerel olarak saklanır ve asla AeroFTP sunucularına gönderilmez.",
             "appBackgroundPattern": "Uygulama Arka Plan Deseni",
