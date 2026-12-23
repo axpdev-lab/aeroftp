@@ -4158,7 +4158,11 @@ mod b3_2_reactive {
         rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
         pending: VecDeque<u8>,
         outbound: SharedOutbound,
+        closed: SharedClosed,
     }
+
+    /// Whether the driver shut its stream down.
+    type SharedClosed = Arc<std::sync::atomic::AtomicBool>;
 
     #[async_trait]
     impl RawByteStream for ReactiveStream {
@@ -4191,6 +4195,7 @@ mod b3_2_reactive {
             Ok(())
         }
         async fn shutdown(&mut self) -> Result<(), AerorsyncError> {
+            self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
             Ok(())
         }
     }
@@ -4212,6 +4217,7 @@ mod b3_2_reactive {
     struct ReactiveTransport {
         rx: Arc<Mutex<Option<tokio::sync::mpsc::Receiver<Vec<u8>>>>>,
         outbound: SharedOutbound,
+        closed: SharedClosed,
     }
 
     #[async_trait]
@@ -4256,6 +4262,7 @@ mod b3_2_reactive {
                 rx,
                 pending: VecDeque::new(),
                 outbound: self.outbound.clone(),
+                closed: self.closed.clone(),
             })
         }
     }
@@ -4760,6 +4767,7 @@ mod b3_2_reactive {
         let transport = ReactiveTransport {
             rx: Arc::new(Mutex::new(Some(rx))),
             outbound: outbound.clone(),
+            closed: SharedClosed::default(),
         };
         let mut d = AerorsyncDriver::new(transport, CancelHandle::inert());
         d.open_raw_stream_internal(&RemoteCommandSpec::capture_download("/remote/target"))
@@ -5136,6 +5144,8 @@ mod b3_2_reactive {
             sink: CollectingSink,
             dest: tempfile::TempDir,
             outbound: SharedOutbound,
+            /// The stream was shut down while the driver was still alive.
+            closed: bool,
         }
 
         async fn run_session(inc: bool, events: Vec<ReplayEvent>, echo_total: usize) -> Session {
@@ -5194,6 +5204,7 @@ mod b3_2_reactive {
         ) -> Session {
             let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
             let outbound: SharedOutbound = Arc::new(Mutex::new(Vec::new()));
+            let closed = SharedClosed::default();
             let feeder_outbound = outbound.clone();
             let pre = preamble_with(inc, compression);
             tokio::spawn(async move {
@@ -5202,6 +5213,7 @@ mod b3_2_reactive {
             let transport = ReactiveTransport {
                 rx: Arc::new(Mutex::new(Some(rx))),
                 outbound: outbound.clone(),
+                closed: closed.clone(),
             };
             let mut d = AerorsyncDriver::new(transport, CancelHandle::inert());
             let spec = RemoteCommandSpec::capture_download("/remote/target");
@@ -5232,11 +5244,13 @@ mod b3_2_reactive {
             let res = tokio::time::timeout(STALL, session)
                 .await
                 .expect("tree download stalled past the bounded timeout");
+            let closed = closed.load(std::sync::atomic::Ordering::SeqCst);
             Session {
                 outcome: res,
                 sink,
                 dest,
                 outbound,
+                closed,
             }
         }
 
@@ -5448,12 +5462,39 @@ mod b3_2_reactive {
             }
         }
 
+        /// The public call ends the session it opened, however it goes: a
+        /// caller that keeps the driver keeps no channel open with it.
+        #[tokio::test]
+        async fn the_public_tree_download_closes_its_stream() {
+            let content = b"some bytes".to_vec();
+            let entries = vec![file_entry("a.bin", &content)];
+            for completes in [true, false] {
+                let body = content.clone();
+                let events = if completes {
+                    noinc_walk_events(&entries, |_| true, move |_| body.clone())
+                } else {
+                    Vec::new()
+                };
+                let dest = tempfile::tempdir().unwrap();
+                let root = dest.path().to_path_buf();
+                let meta = SessionMeta {
+                    public_entry: true,
+                    ..Default::default()
+                };
+                let echoes = if completes { 3 } else { 0 };
+                let s = run_session_meta(false, events, echoes, dest, &root, "none", meta).await;
+                assert_eq!(s.outcome.is_ok(), completes, "{:?}", s.outcome.err());
+                assert!(s.closed, "left open; completed: {completes}");
+            }
+        }
+
         /// An upload spec is refused before anything is opened.
         #[tokio::test]
         async fn a_tree_download_refuses_an_upload_spec() {
             let transport = ReactiveTransport {
                 rx: Arc::new(Mutex::new(None)),
                 outbound: Arc::new(Mutex::new(Vec::new())),
+                closed: SharedClosed::default(),
             };
             let mut d = AerorsyncDriver::new(transport, CancelHandle::inert());
             let dest = tempfile::tempdir().unwrap();

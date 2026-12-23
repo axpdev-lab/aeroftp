@@ -962,6 +962,9 @@ fn baseline_block_bounds(
 /// A block out of that order is read alone. A byte leaves the read-ahead when
 /// it is served, so asking for a block again reads the file again: what the
 /// signature pass read never stands in for what the file holds at the copy.
+/// Within one read-ahead a block is what the file held when it was read, as
+/// in rsync's own 256 KiB map window: a file changed or cut meanwhile shows
+/// from the next read on. The whole-file checksum decides about the result.
 pub struct FileBaseline {
     file: tokio::fs::File,
     len: u64,
@@ -1749,7 +1752,7 @@ mod baseline_source_tests {
     }
 
     /// A block asked for again is read from the file again, and a file cut
-    /// short is an error, never bytes read earlier.
+    /// short is an error from the next read on.
     #[tokio::test]
     async fn a_block_read_again_is_what_the_file_holds_now() {
         let path = write_temp_file("changed", &[1u8; 300]);

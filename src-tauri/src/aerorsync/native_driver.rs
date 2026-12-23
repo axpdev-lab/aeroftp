@@ -284,6 +284,10 @@ const CF_CHKSUM_SEED_FIX: i32 = 1 << 5;
 /// the rest each time.
 const RAW_READ_CHUNK: usize = 64 * 1024;
 
+/// How long [`AerorsyncDriver::close_stream`] waits for a connection that may
+/// be the very thing that failed.
+const CLOSE_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// What the driver learned about the rsync behind an endpoint, keyed by
 /// `(host, port, user)` and read from the preamble of each session.
 ///
@@ -2436,7 +2440,7 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
                     if let Some(endpoint) = &endpoint {
                         peer_dialect::forget(endpoint);
                     }
-                    self.close_stream_for_reopen().await;
+                    self.close_stream().await;
                     new_compress_failure = Some(err);
                 }
                 outcome => return self.remember_dialect(endpoint, outcome),
@@ -2445,7 +2449,7 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
         let outcome = match self.open_and_exchange(command_spec).await {
             Err(err) if self.legacy_peer_rejected_z => {
                 self.legacy_peer_rejected_z = false;
-                self.close_stream_for_reopen().await;
+                self.close_stream().await;
                 match new_compress_failure {
                     // The peer wants `--new-compress` and this call already
                     // saw it fail: that failure is the one to report.
@@ -2506,12 +2510,14 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
             .await
     }
 
-    /// Close the stream of a session about to be reopened. The server is
-    /// waiting for data it will never get; closing the channel is what ends
-    /// it. A failing teardown changes nothing about the retry.
-    async fn close_stream_for_reopen(&mut self) {
+    /// Close the stream of a session that failed, is about to be reopened, or
+    /// has nothing left to say. The server may be waiting for data it will
+    /// never get, and russh sends nothing for a channel that is only dropped.
+    /// The outcome is already decided: a teardown that fails, or that takes
+    /// longer than [`CLOSE_LIMIT`], changes nothing about it.
+    pub(super) async fn close_stream(&mut self) {
         if let Some(mut stream) = self.stream.take() {
-            let _ = stream.shutdown().await;
+            let _ = tokio::time::timeout(CLOSE_LIMIT, stream.shutdown()).await;
         }
     }
 

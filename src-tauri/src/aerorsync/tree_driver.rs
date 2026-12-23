@@ -3609,6 +3609,9 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
     ///   `WidenedDirs`), and either can take the other's directories for
     ///   replacements. A caller that runs several must serialize the ones
     ///   whose destinations overlap.
+    /// - A symlink is dated by its name, as in rsync: no portable call dates
+    ///   the link it just made. Whatever another program puts at that name
+    ///   in between, in the same directory, gets the time instead.
     /// - A local symlink where the list has a directory is replaced by it
     ///   only where the system has a rename that refuses to replace (Linux,
     ///   Android, Apple systems): it is moved aside into a directory made
@@ -3629,7 +3632,8 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
     ///   directory's contents, without one the directory itself is the
     ///   first. Whether the session carries ACLs and xattrs comes from
     ///   `options`, whatever the spec says. The call runs the whole
-    ///   session: `finish_session` is not called after it.
+    ///   session and closes its stream, on an error too: `finish_session`
+    ///   is not called after it.
     ///
     /// [`RemoteCommandSpec::download`]: crate::aerorsync::remote_command::RemoteCommandSpec::download
     pub async fn drive_download_tree(
@@ -3656,6 +3660,7 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
                 .await
         }
         .await;
+        self.close_stream().await;
         self.phase = match &outcome {
             Ok(_) => AerorsyncSessionPhase::Complete,
             Err(_) => AerorsyncSessionPhase::Failed,

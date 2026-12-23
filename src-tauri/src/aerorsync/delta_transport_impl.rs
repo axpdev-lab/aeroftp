@@ -644,12 +644,14 @@ where
         )
         .await;
     if let Err(e) = drive_res {
+        driver.close_stream().await;
         return Err(TransferError::Native {
             error: e,
             committed: driver.committed(),
         });
     }
     if let Err(e) = driver.finish_session(&mut collector).await {
+        driver.close_stream().await;
         return Err(TransferError::Native {
             error: e,
             committed: driver.committed(),
@@ -761,12 +763,14 @@ where
             .drive_upload_symlink(spec, source_entry, &mut collector)
             .await
         {
+            driver.close_stream().await;
             return Err(TransferError::Native {
                 error: e,
                 committed: driver.committed(),
             });
         }
         if let Err(e) = driver.finish_session(&mut collector).await {
+            driver.close_stream().await;
             return Err(TransferError::Native {
                 error: e,
                 committed: driver.committed(),
@@ -1497,6 +1501,7 @@ where
             error: e,
             committed: driver.committed(),
         };
+        driver.close_stream().await;
         discard_streaming_temp(writer).await;
         return Err(mapped);
     }
@@ -1507,6 +1512,7 @@ where
             error: e,
             committed: driver.committed(),
         };
+        driver.close_stream().await;
         discard_streaming_temp(writer).await;
         return Err(mapped);
     }
@@ -2828,6 +2834,7 @@ mod tests {
             MockRemoteShellTransport::new(MockTransportConfig::healthy_upload().with_raw_inbound(
                 download_session_inbound(content, peer_algos, trailer, basis_len),
             ));
+        let shutdown = transport.last_raw_shutdown.clone();
         let result = do_download(
             transport,
             CancelHandle::inert(),
@@ -2840,7 +2847,45 @@ mod tests {
             false,
         )
         .await;
+        // However the download went, its channel was ended: russh sends
+        // nothing for one that is only dropped, and the remote rsync would
+        // wait on it for as long as the connection lives.
+        if let Some(flag) = shutdown.lock().unwrap().as_ref() {
+            assert!(*flag.lock().unwrap(), "stream left open: {result:?}");
+        }
         (result, local_path)
+    }
+
+    /// The nanoseconds come from the peer. Two values outside the range tell
+    /// `utimensat` "now" and "leave it": neither may reach it.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_time_from_the_peer_is_never_a_special_value() {
+        let dir = fresh_tempdir();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink("nowhere", &link).unwrap();
+        let handle = std::fs::File::open(dir.path()).unwrap();
+        for (nsec, stored) in [
+            (0, 0),
+            (500_000_000, 500_000_000),
+            (libc::UTIME_NOW as i32, 0),
+            (libc::UTIME_OMIT as i32, 0),
+            (1_000_000_000, 0),
+            (-1, 0),
+        ] {
+            // Another time first, so "leave it" would show.
+            let before = filetime::FileTime::from_unix_time(1_000_000_000, 0);
+            filetime::set_symlink_file_times(&link, before, before).unwrap();
+            let outcome = set_symlink_times_at(&handle, Path::new("link"), 1_700_000_000, nsec);
+            assert!(outcome.applied(), "{nsec}: {outcome:?}");
+            let md = std::fs::symlink_metadata(&link).unwrap();
+            let time = filetime::FileTime::from_last_modification_time(&md);
+            assert_eq!(
+                (time.unix_seconds(), time.nanoseconds()),
+                (1_700_000_000, stored),
+                "{nsec}"
+            );
+        }
     }
 
     /// The guard's reason for existing: a delta whose reconstruction does
