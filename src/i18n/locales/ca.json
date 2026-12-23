@@ -708,7 +708,8 @@
             "queuedOverlayChanged": "No s'ha iniciat: l'overlay xifrat sota el qual es va posar en cua aquesta transferència està bloquejat o ja no cobreix aquesta carpeta. Desbloqueja'l en aquell servidor i torna-ho a provar.",
             "pasteFromAnotherServer": "No enganxat: aquests fitxers es van retallar o copiar en un servidor, compte o superposició xifrada que ara no és actiu. Torna a la seva pestanya i enganxa de nou.",
             "resumeConnectConfirm_one": "Connecta't a \"{name}\" i reprèn {count} transferència?",
-            "resumeConnectConfirm_many": "Connecta't a \"{name}\" i reprèn {count} transferències?"
+            "resumeConnectConfirm_many": "Connecta't a \"{name}\" i reprèn {count} transferències?",
+            "resumeEndedByUnlock": "L'aplicació s'ha desbloquejat o s'ha canviat de compte mentre es reprenien les transferències. Les restants no s'han iniciat. Torni a reprendre-les."
         },
         "settings": {
             "title": "Configuració",

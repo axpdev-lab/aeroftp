@@ -6,6 +6,8 @@ use crate::credential_store::CredentialStore;
 pub(crate) struct GuiOwnerContext {
     user: Option<i64>,
     vault_generation: u64,
+    /// The vault that was open ([`CredentialStore::cached_vault_tag`]).
+    vault: Option<[u8; 32]>,
     account_snapshot: crate::user_partitions::GuiAccountSnapshot,
 }
 
@@ -16,6 +18,7 @@ fn changed() -> String {
 impl GuiOwnerContext {
     pub(crate) fn capture() -> Result<Self, String> {
         let generation = CredentialStore::cache_generation();
+        let vault = CredentialStore::cached_vault_tag();
         let account_snapshot = crate::user_partitions::gui_account_snapshot()?;
         let user = account_snapshot.user;
         if let Some(user) = user {
@@ -27,6 +30,7 @@ impl GuiOwnerContext {
         Ok(Self {
             user,
             vault_generation: generation,
+            vault,
             account_snapshot,
         })
     }
@@ -40,16 +44,48 @@ impl GuiOwnerContext {
         Ok(())
     }
 
+    /// The owner of now, when it is this one after a lock and its unlock: the
+    /// same vault open again and the same account with the same key, never
+    /// left for another. This owner itself stays refused. An owner captured
+    /// with no vault open has nothing to be recognized by.
+    pub(crate) fn recaptured_after_unlock(&self) -> Result<Option<Self>, String> {
+        let now = Self::capture()?;
+        Ok((self.vault.is_some()
+            && self.vault == now.vault
+            && self.account_snapshot.same_selection(&now.account_snapshot))
+        .then_some(now))
+    }
+
     pub(crate) fn with_current<T>(
         &self,
         publish: impl FnOnce() -> Result<T, String>,
     ) -> Result<T, String> {
         crate::user_partitions::with_gui_account_snapshot(&self.account_snapshot, || {
-            if self.vault_generation != CredentialStore::cache_generation() {
-                return Err(changed());
-            }
+            self.same_vault_generation()?;
             publish()
         })
+    }
+
+    /// [`Self::with_current`] for a publication that reads and writes no
+    /// profile, so it does not wait for a writer of the profile list.
+    pub(crate) fn with_current_beside_the_list<T>(
+        &self,
+        publish: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        crate::user_partitions::with_gui_account_snapshot_without_the_list_lock(
+            &self.account_snapshot,
+            || {
+                self.same_vault_generation()?;
+                publish()
+            },
+        )
+    }
+
+    fn same_vault_generation(&self) -> Result<(), String> {
+        if self.vault_generation != CredentialStore::cache_generation() {
+            return Err(changed());
+        }
+        Ok(())
     }
 
     pub(crate) fn user(&self) -> Option<i64> {

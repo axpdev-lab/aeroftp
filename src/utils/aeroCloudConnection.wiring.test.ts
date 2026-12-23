@@ -2,6 +2,7 @@
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
 import { transformWithOxc } from 'vite';
+import { unlockCount, unlocksSettled } from './unlockCount';
 import app from '../App.tsx?raw';
 import { describe, expect, it, vi } from 'vitest';
 import { scpFallbackConnectParam } from './scpFallback';
@@ -892,7 +893,7 @@ async function appDelete() {
   const { code } = await transformWithOxc(source, 'delete.ts');
   const invoke = vi.fn(async (command: string) => command === 'provider_gui_target_epoch' ? 7 : undefined);
   const context: Record<string, unknown> = {
-    remoteActionGuard: () => () => {}, invoke, notify: { success: vi.fn(), error: vi.fn() }, t: (key: string) => key,
+    unlockCount, unlocksSettled, remoteActionGuard: () => () => {}, invoke, notify: { success: vi.fn(), error: vi.fn() }, t: (key: string) => key,
     liveConnectionParams: { protocol: 'webdav' }, gitHubRepoInfo: null, setGitHubCommitDialog: vi.fn(),
     humanLog: { logStart: () => 'log', logSuccess: vi.fn(), logError: vi.fn() },
     usesProviderApi: () => true, aeroVaultOverlaySession: null, confirmBeforeDelete: false,

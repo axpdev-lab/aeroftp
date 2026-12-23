@@ -477,6 +477,35 @@ describe('createFileBatchDispatcher (#591)', () => {
         expect(runs).toEqual([entries, ['e2']]);
     });
 
+    // #1774 CodeRabbit: the click waits for the file being sent, and an unlock
+    // in between ends it; the row says so and a new Retry sends it.
+    it.each([true, false])('Retry pressed while the batch runs is sent only if the click still counts (%s)', async counts => {
+        const runs: string[][] = [];
+        const expired: string[] = [];
+        let release: () => void = () => {};
+        const gate = new Promise<void>(resolve => { release = resolve; });
+        let still = true;
+        const dispatcher = createFileBatchDispatcher({
+            ids, entries, firstStartRunsAll: false, statusOf: () => 'pending',
+            run: async (batch: string[], runIds: string[]) => { runs.push(batch); await gate; return new Set(runIds.length > 1 ? runIds.filter(id => id !== 'q2') : runIds); },
+            gesture: () => () => still,
+            expired: id => { expired.push(id); },
+        });
+        const done = dispatcher.launchAll();
+        dispatcher.callbackFor('q2')();
+        still = counts;
+        release();
+        await done;
+        await flush();
+        expect(runs).toEqual(counts ? [entries, ['e2']] : [entries]);
+        expect(expired).toEqual(counts ? [] : ['q2']);
+        if (!counts) {
+            dispatcher.callbackFor('q2')();
+            await flush();
+            expect(runs).toEqual([entries, ['e2']]);
+        }
+    });
+
     it('a file that landed is never sent twice, even if its row reads pending late', async () => {
         const { dispatcher, runs, status, release } = harness(true);
         for (const id of ids) dispatcher.callbackFor(id)();

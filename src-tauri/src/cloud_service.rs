@@ -5234,7 +5234,7 @@ async fn anchor_and_save_login_relative_remote_folder(
     };
     let persisted = match resolution.captured.as_ref() {
         Some(captured) => crate::credential_store::off_async_worker(|| {
-            crate::user_partitions::with_gui_account_snapshot_holding_the_list_lock(captured, write)
+            crate::user_partitions::with_gui_account_snapshot_without_the_list_lock(captured, write)
         })?,
         None => write()?,
     };

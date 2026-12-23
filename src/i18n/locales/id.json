@@ -708,7 +708,8 @@
             "queuedOverlayChanged": "Belum dimulai: overlay terenkripsi tempat transfer ini diantrekan terkunci atau tidak lagi mencakup folder ini. Buka kunci di server tersebut, lalu coba lagi.",
             "pasteFromAnotherServer": "Tidak ditempel: file ini dipotong atau disalin di server, akun, atau overlay terenkripsi yang tidak aktif saat ini. Kembali ke tab-nya, lalu tempel lagi.",
             "resumeConnectConfirm_one": "Hubungkan ke \"{name}\" dan lanjutkan {count} transfer?",
-            "resumeConnectConfirm_many": "Hubungkan ke \"{name}\" dan lanjutkan {count} transfer?"
+            "resumeConnectConfirm_many": "Hubungkan ke \"{name}\" dan lanjutkan {count} transfer?",
+            "resumeEndedByUnlock": "Aplikasi dibuka kuncinya atau akun diganti saat transfer sedang dilanjutkan. Transfer yang tersisa tidak dimulai. Lanjutkan lagi."
         },
         "settings": {
             "title": "Pengaturan",

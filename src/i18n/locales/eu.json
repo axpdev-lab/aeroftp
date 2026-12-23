@@ -708,7 +708,8 @@
             "queuedOverlayChanged": "Ez da hasi: transferentzia hau ilaran jarri zen geruza zifratua blokeatuta dago edo ez du karpeta hau estaltzen jada. Desblokeatu zerbitzari horretan, eta saiatu berriro.",
             "pasteFromAnotherServer": "Ez da itsatsi: fitxategi hauek orain aktibo ez dagoen zerbitzari, kontu edo geruza zifratu batean ebaki edo kopiatu ziren. Itzuli bere fitxara eta itsatsi berriro.",
             "resumeConnectConfirm_one": "\"{name}\"-ra konektatu eta {count} transferentziari berrekin?",
-            "resumeConnectConfirm_many": "\"{name}\"-ra konektatu eta {count} transferentziari berrekin?"
+            "resumeConnectConfirm_many": "\"{name}\"-ra konektatu eta {count} transferentziari berrekin?",
+            "resumeEndedByUnlock": "Aplikazioa desblokeatu edo kontua aldatu egin da transferentziak berrekiten ari ziren bitartean. Gainerakoak ez dira hasi. Berrekin itzazu berriro."
         },
         "settings": {
             "title": "Ezarpenak",
