@@ -1570,6 +1570,40 @@ describe('every AeroCloud settings save carries the configuration it was edited 
         expect(badge()).toBe('cloud.idle');
     });
 
+    // Sync Now does not run alone: started before a pause, it can read the status
+    // while the resume that follows is still pending.
+    it('in the settings tab: a status Sync Now read while Resume was pending is dropped', async () => {
+        (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
+        const cfg = {
+            enabled: true, paused: false, cloud_name: 'c', local_folder: '/local', remote_folder: '/r', server_profile: 'nas',
+            sync_interval_secs: 300, sync_on_change: true, sync_on_startup: false, exclude_patterns: [] as string[],
+            conflict_strategy: 'ask_user', public_url_base: null, protocol_type: 'sftp', last_sync: null,
+        };
+        const pending: Record<string, (reply: unknown) => void> = {};
+        const held = ['trigger_cloud_sync', 'resume_aerocloud'];
+        mocks.invoke.mockImplementation(async (command: string) => {
+            if (held.includes(command)) return new Promise(resolve => { pending[command] = resolve; });
+            if (command === 'get_cloud_config') return cfg;
+            if (command === 'get_cloud_status') return { type: 'idle' };
+            if (command === 'pause_aerocloud') return { ...cfg, paused: true };
+            return null;
+        });
+        host = document.createElement('div'); document.body.append(host); root = createRoot(host);
+        await React.act(async () => root!.render(<SettingsAeroCloudTab onClose={vi.fn()} />));
+        const badge = () => host!.querySelector('span.text-xs.font-medium[class*="-500"]')?.textContent;
+        const click = async (title: string) => React.act(async () => host!.querySelector<HTMLButtonElement>(`button[title="${title}"]`)!.click());
+        await React.act(async () => [...host!.querySelectorAll('button')].find(b => b.textContent?.includes('cloud.syncNow'))!.click());
+        await click('cloud.pause');
+        await click('cloud.resume');
+        held.push('get_cloud_status');
+        await React.act(async () => pending.trigger_cloud_sync(null));
+        expect(Object.keys(pending)).toEqual(['trigger_cloud_sync', 'resume_aerocloud', 'get_cloud_status']);
+        await React.act(async () => pending.resume_aerocloud(cfg));
+        expect(badge()).toBe('cloud.idle');
+        await React.act(async () => pending.get_cloud_status({ type: 'paused' }));
+        expect(badge()).toBe('cloud.idle');
+    });
+
     it('in the settings tab: a folder placed since the read is kept, and a refused save is shown', async () => {
         (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
         const disk = {

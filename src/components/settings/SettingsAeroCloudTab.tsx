@@ -178,7 +178,9 @@ export const SettingsAeroCloudTab: React.FC<SettingsAeroCloudTabProps> = ({
       const cmd = running ? 'resume_aerocloud' : 'pause_aerocloud';
       const result = await invoke<CloudConfig>(cmd);
       if (asked !== configOperation.current) return;
-      // Read before the toggle: `config.paused` now says it.
+      // A status read before the toggle, or while it was pending, is of
+      // before: `config.paused` now says it.
+      configOperation.current++;
       setStatus(null);
       setConfig(result);
       setReadAs(result);
