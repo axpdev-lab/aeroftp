@@ -1881,6 +1881,7 @@ impl CloudService {
             ),
             history_only_keys: Default::default(),
             read_seq: plan.index.as_ref().and_then(|index| index.read_seq),
+            stored_date: None,
         };
         // KeepBoth intent tokens are published only while the local root is
         // the one the cycle captured; after a root swap the old baselines must
@@ -2208,6 +2209,7 @@ impl CloudService {
             withheld_keys: Default::default(),
             history_only_keys: Default::default(),
             read_seq: None,
+            stored_date: None,
         });
         // The prior's date would hide this publication from another run
         // (`save_sync_index_if_unchanged`).
@@ -3200,9 +3202,10 @@ impl CloudService {
                 // index stays another setup's, and is history again.
                 // Not so the index AeroSync published for its server: saved
                 // here it would no longer name that server, and a cycle that
-                // stops now would cost AeroSync its history. A clean cycle
-                // takes that one over.
-                let saved = if prior.target_identity.is_some() {
+                // stops now would cost AeroSync its history. Nor an index
+                // rebuilt without the history that is stored (of another
+                // profile or `dav` folder). A clean cycle replaces those.
+                let saved = if prior.target_identity.is_some() || !prior.is_the_stored_history() {
                     crate::sync::sync_index_is_as_read(prior)
                 } else {
                     crate::sync::save_sync_index_if_unchanged(prior)
@@ -6291,6 +6294,7 @@ pub(crate) mod baseline_tests {
                 withheld_keys: Default::default(),
                 history_only_keys: Default::default(),
                 read_seq: None,
+                stored_date: None,
             };
             let row = cmp(
                 SyncStatus::Identical,
@@ -7783,6 +7787,7 @@ pub(crate) mod baseline_tests {
             withheld_keys: Default::default(),
             history_only_keys: Default::default(),
             read_seq: None,
+            stored_date: None,
         };
         let next = build_comparison_results_with_index(
             HashMap::from([("f.txt".to_string(), now_local)]),
@@ -11520,6 +11525,7 @@ pub(crate) mod baseline_tests {
                 withheld_keys: Default::default(),
                 history_only_keys: Default::default(),
                 read_seq: None,
+                stored_date: None,
             };
             let svc = CloudService::new();
             svc.unsettled.lock().unwrap().push("f.txt".to_string());
@@ -19330,6 +19336,146 @@ pub(crate) mod baseline_tests {
         });
     }
 
+    /// What a new setup finds on its folders when its index is rebuilt after
+    /// the read, and what the rebuilt index leaves out.
+    #[cfg(target_os = "linux")]
+    #[derive(Clone, Copy)]
+    struct Rebuilt {
+        stored: bool,
+        other_profile: bool,
+        other_folder: bool,
+        pending: bool,
+    }
+
+    /// The index a new setup reads is rebuilt, so its date is not the one of
+    /// the file. The cycle goes to its end and sends the new file, and the next
+    /// one is clean. One that stops before its transfers leaves what is stored
+    /// as it was. When another run publishes meanwhile, the cycle still stops.
+    #[cfg(target_os = "linux")]
+    async fn a_rebuilt_index_is_taken_over(case: Rebuilt) {
+        let local = tempfile::tempdir().unwrap();
+        let mut provider = MemoryProvider::default();
+        let root = local.path().to_string_lossy().into_owned();
+        std::fs::write(local.path().join("keep.txt"), "keep.txt").unwrap();
+        if case.stored {
+            let mut one = setup_config(local.path(), Some("one"));
+            one.server_profile_id = case.other_profile.then(|| "other".to_string());
+            let first = full_cycle(&mut provider, one).await;
+            assert!(first.errors.is_empty(), "{:?}", first.errors);
+        }
+        std::fs::write(local.path().join("new.txt"), "new").unwrap();
+        if case.pending {
+            // A run that stopped before it published.
+            crate::sync::begin_sync_intents(&root, GONE_REMOTE, &["new.txt".into()]).unwrap();
+        }
+        let file = crate::sync::sync_index_dir()
+            .unwrap()
+            .join(crate::sync::index_filename(&root, GONE_REMOTE));
+        let before = std::fs::read(&file).ok();
+        assert_eq!(before.is_some(), case.stored, "the premise");
+        let mut two = setup_config(local.path(), Some("two"));
+        two.server_profile_id = case.other_profile.then(|| "mine".to_string());
+        let service = || {
+            let mut svc = CloudService::new();
+            svc.dav_folder = case.other_folder.then(|| crate::sync::DavFolderTarget {
+                opened: "/dav/".into(),
+                before_probe: "/".into(),
+            });
+            svc
+        };
+
+        let svc = service();
+        svc.init(two.clone()).await;
+        let plan = svc
+            .build_sync_plan_with_provider(&mut provider, &two, true)
+            .await
+            .expect("nobody published");
+        assert!(plan.takeover_unsaved.is_none());
+        let rebuilt = plan.index.as_ref().expect("the premise");
+        assert!(rebuilt.files.is_empty(), "the premise: rebuilt");
+        assert!(
+            std::fs::read(&file).ok() == before,
+            "the stored index changed before the transfers"
+        );
+
+        let mut svc = service();
+        let published = root.clone();
+        svc.before_takeover = Some(Arc::new(move || {
+            let index = SyncIndex::new(published.clone(), GONE_REMOTE.into());
+            crate::sync::save_sync_index(&index).unwrap();
+        }));
+        svc.init(two.clone()).await;
+        let stopped = svc.perform_full_sync_with_provider(&mut provider).await;
+        assert!(
+            stopped
+                .as_ref()
+                .is_err_and(|e| e == crate::sync::INDEX_CHANGED),
+            "{stopped:?}"
+        );
+        match &before {
+            Some(before) => std::fs::write(&file, before).unwrap(),
+            None => std::fs::remove_file(&file).unwrap(),
+        }
+
+        let uploads = if case.stored { [1, 0] } else { [2, 0] };
+        for uploaded in uploads {
+            let svc = service();
+            svc.init(two.clone()).await;
+            let done = svc
+                .perform_full_sync_with_provider(&mut provider)
+                .await
+                .expect("the cycle goes to its end");
+            assert!(done.errors.is_empty(), "{:?}", done.errors);
+            assert_eq!(done.uploaded, uploaded);
+            assert_eq!(done.conflicts, 0);
+            assert_eq!(stored_index(&root)["setup_id"], "two");
+        }
+        assert!(provider
+            .stored
+            .contains_key(&format!("{GONE_REMOTE}/new.txt")));
+    }
+
+    /// The first sync of the folders stopped before it published an index, and
+    /// left its intents.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_new_setup_takes_over_folders_with_intents_and_no_index() {
+        with_scratch_index(a_rebuilt_index_is_taken_over(Rebuilt {
+            stored: false,
+            other_profile: false,
+            other_folder: false,
+            pending: true,
+        }));
+    }
+
+    /// The Jianguoyun profile opens another `dav` folder than the one of the
+    /// stored index, with intents of an interrupted run and without.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_new_setup_takes_over_the_index_of_another_dav_folder() {
+        for pending in [false, true] {
+            with_scratch_index(a_rebuilt_index_is_taken_over(Rebuilt {
+                stored: true,
+                other_profile: false,
+                other_folder: true,
+                pending,
+            }));
+        }
+    }
+
+    /// The stored index is of another profile, and an interrupted run left its
+    /// intents.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_new_setup_takes_over_the_index_of_another_profile() {
+        with_scratch_index(a_rebuilt_index_is_taken_over(Rebuilt {
+            stored: true,
+            other_profile: true,
+            other_folder: false,
+            pending: true,
+        }));
+    }
+
     /// The takeover could not be saved. A clean cycle saves the same later, and
     /// so does one that fails after it began a transfer: nothing to report. One
     /// that fails before any transfer saves nothing, and says it.
@@ -19741,6 +19887,7 @@ pub(crate) mod baseline_tests {
             withheld_keys: Default::default(),
             history_only_keys: Default::default(),
             read_seq: None,
+            stored_date: None,
         };
         let gone = CloudService::gone_on_both(
             &config,
@@ -20193,6 +20340,7 @@ mod secval_b_tests {
                             withheld_keys: Default::default(),
                             history_only_keys: Default::default(),
                             read_seq: None,
+                            stored_date: None,
                         })
                         .unwrap();
                         let remote_time = DateTime::<Utc>::from_timestamp(1_760_000_000, 0)

@@ -3531,6 +3531,12 @@ pub struct SyncIndex {
     /// crosses IPC so the page's save carries it back; never written to disk.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read_seq: Option<i64>,
+    /// `last_sync` of the stored index this one was read from; None when
+    /// nothing was stored. An index rebuilt after the read keeps it, with a
+    /// `last_sync` of its own: what tells whether another run published since
+    /// ([`sync_index_is_as_read`]) is the file, not the rebuilt history.
+    #[serde(skip)]
+    pub stored_date: Option<DateTime<Utc>>,
 }
 
 impl SyncIndex {
@@ -3555,7 +3561,14 @@ impl SyncIndex {
             withheld_keys: Default::default(),
             history_only_keys: Default::default(),
             read_seq: None,
+            stored_date: None,
         }
+    }
+
+    /// Whether this is the history that was stored, not one rebuilt after the
+    /// read (another profile, another `dav` folder, only pending intents).
+    pub(crate) fn is_the_stored_history(&self) -> bool {
+        self.stored_date == Some(self.last_sync)
     }
 }
 
@@ -3608,7 +3621,7 @@ pub fn bind_index_to_dav_folder(
     // `recovery_only_view` keeps nothing, and a publication rebuilt without
     // `read_seq` would skip the check that refuses a path retired after this
     // load. Only this AeroCloud rebind keeps it; other callers are unchanged.
-    let read_seq = index.read_seq;
+    let (read_seq, stored_date) = (index.read_seq, index.stored_date);
     let (local_path, remote_path) = (index.local_path.clone(), index.remote_path.clone());
     let profile_id = index.profile_id.clone();
     recovery_only_view(index).or_else(|| {
@@ -3616,6 +3629,7 @@ pub fn bind_index_to_dav_folder(
             let mut kept = SyncIndex::new(local_path, remote_path);
             kept.profile_id = profile_id;
             kept.read_seq = Some(read_seq);
+            kept.stored_date = stored_date;
             kept
         })
     })
@@ -3842,6 +3856,7 @@ fn read_sync_index_file(path: &Path) -> Result<Option<SyncIndex>, String> {
     index.withheld_keys = withheld.withheld_files.keys().cloned().collect();
     index.files.extend(withheld.withheld_files);
     index.cloud_receipts.extend(withheld.withheld_receipts);
+    index.stored_date = Some(index.last_sync);
     migrate_sync_index(&mut index);
     Ok(Some(index))
 }
@@ -4171,6 +4186,7 @@ fn recovery_only_view(mut index: SyncIndex) -> Option<SyncIndex> {
     kept.pending_recovery_keys = recovery;
     kept.pending_recovery_tokens = recovery_tokens;
     kept.read_seq = index.read_seq;
+    kept.stored_date = index.stored_date;
     Some(kept)
 }
 
@@ -5119,29 +5135,31 @@ pub fn save_sync_index_with_intents(index: &SyncIndex, tokens: &[String]) -> Res
 /// Why a publication is refused when another run published in between.
 pub(crate) const INDEX_CHANGED: &str = "Sync index changed since this run read it; compare again";
 
-/// Whether the index stored at `path` is still the one dated `read`.
-fn is_dated(path: &Path, read: DateTime<Utc>) -> Result<bool, String> {
-    Ok(read_sync_index_file(path)?.is_some_and(|now| now.last_sync == read))
+/// Whether the index stored at `path` is still the one dated `read`; None is
+/// that nothing was stored, and nothing still is.
+fn is_dated(path: &Path, read: Option<DateTime<Utc>>) -> Result<bool, String> {
+    Ok(read_sync_index_file(path)?.map(|now| now.last_sync) == read)
 }
 
 /// Whether no other run published the index of the same folders since `index`
 /// was read, as [`save_sync_index_if_unchanged`] asks before it writes.
 pub(crate) fn sync_index_is_as_read(index: &SyncIndex) -> Result<bool, String> {
     let path = sync_index_dir()?.join(index_filename(&index.local_path, &index.remote_path));
-    is_dated(&path, index.last_sync)
+    is_dated(&path, index.stored_date)
 }
 
 /// [`save_sync_index`], unless another run published the index of the same
 /// folders since `index` was read: then nothing is written, and it returns
 /// false. Two processes (the app, the CLI) can run a cycle of the same pair at
-/// once. A publisher dates its index, this one too, and `index` has the date it
-/// was read with; one that only drops a baseline does not, and is what
+/// once. A publisher dates its index, this one too, and `index` has the date the
+/// file had (`stored_date`); one that only drops a baseline does not, and is what
 /// [`refuse_a_stale_publication`] sees. For a save before the transfers, which
 /// would put an older baseline over the newer one without having synced
 /// anything.
 pub(crate) fn save_sync_index_if_unchanged(index: &mut SyncIndex) -> Result<bool, String> {
     let path = sync_index_dir()?.join(index_filename(&index.local_path, &index.remote_path));
-    let read = std::mem::replace(&mut index.last_sync, Utc::now());
+    let read = index.stored_date;
+    index.last_sync = Utc::now();
     let checked = std::cell::Cell::new(false);
     let unchanged = || {
         // Called again after the write, when the file holds `index` itself.
@@ -5152,7 +5170,11 @@ pub(crate) fn save_sync_index_if_unchanged(index: &mut SyncIndex) -> Result<bool
     };
     match save_sync_index_with_intents_checked(index, &[], &[], Some(&unchanged)) {
         Err(e) if e == INDEX_CHANGED => Ok(false),
-        saved => saved.map(|()| true),
+        saved => {
+            saved?;
+            index.stored_date = Some(index.last_sync);
+            Ok(true)
+        }
     }
 }
 
@@ -5545,9 +5567,12 @@ mod remote_projection_tests {
         loaded.files.insert("a.txt".to_string(), file());
         loaded.pending_recovery_keys.insert("a.txt".to_string());
         loaded.read_seq = Some(41);
+        loaded.stored_date = Some(loaded.last_sync);
+        let stored_date = loaded.stored_date;
         let view = super::recovery_only_view(loaded).expect("a pending recovery");
         assert!(view.files.is_empty());
         assert_eq!(view.read_seq, Some(41));
+        assert_eq!(view.stored_date, stored_date);
         assert_eq!(view.profile_id.as_deref(), Some("p"));
         let keys = std::collections::HashSet::from(["a.txt".to_string()]);
         assert_eq!(view.pending_recovery_keys, keys);
@@ -13718,6 +13743,7 @@ mod tests {
             withheld_keys: Default::default(),
             history_only_keys: Default::default(),
             read_seq: None,
+            stored_date: None,
         };
         index.files.insert(
             format!("sub{}b.txt", std::path::MAIN_SEPARATOR),
@@ -13765,6 +13791,7 @@ mod tests {
             withheld_keys: Default::default(),
             history_only_keys: Default::default(),
             read_seq: None,
+            stored_date: None,
         };
         // Sizes differ so "which one survived" is observable.
         index.files.insert(
@@ -13886,6 +13913,7 @@ mod tests {
             withheld_keys: Default::default(),
             history_only_keys: Default::default(),
             read_seq: None,
+            stored_date: None,
         };
         index.files.insert(
             "sub\\b.txt".to_string(),
@@ -13973,6 +14001,7 @@ mod tests {
             withheld_keys: Default::default(),
             history_only_keys: Default::default(),
             read_seq: None,
+            stored_date: None,
         };
         index.files.insert(
             "sub\\b.txt".to_string(),
@@ -14023,6 +14052,7 @@ mod tests {
             withheld_keys: Default::default(),
             history_only_keys: Default::default(),
             read_seq: None,
+            stored_date: None,
         };
         index.files.insert(
             format!("sub{}b.txt", std::path::MAIN_SEPARATOR),
@@ -14161,6 +14191,7 @@ mod tests {
             withheld_keys: Default::default(),
             history_only_keys: Default::default(),
             read_seq: None,
+            stored_date: None,
         };
         // A key that a rewrite would change, so "untouched" is observable.
         index.files.insert(
@@ -14202,6 +14233,7 @@ mod tests {
             withheld_keys: Default::default(),
             history_only_keys: Default::default(),
             read_seq: None,
+            stored_date: None,
         };
         index.files.insert(
             "file.txt".to_string(),
@@ -17454,6 +17486,7 @@ mod sync_intent_tests {
             .expect("the rebuilt view keeps the read point");
         assert!(rebuilt.files.is_empty(), "comparison history is cleared");
         assert_eq!(rebuilt.read_seq, Some(read_seq));
+        assert_eq!(rebuilt.stored_date, Some(stored.last_sync));
 
         // A concurrent KeepBoth run retires `f.txt` after the load.
         let kb_tokens = begin_intents_in(&mut conn, &pair, &["f.txt".to_string()]).unwrap();

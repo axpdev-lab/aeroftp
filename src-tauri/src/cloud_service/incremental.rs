@@ -1340,6 +1340,7 @@ impl CloudService {
             withheld_keys: self.still_withheld(&done, &config, Some(&index), update_policy),
             history_only_keys: Default::default(),
             read_seq: index.read_seq,
+            stored_date: None,
         };
 
         result.duration_secs = start.elapsed().as_secs();
