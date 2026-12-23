@@ -4447,15 +4447,38 @@ pub trait StorageProvider: Send + Sync {
         Err(ProviderError::NotSupported("resume_download".to_string()))
     }
 
-    /// Resume an upload from a given byte offset
-    async fn resume_upload(
+    /// Append `source` from `offset` on to a remote file that holds exactly
+    /// `offset` bytes. The caller proved that offset, so any other length
+    /// found here is an error before a byte is written, never a reason to
+    /// write somewhere else or to send the whole file: that is the caller's
+    /// decision. `source` is the open file the caller checked, not a path
+    /// another file can take meanwhile. Every provider that answers
+    /// [`Self::supports_resume_upload_append`] with true implements it.
+    async fn append_tail(
         &mut self,
-        _local_path: &str,
+        _source: std::fs::File,
         _remote_path: &str,
         _offset: u64,
         _on_progress: Option<Box<dyn Fn(u64, u64) + Send>>,
     ) -> Result<(), ProviderError> {
-        Err(ProviderError::NotSupported("resume_upload".to_string()))
+        Err(ProviderError::NotSupported("append_tail".to_string()))
+    }
+
+    /// Resume an upload from a given byte offset: [`Self::append_tail`] of the
+    /// file at `local_path`, where there is one.
+    async fn resume_upload(
+        &mut self,
+        local_path: &str,
+        remote_path: &str,
+        offset: u64,
+        on_progress: Option<Box<dyn Fn(u64, u64) + Send>>,
+    ) -> Result<(), ProviderError> {
+        if !self.supports_resume_upload_append() {
+            return Err(ProviderError::NotSupported("resume_upload".to_string()));
+        }
+        let source = std::fs::File::open(local_path).map_err(ProviderError::IoError)?;
+        self.append_tail(source, remote_path, offset, on_progress)
+            .await
     }
 
     /// Whether [`Self::delete_version`] removes a single version here: the

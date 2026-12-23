@@ -21,7 +21,9 @@ use tracing::warn;
 
 use crate::providers::types::{is_session_closed_error_message, ProviderError};
 use crate::providers::StorageProvider;
-use crate::transfer_dag::{held_file_id, CheckpointDestinationIdentity, CheckpointSourceIdentity};
+use crate::transfer_dag::{
+    held_file_id, modified_unix_nanos, CheckpointDestinationIdentity, CheckpointSourceIdentity,
+};
 
 /// Record schema. A record of any other schema proves nothing.
 const UPLOAD_RESUME_SCHEMA_VERSION: u32 = 1;
@@ -270,15 +272,8 @@ enum ResumeCheck {
     LostSession(ProviderError),
 }
 
-/// Plan one upload. `want_resume` is the caller's resume request (`--partial`
-/// or the GUI resume action); a record is written either way, so a plain
-/// upload killed halfway can be resumed by a later run that asks.
-///
-/// Two things are returned as an error: a lost session, and the same file
-/// being uploaded to the same place by someone else right now. Every other
-/// failure (a corrupt record, a mismatched window, a store that cannot write)
-/// plans a whole upload, because a resume must never be an error where a
-/// plain upload would work.
+/// [`reserve_upload`] and [`UploadReservation::plan`] in one, for a caller that
+/// has nothing to check in between.
 pub async fn plan_upload(
     provider: &mut dyn StorageProvider,
     store: Option<&UploadResumeStore>,
@@ -286,30 +281,93 @@ pub async fn plan_upload(
     remote_path: &str,
     want_resume: bool,
 ) -> Result<UploadPlan, ProviderError> {
+    reserve_upload(provider, store, local_path, remote_path)
+        .await?
+        .plan(provider, want_resume)
+        .await
+}
+
+/// One upload that is this caller's to make: no other one of the same file to
+/// the same destination runs while it is held. Taking it can wait for such an
+/// upload to end, and that one can have created the destination, so a caller
+/// that must not overwrite looks again before [`Self::plan`]. Until then the
+/// record of an earlier, interrupted upload is as that one left it.
+pub struct UploadReservation {
+    held: Option<HeldRecord>,
+    waited: bool,
+}
+
+/// The locked record, with what identifies the two sides of the upload.
+struct HeldRecord {
+    record_path: PathBuf,
+    lock: File,
+    local_path: String,
+    remote_path: String,
+    local_file: File,
+    source: CheckpointSourceIdentity,
+    destination: CheckpointDestinationIdentity,
+}
+
+impl UploadReservation {
+    /// Nothing to resume here, now or later: the whole file, no record.
+    fn without_record(waited: bool) -> Self {
+        Self { held: None, waited }
+    }
+
+    /// Whether another upload may have created the destination since the
+    /// caller looked. True as well when the record could not be had in the
+    /// end: the wait came before that failure.
+    pub fn may_have_waited(&self) -> bool {
+        self.waited
+    }
+
+    /// Give it up without uploading. The record of an earlier upload stays,
+    /// since its partial is still there to resume; the empty file that taking
+    /// the lock created does not.
+    pub fn release(self) {
+        let Some(held) = self.held else { return };
+        if held.lock.metadata().is_ok_and(|meta| meta.len() == 0) {
+            // Under the lock, as in `UploadTicket::completed`.
+            let _ = fs::remove_file(&held.record_path);
+        }
+    }
+}
+
+/// Reserve one upload, waiting up to [`LOCK_WAIT`] for another one of the same
+/// file to the same destination. That one still running is an error; every
+/// other failure (no store, a file that cannot be read) reserves an upload
+/// without a record, which goes whole, because a resume must never be an error
+/// where a plain upload would work.
+pub async fn reserve_upload(
+    provider: &mut dyn StorageProvider,
+    store: Option<&UploadResumeStore>,
+    local_path: &str,
+    remote_path: &str,
+) -> Result<UploadReservation, ProviderError> {
     // A provider without an append path never resumes: whole file, no
     // ticket, no extra request. This is also the crypt-overlay answer
     // (supports_resume_upload_append is false there), so a crypt-bound
     // upload writes no record and always re-encrypts whole.
     if !provider.supports_resume_upload_append() {
-        return Ok(whole_without_ticket());
+        return Ok(UploadReservation::without_record(false));
     }
 
     // A small source is re-sent whole. Local metadata only; no request.
     let local_size = match fs::metadata(local_path) {
         Ok(meta) => meta.len(),
-        Err(_) => return Ok(whole_without_ticket()),
+        Err(_) => return Ok(UploadReservation::without_record(false)),
     };
     if local_size < MIN_RESUME_SOURCE_SIZE {
-        return Ok(whole_without_ticket());
+        return Ok(UploadReservation::without_record(false));
     }
 
     let Some(store) = store else {
         warn!("upload-resume store unavailable; uploading {local_path} whole");
-        return Ok(whole_without_ticket());
+        return Ok(UploadReservation::without_record(false));
     };
     if let Err(e) = store.ensure_open() {
         warn!("upload-resume store unusable ({e}); uploading {local_path} whole");
-        return Ok(whole_without_ticket());
+        return Ok(UploadReservation::without_record(false));
     }
 
     // Source identity from ONE open handle: size, mtime and file id describe
@@ -318,18 +376,18 @@ pub async fn plan_upload(
     let local_abs = std::path::absolute(local_path)
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|_| local_path.to_string());
-    let mut local_file = match File::open(local_path) {
+    let local_file = match File::open(local_path) {
         Ok(file) => file,
-        Err(_) => return Ok(whole_without_ticket()),
+        Err(_) => return Ok(UploadReservation::without_record(false)),
     };
     let Some(source) = source_identity(&local_file, &local_abs) else {
-        return Ok(whole_without_ticket());
+        return Ok(UploadReservation::without_record(false));
     };
 
     // A target that cannot be told apart from another cannot be proven: two
     // different servers would share one record.
     let Some(target) = provider.resume_target() else {
-        return Ok(whole_without_ticket());
+        return Ok(UploadReservation::without_record(false));
     };
     let destination = CheckpointDestinationIdentity {
         provider: format!("{:?}", provider.provider_type()),
@@ -343,10 +401,10 @@ pub async fn plan_upload(
         Ok(path) => path,
         Err(e) => {
             warn!("upload-resume record name failed ({e}); uploading {local_path} whole");
-            return Ok(whole_without_ticket());
+            return Ok(UploadReservation::without_record(false));
         }
     };
-    let mut lock = match wait_for_record_lock(&record_path).await {
+    let lock = match wait_for_record_lock(&record_path).await {
         Ok(Some(file)) => file,
         // Still busy: writing next to that upload could leave a file that is
         // neither's, and both would report success.
@@ -358,69 +416,110 @@ pub async fn plan_upload(
         }
         Err(e) => {
             warn!("upload-resume record lock failed ({e}); uploading {local_path} whole");
-            return Ok(whole_without_ticket());
+            return Ok(UploadReservation::without_record(true));
         }
     };
+    Ok(UploadReservation {
+        held: Some(HeldRecord {
+            record_path,
+            lock,
+            local_path: local_path.to_string(),
+            remote_path: remote_path.to_string(),
+            local_file,
+            source,
+            destination,
+        }),
+        waited: true,
+    })
+}
 
-    // Read the existing record under the lock, so two processes never
-    // read-modify-write the same record at once.
-    let existing = read_record(&mut lock);
+impl UploadReservation {
+    /// Plan the reserved upload. `want_resume` is the caller's resume request
+    /// (`--partial` or the GUI resume action); a record is written either way,
+    /// so a plain upload killed halfway can be resumed by a later run that
+    /// asks.
+    ///
+    /// A lost session is returned as an error. Every other failure (a corrupt
+    /// record, a mismatched window, a store that cannot write) plans a whole
+    /// upload.
+    pub async fn plan(
+        self,
+        provider: &mut dyn StorageProvider,
+        want_resume: bool,
+    ) -> Result<UploadPlan, ProviderError> {
+        let Some(HeldRecord {
+            record_path,
+            mut lock,
+            local_path,
+            remote_path,
+            mut local_file,
+            source,
+            destination,
+        }) = self.held
+        else {
+            return Ok(whole_without_ticket());
+        };
 
-    if want_resume {
-        if let Some(record) = existing.as_ref() {
-            match check_resume(
-                provider,
-                remote_path,
-                record,
-                &source,
-                &destination,
-                &mut local_file,
-            )
-            .await
-            {
-                ResumeCheck::Resume(offset, remote_modified) => {
-                    return Ok(UploadPlan {
-                        action: UploadAction::Resume {
-                            offset,
-                            proof: ResumeProof {
-                                source,
-                                remote_modified,
+        // Read the existing record under the lock, so two processes never
+        // read-modify-write the same record at once.
+        let existing = read_record(&mut lock);
+
+        if want_resume {
+            if let Some(record) = existing.as_ref() {
+                match check_resume(
+                    provider,
+                    &remote_path,
+                    record,
+                    &source,
+                    &destination,
+                    &mut local_file,
+                )
+                .await
+                {
+                    ResumeCheck::Resume(offset, remote_modified) => {
+                        return Ok(UploadPlan {
+                            action: UploadAction::Resume {
+                                offset,
+                                proof: ResumeProof {
+                                    source,
+                                    remote_modified,
+                                },
                             },
-                        },
-                        ticket: Some(UploadTicket {
-                            record_path,
-                            _lock: lock,
-                        }),
-                    });
+                            ticket: Some(UploadTicket {
+                                record_path,
+                                _lock: lock,
+                            }),
+                        });
+                    }
+                    ResumeCheck::LostSession(e) => return Err(e),
+                    ResumeCheck::Whole => {}
                 }
-                ResumeCheck::LostSession(e) => return Err(e),
-                ResumeCheck::Whole => {}
             }
         }
-    }
 
-    // Whole path: stat the remote, then write a fresh record BEFORE the
-    // upload starts. The stat feeds only the record; its failure never
-    // stops the upload, it just makes the record prove less.
-    let remote_before = remote_before_upload(provider, remote_path).await;
-    let record = UploadResumeRecord {
-        schema_version: UPLOAD_RESUME_SCHEMA_VERSION,
-        source,
-        destination,
-        remote_before,
-    };
-    if let Err(e) = write_record(&mut lock, &record) {
-        // A store failure never fails the upload: whole file, no ticket.
-        warn!("cannot write upload-resume record ({e}); uploading {local_path} whole");
-        return Ok(whole_without_ticket());
+        // Whole path: stat the remote, then write a fresh record BEFORE the
+        // upload starts. The stat feeds only the record; its failure never
+        // stops the upload, it just makes the record prove less.
+        let remote_before = remote_before_upload(provider, &remote_path).await;
+        let record = UploadResumeRecord {
+            schema_version: UPLOAD_RESUME_SCHEMA_VERSION,
+            source,
+            destination,
+            remote_before,
+        };
+        if let Err(e) = write_record(&mut lock, &record) {
+            // A store failure never fails the upload: whole file, no ticket.
+            warn!("cannot write upload-resume record ({e}); uploading {local_path} whole");
+            return Ok(whole_without_ticket());
+        }
+        Ok(UploadPlan {
+            action: UploadAction::Whole,
+            ticket: Some(UploadTicket {
+                record_path,
+                _lock: lock,
+            }),
+        })
     }
-    Ok(UploadPlan {
-        action: UploadAction::Whole,
-        ticket: Some(UploadTicket {
-            record_path,
-            _lock: lock,
-        }),
-    })
 }
 
 /// What the remote holds now. A server can refuse the size of a missing file
@@ -455,11 +554,7 @@ fn source_identity(file: &File, local_abs: &str) -> Option<CheckpointSourceIdent
     Some(CheckpointSourceIdentity {
         local_path: local_abs.to_string(),
         size: meta.len(),
-        modified_unix_nanos: meta
-            .modified()
-            .ok()
-            .and_then(|stamp| stamp.duration_since(UNIX_EPOCH).ok())
-            .map(|stamp| stamp.as_nanos()),
+        modified_unix_nanos: modified_unix_nanos(&meta),
         file_id: held_file_id(file),
     })
 }
@@ -503,15 +598,16 @@ async fn wait_for_record_lock(path: &Path) -> Result<Option<File>, String> {
 }
 
 /// Append the tail of the local file at `offset`, holding both files to the
-/// proof: the provider is handed a path and an offset, not the files that were
-/// checked.
+/// proof.
 ///
-/// Before the append the local file must be the one that was checked, and the
-/// remote one must still have the modification time it had then; otherwise
-/// nothing is sent. No protocol here appends on a condition, so a writer that
-/// lands between that question and the append is looked for afterwards: the
-/// windows the plan compared are read again. The local file is checked last,
-/// since its tail may have come from a version that took its place meanwhile.
+/// Before the append the remote file must still have the modification time it
+/// had when it was checked, and the local one must be the file that was
+/// checked; otherwise nothing is sent. The provider is handed that open file,
+/// so one put at its path meanwhile sends nothing either, and it writes only
+/// at the proved offset. No protocol here appends on a condition, so a writer
+/// that lands between the last question and the append is looked for
+/// afterwards: the windows the plan compared are read again, and the local
+/// file, which can have been edited in place, is checked last.
 /// A failure is reported, never a success; a rerun plans from what is there.
 /// As in the plan, bytes outside the windows are not compared.
 pub async fn append_and_check(
@@ -532,20 +628,22 @@ pub async fn append_and_check(
             "{remote_path} was changed while its upload was being resumed: upload it again whole"
         ))
     };
-    if !source_is(local_path, &proof.source) {
-        return Err(source_changed());
-    }
     if proof.remote_modified.is_some()
         && provider.stat(remote_path).await?.modified != proof.remote_modified
     {
         return Err(remote_changed());
     }
-    provider
-        .resume_upload(local_path, remote_path, offset, on_progress)
-        .await?;
+    // After the last wait, and on the handle that is sent.
     let mut local_file = File::open(local_path).map_err(ProviderError::IoError)?;
+    if !is_source(&local_file, &proof.source) {
+        return Err(source_changed());
+    }
+    let source = local_file.try_clone().map_err(ProviderError::IoError)?;
+    provider
+        .append_tail(source, remote_path, offset, on_progress)
+        .await?;
     let same_bytes = windows_match(provider, remote_path, &mut local_file, offset).await?;
-    if !source_is(local_path, &proof.source) {
+    if !File::open(local_path).is_ok_and(|file| is_source(&file, &proof.source)) {
         return Err(source_changed());
     }
     if !same_bytes {
@@ -554,12 +652,9 @@ pub async fn append_and_check(
     Ok(())
 }
 
-/// Whether the file at `local_path` is still the one identified.
-fn source_is(local_path: &str, checked: &CheckpointSourceIdentity) -> bool {
-    File::open(local_path)
-        .ok()
-        .and_then(|file| source_identity(&file, &checked.local_path))
-        .is_some_and(|current| same_source(checked, &current))
+/// Whether the open file is the one identified, unchanged since.
+fn is_source(file: &File, checked: &CheckpointSourceIdentity) -> bool {
+    source_identity(file, &checked.local_path).is_some_and(|current| same_source(checked, &current))
 }
 
 /// Whether `path` still names the open file.
@@ -650,10 +745,11 @@ async fn check_resume(
 
 /// Same source: path, size and mtime equal, and the file ids equal when
 /// both are known. A record written where the id is unknown proves less,
-/// not more.
+/// not more. An unknown mtime equals nothing: an edit would not show.
 fn same_source(recorded: &CheckpointSourceIdentity, current: &CheckpointSourceIdentity) -> bool {
     recorded.local_path == current.local_path
         && recorded.size == current.size
+        && recorded.modified_unix_nanos.is_some()
         && recorded.modified_unix_nanos == current.modified_unix_nanos
         && match (recorded.file_id, current.file_id) {
             (Some(a), Some(b)) => a == b,
@@ -772,6 +868,8 @@ mod tests {
         size_error: Option<SizeError>,
         /// The modification time `stat` tells, if any.
         modified: Option<String>,
+        /// Runs once while `stat` is being answered.
+        during_stat: Option<Box<dyn FnOnce() + Send>>,
         /// Runs once while an append is being stored.
         during_resume: Option<Box<dyn FnOnce() + Send>>,
     }
@@ -884,7 +982,10 @@ mod tests {
             Ok(())
         }
         async fn stat(&mut self, path: &str) -> Result<RemoteEntry, ProviderError> {
-            let st = self.state.lock().unwrap();
+            let mut st = self.state.lock().unwrap();
+            if let Some(meanwhile) = st.during_stat.take() {
+                meanwhile();
+            }
             let bytes = st
                 .files
                 .get(path)
@@ -936,14 +1037,17 @@ mod tests {
             let end = ((offset + len) as usize).min(bytes.len()).max(start);
             Ok(bytes[start..end].to_vec())
         }
-        async fn resume_upload(
+        async fn append_tail(
             &mut self,
-            local_path: &str,
+            mut source: File,
             remote_path: &str,
             offset: u64,
             _on_progress: Option<Box<dyn Fn(u64, u64) + Send>>,
         ) -> Result<(), ProviderError> {
-            let local = std::fs::read(local_path).map_err(ProviderError::IoError)?;
+            let mut local = Vec::new();
+            source
+                .read_to_end(&mut local)
+                .map_err(ProviderError::IoError)?;
             let mut st = self.state.lock().unwrap();
             st.resume_offsets.push(offset);
             if let Some(meanwhile) = st.during_resume.take() {
@@ -1470,10 +1574,11 @@ mod tests {
 
     /// The remote partial, or the local file, that changed after the check is
     /// not the one that was proved: nothing is appended, whatever the bytes of
-    /// the windows and the length say.
+    /// the windows and the length say. The last chance to take the place of
+    /// the local file is while the server answers for the remote one.
     #[tokio::test]
     async fn a_file_changed_between_the_check_and_the_append_gets_nothing() {
-        for change_remote in [true, false] {
+        for change in ["remote", "local", "local while the remote is asked"] {
             let local_dir = tempfile::tempdir().unwrap();
             let store_dir = tempfile::tempdir().unwrap();
             let bytes = content(18 * 1024 * 1024, 3);
@@ -1493,23 +1598,30 @@ mod tests {
             let UploadAction::Resume { offset, proof } = plan.action else {
                 panic!("its own partial resumes");
             };
-            if change_remote {
-                state.lock().unwrap().modified = Some("2026-12-23 08:00:01".to_string());
-            } else {
-                replace_keeping_size_and_time(&local);
+            match change {
+                "remote" => {
+                    state.lock().unwrap().modified = Some("2026-12-23 08:00:01".to_string())
+                }
+                "local" => replace_keeping_size_and_time(&local),
+                _ => {
+                    let replaced = local.clone();
+                    state.lock().unwrap().during_stat =
+                        Some(Box::new(move || replace_keeping_size_and_time(&replaced)));
+                }
             }
             let outcome =
                 append_and_check(&mut provider, &local, "/big.bin", offset, &proof, None).await;
             assert!(
                 matches!(&outcome, Err(ProviderError::TransferFailed(m)) if m.contains("was changed")),
-                "remote={change_remote}: {outcome:?}"
+                "{change}: {outcome:?}"
             );
-            assert!(state.lock().unwrap().resume_offsets.is_empty());
+            assert!(state.lock().unwrap().resume_offsets.is_empty(), "{change}");
         }
     }
 
-    /// The provider opens the local path by itself: a version put there while
-    /// the tail is being sent may have supplied it, which no window shows.
+    /// A version put at the local path while the tail is being sent is not
+    /// what was uploaded, and an edit in place may have supplied some of the
+    /// tail, which no window shows: neither is a success.
     #[tokio::test]
     async fn a_source_replaced_during_the_append_is_reported() {
         let local_dir = tempfile::tempdir().unwrap();
@@ -1533,6 +1645,78 @@ mod tests {
             matches!(&outcome, Err(ProviderError::TransferFailed(m)) if m.contains("was changed")),
             "{outcome:?}"
         );
+    }
+
+    /// Two times before 1970 are two times: an edit in place that keeps the
+    /// size, outside the windows, is seen by its time alone.
+    #[tokio::test]
+    async fn an_edit_of_a_source_dated_before_1970_uploads_whole() {
+        let local_dir = tempfile::tempdir().unwrap();
+        let store_dir = tempfile::tempdir().unwrap();
+        let mut bytes = content(18 * 1024 * 1024, 3);
+        let local = local_file(local_dir.path(), "old.bin", &bytes);
+        let dated = |secs| set_mtime(Path::new(&local), UNIX_EPOCH - Duration::from_secs(secs));
+        dated(200);
+        let store = UploadResumeStore::new(store_dir.path());
+        let (mut provider, state) = MockProvider::new(true);
+        let r = 8 * 1024 * 1024;
+        seed_interrupted(&store, &mut provider, &local, "/old.bin").await;
+        let partial = bytes[..r].to_vec();
+        state
+            .lock()
+            .unwrap()
+            .files
+            .insert("/old.bin".to_string(), partial);
+        // Untouched, it still resumes.
+        let plan = plan_upload(&mut provider, Some(&store), &local, "/old.bin", true)
+            .await
+            .expect("plan");
+        assert!(matches!(plan.action, UploadAction::Resume { .. }));
+        drop(plan);
+
+        bytes[1024 * 1024] ^= 0xff;
+        std::fs::write(&local, &bytes).unwrap();
+        dated(100);
+        let plan = plan_upload(&mut provider, Some(&store), &local, "/old.bin", true)
+            .await
+            .expect("plan");
+        assert!(matches!(plan.action, UploadAction::Whole), "{plan:?}");
+    }
+
+    /// An upload given up after its reservation leaves the record of the one
+    /// it waited for, whose partial can still be resumed, and no file of its
+    /// own where there was none.
+    #[tokio::test]
+    async fn a_released_reservation_keeps_the_record_of_the_upload_before_it() {
+        let local_dir = tempfile::tempdir().unwrap();
+        let store_dir = tempfile::tempdir().unwrap();
+        let bytes = content(18 * 1024 * 1024, 3);
+        let local = local_file(local_dir.path(), "big.bin", &bytes);
+        let store = UploadResumeStore::new(store_dir.path());
+        let (mut provider, state) = MockProvider::new(true);
+
+        let first = reserve_upload(&mut provider, Some(&store), &local, "/big.bin")
+            .await
+            .expect("reserve");
+        assert!(first.may_have_waited());
+        first.release();
+        assert!(record_files(&store).is_empty());
+
+        seed_interrupted(&store, &mut provider, &local, "/big.bin").await;
+        let r = 8 * 1024 * 1024;
+        state
+            .lock()
+            .unwrap()
+            .files
+            .insert("/big.bin".to_string(), bytes[..r].to_vec());
+        reserve_upload(&mut provider, Some(&store), &local, "/big.bin")
+            .await
+            .expect("reserve")
+            .release();
+        let plan = plan_upload(&mut provider, Some(&store), &local, "/big.bin", true)
+            .await
+            .expect("plan");
+        assert!(matches!(plan.action, UploadAction::Resume { offset, .. } if offset == r as u64));
     }
 
     /// Another port, or an account that differs only in case, is another

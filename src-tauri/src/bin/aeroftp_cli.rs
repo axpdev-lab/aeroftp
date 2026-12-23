@@ -12348,30 +12348,26 @@ async fn upload_transfer_on(
             // An append-resume runs only on the proof a local record gives;
             // everything else uploads the whole file.
             let store = cli_upload_resume_store();
-            match ftp_client_gui_lib::upload_resume::plan_upload(
+            let reservation = ftp_client_gui_lib::upload_resume::reserve_upload(
                 provider,
                 store.as_ref(),
                 &local_path,
                 &remote_path,
-                cli.partial,
             )
-            .await
-            {
+            .await?;
+            // It can have waited for another upload of this file to end, and
+            // that one created the destination, whole or not.
+            if checked_guard && reservation.may_have_waited() {
+                if let Err(e) =
+                    refuse_existing_remote(provider, &local_path, &remote_path, cli).await
+                {
+                    reservation.release();
+                    refused = Some(e);
+                    return Ok(());
+                }
+            }
+            match reservation.plan(provider, cli.partial).await {
                 Ok(plan) => {
-                    // The plan can have waited for another upload of this file
-                    // to end, and that one created the destination.
-                    if let (true, Some(_)) = (checked_guard, &plan.ticket) {
-                        if let Err(e) =
-                            refuse_existing_remote(provider, &local_path, &remote_path, cli).await
-                        {
-                            // Nothing was sent: no resume to prove.
-                            if let Some(ticket) = plan.ticket {
-                                ticket.completed();
-                            }
-                            refused = Some(e);
-                            return Ok(());
-                        }
-                    }
                     let result = match plan.action {
                         ftp_client_gui_lib::upload_resume::UploadAction::Resume {
                             offset,
@@ -41779,24 +41775,23 @@ async fn cmd_put(
     } else {
         use ftp_client_gui_lib::upload_resume::UploadAction;
         let store = cli_upload_resume_store();
-        let planned = run_until_interrupted(
+        let reserved = run_until_interrupted(
             &cancelled,
-            ftp_client_gui_lib::upload_resume::plan_upload(
+            ftp_client_gui_lib::upload_resume::reserve_upload(
                 provider.as_mut(),
                 store.as_ref(),
                 local,
                 remote_path,
-                cli.partial,
             ),
         )
         .await
         .unwrap_or_else(|| Err(interrupted_by_user()));
-        match planned {
-            Err(e) => (provider, Err(e)),
-            Ok(plan) => {
-                // The plan can have waited for another upload of this file to
-                // end, and that one created the destination: ask again.
-                if (no_clobber || cli.immutable) && plan.ticket.is_some() {
+        let planned = match reserved {
+            Err(e) => Err(e),
+            Ok(reservation) => {
+                // It can have waited for another upload of this file to end,
+                // and that one created the destination, whole or not: ask again.
+                if (no_clobber || cli.immutable) && reservation.may_have_waited() {
                     let exists = run_until_interrupted(
                         &cancelled,
                         skip_if_destination_exists(
@@ -41814,10 +41809,7 @@ async fn cmd_put(
                     )
                     .await;
                     if exists != Some(None) {
-                        // Nothing was sent: no resume to prove.
-                        if let Some(ticket) = plan.ticket {
-                            ticket.completed();
-                        }
+                        reservation.release();
                         if let Some(pb) = pb {
                             pb.finish_and_clear();
                         }
@@ -41829,6 +41821,14 @@ async fn cmd_put(
                         return code;
                     }
                 }
+                run_until_interrupted(&cancelled, reservation.plan(provider.as_mut(), cli.partial))
+                    .await
+                    .unwrap_or_else(|| Err(interrupted_by_user()))
+            }
+        };
+        match planned {
+            Err(e) => (provider, Err(e)),
+            Ok(plan) => {
                 let (provider, res) = match plan.action {
                     UploadAction::Resume { offset, proof } => {
                         let res = run_until_interrupted(
@@ -108035,12 +108035,20 @@ mod tests {
 
     /// An upload that waits for another one of the same file checks again,
     /// when the wait ends, that it would not overwrite: the other one created
-    /// the destination after the first check. Single and recursive path.
+    /// the destination after the first check. It does so too when the record it
+    /// waited for cannot be had in the end, and, when the other upload was cut
+    /// halfway, it leaves the record that upload can be resumed with. Single
+    /// and recursive path.
     #[test]
     fn an_immutable_put_checks_again_after_waiting_for_another_upload() {
         use ftp_client_gui_lib::providers::directory::DirectoryProvider;
+        use ftp_client_gui_lib::upload_resume::UploadAction;
         use ftp_client_gui_lib::upload_resume::{plan_upload, UploadResumeStore};
-        for single in [true, false] {
+        for (single, other) in [true, false]
+            .into_iter()
+            .flat_map(|single| ["done", "store lost", "cut"].map(|other| (single, other)))
+        {
+            let case = format!("single={single}, the other upload: {other}");
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path().join("remote");
             std::fs::create_dir(&root).unwrap();
@@ -108111,15 +108119,34 @@ mod tests {
                                 .await;
                                 match outcome {
                                     Err(e) if e.message.starts_with(UPLOAD_SKIP_PREFIX) => 9,
+                                    Err(e) if e.message.starts_with(UPLOAD_REFUSED_PREFIX) => 4,
                                     Err(e) => panic!("{}", e.message),
                                     Ok(()) => 0,
                                 }
                             };
                             let finish = async {
                                 tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                                let ticket = running.ticket.expect("ticket");
+                                if other == "cut" {
+                                    // The beginning of the same file.
+                                    std::fs::write(
+                                        root.join("big.bin"),
+                                        vec![1u8; 8 * 1024 * 1024],
+                                    )
+                                    .unwrap();
+                                    drop(ticket);
+                                    return;
+                                }
                                 std::fs::write(root.join("big.bin"), vec![2u8; 17 * 1024 * 1024])
                                     .unwrap();
-                                running.ticket.expect("ticket").completed();
+                                let record =
+                                    std::fs::read_dir(&store).unwrap().next().unwrap().unwrap();
+                                ticket.completed();
+                                if other == "store lost" {
+                                    // A folder in the record's place: it can
+                                    // be neither locked nor written.
+                                    std::fs::create_dir(record.path()).unwrap();
+                                }
                             };
                             tokio::join!(put, finish).0
                         })
@@ -108128,9 +108155,25 @@ mod tests {
                     .join()
                     .unwrap()
             });
-            assert_eq!(code, 9, "single={single}");
             let kept = std::fs::read(root.join("big.bin")).unwrap();
-            assert!(kept.iter().all(|b| *b == 2), "single={single}: overwritten");
+            if other != "cut" {
+                assert_eq!(code, 9, "{case}");
+                assert!(kept.iter().all(|b| *b == 2), "{case}: overwritten");
+                continue;
+            }
+            // Another size than the source: refused, not skipped.
+            assert_eq!(code, 4, "{case}");
+            assert_eq!(kept.len(), 8 * 1024 * 1024, "{case}: written to");
+            let later = tokio::runtime::Runtime::new().unwrap().block_on(async {
+                let mut provider = DirectoryProvider::local(root.clone());
+                provider.connect().await.unwrap();
+                let store = UploadResumeStore::new(&store);
+                plan_upload(&mut provider, Some(&store), &local, "/big.bin", true).await
+            });
+            assert!(
+                matches!(&later, Ok(plan) if matches!(plan.action, UploadAction::Resume { .. })),
+                "{case}: {later:?}"
+            );
         }
     }
 

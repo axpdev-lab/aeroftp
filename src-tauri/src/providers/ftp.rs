@@ -2902,6 +2902,9 @@ impl StorageProvider for FtpProvider {
         let guard = AbandonGuard::arm(&self.abandoned_command);
         let outcome: Result<RemoteEntry, ProviderError> = async {
             self.redial_if_a_reply_is_pending().await?;
+            // The read before it can have ended the session with its bytes
+            // already in hand (`read_range`): dialled again, as it does.
+            self.ensure_connected().await?;
             match self.stat_inner(path).await {
                 Ok(entry) => Ok(entry),
                 Err(err) if Self::read_may_redial(&err) => {
@@ -2923,6 +2926,8 @@ impl StorageProvider for FtpProvider {
         let guard = AbandonGuard::arm(&self.abandoned_command);
         let outcome: Result<u64, ProviderError> = async {
             self.redial_if_a_reply_is_pending().await?;
+            // As in `stat`.
+            self.ensure_connected().await?;
             match self.size_inner(path).await {
                 Ok(size) => Ok(size),
                 Err(err) if Self::read_may_redial(&err) => {
@@ -3247,9 +3252,9 @@ impl StorageProvider for FtpProvider {
         outcome
     }
 
-    async fn resume_upload(
+    async fn append_tail(
         &mut self,
-        local_path: &str,
+        source: std::fs::File,
         remote_path: &str,
         offset: u64,
         on_progress: Option<Box<dyn Fn(u64, u64) + Send>>,
@@ -3263,19 +3268,13 @@ impl StorageProvider for FtpProvider {
             self.redial_if_a_reply_is_pending().await?;
             use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
-            let total_size = tokio::fs::metadata(local_path)
-                .await
-                .map_err(ProviderError::IoError)?
-                .len();
+            let mut file = tokio::fs::File::from_std(source);
+            let total_size = file.metadata().await.map_err(ProviderError::IoError)?.len();
 
             if offset >= total_size {
                 return Ok(()); // Nothing to upload
             }
 
-            // Open file and seek to offset for streaming append
-            let mut file = tokio::fs::File::open(local_path)
-                .await
-                .map_err(ProviderError::IoError)?;
             file.seek(std::io::SeekFrom::Start(offset))
                 .await
                 .map_err(ProviderError::IoError)?;
@@ -3363,11 +3362,13 @@ impl StorageProvider for FtpProvider {
 
             // The file can still have grown between that check and the APPE,
             // and the 226 does not say where the tail landed: only the length
-            // does. One question that failed is asked again on a session that
-            // answers; without an answer the resume is not a success.
+            // does. One question that failed is asked again on a new session,
+            // since a server that is closing this one (421) answers nothing
+            // more on it; without an answer the resume is not a success.
             let stored = match self.size_inner(remote_path).await {
                 Ok(stored) => stored,
                 Err(_) => {
+                    self.stream = None;
                     self.ensure_connected().await?;
                     self.size_inner(remote_path).await.map_err(|e| {
                         ProviderError::TransferFailed(format!(
@@ -11511,8 +11512,9 @@ mod transfer_verdict_tests {
 
     /// What SIZE answers for `/held-N.bin` (N bytes) and for
     /// `/held-N-then-M.bin` (N the first time, M later, and so on), so a test
-    /// states in the name what the server holds. A size of `silence` is never answered.
-    /// Any other path gets no size.
+    /// states in the name what the server holds. A size of `silence` is never
+    /// answered; `gone` is a 421, after which the server closes the session
+    /// (see `serve`). Any other path gets no size.
     fn held_size_reply(line: &str, log: &[String]) -> String {
         let sizes = line
             .split_once("/held-")
@@ -11525,6 +11527,9 @@ mod transfer_verdict_tests {
         let size = sizes[asked.clamp(1, sizes.len()) - 1];
         if size == "silence" {
             return String::new();
+        }
+        if size == "gone" {
+            return "421 closing\r\n".to_string();
         }
         format!("213 {size}\r\n")
     }
@@ -11613,7 +11618,7 @@ mod transfer_verdict_tests {
                 }
                 _ => "200 ok\r\n".to_string(),
             };
-            if write.write_all(reply.as_bytes()).await.is_err() {
+            if write.write_all(reply.as_bytes()).await.is_err() || reply.starts_with("421") {
                 return;
             }
         }
@@ -12442,6 +12447,39 @@ mod transfer_verdict_tests {
         assert_eq!(log.iter().filter(|l| l.starts_with("APPE")).count(), 1);
     }
 
+    /// So does the question that comes before the append: the resume asks the
+    /// modification time, and a plan the size, right after that same read.
+    #[tokio::test]
+    async fn stat_and_size_dial_again_when_the_read_before_ended_the_session() {
+        for ask in ["stat", "size"] {
+            // One server each: a listing it never serves leaves its data
+            // connection waiting, and the next read would be answered on it.
+            let (port, _) = scripted_server(Script {
+                retr_payload: b"0123".to_vec(),
+                retr_reply: "",
+                retr_reply_after_early_close: "",
+                stor_reply: "226 done\r\n",
+                stor_stalls: false,
+                stor_abor_late: false,
+            })
+            .await;
+            let mut provider = connected(port).await;
+            provider.read_range("/held-4.bin", 0, 4).await.unwrap();
+            assert!(provider.stream.is_none(), "the read kept the session");
+            if ask == "size" {
+                assert_eq!(provider.size("/held-4.bin").await.unwrap(), 4);
+            } else {
+                // This server lists nothing: what counts is that it was asked.
+                let asked = provider.stat("/held-4.bin").await;
+                assert!(
+                    !matches!(asked, Err(ProviderError::NotConnected)),
+                    "{asked:?}"
+                );
+            }
+            assert!(provider.stream.is_some(), "{ask}: no session was dialled");
+        }
+    }
+
     /// A SIZE the server never answers ends by itself and takes the session,
     /// whose reply is still owed. Before the append nothing is sent. After it
     /// the length is asked once more on a new session: it can show a tail that
@@ -12475,6 +12513,8 @@ mod transfer_verdict_tests {
                 Some("holds 12 bytes"),
             ),
             ("/held-4-then-silence-then-10.bin", 1, None),
+            // A session that answers with its own end: asked on another one.
+            ("/held-4-then-gone-then-10.bin", 1, None),
         ] {
             let mut provider = connected(port).await;
             let outcome = tokio::time::timeout(
