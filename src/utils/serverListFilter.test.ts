@@ -139,7 +139,7 @@ describe('deriveProviderId Neon and Puter host boundaries', () => {
     const webdav = (host: string) => ({ name: 's', host, username: '', protocol: 'webdav' as const });
 
     it('classifies Neon per-branch endpoints', () => {
-        expect(deriveProviderId(s3('br-misty-pine-bagvej1p.storage.c-8.eu-central-1.aws.neon.tech'))).toBe('neon-s3');
+        expect(deriveProviderId(s3('br-quiet-river-a1b2c3d4.storage.c-1.eu-central-1.aws.neon.tech'))).toBe('neon-s3');
         expect(deriveProviderId(s3('https://br-x.storage.c-1.us-east-1.aws.neon.tech:443/bucket'))).toBe('neon-s3');
     });
 

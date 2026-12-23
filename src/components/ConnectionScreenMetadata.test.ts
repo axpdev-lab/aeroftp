@@ -787,6 +787,130 @@ describe('an S3 endpoint the user must type is in the main form, not under Advan
     });
 });
 
+describe('Fetch asks for the S3 endpoint before it can list buckets', () => {
+    let handed: ConnectionParams | undefined;
+    async function renderS3(provider: ProviderConfig, filled: Partial<ConnectionParams> = {}) {
+        function Harness() {
+            const [params, setParams] = useState<ConnectionParams>({
+                protocol: 's3', providerId: provider.id, server: '', username: 'key', password: 'secret', ...filled,
+            });
+            handed = params;
+            const [dirs, setDirs] = useState({ remoteDir: '', localDir: '' });
+            return React.createElement(ConnectionScreen, {
+                connectionParams: params,
+                quickConnectDirs: dirs,
+                loading: false,
+                onConnectionParamsChange: setParams,
+                onQuickConnectDirsChange: setDirs,
+                onConnect: vi.fn(),
+            });
+        }
+        await act(async () => root.render(React.createElement(Harness)));
+    }
+    const fetchButton = () => [...container.querySelectorAll('button')]
+        .find(element => element.textContent?.includes('connection.discovery.fetch'))!;
+    const asksForEndpoint = () => container.textContent?.includes('toast.fillEndpointCreds');
+    const discoveries = () => mocks.invoke.mock.calls.filter(([command]) => command === 'provider_discover_targets');
+
+    // The endpoint is typed, or built from an account ID that is typed (R2).
+    const typed = PROVIDERS.filter(provider => provider.protocol === 's3' && !provider.isGeneric
+        && (presetNeedsUserEndpoint(provider) || provider.fields?.some(field => field.key === 'accountId')));
+
+    it('covers the presets whose endpoint comes from the user', () => {
+        expect(typed.map(provider => provider.id).sort()).toEqual(
+            ['backblaze', 'cloudflare-r2', 'idrive-e2', 'minio', 'neon-s3', 'oracle-cloud', 'storj']);
+    });
+
+    it.each(typed.map(provider => [provider.id, provider] as const))('%s: blocked while empty, open once filled in', async (_id, provider) => {
+        await renderS3(provider);
+        expect(fetchButton().disabled).toBe(true);
+        expect(asksForEndpoint()).toBe(true);
+        await act(async () => fetchButton().click());
+        expect(discoveries()).toHaveLength(0);
+
+        await act(async () => root.unmount());
+        root = createRoot(container);
+        await renderS3(provider, { options: { endpoint: 'https://s3.example.test', accountId: 'account' } });
+        expect(fetchButton().disabled).toBe(false);
+        expect(asksForEndpoint()).toBe(false);
+    });
+
+    it.each(typed.map(provider => [provider.id, provider] as const))('%s: the bucket comes after the field it needs', async (_id, provider) => {
+        await renderS3(provider);
+        const needed = provider.fields!.find(field => field.key === 'accountId')
+            ?? provider.fields!.find(field => field.key === 'endpoint')!;
+        const labels = [...container.querySelectorAll('label')].map(element => element.textContent?.trim() || '');
+        const at = labels.findIndex(text => text.startsWith(needed.label!));
+        const bucket = labels.indexOf(provider.fields!.find(field => field.key === 'bucket')!.label!);
+        expect(at).toBeGreaterThanOrEqual(0);
+        expect(bucket).toBeGreaterThan(at);
+    });
+
+    const r2 = PROVIDERS.find(provider => provider.id === 'cloudflare-r2')!;
+    const accountIdInput = () => [...container.querySelectorAll('label')]
+        .find(element => element.textContent?.trim().startsWith(r2.fields!.find(field => field.key === 'accountId')!.label!))!
+        .parentElement!.parentElement!.querySelector<HTMLInputElement>('input')!;
+    const type = (input: HTMLInputElement, value: string) => act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, value);
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+
+    it.each(['', '   '])('closes again when the R2 account ID is cleared to "%s", and drops the host it built', async (cleared) => {
+        await renderS3(r2);
+        await type(accountIdInput(), 'account');
+        expect(handed?.options?.endpoint).toBe('account.r2.cloudflarestorage.com');
+        expect(fetchButton().disabled).toBe(false);
+
+        await type(accountIdInput(), cleared);
+        expect(handed?.options?.endpoint).toBe('');
+        expect(fetchButton().disabled).toBe(true);
+        expect(asksForEndpoint()).toBe(true);
+        await act(async () => fetchButton().click());
+        expect(discoveries()).toHaveLength(0);
+    });
+
+    it('does not fall back to the server an imported R2 profile came with once the account ID is cleared', async () => {
+        await renderS3(r2, { server: 'imported.r2.cloudflarestorage.com' });
+        expect(fetchButton().disabled).toBe(false);
+        await type(accountIdInput(), 'other');
+        expect(handed?.options?.endpoint).toBe('other.r2.cloudflarestorage.com');
+
+        await type(accountIdInput(), '');
+        expect(handed?.server).toBe('');
+        expect(resolveProfileS3Location(r2.id, handed?.options, handed?.server).endpoint).toBeNull();
+        expect(fetchButton().disabled).toBe(true);
+        await act(async () => fetchButton().click());
+        expect(discoveries()).toHaveLength(0);
+    });
+
+    it('stays open for an R2 endpoint that came without an account ID', async () => {
+        await renderS3(r2, { options: { endpoint: 'https://r2.example.test' } });
+        expect(accountIdInput().value).toBe('');
+        expect(fetchButton().disabled).toBe(false);
+    });
+
+    it('stays closed when the R2 endpoint is unlocked with no account ID', async () => {
+        await renderS3(r2);
+        const edit = [...accountIdInput().parentElement!.parentElement!.querySelectorAll('button')]
+            .find(element => element.textContent?.includes('common.edit'))!;
+        await act(async () => edit.click());
+        expect(handed?.options?.endpoint).toBe('');
+        expect(fetchButton().disabled).toBe(true);
+    });
+
+    it('takes the endpoint an imported profile carries in its server', async () => {
+        await renderS3(PROVIDERS.find(provider => provider.id === 'minio')!, { server: 'minio.example.test' });
+        expect(fetchButton().disabled).toBe(false);
+    });
+
+    it.each(['amazon-s3', 'custom-s3', 'tigris', 'wasabi'])('%s needs nothing typed', async (id) => {
+        const provider = PROVIDERS.find(candidate => candidate.id === id)!;
+        await renderS3(provider, { options: { region: provider.fields?.find(field => field.key === 'region')?.options?.[0]?.value ?? 'eu-west-1' } });
+        expect(fetchButton().disabled).toBe(false);
+        expect(asksForEndpoint()).toBe(false);
+    });
+});
+
 describe('the S3 Advanced menu holds Path-Style URLs on every preset that shows an endpoint row', () => {
     async function renderS3(provider: ProviderConfig) {
         function Harness() {

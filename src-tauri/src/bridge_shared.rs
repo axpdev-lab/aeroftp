@@ -1470,13 +1470,21 @@ fn split_endpoint_url(raw: &str, s3_path_style: bool) -> Result<ExportEndpoint, 
     })
 }
 
+/// Whether a profile is native B2: imported from another tool, it is stored as
+/// S3 with the `backblaze-b2` preset and no server. The formats with a B2 form
+/// of their own write that, and need no S3 endpoint for it.
+pub fn is_native_b2(protocol: &str, provider_id: Option<&str>) -> bool {
+    protocol == "s3" && provider_id.is_some_and(|id| id.trim() == "backblaze-b2")
+}
+
 /// Resolve where a WebDAV or S3 profile connects, for an exporter.
 ///
 /// `Ok(None)` means the profile has no endpoint of its own: an S3 profile on
 /// AWS, where each tool's default is the right one; every other protocol,
 /// whose `host` is already a bare host name. `Err` means the profile's
-/// address cannot be parsed, and the exporter should skip it with the
-/// reason rather than write an address that points somewhere else.
+/// address cannot be parsed, or that a service preset (MinIO, Neon, ...) has
+/// none at all, and the exporter should skip it with the reason rather than
+/// write an address that points somewhere else.
 pub fn resolve_export_endpoint(
     protocol: &str,
     host: &str,
@@ -1563,9 +1571,17 @@ pub fn resolve_export_endpoint_with_path_style(
                 crate::providers::types::s3_endpoint_and_path_style(&config);
             match endpoint {
                 Some(ep) => split_endpoint_url(&ep, path_style).map(|ep| (Some(ep), path_style)),
-                // No endpoint of its own (AWS itself): the path-style flag is
-                // still the one the connection uses, so return it with None.
-                None => Ok((None, path_style)),
+                // No endpoint of its own. On a service preset that is a
+                // profile the connection refuses, and an exporter would write
+                // it as an AWS entry: refuse it with the same reason. Else it
+                // is AWS itself, and the path-style flag is still the one the
+                // connection uses, so return it with None.
+                None => match provider_id
+                    .and_then(crate::providers::types::s3_preset_without_endpoint_reason)
+                {
+                    Some(reason) => Err(reason),
+                    None => Ok((None, path_style)),
+                },
             }
         }
     }
@@ -2838,7 +2854,7 @@ mod tests {
     #[test]
     fn s3_provider_from_endpoint_neon_uses_a_domain_boundary() {
         for endpoint in [
-            "https://br-misty-pine-bagvej1p.storage.c-8.eu-central-1.aws.neon.tech",
+            "https://br-quiet-river-a1b2c3d4.storage.c-1.eu-central-1.aws.neon.tech",
             "br-x.storage.c-1.us-east-1.aws.neon.tech",
             "https://br-x.storage.c-1.us-east-1.aws.neon.tech:443/bucket",
             "https://aws.neon.tech",

@@ -1594,6 +1594,9 @@ pub struct FileZillaExportServer {
     pub username: String,
     pub protocol: Option<String>,
     pub options: Option<serde_json::Value>,
+    /// The preset, for the endpoint a profile takes from it.
+    #[serde(default)]
+    pub provider_id: Option<String>,
     pub initial_path: Option<String>,
 }
 
@@ -1660,7 +1663,7 @@ pub fn export_filezilla(
                 server.port,
                 &server.username,
                 server.options.as_ref(),
-                None,
+                server.provider_id.as_deref(),
             ) {
                 Ok(endpoint) => {
                     let safe_name =
@@ -1706,13 +1709,13 @@ pub fn export_filezilla(
                     }
                     (host, port)
                 }
-                Err(_) => {
+                Err(reason) => {
                     outcome.skip(
                         &crate::bridge_shared::sanitize_warning_name(
                             &server.name,
                             "FileZilla site",
                         ),
-                        "S3 endpoint is not valid for FileZilla export",
+                        reason,
                     );
                     continue;
                 }
@@ -2163,6 +2166,7 @@ mod tests {
             username: "a&b".to_string(),
             protocol: Some("sftp".to_string()),
             options: None,
+            provider_id: None,
             initial_path: None,
         }];
         let passwords = HashMap::from([(servers[0].name.clone(), "p&ss".to_string())]);
@@ -2512,6 +2516,7 @@ mod tests {
                 username: "AKIAEXAMPLE".to_string(),
                 protocol: Some("s3".to_string()),
                 options: None,
+                provider_id: None,
                 initial_path: None,
             },
             FileZillaExportServer {
@@ -2522,6 +2527,7 @@ mod tests {
                 username: "u".to_string(),
                 protocol: Some("ftp".to_string()),
                 options: Some(serde_json::json!({ "tlsMode": "none" })),
+                provider_id: None,
                 initial_path: None,
             },
         ];
@@ -2826,6 +2832,7 @@ mod tests {
             username: s3.username.clone(),
             protocol: s3.protocol.clone(),
             options: s3.options.clone(),
+            provider_id: None,
             initial_path: s3.initial_path.clone(),
         };
         assert_eq!(
@@ -2925,6 +2932,7 @@ mod tests {
                 username: "u".to_string(),
                 protocol: Some(protocol.to_string()),
                 options,
+                provider_id: None,
                 initial_path: Some(path.to_string()),
             }
         };
@@ -3025,6 +3033,7 @@ mod tests {
                 username: "DEMOACCESSKEY".to_string(),
                 protocol: Some("s3".to_string()),
                 options: Some(serde_json::json!({ "bucket": "media" })),
+                provider_id: None,
                 initial_path: Some("/reports//2026".to_string()),
             },
             FileZillaExportServer {
@@ -3035,6 +3044,7 @@ mod tests {
                 username: "DEMOACCESSKEY".to_string(),
                 protocol: Some("s3".to_string()),
                 options: Some(serde_json::json!({ "bucket": "media" })),
+                provider_id: None,
                 initial_path: Some("/2026/photos".to_string()),
             },
         ];
@@ -3081,6 +3091,7 @@ mod tests {
                 username: "u".to_string(),
                 protocol: Some("ftp".to_string()),
                 options: None,
+                provider_id: None,
                 initial_path: Some("/var/www".to_string()),
             },
             FileZillaExportServer {
@@ -3091,6 +3102,7 @@ mod tests {
                 username: "u".to_string(),
                 protocol: Some("sftp".to_string()),
                 options: None,
+                provider_id: None,
                 initial_path: Some("/".to_string()),
             },
             FileZillaExportServer {
@@ -3101,6 +3113,7 @@ mod tests {
                 username: "DEMOACCESSKEY".to_string(),
                 protocol: Some("s3".to_string()),
                 options: Some(serde_json::json!({ "bucket": "media" })),
+                provider_id: None,
                 initial_path: Some("/2026/photos".to_string()),
             },
         ];
@@ -3355,6 +3368,7 @@ mod tests {
             username: "u".to_string(),
             protocol: Some("sftp".to_string()),
             options: None,
+            provider_id: None,
             initial_path: Some("/\u{1F600}\u{1F600}/1 a".to_string()),
         };
         assert_eq!(
@@ -3467,6 +3481,7 @@ mod tests {
                 username: "u".to_string(),
                 protocol: Some("sftp".to_string()),
                 options: None,
+                provider_id: None,
                 initial_path: Some("/data/snapshot:[2026]".to_string()),
             },
             FileZillaExportServer {
@@ -3477,6 +3492,7 @@ mod tests {
                 username: "u".to_string(),
                 protocol: Some("ftp".to_string()),
                 options: None,
+                provider_id: None,
                 initial_path: Some("DISK$USR:[DIR1.DIR2]".to_string()),
             },
         ];
@@ -3766,6 +3782,7 @@ mod tests {
                 port: 443,
                 username: "DEMOKEY".into(),
                 protocol: Some("s3".into()),
+                provider_id: None,
                 initial_path: Some("/archive".into()),
                 options: Some(serde_json::json!({
                     "bucket": "media",
@@ -3779,6 +3796,7 @@ mod tests {
                 port: 443,
                 username: "DEMOKEY2".into(),
                 protocol: Some("s3".into()),
+                provider_id: None,
                 initial_path: None,
                 options: Some(serde_json::json!({
                     "bucket": "photos"
@@ -3812,6 +3830,7 @@ mod tests {
             port: 9443,
             username: "DEMOKEY".into(),
             protocol: Some("s3".into()),
+            provider_id: None,
             initial_path: None,
             options: Some(serde_json::json!({"bucket": "media"})),
         };
@@ -3822,6 +3841,7 @@ mod tests {
             port: 443,
             username: "DEMOKEY2".into(),
             protocol: Some("s3".into()),
+            provider_id: None,
             initial_path: None,
             options: Some(serde_json::json!({
                 "bucket": "media",
@@ -3890,6 +3910,7 @@ mod tests {
             port: srv.port,
             username: srv.username.clone(),
             protocol: srv.protocol.clone(),
+            provider_id: None,
             initial_path: srv.initial_path.clone(),
             options: srv.options.clone(),
         };
@@ -4161,6 +4182,7 @@ mod tests {
             username: "alice".to_string(),
             protocol: Some("sftp".to_string()),
             options: None,
+            provider_id: None,
             initial_path: Some(initial_path.to_string()),
         };
         let servers = vec![
@@ -4195,6 +4217,7 @@ mod tests {
                 port: 443,
                 username: "AKIAHTTP".into(),
                 protocol: Some("s3".into()),
+                provider_id: None,
                 initial_path: Some("/archive".into()),
                 options: Some(serde_json::json!({
                     "bucket": "media",
@@ -4208,6 +4231,7 @@ mod tests {
                 port: 443,
                 username: "AKIAGATEWAY".into(),
                 protocol: Some("s3".into()),
+                provider_id: None,
                 initial_path: Some("/archive".into()),
                 options: Some(serde_json::json!({
                     "bucket": "media",
@@ -4221,6 +4245,7 @@ mod tests {
                 port: 443,
                 username: "AKIACUSTOM".into(),
                 protocol: Some("s3".into()),
+                provider_id: None,
                 initial_path: Some("/archive".into()),
                 options: Some(serde_json::json!({
                     "bucket": "media",
@@ -4234,6 +4259,7 @@ mod tests {
                 port: 9000,
                 username: "AKIAIMPLICIT".into(),
                 protocol: Some("s3".into()),
+                provider_id: None,
                 initial_path: Some("/archive".into()),
                 options: Some(serde_json::json!({"bucket": "media"})),
             },
@@ -4244,6 +4270,7 @@ mod tests {
                 port: 443,
                 username: "AKIAROOT".into(),
                 protocol: Some("s3".into()),
+                provider_id: None,
                 initial_path: Some("/archive".into()),
                 options: Some(serde_json::json!({
                     "bucket": "media",

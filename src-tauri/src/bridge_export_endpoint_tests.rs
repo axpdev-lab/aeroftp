@@ -815,3 +815,183 @@ fn an_export_that_refuses_every_profile_leaves_the_destination_as_it_was() {
     assert_eq!((outcome.exported, outcome.skipped.len()), (0, 1));
     assert_eq!(std::fs::read(&dest).unwrap(), MINE);
 }
+
+/// A service preset with no endpoint is a profile the connection refuses.
+/// Written out, it became an AWS entry holding that service's keys, and the
+/// single-repository formats picked it over the profiles after it. Every
+/// exporter that writes S3 reports it instead.
+#[test]
+fn no_exporter_turns_a_service_preset_without_an_endpoint_into_an_aws_entry() {
+    use crate::*;
+    let _env = crate::test_env::lock();
+    let bare = |provider: &str, host: &str| {
+        json!({
+            "id": "srv-bare", "name": "bare", "host": host, "port": 443, "username": "AKBARE",
+            "protocol": "s3", "providerId": provider, "options": { "bucket": "tests", "region": "us-east-1" }
+        })
+    };
+    let dir = tempfile::tempdir().unwrap();
+    // Every exporter that gets it wrong is named, not only the first.
+    let mut wrong: Vec<String> = Vec::new();
+
+    macro_rules! refuses {
+        ($export:path, $file:literal) => {
+            for (n, (provider, host, field)) in [
+                ("minio", "", "Endpoint"),
+                ("neon-s3", "", "Endpoint"),
+                ("minio", "s3.amazonaws.com", "Endpoint"),
+                ("cloudflare-r2", "", "Account ID"),
+                // Read as the connection reads it, spaces around the id aside.
+                (" minio ", "", "Endpoint"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let what = format!("{} {provider} {host:?}", stringify!($export));
+                let profiles = [bare(provider, host)];
+                let dest = dir.path().join(format!("{n}-{}", $file));
+                let out = $export(&typed(&profiles), &passwords(&profiles), &dest).expect(&what);
+                let reasons: Vec<&str> = out.skipped.iter().map(|s| s.reason.as_str()).collect();
+                let refused = matches!(reasons.as_slice(), [reason]
+                    if reason.contains("S3 endpoint required")
+                        && reason.contains(&format!("the {field} field")));
+                if out.exported != 0 || !refused || dest.is_file() {
+                    wrong.push(format!("{what}: exported {}, {reasons:?}", out.exported));
+                }
+            }
+        };
+    }
+    refuses!(
+        aws_credentials_import::export_aws_credentials,
+        "credentials"
+    );
+    refuses!(mc_import::export_mc, "config.json");
+    refuses!(s3cmd_import::export_s3cmd, "s3cfg");
+    refuses!(restic_import::export_restic, "restic.env");
+    refuses!(kopia_import::export_kopia, "repository.config");
+    refuses!(duplicacy_import::export_duplicacy, "preferences");
+    refuses!(winscp_import::export_winscp, "WinSCP.ini");
+    refuses!(filezilla_import::export_filezilla, "sitemanager.xml");
+    refuses!(cyberduck_import::export_cyberduck, "Bookmarks");
+    refuses!(rclone_import::export_rclone, "rclone.conf");
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Native B2 imported from another tool is stored as S3 with the
+/// `backblaze-b2` preset and no server. The formats with a B2 form of their
+/// own need none, so the endpoint rule must not take those profiles away.
+#[test]
+fn native_b2_without_a_server_still_reaches_the_formats_that_have_it() {
+    use crate::*;
+    let dir = tempfile::tempdir().unwrap();
+    macro_rules! writes {
+        ($profiles:ident, $export:path, $file:literal, $written:literal, $marker:literal) => {
+            let dest = dir.path().join($file);
+            let out = $export(&typed(&$profiles), &passwords(&$profiles), &dest).unwrap();
+            no_skips(&out);
+            assert_eq!(out.exported, 1, "{}", stringify!($export));
+            let body = std::fs::read_to_string(dir.path().join($written)).unwrap();
+            assert!(body.contains($marker), "{}: {body}", stringify!($export));
+        };
+    }
+    for id in ["backblaze-b2", " backblaze-b2 "] {
+        let profiles = [json!({
+            "id": "srv-b2", "name": "b2", "host": "", "port": 443, "username": "KEYID",
+            "protocol": "s3", "providerId": id, "options": { "bucket": "tests" }
+        })];
+        writes!(
+            profiles,
+            restic_import::export_restic,
+            "restic.env",
+            "restic.env",
+            "b2:tests"
+        );
+        writes!(
+            profiles,
+            kopia_import::export_kopia,
+            "repo.config",
+            "repo.config",
+            "\"b2\""
+        );
+        writes!(
+            profiles,
+            duplicacy_import::export_duplicacy,
+            "preferences",
+            "preferences",
+            "b2://tests"
+        );
+        writes!(
+            profiles,
+            cyberduck_import::export_cyberduck,
+            "Bookmarks",
+            "Bookmarks/b2.duck",
+            "api.backblazeb2.com"
+        );
+    }
+}
+
+/// The refused profile does not take the one place a restic env has, and AWS
+/// itself, which needs no endpoint, is still written.
+#[test]
+fn restic_goes_past_a_preset_without_an_endpoint_to_the_next_profile() {
+    let mut bare = minio();
+    bare["options"].as_object_mut().unwrap().remove("endpoint");
+    let aws = json!({
+        "id": "srv-aws", "name": "aws", "host": "", "port": 443, "username": "AKAWS",
+        "protocol": "s3", "providerId": "amazon-s3", "options": { "bucket": "mine", "region": "eu-west-1" }
+    });
+    let profiles = [bare, aws];
+    let f = tmp("restic-next");
+    let out = crate::restic_import::export_restic(&typed(&profiles), &passwords(&profiles), &f)
+        .expect("export");
+    let body = read(&f);
+    assert_eq!((out.exported, out.skipped.len()), (1, 1));
+    assert_eq!(out.skipped[0].name, "lab minio");
+    assert!(body.contains("AKAWS") && !body.contains("AKLAB"), "{body}");
+}
+
+/// FileZilla got no preset, so a profile whose endpoint comes from it (Wasabi)
+/// was written as a site on Amazon.
+#[test]
+fn filezilla_reads_the_endpoint_a_preset_gives() {
+    let profiles = [json!({
+        "id": "srv-w", "name": "wasabi", "host": "", "port": 443, "username": "AKW",
+        "protocol": "s3", "providerId": "wasabi", "options": { "bucket": "b", "region": "eu-west-1" }
+    })];
+    let f = tmp("fz-wasabi");
+    let out =
+        crate::filezilla_import::export_filezilla(&typed(&profiles), &passwords(&profiles), &f)
+            .expect("export");
+    assert_eq!((out.exported, out.skipped.len()), (0, 1), "{out:?}");
+    assert!(
+        out.skipped[0].reason.contains("custom S3 endpoint"),
+        "{out:?}"
+    );
+}
+
+/// A profile rclone cannot hold gives its remote name back, so it does not
+/// push the next profile of that name onto a suffix.
+#[test]
+fn a_skipped_rclone_profile_leaves_its_name_to_the_next_one() {
+    let mut bare = minio();
+    bare["name"] = json!("Lab");
+    bare["options"].as_object_mut().unwrap().remove("endpoint");
+    let puter = json!({
+        "id": "srv-puter", "name": "Lab", "host": "https://dav.puter.com", "port": 443,
+        "username": "me@example.com", "protocol": "webdav", "providerId": "puter-webdav"
+    });
+    for skipped in [bare, puter] {
+        let mut good = ftp("Lab", "ftp", 21, None);
+        good["id"] = json!("srv-good");
+        let profiles = [skipped, good];
+        let f = tmp("rclone-name");
+        let out = crate::rclone_import::export_rclone(&typed(&profiles), &passwords(&profiles), &f)
+            .expect("export");
+        let conf = read(&f);
+        assert_eq!((out.profiles, out.skipped.len()), (1, 1), "{conf}");
+        assert!(
+            conf.contains("[Lab]\n") && !conf.contains("[Lab-2]"),
+            "{conf}"
+        );
+    }
+}
