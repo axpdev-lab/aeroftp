@@ -55,6 +55,7 @@ jobs:
   # separately. Serialize test compilation so large workspace binaries do
   # not compete for this runner's memory; packaging remains parallel.
   linux-validate:
+    if: false # test branch only: Windows package, nothing else
     runs-on: ubuntu-22.04
     timeout-minutes: 210
     env:
@@ -201,19 +202,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - platform: ubuntu-22.04
-            target: linux
           - platform: windows-latest
             target: windows
-          # macOS 15 packages both architectures successfully. Pin the image
-          # for reproducibility before macos-14 brownouts. Intel still uses a
-          # real target triple so the bundle contains every Cargo binary.
-          - platform: macos-15
-            target: macos
-            arch: aarch64
-          - platform: macos-15
-            target: macos
-            arch: x64
 
     runs-on: ${{ matrix.platform }}
     
