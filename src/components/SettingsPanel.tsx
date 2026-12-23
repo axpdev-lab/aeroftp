@@ -405,6 +405,8 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ isOpen, isAppLocke
     const autostartTouched = useRef(false);
     const [oauthSettings, setOauthSettings] = useState<OAuthSettings>(defaultOAuthSettings);
     const oauthEdits = useRef<Partial<Record<keyof OAuthSettings, { clientId?: boolean; clientSecret?: boolean }>>>({});
+    // Settles when the save in progress, if any, has written the OAuth keys or failed.
+    const oauthWrites = useRef<Promise<void>>(Promise.resolve());
     const [servers, setServers] = useState<ServerProfile[]>([]);
     // The account `servers` was read under, captured in that read; the export
     // dialog sends it so the backend refuses the export on an account switch.
@@ -721,6 +723,10 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ isOpen, isAppLocke
                         setServersAccountId(null);
                     }
 
+                    // A panel reopened during a save would show the keys that
+                    // save replaces, and the next save would put them back.
+                    await oauthWrites.current;
+
                     // Resolve modern and legacy app pairs inside the vault only.
                     const loadOAuthFromStore = async () => {
                         const providers = ['googledrive', 'dropbox', 'onedrive', 'box', 'pcloud', 'fourshared', 'zohoworkdrive', 'yandexdisk'] as const;
@@ -903,6 +909,11 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ isOpen, isAppLocke
         // the captured draft and must not be written under this revision.
         const autostartRevisionAtCapture = autostartEditRevision.current;
         const autostartTouchedAtCapture = autostartTouched.current;
+        // The same for the OAuth fields. A copy: typing adds to the live record,
+        // and reopening the panel starts a new one.
+        const oauthEditsAtCapture = { ...oauthEdits.current };
+        let oauthWritten = () => {};
+        oauthWrites.current = new Promise<void>(resolve => { oauthWritten = resolve; });
         try {
             const scope = await bindSettingsScope(new ConnectScope(() => { if (!panelOpen.current) throw new GuiError('lease_interrupted'); }));
             // A partition that cannot be read refuses the save. The list itself is
@@ -919,7 +930,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ isOpen, isAppLocke
                 const creds = oauthSettings[p];
                 // A field the user emptied is stored empty, which readers take as no
                 // value; one that was always empty stays out of the vault.
-                const edited = oauthEdits.current[p];
+                const edited = oauthEditsAtCapture[p];
                 const clientId = creds.clientId || edited?.clientId ? creds.clientId : null;
                 const clientSecret = creds.clientSecret || edited?.clientSecret ? creds.clientSecret : null;
                 if (clientId !== null || clientSecret !== null) {
@@ -928,6 +939,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ isOpen, isAppLocke
                     await invoke('store_oauth_app', { provider: p, clientId, clientSecret });
                 }
             }
+            oauthWritten();
             // Remove legacy OAuth settings from localStorage
             localStorage.removeItem(OAUTH_SETTINGS_KEY);
             // Apply system menu setting immediately
@@ -1004,7 +1016,9 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ isOpen, isAppLocke
                 }
             }
             // Keep edits made while saving; only the captured draft has been persisted.
-            const stillEdited = JSON.stringify(settingsDraft.current) !== JSON.stringify(committed);
+            const editedSinceSave = () => JSON.stringify(settingsDraft.current) !== JSON.stringify(committed)
+                || (Object.keys(oauthEdits.current) as (keyof OAuthSettings)[]).some(p => oauthEdits.current[p] !== oauthEditsAtCapture[p]);
+            const stillEdited = editedSinceSave();
             // A failed autostart write whose recovery re-read is inconclusive
             // (unknown OS state) leaves the change unpersisted: keep the panel
             // dirty so Save stays enabled and the user can retry.
@@ -1021,7 +1035,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ isOpen, isAppLocke
                 // Brief "saved" feedback then close
                 setTimeout(() => {
                     setSaveState('idle');
-                    if (!stillEdited) onClose();
+                    if (!editedSinceSave()) onClose();
                 }, 600);
             }
         } catch (e) {
@@ -1030,6 +1044,8 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ isOpen, isAppLocke
                 detail: { type: 'error', title: t('toast.saveFailed'), message: String(e), important: true },
             }));
             setSaveState('idle');
+        } finally {
+            oauthWritten();
         }
     };
 
