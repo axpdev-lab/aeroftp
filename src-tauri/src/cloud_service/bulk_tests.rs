@@ -28,6 +28,8 @@ struct Remote {
     lists: Vec<String>,
     /// Names the bulk answers as uncertain (and does not store).
     uncertain: HashSet<String>,
+    /// Names the bulk hands back without touching them.
+    refused: HashSet<String>,
     /// A local file rewritten while the bulk sends it.
     edited_while_sent: Option<PathBuf>,
     edited_mtime: Option<i64>,
@@ -98,6 +100,9 @@ impl BulkMemory {
                 let name = item.remote_path.rsplit('/').next().unwrap_or_default();
                 if remote.uncertain.contains(name) {
                     return BulkTransferOutcome::Uncertain("the program stopped".into());
+                }
+                if remote.refused.contains(name) {
+                    return BulkTransferOutcome::NotAttempted("not taken".into());
                 }
                 if upload {
                     let bytes = std::fs::read(&item.local_path).unwrap();
@@ -313,6 +318,16 @@ async fn cycle(
     comparisons: &[FileComparison],
 ) -> (CloudService, Vec<Result<SyncAction, String>>) {
     let svc = CloudService::new();
+    let outcomes = cycle_of(&svc, provider, config, comparisons).await;
+    (svc, outcomes)
+}
+
+async fn cycle_of(
+    svc: &CloudService,
+    provider: &mut BulkMemory,
+    config: &CloudConfig,
+    comparisons: &[FileComparison],
+) -> Vec<Result<SyncAction, String>> {
     let mut ahead = BulkAhead::new(UpdatePolicy {
         root_identity: super::super::LocalRootIdentity::read(&config.local_folder),
         ..Default::default()
@@ -324,7 +339,35 @@ async fn cycle(
                 .await,
         );
     }
-    (svc, outcomes)
+    outcomes
+}
+
+/// A file changed on the server, as a scan lists it. `here` is what the scan
+/// found at its local path.
+fn changed_on_the_server(
+    provider: &BulkMemory,
+    local: &Path,
+    rel: &str,
+    here: Option<&str>,
+) -> FileComparison {
+    let content = b"from the server";
+    let there = format!("/remote/{rel}");
+    provider
+        .remote()
+        .files
+        .insert(there.clone(), content.to_vec());
+    let mut row = comparison(rel, SyncStatus::RemoteOnly);
+    row.remote_info = Some(info(there, content.len() as u64));
+    let path = local.join(rel);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    if let Some(here) = here {
+        std::fs::write(&path, here).unwrap();
+        let mut scanned = info(path.to_string_lossy().to_string(), here.len() as u64);
+        scanned.modified = Some(mtime(&path));
+        row.local_info = Some(scanned);
+        row.status = SyncStatus::RemoteNewer;
+    }
+    row
 }
 
 fn mtime(path: &Path) -> DateTime<Utc> {
@@ -549,6 +592,13 @@ async fn downloads_keep_the_replaced_copy_first_and_take_the_remote_time() {
             let mut remote = info(format!("/remote/{rel}"), 8);
             remote.modified = Some(remote_time);
             c.remote_info = Some(remote);
+            if i == 0 {
+                let path = local.path().join(&rel);
+                let mut scanned = info(path.to_string_lossy().to_string(), 14);
+                scanned.modified = Some(mtime(&path));
+                c.local_info = Some(scanned);
+                c.status = SyncStatus::RemoteNewer;
+            }
             c
         })
         .collect();
@@ -577,6 +627,107 @@ async fn downloads_keep_the_replaced_copy_first_and_take_the_remote_time() {
         remote_time.timestamp()
     );
     assert_eq!(svc.landed.lock().unwrap().len(), 3);
+}
+
+/// What was written at a destination after the scan is kept: an edited file,
+/// and one created where the scan saw none. The rest of the run goes through
+/// the bulk, and with nothing left no bulk is started.
+#[tokio::test]
+async fn a_bulk_download_keeps_what_was_written_here_after_the_scan() {
+    for untouched in [true, false] {
+        let local = tempfile::tempdir().unwrap();
+        let mut provider = BulkMemory::new(true);
+        let mut rows = vec![
+            changed_on_the_server(&provider, local.path(), "docs/f0.txt", Some("old")),
+            changed_on_the_server(&provider, local.path(), "docs/f1.txt", None),
+        ];
+        if untouched {
+            rows.push(changed_on_the_server(
+                &provider,
+                local.path(),
+                "docs/f2.txt",
+                Some("old"),
+            ));
+            rows.push(changed_on_the_server(
+                &provider,
+                local.path(),
+                "docs/f3.txt",
+                None,
+            ));
+        }
+        let written = [
+            local.path().join("docs/f0.txt"),
+            local.path().join("docs/f1.txt"),
+        ];
+        let mut svc = CloudService::new();
+        let files = written.clone();
+        svc.after_local_archive = Some(Arc::new(move || {
+            for file in &files {
+                std::fs::write(file, "written after the scan").unwrap();
+            }
+        }));
+        let config = config(local.path());
+        let outcomes = cycle_of(&svc, &mut provider, &config, &rows).await;
+        for file in &written {
+            assert_eq!(std::fs::read(file).unwrap(), b"written after the scan");
+        }
+        for (index, outcome) in outcomes.iter().enumerate() {
+            let expected = if index < 2 {
+                SyncAction::Skip
+            } else {
+                SyncAction::Download
+            };
+            assert_eq!(outcome.as_ref().unwrap(), &expected, "f{index}");
+        }
+        let remote = provider.remote();
+        assert!(remote.singles.is_empty(), "{:?}", remote.singles);
+        if !untouched {
+            assert!(remote.bulk_downloads.is_empty());
+            continue;
+        }
+        assert_eq!(
+            remote.bulk_downloads,
+            [["/remote/docs/f2.txt", "/remote/docs/f3.txt"]]
+        );
+        for name in ["docs/f2.txt", "docs/f3.txt"] {
+            assert_eq!(
+                std::fs::read(local.path().join(name)).unwrap(),
+                b"from the server"
+            );
+        }
+    }
+}
+
+/// A file the bulk hands back is downloaded alone, unless it was edited here
+/// while the bulk ran.
+#[tokio::test]
+async fn a_download_the_bulk_hands_back_keeps_a_file_edited_meanwhile() {
+    let local = tempfile::tempdir().unwrap();
+    let mut provider = BulkMemory::new(true);
+    let rows: Vec<_> = (0..3)
+        .map(|i| {
+            let rel = format!("docs/f{i}.txt");
+            changed_on_the_server(&provider, local.path(), &rel, Some("old"))
+        })
+        .collect();
+    let edited = local.path().join("docs/f0.txt");
+    {
+        let mut remote = provider.remote();
+        remote.refused = ["f0.txt", "f1.txt"].map(String::from).into();
+        remote.edited_while_sent = Some(edited.clone());
+    }
+    let (_, outcomes) = cycle(&mut provider, &config(local.path()), &rows).await;
+    assert_eq!(std::fs::read(&edited).unwrap(), b"edited while it went up");
+    assert_eq!(outcomes[0].as_ref().unwrap(), &SyncAction::Skip);
+    for name in ["docs/f1.txt", "docs/f2.txt"] {
+        assert_eq!(
+            std::fs::read(local.path().join(name)).unwrap(),
+            b"from the server"
+        );
+    }
+    assert_eq!(outcomes[1].as_ref().unwrap(), &SyncAction::Download);
+    assert_eq!(outcomes[2].as_ref().unwrap(), &SyncAction::Download);
+    assert_eq!(provider.remote().singles, ["down /remote/docs/f1.txt"]);
 }
 
 /// Proton Drive lists the stored, encrypted size of a file whose uploader

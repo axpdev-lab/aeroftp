@@ -448,9 +448,10 @@ pub struct CloudService {
     keepboth_restored: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     #[cfg(test)]
     before_keepboth_rename: Option<Arc<dyn Fn() + Send + Sync>>,
-    /// Runs between the archiving of a local file and its deletion.
+    /// Runs between the archiving of a local file and its deletion or the
+    /// download that replaces it.
     #[cfg(test)]
-    before_local_delete: Option<Arc<dyn Fn() + Send + Sync>>,
+    after_local_archive: Option<Arc<dyn Fn() + Send + Sync>>,
     #[cfg(test)]
     before_intent_begin: Option<Arc<dyn Fn() + Send + Sync>>,
     #[cfg(test)]
@@ -573,7 +574,7 @@ impl CloudService {
             #[cfg(test)]
             before_keepboth_rename: None,
             #[cfg(test)]
-            before_local_delete: None,
+            after_local_archive: None,
             #[cfg(test)]
             before_intent_begin: None,
             #[cfg(test)]
@@ -681,6 +682,28 @@ impl CloudService {
         now.is_file()
             && now.len() == scanned.size
             && now.modified().ok().map(DateTime::<Utc>::from) == scanned.modified
+    }
+
+    /// Whether the download of `row` may write to `path`: the file there is
+    /// still the one the scan listed, or there is still none. If not, the row
+    /// is withheld, and the next cycle decides with a new scan. One-way Update
+    /// has its own check, [`Self::recheck_update_transfer`].
+    fn download_may_replace(
+        &self,
+        config: &CloudConfig,
+        row: &FileComparison,
+        path: &Path,
+    ) -> bool {
+        if config.update_only && config.sync_direction != CompareDirection::Bidirectional {
+            return true;
+        }
+        let as_scanned = if row.local_info.is_some() {
+            Self::local_file_is_as_scanned(path, row)
+        } else {
+            std::fs::symlink_metadata(path)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        };
+        as_scanned || self.withhold_update(row, "Changed after the scan; kept for the next cycle")
     }
 
     /// Wait until `path` has been left alone for `window`, until `deadline`
@@ -4525,6 +4548,14 @@ impl CloudService {
                         }
                     }
 
+                    #[cfg(test)]
+                    if let Some(hook) = &self.after_local_archive {
+                        hook();
+                    }
+                    // Read last: archiving a large file takes time.
+                    if !self.download_may_replace(config, comparison, &local_path) {
+                        return Ok(SyncAction::Skip);
+                    }
                     self.revoke_cloud_receipt(comparison);
                     provider
                         .download_checked(
@@ -4863,7 +4894,7 @@ impl CloudService {
                 if local_path.exists() {
                     archive_before_propagated_delete(config, &local_path);
                     #[cfg(test)]
-                    if let Some(hook) = &self.before_local_delete {
+                    if let Some(hook) = &self.after_local_archive {
                         hook();
                     }
                     // Read last: archiving a large file takes time.
@@ -18621,7 +18652,7 @@ pub(crate) mod baseline_tests {
             let mut svc = CloudService::new();
             let here = local.path().join("note.txt");
             let file = here.clone();
-            svc.before_local_delete = Some(Arc::new(move || {
+            svc.after_local_archive = Some(Arc::new(move || {
                 std::fs::write(&file, "edited while it was archived").unwrap();
             }));
             svc.init(config.clone()).await;
@@ -18716,6 +18747,91 @@ pub(crate) mod baseline_tests {
                 assert!(next.errors.is_empty(), "{:?}", next.errors);
                 assert_eq!(next.deleted, 0);
                 assert_eq!(provider.stored[&there].0, b"edited after the scan");
+            }
+        });
+    }
+
+    /// A download replaces only the file the scan saw. One edited here since,
+    /// or created where there was none, is kept, and the next cycle decides
+    /// with a new scan. Left alone, the file is downloaded as planned.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_download_keeps_what_was_written_here_after_the_scan() {
+        with_scratch_index(async {
+            for (name, written) in [
+                ("note.txt", true),
+                ("new.txt", true),
+                ("note.txt", false),
+                ("new.txt", false),
+            ] {
+                let local = tempfile::tempdir().unwrap();
+                let mut provider = MemoryProvider::default();
+                let names = ["keep.txt", "note.txt"];
+                synced_in_setup(&mut provider, local.path(), Some("one"), &names).await;
+                let here = local.path().join(name);
+                let there = format!("{GONE_REMOTE}/{name}");
+                let later = Utc::now() + chrono::Duration::hours(1);
+                provider.put_at(&there, b"changed on the server", later);
+
+                let config = setup_config(local.path(), Some("one"));
+                let mut svc = CloudService::new();
+                if written {
+                    let file = here.clone();
+                    svc.after_local_archive = Some(Arc::new(move || {
+                        std::fs::write(&file, "written after the scan").unwrap();
+                    }));
+                }
+                svc.init(config.clone()).await;
+                let plan = svc
+                    .build_sync_plan_with_provider(&mut provider, &config, false)
+                    .await
+                    .unwrap();
+                let row = plan
+                    .comparisons
+                    .iter()
+                    .find(|row| row.relative_path == name)
+                    .unwrap();
+                assert_eq!(
+                    svc.resolve_action(&config, row, plan.update_policy),
+                    SyncAction::Download
+                );
+                let done = svc
+                    .process_comparison_with_provider(
+                        &mut provider,
+                        &config,
+                        row,
+                        plan.update_policy,
+                    )
+                    .await
+                    .unwrap();
+                let content = std::fs::read(&here).unwrap();
+                if !written {
+                    assert_eq!(done, SyncAction::Download, "{name}");
+                    assert_eq!(content, b"changed on the server", "{name}");
+                    continue;
+                }
+                assert_eq!(content, b"written after the scan", "{name}");
+                assert_eq!(done, SyncAction::Skip, "{name}");
+                let before = plan.index.as_ref().unwrap().files.get(name);
+                let baseline = svc.post_sync_baseline(
+                    std::slice::from_ref(row),
+                    &config,
+                    plan.index.as_ref(),
+                    plan.update_policy,
+                );
+                assert_eq!(
+                    baseline.get(name).map(|entry| entry.size),
+                    before.map(|entry| entry.size),
+                    "{name}: nothing learned"
+                );
+                if name == "note.txt" {
+                    // Changed on both sides: the next cycle asks, and neither
+                    // version is touched.
+                    let next = full_cycle(&mut provider, config).await;
+                    assert_eq!(next.conflicts, 1, "{:?}", next.errors);
+                    assert_eq!(std::fs::read(&here).unwrap(), b"written after the scan");
+                    assert_eq!(provider.stored[&there].0, b"changed on the server");
+                }
             }
         });
     }

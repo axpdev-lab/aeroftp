@@ -436,6 +436,24 @@ impl CloudService {
                 }
             }
         }
+        #[cfg(test)]
+        if let Some(hook) = &self.after_local_archive {
+            hook();
+        }
+        // Read last, for the whole run: archiving large files takes time.
+        let mut current = Vec::with_capacity(members.len());
+        for &(index, entry) in members {
+            let local_path = Path::new(&entry.local_path);
+            if self.download_may_replace(config, &comparisons[index], local_path) {
+                current.push((index, entry));
+            } else {
+                ahead.settled.insert(index, Ok(SyncAction::Skip));
+            }
+        }
+        if current.is_empty() {
+            return;
+        }
+        let members = current.as_slice();
         let items: Vec<_> = members
             .iter()
             .map(|(_, entry)| bulk_item(&entry.local_path, &entry.remote_path, entry.size))
@@ -457,8 +475,14 @@ impl CloudService {
                     .recheck_update_transfer(provider, config, comparison, ahead.update_policy)
                     .await
                 {
-                    Ok(true) => {}
-                    Ok(false) => {
+                    // The bulk took its time, and wrote nothing here.
+                    Ok(true)
+                        if self.download_may_replace(
+                            config,
+                            comparison,
+                            Path::new(&entry.local_path),
+                        ) => {}
+                    Ok(_) => {
                         ahead.settled.insert(*index, Ok(SyncAction::Skip));
                         continue;
                     }
