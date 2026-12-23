@@ -389,12 +389,15 @@ pub async fn reserve_upload(
     let Some(target) = provider.resume_target() else {
         return Ok(UploadReservation::without_record(false));
     };
+    let Some(absolute_remote_path) = session_absolute(provider, remote_path).await else {
+        return Ok(UploadReservation::without_record(false));
+    };
     let destination = CheckpointDestinationIdentity {
         provider: format!("{:?}", provider.provider_type()),
         protocol: target.protocol,
         host: target.host,
         account: target.account,
-        remote_path: remote_path.to_string(),
+        remote_path: absolute_remote_path,
     };
 
     let record_path = match store.record_path(&local_abs, &destination) {
@@ -431,6 +434,20 @@ pub async fn reserve_upload(
         }),
         waited: true,
     })
+}
+
+/// `remote_path` with the folder a relative name is resolved in, so the same
+/// name in two folders is two destinations. `None` when the session cannot
+/// tell its folder: a destination that may be another one proves nothing. The
+/// result only names the record, every request keeps the path as given.
+async fn session_absolute(provider: &mut dyn StorageProvider, remote_path: &str) -> Option<String> {
+    if remote_path.starts_with('/') {
+        return Some(remote_path.to_string());
+    }
+    let folder = provider.pwd().await.ok()?;
+    folder
+        .starts_with('/')
+        .then(|| format!("{}/{remote_path}", folder.trim_end_matches('/')))
 }
 
 impl UploadReservation {
@@ -854,9 +871,15 @@ mod tests {
         }
     }
 
+    /// What the mock server holds, by path.
+    type RemoteFiles = HashMap<String, Vec<u8>>;
+
+    /// Something else changing those files.
+    type RemoteEdit = Box<dyn FnOnce(&mut RemoteFiles) + Send>;
+
     #[derive(Default)]
     struct MockState {
-        files: HashMap<String, Vec<u8>>,
+        files: RemoteFiles,
         append_capable: bool,
         host: String,
         account: String,
@@ -868,10 +891,12 @@ mod tests {
         size_error: Option<SizeError>,
         /// The modification time `stat` tells, if any.
         modified: Option<String>,
+        /// `pwd` fails: the session cannot tell its folder.
+        folder_unknown: bool,
         /// Runs once while `stat` is being answered.
         during_stat: Option<Box<dyn FnOnce() + Send>>,
         /// Runs once while an append is being stored.
-        during_resume: Option<Box<dyn FnOnce() + Send>>,
+        during_resume: Option<RemoteEdit>,
     }
 
     /// An in-memory provider with an append path, counting every request the
@@ -932,6 +957,9 @@ mod tests {
             Ok(Vec::new())
         }
         async fn pwd(&mut self) -> Result<String, ProviderError> {
+            if self.state.lock().unwrap().folder_unknown {
+                return Err(ProviderError::Other("mock: no folder".to_string()));
+            }
             Ok("/".to_string())
         }
         async fn cd(&mut self, _path: &str) -> Result<(), ProviderError> {
@@ -1051,7 +1079,7 @@ mod tests {
             let mut st = self.state.lock().unwrap();
             st.resume_offsets.push(offset);
             if let Some(meanwhile) = st.during_resume.take() {
-                meanwhile();
+                meanwhile(&mut st.files);
             }
             st.resume_bytes_sent += (local.len() as u64).saturating_sub(offset);
             st.files
@@ -1637,7 +1665,7 @@ mod tests {
         {
             let mut st = state.lock().unwrap();
             st.files.insert("/big.bin".to_string(), bytes[..r].to_vec());
-            st.during_resume = Some(Box::new(move || replace_keeping_size_and_time(&replaced)));
+            st.during_resume = Some(Box::new(move |_| replace_keeping_size_and_time(&replaced)));
         }
         let outcome =
             append_and_check(&mut provider, &local, "/big.bin", r as u64, &proof, None).await;
@@ -1645,6 +1673,118 @@ mod tests {
             matches!(&outcome, Err(ProviderError::TransferFailed(m)) if m.contains("was changed")),
             "{outcome:?}"
         );
+    }
+
+    /// The remote partial changed while the tail is being stored: the windows,
+    /// read again afterwards, show it, and only them. A change between the two
+    /// is not detected, as the guide says.
+    #[tokio::test]
+    async fn a_partial_changed_during_the_append_is_reported_by_the_windows() {
+        let local_dir = tempfile::tempdir().unwrap();
+        let bytes = content(18 * 1024 * 1024, 3);
+        let local = local_file(local_dir.path(), "big.bin", &bytes);
+        let (mut provider, state) = MockProvider::new(true);
+        let r = 8 * 1024 * 1024;
+        let proof = ResumeProof {
+            source: source_identity(&File::open(&local).unwrap(), &local).unwrap(),
+            remote_modified: None,
+        };
+        for (changed_at, reported) in [(0, true), (r - 1, true), (1024 * 1024, false)] {
+            {
+                let mut st = state.lock().unwrap();
+                st.files.insert("/big.bin".to_string(), bytes[..r].to_vec());
+                st.during_resume = Some(Box::new(move |files| {
+                    files.get_mut("/big.bin").unwrap()[changed_at] ^= 0xff;
+                }));
+            }
+            let outcome =
+                append_and_check(&mut provider, &local, "/big.bin", r as u64, &proof, None).await;
+            assert_eq!(
+                matches!(&outcome, Err(ProviderError::TransferFailed(m)) if m.contains("was changed")),
+                reported,
+                "byte {changed_at}: {outcome:?}"
+            );
+        }
+    }
+
+    /// A relative name is another file in another folder: the record of the
+    /// first proves nothing there, even when the partial it finds matches in
+    /// both windows. In its own folder, by either name, it resumes.
+    #[tokio::test]
+    async fn a_relative_name_is_bound_to_the_folder_of_the_session() {
+        use crate::providers::directory::DirectoryProvider;
+        let dir = tempfile::tempdir().unwrap();
+        let store_dir = tempfile::tempdir().unwrap();
+        let bytes = content(18 * 1024 * 1024, 3);
+        let local = local_file(dir.path(), "report.bin", &bytes);
+        let root = dir.path().join("remote");
+        for folder in ["one", "two"] {
+            fs::create_dir_all(root.join(folder)).unwrap();
+        }
+        let store = UploadResumeStore::new(store_dir.path());
+        let mut provider = DirectoryProvider::local(root.clone());
+        provider.connect().await.unwrap();
+
+        provider.cd("/one").await.unwrap();
+        seed_interrupted(&store, &mut provider, &local, "report.bin").await;
+        let mut partial = bytes[..8 * 1024 * 1024].to_vec();
+        fs::write(root.join("one/report.bin"), &partial).unwrap();
+        partial[1024 * 1024] ^= 0xff;
+        fs::write(root.join("two/report.bin"), &partial).unwrap();
+
+        for (folder, name, resumes) in [
+            ("/one", "report.bin", true),
+            ("/two", "/one/report.bin", true),
+            ("/two", "report.bin", false),
+        ] {
+            provider.cd(folder).await.unwrap();
+            let plan = plan_upload(&mut provider, Some(&store), &local, name, true)
+                .await
+                .expect("plan");
+            assert_eq!(
+                matches!(plan.action, UploadAction::Resume { .. }),
+                resumes,
+                "{name} in {folder}: {plan:?}"
+            );
+        }
+    }
+
+    /// A folder the session cannot tell is no proof: a relative name goes
+    /// whole and leaves no record, whatever record there was. An absolute name
+    /// does not depend on the folder and still resumes.
+    #[tokio::test]
+    async fn a_relative_name_in_an_unknown_folder_never_resumes() {
+        let local_dir = tempfile::tempdir().unwrap();
+        let store_dir = tempfile::tempdir().unwrap();
+        let bytes = content(18 * 1024 * 1024, 3);
+        let local = local_file(local_dir.path(), "big.bin", &bytes);
+        let store = UploadResumeStore::new(store_dir.path());
+        let (mut provider, state) = MockProvider::new(true);
+        // The session's folder is `/`: both names are the same destination.
+        seed_interrupted(&store, &mut provider, &local, "big.bin").await;
+        {
+            let mut st = state.lock().unwrap();
+            for name in ["big.bin", "/big.bin"] {
+                st.files
+                    .insert(name.to_string(), bytes[..8 * 1024 * 1024].to_vec());
+            }
+        }
+        for (name, folder_unknown, resumes) in [
+            ("big.bin", false, true),
+            ("/big.bin", true, true),
+            ("big.bin", true, false),
+        ] {
+            state.lock().unwrap().folder_unknown = folder_unknown;
+            let plan = plan_upload(&mut provider, Some(&store), &local, name, true)
+                .await
+                .expect("plan");
+            assert_eq!(
+                matches!(plan.action, UploadAction::Resume { .. }),
+                resumes,
+                "{name}, folder unknown: {folder_unknown}: {plan:?}"
+            );
+            assert_eq!(plan.ticket.is_some(), resumes);
+        }
     }
 
     /// Two times before 1970 are two times: an edit in place that keeps the
