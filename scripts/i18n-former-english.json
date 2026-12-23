@@ -6,7 +6,7 @@
         "enHash is the SHA-256 of the flattened current en.json. Change English and run --write in the same commit.",
         "A value listed here fails the gate when a locale still equals it and the current English does not."
     ],
-    "enHash": "1647a13d03a91c1396a9c8bd59911790e794008b88a2e70f70cbab266aed4095",
+    "enHash": "03fc8499029b5460aa2688a2d199fba767cc1ca58c747933632018cbd82a7026",
     "former": {
         "about.aiCredits": [
             "AI: Claude Opus 4.5 + support models"
@@ -322,6 +322,9 @@
         ],
         "devtools.editorPanel.noFileSelected": [
             "No file selected for editing"
+        ],
+        "devtools.terminalPanel.commandNotSent": [
+            "Command not sent, the terminal is not open: {command}"
         ],
         "devtools.title": [
             "DevTools"

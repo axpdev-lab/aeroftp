@@ -1349,6 +1349,8 @@
                 "stopShell": "停止终端",
                 "closed": "终端已关闭。",
                 "commandInsertedReview": "命令已插入 Terminal。按 Enter 运行。",
+                "commandNotSent": "命令未发送到终端。",
+                "commandUnconfirmed": "命令可能只有一部分到达终端，或者完全没有到达。请先检查终端，再重新发送。",
                 "decreaseFont": "减小字号 (Ctrl+-)",
                 "emptyClickPlus": "点击 {plus} 打开终端",
                 "emptySshHint": "或通过 {ssh} 打开到 {host} 的远程命令行",

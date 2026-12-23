@@ -1349,6 +1349,8 @@
                 "stopShell": "셸 중지",
                 "closed": "터미널이 닫혔습니다.",
                 "commandInsertedReview": "Terminal에 명령이 삽입되었습니다. 실행하려면 Enter를 누르세요.",
+                "commandNotSent": "명령이 터미널로 전송되지 않았습니다.",
+                "commandUnconfirmed": "명령이 터미널에 일부만 전달되었거나 전혀 전달되지 않았을 수 있습니다. 다시 보내기 전에 터미널을 확인하세요.",
                 "decreaseFont": "글꼴 크기 줄이기 (Ctrl+-)",
                 "emptyClickPlus": "{plus}을(를) 클릭하여 터미널 열기",
                 "emptySshHint": "또는 {ssh}(으)로 {host}에 원격 셸 연결",

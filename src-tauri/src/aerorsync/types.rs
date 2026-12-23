@@ -402,14 +402,22 @@ pub const TRANSIENT_KINDS: &[AerorsyncErrorKind] = &[
     AerorsyncErrorKind::UnsupportedVersion,
 ];
 
+/// Opens the detail of the errors of an exec request that is not worth a
+/// reconnect: the server refused that request, or left it unanswered right
+/// after doing so on the connection before. The latter also stops the later
+/// requests on that connection, and on no other; a refusal says nothing about
+/// any other request.
+pub(crate) const COMMANDS_UNAVAILABLE: &str = "remote commands unavailable";
+
 /// Detail substrings that veto a retry even when the kind is transient.
 ///
-/// Copied verbatim from the application classifier this crate replaced.
+/// All but the last ([`COMMANDS_UNAVAILABLE`]) are copied verbatim from the
+/// application classifier this crate replaced.
 /// Compared against the lowercased detail: a host key or fingerprint
 /// mention, a protocol-bug marker, or a deterministic checksum
 /// negotiation refusal means reconnecting would repeat the same failure.
 ///
-/// Seven of the eleven are the lowercased names of error kinds that
+/// Seven of them are the lowercased names of error kinds that
 /// [`TRANSIENT_KINDS`] already excludes, so as long as a detail does not
 /// quote them they can never decide anything on their own. They are kept
 /// because the classifier they come from read the whole rendered
@@ -431,6 +439,7 @@ pub const TRANSIENT_DENY_DETAILS: &[&str] = &[
     "remoteerror",
     "negotiation chose file checksum",
     "checksum negotiation found no common algorithm",
+    COMMANDS_UNAVAILABLE,
 ];
 
 /// Detail substrings that make a soft failure worth one reconnect.
@@ -804,7 +813,7 @@ mod tests {
         // The denylist, needle by needle, under every kind a reconnect
         // could otherwise clear and under both commit states: a deny
         // marker in the detail always wins. Expected answer: false.
-        const DENY_CORPUS: [&str; 11] = [
+        const DENY_CORPUS: [&str; 12] = [
             "peer reported hostkeyrejected during handshake",
             "host key mismatch for 10.0.0.1",
             "fingerprint mismatch",
@@ -816,6 +825,7 @@ mod tests {
             "remoteerror: code 23",
             "negotiation chose file checksum xxh3",
             "checksum negotiation found no common algorithm",
+            "remote commands unavailable: the server refused the exec request",
         ];
         const RETRYABLE_KINDS: [AerorsyncErrorKind; 3] = [
             AerorsyncErrorKind::TransportFailure,
@@ -945,8 +955,10 @@ mod tests {
 
         // 202: `PinnedLoginRefused` (X1) joined the never-retried kinds,
         // two details by two commit states.
+        // 208: `COMMANDS_UNAVAILABLE` joined the denylist, three kinds by two
+        // commit states.
         assert_eq!(
-            checked, 202,
+            checked, 208,
             "the inherited case table shrank: {checked} cases checked"
         );
     }

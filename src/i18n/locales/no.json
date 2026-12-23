@@ -1349,6 +1349,8 @@
                 "stopShell": "Stopp skall",
                 "closed": "Terminalen lukket.",
                 "commandInsertedReview": "Kommando satt inn i Terminal. Trykk Enter for å kjøre.",
+                "commandNotSent": "Kommandoen ble ikke sendt til terminalen.",
+                "commandUnconfirmed": "Kommandoen kan ha nådd terminalen bare delvis, eller ikke i det hele tatt. Sjekk terminalen før du sender den på nytt.",
                 "decreaseFont": "Reduser skriftstørrelse (Ctrl+-)",
                 "emptyClickPlus": "Klikk på {plus} for å åpne en terminal",
                 "emptySshHint": "eller {ssh} for eksternt skall til {host}",

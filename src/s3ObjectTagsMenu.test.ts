@@ -3,7 +3,7 @@
 
 import { transformWithOxc } from 'vite';
 import { describe, expect, it, vi } from 'vitest';
-import { s3PresetOffersObjectTags, s3PresetOffersTrash } from './types';
+import { s3PresetOffersObjectTags } from './types';
 import appSource from './App.tsx?raw';
 
 // Fastly Object Storage answers 501 to the object tagging calls, so the file
@@ -24,11 +24,13 @@ describe('Object Tags in the S3 file menu', () => {
         );
     });
 
-    it('hides the version-based trash view for both Fastly ids', () => {
-        expect(s3PresetOffersTrash('fastly')).toBe(false);
-        expect(s3PresetOffersTrash('fastly-object-storage')).toBe(false);
-        expect(s3PresetOffersTrash('amazon-s3')).toBe(true);
-        expect(appSource).toMatch(/if \(proto === 's3' && !s3PresetOffersTrash\(activeProviderId\)\) \{\s*handler = undefined;/);
+    it('shows the version-based trash view only when the connected service keeps versions', () => {
+        // The capability of the live connection, not a list of presets: it also
+        // covers a profile saved from the Custom S3 form. Which services keep no
+        // versions is pinned in s3.rs.
+        expect(appSource).toMatch(/s3: \(\) => setShowS3Trash\(true\),/);
+        expect(appSource).toMatch(/if \(proto === 's3' && !providerCaps\.versions\) \{\s*handler = undefined;/);
+        expect(appSource.match(/setShowS3Trash\(true\)/g)?.length).toBe(1);
     });
 
     it('refreshes provider capabilities when switching between two connected S3 sessions and discards stale responses', async () => {

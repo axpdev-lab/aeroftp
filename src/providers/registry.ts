@@ -1414,10 +1414,7 @@ export const PROVIDERS: ProviderConfig[] = [
         icon: 'Cloud',
         color: '#84CC16',
         stable: true,
-        // Neon accepted AeroFTP in its Open Source Program (2026-12). The
-        // direct-contact line is set ahead of the dev contact requested from
-        // the program team (owner, 2026-12-22): if that contact is not in
-        // place before the release tag, drop contactVerified here.
+        // Neon accepted AeroFTP in its Open Source Program (2026-12).
         sponsorProgram: 'Neon Open Source Program',
         contactVerified: true,
         fields: [

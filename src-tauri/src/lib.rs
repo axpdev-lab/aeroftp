@@ -1168,7 +1168,8 @@ use ftp::{FtpManager, RemoteFile};
 use host_key_check::{sftp_accept_host_key, sftp_check_host_key, sftp_remove_host_key};
 use pty::{create_pty_state, pty_close, pty_resize, pty_write, spawn_shell};
 use ssh_shell::{
-    create_ssh_shell_state, ssh_shell_close, ssh_shell_open, ssh_shell_resize, ssh_shell_write,
+    create_ssh_shell_state, ssh_shell_close, ssh_shell_open, ssh_shell_ready, ssh_shell_resize,
+    ssh_shell_write,
 };
 
 struct AeroVaultOverlaySessionRuntime {
@@ -41266,6 +41267,7 @@ pub fn run() {
             pty_resize,
             pty_close,
             ssh_shell_open,
+            ssh_shell_ready,
             ssh_shell_write,
             ssh_shell_resize,
             ssh_shell_close,

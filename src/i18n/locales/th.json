@@ -1349,6 +1349,8 @@
                 "stopShell": "หยุดเชลล์",
                 "closed": "ปิดเทอร์มินัลแล้ว",
                 "commandInsertedReview": "แทรกคำสั่งใน Terminal แล้ว กด Enter เพื่อรัน",
+                "commandNotSent": "ไม่ได้ส่งคำสั่งไปยังเทอร์มินัล",
+                "commandUnconfirmed": "คำสั่งอาจไปถึงเทอร์มินัลเพียงบางส่วนหรือไม่ถึงเลย โปรดตรวจสอบเทอร์มินัลก่อนส่งอีกครั้ง",
                 "decreaseFont": "ลดขนาดตัวอักษร (Ctrl+-)",
                 "emptyClickPlus": "คลิก {plus} เพื่อเปิดเทอร์มินัล",
                 "emptySshHint": "หรือ {ssh} สำหรับเชลล์ระยะไกลไปยัง {host}",

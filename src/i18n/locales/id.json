@@ -1349,6 +1349,8 @@
                 "stopShell": "Hentikan shell",
                 "closed": "Terminal ditutup.",
                 "commandInsertedReview": "Perintah disisipkan di Terminal. Tekan Enter untuk menjalankan.",
+                "commandNotSent": "Perintah tidak dikirim ke terminal.",
+                "commandUnconfirmed": "Perintah mungkin hanya sampai sebagian ke terminal, atau tidak sampai sama sekali. Periksa terminal sebelum mengirimnya lagi.",
                 "decreaseFont": "Perkecil ukuran font (Ctrl+-)",
                 "emptyClickPlus": "Klik {plus} untuk membuka terminal",
                 "emptySshHint": "atau {ssh} untuk shell jarak jauh ke {host}",
