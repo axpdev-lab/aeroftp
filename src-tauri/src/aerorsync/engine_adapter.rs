@@ -581,6 +581,57 @@ pub trait DeltaPlanProducer: Send {
     fn stats(&self) -> &EngineDeltaStats;
 }
 
+/// Says quickly that a rolling checksum belongs to no block of the signature.
+///
+/// Where the source has changed, the planner asks about every byte offset and
+/// almost every answer is no. The filter gives that answer from one bit, in a
+/// table small enough for the processor's first caches, instead of hashing the
+/// checksum for a `HashMap` lookup. "Maybe" sends the caller to the map, which
+/// alone decides, so the filter can cost time but never a match.
+///
+/// The table grows with the signature, between 8 and 16 bits per block and
+/// never under 8 KiB, so that at most about one absent checksum in eight gets
+/// through whatever the file size.
+struct RollingFilter {
+    bits: Box<[u64]>,
+    /// Bits of the hash to drop, so that the rest index `bits`.
+    shift: u32,
+}
+
+impl RollingFilter {
+    const MIN_INDEX_BITS: u32 = 16;
+
+    fn new(checksums: impl ExactSizeIterator<Item = u32>) -> Self {
+        let wanted = checksums.len().saturating_mul(8).max(1);
+        // At most 32: the index is taken from a 32-bit hash.
+        let index_bits =
+            (usize::BITS - (wanted - 1).leading_zeros()).clamp(Self::MIN_INDEX_BITS, u32::BITS);
+        let mut filter = Self {
+            bits: vec![0u64; 1usize << (index_bits - 6)].into_boxed_slice(),
+            shift: u32::BITS - index_bits,
+        };
+        for checksum in checksums {
+            let bit = filter.bit(checksum);
+            filter.bits[bit / 64] |= 1 << (bit % 64);
+        }
+        filter
+    }
+
+    /// The top bits of a multiplicative hash. The checksum cannot index the
+    /// table directly: its low half is a plain byte sum, which on text falls
+    /// in a narrow range.
+    #[inline]
+    fn bit(&self, checksum: u32) -> usize {
+        (checksum.wrapping_mul(0x9e37_79b1) >> self.shift) as usize
+    }
+
+    #[inline]
+    fn may_contain(&self, checksum: u32) -> bool {
+        let bit = self.bit(checksum);
+        (self.bits[bit / 64] >> (bit % 64)) & 1 == 1
+    }
+}
+
 /// `DeltaPlanProducer` impl backed by the same rolling-Adler32 + SHA-256
 /// algorithm `delta_engine::compute_delta` uses, but driven incrementally.
 ///
@@ -606,6 +657,8 @@ pub struct RollingDeltaPlanProducer {
     block_size: usize,
     signatures: Vec<EngineSignatureBlock>,
     lookup: HashMap<u32, Vec<usize>>,
+    /// Asked before `lookup`, built from the same checksums.
+    filter: RollingFilter,
     /// CLAUDE-AV-B3-15: how to recompute the block strong for confirmation.
     strong_algo: BlockStrongAlgo,
     source_buf: Vec<u8>,
@@ -642,10 +695,12 @@ impl RollingDeltaPlanProducer {
         for (i, sig) in signatures.iter().enumerate() {
             lookup.entry(sig.rolling).or_default().push(i);
         }
+        let filter = RollingFilter::new(lookup.keys().copied());
         Self {
             block_size,
             signatures,
             lookup,
+            filter,
             strong_algo,
             source_buf: Vec::new(),
             pos: 0,
@@ -690,6 +745,9 @@ impl RollingDeltaPlanProducer {
     /// trailer verify. Do NOT compare SHA-256 prefixes to wire xxh128
     /// prefixes: they are different algorithms.
     fn find_match(&self, rolling_val: u32) -> Option<usize> {
+        if !self.filter.may_contain(rolling_val) {
+            return None;
+        }
         let candidates = self.lookup.get(&rolling_val)?;
         // Unknown algo: refuse confirmation rather than rolling-only.
         if matches!(self.strong_algo, BlockStrongAlgo::Unknown) {
@@ -1875,6 +1933,88 @@ mod producer_tests {
         (0..block_size * count)
             .map(|index| ((index * 37 + index / block_size * 11) % 251) as u8)
             .collect()
+    }
+
+    /// Pseudo-random bytes, the same on every run.
+    fn noise(seed: u64, len: usize) -> Vec<u8> {
+        let mut state = seed;
+        (0..len)
+            .map(|_| {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                (state >> 33) as u8
+            })
+            .collect()
+    }
+
+    /// The filter never denies a checksum it was built from, and denies most
+    /// of the others from a small signature to that of a 16 GiB file. With a
+    /// table of one size the larger ones filled it, and a changed 1 GiB file
+    /// was planned barely faster than with no filter.
+    #[test]
+    fn the_rolling_filter_denies_only_absent_checksums() {
+        let as_checksums = |bytes: Vec<u8>| -> Vec<u32> {
+            bytes
+                .chunks_exact(4)
+                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect()
+        };
+        let absent = as_checksums(noise(2, 100_000 * 4));
+        for blocks in [1, 7_242, 32_768, 131_072] {
+            let mut present = as_checksums(noise(1, blocks * 4));
+            present.extend([0, u32::MAX, 0xffff, 0xffff_0000, 0x0001_ffff]);
+            let filter = RollingFilter::new(present.iter().copied());
+            assert!(present.iter().all(|c| filter.may_contain(*c)));
+
+            let passed = absent.iter().filter(|c| filter.may_contain(**c)).count();
+            assert!(
+                passed < 15_000,
+                "{blocks} blocks: {passed} of 100000 absent checksums passed"
+            );
+        }
+        assert!(!RollingFilter::new(std::iter::empty()).may_contain(0));
+    }
+
+    /// The plan is the one of `compute_delta`, which has no filter, for every
+    /// way a source can differ from its basis: untouched, shifted by a few
+    /// bytes, changed at the start, in the middle and at the end, blocks
+    /// repeated and reordered, and nothing in common.
+    #[test]
+    fn the_filtered_producer_plans_what_the_unfiltered_planner_does() {
+        const BLOCK: usize = 512;
+        let mut basis = noise(3, BLOCK * 60 + 77);
+        // Two blocks with the same content share one checksum.
+        basis.copy_within(BLOCK * 4..BLOCK * 5, BLOCK * 9);
+        let with_noise_at = |at: usize, len: usize| {
+            let mut source = basis.clone();
+            source[at..at + len].copy_from_slice(&noise(4, len));
+            source
+        };
+        let sources = [
+            basis.clone(),
+            [b"abc".as_slice(), &basis].concat(),
+            basis[1..].to_vec(),
+            with_noise_at(0, 3_000),
+            with_noise_at(BLOCK * 30 + 5, 3_000),
+            with_noise_at(basis.len() - 700, 700),
+            [
+                &basis[BLOCK * 20..],
+                &basis[..BLOCK * 20],
+                &basis[BLOCK * 9..],
+            ]
+            .concat(),
+            noise(5, BLOCK * 40 + 3),
+            vec![0; BLOCK * 3],
+        ];
+        for (case, source) in sources.iter().enumerate() {
+            let expected = bulk_ops(source, &basis, BLOCK);
+            for chunk in [0, 1, BLOCK - 1, BLOCK, 4_099] {
+                let (ops, _) =
+                    run_producer(BLOCK, engine_sigs_from_dest(&basis, BLOCK), source, chunk);
+                assert_eq!(ops, expected, "source {case}, chunks of {chunk}");
+            }
+        }
     }
 
     #[test]
