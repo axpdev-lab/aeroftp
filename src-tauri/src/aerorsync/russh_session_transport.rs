@@ -959,6 +959,13 @@ impl RusshRawStream {
             let send = channel.data_bytes(piece.to_vec());
             tokio::pin!(send);
             loop {
+                // Each message starts the wait below anew, and with it the
+                // time until it looks at the flag.
+                if self.cancel_flag.load(Ordering::SeqCst) {
+                    return Err(AerorsyncError::cancelled(
+                        "RusshRawStream cancelled mid write_bytes",
+                    ));
+                }
                 let step = async {
                     tokio::select! {
                         biased;
@@ -2826,6 +2833,8 @@ mod tests {
         no_room: bool,
         /// How many lines a command that runs writes to stderr.
         complaints: usize,
+        /// A command that runs writes to stderr all the time, and never ends.
+        mutters: bool,
         execs: Arc<AtomicU32>,
         closed: Arc<AtomicU32>,
     }
@@ -2865,6 +2874,19 @@ mod tests {
                 return session.channel_failure(channel);
             }
             session.channel_success(channel)?;
+            if self.mutters {
+                let handle = session.handle();
+                tokio::spawn(async move {
+                    while handle
+                        .extended_data(channel, 1, "still here\n")
+                        .await
+                        .is_ok()
+                    {
+                        tokio::time::sleep(CANCEL_POLL / 5).await;
+                    }
+                });
+                return Ok(());
+            }
             for _ in 0..self.complaints {
                 session.extended_data(channel, 1, b"no space left\n".to_vec())?;
             }
@@ -3257,6 +3279,25 @@ mod tests {
             .expect("the write may not hang")
             .expect_err("nothing takes the bytes");
         assert!(err.detail.contains("the command ended"), "{err}");
+    }
+
+    /// A command that keeps writing to stderr must not hold off a cancel.
+    #[tokio::test]
+    async fn a_cancel_ends_a_write_to_a_command_that_keeps_talking() {
+        let server = RunsNoCommand {
+            recovers: true,
+            no_room: true,
+            mutters: true,
+            ..Default::default()
+        };
+        let transport = server.connect().await;
+        let mut stream = transport
+            .open_raw_channel(dummy_config().probe_request)
+            .await
+            .unwrap();
+        let e =
+            cancel_while_waiting(transport.cancel_handle(), stream.write_bytes(&[7; 2000])).await;
+        assert_eq!(e.kind, AerorsyncErrorKind::Cancelled, "{e}");
     }
 
     /// A session that went well may be closed while its last bytes are being
