@@ -12347,9 +12347,14 @@ async fn upload_transfer_on(
                 Ok(plan) => {
                     let result = match plan.action {
                         ftp_client_gui_lib::upload_resume::UploadAction::Resume { offset } => {
-                            provider
-                                .resume_upload(&local_path, &remote_path, offset, progress_cb)
-                                .await
+                            ftp_client_gui_lib::upload_resume::append_and_check(
+                                provider,
+                                &local_path,
+                                &remote_path,
+                                offset,
+                                progress_cb,
+                            )
+                            .await
                         }
                         ftp_client_gui_lib::upload_resume::UploadAction::Whole => {
                             provider
@@ -41756,7 +41761,13 @@ async fn cmd_put(
                     UploadAction::Resume { offset } => {
                         let res = run_until_interrupted(
                             &cancelled,
-                            provider.resume_upload(local, remote_path, offset, progress_cb),
+                            ftp_client_gui_lib::upload_resume::append_and_check(
+                                provider.as_mut(),
+                                local,
+                                remote_path,
+                                offset,
+                                progress_cb,
+                            ),
                         )
                         .await
                         .unwrap_or_else(|| Err(interrupted_by_user()));
@@ -107478,6 +107489,9 @@ mod tests {
         }
         fn supports_resume_upload_append(&self) -> bool {
             self.appends
+        }
+        fn resume_target(&self) -> Option<ftp_client_gui_lib::transfer_dag::EndpointIdentity> {
+            Some(self.endpoint_identity())
         }
         async fn connect(&mut self) -> Result<(), ProviderError> {
             Ok(())

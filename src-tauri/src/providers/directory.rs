@@ -1187,6 +1187,16 @@ impl StorageProvider for DirectoryProvider {
         self.is_local()
     }
 
+    fn resume_target(&self) -> Option<crate::transfer_dag::EndpointIdentity> {
+        // Debug, not `display`: a root that is not UTF-8 keeps its own name.
+        let root = self.root.as_ref().filter(|_| self.is_local())?;
+        Some(crate::transfer_dag::EndpointIdentity {
+            protocol: "local".to_string(),
+            host: format!("{root:?}"),
+            account: String::new(),
+        })
+    }
+
     /// Append the file from `offset` to the local copy, which must hold
     /// exactly `offset` bytes: a shorter or longer one is not the beginning
     /// of this file, and appending to it would build a wrong file silently.

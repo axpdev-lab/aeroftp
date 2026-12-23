@@ -48,6 +48,12 @@ const RECORD_TTL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// Most records the store keeps; past this the oldest are pruned first.
 const MAX_RECORDS: usize = 256;
 
+/// How long a plan waits for a record another upload holds. Long enough for
+/// an upload just stopped to let go of it; one still running is not waited
+/// for. Shorter in the unit tests, which wait it out.
+const LOCK_WAIT: Duration = Duration::from_millis(if cfg!(test) { 300 } else { 10_000 });
+const LOCK_RETRY: Duration = Duration::from_millis(100);
+
 /// What the remote held before the upload that wrote the record started.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -93,9 +99,9 @@ pub struct UploadPlan {
 pub struct UploadTicket {
     record_path: PathBuf,
     // Held for the whole upload: another process planning the same file and
-    // destination sees the lock busy and uploads whole instead of appending
-    // onto a file this upload is writing (an FTP append at the same time
-    // would duplicate bytes).
+    // destination sees the lock busy and declines, instead of writing a file
+    // this upload is writing too (either one may be appending, and the two
+    // together leave a file that is neither's).
     _lock: File,
 }
 
@@ -183,8 +189,8 @@ impl UploadResumeStore {
             }
             records.push((path, meta.modified().unwrap_or(UNIX_EPOCH)));
         }
-        // Oldest first, so the cap evicts the oldest.
-        records.sort_by_key(|(_, modified)| *modified);
+        // Newest first: they fill the cap, and what is left over is oldest.
+        records.sort_by_key(|(_, modified)| std::cmp::Reverse(*modified));
         let now = SystemTime::now();
         let mut kept = 0usize;
         for (path, modified) in records {
@@ -196,11 +202,8 @@ impl UploadResumeStore {
                 kept += 1;
                 continue;
             }
-            // Never a locked one: try_lock fails while its upload runs. The
-            // lock is held while the removal runs and released by the drop
-            // at the end of the arm.
             let removed = match OpenOptions::new().read(true).write(true).open(&path) {
-                Ok(file) => file.try_lock().is_ok() && fs::remove_file(&path).is_ok(),
+                Ok(file) => remove_unlocked(&path, file),
                 Err(_) => false,
             };
             if !removed {
@@ -239,6 +242,14 @@ fn is_record_name(path: &Path) -> bool {
         })
 }
 
+/// Remove the record `file` was opened from, unless an upload holds it or the
+/// path names another file by now. Every removal happens under the lock of the
+/// file the path names, so once both checks pass nobody else can replace it
+/// before the removal. The lock goes with `file` at the end.
+fn remove_unlocked(path: &Path, file: File) -> bool {
+    file.try_lock().is_ok() && path_names(path, &file) && fs::remove_file(path).is_ok()
+}
+
 /// The outcome of the resume checks.
 enum ResumeCheck {
     Resume(u64),
@@ -251,10 +262,11 @@ enum ResumeCheck {
 /// or the GUI resume action); a record is written either way, so a plain
 /// upload killed halfway can be resumed by a later run that asks.
 ///
-/// Only a lost session is returned as an error. Every other failure (a
-/// corrupt record, a mismatched window, a store that cannot write) plans a
-/// whole upload, because a resume must never be an error where a plain
-/// upload would work.
+/// Two things are returned as an error: a lost session, and the same file
+/// being uploaded to the same place by someone else right now. Every other
+/// failure (a corrupt record, a mismatched window, a store that cannot write)
+/// plans a whole upload, because a resume must never be an error where a
+/// plain upload would work.
 pub async fn plan_upload(
     provider: &mut dyn StorageProvider,
     store: Option<&UploadResumeStore>,
@@ -302,17 +314,16 @@ pub async fn plan_upload(
         return Ok(whole_without_ticket());
     };
 
-    let endpoint = provider.endpoint_identity();
-    // An endpoint with no host and no account cannot be proven: two
+    // A target that cannot be told apart from another cannot be proven: two
     // different servers would share one record.
-    if endpoint.host.is_empty() && endpoint.account.is_empty() {
+    let Some(target) = provider.resume_target() else {
         return Ok(whole_without_ticket());
-    }
+    };
     let destination = CheckpointDestinationIdentity {
         provider: format!("{:?}", provider.provider_type()),
-        protocol: endpoint.protocol.clone(),
-        host: endpoint.host.clone(),
-        account: endpoint.account.clone(),
+        protocol: target.protocol,
+        host: target.host,
+        account: target.account,
         remote_path: remote_path.to_string(),
     };
 
@@ -323,11 +334,16 @@ pub async fn plan_upload(
             return Ok(whole_without_ticket());
         }
     };
-    let mut lock = match open_record_lock(&record_path) {
+    let mut lock = match wait_for_record_lock(&record_path).await {
         Ok(Some(file)) => file,
-        // Busy: another process is uploading the same file to the same
-        // destination. Whole, no ticket.
-        Ok(None) => return Ok(whole_without_ticket()),
+        // Still busy: writing next to that upload could leave a file that is
+        // neither's, and both would report success.
+        Ok(None) => {
+            return Err(ProviderError::TransferFailed(format!(
+                "another upload of {local_path} to {remote_path} is running: \
+                 try again when it ends"
+            )))
+        }
         Err(e) => {
             warn!("upload-resume record lock failed ({e}); uploading {local_path} whole");
             return Ok(whole_without_ticket());
@@ -454,6 +470,43 @@ fn open_record_lock(path: &Path) -> Result<Option<File>, String> {
             path.display()
         )),
     }
+}
+
+/// [`open_record_lock`], tried again for up to [`LOCK_WAIT`] while it is busy.
+async fn wait_for_record_lock(path: &Path) -> Result<Option<File>, String> {
+    let deadline = tokio::time::Instant::now() + LOCK_WAIT;
+    loop {
+        match open_record_lock(path)? {
+            Some(file) => return Ok(Some(file)),
+            None if tokio::time::Instant::now() >= deadline => return Ok(None),
+            None => tokio::time::sleep(LOCK_RETRY).await,
+        }
+    }
+}
+
+/// Append the tail of the local file at `offset`, then read back the windows
+/// the plan compared. The provider is handed an offset, not the file that was
+/// checked: one put in its place between the check and the append has the
+/// right length afterwards and the wrong beginning. That is reported as a
+/// failure, never a success; a rerun finds a file of full size and sends it
+/// whole. As in the plan, bytes outside the windows are not compared.
+pub async fn append_and_check(
+    provider: &mut dyn StorageProvider,
+    local_path: &str,
+    remote_path: &str,
+    offset: u64,
+    on_progress: Option<Box<dyn Fn(u64, u64) + Send>>,
+) -> Result<(), ProviderError> {
+    provider
+        .resume_upload(local_path, remote_path, offset, on_progress)
+        .await?;
+    let mut local_file = File::open(local_path).map_err(ProviderError::IoError)?;
+    if windows_match(provider, remote_path, &mut local_file, offset).await? {
+        return Ok(());
+    }
+    Err(ProviderError::TransferFailed(format!(
+        "{remote_path} was changed while the upload was being resumed: upload it again whole"
+    )))
 }
 
 /// Whether `path` still names the open file.
@@ -596,9 +649,22 @@ fn local_range_eq(file: &mut File, offset: u64, expected: &[u8]) -> bool {
 
 /// Whether a check failed because the session is gone rather than because
 /// of the file or the record. Only these are reported; every other error
-/// falls back to a whole upload.
+/// falls back to a whole upload. An error typed as being about the file says
+/// so whatever its text, which carries the path: `/connection reset.bin` that
+/// does not exist is a missing file.
 fn session_lost(err: &ProviderError) -> bool {
-    err.is_recoverable() || is_session_closed_error_message(&err.to_string())
+    let about_the_file = matches!(
+        err,
+        ProviderError::NotFound(_)
+            | ProviderError::PermissionDenied(_)
+            | ProviderError::AlreadyExists(_)
+            | ProviderError::DirectoryNotEmpty(_)
+            | ProviderError::InvalidPath(_)
+            | ProviderError::FileTooLarge(_)
+            | ProviderError::QuotaExceeded(_)
+            | ProviderError::NotSupported(_)
+    );
+    !about_the_file && (err.is_recoverable() || is_session_closed_error_message(&err.to_string()))
 }
 
 #[cfg(test)]
@@ -683,9 +749,13 @@ mod tests {
         fn supports_resume_upload_append(&self) -> bool {
             self.state.lock().unwrap().append_capable
         }
-        fn endpoint_identity(&self) -> EndpointIdentity {
+        fn resume_target(&self) -> Option<EndpointIdentity> {
             let st = self.state.lock().unwrap();
-            EndpointIdentity::new("mock", &st.host, &st.account)
+            (!st.host.is_empty()).then(|| EndpointIdentity {
+                protocol: "mock".to_string(),
+                host: st.host.clone(),
+                account: st.account.clone(),
+            })
         }
         async fn connect(&mut self) -> Result<(), ProviderError> {
             Ok(())
@@ -1206,7 +1276,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn busy_record_lock_uploads_whole_without_a_ticket() {
+    async fn a_busy_record_is_waited_for_and_then_declined() {
         let local_dir = tempfile::tempdir().unwrap();
         let store_dir = tempfile::tempdir().unwrap();
         let bytes = content(18 * 1024 * 1024, 3);
@@ -1231,12 +1301,171 @@ mod tests {
             .files
             .insert("/big.bin".to_string(), bytes[..r].to_vec());
 
-        let plan = plan_upload(&mut provider, Some(&store), &local, "/big.bin", true)
+        for want_resume in [true, false] {
+            let declined =
+                plan_upload(&mut provider, Some(&store), &local, "/big.bin", want_resume)
+                    .await
+                    .expect_err("two uploads of one file to one place");
+            assert!(
+                matches!(&declined, ProviderError::TransferFailed(m) if m.contains("another upload")),
+                "{declined:?}"
+            );
+        }
+
+        // An upload just stopped lets go of its record: the wait finds it.
+        let (plan, ()) = tokio::join!(
+            plan_upload(&mut provider, Some(&store), &local, "/big.bin", true),
+            async {
+                tokio::time::sleep(LOCK_WAIT / 3).await;
+                drop(held);
+            }
+        );
+        let plan = plan.expect("the record is free again");
+        assert!(matches!(plan.action, UploadAction::Resume { offset } if offset == r as u64));
+    }
+
+    /// The limit the guide states: only the head and tail windows are
+    /// compared, so a byte changed between them is not seen.
+    #[tokio::test]
+    async fn a_byte_changed_outside_the_windows_is_not_seen() {
+        let local_dir = tempfile::tempdir().unwrap();
+        let store_dir = tempfile::tempdir().unwrap();
+        let bytes = content(18 * 1024 * 1024, 3);
+        let local = local_file(local_dir.path(), "big.bin", &bytes);
+        let store = UploadResumeStore::new(store_dir.path());
+        let (mut provider, state) = MockProvider::new(true);
+        let r = 8 * 1024 * 1024;
+
+        seed_interrupted(&store, &mut provider, &local, "/big.bin").await;
+        for (changed_at, resumes) in [
+            (HEAD_WINDOW as usize - 1, false),
+            (1024 * 1024, true),
+            (r - TAIL_WINDOW as usize, false),
+        ] {
+            let mut partial = bytes[..r].to_vec();
+            partial[changed_at] ^= 0xff;
+            state
+                .lock()
+                .unwrap()
+                .files
+                .insert("/big.bin".to_string(), partial);
+            let plan = plan_upload(&mut provider, Some(&store), &local, "/big.bin", true)
+                .await
+                .expect("plan");
+            assert_eq!(
+                matches!(plan.action, UploadAction::Resume { .. }),
+                resumes,
+                "byte {changed_at}"
+            );
+            // A whole plan rewrites the record over the partial it saw.
+            drop(plan);
+            state.lock().unwrap().files.clear();
+            seed_interrupted(&store, &mut provider, &local, "/big.bin").await;
+        }
+    }
+
+    /// A file put in the partial's place after the check gets the tail and the
+    /// right length: the read after the append reports it.
+    #[tokio::test]
+    async fn a_partial_replaced_after_the_check_is_reported() {
+        let local_dir = tempfile::tempdir().unwrap();
+        let bytes = content(18 * 1024 * 1024, 3);
+        let local = local_file(local_dir.path(), "big.bin", &bytes);
+        let (mut provider, state) = MockProvider::new(true);
+        let r = 8 * 1024 * 1024;
+        for (partial, accepted) in [(bytes[..r].to_vec(), true), (content(r, 77), false)] {
+            state
+                .lock()
+                .unwrap()
+                .files
+                .insert("/big.bin".to_string(), partial);
+            let outcome = append_and_check(&mut provider, &local, "/big.bin", r as u64, None).await;
+            assert_eq!(remote_bytes(&state, "/big.bin").len(), bytes.len());
+            assert_eq!(outcome.is_ok(), accepted, "{outcome:?}");
+        }
+    }
+
+    /// Another port, or an account that differs only in case, is another
+    /// place: the record of the first proves nothing there.
+    #[tokio::test]
+    async fn a_record_does_not_prove_another_target() {
+        let local_dir = tempfile::tempdir().unwrap();
+        let store_dir = tempfile::tempdir().unwrap();
+        let bytes = content(18 * 1024 * 1024, 3);
+        let local = local_file(local_dir.path(), "big.bin", &bytes);
+        let store = UploadResumeStore::new(store_dir.path());
+        let (mut provider, state) = MockProvider::new(true);
+        seed_interrupted(&store, &mut provider, &local, "/big.bin").await;
+        state
+            .lock()
+            .unwrap()
+            .files
+            .insert("/big.bin".to_string(), bytes[..1024 * 1024].to_vec());
+        for (host, account, resumes) in [
+            ("mock.host:2121", "mock.account", false),
+            ("mock.host", "Mock.Account", false),
+            ("mock.host", "mock.account", true),
+        ] {
+            {
+                let mut st = state.lock().unwrap();
+                st.host = host.to_string();
+                st.account = account.to_string();
+            }
+            let plan = plan_upload(&mut provider, Some(&store), &local, "/big.bin", true)
+                .await
+                .expect("plan");
+            assert_eq!(
+                matches!(plan.action, UploadAction::Resume { .. }),
+                resumes,
+                "{account}@{host}"
+            );
+        }
+    }
+
+    /// The same for two local folders, by their real root: a name that differs
+    /// only in case is another folder where the filesystem says so.
+    #[tokio::test]
+    async fn the_local_folder_target_is_its_real_root() {
+        let base = tempfile::tempdir().unwrap();
+        let mut targets = Vec::new();
+        for name in ["one", "two"] {
+            let root = base.path().join(name);
+            std::fs::create_dir(&root).expect("create root");
+            let mut provider = crate::providers::directory::DirectoryProvider::local(root.clone());
+            assert!(provider.resume_target().is_none(), "not connected yet");
+            provider.connect().await.expect("connect");
+            let target = provider.resume_target().expect("a connected folder");
+            let real = root.canonicalize().expect("real root");
+            assert_eq!(target.host, format!("{real:?}"));
+            targets.push(target);
+        }
+        assert_ne!(targets[0], targets[1]);
+    }
+
+    /// A missing file whose name reads like a transport failure is a missing
+    /// file, and the upload goes whole.
+    #[tokio::test]
+    async fn a_file_named_like_a_lost_session_is_only_missing() {
+        let local_dir = tempfile::tempdir().unwrap();
+        let remote_dir = tempfile::tempdir().unwrap();
+        let store_dir = tempfile::tempdir().unwrap();
+        let bytes = content(17 * 1024 * 1024, 21);
+        let local = local_file(local_dir.path(), "big.bin", &bytes);
+        let store = UploadResumeStore::new(store_dir.path());
+        let mut provider =
+            crate::providers::directory::DirectoryProvider::local(remote_dir.path().to_path_buf());
+        provider.connect().await.expect("connect");
+        let remote = "/connection reset.bin";
+        assert!(is_session_closed_error_message(remote));
+
+        seed_interrupted(&store, &mut provider, &local, remote).await;
+        let plan = plan_upload(&mut provider, Some(&store), &local, remote, true)
             .await
-            .expect("plan");
+            .expect("a missing file is not a lost session");
         assert!(matches!(plan.action, UploadAction::Whole));
-        assert!(plan.ticket.is_none(), "a busy lock means no ticket");
-        assert!(state.lock().unwrap().resume_offsets.is_empty());
+        assert!(session_lost(&ProviderError::Other(
+            "connection reset by peer".to_string()
+        )));
     }
 
     #[tokio::test]
@@ -1313,16 +1542,54 @@ mod tests {
         assert!(fresh.exists(), "a fresh record is kept");
     }
 
+    /// A record replaced while the prune had the old one open belongs to an
+    /// upload that just started.
+    #[test]
+    fn prune_leaves_a_record_that_took_the_place_of_the_old_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a".repeat(64));
+        std::fs::write(&path, b"old").expect("write record");
+        let opened = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .expect("open the old record");
+        // Renamed, not removed: Windows keeps a removed name while it is open.
+        std::fs::rename(&path, dir.path().join("moved")).expect("move the old record");
+        std::fs::write(&path, b"new").expect("write the new record");
+
+        assert!(!remove_unlocked(&path, opened));
+        assert_eq!(std::fs::read(&path).expect("the new record"), b"new");
+        let current = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .expect("open the new record");
+        assert!(remove_unlocked(&path, current));
+        assert!(!path.exists());
+    }
+
     #[test]
     fn prune_caps_the_store_at_the_record_limit() {
         let dir = tempfile::tempdir().unwrap();
+        let now = SystemTime::now();
+        // The higher the number, the older the record.
         for i in 0..300u32 {
-            std::fs::write(dir.path().join(format!("{i:064x}")), b"{}").expect("write record");
+            let path = dir.path().join(format!("{i:064x}"));
+            std::fs::write(&path, b"{}").expect("write record");
+            set_mtime(&path, now - Duration::from_secs(u64::from(i) * 60));
         }
         let store = UploadResumeStore::new(dir.path());
         store.ensure_open().expect("open prunes");
         let left = std::fs::read_dir(dir.path()).expect("read dir").count();
         assert_eq!(left, MAX_RECORDS);
+        for i in 0..300u32 {
+            assert_eq!(
+                dir.path().join(format!("{i:064x}")).exists(),
+                (i as usize) < MAX_RECORDS,
+                "record {i}: the newest stay"
+            );
+        }
     }
 
     #[tokio::test]

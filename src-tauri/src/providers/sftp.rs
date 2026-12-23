@@ -4317,6 +4317,18 @@ impl StorageProvider for SftpProvider {
         true
     }
 
+    fn resume_target(&self) -> Option<crate::transfer_dag::EndpointIdentity> {
+        Some(crate::transfer_dag::EndpointIdentity {
+            protocol: "sftp".to_string(),
+            host: format!(
+                "{}:{}",
+                self.config.host.trim().to_ascii_lowercase(),
+                self.config.port
+            ),
+            account: self.config.username.clone(),
+        })
+    }
+
     /// Resume an interrupted upload: append the local file's tail onto the
     /// remote partial instead of re-sending from zero. The caller offset is
     /// clamped to the real remote size (re-stat) so a stale offset can never
@@ -7284,6 +7296,30 @@ impl HostHashMemory {
 
 #[cfg(test)]
 mod tests {
+    /// Two servers on one host, and two accounts that differ only in case,
+    /// are different places: a record of one must not prove the other.
+    #[test]
+    fn the_resume_target_keeps_the_port_and_the_case_of_the_account() {
+        let target = |port: u16, username: &str| {
+            SftpProvider::new(SftpConfig {
+                host: "Files.Example".to_string(),
+                port,
+                username: username.to_string(),
+                password: None,
+                private_key_path: None,
+                key_passphrase: None,
+                initial_path: None,
+                timeout_secs: 30,
+                trust_unknown_hosts: false,
+            })
+            .resume_target()
+            .expect("SFTP can append")
+        };
+        assert_eq!(target(2021, "ann").host, "files.example:2021");
+        assert_ne!(target(2021, "ann"), target(2121, "ann"));
+        assert_ne!(target(2021, "ann"), target(2021, "Ann"));
+    }
+
     #[test]
     fn original_none_auth_never_reloads_a_replaced_key_on_redial() {
         let dir = tempfile::tempdir().unwrap();

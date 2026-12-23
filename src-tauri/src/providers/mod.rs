@@ -4425,6 +4425,17 @@ pub trait StorageProvider: Send + Sync {
         false
     }
 
+    /// The exact storage an append would write to, for the record that proves
+    /// a remote partial is this upload's own. Unlike [`Self::endpoint_identity`],
+    /// a key for sharing a transfer budget that folds case and leaves the port
+    /// out, two different targets must never answer the same here: the host
+    /// with its port, the account as the server reads it, a local folder by
+    /// its real root. `None` (the default) means it cannot be told, and the
+    /// upload goes whole. Every provider that can append overrides it.
+    fn resume_target(&self) -> Option<crate::transfer_dag::EndpointIdentity> {
+        None
+    }
+
     /// Resume a download from a given byte offset
     async fn resume_download(
         &mut self,

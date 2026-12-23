@@ -9257,7 +9257,13 @@ async fn upload_file_for_ipc<R: tauri::Runtime>(
                 // FINDING-4 Part B parity: race the append against the live cancel
                 // token so an in-flight Stop drops the resume future (the russh
                 // write stream tears down on drop) instead of running to completion.
-                let up_fut = provider.resume_upload(&local_path, &remote_path, offset, progress_cb);
+                let up_fut = crate::upload_resume::append_and_check(
+                    provider.as_mut(),
+                    &local_path,
+                    &remote_path,
+                    offset,
+                    progress_cb,
+                );
                 tokio::pin!(up_fut);
                 let mut resume_outcome: Option<Result<(), ProviderError>> = None;
                 let cancelled = tokio::select! {
