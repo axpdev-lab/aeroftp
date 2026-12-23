@@ -561,7 +561,7 @@ fn read_handle_proof(handle: HANDLE) -> Option<(VerifiedLocalProof, bool, Option
 /// [`read_handle_proof`] with the USN read by `read_usn`.
 fn read_handle_proof_with(
     handle: HANDLE,
-    read_usn: fn(HANDLE) -> Option<i64>,
+    read_usn: impl Fn(HANDLE) -> Option<i64>,
 ) -> Option<(VerifiedLocalProof, bool, Option<bool>)> {
     // Without it a cloud placeholder may read as a plain file: that is reported
     // as not known below, and everything else here reads the same.
@@ -698,6 +698,10 @@ pub(crate) enum UploadStampOutcome {
     /// The file is no longer the version that was sent, or could not be read.
     /// Nothing was written on it.
     Diverged,
+    /// Another program wrote to the file just before the time was put on it,
+    /// and no time could be put back that shows the edit. The file may look
+    /// like the version that was sent: the caller must not record it as such.
+    Unsettled,
 }
 
 /// Open an uploaded file, no-follow, to stamp and prove it. The second value
@@ -760,6 +764,66 @@ fn write_usn_close_record(handle: HANDLE) -> bool {
     .is_ok()
 }
 
+/// When anything last changed on the file, as a FILETIME. Unlike the
+/// modification time it is not replaced by a stamp that asks to leave it alone.
+fn handle_change_time(handle: HANDLE) -> Option<i64> {
+    let mut basic = FILE_BASIC_INFO::default();
+    // SAFETY: handle is a live file handle and basic matches FileBasicInfo.
+    unsafe {
+        GetFileInformationByHandleEx(
+            handle,
+            FileBasicInfo,
+            &mut basic as *mut _ as *mut core::ffi::c_void,
+            core::mem::size_of::<FILE_BASIC_INFO>() as u32,
+        )
+    }
+    .ok()?;
+    Some(basic.ChangeTime)
+}
+
+/// `ChangeTime` of a [`FILE_BASIC_INFO`] that keeps the file's own value while
+/// `handle` changes the rest.
+const KEEP_CHANGE_TIME: i64 = -1;
+
+/// Set the modification time, and the change time unless it is 0 (NTFS then
+/// sets it to now) or [`KEEP_CHANGE_TIME`]. Other attributes stay.
+fn set_handle_times(handle: HANDLE, last_write: i64, change: i64) -> bool {
+    let basic = FILE_BASIC_INFO {
+        CreationTime: 0,
+        LastAccessTime: 0,
+        LastWriteTime: last_write,
+        ChangeTime: change,
+        FileAttributes: 0,
+    };
+    // SAFETY: handle has FILE_WRITE_ATTRIBUTES and basic matches FileBasicInfo.
+    unsafe {
+        SetFileInformationByHandle(
+            handle,
+            FileBasicInfo,
+            &basic as *const _ as *const core::ffi::c_void,
+            core::mem::size_of::<FILE_BASIC_INFO>() as u32,
+        )
+    }
+    .is_ok()
+}
+
+/// The modification time for a file edited at `edited` (a FILETIME, if known)
+/// under a stamp of `server_time`: the edit's own, but always later than
+/// `server_time` by more than the next cycle tolerates between two local times
+/// ([`crate::sync::local_changed_since`]), or the edit would read as identical.
+fn time_that_shows_the_edit(
+    server_time: chrono::DateTime<chrono::Utc>,
+    edited: Option<i64>,
+) -> Option<i64> {
+    use crate::sync_core::mtime::ModifyWindow;
+    let ModifyWindow::Seconds { secs } = ModifyWindow::LOCAL else {
+        return None;
+    };
+    let past_the_window = chrono::TimeDelta::try_seconds(i64::try_from(secs).ok()? + 1)?;
+    let earliest = datetime_to_filetime_i64(server_time.checked_add_signed(past_the_window)?)?;
+    Some(edited.map_or(earliest, |edited| edited.max(earliest)))
+}
+
 /// Verify that `path` is still the `expected` version, optionally apply
 /// `new_mtime` via `FileBasicInfo`, and prove the result, all on one no-follow
 /// handle that keeps writers out (see [`open_uploaded_file`]). The close record
@@ -771,33 +835,106 @@ fn write_usn_close_record(handle: HANDLE) -> bool {
 /// does a file on a volume without USNs: there its content is compared with the
 /// digest taken when it was sent, which only a handle that keeps writers out
 /// can do, so one that is being written counts as changed.
+///
+/// Another program that holds the file open can also write between the check and
+/// the stamp, which would then hide the edit: NTFS dates a write when it is
+/// made, not when the file is closed. The stamp leaves the change time alone,
+/// so a change time that moved tells of that write, and the file gets a time
+/// that reads as edited (see [`time_that_shows_the_edit`]). The baseline still
+/// names the server's time, so the next cycle sends the file again.
+///
+/// Known limits: a write through a memory map moves neither time, and nothing
+/// that reads metadata sees it. A write of the same size after the stamp, but
+/// within the tolerance of the server's time, reads as identical, like any edit
+/// that close to a sync.
 pub(crate) fn stamp_mtime_and_verify_proof(
     path: &Path,
     expected: &VerifiedLocalProof,
     new_mtime: Option<chrono::DateTime<chrono::Utc>>,
 ) -> UploadStampOutcome {
-    stamp_and_prove_with(
-        path,
-        expected,
-        new_mtime,
-        read_handle_usn,
-        write_usn_close_record,
-    )
+    #[cfg(test)]
+    if let Some((edit, restores)) = EDIT_UNDER_STAMP.take() {
+        return stamp_while_edited(path, expected, new_mtime, edit, restores);
+    }
+    stamp_and_prove_with(path, expected, new_mtime, &StampCalls::real())
 }
 
-/// [`stamp_mtime_and_verify_proof`] with the two calls that depend on the
-/// volume's USN journal passed in.
+/// The calls of [`stamp_and_prove_with`] that depend on the volume or on what
+/// other programs do meanwhile.
+struct StampCalls<'a> {
+    read_usn: &'a dyn Fn(HANDLE) -> Option<i64>,
+    write_close_record: &'a dyn Fn(HANDLE) -> bool,
+    change_time: &'a dyn Fn(HANDLE) -> Option<i64>,
+    set_times: &'a dyn Fn(HANDLE, i64, i64) -> bool,
+}
+
+impl StampCalls<'_> {
+    fn real() -> Self {
+        Self {
+            read_usn: &read_handle_usn,
+            write_close_record: &write_usn_close_record,
+            change_time: &handle_change_time,
+            set_times: &set_handle_times,
+        }
+    }
+}
+
+#[cfg(test)]
+type EditUnderStamp = (Box<dyn FnOnce()>, bool);
+
+#[cfg(test)]
+thread_local! {
+    /// Taken by the next stamp on this thread: see [`stamp_while_edited`].
+    pub(crate) static EDIT_UNDER_STAMP: core::cell::Cell<Option<EditUnderStamp>> =
+        const { core::cell::Cell::new(None) };
+}
+
+/// Stamp `path` while `edit` runs between the check and the stamp. Without
+/// `restores`, no other time can be set after the stamp.
+#[cfg(test)]
+fn stamp_while_edited(
+    path: &Path,
+    expected: &VerifiedLocalProof,
+    new_mtime: Option<chrono::DateTime<chrono::Utc>>,
+    edit: Box<dyn FnOnce()>,
+    restores: bool,
+) -> UploadStampOutcome {
+    let edit = core::cell::Cell::new(Some(edit));
+    let stamped = core::cell::Cell::new(false);
+    let calls = StampCalls {
+        read_usn: &|handle| {
+            let usn = read_handle_usn(handle);
+            if let Some(edit) = edit.take() {
+                edit();
+            }
+            usn
+        },
+        set_times: &|handle, last_write, change| {
+            (!stamped.replace(true) || restores) && set_handle_times(handle, last_write, change)
+        },
+        ..StampCalls::real()
+    };
+    stamp_and_prove_with(path, expected, new_mtime, &calls)
+}
+
+/// [`stamp_mtime_and_verify_proof`] with its `calls` passed in.
 fn stamp_and_prove_with(
     path: &Path,
     expected: &VerifiedLocalProof,
     new_mtime: Option<chrono::DateTime<chrono::Utc>>,
-    read_usn: fn(HANDLE) -> Option<i64>,
-    write_close_record: fn(HANDLE) -> bool,
+    calls: &StampCalls,
 ) -> UploadStampOutcome {
     let Some((handle, writers_kept_out)) = open_uploaded_file(path, new_mtime.is_some()) else {
         return UploadStampOutcome::Diverged;
     };
-    let Some((mut current, is_dir, _)) = read_handle_proof_with(handle.0, read_usn) else {
+    // Read before the checks: a write they miss is a change after this. The
+    // change time moves in steps, and the quiet window before each send keeps
+    // the file's last change out of the current one.
+    let changed_before = (calls.change_time)(handle.0);
+    if !writers_kept_out && changed_before.is_none() {
+        return UploadStampOutcome::Diverged;
+    }
+    let Some((mut current, is_dir, _)) = read_handle_proof_with(handle.0, calls.read_usn) else {
         return UploadStampOutcome::Diverged;
     };
     if is_dir || current.usn != expected.usn {
@@ -814,35 +951,30 @@ fn stamp_and_prove_with(
     if !expected.matches_identity_and_version(&current) {
         return UploadStampOutcome::Diverged;
     }
-    let mut stamped = None;
-    if let Some(dt) = new_mtime {
-        if let Some(ft) = datetime_to_filetime_i64(dt) {
-            let basic = FILE_BASIC_INFO {
-                CreationTime: 0,
-                LastAccessTime: 0,
-                LastWriteTime: ft,
-                ChangeTime: 0,
-                FileAttributes: 0,
+    let change = if writers_kept_out {
+        0
+    } else {
+        KEEP_CHANGE_TIME
+    };
+    let stamped = new_mtime.filter(|dt| {
+        datetime_to_filetime_i64(*dt).is_some_and(|ft| (calls.set_times)(handle.0, ft, change))
+    });
+    if let Some(server_time) = stamped.filter(|_| !writers_kept_out) {
+        let changed_now = (calls.change_time)(handle.0);
+        if changed_now != changed_before {
+            let shown = time_that_shows_the_edit(server_time, changed_now)
+                .is_some_and(|ft| (calls.set_times)(handle.0, ft, 0));
+            return if shown {
+                UploadStampOutcome::Unproven { stamped }
+            } else {
+                UploadStampOutcome::Unsettled
             };
-            // SAFETY: handle.0 has FILE_WRITE_ATTRIBUTES and basic matches FileBasicInfo.
-            if unsafe {
-                SetFileInformationByHandle(
-                    handle.0,
-                    FileBasicInfo,
-                    &basic as *const _ as *const core::ffi::c_void,
-                    core::mem::size_of::<FILE_BASIC_INFO>() as u32,
-                )
-            }
-            .is_ok()
-            {
-                stamped = Some(dt);
-            }
         }
     }
-    if !writers_kept_out || (stamped.is_some() && !write_close_record(handle.0)) {
+    if !writers_kept_out || (stamped.is_some() && !(calls.write_close_record)(handle.0)) {
         return UploadStampOutcome::Unproven { stamped };
     }
-    match read_handle_proof_with(handle.0, read_usn) {
+    match read_handle_proof_with(handle.0, calls.read_usn) {
         Some((proof, _, _))
             if proof.size == expected.size
                 && proof.volume_serial == expected.volume_serial
@@ -4118,6 +4250,125 @@ mod windows_tests {
         assert_eq!(capture_local_proof(&file).unwrap(), edited);
     }
 
+    /// A file sent long before `edit`: the change time moves in steps.
+    fn sent_and_held_open(file: &Path) -> (VerifiedLocalProof, std::fs::File) {
+        std::fs::write(file, b"payload").unwrap();
+        filetime::set_file_mtime(file, filetime::FileTime::from_unix_time(1_600_000_000, 0))
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        let writer = std::fs::OpenOptions::new().write(true).open(file).unwrap();
+        (capture_local_proof(file).unwrap(), writer)
+    }
+
+    /// Whether the next cycle reads the file as changed since a baseline that
+    /// names `baseline`.
+    fn reads_as_edited(file: &Path, baseline: chrono::DateTime<chrono::Utc>) -> bool {
+        let on_disk = std::fs::metadata(file).unwrap().modified().unwrap();
+        !crate::sync::timestamps_equal(
+            Some(on_disk.into()),
+            Some(baseline),
+            crate::sync_core::mtime::ModifyWindow::LOCAL,
+        )
+    }
+
+    /// A write that ends just before the stamp still reads as a local edit,
+    /// whether its program closes the file, flushes it or keeps it open, and
+    /// also when the server dates the upload at the same moment.
+    #[test]
+    fn an_edit_under_the_stamp_still_reads_as_edited() {
+        use std::io::Write;
+        let long_ago = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+        for (case, closes, flushes) in [
+            ("closed before the stamp", true, false),
+            ("closed after the stamp", false, false),
+            ("flushed, closed after the stamp", false, true),
+        ] {
+            for dated_now in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let file = dir.path().join("sent.bin");
+                let (expected, mut writer) = sent_and_held_open(&file);
+                let now = chrono::DateTime::from_timestamp(chrono::Utc::now().timestamp(), 0);
+                let server_time = if dated_now { now.unwrap() } else { long_ago };
+                let kept = std::rc::Rc::new(core::cell::Cell::new(None));
+                let keep = kept.clone();
+                let edit = Box::new(move || {
+                    writer.write_all(b"EDITED!").unwrap();
+                    if flushes {
+                        writer.sync_all().unwrap();
+                    }
+                    if !closes {
+                        keep.set(Some(writer));
+                    }
+                });
+
+                let outcome = stamp_while_edited(&file, &expected, Some(server_time), edit, true);
+                assert!(
+                    matches!(outcome, UploadStampOutcome::Unproven { stamped } if stamped == Some(server_time)),
+                    "{case}: {outcome:?}"
+                );
+                assert_eq!(kept.take().is_some(), !closes);
+                assert!(
+                    reads_as_edited(&file, server_time),
+                    "{case}, server's time is now: {dated_now}"
+                );
+            }
+        }
+    }
+
+    /// When the time that shows the edit cannot be set, the file looks like the
+    /// one that was sent: the outcome says so.
+    #[test]
+    fn an_edit_that_cannot_be_shown_leaves_the_upload_unsettled() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("sent.bin");
+        let (expected, mut writer) = sent_and_held_open(&file);
+        let server_time = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+        let edit = Box::new(move || writer.write_all(b"EDITED!").unwrap());
+        let outcome = stamp_while_edited(&file, &expected, Some(server_time), edit, false);
+        assert!(!reads_as_edited(&file, server_time));
+        assert!(
+            matches!(outcome, UploadStampOutcome::Unsettled),
+            "{outcome:?}"
+        );
+    }
+
+    /// When the server's time is not written, no other time is either. Without
+    /// a change time to compare, nothing is written on a file held open.
+    #[test]
+    fn a_file_held_open_that_gets_no_stamp_keeps_its_own_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("sent.bin");
+        let (expected, _writer) = sent_and_held_open(&file);
+        let server_time = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+
+        let refused = core::cell::Cell::new(0);
+        let calls = StampCalls {
+            set_times: &|_, _, _| {
+                refused.set(refused.get() + 1);
+                false
+            },
+            ..StampCalls::real()
+        };
+        let outcome = stamp_and_prove_with(&file, &expected, Some(server_time), &calls);
+        assert!(
+            matches!(outcome, UploadStampOutcome::Unproven { stamped: None }),
+            "{outcome:?}"
+        );
+        assert_eq!(refused.get(), 1);
+
+        let calls = StampCalls {
+            change_time: &|_| None,
+            ..StampCalls::real()
+        };
+        let outcome = stamp_and_prove_with(&file, &expected, Some(server_time), &calls);
+        assert!(
+            matches!(outcome, UploadStampOutcome::Diverged),
+            "{outcome:?}"
+        );
+        assert_eq!(capture_local_proof(&file).unwrap(), expected);
+    }
+
     /// When the close record cannot be written, the USN would be old as soon as
     /// the handle closes: the time stays on the file, without a proof.
     #[test]
@@ -4128,10 +4379,15 @@ mod windows_tests {
         let expected = capture_local_proof(&file).unwrap();
         let server_time = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
 
-        let outcome =
-            stamp_and_prove_with(&file, &expected, Some(server_time), read_handle_usn, |_| {
-                false
-            });
+        let outcome = stamp_and_prove_with(
+            &file,
+            &expected,
+            Some(server_time),
+            &StampCalls {
+                write_close_record: &|_| false,
+                ..StampCalls::real()
+            },
+        );
         assert!(
             matches!(outcome, UploadStampOutcome::Unproven { stamped } if stamped == Some(server_time)),
             "{outcome:?}"
@@ -4173,7 +4429,16 @@ mod windows_tests {
         drop(handle);
         let server_time = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
         let stamp = |expected: &VerifiedLocalProof, read_usn: fn(HANDLE) -> Option<i64>| {
-            stamp_and_prove_with(&file, expected, Some(server_time), read_usn, |_| false)
+            stamp_and_prove_with(
+                &file,
+                expected,
+                Some(server_time),
+                &StampCalls {
+                    read_usn: &read_usn,
+                    write_close_record: &|_| false,
+                    ..StampCalls::real()
+                },
+            )
         };
         let time = || capture_local_proof(&file).unwrap().modified_nanos;
         let unstamped = Some(1_600_000_000_000_000_000);

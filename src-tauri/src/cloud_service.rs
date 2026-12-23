@@ -1690,6 +1690,26 @@ impl CloudService {
         }
     }
 
+    /// Leave an upload unsettled: the remote may not hold what the local file
+    /// does now. The baseline names no time either side has, so the next cycle
+    /// reads a conflict, and this one reports the file.
+    fn note_unsettled_upload(&self, relative_path: &str) {
+        self.note_landed_as(
+            relative_path,
+            Landed {
+                destination_side: CompareDirection::LocalToRemote,
+                remote_size: None,
+                remote_modified: None,
+                size: None,
+                modified: UNSETTLED_BASELINE,
+                root_identity: None,
+            },
+        );
+        if let Ok(mut unsettled) = self.unsettled.lock() {
+            unsettled.push(relative_path.to_string());
+        }
+    }
+
     /// Note when an upload ended, read as it returned: the steps after it
     /// (a stat, a listing) must not widen what reads as our own stamp.
     fn note_upload_ended(&self, relative_path: &str, ended: DateTime<Utc>) {
@@ -5105,6 +5125,10 @@ impl CloudService {
         }
     }
 
+    /// Put the server's time on the file that was sent and record its proof.
+    /// Returns the time the file has now, when it is the server's. An error
+    /// says that the file may show that time over an edit that was not sent:
+    /// the upload is not settled.
     fn verify_and_record_upload_proof(
         &self,
         local_rel: &str,
@@ -5112,31 +5136,31 @@ impl CloudService {
         sent: LocalFileState,
         server_time: Option<DateTime<Utc>>,
         root_verified: bool,
-    ) -> Option<DateTime<Utc>> {
+    ) -> Result<Option<DateTime<Utc>>, ()> {
         if !Self::should_collect_verified_proofs() {
-            return server_time.filter(|dt| {
+            return Ok(server_time.filter(|dt| {
                 filetime::set_file_mtime(
                     local_path,
                     filetime::FileTime::from_unix_time(dt.timestamp(), 0),
                 )
                 .is_ok()
-            });
+            }));
         }
         let Some(pre_proof) = sent.proof else {
             self.note_pending_reconciliation();
             self.note_retry_full_scan();
-            return server_time.filter(|dt| {
+            return Ok(server_time.filter(|dt| {
                 filetime::set_file_mtime(
                     local_path,
                     filetime::FileTime::from_unix_time(dt.timestamp(), 0),
                 )
                 .is_ok()
-            });
+            }));
         };
         if !root_verified {
             self.note_pending_reconciliation();
             self.note_retry_full_scan();
-            return None;
+            return Ok(None);
         }
 
         #[cfg(windows)]
@@ -5155,7 +5179,7 @@ impl CloudService {
                             proof,
                         },
                     );
-                    stamped
+                    Ok(stamped)
                 }
                 // The time is on the file, so the baseline must name it, or
                 // the next cycle would download the same content or report a
@@ -5163,12 +5187,17 @@ impl CloudService {
                 UploadStampOutcome::Unproven { stamped } => {
                     self.note_pending_reconciliation();
                     self.note_retry_full_scan();
-                    stamped
+                    Ok(stamped)
                 }
                 UploadStampOutcome::Diverged => {
                     self.note_pending_reconciliation();
                     self.note_retry_full_scan();
-                    None
+                    Ok(None)
+                }
+                UploadStampOutcome::Unsettled => {
+                    self.note_pending_reconciliation();
+                    self.note_retry_full_scan();
+                    Err(())
                 }
             }
         }
@@ -5177,12 +5206,12 @@ impl CloudService {
             let Some(before_stamp) = Self::capture_local_proof(local_path) else {
                 self.note_pending_reconciliation();
                 self.note_retry_full_scan();
-                return None;
+                return Ok(None);
             };
             if !before_stamp.matches_identity_and_version(&pre_proof) {
                 self.note_pending_reconciliation();
                 self.note_retry_full_scan();
-                return None;
+                return Ok(None);
             }
             let stamped = server_time.filter(|dt| {
                 filetime::set_file_mtime(
@@ -5194,7 +5223,7 @@ impl CloudService {
             let Some(post_proof) = Self::capture_local_proof(local_path) else {
                 self.note_pending_reconciliation();
                 self.note_retry_full_scan();
-                return stamped;
+                return Ok(stamped);
             };
             let identity_and_size_ok = post_proof.size == pre_proof.size
                 && post_proof.volume_serial == pre_proof.volume_serial
@@ -5217,7 +5246,7 @@ impl CloudService {
                 self.note_pending_reconciliation();
                 self.note_retry_full_scan();
             }
-            stamped
+            Ok(stamped)
         }
     }
 
@@ -5276,8 +5305,16 @@ impl CloudService {
             .and_then(crate::parse_remote_datetime)
             .and_then(|dt| DateTime::<Utc>::from_timestamp(dt.timestamp(), 0));
         let root_ok = upload_root_before.is_none() || verified_root.is_some();
-        let stamped =
-            self.verify_and_record_upload_proof(local_rel, local_path, sent, server_time, root_ok);
+        let Ok(stamped) =
+            self.verify_and_record_upload_proof(local_rel, local_path, sent, server_time, root_ok)
+        else {
+            tracing::warn!(
+                "AeroCloud: '{}' changed as its upload ended; left as a conflict",
+                relative_path
+            );
+            self.note_unsettled_upload(relative_path);
+            return;
+        };
         // A remote that gives no time, or a stamp that could
         // not be applied, leaves the time the file had when it
         // was sent: the remote's own time then differs from it,
@@ -5661,20 +5698,7 @@ impl CloudService {
                                 "AeroCloud: '{}' kept changing while it uploaded; left as a conflict",
                                 comparison.relative_path
                             );
-                            self.note_landed_as(
-                                &comparison.relative_path,
-                                Landed {
-                                    destination_side: CompareDirection::LocalToRemote,
-                                    remote_size: None,
-                                    remote_modified: None,
-                                    size: None,
-                                    modified: UNSETTLED_BASELINE,
-                                    root_identity: None,
-                                },
-                            );
-                            if let Ok(mut unsettled) = self.unsettled.lock() {
-                                unsettled.push(comparison.relative_path.clone());
-                            }
+                            self.note_unsettled_upload(&comparison.relative_path);
                             break;
                         };
                         self.settle_upload(
@@ -13066,6 +13090,45 @@ pub(crate) mod baseline_tests {
         assert!(svc.take_cycle_verified_entries().is_empty());
         assert!(svc.take_pending_reconciliation());
         assert!(svc.take_needs_retry_full_scan());
+    }
+
+    /// An edit made just before the server's time is put on the file, by a
+    /// program that holds it open, is sent by the next cycle. When the file
+    /// cannot be made to show it, the upload stays unsettled: a conflict, and
+    /// the cycle reports the file.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn an_edit_under_the_upload_stamp_is_never_read_as_identical() {
+        use crate::cloud_filter_packaged::EDIT_UNDER_STAMP;
+        use std::io::Write;
+        for (restores, expected, unsettled) in [
+            (true, SyncStatus::LocalNewer, vec![]),
+            (false, SyncStatus::Conflict, vec!["f.txt"]),
+        ] {
+            let root = tempfile::tempdir().expect("local root");
+            let file = root.path().join("f.txt");
+            std::fs::write(&file, b"payload").unwrap();
+            stamp(&file, 1_700_000_000);
+            // The change time moves in steps of the system's timer.
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            let mut writer = std::fs::File::options().write(true).open(&file).unwrap();
+            let edit: Box<dyn FnOnce()> = Box::new(move || writer.write_all(b"EDITED!").unwrap());
+            EDIT_UNDER_STAMP.set(Some((edit, restores)));
+            let mut provider = StampingProvider::default();
+            let svc = CloudService::new();
+            let (baseline, next) =
+                upload_then_next_cycle_by(&svc, &mut provider, root.path()).await;
+            assert!(EDIT_UNDER_STAMP.take().is_none(), "the edit was made");
+            assert_eq!(std::fs::read(&file).unwrap(), b"EDITED!");
+            assert_eq!(provider.sent, [b"payload"]);
+            assert_eq!(next, expected);
+            assert_eq!(
+                baseline["f.txt"].modified == Some(UNSETTLED_BASELINE),
+                !restores
+            );
+            assert_eq!(svc.take_unsettled(), unsettled);
+            assert!(svc.take_cycle_verified_entries().is_empty());
+        }
     }
 
     /// m1 (verification of the fourth round): a save made while the remote
