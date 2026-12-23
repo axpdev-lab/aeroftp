@@ -81,6 +81,7 @@ use crate::aerorsync::remote_command::{
     ArgvCompression, EffectiveMetadataFlags, RemoteCommandFlavor, RemoteCommandSpec,
 };
 use crate::aerorsync::transport::{CancelHandle, RawByteStream, RawRemoteShellTransport};
+use crate::aerorsync::tree_driver::signature_s2length;
 use crate::aerorsync::types::{AerorsyncError, AerorsyncErrorKind, SessionRole, SessionStats};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeek, AsyncSeekExt, AsyncWrite, SeekFrom};
 use xxhash_rust::xxh3::{xxh3_128, xxh3_128_with_seed, xxh3_64, Xxh3Default};
@@ -433,11 +434,6 @@ pub(super) const ITEM_REPORT_XATTR: u16 = 0x0100;
 /// iflags emitted by the driver in the download path, replicating the
 /// frozen oracle's client→server first-file signature shape.
 const A2_2_DOWNLOAD_IFLAGS: u16 = ITEM_TRANSFER | ITEM_REPORT_CHANGE;
-/// Truncated strong checksum length used when *sending* signatures in
-/// the download path. Two bytes matches the frozen oracle's 256 KiB
-/// profile. Kept as a driver-level constant for A2.2: S8j will revisit
-/// when the delta engine can evaluate the impact on the matching rate.
-pub(crate) const A2_2_DOWNLOAD_S2LENGTH: i32 = 2;
 /// The per-file ndx the driver expects/emits in the single-file A2.2
 /// scope. First file of the list, baseline `-1` → diff `+2` → `+1`.
 const A2_2_FIRST_FILE_NDX: i32 = 1;
@@ -2929,11 +2925,10 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
     /// data) after a 12-byte server response that should have been
     /// ~6800 B of signature blocks.
     ///
-    /// Coalescing header + payload into a single `write_bytes` call
-    /// produces one `SSH_MSG_CHANNEL_DATA` packet, which both peers
-    /// agree to as a single logical mux frame on the wire. This is also
-    /// strictly fewer round-trips so it is a small efficiency win on
-    /// the happy path.
+    /// Coalescing header + payload into a single `write_bytes` call avoids
+    /// that separate write. It does not fix where the transport cuts its
+    /// packets: one also ends where the channel window does, which can still
+    /// be right after the header.
     async fn write_one_data_frame(&mut self, payload: &[u8]) -> Result<(), AerorsyncError> {
         if payload.len() > Self::MSG_DATA_MAX {
             return Err(AerorsyncError::invalid_frame(format!(
@@ -3443,9 +3438,10 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
         // the historical xxh128 emit so existing fixtures do not flip;
         // confirm path still refuses Unknown, so a mismatched emit only
         // costs a full transfer rather than a silent false match.
-        let s2length = A2_2_DOWNLOAD_S2LENGTH;
-        let s2length_usize = s2length as usize;
         let strong_algo = self.block_strong_algo();
+        let s2length =
+            self.download_s2length(destination_data.len() as u64, block_size, strong_algo);
+        let s2length_usize = s2length as usize;
         let mut sum_blocks: Vec<SumBlock> = Vec::with_capacity(engine_sigs.len());
         for sig in &engine_sigs {
             let start = sig.index as usize * block_size;
@@ -3496,9 +3492,9 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
         self.phase = AerorsyncSessionPhase::SumHeadSent;
         let file_len = baseline.len();
         let block_size = adapter.compute_block_size(file_len);
-        let s2length = A2_2_DOWNLOAD_S2LENGTH;
-        let s2length_usize = s2length as usize;
         let strong_algo = self.block_strong_algo();
+        let s2length = self.download_s2length(file_len, block_size, strong_algo);
+        let s2length_usize = s2length as usize;
 
         let n_blocks: u32 = if file_len == 0 || block_size == 0 {
             0
@@ -3527,6 +3523,22 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
 
         self.emit_signature_phase_payload(file_len, block_size, sum_blocks, s2length)
             .await
+    }
+
+    /// The strong-sum bytes per block a download signs its basis with:
+    /// rsync's length for the file and block size ([`signature_s2length`]),
+    /// never more than the negotiated digest has. Too few and a sender
+    /// takes changed data for an old block; the whole-file checksum then
+    /// refuses the rebuilt file and the delta is lost.
+    fn download_s2length(
+        &self,
+        file_len: u64,
+        block_size: usize,
+        strong_algo: BlockStrongAlgo,
+    ) -> i32 {
+        let digest_len = self.wire_block_strong(&[], strong_algo).len();
+        signature_s2length(file_len, block_size as u64)
+            .min(i32::try_from(digest_len).unwrap_or(i32::MAX))
     }
 
     /// Shared wire strong-hash dispatch used by both bulk and streaming
@@ -5425,6 +5437,10 @@ mod tests {
         encode_delta_stream, encode_file_list_entry, encode_server_preamble, reassemble_msg_data,
         ClientPreamble, ServerPreamble, MAXPATHLEN, MAX_DELTA_LITERAL_LEN, RAW_LITERAL_CHUNK,
     };
+
+    /// The strong-sum length of a small basis, rsync's `SHORT_SUM_LENGTH`:
+    /// what the frozen oracle's 256 KiB profile carries.
+    const SMALL_BASIS_S2LENGTH: i32 = 2;
 
     /// Mock adapter used by A2.2/A2.3 tests. Returns a configurable
     /// block size, pre-fabricated signatures, and a pre-canned delta
@@ -7516,7 +7532,7 @@ mod tests {
             assert_eq!(driver.sent_signatures().len(), 1);
             assert_eq!(
                 driver.sent_signatures()[0].strong,
-                full_digest[..A2_2_DOWNLOAD_S2LENGTH as usize],
+                full_digest[..SMALL_BASIS_S2LENGTH as usize],
                 "{algorithm} signature must emit the negotiated digest before protocol truncation"
             );
         }
@@ -7581,9 +7597,83 @@ mod tests {
             assert_eq!(driver.sent_signatures().len(), 1);
             assert_eq!(
                 driver.sent_signatures()[0].strong,
-                full_digest[..A2_2_DOWNLOAD_S2LENGTH as usize],
+                full_digest[..SMALL_BASIS_S2LENGTH as usize],
                 "{algorithm} signature must emit the negotiated digest before protocol truncation"
             );
+        }
+    }
+
+    /// A driver past the preamble, ready to sign a download basis.
+    async fn driver_ready_to_sign() -> AerorsyncDriver<MockRemoteShellTransport> {
+        let inbound = encode_server_preamble(&ServerPreamble {
+            protocol_version: 31,
+            compat_flags: 0x87 | CF_CHKSUM_SEED_FIX,
+            checksum_algos: XXH128_ALGO_NAME.to_string(),
+            compression_algos: "none".to_string(),
+            checksum_seed: 0x1234_5678,
+            consumed: 0,
+        });
+        let mut driver = make_driver(mock_transport_with_raw_inbound(inbound));
+        driver
+            .open_raw_stream_internal(&RemoteCommandSpec::capture_download("/remote/target.bin"))
+            .await
+            .unwrap();
+        driver
+            .perform_preamble_exchange(31, XXH128_ALGO_NAME, "none")
+            .await
+            .unwrap();
+        driver
+    }
+
+    /// A download signs its basis with as many strong-sum bytes as rsync
+    /// would for that size, not with a fixed two. With two, a sender
+    /// scanning a large changed file takes a new window for an old block
+    /// often enough to matter: measured against rsync 3.2.7 on 50 MiB, block
+    /// 2190 of the basis matched unrelated data on the rolling sum and two
+    /// strong bytes, the rebuilt file failed its checksum, and the whole
+    /// delta was thrown away.
+    #[tokio::test]
+    async fn download_signatures_take_more_strong_bytes_as_the_basis_grows() {
+        use crate::aerorsync::engine_adapter::MemoryBaseline;
+        // rsync's lengths for a square-root block: 2 bytes at 1 MiB, 3 from
+        // 32 MiB on.
+        for (len, expected) in [(1usize << 20, 2i32), (32 << 20, 3)] {
+            let adapter = CurrentDeltaSyncBridge::new();
+            let mut streamed = driver_ready_to_sign().await;
+            streamed
+                .send_signature_phase_from_baseline(
+                    &mut MemoryBaseline::new(vec![0u8; len]),
+                    &adapter,
+                )
+                .await
+                .unwrap();
+            let head = *streamed.sent_sum_head().expect("a sum head went out");
+            assert_eq!(head.checksum_length, expected, "streamed, {len} bytes");
+            assert_eq!(streamed.sent_signatures().len(), head.count as usize);
+            assert!(
+                streamed
+                    .sent_signatures()
+                    .iter()
+                    .all(|block| block.strong.len() == expected as usize),
+                "every block carries the length the head states, {len} bytes"
+            );
+
+            let data = vec![0u8; len];
+            let block_size = adapter.compute_block_size(len as u64);
+            let bulk_adapter = MockSigAdapter::with_fixed_signatures(
+                block_size,
+                vec![make_engine_sig(0, 0, 0, block_size as u32)],
+            );
+            let mut bulk = driver_ready_to_sign().await;
+            bulk.send_signature_phase_single_file(&data, &bulk_adapter)
+                .await
+                .unwrap();
+            assert_eq!(
+                bulk.sent_sum_head().map(|h| h.checksum_length),
+                Some(expected),
+                "bulk, {len} bytes"
+            );
+            assert_eq!(bulk.sent_signatures()[0].strong.len(), expected as usize);
         }
     }
 
@@ -9820,7 +9910,7 @@ mod tests {
         let head = SumHead {
             count: 4,
             block_length: 1024,
-            checksum_length: A2_2_DOWNLOAD_S2LENGTH,
+            checksum_length: SMALL_BASIS_S2LENGTH,
             remainder_length: 512,
         };
         let blocks = vec![
@@ -9829,7 +9919,7 @@ mod tests {
                 strong: compute_xxh128_wire_with_seed(
                     &destination_data[0..1024],
                     d.checksum_seed() as u64,
-                )[..A2_2_DOWNLOAD_S2LENGTH as usize]
+                )[..SMALL_BASIS_S2LENGTH as usize]
                     .to_vec(),
             },
             SumBlock {
@@ -9837,7 +9927,7 @@ mod tests {
                 strong: compute_xxh128_wire_with_seed(
                     &destination_data[1024..2048],
                     d.checksum_seed() as u64,
-                )[..A2_2_DOWNLOAD_S2LENGTH as usize]
+                )[..SMALL_BASIS_S2LENGTH as usize]
                     .to_vec(),
             },
             SumBlock {
@@ -9845,7 +9935,7 @@ mod tests {
                 strong: compute_xxh128_wire_with_seed(
                     &destination_data[2048..3072],
                     d.checksum_seed() as u64,
-                )[..A2_2_DOWNLOAD_S2LENGTH as usize]
+                )[..SMALL_BASIS_S2LENGTH as usize]
                     .to_vec(),
             },
             SumBlock {
@@ -9853,7 +9943,7 @@ mod tests {
                 strong: compute_xxh128_wire_with_seed(
                     &destination_data[3072..3584],
                     d.checksum_seed() as u64,
-                )[..A2_2_DOWNLOAD_S2LENGTH as usize]
+                )[..SMALL_BASIS_S2LENGTH as usize]
                     .to_vec(),
             },
         ];
