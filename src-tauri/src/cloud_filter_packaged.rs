@@ -438,8 +438,8 @@ fn read_handle_usn(handle: HANDLE) -> Option<i64> {
         }
         _ => return None,
     };
-    // CfSetInSyncState treats 0 as NULL: never treat zero or negative as a
-    // valid authoritative USN proof.
+    // Zero or negative names no journal record: never treat it as a valid
+    // authoritative USN proof.
     (usn > 0).then_some(usn)
 }
 
@@ -1034,7 +1034,7 @@ fn open_and_prepare_staging_exclusive(
 /// full SHA-256 content hash against `staged_proof`.
 ///
 /// Closing the read-only verification handle does not emit `USN_REASON_CLOSE`,
-/// so the returned USN matches what `CfSetInSyncState` will later observe.
+/// so the returned USN matches what the certification will later observe.
 fn verify_promoted_staging_handle(
     staging_handle: SafeHandle,
     dest_path: &Path,
@@ -2040,12 +2040,21 @@ fn convert_unconverted_for_registration(
 }
 
 /// Converts a verified candidate (if needed) without `MARK_IN_SYNC` and marks
-/// it `IN_SYNC` ONLY after validating file identity, version, and non-zero
-/// NTFS USN on a single write/delete-exclusive (`FILE_SHARE_READ`) handle.
+/// it `IN_SYNC` ONLY after its identity, version and NTFS USN were compared
+/// with the proof on the same handle.
 ///
-/// Returns `Ok(true)` if certified, `Ok(false)` if excluded or if version/USN
-/// proof was missing/zero/diverged (leaving the candidate uncertified without
-/// substituting the current USN).
+/// The comparison is ours, and `CfSetInSyncState` gets no USN: given one,
+/// Windows 10 (19045) answers 0x80070179 even when it is the current one, and
+/// `CfConvertToPlaceholder` reports 0 there. For a file nothing is lost: its
+/// handle asks for data access and shares only reads, so no writer, rename or
+/// delete fits between the comparison and the mark. A folder has to be shared
+/// in full, so a change can slip in there: its mark says that the folder was
+/// synced, and is never read as a proof of the files inside it, each of which
+/// needs its own.
+///
+/// Returns `Ok(Some(path))` if certified, `Ok(None)` if excluded, and `Err`
+/// when the proof was missing or no longer names the file (the candidate stays
+/// uncertified; the current USN is never substituted).
 fn certify_single_verified_entry(
     root: &Path,
     root_file_id: i64,
@@ -2135,63 +2144,52 @@ fn certify_single_verified_entry(
         ));
     }
 
-    let mut usn_for_in_sync: i64 = if !is_placeholder {
+    if !is_placeholder {
         let identity = placeholder_identity_bytes(&relative_identity_path(root, &item_path));
         let identity_len = u32::try_from(identity.len())
             .map_err(|_| format!("placeholder identity is too long for {item_path:?}"))?;
-        // Convert WITHOUT MARK_IN_SYNC while holding the write/delete-exclusive
-        // handle, then pass the returned non-zero ConvertUsn to CfSetInSyncState.
+        // Convert WITHOUT MARK_IN_SYNC, on the handle the proof was checked on.
         let convert_flags = CF_CONVERT_FLAGS(convert_placeholder_flags(entry.is_dir, false));
-        let mut convert_usn: i64 = 0;
-        // SAFETY: handle.0 is live and exclusive against write/delete.
-        let convert_res = unsafe {
+        // SAFETY: handle.0 is live and has write access, and identity outlives
+        // the synchronous call with the length taken from the same slice.
+        let converted = unsafe {
             CfConvertToPlaceholder(
                 handle.0,
                 Some(identity.as_ptr() as *const core::ffi::c_void),
                 identity_len,
                 convert_flags,
-                Some(&mut convert_usn),
+                None,
                 None,
             )
         };
-        match convert_res {
-            Ok(()) => {
-                if convert_usn <= 0 {
-                    return Err(format!(
-                        "CfConvertToPlaceholder returned zero USN for {item_path:?}"
-                    ));
-                }
-                convert_usn
+        if let Err(e) = converted {
+            if convert_hr_disposition(e.code().0) == ConvertDisposition::Failed {
+                return Err(format!(
+                    "CfConvertToPlaceholder failed for {item_path:?}: {e}"
+                ));
             }
-            Err(e) => match convert_hr_disposition(e.code().0) {
-                ConvertDisposition::AlreadyPlaceholder => expected_usn,
-                _ => {
-                    return Err(format!(
-                        "CfConvertToPlaceholder failed for {item_path:?}: {e}"
-                    ));
-                }
-            },
         }
-    } else {
-        expected_usn
-    };
-
-    if usn_for_in_sync <= 0 {
-        return Err(format!(
-            "refusing zero USN in CfSetInSyncState for {item_path:?}"
-        ));
+        // The conversion moves the USN by itself, so what is compared again
+        // right before the mark is what it leaves alone: identity, size, time.
+        if !read_handle_proof(handle.0)
+            .is_some_and(|(now, _, _)| entry.proof.matches_identity_and_version(&now))
+        {
+            return Err(format!(
+                "version diverged during placeholder conversion for {item_path:?}"
+            ));
+        }
     }
 
-    // SAFETY: handle.0 is live, usn_for_in_sync is strictly positive, so CFAPI
-    // atomically rejects the IN_SYNC transition if the file changed.
+    // SAFETY: handle.0 is a live no-follow handle with write access; no USN and
+    // no overlapped pointer are passed to these synchronous calls.
     unsafe {
         CfSetInSyncState(
             handle.0,
             CF_IN_SYNC_STATE_IN_SYNC,
             CF_SET_IN_SYNC_FLAGS(0),
-            Some(&mut usn_for_in_sync),
+            None,
         )
-        .map_err(|e| format!("CfSetInSyncState(USN) failed for {item_path:?}: {e}"))?;
+        .map_err(|e| format!("CfSetInSyncState failed for {item_path:?}: {e}"))?;
         CfSetPinState(handle.0, CF_PIN_STATE_PINNED, CF_SET_PIN_FLAG_NONE, None)
             .map_err(|e| format!("CfSetPinState failed for {item_path:?}: {e}"))?;
     }
@@ -3207,7 +3205,7 @@ fn ancestors_within_sync_root_are_safe(
 }
 
 /// Converts, pins, and marks `IN_SYNC` ONLY entries carrying valid version
-/// proofs (verified on a single exclusive handle with non-zero NTFS USN).
+/// proofs (identity, version and NTFS USN compared on the handle that marks).
 /// Returns `(certified_paths, had_divergence)`.
 fn apply_verified_entries(
     root: &Path,
@@ -3242,7 +3240,8 @@ fn apply_verified_entries(
 /// - monotonic sequence and epoch gate (`PACKAGED_BADGE_GATE` vs live connection)
 /// - strict multi-pair + `.aeroignore` snapshot exclusions
 /// - zero post-scan directory re-walks (Contract A)
-/// - atomic handle + non-zero USN verification per candidate before root green.
+/// - identity, version and USN verified per candidate on the handle that marks
+///   it, before root green.
 pub fn update_packaged_directory_state_for_publication(
     dir: &Path,
     publication: &PackagedBadgePublication,
@@ -3844,10 +3843,10 @@ pub fn heal_and_check_crash_on_startup(
 mod windows_tests {
     use super::*;
     use windows::Win32::Storage::CloudFilters::{
-        CfRegisterSyncRoot, CF_HYDRATION_POLICY, CF_HYDRATION_POLICY_FULL,
-        CF_HYDRATION_POLICY_MODIFIER_NONE, CF_POPULATION_POLICY, CF_POPULATION_POLICY_ALWAYS_FULL,
-        CF_POPULATION_POLICY_MODIFIER_NONE, CF_REGISTER_FLAG_NONE, CF_SYNC_POLICIES,
-        CF_SYNC_REGISTRATION,
+        CfGetPlaceholderStateFromAttributeTag, CfRegisterSyncRoot, CF_HYDRATION_POLICY,
+        CF_HYDRATION_POLICY_FULL, CF_HYDRATION_POLICY_MODIFIER_NONE, CF_PLACEHOLDER_STATE_IN_SYNC,
+        CF_POPULATION_POLICY, CF_POPULATION_POLICY_ALWAYS_FULL, CF_POPULATION_POLICY_MODIFIER_NONE,
+        CF_REGISTER_FLAG_NONE, CF_SYNC_POLICIES, CF_SYNC_REGISTRATION,
     };
 
     /// N1 Windows regression: clearing `READONLY | HIDDEN | SYSTEM` when the
@@ -3932,7 +3931,7 @@ mod windows_tests {
         assert!(installed.content_sha256.is_some());
         assert_eq!(std::fs::read(&dest).unwrap(), b"AAAA");
         // R3-3: returned USN must match the final post-close USN on disk so
-        // CfSetInSyncState does not fail on the handle's USN_REASON_CLOSE.
+        // the certification does not trip on the handle's USN_REASON_CLOSE.
         let disk_after = capture_local_proof(&dest).unwrap();
         assert_eq!(installed.usn, disk_after.usn);
     }
@@ -4388,6 +4387,67 @@ mod windows_tests {
             let paths: Vec<_> = walked.into_iter().map(|entry| entry.path).collect();
             assert_eq!(paths, [dir.path().join("ours.txt")]);
         }
+    }
+
+    fn is_marked_in_sync(path: &Path) -> bool {
+        let _exposed = exposed();
+        let attributes = file_attributes(path).unwrap();
+        let tag = reparse_tag(path).unwrap_or(0);
+        // SAFETY: a pure computation on two values.
+        let state = unsafe { CfGetPlaceholderStateFromAttributeTag(attributes, tag) };
+        println!("{path:?}: attributes {attributes:#010x} tag {tag:#010x} state {state:?}");
+        state.0 & CF_PLACEHOLDER_STATE_IN_SYNC.0 != 0
+    }
+
+    /// On a real sync root, a verified file and a verified folder end up in
+    /// sync, first when they are converted and then as placeholders; a file
+    /// changed after its proof does not, and a folder's mark says nothing of
+    /// the files inside it.
+    #[test]
+    #[ignore = "registers a Cloud Files root: test account or CI only"]
+    fn live_certification_marks_only_what_was_verified() {
+        let dir = live_cloud_files_dir();
+        let root = dir.path();
+        std::fs::create_dir(root.join("folder")).unwrap();
+        for name in ["file.txt", "edited.txt", "folder/inner.txt"] {
+            std::fs::write(root.join(name), name).unwrap();
+        }
+        let _registered = LiveSyncRoot::register(root);
+        let root_id = path_dir_identity(root).unwrap().1;
+        let rules = PackagedExclusionRuleSet {
+            excluded_folders: Vec::new(),
+            exclude_patterns: Vec::new(),
+        };
+        let filter = CombinedSyncTreeFilter {
+            filters: vec![SyncTreeFilter::from_rule_set_with_aeroignore(&rules, None).unwrap()],
+            fail_closed: false,
+        };
+        let verified = |name: &str| VerifiedLocalEntry {
+            relative_path: name.to_string(),
+            is_dir: name == "folder",
+            proof: capture_local_proof(&root.join(name)).unwrap(),
+        };
+        let certify = |entry: &VerifiedLocalEntry| {
+            certify_single_verified_entry(root, root_id, entry, &filter)
+        };
+
+        let stale = verified("edited.txt");
+        std::fs::write(root.join("edited.txt"), "EDITED.txt").unwrap();
+        for pass in ["converted now", "already a placeholder"] {
+            for name in ["file.txt", "folder"] {
+                let certified = certify(&verified(name));
+                assert_eq!(certified, Ok(Some(root.join(name))), "{pass}");
+                assert!(is_marked_in_sync(&root.join(name)), "{name}, {pass}");
+            }
+            assert!(certify(&stale).is_err(), "{pass}");
+            assert!(!is_marked_in_sync(&root.join("edited.txt")), "{pass}");
+            assert!(!is_marked_in_sync(&root.join("folder/inner.txt")), "{pass}");
+        }
+        assert_eq!(std::fs::read(root.join("file.txt")).unwrap(), b"file.txt");
+        assert_eq!(
+            std::fs::read(root.join("edited.txt")).unwrap(),
+            b"EDITED.txt"
+        );
     }
 
     /// R3-2 Windows regression: sync tree walks skip `.aeroftp_bak_*.aerotmp`,
