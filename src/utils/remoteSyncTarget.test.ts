@@ -2,6 +2,7 @@
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
 import { runCompletionRefresh, runTrackedSync } from './completionRefresh';
+import { unlockCount, unlocksSettled } from './unlockCount';
 import { createFileBatchDispatcher, rearmedOnUserAction } from '../components/transferQueueActions';
 import { isTargetChangedRefusal } from './targetChanged';
 import { localPanelShows } from './localSelection';
@@ -147,7 +148,7 @@ describe('remote sync target ownership', () => {
 it.each([undefined, 'B'])('refuses a resume journal with owner %s on profile A', async (owner) => {
     const code = await appLauncher('aerosync-resume.ts', { withCapture: true });
     const notify = { error: vi.fn(), info: vi.fn() };
-    const context = {
+    const context = { unlockCount, unlocksSettled,
         invoke: vi.fn(async (cmd: string) => cmd === 'provider_gui_target_epoch' ? 7 : cmd === 'provider_connection_generation' ? 1 : 'owner'),
         usesProviderApi: () => true, currentLocalPath: '/local', currentRemotePath: '/remote', isCryptOverlayActive: () => false,
         useLatestCallback: (fn: unknown) => fn, stopCountRef: { current: 0 }, stopAllCountRef: { current: 0 }, syncPreflightPendingRef: { current: null as symbol | null }, setSyncPreflightPending: vi.fn(), batchGenerationRef: { current: 0 }, transfersInFlightRef: { current: 0 }, batchOperationPendingRef: { current: null as Promise<void> | null },
@@ -233,7 +234,7 @@ it('does not launch the App delta continuation after a tab switch', async () => 
         if (cmd === 'sftp_probe_delta_eligibility') return { eligible: false, reason: 'unavailable' };
         throw new Error(`unexpected ${cmd}`);
     });
-    const context = {
+    const context = { unlockCount, unlocksSettled,
         useLatestCallback: (fn: unknown) => fn, stopCountRef: { current: 0 }, stopAllCountRef: { current: 0 }, syncPreflightPendingRef: { current: null as symbol | null }, setSyncPreflightPending: vi.fn(), batchGenerationRef: { current: 0 }, transfersInFlightRef: { current: 0 }, batchOperationPendingRef: { current: null as Promise<void> | null },
         snapshotQueuedTarget: () => ({ profileId: 'A', params: { protocol: 'sftp' } }),
         queuedTargetGuard: (target: { profileId: string }) => () => {
@@ -274,7 +275,7 @@ it.each([['fresh', false, false], ['cached', false, false], ['opted out of the p
         if (cmd === 'sftp_probe_delta_eligibility') return { eligible: false, reason: hard, hard_error: hard, server_identity: null };
         throw new Error(`unexpected ${cmd}`);
     });
-    const context = {
+    const context = { unlockCount, unlocksSettled,
         useLatestCallback: (fn: unknown) => fn, stopCountRef: { current: 0 }, stopAllCountRef: { current: 0 }, syncPreflightPendingRef: { current: null as symbol | null }, setSyncPreflightPending: vi.fn(), batchGenerationRef: { current: 0 }, transfersInFlightRef: { current: 0 }, batchOperationPendingRef: { current: null as Promise<void> | null },
         snapshotQueuedTarget: () => ({ profileId: 'A', params: { protocol: 'sftp' } }),
         queuedTargetGuard: () => () => undefined, QueuedTargetChangedError,
@@ -395,7 +396,7 @@ it.each([false, true])('runs an unsaved quick-connect sync with an epoch owner (
     const code = await appLauncher('quick-sync.ts', { withCapture: true });
     const runner = vi.fn((..._args: unknown[]) => new Promise(() => {}));
     const notify = { error: vi.fn(), info: vi.fn() };
-    const context = {
+    const context = { unlockCount, unlocksSettled,
         useLatestCallback: (fn: unknown) => fn, stopCountRef: { current: 0 }, stopAllCountRef: { current: 0 }, syncPreflightPendingRef: { current: null as symbol | null }, setSyncPreflightPending: vi.fn(), batchGenerationRef: { current: 0 }, transfersInFlightRef: { current: 0 }, batchOperationPendingRef: { current: null as Promise<void> | null },
         snapshotQueuedTarget: () => ({ profileId: null, params: { protocol: 'sftp' } }),
         queuedTargetGuard: () => () => {}, QueuedTargetChangedError,
@@ -516,7 +517,7 @@ it.each(['settled', 'stopped', 'retargeted', 'removed', 'cancelled', 'completed'
     const { code } = await transformWithOxc(app.slice(start, end), 'queue-after-cancellation.ts');
     let settle!: () => void; const pending = new Promise<void>(resolve => { settle = resolve; }); let problem: string | null = null;
     let row: { status: string } | undefined = { status: 'pending' };
-    const context = { useLatestCallback: (fn: unknown) => fn, syncCancelPendingRef: { current: null as Promise<void> | null },
+    const context = { useLatestCallback: (fn: unknown) => fn, unlockCount, unlocksSettled, syncCancelPendingRef: { current: null as Promise<void> | null },
         syncRunnerPendingRef: { current: pending as Promise<void> | null }, runTrackedSync, runDeltaGate,
         stopCountRef: { current: 0 }, stopAllCountRef: { current: 0 }, syncPreflightPendingRef: { current: null as symbol | null }, setSyncPreflightPending: vi.fn(), batchGenerationRef: { current: 0 }, transfersInFlightRef: { current: 0 }, batchOperationPendingRef: { current: null as Promise<void> | null }, queuedTargetProblem: () => problem, transferQueue: { getItemNow: () => row, failTransfer: vi.fn(), cancelTransfer: vi.fn() }, t: (key: string) => key };
     const bind = new Function(...Object.keys(context), `${code};return boundToQueuedServer;`)(...Object.values(context));
@@ -576,7 +577,7 @@ it('does not rearm Retry after native Stop acknowledgement until the actual sync
         return undefined as T;
     });
     const retried = vi.fn();
-    const context = {
+    const context = { unlockCount, unlocksSettled,
         runTrackedSync, runDeltaGate, runCompletionRefresh, runRemoteSync, runFiles: [file('first'), file('later', 'delete-remote')],
         runDirs: { local: [], remote: [] }, runConfig: config(), opts: {}, invoke, deltaStats: new Map(),
         batchCancelledRef, cancelLevelRef, epoch: 1, ownerBinding: 'test-owner', checkTarget: vi.fn(),
@@ -734,7 +735,7 @@ it.each(['stop-pending', 'stop-retry', 'timeout-pending', 'timeout-read'] as con
         let finishCancel!: () => void; const nativeCancellation = new Promise<void>(resolve => { finishCancel = resolve; });
         let queueActive = false;
         const retryExecution = vi.fn(() => { queueActive = true; });
-        const context = {
+        const context = { unlockCount, unlocksSettled,
             runFiles: [], runDirs: { local: [], remote: [] }, runConfig: { localRoot: '/A' }, opts: {},
             batchCancelledRef: { current: false }, deltaStats: new Map(), invoke: vi.fn(() => scenario === 'stop-retry' ? nativeCancellation : Promise.resolve()),
             syncRunQueueBridge: () => ({}), transferQueue: {
@@ -1641,7 +1642,7 @@ it.each(['sftp', 'webdav'] as const)('runs nothing compared on A after the overl
         return undefined as T;
     };
     const invoke = vi.fn(wrapIntentInvoke(pinned));
-    const context = {
+    const context = { unlockCount, unlocksSettled,
         useLatestCallback: (fn: unknown) => fn, stopCountRef: { current: 0 }, stopAllCountRef: { current: 0 },
         syncPreflightPendingRef: { current: null as symbol | null }, setSyncPreflightPending: vi.fn(),
         batchGenerationRef: { current: 0 }, transfersInFlightRef: { current: 0 }, batchOperationPendingRef: { current: null as Promise<void> | null }, batchCancelledRef: { current: false }, cancelLevelRef: { current: 0 },

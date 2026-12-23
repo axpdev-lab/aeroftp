@@ -708,7 +708,8 @@
             "queuedOverlayChanged": "არ დაწყებულა: დაშიფრული ფენა, რომლის ქვეშაც ეს გადაცემა რიგში იყო ჩაყენებული, დაბლოკილია ან აღარ მოიცავს ამ საქაღალდეს. განბლოკეთ ის იმ სერვერზე და სცადეთ თავიდან.",
             "pasteFromAnotherServer": "არ ჩასმულა: ეს ფაილები ამოჭრილი ან დაკოპირებული იყო სერვერზე, ანგარიშზე ან დაშიფრულ ფენაზე, რომელიც ახლა აქტიური არ არის. დაბრუნდით მის ჩანართზე და ხელახლა ჩასვით.",
             "resumeConnectConfirm_one": "დავუკავშირდეთ „{name}“-ს და გავაგრძელოთ {count} გადაცემა?",
-            "resumeConnectConfirm_many": "დავუკავშირდეთ „{name}“-ს და გავაგრძელოთ {count} გადაცემა?"
+            "resumeConnectConfirm_many": "დავუკავშირდეთ „{name}“-ს და გავაგრძელოთ {count} გადაცემა?",
+            "resumeEndedByUnlock": "გადაცემების გაგრძელებისას აპი განიბლოკა ან ანგარიში შეიცვალა. დარჩენილი გადაცემები არ დაიწყო. ხელახლა გააგრძელეთ ისინი."
         },
         "settings": {
             "title": "პარამეტრები",
@@ -2288,7 +2289,8 @@
             "discoverMegacmdWebdav": "ლოკალური WebDAV ხიდი MEGA-სთან ოფიციალური MEGAcmd CLI-ის მეშვეობით. ანონიმური, მუშაობს 127.0.0.1-ზე.",
             "discoverOpenDriveWebdav": "OpenDrive ღრუბლოვანი საცავი WebDAV-ით",
             "discoverS3Drive": "Storj-ზე აგებული S3-თავსებადი ღრუბელი (12 GB უფასოდ). საცავის კვოტა სტანდარტული S3 API-ით არ არის ხელმისაწვდომი.",
-            "discoverYandexDiskWebdav": "Yandex Disk ღრუბლოვანი საცავი WebDAV-ით (5 GB უფასოდ)"
+            "discoverYandexDiskWebdav": "Yandex Disk ღრუბლოვანი საცავი WebDAV-ით (5 GB უფასოდ)",
+            "sponsorProgram": "{provider} მხარს უჭერს AeroFTP-ს პროგრამის {program} მეშვეობით."
         },
         "shortcuts": {
             "title": "კლავიატურის მალსახმობები",

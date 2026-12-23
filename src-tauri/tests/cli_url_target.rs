@@ -7,6 +7,8 @@
 
 #[path = "support/isolated_cli.rs"]
 mod isolated_cli;
+#[path = "support/passive_ports.rs"]
+mod passive_ports;
 
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -40,10 +42,15 @@ fn spawn(
         .append(true)
         .open(log.path())
         .expect("server log");
-    isolated_cli::command(cli(), config)
+    let mut command = isolated_cli::command(cli(), config);
+    command
         .args(["serve", proto.serve()])
         .arg(folder)
-        .args(["--addr", &format!("127.0.0.1:{port}")])
+        .args(["--addr", &format!("127.0.0.1:{port}")]);
+    if matches!(proto, Proto::Ftp) {
+        command.args(["--passive-ports", &passive_ports::own_range()]);
+    }
+    command
         .env("AEROFTP_SERVE_USER", USER)
         .env("AEROFTP_SERVE_PASSWORD", password)
         .env("AEROFTP_SERVE_AUTH_TOKEN", password)

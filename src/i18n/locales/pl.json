@@ -708,7 +708,8 @@
             "queuedOverlayChanged": "Nie rozpoczęto: zaszyfrowany overlay, pod którym ten transfer został umieszczony w kolejce, jest zablokowany lub nie obejmuje już tego folderu. Odblokuj go na tym serwerze, a następnie spróbuj ponownie.",
             "pasteFromAnotherServer": "Nie wklejono: te pliki zostały wycięte lub skopiowane na serwerze, koncie lub zaszyfrowanej nakładce, które nie są teraz aktywne. Wróć do jego karty i wklej ponownie.",
             "resumeConnectConfirm_one": "Połącz z „{name}\" i wznów {count} transfer?",
-            "resumeConnectConfirm_many": "Połącz z „{name}\" i wznów transfery ({count})?"
+            "resumeConnectConfirm_many": "Połącz z „{name}\" i wznów transfery ({count})?",
+            "resumeEndedByUnlock": "Aplikacja została odblokowana lub przełączono konto podczas wznawiania transferów. Pozostałe nie zostały uruchomione. Wznów je ponownie."
         },
         "settings": {
             "title": "Ustawienia",
@@ -2288,7 +2289,8 @@
             "discoverMegacmdWebdav": "Lokalny most WebDAV do MEGA przez oficjalne CLI MEGAcmd. Anonimowy, działa na 127.0.0.1.",
             "discoverOpenDriveWebdav": "Pamięć w chmurze OpenDrive przez WebDAV",
             "discoverS3Drive": "Chmura zgodna z S3 zbudowana na Storj (12 GB za darmo). Limit miejsca nie jest udostępniany przez standardowe API S3.",
-            "discoverYandexDiskWebdav": "Pamięć w chmurze Yandex Disk przez WebDAV (5 GB za darmo)"
+            "discoverYandexDiskWebdav": "Pamięć w chmurze Yandex Disk przez WebDAV (5 GB za darmo)",
+            "sponsorProgram": "{provider} wspiera AeroFTP w ramach programu {program}."
         },
         "shortcuts": {
             "title": "Skróty klawiszowe",

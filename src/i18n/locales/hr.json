@@ -708,7 +708,8 @@
             "queuedOverlayChanged": "Nije pokrenuto: šifrirani sloj pod kojim je ovaj prijenos stavljen u red zaključan je ili više ne pokriva ovu mapu. Otključajte ga na tom poslužitelju, zatim pokušajte ponovno.",
             "pasteFromAnotherServer": "Nije zalijepljeno: ove su datoteke izrezane ili kopirane na poslužitelju, računu ili šifriranom sloju koji trenutno nije aktivan. Vratite se na njegovu karticu pa ponovno zalijepite.",
             "resumeConnectConfirm_one": "Poveži se s „{name}“ i nastavi {count} prijenos?",
-            "resumeConnectConfirm_many": "Poveži se s „{name}“ i nastavi prijenose ({count})?"
+            "resumeConnectConfirm_many": "Poveži se s „{name}“ i nastavi prijenose ({count})?",
+            "resumeEndedByUnlock": "Aplikacija je otključana ili je račun promijenjen dok su se prijenosi nastavljali. Preostali nisu pokrenuti. Ponovno ih nastavite."
         },
         "settings": {
             "title": "Postavke",
@@ -2288,7 +2289,8 @@
             "discoverMegacmdWebdav": "Lokalni WebDAV most prema MEGA putem službenog MEGAcmd CLI-ja. Anoniman, radi na 127.0.0.1.",
             "discoverOpenDriveWebdav": "OpenDrive pohrana u oblaku putem WebDAV-a",
             "discoverS3Drive": "Oblak kompatibilan s S3 izgrađen na Storju (12 GB besplatno). Standardni S3 API ne prikazuje kvotu pohrane.",
-            "discoverYandexDiskWebdav": "Yandex Disk pohrana u oblaku putem WebDAV-a (5 GB besplatno)"
+            "discoverYandexDiskWebdav": "Yandex Disk pohrana u oblaku putem WebDAV-a (5 GB besplatno)",
+            "sponsorProgram": "{provider} podržava AeroFTP putem programa {program}."
         },
         "shortcuts": {
             "title": "Tipkovnički prečaci",

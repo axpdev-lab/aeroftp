@@ -708,7 +708,8 @@
             "queuedOverlayChanged": "Não iniciada: o overlay cifrado sob o qual esta transferência foi colocada na fila está bloqueado ou já não abrange esta pasta. Desbloqueie-o nesse servidor e tente novamente.",
             "pasteFromAnotherServer": "Não colado: estes ficheiros foram cortados ou copiados num servidor, conta ou sobreposição cifrada que não está ativa agora. Volte ao separador dele e cole novamente.",
             "resumeConnectConfirm_one": "Ligar a \"{name}\" e retomar {count} transferência?",
-            "resumeConnectConfirm_many": "Ligar a \"{name}\" e retomar {count} transferências?"
+            "resumeConnectConfirm_many": "Ligar a \"{name}\" e retomar {count} transferências?",
+            "resumeEndedByUnlock": "O aplicativo foi desbloqueado ou a conta foi trocada enquanto as transferências eram retomadas. As restantes não foram iniciadas. Retome-as novamente."
         },
         "settings": {
             "title": "Configurações",
@@ -2288,7 +2289,8 @@
             "discoverMegacmdWebdav": "Ponte WebDAV local para o MEGA via a CLI oficial MEGAcmd. Anônima, executa em 127.0.0.1.",
             "discoverOpenDriveWebdav": "Armazenamento em nuvem OpenDrive via WebDAV",
             "discoverS3Drive": "Nuvem compatível com S3 construída sobre Storj (12 GB grátis). A cota de armazenamento não é exposta pela API S3 padrão.",
-            "discoverYandexDiskWebdav": "Armazenamento em nuvem Yandex Disk via WebDAV (5 GB grátis)"
+            "discoverYandexDiskWebdav": "Armazenamento em nuvem Yandex Disk via WebDAV (5 GB grátis)",
+            "sponsorProgram": "{provider} apoia o AeroFTP através do programa {program}."
         },
         "shortcuts": {
             "title": "Atalhos de Teclado",

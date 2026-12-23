@@ -708,7 +708,8 @@
             "queuedOverlayChanged": "Δεν ξεκίνησε: το κρυπτογραφημένο overlay υπό το οποίο μπήκε σε ουρά αυτή η μεταφορά είναι κλειδωμένο ή δεν καλύπτει πλέον αυτόν τον φάκελο. Ξεκλειδώστε το σε εκείνον τον διακομιστή και δοκιμάστε ξανά.",
             "pasteFromAnotherServer": "Δεν επικολλήθηκε: αυτά τα αρχεία αποκόπηκαν ή αντιγράφηκαν σε διακομιστή, λογαριασμό ή κρυπτογραφημένο επίπεδο που δεν είναι ενεργό τώρα. Επιστρέψτε στην καρτέλα του και επικολλήστε ξανά.",
             "resumeConnectConfirm_one": "Σύνδεση στο \"{name}\" και συνέχιση {count} μεταφοράς;",
-            "resumeConnectConfirm_many": "Σύνδεση στο \"{name}\" και συνέχιση {count} μεταφορών;"
+            "resumeConnectConfirm_many": "Σύνδεση στο \"{name}\" και συνέχιση {count} μεταφορών;",
+            "resumeEndedByUnlock": "Η εφαρμογή ξεκλειδώθηκε ή έγινε αλλαγή λογαριασμού κατά τη συνέχιση των μεταφορών. Οι υπόλοιπες δεν ξεκίνησαν. Συνεχίστε τις ξανά."
         },
         "settings": {
             "title": "Ρυθμίσεις",
@@ -2288,7 +2289,8 @@
             "discoverMegacmdWebdav": "Τοπική γέφυρα WebDAV προς το MEGA μέσω του επίσημου MEGAcmd CLI. Ανώνυμη, εκτελείται στο 127.0.0.1.",
             "discoverOpenDriveWebdav": "Αποθήκευση cloud OpenDrive μέσω WebDAV",
             "discoverS3Drive": "Cloud συμβατό με S3 βασισμένο στο Storj (12 GB δωρεάν). Το όριο αποθήκευσης δεν εκτίθεται από το τυπικό S3 API.",
-            "discoverYandexDiskWebdav": "Αποθήκευση cloud Yandex Disk μέσω WebDAV (5 GB δωρεάν)"
+            "discoverYandexDiskWebdav": "Αποθήκευση cloud Yandex Disk μέσω WebDAV (5 GB δωρεάν)",
+            "sponsorProgram": "Η {provider} υποστηρίζει το AeroFTP μέσω του προγράμματος {program}."
         },
         "shortcuts": {
             "title": "Συντομεύσεις πληκτρολογίου",

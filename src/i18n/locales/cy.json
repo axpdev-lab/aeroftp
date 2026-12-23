@@ -708,7 +708,8 @@
             "queuedOverlayChanged": "Heb ddechrau: mae'r troshaen wedi'i amgryptio y cafodd y trosglwyddiad hwn ei giwio oddi tano wedi'i gloi neu nid yw'n cwmpasu'r ffolder hon mwyach. Datgloiwch ef ar y gweinydd hwnnw, yna ceisiwch eto.",
             "pasteFromAnotherServer": "Heb ludo: cafodd y ffeiliau hyn eu torri neu eu copïo ar weinydd, cyfrif neu droshaen amgryptiedig nad yw'n weithredol nawr. Ewch yn ôl i'w dab, yna gludwch eto.",
             "resumeConnectConfirm_one": "Cysylltu â \"{name}\" ac ailgychwyn {count} trosglwyddiad?",
-            "resumeConnectConfirm_many": "Cysylltu â \"{name}\" ac ailgychwyn {count} o drosglwyddiadau?"
+            "resumeConnectConfirm_many": "Cysylltu â \"{name}\" ac ailgychwyn {count} o drosglwyddiadau?",
+            "resumeEndedByUnlock": "Cafodd yr ap ei ddatgloi neu cafodd y cyfrif ei newid wrth i'r trosglwyddiadau gael eu hailddechrau. Ni chychwynnwyd y rhai sy'n weddill. Ailddechreuwch nhw eto."
         },
         "settings": {
             "title": "Gosodiadau",
@@ -2288,7 +2289,8 @@
             "discoverMegacmdWebdav": "Pont WebDAV leol i MEGA drwy'r CLI swyddogol MEGAcmd. Dienw, yn rhedeg ar 127.0.0.1.",
             "discoverOpenDriveWebdav": "Storfa cwmwl OpenDrive drwy WebDAV",
             "discoverS3Drive": "Cwmwl sy'n gydnaws ag S3 wedi'i adeiladu ar Storj (12 GB am ddim). Nid yw'r API S3 safonol yn datgelu'r cwota storio.",
-            "discoverYandexDiskWebdav": "Storfa cwmwl Yandex Disk drwy WebDAV (5 GB am ddim)"
+            "discoverYandexDiskWebdav": "Storfa cwmwl Yandex Disk drwy WebDAV (5 GB am ddim)",
+            "sponsorProgram": "Mae {provider} yn cefnogi AeroFTP drwy'r rhaglen {program}."
         },
         "shortcuts": {
             "title": "Llwybrau Byr Bysellfwrdd",

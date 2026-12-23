@@ -708,7 +708,8 @@
             "queuedOverlayChanged": "Ez da hasi: transferentzia hau ilaran jarri zen geruza zifratua blokeatuta dago edo ez du karpeta hau estaltzen jada. Desblokeatu zerbitzari horretan, eta saiatu berriro.",
             "pasteFromAnotherServer": "Ez da itsatsi: fitxategi hauek orain aktibo ez dagoen zerbitzari, kontu edo geruza zifratu batean ebaki edo kopiatu ziren. Itzuli bere fitxara eta itsatsi berriro.",
             "resumeConnectConfirm_one": "\"{name}\"-ra konektatu eta {count} transferentziari berrekin?",
-            "resumeConnectConfirm_many": "\"{name}\"-ra konektatu eta {count} transferentziari berrekin?"
+            "resumeConnectConfirm_many": "\"{name}\"-ra konektatu eta {count} transferentziari berrekin?",
+            "resumeEndedByUnlock": "Aplikazioa desblokeatu edo kontua aldatu egin da transferentziak berrekiten ari ziren bitartean. Gainerakoak ez dira hasi. Berrekin itzazu berriro."
         },
         "settings": {
             "title": "Ezarpenak",
@@ -2288,7 +2289,8 @@
             "discoverMegacmdWebdav": "MEGArako WebDAV zubi lokala MEGAcmd CLI ofizialaren bidez. Anonimoa, 127.0.0.1 helbidean exekutatzen da.",
             "discoverOpenDriveWebdav": "OpenDrive hodeiko biltegiratzea WebDAV bidez",
             "discoverS3Drive": "Storj-en gainean eraikitako S3rekin bateragarria den hodeia (12 GB doan). S3 API estandarrak ez du biltegiratze-kuota erakusten.",
-            "discoverYandexDiskWebdav": "Yandex Disk hodeiko biltegiratzea WebDAV bidez (5 GB doan)"
+            "discoverYandexDiskWebdav": "Yandex Disk hodeiko biltegiratzea WebDAV bidez (5 GB doan)",
+            "sponsorProgram": "{provider} enpresak AeroFTP babesten du {program} programaren bidez."
         },
         "shortcuts": {
             "title": "Teklatu lasterbideak",

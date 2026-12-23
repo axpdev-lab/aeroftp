@@ -652,7 +652,7 @@ pub enum SyncPhase {
 
 /// Serializable subset of [`RsyncStats`](crate::rsync_over_ssh::RsyncStats)
 /// carried alongside `FileOutcome` when the delta path actually serviced the
-/// transfer. `bytes_sent` below `total_size` is the savings signal.
+/// transfer. Sent plus received below `total_size` is the savings signal.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct DeltaTransferStats {
     pub bytes_sent: u64,
@@ -662,7 +662,7 @@ pub struct DeltaTransferStats {
     #[serde(default)]
     pub bytes_received: u64,
     pub total_size: u64,
-    /// Per-file ratio from rsync (`total_size / bytes_sent`). Zero when rsync
+    /// Per-file ratio from rsync (`total_size / (sent + received)`). Zero when rsync
     /// didn't compute one (tiny or empty transfer): the directory-wide
     /// average in [`DeltaSavingsSummary`] is recomputed independently.
     pub speedup: f64,
@@ -674,6 +674,8 @@ pub struct DeltaTransferStats {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DeltaSavingsSummary {
     pub files_using_delta: u32,
+    /// Bytes on the wire, both ways, whatever the direction of each file.
+    /// The name is the one the saved reports and the GUI already use.
     pub total_bytes_sent: u64,
     pub total_size: u64,
     /// Effective directory-wide speedup, recomputed as
@@ -698,6 +700,8 @@ pub const DELTA_FILES_CAP: usize = 500;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeltaFileEntry {
     pub path: String,
+    /// Bytes on the wire, both ways (see
+    /// [`DeltaSavingsSummary::total_bytes_sent`]).
     pub bytes_sent: u64,
     pub total_size: u64,
     pub speedup: f64,
@@ -711,6 +715,12 @@ impl DeltaTransferStats {
             total_size: stats.total_size,
             speedup: stats.speedup,
         }
+    }
+
+    /// What the transfer cost on the wire, both ways: on an upload the data
+    /// is in `bytes_sent`, on a download in `bytes_received`.
+    fn on_wire(&self) -> u64 {
+        self.bytes_sent.saturating_add(self.bytes_received)
     }
 }
 
@@ -2209,7 +2219,7 @@ pub(crate) fn apply_sync_tree_outcome(
     {
         let summary = report.delta_savings.get_or_insert_with(Default::default);
         summary.files_using_delta = summary.files_using_delta.saturating_add(1);
-        summary.total_bytes_sent = summary.total_bytes_sent.saturating_add(s.bytes_sent);
+        summary.total_bytes_sent = summary.total_bytes_sent.saturating_add(s.on_wire());
         summary.total_size = summary.total_size.saturating_add(s.total_size);
         // Effective speedup recomputed as total_size / total_bytes_sent.
         // An arithmetic mean of per-file ratios would over-weight tiny
@@ -2227,7 +2237,7 @@ pub(crate) fn apply_sync_tree_outcome(
         if report.delta_files.len() < DELTA_FILES_CAP {
             report.delta_files.push(DeltaFileEntry {
                 path: rel.to_string(),
-                bytes_sent: s.bytes_sent,
+                bytes_sent: s.on_wire(),
                 total_size: s.total_size,
                 speedup: s.speedup,
             });
@@ -12313,12 +12323,12 @@ mod tests {
         }
     }
 
-    fn downloaded_with_delta(bytes_sent: u64, total: u64, speedup: f64) -> FileOutcome {
+    fn downloaded_with_delta(bytes_received: u64, total: u64, speedup: f64) -> FileOutcome {
         FileOutcome::Downloaded {
             bytes: total,
             delta_stats: Some(DeltaTransferStats {
-                bytes_sent,
-                bytes_received: 0,
+                bytes_sent: 0,
+                bytes_received,
                 total_size: total,
                 speedup,
             }),
@@ -12702,6 +12712,31 @@ mod tests {
         assert_eq!(entry.bytes_sent, 42);
         assert_eq!(entry.total_size, 10_000);
         assert!((entry.speedup - 238.1).abs() < 1e-9);
+    }
+
+    #[test]
+    fn delta_report_counts_the_wire_both_ways() {
+        let mut report = SyncReport::default();
+        let mut outcome = downloaded_with_delta(900, 10_000, 10.0);
+        if let FileOutcome::Downloaded {
+            delta_stats: Some(stats),
+            ..
+        } = &mut outcome
+        {
+            stats.bytes_sent = 100;
+        }
+        apply_sync_tree_outcome(
+            &mut report,
+            "big.bin",
+            "download",
+            outcome,
+            DeltaPolicy::default(),
+            &mut NoopProgressSink,
+        );
+        assert_eq!(report.delta_files[0].bytes_sent, 1_000);
+        let savings = report.delta_savings.expect("one file used the delta path");
+        assert_eq!(savings.total_bytes_sent, 1_000);
+        assert_eq!(savings.average_speedup, Some(10.0));
     }
 
     #[test]

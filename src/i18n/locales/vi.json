@@ -708,7 +708,8 @@
             "queuedOverlayChanged": "Chưa bắt đầu: overlay được mã hóa mà lượt truyền này được xếp hàng đợi bên dưới đang bị khóa hoặc không còn bao phủ thư mục này. Hãy mở khóa nó trên máy chủ đó, rồi thử lại.",
             "pasteFromAnotherServer": "Chưa dán: các tệp này đã được cắt hoặc sao chép trên máy chủ, tài khoản hoặc lớp phủ mã hóa hiện không hoạt động. Hãy quay lại tab của nó, rồi dán lại.",
             "resumeConnectConfirm_one": "Kết nối tới \"{name}\" và tiếp tục {count} lần truyền?",
-            "resumeConnectConfirm_many": "Kết nối tới \"{name}\" và tiếp tục {count} lần truyền?"
+            "resumeConnectConfirm_many": "Kết nối tới \"{name}\" và tiếp tục {count} lần truyền?",
+            "resumeEndedByUnlock": "Ứng dụng đã được mở khóa hoặc tài khoản đã được chuyển trong khi các quá trình truyền đang được tiếp tục. Các quá trình còn lại chưa được bắt đầu. Hãy tiếp tục lại."
         },
         "settings": {
             "title": "Cài đặt",
@@ -2288,7 +2289,8 @@
             "discoverMegacmdWebdav": "Cầu nối WebDAV cục bộ tới MEGA qua MEGAcmd CLI chính thức. Ẩn danh, chạy trên 127.0.0.1.",
             "discoverOpenDriveWebdav": "Lưu trữ đám mây OpenDrive qua WebDAV",
             "discoverS3Drive": "Đám mây tương thích S3 xây dựng trên Storj (12 GB miễn phí). API S3 tiêu chuẩn không cung cấp hạn mức lưu trữ.",
-            "discoverYandexDiskWebdav": "Lưu trữ đám mây Yandex Disk qua WebDAV (5 GB miễn phí)"
+            "discoverYandexDiskWebdav": "Lưu trữ đám mây Yandex Disk qua WebDAV (5 GB miễn phí)",
+            "sponsorProgram": "{provider} hỗ trợ AeroFTP thông qua {program}."
         },
         "shortcuts": {
             "title": "Phím tắt",

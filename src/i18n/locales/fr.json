@@ -708,7 +708,8 @@
             "queuedOverlayChanged": "Non démarré : l'overlay chiffré sous lequel ce transfert a été mis en file d'attente est verrouillé ou ne couvre plus ce dossier. Déverrouillez-le sur ce serveur, puis réessayez.",
             "pasteFromAnotherServer": "Non collé : ces fichiers ont été coupés ou copiés sur un serveur, compte ou surcouche chiffrée qui n'est pas actif actuellement. Revenez à son onglet, puis collez à nouveau.",
             "resumeConnectConfirm_one": "Se connecter à « {name} » et reprendre {count} transfert ?",
-            "resumeConnectConfirm_many": "Se connecter à « {name} » et reprendre {count} transferts ?"
+            "resumeConnectConfirm_many": "Se connecter à « {name} » et reprendre {count} transferts ?",
+            "resumeEndedByUnlock": "L'application a été déverrouillée ou le compte a été changé pendant la reprise des transferts. Les transferts restants n'ont pas démarré. Reprenez-les à nouveau."
         },
         "settings": {
             "title": "Paramètres",
@@ -2288,7 +2289,8 @@
             "discoverMegacmdWebdav": "Passerelle WebDAV locale vers MEGA via la CLI officielle MEGAcmd. Anonyme, s'exécute sur 127.0.0.1.",
             "discoverOpenDriveWebdav": "Stockage cloud OpenDrive via WebDAV",
             "discoverS3Drive": "Cloud compatible S3 basé sur Storj (12 GB gratuits). Le quota de stockage n'est pas exposé par l'API S3 standard.",
-            "discoverYandexDiskWebdav": "Stockage cloud Yandex Disk via WebDAV (5 GB gratuits)"
+            "discoverYandexDiskWebdav": "Stockage cloud Yandex Disk via WebDAV (5 GB gratuits)",
+            "sponsorProgram": "{provider} soutient AeroFTP dans le cadre du {program}."
         },
         "shortcuts": {
             "title": "Raccourcis clavier",

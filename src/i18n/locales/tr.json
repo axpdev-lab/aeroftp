@@ -708,7 +708,8 @@
             "queuedOverlayChanged": "Başlatılmadı: bu aktarımın kuyruğa alındığı şifreli overlay kilitli veya artık bu klasörü kapsamıyor. Onu o sunucuda kilidini açın, ardından tekrar deneyin.",
             "pasteFromAnotherServer": "Yapıştırılmadı: bu dosyalar şu anda etkin olmayan bir sunucuda, hesapta veya şifreli katmanda kesildi ya da kopyalandı. Sekmesine geri dönün, ardından yeniden yapıştırın.",
             "resumeConnectConfirm_one": "\"{name}\" adresine bağlan ve {count} aktarımı sürdür?",
-            "resumeConnectConfirm_many": "\"{name}\" adresine bağlan ve {count} aktarımı sürdür?"
+            "resumeConnectConfirm_many": "\"{name}\" adresine bağlan ve {count} aktarımı sürdür?",
+            "resumeEndedByUnlock": "Aktarımlar devam ettirilirken uygulamanın kilidi açıldı veya hesap değiştirildi. Kalan aktarımlar başlatılmadı. Bunları yeniden devam ettirin."
         },
         "settings": {
             "title": "Ayarlar",
@@ -2288,7 +2289,8 @@
             "discoverMegacmdWebdav": "Resmi MEGAcmd CLI aracılığıyla MEGA'ya yerel WebDAV köprüsü. Anonim, 127.0.0.1 adresinde çalışır.",
             "discoverOpenDriveWebdav": "WebDAV üzerinden OpenDrive bulut depolama",
             "discoverS3Drive": "Storj üzerine kurulu S3 uyumlu bulut (12 GB ücretsiz). Depolama kotası standart S3 API tarafından sunulmaz.",
-            "discoverYandexDiskWebdav": "WebDAV üzerinden Yandex Disk bulut depolama (5 GB ücretsiz)"
+            "discoverYandexDiskWebdav": "WebDAV üzerinden Yandex Disk bulut depolama (5 GB ücretsiz)",
+            "sponsorProgram": "{provider}, {program} aracılığıyla AeroFTP'yi destekliyor."
         },
         "shortcuts": {
             "title": "Klavye Kısayolları",

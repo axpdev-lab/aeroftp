@@ -2,6 +2,7 @@
 // Copyright (c) 2024-2026 axpnet -- AI-assisted (see AI-TRANSPARENCY.md)
 
 import { createIntentFixture, wrapIntentInvoke } from './testFixtures/syncIntents';
+import { unlockCount, unlocksSettled } from './unlockCount';
 import { transformWithOxc } from 'vite';
 import { describe, expect, it, vi } from 'vitest';
 import APP from '../App.tsx?raw';
@@ -1455,7 +1456,7 @@ describe('remoteSyncRunner — delta savings', () => {
         const { invoke } = makeInvoke();
         const deltaStats = new Map([
             ['a.txt', { bytes_sent: 20, total_size: 100, speedup: 5 }],
-            ['b.txt', { bytes_sent: 30, total_size: 300, speedup: 10 }],
+            ['b.txt', { bytes_sent: 2, bytes_received: 28, total_size: 300, speedup: 10 }],
         ]);
         const report = await runRemoteSync(
             [file('a.txt', 'upload', { size: 100 }), file('b.txt', 'upload', { size: 300 })],
@@ -2964,6 +2965,7 @@ describe('the sync actions read the generation at the action (E1)', () => {
         let approve: (() => void) | undefined;
         const plan = <T>(value: T) => { order.push('plan'); return value; };
         const ctx: Record<string, unknown> = {
+            unlockCount, unlocksSettled,
             useLatestCallback: <F>(fn: F) => fn,
             useCallback: <F>(fn: F) => fn,
             activeUnifiedRemoteProfile: profile,

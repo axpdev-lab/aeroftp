@@ -708,7 +708,8 @@
             "queuedOverlayChanged": "Nicht gestartet: Das verschlüsselte Overlay, unter dem diese Übertragung eingereiht wurde, ist gesperrt oder deckt diesen Ordner nicht mehr ab. Entsperre es auf diesem Server und versuche es dann erneut.",
             "pasteFromAnotherServer": "Nicht eingefügt: Diese Dateien wurden auf einem Server, Konto oder verschlüsselten Overlay ausgeschnitten oder kopiert, das jetzt nicht aktiv ist. Wechseln Sie zurück zu dessen Tab und fügen Sie sie erneut ein.",
             "resumeConnectConfirm_one": "Mit \"{name}\" verbinden und {count} Übertragung fortsetzen?",
-            "resumeConnectConfirm_many": "Mit \"{name}\" verbinden und {count} Übertragungen fortsetzen?"
+            "resumeConnectConfirm_many": "Mit \"{name}\" verbinden und {count} Übertragungen fortsetzen?",
+            "resumeEndedByUnlock": "Die App wurde entsperrt oder das Konto wurde gewechselt, während Übertragungen fortgesetzt wurden. Die verbleibenden wurden nicht gestartet. Setzen Sie sie erneut fort."
         },
         "settings": {
             "title": "Einstellungen",
@@ -2288,7 +2289,8 @@
             "discoverMegacmdWebdav": "Lokale WebDAV-Brücke zu MEGA über die offizielle MEGAcmd CLI. Anonym, läuft auf 127.0.0.1.",
             "discoverOpenDriveWebdav": "OpenDrive Cloud-Speicher über WebDAV",
             "discoverS3Drive": "S3-kompatible Cloud auf Basis von Storj (12 GB kostenlos). Das Speicherkontingent wird von der Standard-S3-API nicht bereitgestellt.",
-            "discoverYandexDiskWebdav": "Yandex Disk Cloud-Speicher über WebDAV (5 GB kostenlos)"
+            "discoverYandexDiskWebdav": "Yandex Disk Cloud-Speicher über WebDAV (5 GB kostenlos)",
+            "sponsorProgram": "{provider} unterstützt AeroFTP über das {program}."
         },
         "shortcuts": {
             "title": "Tastenkombinationen",

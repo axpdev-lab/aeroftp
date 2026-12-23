@@ -289,12 +289,25 @@ pub fn provider_spec(kind: ProviderType) -> Option<&'static ConnectionSpec> {
         .find(|p| Some(p.backend.as_str()) == backend.as_str())
 }
 
+/// The preset a stored provider id names. Spaces around the id do not count,
+/// as the profile loader reads it: matched raw, the connection refused a
+/// profile that an export still took for one with no preset.
 pub fn preset(raw: &str) -> Option<&'static ConnectionPreset> {
+    let raw = raw.trim();
     let id = manifest()
         .preset_aliases
         .get(raw)
         .map_or(raw, String::as_str);
     manifest().presets.iter().find(|p| p.id == id)
+}
+
+/// Whether an S3 profile on this preset is lost without an endpoint. Every
+/// service preset runs on its own host, so a missing endpoint must not fall
+/// back to the one Amazon builds from the region: that signs the request with
+/// this service's access key and sends it to Amazon. Only Amazon S3 itself and
+/// the generic tile (which also serves AWS) have that fallback.
+pub fn s3_preset_needs_endpoint(raw: &str) -> bool {
+    preset(raw).is_some_and(|p| p.protocol == "s3" && !p.generic && p.id != "amazon-s3")
 }
 
 /// The canonical preset id for a stored provider id: an alias of the manifest
@@ -303,6 +316,7 @@ pub fn preset(raw: &str) -> Option<&'static ConnectionPreset> {
 /// maps on the id, so an old or hand-edited profile that carries the alias
 /// behaves like one that carries the canonical id.
 pub fn canonical_preset_id(raw: &str) -> &str {
+    let raw = raw.trim();
     manifest()
         .preset_aliases
         .get(raw)

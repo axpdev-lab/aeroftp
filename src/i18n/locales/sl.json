@@ -708,7 +708,8 @@
             "queuedOverlayChanged": "Ni zagnano: šifrirani overlay, pod katerim je bil ta prenos postavljen v čakalno vrsto, je zaklenjen ali te mape ne pokriva več. Odklenite ga na tem strežniku in poskusite znova.",
             "pasteFromAnotherServer": "Ni prilepljeno: te datoteke so bile izrezane ali kopirane na strežniku, računu ali šifriranem sloju, ki trenutno ni aktiven. Vrnite se na njegov zavihek in prilepite znova.",
             "resumeConnectConfirm_one": "Poveži se z \"{name}\" in nadaljuj {count} prenos?",
-            "resumeConnectConfirm_many": "Poveži se z \"{name}\" in nadaljuj prenose ({count})?"
+            "resumeConnectConfirm_many": "Poveži se z \"{name}\" in nadaljuj prenose ({count})?",
+            "resumeEndedByUnlock": "Aplikacija je bila med nadaljevanjem prenosov odklenjena ali pa je bil zamenjan račun. Preostali niso bili zagnani. Znova jih nadaljujte."
         },
         "settings": {
             "title": "Nastavitve",
@@ -2288,7 +2289,8 @@
             "discoverMegacmdWebdav": "Lokalni WebDAV most do MEGA prek uradnega MEGAcmd CLI. Anonimen, deluje na 127.0.0.1.",
             "discoverOpenDriveWebdav": "Shramba v oblaku OpenDrive prek WebDAV",
             "discoverS3Drive": "Oblak, združljiv s S3, zgrajen na Storj (12 GB brezplačno). Standardni S3 API ne razkrije kvote shrambe.",
-            "discoverYandexDiskWebdav": "Shramba v oblaku Yandex Disk prek WebDAV (5 GB brezplačno)"
+            "discoverYandexDiskWebdav": "Shramba v oblaku Yandex Disk prek WebDAV (5 GB brezplačno)",
+            "sponsorProgram": "{provider} podpira AeroFTP prek programa {program}."
         },
         "shortcuts": {
             "title": "Bližnjice na tipkovnici",

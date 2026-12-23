@@ -708,7 +708,8 @@
             "queuedOverlayChanged": "開始されませんでした: この転送がキューに入れられたときの暗号化オーバーレイがロックされているか、このフォルダーをカバーしなくなりました。そのサーバーでロックを解除してから、もう一度お試しください。",
             "pasteFromAnotherServer": "貼り付けられませんでした: これらのファイルは、現在アクティブではないサーバー、アカウント、または暗号化オーバーレイで切り取りまたはコピーされました。そのタブに戻ってから、もう一度貼り付けてください。",
             "resumeConnectConfirm_one": "「{name}」に接続して {count} 件の転送を再開しますか？",
-            "resumeConnectConfirm_many": "「{name}」に接続して {count} 件の転送を再開しますか？"
+            "resumeConnectConfirm_many": "「{name}」に接続して {count} 件の転送を再開しますか？",
+            "resumeEndedByUnlock": "転送の再開中に、アプリのロックが解除されたか、アカウントが切り替えられました。残りの転送は開始されませんでした。もう一度再開してください。"
         },
         "settings": {
             "title": "設定",
@@ -2288,7 +2289,8 @@
             "discoverMegacmdWebdav": "公式 MEGAcmd CLI を介した MEGA へのローカル WebDAV ブリッジ。匿名、127.0.0.1 上で動作します。",
             "discoverOpenDriveWebdav": "WebDAV 経由の OpenDrive クラウドストレージ",
             "discoverS3Drive": "Storj 上に構築された S3 互換クラウド (12 GB 無料)。ストレージ容量は標準 S3 API では公開されません。",
-            "discoverYandexDiskWebdav": "WebDAV 経由の Yandex Disk クラウドストレージ (5 GB 無料)"
+            "discoverYandexDiskWebdav": "WebDAV 経由の Yandex Disk クラウドストレージ (5 GB 無料)",
+            "sponsorProgram": "{provider} は {program} を通じて AeroFTP を支援しています。"
         },
         "shortcuts": {
             "title": "キーボードショートカット",

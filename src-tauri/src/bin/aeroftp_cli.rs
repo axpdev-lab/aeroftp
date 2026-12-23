@@ -538,7 +538,7 @@ struct Cli {
     )]
     parallel: usize,
 
-    /// Resume interrupted transfers when supported; in-place downloads restart from byte 0
+    /// Resume interrupted transfers when supported; an upload that cannot prove the remote partial is its own sends the whole file; in-place downloads restart from byte 0
     #[arg(
         long,
         global = true,
@@ -11486,28 +11486,6 @@ async fn download_with_resume(
         .await
 }
 
-async fn upload_with_resume(
-    provider: &mut dyn StorageProvider,
-    local_path: &str,
-    remote_path: &str,
-    cli: &Cli,
-    progress_cb: Option<Box<dyn Fn(u64, u64) + Send>>,
-) -> Result<(), ProviderError> {
-    if cli.partial && provider.supports_resume() {
-        let local_size = std::fs::metadata(local_path)
-            .map(|meta| meta.len())
-            .unwrap_or(0);
-        if let Ok(remote_size) = provider.size(remote_path).await {
-            if remote_size > 0 && remote_size < local_size {
-                return provider
-                    .resume_upload(local_path, remote_path, remote_size, progress_cb)
-                    .await;
-            }
-        }
-    }
-    provider.upload(local_path, remote_path, progress_cb).await
-}
-
 /// What a local file is before a download that may write it in place: its
 /// size and modification time and, on Unix, its inode and change time, or
 /// nothing when it does not exist.
@@ -11756,9 +11734,10 @@ fn cli_transfer_engine_override(cli: &Cli) -> ftp_client_gui_lib::transfer_route
 /// data-driven router (or by the user override, when `--transfer-engine`
 /// is not `auto`).
 ///
-/// Reached for the plain leaf (`!cli.partial`, so neither
-/// `download_with_resume` nor `upload_with_resume` would take a resume
-/// branch and the leaf is a bare `provider.download` / `provider.upload`).
+/// Reached for every whole-file upload, `--partial` included: an
+/// append-resume runs only on the proof `upload_resume::plan_upload`
+/// gives, and everything else takes this road, so a multipart provider
+/// resumes from its own checkpoint instead of failing with NotSupported.
 /// The owned provider is briefly wrapped in an `Arc<Mutex<_>>` so the DAG
 /// transfer node can reach it from its spawned task, then handed back to
 /// the caller for the disconnect. The CLI renders progress through the
@@ -12216,6 +12195,75 @@ async fn staged_sync_download_job(
     )
 }
 
+/// `--immutable`, and `--no-clobber` where the provider has no create-if-absent
+/// of its own: refuse the upload when the destination exists.
+async fn refuse_existing_remote(
+    provider: &mut dyn StorageProvider,
+    local_path: &str,
+    remote_path: &str,
+    cli: &Cli,
+) -> Result<(), TransferOnError> {
+    match provider.stat(remote_path).await {
+        Ok(entry) => {
+            let local_size = std::fs::metadata(local_path).map(|m| m.len()).ok();
+            let refusal = if put_run_left_incomplete(remote_path) {
+                Some(left_incomplete_refusal(remote_path))
+            } else {
+                let exact = remote_size_is_exact(provider, &entry);
+                immutable_size_mismatch(cli, remote_path, &entry, local_size, exact)
+            };
+            if let Some(message) = refusal {
+                put_run_note_refused();
+                return Err(TransferOnError {
+                    message,
+                    session_lost: false,
+                    retry_safe: true,
+                    untouched: false,
+                    #[cfg(feature = "aerorsync")]
+                    login_refused: false,
+                });
+            }
+            let flag = if cli.immutable {
+                "--immutable"
+            } else {
+                "--no-clobber"
+            };
+            return Err(TransferOnError::skipped(format!(
+                "{UPLOAD_SKIP_PREFIX}{flag}): {remote_path}"
+            )));
+        }
+        Err(ProviderError::NotFound(_)) => {}
+        // As a single `put` does: under `--immutable` a `stat` that fails
+        // for another reason fails closed, and `--no-clobber` proceeds,
+        // unless the check lost the session or the provider cannot prove
+        // absence from its listing. A worker's connection can end
+        // between two jobs, and its `stat` then fails at once (SFTP's does
+        // not dial again) while the upload dials again by itself and would
+        // truncate the very file `--no-clobber` protects. Nothing is
+        // written yet, so the job runs again on a new connection instead
+        // (`untouched`), which sees the file.
+        Err(e) => {
+            let mut err = TransferOnError::from_provider(provider, e, &[local_path, remote_path]);
+            err.untouched = err.session_lost;
+            if cli.immutable {
+                err.message = format!(
+                    "--immutable: cannot verify that {} does not exist ({}); refusing to write rather than risk an overwrite",
+                    remote_path, err.message
+                );
+                return Err(err);
+            }
+            if err.session_lost || !provider.listing_is_authoritative() {
+                err.message = format!(
+                    "--no-clobber: cannot verify that {} does not exist ({}); not written",
+                    remote_path, err.message
+                );
+                return Err(err);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// One upload on a connection the caller holds: it neither opens nor closes
 /// it (see [`run_on_worker_connections`]). With `create_parent` it creates the
 /// remote parent first; a caller that created every parent before its
@@ -12258,66 +12306,9 @@ async fn upload_transfer_on(
         });
     }
     // --immutable / --no-clobber: never overwrite a remote file.
-    if cli.immutable || (no_clobber && !native_guard) {
-        match provider.stat(&remote_path).await {
-            Ok(entry) => {
-                let local_size = std::fs::metadata(&local_path).map(|m| m.len()).ok();
-                let refusal = if put_run_left_incomplete(&remote_path) {
-                    Some(left_incomplete_refusal(&remote_path))
-                } else {
-                    let exact = remote_size_is_exact(&*provider, &entry);
-                    immutable_size_mismatch(cli, &remote_path, &entry, local_size, exact)
-                };
-                if let Some(message) = refusal {
-                    put_run_note_refused();
-                    return Err(TransferOnError {
-                        message,
-                        session_lost: false,
-                        retry_safe: true,
-                        untouched: false,
-                        #[cfg(feature = "aerorsync")]
-                        login_refused: false,
-                    });
-                }
-                let flag = if cli.immutable {
-                    "--immutable"
-                } else {
-                    "--no-clobber"
-                };
-                return Err(TransferOnError::skipped(format!(
-                    "{UPLOAD_SKIP_PREFIX}{flag}): {remote_path}"
-                )));
-            }
-            Err(ProviderError::NotFound(_)) => {}
-            // As a single `put` does: under `--immutable` a `stat` that fails
-            // for another reason fails closed, and `--no-clobber` proceeds,
-            // unless the check lost the session or the provider cannot prove
-            // absence from its listing. A worker's connection can end
-            // between two jobs, and its `stat` then fails at once (SFTP's does
-            // not dial again) while the upload dials again by itself and would
-            // truncate the very file `--no-clobber` protects. Nothing is
-            // written yet, so the job runs again on a new connection instead
-            // (`untouched`), which sees the file.
-            Err(e) => {
-                let mut err =
-                    TransferOnError::from_provider(provider, e, &[&local_path, &remote_path]);
-                err.untouched = err.session_lost;
-                if cli.immutable {
-                    err.message = format!(
-                        "--immutable: cannot verify that {} does not exist ({}); refusing to write rather than risk an overwrite",
-                        remote_path, err.message
-                    );
-                    return Err(err);
-                }
-                if err.session_lost || !provider.listing_is_authoritative() {
-                    err.message = format!(
-                        "--no-clobber: cannot verify that {} does not exist ({}); not written",
-                        remote_path, err.message
-                    );
-                    return Err(err);
-                }
-            }
-        }
+    let checked_guard = cli.immutable || (no_clobber && !native_guard);
+    if checked_guard {
+        refuse_existing_remote(provider, &local_path, &remote_path, cli).await?;
     }
 
     if create_parent {
@@ -12347,13 +12338,68 @@ async fn upload_transfer_on(
         }
         None => (None, None),
     };
+    let mut refused = None;
     let transfer = async {
         if native_guard {
             provider
                 .upload_if_absent(&local_path, &remote_path, progress_cb)
                 .await
         } else {
-            upload_with_resume(provider, &local_path, &remote_path, cli, progress_cb).await
+            // An append-resume runs only on the proof a local record gives;
+            // everything else uploads the whole file.
+            let store = cli_upload_resume_store();
+            let reservation = ftp_client_gui_lib::upload_resume::reserve_upload(
+                provider,
+                store.as_ref(),
+                &local_path,
+                &remote_path,
+            )
+            .await?;
+            // It can have waited for another upload to this place to end, and
+            // that one created the destination, whole or not.
+            if checked_guard && reservation.may_have_waited() {
+                if let Err(e) =
+                    refuse_existing_remote(provider, &local_path, &remote_path, cli).await
+                {
+                    reservation.release();
+                    refused = Some(e);
+                    return Ok(());
+                }
+            }
+            match reservation.plan(provider, cli.partial).await {
+                Ok(plan) => {
+                    let result = match plan.action {
+                        ftp_client_gui_lib::upload_resume::UploadAction::Resume {
+                            offset,
+                            proof,
+                        } => {
+                            ftp_client_gui_lib::upload_resume::append_and_check(
+                                provider,
+                                &local_path,
+                                &remote_path,
+                                offset,
+                                &proof,
+                                progress_cb,
+                            )
+                            .await
+                        }
+                        ftp_client_gui_lib::upload_resume::UploadAction::Whole => {
+                            provider
+                                .upload(&local_path, &remote_path, progress_cb)
+                                .await
+                        }
+                    };
+                    // A completed upload has no resume left to prove; a
+                    // failed or interrupted one keeps its record.
+                    if result.is_ok() {
+                        if let Some(ticket) = plan.ticket {
+                            ticket.completed();
+                        }
+                    }
+                    result
+                }
+                Err(e) => Err(e),
+            }
         }
     };
     let (result, stopped) = match cancelled {
@@ -12363,6 +12409,12 @@ async fn upload_transfer_on(
         },
         None => (transfer.await, false),
     };
+    if let Some(refused) = refused {
+        if let Some(attempt) = attempt {
+            attempt.take_back();
+        }
+        return Err(refused);
+    }
     if stopped {
         if let Some(attempt) = attempt {
             attempt.take_back();
@@ -34366,6 +34418,30 @@ thread_local! {
     static TEST_PROVIDER_FACTORY: std::cell::RefCell<
         Option<std::rc::Rc<dyn Fn() -> Box<dyn StorageProvider>>>,
     > = const { std::cell::RefCell::new(None) };
+    /// The directory the upload-resume store uses, so a test never writes
+    /// the real data root. Unset means no store, which plans a whole upload
+    /// without a ticket. Test builds only.
+    static TEST_UPLOAD_RESUME_DIR: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The upload-resume store a single-file CLI upload plans with. Under
+/// cfg(test) it comes from the seam above or is None, so a test never
+/// writes the real data root; production uses the default store. A None
+/// store plans a whole upload without a ticket, never a failed upload.
+fn cli_upload_resume_store() -> Option<ftp_client_gui_lib::upload_resume::UploadResumeStore> {
+    #[cfg(test)]
+    {
+        TEST_UPLOAD_RESUME_DIR.with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .map(ftp_client_gui_lib::upload_resume::UploadResumeStore::new)
+        })
+    }
+    #[cfg(not(test))]
+    {
+        ftp_client_gui_lib::upload_resume::UploadResumeStore::default_store()
+    }
 }
 
 async fn create_and_connect(
@@ -41598,7 +41674,7 @@ async fn cmd_put(
     // `try_delta_transfer` returns `None` when the provider does not expose a
     // delta transport (everything except SFTP today, or password-auth SFTP
     // without dispatch wire-up); in that case we silently fall back to the
-    // classic `upload_with_resume` path. A `Some(DeltaSyncResult { hard_error })`
+    // classic planned path below. A `Some(DeltaSyncResult { hard_error })`
     // is propagated up immediately and MUST NOT trigger a classic retry: it
     // signals a security-relevant fault (host-key mismatch, etc.) that the
     // operator must see.
@@ -41682,9 +41758,11 @@ async fn cmd_put(
         }
     }
 
-    // DAG-ENGINE: route the plain classic single-file upload through the
-    // graph engine. `--partial` keeps the legacy `upload_with_resume` (its
-    // resume branch is not the plain leaf). Both stop on Ctrl-C.
+    // DAG-ENGINE: route the classic single-file upload through the graph
+    // engine. An append-resume runs only on the proof a local record gives
+    // (`upload_resume::plan_upload`); everything else, `--partial` included,
+    // takes the DAG, so a multipart provider resumes from its own checkpoint
+    // and NotSupported cannot happen. Both stop on Ctrl-C.
     let native_guard = no_clobber && !cli.immutable && provider.supports_upload_if_absent();
     let (mut provider, up_result) = if native_guard {
         let result = run_until_interrupted(
@@ -41694,26 +41772,101 @@ async fn cmd_put(
         .await
         .unwrap_or_else(|| Err(interrupted_by_user()));
         (provider, result)
-    } else if !cli.partial {
-        cli_run_single_file_dag(
-            provider,
-            ftp_client_gui_lib::transfer_dag::TransferDirection::Upload,
-            remote_path,
-            local,
-            progress_cb,
-            cli,
-            Some(url),
-            Some(&cancelled),
-        )
-        .await
     } else {
-        let res = run_until_interrupted(
+        use ftp_client_gui_lib::upload_resume::UploadAction;
+        let store = cli_upload_resume_store();
+        let reserved = run_until_interrupted(
             &cancelled,
-            upload_with_resume(&mut *provider, local, remote_path, cli, progress_cb),
+            ftp_client_gui_lib::upload_resume::reserve_upload(
+                provider.as_mut(),
+                store.as_ref(),
+                local,
+                remote_path,
+            ),
         )
         .await
         .unwrap_or_else(|| Err(interrupted_by_user()));
-        (provider, res)
+        let planned = match reserved {
+            Err(e) => Err(e),
+            Ok(reservation) => {
+                // It can have waited for another upload to this place to end,
+                // and that one created the destination, whole or not: ask again.
+                if (no_clobber || cli.immutable) && reservation.may_have_waited() {
+                    let exists = run_until_interrupted(
+                        &cancelled,
+                        skip_if_destination_exists(
+                            provider.as_mut(),
+                            remote_path,
+                            if cli.immutable {
+                                "--immutable"
+                            } else {
+                                "--no-clobber"
+                            },
+                            Some(file_size),
+                            cli,
+                            format,
+                        ),
+                    )
+                    .await;
+                    if exists != Some(None) {
+                        reservation.release();
+                        if let Some(pb) = pb {
+                            pb.finish_and_clear();
+                        }
+                        let Some(Some(code)) = exists else {
+                            return interrupted_exit(Some(&mut *provider), format, NOT_STARTED)
+                                .await;
+                        };
+                        let _ = provider.disconnect().await;
+                        return code;
+                    }
+                }
+                run_until_interrupted(&cancelled, reservation.plan(provider.as_mut(), cli.partial))
+                    .await
+                    .unwrap_or_else(|| Err(interrupted_by_user()))
+            }
+        };
+        match planned {
+            Err(e) => (provider, Err(e)),
+            Ok(plan) => {
+                let (provider, res) = match plan.action {
+                    UploadAction::Resume { offset, proof } => {
+                        let res = run_until_interrupted(
+                            &cancelled,
+                            ftp_client_gui_lib::upload_resume::append_and_check(
+                                provider.as_mut(),
+                                local,
+                                remote_path,
+                                offset,
+                                &proof,
+                                progress_cb,
+                            ),
+                        )
+                        .await
+                        .unwrap_or_else(|| Err(interrupted_by_user()));
+                        (provider, res)
+                    }
+                    UploadAction::Whole => {
+                        cli_run_single_file_dag(
+                            provider,
+                            ftp_client_gui_lib::transfer_dag::TransferDirection::Upload,
+                            remote_path,
+                            local,
+                            progress_cb,
+                            cli,
+                            Some(url),
+                            Some(&cancelled),
+                        )
+                        .await
+                    }
+                };
+                // A failed or interrupted upload keeps its record.
+                if let (Ok(()), Some(ticket)) = (&res, plan.ticket) {
+                    ticket.completed();
+                }
+                (provider, res)
+            }
+        }
     };
     if let Err(ref err) = up_result {
         if cancelled.load(Ordering::Relaxed) {
@@ -46941,6 +47094,7 @@ async fn cmd_export_filezilla(
             username: p.username.clone(),
             protocol: Some(p.protocol.clone()),
             options: p.options.clone(),
+            provider_id: p.provider_id.clone(),
             initial_path: p.initial_path.clone(),
         })
         .collect();
@@ -107338,9 +107492,11 @@ mod tests {
         /// Rewrites the local file with as many bytes and puts its old mtime
         /// back, then fails: a change a (size, mtime) check cannot see.
         rewrite_same_length_then_refuse: bool,
-        /// Never answers a `stat` or an `exists`: a server that hangs before
+        /// Never answers a `stat`, a `size` or an `exists`: a server that hangs before
         /// the transfer starts.
         stat_stalls: bool,
+        /// Has an append path for interrupted uploads.
+        appends: bool,
         /// Counts the whole-file downloads started, across the clones.
         downloads: Arc<AtomicU64>,
         /// Counts the closes asked for, across the clones.
@@ -107404,6 +107560,12 @@ mod tests {
         }
         fn display_name(&self) -> String {
             "stalling".to_string()
+        }
+        fn supports_resume_upload_append(&self) -> bool {
+            self.appends
+        }
+        fn resume_target(&self) -> Option<ftp_client_gui_lib::transfer_dag::EndpointIdentity> {
+            Some(self.endpoint_identity())
         }
         async fn connect(&mut self) -> Result<(), ProviderError> {
             Ok(())
@@ -107611,6 +107773,9 @@ mod tests {
             }
         }
         async fn size(&mut self, _path: &str) -> Result<u64, ProviderError> {
+            if self.stat_stalls {
+                std::future::pending::<()>().await;
+            }
             Ok(self.file_size())
         }
         async fn exists(&mut self, _path: &str) -> Result<bool, ProviderError> {
@@ -107829,6 +107994,302 @@ mod tests {
             .await
         });
         assert_eq!(code, 130, "-1 means the put was still running");
+    }
+
+    /// The checks before an upload talk to the server too: Ctrl-C has to stop
+    /// a `put` whose server never answers them, before any byte is sent.
+    #[test]
+    fn ctrl_c_stops_a_put_during_the_resume_checks() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("f.bin");
+        std::fs::write(&local, vec![7u8; 17 * 1024 * 1024]).unwrap();
+        let local = local.to_string_lossy().into_owned();
+        let store = dir.path().join("store");
+        let cli = Cli {
+            quiet: true,
+            partial: true,
+            ..test_cli()
+        };
+        let provider = StallingProvider {
+            stat_stalls: true,
+            appends: true,
+            ..Default::default()
+        };
+        let code = against_stalling(provider, |cancelled| async move {
+            TEST_UPLOAD_RESUME_DIR.with(|slot| *slot.borrow_mut() = Some(store));
+            cmd_put(
+                "memory://",
+                local.as_str(),
+                Some("/f.bin"),
+                false,
+                false,
+                false,
+                None,
+                &cli,
+                OutputFormat::Json,
+                cancelled,
+            )
+            .await
+        });
+        assert_eq!(code, 130, "-1 means the put was still waiting");
+    }
+
+    /// An upload that waits for another one to the same place checks again,
+    /// when the wait ends, that it would not overwrite: the other one created
+    /// the destination after the first check. It does so too when the record it
+    /// waited for cannot be had in the end, and, when the other upload was cut
+    /// halfway, it leaves the record that upload can be resumed with. Single
+    /// and recursive path.
+    #[test]
+    fn an_immutable_put_checks_again_after_waiting_for_another_upload() {
+        use ftp_client_gui_lib::providers::directory::DirectoryProvider;
+        use ftp_client_gui_lib::upload_resume::UploadAction;
+        use ftp_client_gui_lib::upload_resume::{plan_upload, UploadResumeStore};
+        for (single, other) in [true, false]
+            .into_iter()
+            .flat_map(|single| ["done", "store lost", "cut"].map(|other| (single, other)))
+        {
+            let case = format!("single={single}, the other upload: {other}");
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("remote");
+            std::fs::create_dir(&root).unwrap();
+            let store = dir.path().join("store");
+            let local = dir.path().join("big.bin");
+            std::fs::write(&local, vec![1u8; 17 * 1024 * 1024]).unwrap();
+            let local = local.to_string_lossy().into_owned();
+            let code = std::thread::scope(|scope| {
+                std::thread::Builder::new()
+                    .stack_size(64 * 1024 * 1024)
+                    .spawn_scoped(scope, || {
+                        let rt = tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                            .unwrap();
+                        rt.block_on(async {
+                            let cli = Cli {
+                                quiet: true,
+                                immutable: true,
+                                ..test_cli()
+                            };
+                            let mut first = DirectoryProvider::local(root.clone());
+                            first.connect().await.unwrap();
+                            let mut second = DirectoryProvider::local(root.clone());
+                            second.connect().await.unwrap();
+                            // The first upload is running, its file not there yet.
+                            let running = plan_upload(
+                                &mut first,
+                                Some(&UploadResumeStore::new(&store)),
+                                &local,
+                                "/big.bin",
+                                false,
+                            )
+                            .await
+                            .unwrap();
+                            TEST_UPLOAD_RESUME_DIR
+                                .with(|slot| *slot.borrow_mut() = Some(store.clone()));
+                            let put = async {
+                                if single {
+                                    TEST_CONNECTED_PROVIDER
+                                        .with(|slot| *slot.borrow_mut() = Some(Box::new(second)));
+                                    return cmd_put(
+                                        "memory://",
+                                        &local,
+                                        Some("/big.bin"),
+                                        false,
+                                        false,
+                                        false,
+                                        None,
+                                        &cli,
+                                        OutputFormat::Json,
+                                        Arc::new(AtomicBool::new(false)),
+                                    )
+                                    .await;
+                                }
+                                let outcome = upload_transfer_on(
+                                    &mut second,
+                                    local.clone(),
+                                    "/big.bin".to_string(),
+                                    &cli,
+                                    false,
+                                    false,
+                                    None,
+                                    None,
+                                    None,
+                                    None,
+                                )
+                                .await;
+                                match outcome {
+                                    Err(e) if e.message.starts_with(UPLOAD_SKIP_PREFIX) => 9,
+                                    Err(e) if e.message.starts_with(UPLOAD_REFUSED_PREFIX) => 4,
+                                    Err(e) => panic!("{}", e.message),
+                                    Ok(()) => 0,
+                                }
+                            };
+                            let finish = async {
+                                tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                                let ticket = running.ticket.expect("ticket");
+                                if other == "cut" {
+                                    // The beginning of the same file.
+                                    std::fs::write(
+                                        root.join("big.bin"),
+                                        vec![1u8; 8 * 1024 * 1024],
+                                    )
+                                    .unwrap();
+                                    drop(ticket);
+                                    return;
+                                }
+                                std::fs::write(root.join("big.bin"), vec![2u8; 17 * 1024 * 1024])
+                                    .unwrap();
+                                let record =
+                                    std::fs::read_dir(&store).unwrap().next().unwrap().unwrap();
+                                ticket.completed();
+                                if other == "store lost" {
+                                    // A folder in the record's place: it can
+                                    // be neither locked nor written.
+                                    std::fs::create_dir(record.path()).unwrap();
+                                }
+                            };
+                            tokio::join!(put, finish).0
+                        })
+                    })
+                    .unwrap()
+                    .join()
+                    .unwrap()
+            });
+            let kept = std::fs::read(root.join("big.bin")).unwrap();
+            if other != "cut" {
+                assert_eq!(code, 9, "{case}");
+                assert!(kept.iter().all(|b| *b == 2), "{case}: overwritten");
+                continue;
+            }
+            // Another size than the source: refused, not skipped.
+            assert_eq!(code, 4, "{case}");
+            assert_eq!(kept.len(), 8 * 1024 * 1024, "{case}: written to");
+            let later = tokio::runtime::Runtime::new().unwrap().block_on(async {
+                let mut provider = DirectoryProvider::local(root.clone());
+                provider.connect().await.unwrap();
+                let store = UploadResumeStore::new(&store);
+                plan_upload(&mut provider, Some(&store), &local, "/big.bin", true).await
+            });
+            assert!(
+                matches!(&later, Ok(plan) if matches!(plan.action, UploadAction::Resume { .. })),
+                "{case}: {later:?}"
+            );
+        }
+    }
+
+    /// The reported bug, end to end through `cmd_put`: a `--partial` put over
+    /// a remote file that is shorter than the local one used to append the
+    /// local tail to it on a size check alone, joining an older version's
+    /// bytes with the new tail at exit 0. Now the whole file goes and the
+    /// content is right. Runs against the real local-folder provider with the
+    /// upload-resume store in a temporary directory.
+    #[test]
+    fn put_partial_over_a_shorter_different_remote_uploads_whole() {
+        let local_dir = tempfile::tempdir().unwrap();
+        let remote_dir = tempfile::tempdir().unwrap();
+        let store_dir = tempfile::tempdir().unwrap();
+        let bytes: Vec<u8> = (0..17 * 1024 * 1024).map(|i| (i % 251) as u8).collect();
+        let local = local_dir.path().join("big.bin");
+        std::fs::write(&local, &bytes).unwrap();
+        // An older, different version sits at the destination.
+        std::fs::write(remote_dir.path().join("big.bin"), vec![0xAB; 1024 * 1024]).unwrap();
+        let local = local.to_string_lossy().into_owned();
+        let remote_root = remote_dir.path().to_path_buf();
+        let store_root = store_dir.path().to_path_buf();
+
+        let code = std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .name("put-partial-proof".to_string())
+                .stack_size(64 * 1024 * 1024)
+                .spawn_scoped(scope, move || {
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .expect("test runtime");
+                    let mut provider =
+                        ftp_client_gui_lib::providers::directory::DirectoryProvider::local(
+                            remote_root,
+                        );
+                    rt.block_on(provider.connect()).expect("connect");
+                    TEST_CONNECTED_PROVIDER
+                        .with(|slot| *slot.borrow_mut() = Some(Box::new(provider)));
+                    TEST_UPLOAD_RESUME_DIR.with(|slot| *slot.borrow_mut() = Some(store_root));
+                    rt.block_on(cmd_put(
+                        "memory://",
+                        &local,
+                        Some("/big.bin"),
+                        false,
+                        false,
+                        false,
+                        None,
+                        &Cli {
+                            partial: true,
+                            quiet: true,
+                            ..test_cli()
+                        },
+                        OutputFormat::Json,
+                        Arc::new(AtomicBool::new(false)),
+                    ))
+                })
+                .expect("spawn the command thread")
+                .join()
+                .expect("the command thread panicked")
+        });
+        assert_eq!(code, 0, "the put must succeed");
+        assert_eq!(
+            std::fs::read(remote_dir.path().join("big.bin")).unwrap(),
+            bytes,
+            "a shorter different remote is replaced whole, not appended to"
+        );
+    }
+
+    /// A provider that answers `supports_resume` yes but has no append path
+    /// (the S3 shape): a `--partial` put over a shorter remote used to call
+    /// `resume_upload` on a size check alone and fail with NotSupported.
+    /// Now the whole file goes through the DAG road and the content is right.
+    #[test]
+    fn put_partial_without_append_uploads_whole_instead_of_not_supported() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes: Vec<u8> = (0..2 * 1024 * 1024).map(|i| (i % 251) as u8).collect();
+        let local = dir.path().join("f.bin");
+        std::fs::write(&local, &bytes).unwrap();
+        let local = local.to_string_lossy().into_owned();
+        let state = WorkerFake::state();
+        {
+            let mut st = state.lock().unwrap();
+            st.advertise_resume = true;
+            st.files
+                .insert("/f.bin".to_string(), vec![0xEE; 1024 * 1024]);
+        }
+        let cli = Cli {
+            partial: true,
+            quiet: true,
+            ..test_cli()
+        };
+        let code = run_on_fake(&state, || async {
+            cmd_put(
+                "memory://",
+                &local,
+                Some("/f.bin"),
+                false,
+                false,
+                false,
+                None,
+                &cli,
+                OutputFormat::Json,
+                Arc::new(AtomicBool::new(false)),
+            )
+            .await
+        });
+        assert_eq!(
+            code, 0,
+            "a provider without append must upload whole, not fail with NotSupported"
+        );
+        assert_eq!(
+            state.lock().unwrap().files["/f.bin"].as_slice(),
+            bytes.as_slice()
+        );
     }
 
     /// A remote name of spaces only is a name: `versions` list, get, restore
@@ -110207,6 +110668,10 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
         hang_download: bool,
         /// An upload, once half of it has gone out, never ends.
         hang_upload: bool,
+        /// `supports_resume` answers yes while the provider has no append
+        /// path, the S3 shape: a size-only resume would fail with
+        /// NotSupported where a whole upload works.
+        advertise_resume: bool,
     }
 
     /// A provider without a transfer pool (SFTP type, no `clone_for_transfer`),
@@ -110301,6 +110766,9 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
     impl StorageProvider for WorkerFake {
         fn supports_upload_if_absent(&self) -> bool {
             self.state.lock().unwrap().conditional_uploads
+        }
+        fn supports_resume(&self) -> bool {
+            self.state.lock().unwrap().advertise_resume
         }
         async fn upload_if_absent(
             &mut self,

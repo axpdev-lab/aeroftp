@@ -708,7 +708,8 @@
             "queuedOverlayChanged": "Није покренуто: шифровани слој под којим је овај пренос стављен у ред закључан је или више не покрива ову фасциклу. Откључајте га на том серверу, па покушајте поново.",
             "pasteFromAnotherServer": "Није налепљено: ове датотеке су исечене или копиране на серверу, налогу или шифрованом слоју који тренутно није активан. Вратите се на његов језичак и налепите поново.",
             "resumeConnectConfirm_one": "Повежи се на „{name}“ и настави {count} пренос?",
-            "resumeConnectConfirm_many": "Повежи се на „{name}“ и настави преносе ({count})?"
+            "resumeConnectConfirm_many": "Повежи се на „{name}“ и настави преносе ({count})?",
+            "resumeEndedByUnlock": "Апликација је откључана или је налог промењен док су се преноси настављали. Преостали нису покренути. Поново их наставите."
         },
         "settings": {
             "title": "Подешавања",
@@ -2288,7 +2289,8 @@
             "discoverMegacmdWebdav": "Локални WebDAV мост ка MEGA преко званичног MEGAcmd CLI-ја. Анониман, ради на 127.0.0.1.",
             "discoverOpenDriveWebdav": "Складиште у облаку OpenDrive преко WebDAV-а",
             "discoverS3Drive": "S3-компатибилни облак изграђен на Storj-у (12 GB бесплатно). Стандардни S3 API не приказује квоту складишта.",
-            "discoverYandexDiskWebdav": "Складиште у облаку Yandex Disk преко WebDAV-а (5 GB бесплатно)"
+            "discoverYandexDiskWebdav": "Складиште у облаку Yandex Disk преко WebDAV-а (5 GB бесплатно)",
+            "sponsorProgram": "{provider} подржава AeroFTP кроз програм {program}."
         },
         "shortcuts": {
             "title": "Пречице на тастатури",

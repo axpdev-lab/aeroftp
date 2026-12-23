@@ -383,6 +383,8 @@ impl OAuthConfig {
             scopes: vec![
                 "https://www.googleapis.com/auth/photoslibrary.readonly".to_string(),
                 "https://www.googleapis.com/auth/photoslibrary.appendonly".to_string(),
+                "https://www.googleapis.com/auth/userinfo.email".to_string(),
+                "https://www.googleapis.com/auth/userinfo.profile".to_string(),
             ],
             redirect_uri: format!("http://127.0.0.1:{}/callback", port),
             // Same Google quirk as Drive: prompt=consent guarantees a

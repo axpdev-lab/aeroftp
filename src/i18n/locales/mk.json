@@ -708,7 +708,8 @@
             "queuedOverlayChanged": "Не е започнато: шифрираниот overlay под кој овој пренос беше ставен во редица е заклучен или повеќе не ја покрива оваа папка. Отклучете го на тој сервер, па обидете се повторно.",
             "pasteFromAnotherServer": "Не е залепено: овие датотеки беа исечени или копирани на сервер, сметка или шифриран слој што моментално не е активен. Вратете се на неговиот таб и залепете повторно.",
             "resumeConnectConfirm_one": "Поврзи се со „{name}\" и продолжи {count} пренос?",
-            "resumeConnectConfirm_many": "Поврзи се со „{name}\" и продолжи {count} преноси?"
+            "resumeConnectConfirm_many": "Поврзи се со „{name}\" и продолжи {count} преноси?",
+            "resumeEndedByUnlock": "Апликацијата беше отклучена или сметката беше сменета додека преносите се продолжуваа. Преостанатите не беа започнати. Продолжете ги повторно."
         },
         "settings": {
             "title": "Поставки",
@@ -2288,7 +2289,8 @@
             "discoverMegacmdWebdav": "Локален WebDAV мост кон MEGA преку официјалниот MEGAcmd CLI. Анонимен, работи на 127.0.0.1.",
             "discoverOpenDriveWebdav": "Облак складиште OpenDrive преку WebDAV",
             "discoverS3Drive": "S3-компатибилен облак изграден на Storj (12 GB бесплатно). Квотата за складирање не е достапна преку стандардниот S3 API.",
-            "discoverYandexDiskWebdav": "Облак складиште Yandex Disk преку WebDAV (5 GB бесплатно)"
+            "discoverYandexDiskWebdav": "Облак складиште Yandex Disk преку WebDAV (5 GB бесплатно)",
+            "sponsorProgram": "{provider} го поддржува AeroFTP преку програмата {program}."
         },
         "shortcuts": {
             "title": "Кратенки на тастатура",

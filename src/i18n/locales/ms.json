@@ -708,7 +708,8 @@
             "queuedOverlayChanged": "Belum dimulakan: overlay disulitkan yang menjadi asas pemindahan ini dibaris gilir telah dikunci atau tidak lagi meliputi folder ini. Buka kuncinya pada pelayan itu, kemudian cuba lagi.",
             "pasteFromAnotherServer": "Tidak ditampal: fail ini dipotong atau disalin pada pelayan, akaun atau tindanan disulitkan yang tidak aktif sekarang. Kembali ke tabnya, kemudian tampal semula.",
             "resumeConnectConfirm_one": "Sambung ke \"{name}\" dan sambung semula {count} pemindahan?",
-            "resumeConnectConfirm_many": "Sambung ke \"{name}\" dan sambung semula {count} pemindahan?"
+            "resumeConnectConfirm_many": "Sambung ke \"{name}\" dan sambung semula {count} pemindahan?",
+            "resumeEndedByUnlock": "Aplikasi telah dibuka kuncinya atau akaun telah ditukar semasa pemindahan sedang disambung semula. Pemindahan yang selebihnya tidak dimulakan. Sambung semula sekali lagi."
         },
         "settings": {
             "title": "Tetapan",
@@ -2288,7 +2289,8 @@
             "discoverMegacmdWebdav": "Jambatan WebDAV tempatan ke MEGA melalui CLI rasmi MEGAcmd. Tanpa nama, berjalan pada 127.0.0.1.",
             "discoverOpenDriveWebdav": "Storan awan OpenDrive melalui WebDAV",
             "discoverS3Drive": "Awan serasi S3 yang dibina atas Storj (12 GB percuma). Kuota storan tidak didedahkan oleh API S3 standard.",
-            "discoverYandexDiskWebdav": "Storan awan Yandex Disk melalui WebDAV (5 GB percuma)"
+            "discoverYandexDiskWebdav": "Storan awan Yandex Disk melalui WebDAV (5 GB percuma)",
+            "sponsorProgram": "{provider} menyokong AeroFTP melalui {program}."
         },
         "shortcuts": {
             "title": "Pintasan Papan Kekunci",

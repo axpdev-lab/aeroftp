@@ -690,6 +690,7 @@
             "developerInfoLine1": "Integrazioni per flussi di lavoro di sviluppo. Esplora repository, gestisci release e carica file direttamente su piattaforme di hosting.",
             "developerInfoLine2": "Richiede un personal access token (PAT) o una chiave SSH per l'autenticazione.",
             "independentProject": "AeroFTP è un progetto indipendente. L'integrazione con {provider} è mantenuta tramite la documentazione ufficiale.",
+            "sponsorProgram": "{provider} sostiene AeroFTP con il {program}.",
             "independentProjectContact": "AeroFTP e un progetto indipendente in contatto diretto con {provider} per garantire un'integrazione affidabile e supporto diretto.",
             "advanced": "Avanzate",
             "advancedWarning": "Questi campi sono preconfigurati per questo provider. Modificarli potrebbe impedire il corretto funzionamento della connessione.",
@@ -1200,7 +1201,8 @@
             "failedCount": "Non riusciti: {count}",
             "queuedForAnotherServer": "Non avviato: questo trasferimento era in coda per un altro server o account. Torna alla sua scheda, poi riprova.",
             "queuedOverlayChanged": "Non avviato: l'overlay cifrato sotto cui era in coda questo trasferimento è bloccato o non copre più questa cartella. Sbloccalo su quel server, poi riprova.",
-            "pasteFromAnotherServer": "Non incollato: questi file sono stati tagliati o copiati su un server, account o overlay cifrato che ora non è attivo. Torna alla sua scheda, poi incolla di nuovo."
+            "pasteFromAnotherServer": "Non incollato: questi file sono stati tagliati o copiati su un server, account o overlay cifrato che ora non è attivo. Torna alla sua scheda, poi incolla di nuovo.",
+            "resumeEndedByUnlock": "L'app è stata sbloccata o l'account è stato cambiato mentre i trasferimenti venivano ripresi. Quelli rimasti non sono stati avviati. Riprendili di nuovo."
         },
         "scanning": {
             "deleting": "Eliminazione",

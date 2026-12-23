@@ -708,7 +708,8 @@
             "queuedOverlayChanged": "Ekki hafið: dulkóðaða yfirlagið sem þessi flutningur var settur í biðröð undir er læst eða nær ekki lengur yfir þessa möppu. Aflæstu því á þeim netþjóni og reyndu aftur.",
             "pasteFromAnotherServer": "Ekki límt: þessar skrár voru klipptar eða afritaðar á netþjóni, reikningi eða dulkóðuðu yfirlagi sem er ekki virkt núna. Farðu aftur á flipa þess og límdu aftur.",
             "resumeConnectConfirm_one": "Tengjast \"{name}\" og halda áfram {count} flutningi?",
-            "resumeConnectConfirm_many": "Tengjast \"{name}\" og halda áfram flutningum ({count})?"
+            "resumeConnectConfirm_many": "Tengjast \"{name}\" og halda áfram flutningum ({count})?",
+            "resumeEndedByUnlock": "Forritið var tekið úr lás eða skipt var um reikning á meðan verið var að halda flutningum áfram. Þeir sem eftir voru voru ekki ræstir. Haltu þeim áfram aftur."
         },
         "settings": {
             "title": "Stillingar",
@@ -2288,7 +2289,8 @@
             "discoverMegacmdWebdav": "Staðbundin WebDAV brú að MEGA um opinbera MEGAcmd CLI. Nafnlaus, keyrir á 127.0.0.1.",
             "discoverOpenDriveWebdav": "OpenDrive skýjageymsla um WebDAV",
             "discoverS3Drive": "S3-samhæft ský byggt á Storj (12 GB ókeypis). Staðlaða S3 API sýnir ekki geymslukvóta.",
-            "discoverYandexDiskWebdav": "Yandex Disk skýjageymsla um WebDAV (5 GB ókeypis)"
+            "discoverYandexDiskWebdav": "Yandex Disk skýjageymsla um WebDAV (5 GB ókeypis)",
+            "sponsorProgram": "{provider} styður AeroFTP í gegnum verkefnið {program}."
         },
         "shortcuts": {
             "title": "Flýtilyklar",

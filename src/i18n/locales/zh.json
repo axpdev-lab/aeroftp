@@ -708,7 +708,8 @@
             "queuedOverlayChanged": "未开始：此传输排队时所用的加密覆盖层已锁定，或不再覆盖此文件夹。请在该服务器上解锁，然后重试。",
             "pasteFromAnotherServer": "未粘贴：这些文件是在当前未激活的服务器、账户或加密叠加层上剪切或复制的。请切回其标签页，然后再次粘贴。",
             "resumeConnectConfirm_one": "连接到“{name}”并恢复 {count} 个传输？",
-            "resumeConnectConfirm_many": "连接到“{name}”并恢复 {count} 个传输？"
+            "resumeConnectConfirm_many": "连接到“{name}”并恢复 {count} 个传输？",
+            "resumeEndedByUnlock": "在继续传输的过程中，应用被解锁或账户被切换。其余传输未启动。请再次继续这些传输。"
         },
         "settings": {
             "title": "设置",
@@ -2288,7 +2289,8 @@
             "discoverMegacmdWebdav": "通过官方 MEGAcmd CLI 连接 MEGA 的本地 WebDAV 桥接。匿名，在 127.0.0.1 上运行。",
             "discoverOpenDriveWebdav": "通过 WebDAV 访问 OpenDrive 云存储",
             "discoverS3Drive": "基于 Storj 构建的 S3 兼容云（12 GB 免费）。标准 S3 API 不提供存储配额信息。",
-            "discoverYandexDiskWebdav": "通过 WebDAV 访问 Yandex Disk 云存储（5 GB 免费）"
+            "discoverYandexDiskWebdav": "通过 WebDAV 访问 Yandex Disk 云存储（5 GB 免费）",
+            "sponsorProgram": "{provider} 通过 {program} 支持 AeroFTP。"
         },
         "shortcuts": {
             "title": "键盘快捷键",

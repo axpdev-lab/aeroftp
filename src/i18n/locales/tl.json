@@ -708,7 +708,8 @@
             "queuedOverlayChanged": "Hindi nasimulan: ang naka-encrypt na overlay kung saan na-queue ang paglilipat na ito ay naka-lock o hindi na sumasaklaw sa folder na ito. I-unlock ito sa server na iyon, pagkatapos ay subukan muli.",
             "pasteFromAnotherServer": "Hindi na-paste: ang mga file na ito ay na-cut o nakopya sa isang server, account o naka-encrypt na overlay na hindi aktibo ngayon. Bumalik sa tab nito, pagkatapos mag-paste muli.",
             "resumeConnectConfirm_one": "Kumonekta sa \"{name}\" at ipagpatuloy ang {count} paglilipat?",
-            "resumeConnectConfirm_many": "Kumonekta sa \"{name}\" at ipagpatuloy ang {count} paglilipat?"
+            "resumeConnectConfirm_many": "Kumonekta sa \"{name}\" at ipagpatuloy ang {count} paglilipat?",
+            "resumeEndedByUnlock": "Na-unlock ang app o pinalitan ang account habang ipinagpapatuloy ang mga transfer. Hindi nasimulan ang mga natitira. Ipagpatuloy muli ang mga ito."
         },
         "settings": {
             "title": "Mga Setting",
@@ -2288,7 +2289,8 @@
             "discoverMegacmdWebdav": "Lokal na WebDAV na tulay papunta sa MEGA sa pamamagitan ng opisyal na MEGAcmd CLI. Anonymous, tumatakbo sa 127.0.0.1.",
             "discoverOpenDriveWebdav": "OpenDrive cloud storage sa pamamagitan ng WebDAV",
             "discoverS3Drive": "S3-compatible na cloud na binuo sa Storj (12 GB libre). Hindi inilalantad ng karaniwang S3 API ang storage quota.",
-            "discoverYandexDiskWebdav": "Yandex Disk cloud storage sa pamamagitan ng WebDAV (5 GB libre)"
+            "discoverYandexDiskWebdav": "Yandex Disk cloud storage sa pamamagitan ng WebDAV (5 GB libre)",
+            "sponsorProgram": "Sinusuportahan ng {provider} ang AeroFTP sa pamamagitan ng {program}."
         },
         "shortcuts": {
             "title": "Keyboard Shortcuts",

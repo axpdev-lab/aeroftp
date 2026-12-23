@@ -708,7 +708,8 @@
             "queuedOverlayChanged": "शुरू नहीं हुआ: जिस एन्क्रिप्टेड ओवरले के अंतर्गत यह ट्रांसफ़र कतार में लगाया गया था, वह लॉक है या अब इस फ़ोल्डर को कवर नहीं करता। उस सर्वर पर उसे अनलॉक करें, फिर दोबारा प्रयास करें।",
             "pasteFromAnotherServer": "पेस्ट नहीं हुआ: ये फ़ाइलें ऐसे सर्वर, खाते या एन्क्रिप्टेड ओवरले पर कट या कॉपी की गई थीं जो अभी सक्रिय नहीं है। उसके टैब पर वापस जाएँ, फिर दोबारा पेस्ट करें।",
             "resumeConnectConfirm_one": "\"{name}\" से कनेक्ट करें और {count} स्थानांतरण फिर से शुरू करें?",
-            "resumeConnectConfirm_many": "\"{name}\" से कनेक्ट करें और {count} स्थानांतरण फिर से शुरू करें?"
+            "resumeConnectConfirm_many": "\"{name}\" से कनेक्ट करें और {count} स्थानांतरण फिर से शुरू करें?",
+            "resumeEndedByUnlock": "स्थानांतरण फिर से शुरू किए जाने के दौरान ऐप अनलॉक किया गया या खाता बदला गया। बाकी स्थानांतरण शुरू नहीं हुए। उन्हें दोबारा फिर से शुरू करें।"
         },
         "settings": {
             "title": "सेटिंग्स",
@@ -2288,7 +2289,8 @@
             "discoverMegacmdWebdav": "आधिकारिक MEGAcmd CLI के माध्यम से MEGA के लिए स्थानीय WebDAV ब्रिज। अनाम, 127.0.0.1 पर चलता है।",
             "discoverOpenDriveWebdav": "WebDAV के माध्यम से OpenDrive क्लाउड स्टोरेज",
             "discoverS3Drive": "Storj पर निर्मित S3-संगत क्लाउड (12 GB मुफ़्त)। मानक S3 API स्टोरेज कोटा प्रदर्शित नहीं करता।",
-            "discoverYandexDiskWebdav": "WebDAV के माध्यम से Yandex Disk क्लाउड स्टोरेज (5 GB मुफ़्त)"
+            "discoverYandexDiskWebdav": "WebDAV के माध्यम से Yandex Disk क्लाउड स्टोरेज (5 GB मुफ़्त)",
+            "sponsorProgram": "{provider} {program} के माध्यम से AeroFTP का समर्थन करता है।"
         },
         "shortcuts": {
             "title": "कीबोर्ड शॉर्टकट",

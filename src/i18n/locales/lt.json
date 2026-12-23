@@ -708,7 +708,8 @@
             "queuedOverlayChanged": "Nepradėta: užšifruotas sluoksnis, kuriame šis perdavimas buvo įtrauktas į eilę, yra užrakintas arba nebedengia šio aplanko. Atrakinkite jį tame serveryje ir bandykite dar kartą.",
             "pasteFromAnotherServer": "Neįklijuota: šie failai buvo iškirpti arba nukopijuoti serveryje, paskyroje ar šifruotame sluoksnyje, kuris dabar neaktyvus. Grįžkite į jo skirtuką ir įklijuokite dar kartą.",
             "resumeConnectConfirm_one": "Prisijungti prie „{name}“ ir tęsti {count} perdavimą?",
-            "resumeConnectConfirm_many": "Prisijungti prie „{name}“ ir tęsti perdavimus ({count})?"
+            "resumeConnectConfirm_many": "Prisijungti prie „{name}“ ir tęsti perdavimus ({count})?",
+            "resumeEndedByUnlock": "Kol buvo tęsiami perdavimai, programa buvo atrakinta arba buvo perjungta paskyra. Likusieji nepradėti. Tęskite juos dar kartą."
         },
         "settings": {
             "title": "Nustatymai",
@@ -2288,7 +2289,8 @@
             "discoverMegacmdWebdav": "Vietinis WebDAV tiltas į MEGA per oficialų MEGAcmd CLI. Anoniminis, veikia 127.0.0.1.",
             "discoverOpenDriveWebdav": "OpenDrive debesų saugykla per WebDAV",
             "discoverS3Drive": "Su S3 suderinamas debesis, sukurtas Storj pagrindu (12 GB nemokamai). Standartinė S3 API nepateikia saugyklos kvotos.",
-            "discoverYandexDiskWebdav": "Yandex Disk debesų saugykla per WebDAV (5 GB nemokamai)"
+            "discoverYandexDiskWebdav": "Yandex Disk debesų saugykla per WebDAV (5 GB nemokamai)",
+            "sponsorProgram": "{provider} remia AeroFTP per programą {program}."
         },
         "shortcuts": {
             "title": "Spartieji klavišai",

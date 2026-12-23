@@ -835,7 +835,7 @@ source version and its SHA-256.
 | serde-error | 0.1.3 | MIT | [Link](https://github.com/Ekleog/serde-error) |
 | serde-untagged | 0.1.9 | MIT OR Apache-2.0 | [Link](https://github.com/dtolnay/serde-untagged) |
 | serde-value | 0.7.0 | MIT | [Link](https://github.com/arcnmx/serde-value) |
-| serde_bencode | 0.2.4 | MIT | [Link](https://github.com/toby/serde-bencode) |
+| serde_bencode | 0.2.5 | MIT | [Link](https://github.com/toby/serde-bencode) |
 | serde_bytes | 0.11.19 | MIT OR Apache-2.0 | [Link](https://github.com/serde-rs/bytes) |
 | serde_core | 1.0.230 | MIT OR Apache-2.0 | [Link](https://github.com/serde-rs/serde) |
 | serde_derive | 1.0.230 | MIT OR Apache-2.0 | [Link](https://github.com/serde-rs/serde) |
@@ -38807,7 +38807,7 @@ THE SOFTWARE.
 ### Notice Entry 521
 
 **Used by component(s):**
-- `serde_bencode@0.2.4` (cargo, file: `LICENSE.md`)
+- `serde_bencode@0.2.5` (cargo, file: `LICENSE.md`)
 
 ```text
 The MIT License (MIT)

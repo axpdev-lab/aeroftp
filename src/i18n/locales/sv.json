@@ -708,7 +708,8 @@
             "queuedOverlayChanged": "Inte startad: det krypterade overlayet som den här överföringen köades under är låst eller täcker inte längre den här mappen. Lås upp det på den servern och försök igen.",
             "pasteFromAnotherServer": "Inte inklistrad: de här filerna klipptes ut eller kopierades på en server, ett konto eller ett krypterat överlägg som inte är aktivt nu. Växla tillbaka till dess flik och klistra in igen.",
             "resumeConnectConfirm_one": "Anslut till \"{name}\" och återuppta {count} överföring?",
-            "resumeConnectConfirm_many": "Anslut till \"{name}\" och återuppta {count} överföringar?"
+            "resumeConnectConfirm_many": "Anslut till \"{name}\" och återuppta {count} överföringar?",
+            "resumeEndedByUnlock": "Appen låstes upp eller så byttes kontot medan överföringar återupptogs. De återstående startades inte. Återuppta dem igen."
         },
         "settings": {
             "title": "Inställningar",
@@ -2288,7 +2289,8 @@
             "discoverMegacmdWebdav": "Lokal WebDAV-brygga till MEGA via det officiella MEGAcmd CLI. Anonym, körs på 127.0.0.1.",
             "discoverOpenDriveWebdav": "OpenDrive molnlagring via WebDAV",
             "discoverS3Drive": "S3-kompatibelt moln byggt på Storj (12 GB gratis). Lagringskvoten exponeras inte av standard-S3 API:t.",
-            "discoverYandexDiskWebdav": "Yandex Disk molnlagring via WebDAV (5 GB gratis)"
+            "discoverYandexDiskWebdav": "Yandex Disk molnlagring via WebDAV (5 GB gratis)",
+            "sponsorProgram": "{provider} stöder AeroFTP genom {program}."
         },
         "shortcuts": {
             "title": "Kortkommandon",

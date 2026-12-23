@@ -652,6 +652,7 @@ export interface TransferProgress {
 // aggregate lives in `DeltaSavingsSummary`.
 export interface DeltaTransferStats {
   bytes_sent: number;
+  bytes_received?: number; // carries the data on a download
   total_size: number;
   speedup: number;
 }
@@ -662,7 +663,7 @@ export interface DeltaTransferStats {
 // Absent (summary never built) when no file used the delta path.
 export interface DeltaSavingsSummary {
   files_using_delta: number;
-  total_bytes_sent: number;
+  total_bytes_sent: number; // bytes on the wire, both ways
   total_size: number;
   bytes_saved: number; // total_size - total_bytes_sent (can be negative on overhead)
   average_speedup: number | null;

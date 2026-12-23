@@ -708,7 +708,8 @@
             "queuedOverlayChanged": "Ei käynnistynyt: salattu overlay, jonka alla tämä siirto jonotettiin, on lukittu tai ei enää kata tätä kansiota. Avaa se kyseisellä palvelimella ja yritä uudelleen.",
             "pasteFromAnotherServer": "Ei liimattu: nämä tiedostot leikattiin tai kopioitiin palvelimella, tilillä tai salatulla kerroksella, joka ei ole nyt aktiivinen. Vaihda takaisin sen välilehteen ja liimaa uudelleen.",
             "resumeConnectConfirm_one": "Yhdistä kohteeseen \"{name}\" ja jatka {count} siirtoa?",
-            "resumeConnectConfirm_many": "Yhdistä kohteeseen \"{name}\" ja jatka {count} siirtoa?"
+            "resumeConnectConfirm_many": "Yhdistä kohteeseen \"{name}\" ja jatka {count} siirtoa?",
+            "resumeEndedByUnlock": "Sovelluksen lukitus avattiin tai tili vaihdettiin, kun siirtoja jatkettiin. Jäljellä olevia siirtoja ei aloitettu. Jatka niitä uudelleen."
         },
         "settings": {
             "title": "Asetukset",
@@ -2288,7 +2289,8 @@
             "discoverMegacmdWebdav": "Paikallinen WebDAV-silta MEGAan virallisen MEGAcmd CLI:n kautta. Anonyymi, toimii osoitteessa 127.0.0.1.",
             "discoverOpenDriveWebdav": "OpenDrive-pilvitallennus WebDAVin kautta",
             "discoverS3Drive": "Storjin päälle rakennettu S3-yhteensopiva pilvi (12 GB ilmaiseksi). Tavallinen S3 API ei näytä tallennuskiintiötä.",
-            "discoverYandexDiskWebdav": "Yandex Disk -pilvitallennus WebDAVin kautta (5 GB ilmaiseksi)"
+            "discoverYandexDiskWebdav": "Yandex Disk -pilvitallennus WebDAVin kautta (5 GB ilmaiseksi)",
+            "sponsorProgram": "{provider} tukee AeroFTP-ohjelmistoa ohjelman {program} kautta."
         },
         "shortcuts": {
             "title": "Pikanäppäimet",
