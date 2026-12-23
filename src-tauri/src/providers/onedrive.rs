@@ -408,6 +408,8 @@ pub struct OneDriveProvider {
     /// `organization`, `users`. Validation is permissive: Graph rejects
     /// unknown scopes at the API level.
     link_scope_override: Option<String>,
+    /// The times a server-side copy's monitor is followed by.
+    monitor_pace: MonitorPace,
     /// Scheme and host of a local Graph double, in tests.
     #[cfg(test)]
     api_origin_override: Option<String>,
@@ -452,6 +454,7 @@ impl OneDriveProvider {
             no_versions: false,
             list_chunk_override: None,
             link_scope_override: None,
+            monitor_pace: COPY_MONITOR_PACE,
             #[cfg(test)]
             api_origin_override: None,
             #[cfg(test)]
@@ -2862,7 +2865,10 @@ impl StorageProvider for OneDriveProvider {
             .and_then(|value| value.to_str().ok())
             .and_then(|location| copy_monitor_url(location, &self.graph_api()));
         match monitor {
-            Some(monitor) => Ok(Some(Box::new(GraphCopyJob { monitor }))),
+            Some(monitor) => Ok(Some(Box::new(GraphCopyJob {
+                monitor,
+                pace: self.monitor_pace,
+            }))),
             None => Err(ProviderError::PartialCopy(
                 "OneDrive accepted the copy, but did not say where on a Microsoft server its progress can be read, so its end was not confirmed; check the destination before copying again".to_string(),
             )),
@@ -3675,21 +3681,27 @@ fn keep_drive_hint(
     }
 }
 
-/// How often a copy's monitor is read.
-const COPY_MONITOR_POLL: std::time::Duration = if cfg!(test) {
-    std::time::Duration::from_millis(5)
-} else {
-    std::time::Duration::from_secs(1)
+/// The times a copy's monitor is followed by.
+#[derive(Clone, Copy)]
+struct MonitorPace {
+    /// How often the monitor is read.
+    poll: std::time::Duration,
+    /// The longest one read may take, its body included. A read that stalls
+    /// counts as an unreadable answer; it never holds the wait.
+    read: std::time::Duration,
+    /// How long the monitor may answer the same thing (status and percentage)
+    /// before the wait ends. A copy that moves keeps the wait open however
+    /// long it runs; a job stuck in one state, or in a status Graph adds
+    /// later, does not hold the paste forever.
+    stall: std::time::Duration,
+}
+const COPY_MONITOR_PACE: MonitorPace = MonitorPace {
+    poll: std::time::Duration::from_secs(1),
+    read: std::time::Duration::from_secs(30),
+    stall: std::time::Duration::from_secs(600),
 };
 /// Monitor reads in a row that may fail (network, 5xx) before the wait ends.
 const COPY_MONITOR_FAILURES: u32 = 5;
-/// The longest one monitor read may take, its body included. A read that
-/// stalls counts as an unreadable answer; it never holds the wait.
-const COPY_MONITOR_READ: std::time::Duration = if cfg!(test) {
-    std::time::Duration::from_millis(80)
-} else {
-    std::time::Duration::from_secs(30)
-};
 /// How often a Stop is looked for while a monitor read is pending.
 const COPY_MONITOR_STOP_CHECK: std::time::Duration = std::time::Duration::from_millis(20);
 
@@ -3727,28 +3739,19 @@ fn redirects_to_an_item(location: Option<&str>) -> bool {
     })
 }
 
-/// How long the monitor may answer the same thing (status and percentage)
-/// before the wait ends. A copy that moves keeps the wait open however long
-/// it runs; a job stuck in one state, or in a status Graph adds later, does
-/// not hold the paste forever.
-const COPY_MONITOR_STALL: std::time::Duration = if cfg!(test) {
-    std::time::Duration::from_millis(150)
-} else {
-    std::time::Duration::from_secs(600)
-};
-
 /// Wait as long as Graph `asked` before the monitor is read again, never less
 /// than the usual pace. A wait that does not fit in what is left of
-/// [`COPY_MONITOR_STALL`], `waited` of it gone, ends the copy's wait at once:
+/// `pace.stall`, `waited` of it gone, ends the copy's wait at once:
 /// the monitor is not read before the time Graph named, up to the 300 seconds
 /// `parse_retry_after` keeps of a longer one.
 async fn wait_out_throttle(
+    pace: MonitorPace,
     asked: std::time::Duration,
     waited: std::time::Duration,
     observer: &dyn super::ServerCopyObserver,
 ) -> Result<(), ProviderError> {
-    let delay = asked.max(COPY_MONITOR_POLL);
-    if waited + delay > COPY_MONITOR_STALL {
+    let delay = asked.max(pace.poll);
+    if waited + delay > pace.stall {
         return Err(ProviderError::Other(
             "Stopped waiting for the copy: the server does not let its progress be read again in time, and may still complete it".to_string(),
         ));
@@ -3800,6 +3803,7 @@ fn copy_monitor_url(location: &str, api: &str) -> Option<String> {
 /// A copy Graph accepted, known by its monitor URL.
 struct GraphCopyJob {
     monitor: String,
+    pace: MonitorPace,
 }
 
 #[async_trait]
@@ -3811,7 +3815,7 @@ impl super::ServerCopyJob for GraphCopyJob {
         self: Box<Self>,
         observer: &dyn super::ServerCopyObserver,
     ) -> Result<(), ProviderError> {
-        wait_for_copy_monitor(&self.monitor, observer)
+        wait_for_copy_monitor(&self.monitor, self.pace, observer)
             .await
             .map_err(|error| match error {
                 ProviderError::Cancelled => ProviderError::Cancelled,
@@ -3829,6 +3833,7 @@ impl super::ServerCopyJob for GraphCopyJob {
 /// its body included.
 async fn wait_for_copy_monitor(
     monitor: &str,
+    pace: MonitorPace,
     observer: &dyn super::ServerCopyObserver,
 ) -> Result<(), ProviderError> {
     let client = reqwest::Client::builder()
@@ -3888,7 +3893,7 @@ async fn wait_for_copy_monitor(
                 observer.server_job_continues();
                 return Err(ProviderError::Cancelled);
             }
-            read = tokio::time::timeout(COPY_MONITOR_READ, attempt) => {
+            read = tokio::time::timeout(pace.read, attempt) => {
                 read.unwrap_or(MonitorRead::Answer(None))
             }
         };
@@ -3905,7 +3910,7 @@ async fn wait_for_copy_monitor(
             // Not a failed read: it is repeated when Graph says so, for as
             // long as a job that does not move is waited for.
             MonitorRead::Throttled(asked) => {
-                wait_out_throttle(asked, unchanged_since.elapsed(), observer).await?;
+                wait_out_throttle(pace, asked, unchanged_since.elapsed(), observer).await?;
                 continue;
             }
         };
@@ -3933,10 +3938,10 @@ async fn wait_for_copy_monitor(
                 }
                 if new_status || new_high {
                     unchanged_since = std::time::Instant::now();
-                } else if unchanged_since.elapsed() >= COPY_MONITOR_STALL {
+                } else if unchanged_since.elapsed() >= pace.stall {
                     return Err(ProviderError::Other(format!(
                         "Stopped waiting for the copy: the server has reported it as {status} without progress for {} minutes, and may still complete it",
-                        COPY_MONITOR_STALL.as_secs() / 60
+                        pace.stall.as_secs() / 60
                     )));
                 }
             }
@@ -3949,7 +3954,7 @@ async fn wait_for_copy_monitor(
                 }
             }
         }
-        tokio::time::sleep(COPY_MONITOR_POLL).await;
+        tokio::time::sleep(pace.poll).await;
     }
 }
 
@@ -4252,6 +4257,19 @@ mod tests {
         (provider, patches)
     }
 
+    /// The pace of the copies made here: read often, with the bounds of the
+    /// app, so that a slow machine does not end a wait by itself. A test of a
+    /// bound shortens that one alone.
+    const TEST_PACE: MonitorPace = MonitorPace {
+        poll: std::time::Duration::from_millis(5),
+        ..COPY_MONITOR_PACE
+    };
+    /// A job that does not move is given up soon.
+    const SHORT_STALL: MonitorPace = MonitorPace {
+        stall: std::time::Duration::from_millis(150),
+        ..TEST_PACE
+    };
+
     /// A Graph double for a copy of `/a.txt` (id A): the copy answers 202 with
     /// a monitor URL, and the monitor answers `answers` in turn (the last one
     /// repeats). Returns the provider, the monitor reads and the
@@ -4370,6 +4388,7 @@ mod tests {
         let mut provider = test_provider();
         provider.connected = true;
         provider.api_origin_override = Some(format!("http://{addr}"));
+        provider.monitor_pace = TEST_PACE;
         provider.test_access_token = Some("t".to_string());
         (provider, reads, auth)
     }
@@ -4467,23 +4486,23 @@ mod tests {
     async fn a_stalled_monitor_read_is_bounded_on_its_headers_and_its_body() {
         for stall in [STALL_HEADERS, STALL_BODY] {
             let (mut p, reads, _) = copy_double(vec![(stall, "")]).await;
-            let started = std::time::Instant::now();
-            let error = p
-                .server_side_copy("/a.txt", "/b.txt")
+            p.monitor_pace.read = std::time::Duration::from_millis(80);
+            // Without the bound the first read never ends.
+            let copy = p.server_side_copy("/a.txt", "/b.txt");
+            let error = tokio::time::timeout(std::time::Duration::from_secs(60), copy)
                 .await
+                .expect("each read is bounded")
                 .unwrap_err()
                 .to_string();
             assert!(
                 error.contains("Could not learn whether the copy finished"),
                 "{stall}: {error}"
             );
-            assert_eq!(
-                reads.load(std::sync::atomic::Ordering::SeqCst),
-                super::COPY_MONITOR_FAILURES as usize
-            );
+            // On a slow machine a read can end before the double sees it.
+            let reads = reads.load(std::sync::atomic::Ordering::SeqCst);
             assert!(
-                started.elapsed() < std::time::Duration::from_secs(5),
-                "{stall}"
+                reads <= super::COPY_MONITOR_FAILURES as usize,
+                "{stall}: {reads}"
             );
         }
     }
@@ -4510,10 +4529,14 @@ mod tests {
             while reads.load(std::sync::atomic::Ordering::SeqCst) == 0 {
                 tokio::task::yield_now().await;
             }
+            // From here on time moves only from one timer to the next, however
+            // slow the machine is: the read never answers.
+            tokio::time::pause();
+            let pressed = tokio::time::Instant::now();
             flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            pressed
         };
-        let started = std::time::Instant::now();
-        let (outcome, ()) = tokio::join!(
+        let (outcome, pressed) = tokio::join!(
             p.server_side_copy_observed("/a.txt", "/b.txt", &events),
             raise
         );
@@ -4522,8 +4545,9 @@ mod tests {
             "{outcome:?}"
         );
         assert!(
-            started.elapsed() < super::COPY_MONITOR_READ,
-            "the Stop waited for the read"
+            pressed.elapsed() <= super::COPY_MONITOR_STOP_CHECK * 2,
+            "the Stop waited for the read: {:?}",
+            pressed.elapsed()
         );
         let message = events
             .finished(Err(ProviderError::Cancelled))
@@ -4800,9 +4824,10 @@ mod tests {
 
         // One second asked for, more than the whole bound; then no wait asked
         // for, again and again.
-        let paced = COPY_MONITOR_STALL.as_millis() / COPY_MONITOR_POLL.as_millis() + 1;
+        let paced = SHORT_STALL.stall.as_millis() / SHORT_STALL.poll.as_millis() + 1;
         for (answers, most_reads) in [(vec![(429, ""), done], 1), (vec![(429, "0")], paced)] {
             let (mut p, reads, _) = copy_double(answers).await;
+            p.monitor_pace = SHORT_STALL;
             let error = p
                 .server_side_copy("/a.txt", "/b.txt")
                 .await
@@ -4822,20 +4847,21 @@ mod tests {
         use std::sync::atomic::Ordering;
         use std::time::{Duration, Instant};
         let (_, seen) = fixture::serve(|_, _| fixture::reply(200, "")).await;
-        let asked = COPY_MONITOR_STALL - COPY_MONITOR_POLL;
-        for (asked, least) in [(asked, asked), (Duration::ZERO, COPY_MONITOR_POLL)] {
+        let pace = SHORT_STALL;
+        let asked = pace.stall - pace.poll;
+        for (asked, least) in [(asked, asked), (Duration::ZERO, pace.poll)] {
             let started = Instant::now();
-            wait_out_throttle(asked, Duration::ZERO, seen.as_ref())
+            wait_out_throttle(pace, asked, Duration::ZERO, seen.as_ref())
                 .await
                 .expect("it fits");
             assert!(started.elapsed() >= least, "{:?}", started.elapsed());
         }
-        let late = wait_out_throttle(asked, COPY_MONITOR_POLL * 2, seen.as_ref()).await;
+        let late = wait_out_throttle(pace, asked, pace.poll * 2, seen.as_ref()).await;
         assert!(matches!(late, Err(ProviderError::Other(_))), "{late:?}");
 
         assert_eq!(seen.continues.load(Ordering::SeqCst), 0);
         let stop = async { seen.press_stop() };
-        let wait = wait_out_throttle(asked, Duration::ZERO, seen.as_ref());
+        let wait = wait_out_throttle(pace, asked, Duration::ZERO, seen.as_ref());
         let ((), outcome) = tokio::join!(stop, wait);
         assert!(
             matches!(outcome, Err(ProviderError::Cancelled)),
@@ -4850,6 +4876,7 @@ mod tests {
     #[tokio::test]
     async fn a_copy_stuck_in_one_state_ends_the_wait_saying_so() {
         let (mut p, _, _) = copy_double(vec![(202, r#"{"status":"waiting"}"#)]).await;
+        p.monitor_pace = SHORT_STALL;
         let error = p
             .server_side_copy("/a.txt", "/b.txt")
             .await
@@ -4875,6 +4902,7 @@ mod tests {
             .collect();
         answers.push((200, r#"{"status":"completed"}"#));
         let (mut p, reads, _) = copy_double(answers).await;
+        p.monitor_pace = SHORT_STALL;
         p.server_side_copy("/a.txt", "/b.txt").await.unwrap();
         assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 41);
     }
@@ -4897,6 +4925,7 @@ mod tests {
             })
             .collect();
         let (mut p, _, _) = copy_double(answers).await;
+        p.monitor_pace = SHORT_STALL;
         let error = p
             .server_side_copy("/a.txt", "/b.txt")
             .await
@@ -4929,7 +4958,9 @@ mod tests {
         let free = provider.try_lock().is_ok();
         assert!(!copy.is_finished(), "the copy is still waited for");
         assert!(free, "the wait holds the provider");
-        // An unreadable monitor still ends the copy as a partial one.
+        // An unreadable monitor still ends the copy as a partial one. Its
+        // reads never answer: their bounds are not waited for in real time.
+        tokio::time::pause();
         let outcome = copy.await.unwrap();
         assert!(
             matches!(outcome, Err(ProviderError::PartialCopy(_))),

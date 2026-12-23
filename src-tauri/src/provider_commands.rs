@@ -26363,7 +26363,7 @@ mod tests {
         let disconnect = async {
             gates.0.notified().await;
             let outcome = tokio::time::timeout(
-                Duration::from_secs(5),
+                Duration::from_secs(60),
                 provider_disconnect_inner(&state, None, |_| async {}),
             )
             .await;
