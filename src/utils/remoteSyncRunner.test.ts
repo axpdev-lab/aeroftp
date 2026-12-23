@@ -1455,7 +1455,7 @@ describe('remoteSyncRunner — delta savings', () => {
         const { invoke } = makeInvoke();
         const deltaStats = new Map([
             ['a.txt', { bytes_sent: 20, total_size: 100, speedup: 5 }],
-            ['b.txt', { bytes_sent: 30, total_size: 300, speedup: 10 }],
+            ['b.txt', { bytes_sent: 2, bytes_received: 28, total_size: 300, speedup: 10 }],
         ]);
         const report = await runRemoteSync(
             [file('a.txt', 'upload', { size: 100 }), file('b.txt', 'upload', { size: 300 })],

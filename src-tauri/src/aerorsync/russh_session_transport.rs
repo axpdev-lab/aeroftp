@@ -1362,6 +1362,8 @@ fn commands_unanswered(limit: Duration) -> AerorsyncError {
 /// The SSH settings of a delta login. Nagle's algorithm is off, as on the SFTP
 /// session (russh leaves it on): it holds back each small packet of the
 /// negotiation until the previous one is acknowledged.
+///
+/// The channel window is [`DELTA_SSH_CHANNEL_WINDOW`], not russh's 2 MiB.
 fn delta_ssh_client_config(io_timeout_ms: u64, preferred: Preferred) -> Config {
     Config {
         inactivity_timeout: Some(Duration::from_millis(io_timeout_ms.max(30_000) * 2)),
@@ -1369,9 +1371,16 @@ fn delta_ssh_client_config(io_timeout_ms: u64, preferred: Preferred) -> Config {
         keepalive_max: 3,
         preferred,
         nodelay: true,
+        window_size: DELTA_SSH_CHANNEL_WINDOW,
         ..Default::default()
     }
 }
+
+/// What the server may send before it waits for a WINDOW_ADJUST, the same as
+/// the application's SFTP sessions. russh grants 2 MiB and tops it up when
+/// half is used, so a download had about 1 MiB in flight per round trip and
+/// the server sat idle for the rest of it.
+const DELTA_SSH_CHANNEL_WINDOW: u32 = 8 * 1024 * 1024;
 
 /// The error of a refused or failed `client::connect`. A host key the
 /// handler refused (`check_server_key` answered false, which russh reports
@@ -2272,9 +2281,10 @@ mod tests {
     /// negotiation is a run of short exchanges, and Nagle's algorithm holds
     /// each one back until the previous packet is acknowledged.
     #[test]
-    fn the_delta_login_turns_nagle_off() {
+    fn the_delta_login_turns_nagle_off_and_widens_the_window() {
         let config = delta_ssh_client_config(1_000, aerorsync_preferred());
         assert!(config.nodelay);
+        assert_eq!(config.window_size, DELTA_SSH_CHANNEL_WINDOW);
         assert_eq!(config.inactivity_timeout, Some(Duration::from_secs(60)));
     }
 
