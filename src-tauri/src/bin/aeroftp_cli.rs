@@ -12355,7 +12355,7 @@ async fn upload_transfer_on(
                 &remote_path,
             )
             .await?;
-            // It can have waited for another upload of this file to end, and
+            // It can have waited for another upload to this place to end, and
             // that one created the destination, whole or not.
             if checked_guard && reservation.may_have_waited() {
                 if let Err(e) =
@@ -41789,7 +41789,7 @@ async fn cmd_put(
         let planned = match reserved {
             Err(e) => Err(e),
             Ok(reservation) => {
-                // It can have waited for another upload of this file to end,
+                // It can have waited for another upload to this place to end,
                 // and that one created the destination, whole or not: ask again.
                 if (no_clobber || cli.immutable) && reservation.may_have_waited() {
                     let exists = run_until_interrupted(
@@ -108033,7 +108033,7 @@ mod tests {
         assert_eq!(code, 130, "-1 means the put was still waiting");
     }
 
-    /// An upload that waits for another one of the same file checks again,
+    /// An upload that waits for another one to the same place checks again,
     /// when the wait ends, that it would not overwrite: the other one created
     /// the destination after the first check. It does so too when the record it
     /// waited for cannot be had in the end, and, when the other upload was cut

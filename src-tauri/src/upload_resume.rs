@@ -69,7 +69,7 @@ enum RemoteBefore {
     Unknown,
 }
 
-/// One JSON record per (absolute local path + destination identity).
+/// One JSON record per destination: what the last upload to it started from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct UploadResumeRecord {
     schema_version: u32,
@@ -124,10 +124,11 @@ pub struct UploadPlan {
 #[derive(Debug)]
 pub struct UploadTicket {
     record_path: PathBuf,
-    // Held for the whole upload: another process planning the same file and
-    // destination sees the lock busy and declines, instead of writing a file
-    // this upload is writing too (either one may be appending, and the two
-    // together leave a file that is neither's).
+    // Held for the whole upload: another process planning an upload to the
+    // same destination, of this file or of another one, sees the lock busy and
+    // declines, instead of writing a file this upload is writing too (either
+    // one may be appending, and the two together leave a file that is
+    // neither's).
     _lock: File,
 }
 
@@ -242,23 +243,14 @@ impl UploadResumeStore {
         }
     }
 
-    /// The record file for one (absolute local path, destination) pair: the
-    /// blake3 hex of the pair, so the name leaks neither.
-    fn record_path(
-        &self,
-        local_abs: &str,
-        destination: &CheckpointDestinationIdentity,
-    ) -> Result<PathBuf, String> {
-        #[derive(Serialize)]
-        struct Key<'a> {
-            local_path: &'a str,
-            destination: &'a CheckpointDestinationIdentity,
-        }
-        let encoded = serde_json::to_vec(&Key {
-            local_path: local_abs,
-            destination,
-        })
-        .map_err(|e| format!("cannot serialize upload-resume key: {e}"))?;
+    /// The record file for one destination: the blake3 hex of its identity, so
+    /// the name leaks nothing. The source is not in it. Uploads of two files to
+    /// one destination must share the lock, and the later one must take the
+    /// place of the earlier one's record, which says nothing about the bytes
+    /// the destination holds from then on.
+    fn record_path(&self, destination: &CheckpointDestinationIdentity) -> Result<PathBuf, String> {
+        let encoded = serde_json::to_vec(destination)
+            .map_err(|e| format!("cannot serialize upload-resume key: {e}"))?;
         Ok(self.dir.join(blake3::hash(&encoded).to_hex().as_str()))
     }
 }
@@ -342,8 +334,8 @@ async fn answers(provider: &mut dyn StorageProvider, remote_path: &str) -> bool 
     !matches!(provider.size(remote_path).await, Err(e) if session_lost(&e))
 }
 
-/// One upload that is this caller's to make: no other one of the same file to
-/// the same destination runs while it is held. Taking it can wait for such an
+/// One upload that is this caller's to make: no other one to the same
+/// destination that keeps a record runs while it is held. Taking it can wait for such an
 /// upload to end, and that one can have created the destination, so a caller
 /// that must not overwrite looks again before [`Self::plan`]. Until then the
 /// record of an earlier, interrupted upload is as that one left it.
@@ -388,8 +380,8 @@ impl UploadReservation {
     }
 }
 
-/// Reserve one upload, waiting up to [`LOCK_WAIT`] for another one of the same
-/// file to the same destination. That one still running is an error; every
+/// Reserve one upload, waiting up to [`LOCK_WAIT`] for another one to the same
+/// destination, whatever file it sends. That one still running is an error; every
 /// other failure (no store, a file that cannot be read) reserves an upload
 /// without a record, which goes whole, because a resume must never be an error
 /// where a plain upload would work.
@@ -455,7 +447,7 @@ pub async fn reserve_upload(
         remote_path: absolute_remote_path,
     };
 
-    let record_path = match store.record_path(&local_abs, &destination) {
+    let record_path = match store.record_path(&destination) {
         Ok(path) => path,
         Err(e) => {
             warn!("upload-resume record name failed ({e}); uploading {local_path} whole");
@@ -468,8 +460,7 @@ pub async fn reserve_upload(
         // neither's, and both would report success.
         Ok(None) => {
             return Err(ProviderError::TransferFailed(format!(
-                "another upload of {local_path} to {remote_path} is running: \
-                 try again when it ends"
+                "another upload to {remote_path} is running: try again when it ends"
             )))
         }
         Err(e) => {
@@ -587,7 +578,8 @@ impl UploadReservation {
     /// starts. The question to the remote feeds only the record; its failure
     /// never stops the upload, it just makes the record prove less. One that
     /// proves nothing never replaces the record of an earlier upload of the
-    /// same source: its partial can still be there to resume.
+    /// same source: its partial can still be there to resume. The record of
+    /// another source always goes: this upload is about to cut its partial.
     async fn record_and_whole(mut self, provider: &mut dyn StorageProvider) -> UploadPlan {
         let Some(held) = self.held.as_mut() else {
             return whole_without_ticket();
@@ -1665,6 +1657,93 @@ mod tests {
         assert!(matches!(plan.action, UploadAction::Resume { offset, .. } if offset == r as u64));
     }
 
+    /// Two files sent to one destination: the second waits for the first, and
+    /// is declined while that one runs, or the append of one could land on the
+    /// bytes of the other.
+    #[tokio::test]
+    async fn uploads_of_two_files_to_one_destination_exclude_each_other() {
+        let local_dir = tempfile::tempdir().unwrap();
+        let store_dir = tempfile::tempdir().unwrap();
+        let first = local_file(local_dir.path(), "first.bin", &content(18 * 1024 * 1024, 3));
+        let second = local_file(
+            local_dir.path(),
+            "second.bin",
+            &content(17 * 1024 * 1024, 9),
+        );
+        let store = UploadResumeStore::new(store_dir.path());
+        let (mut provider, _) = MockProvider::new(true);
+        let running = plan_upload(&mut provider, Some(&store), &first, "/x.bin", false)
+            .await
+            .expect("plan");
+        for want_resume in [true, false] {
+            let declined = plan_upload(&mut provider, Some(&store), &second, "/x.bin", want_resume)
+                .await
+                .expect_err("two uploads to one place");
+            assert!(
+                matches!(&declined, ProviderError::TransferFailed(m) if m.contains("another upload")),
+                "{declined:?}"
+            );
+        }
+        // Another destination is not kept waiting.
+        let elsewhere = plan_upload(&mut provider, Some(&store), &second, "/y.bin", false).await;
+        assert!(elsewhere.expect("another destination").ticket.is_some());
+
+        let (plan, ()) = tokio::join!(
+            plan_upload(&mut provider, Some(&store), &second, "/x.bin", false),
+            async {
+                tokio::time::sleep(LOCK_WAIT / 3).await;
+                drop(running);
+            }
+        );
+        assert!(plan
+            .expect("the destination is free again")
+            .ticket
+            .is_some());
+    }
+
+    /// Once another file has been sent to its destination, whole or in part,
+    /// an interrupted upload has nothing to resume. Where the two files differ
+    /// only between the windows nothing but the record can tell, and the tail
+    /// of one would be joined to the head of the other.
+    #[tokio::test]
+    async fn another_file_sent_to_the_destination_ends_the_resume() {
+        let local_dir = tempfile::tempdir().unwrap();
+        let bytes = content(20 * 1024 * 1024, 3);
+        let first = local_file(local_dir.path(), "first.bin", &bytes);
+        let mut other = bytes[..17 * 1024 * 1024].to_vec();
+        other[8 * 1024 * 1024] ^= 0xff;
+        let second = local_file(local_dir.path(), "second.bin", &other);
+        for completes in [true, false] {
+            let store_dir = tempfile::tempdir().unwrap();
+            let store = UploadResumeStore::new(store_dir.path());
+            let (mut provider, state) = MockProvider::new(true);
+            seed_interrupted(&store, &mut provider, &first, "/x.bin").await;
+            let plan = plan_upload(&mut provider, Some(&store), &second, "/x.bin", false)
+                .await
+                .expect("plan");
+            let ticket = plan.ticket.expect("ticket");
+            let sent = if completes {
+                ticket.completed();
+                other.len()
+            } else {
+                drop(ticket);
+                16 * 1024 * 1024
+            };
+            state
+                .lock()
+                .unwrap()
+                .files
+                .insert("/x.bin".to_string(), other[..sent].to_vec());
+            let plan = plan_upload(&mut provider, Some(&store), &first, "/x.bin", true)
+                .await
+                .expect("plan");
+            assert!(
+                matches!(plan.action, UploadAction::Whole),
+                "completes={completes}"
+            );
+        }
+    }
+
     /// The limit the guide states: only the head and tail windows are
     /// compared, so a byte changed between them is not seen.
     #[tokio::test]
@@ -2495,6 +2574,8 @@ mod tests {
             if !expected {
                 failures.push(format!("{end:?}: {plan:?}"));
             }
+            // Dropped before the read: on Windows the lock refuses other handles.
+            drop(plan);
             assert_eq!(
                 fs::read(&record_files(&store)[0]).unwrap(),
                 record,

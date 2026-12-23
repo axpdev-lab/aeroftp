@@ -9230,7 +9230,7 @@ async fn upload_file_for_ipc<R: tauri::Runtime>(
         let plan = match planned {
             Ok(plan) => plan,
             Err(e) => {
-                // Stopped, no connection, or another upload of this file is running.
+                // Stopped, no connection, or another upload to this place is running.
                 let error = crate::sync::IpcError::of(&e);
                 crate::provider_commands::emit_runner_error_event(
                     "provider_upload_file",

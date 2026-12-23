@@ -801,19 +801,35 @@ impl FtpProvider {
             .is_some_and(crate::providers::types::os_error_kind_closes_the_session)
     }
 
-    /// Whether a failed `SIZE` may redial and be asked once more: what any read
-    /// may ([`Self::read_may_redial`]), or a session the server ended instead
-    /// of answering, with a 421 or by closing it without a reply (suppaftp's
-    /// words). The question moves no data, so asking again repeats nothing.
-    fn size_may_redial(err: &ProviderError) -> bool {
-        Self::read_may_redial(err)
-            || match err {
+    /// Whether the server ended the session instead of answering the question
+    /// that failed with `err`: a 421, or a control connection at its end. The
+    /// socket is asked, not the text of the error, which over TLS is another
+    /// one. A refusal about the file is an answer, whatever came after it.
+    async fn session_ended(&self, err: &ProviderError) -> bool {
+        self.stream.is_some()
+            && match err {
                 ProviderError::FtpRefused { code, .. } => *code == 421,
-                ProviderError::ServerError(msg) => {
-                    msg.contains("connection closed before the end of the response")
+                ProviderError::ServerError(message)
+                | ProviderError::TransferFailed(message)
+                | ProviderError::ConnectionFailed(message)
+                | ProviderError::Other(message) => {
+                    crate::providers::types::os_error_kind(message)
+                        .is_some_and(crate::providers::types::os_error_kind_closes_the_session)
+                        || self.control_at_eof().await
                 }
                 _ => false,
             }
+    }
+
+    /// The error of a question that got no answer, with the session let go if
+    /// the server ended it. The next command, often the upload the question
+    /// was asked for, then dials again instead of running on a closed session.
+    async fn let_go_if_ended(&mut self, err: ProviderError) -> ProviderError {
+        if !self.session_ended(&err).await {
+            return err;
+        }
+        self.stream = None;
+        ProviderError::ConnectionLost(format!("the server ended the session: {err}"))
     }
 
     /// The part of [`Self::is_stale_data_connection_error`] that says the
@@ -2930,6 +2946,10 @@ impl StorageProvider for FtpProvider {
             }
         }
         .await;
+        let outcome = match outcome {
+            Err(err) => Err(self.let_go_if_ended(err).await),
+            entry => entry,
+        };
         guard.disarm();
         outcome
     }
@@ -2945,7 +2965,8 @@ impl StorageProvider for FtpProvider {
             self.ensure_connected().await?;
             match self.size_inner(path).await {
                 Ok(size) => Ok(size),
-                Err(err) if Self::size_may_redial(&err) => {
+                // The question moves no data, so asking again repeats nothing.
+                Err(err) if Self::read_may_redial(&err) || self.session_ended(&err).await => {
                     self.reconnect_after_data_error("SIZE", path, &err).await?;
                     self.size_inner(path).await
                 }
@@ -2953,6 +2974,10 @@ impl StorageProvider for FtpProvider {
             }
         }
         .await;
+        let outcome = match outcome {
+            Err(err) => Err(self.let_go_if_ended(err).await),
+            size => size,
+        };
         guard.disarm();
         outcome
     }
@@ -6971,6 +6996,10 @@ mod tests {
         let log = regex::Regex::new(r"tracing::|\b(warn|debug|info|error|trace)!\(").unwrap();
         let allowed: &[(&str, &str)] = &[
             // providers/ftp.rs
+            (
+                r#"ProviderError::ConnectionLost(format!("the server ended the session: {err}"))"#,
+                "let_go_if_ended: err is a ProviderError, already made without the reply",
+            ),
             (
                 r#""changed directory, but the server did not report the folder entered: {e}""#,
                 "folder_entered: callers pass ftp_error_text",
@@ -12185,6 +12214,144 @@ mod transfer_verdict_tests {
             sent.iter().any(|line| line == "PROT P"),
             "no PROT P: {sent:?}"
         );
+    }
+
+    trait Wire: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin {}
+    impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin> Wire for T {}
+
+    /// A server that takes uploads but ends the session, with a 421 or without
+    /// a word, each time it is asked `ends_at`. The log has the commands, and
+    /// the length of each file it stored.
+    async fn server_that_ends_at(
+        ends_at: &'static str,
+        goodbye: bool,
+        tls: bool,
+    ) -> (u16, Arc<Mutex<Vec<String>>>) {
+        async fn wire(
+            tcp: TcpStream,
+            acceptor: &Option<tokio_rustls::TlsAcceptor>,
+        ) -> Box<dyn Wire> {
+            match acceptor {
+                Some(acceptor) => Box::new(acceptor.accept(tcp).await.unwrap()),
+                None => Box::new(tcp),
+            }
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let server_log = Arc::clone(&log);
+        let acceptor = tls.then(loopback_tls_acceptor);
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                let (acceptor, log) = (acceptor.clone(), Arc::clone(&server_log));
+                tokio::spawn(async move {
+                    let (read, mut write) = tokio::io::split(wire(tcp, &acceptor).await);
+                    let mut lines = BufReader::new(read).lines();
+                    let mut data: Option<TcpListener> = None;
+                    let mut reply = "220 ready\r\n".to_string();
+                    loop {
+                        if write.write_all(reply.as_bytes()).await.is_err()
+                            || write.flush().await.is_err()
+                        {
+                            return;
+                        }
+                        let Ok(Some(line)) = lines.next_line().await else {
+                            return;
+                        };
+                        log.lock().unwrap().push(line.clone());
+                        let cmd = line.split(' ').next().unwrap_or_default();
+                        if cmd == ends_at {
+                            if goodbye {
+                                let _ = write.write_all(b"421 closing\r\n").await;
+                                let _ = write.flush().await;
+                            }
+                            // Over TLS too the socket just closes.
+                            return;
+                        }
+                        reply = match cmd {
+                            "USER" => "331 password please\r\n".into(),
+                            "PASS" => "230 logged in\r\n".into(),
+                            "PWD" => "257 \"/\" is current\r\n".into(),
+                            "SIZE" => "550 Could not get file size.\r\n".into(),
+                            "PASV" => {
+                                let bound = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                                let port = bound.local_addr().unwrap().port();
+                                data = Some(bound);
+                                format!(
+                                    "227 Entering Passive Mode (127,0,0,1,{},{})\r\n",
+                                    port / 256,
+                                    port % 256
+                                )
+                            }
+                            "STOR" => {
+                                let (tcp, _) = data.take().unwrap().accept().await.unwrap();
+                                let _ = write.write_all(b"150 send it\r\n").await;
+                                let _ = write.flush().await;
+                                let mut stored = Vec::new();
+                                let mut data = wire(tcp, &acceptor).await;
+                                let _ = data.read_to_end(&mut stored).await;
+                                log.lock().unwrap().push(format!("stored {}", stored.len()));
+                                "226 done\r\n".into()
+                            }
+                            _ => "200 ok\r\n".into(),
+                        };
+                    }
+                });
+            }
+        });
+        (port, log)
+    }
+
+    /// Before a large upload the server is asked what it holds, for the resume
+    /// record. One that ends every session at that question, but takes files,
+    /// must still get the file: the upload dials again instead of starting on
+    /// the session that is gone.
+    #[tokio::test]
+    async fn an_upload_does_not_start_on_the_session_its_questions_ended() {
+        use crate::upload_resume::{plan_upload, UploadAction, UploadResumeStore};
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("big.bin");
+        let length = 17 * 1024 * 1024;
+        std::fs::write(&local, vec![7u8; length]).unwrap();
+        let local = local.to_str().unwrap();
+        let mut failures = Vec::new();
+        for (ends_at, goodbye, tls) in ["SIZE", "LIST"].into_iter().flat_map(|command| {
+            [(false, false), (true, false), (false, true), (true, true)]
+                .map(|(goodbye, tls)| (command, goodbye, tls))
+        }) {
+            let case = format!("{ends_at}, 421: {goodbye}, TLS: {tls}");
+            let (port, log) = server_that_ends_at(ends_at, goodbye, tls).await;
+            let store = UploadResumeStore::new(dir.path().join(port.to_string()));
+            let mut provider = FtpProvider::new(FtpConfig {
+                host: "localhost".to_string(),
+                port,
+                username: "u".to_string(),
+                password: "p".to_string().into(),
+                tls_mode: if tls {
+                    FtpTlsMode::Implicit
+                } else {
+                    FtpTlsMode::None
+                },
+                verify_cert: false,
+                initial_path: None,
+                trust_pasv_address: false,
+            });
+            provider.connect().await.expect("the dial must succeed");
+            let sent = tokio::time::timeout(Duration::from_secs(60), async {
+                let plan = plan_upload(&mut provider, Some(&store), local, "/x.bin", false).await?;
+                assert!(matches!(plan.action, UploadAction::Whole), "{case}");
+                provider.upload(local, "/x.bin", None).await
+            })
+            .await
+            .expect("the upload must end");
+            let log = log.lock().unwrap().clone();
+            let asked = log.iter().filter(|line| line.starts_with(ends_at)).count();
+            let stored = log.contains(&format!("stored {length}"));
+            if sent.is_err() || !stored || (ends_at == "SIZE" && asked < 2) {
+                failures.push(format!("{case}: {sent:?}, asked {asked}, stored: {stored}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     /// FTPS stays on TLS 1.2, and not only for session reuse: an upload never
