@@ -12041,6 +12041,23 @@ pub(crate) mod baseline_tests {
         }
     }
 
+    /// Whether a folder without permissions refuses a look inside. Not to root,
+    /// which reads it anyway: a test that closes one has nothing to see there.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn a_folder_can_be_closed() -> bool {
+        use std::os::unix::fs::PermissionsExt;
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("file");
+        std::fs::write(&file, "x").unwrap();
+        let _restore = ModeReset(folder.path());
+        std::fs::set_permissions(folder.path(), std::fs::Permissions::from_mode(0o000)).unwrap();
+        let closed = std::fs::metadata(&file).is_err();
+        if !closed {
+            eprintln!("running as root: chmod cannot close a folder, skipping");
+        }
+        closed
+    }
+
     /// An escaped anchored negation used to make `may_reinclude_below` true
     /// for every excluded directory, so a scan entered trees that cannot
     /// match. An unreadable unrelated directory is the proof: entering it
@@ -18993,6 +19010,9 @@ pub(crate) mod baseline_tests {
     #[test]
     fn a_scanned_file_that_cannot_be_looked_at_is_an_error_not_a_skip() {
         use std::os::unix::fs::PermissionsExt;
+        if !a_folder_can_be_closed() {
+            return;
+        }
         with_scratch_index(async {
             for deletes in [false, true] {
                 let local = tempfile::tempdir().unwrap();
@@ -19323,6 +19343,9 @@ pub(crate) mod baseline_tests {
                 ("upload refused", 1, "two"),
                 ("folder closed", 2, "one"),
             ] {
+                if case == "folder closed" && !a_folder_can_be_closed() {
+                    continue;
+                }
                 let local = tempfile::tempdir().unwrap();
                 let mut provider = MemoryProvider::default();
                 let folder = local.path().join("docs");

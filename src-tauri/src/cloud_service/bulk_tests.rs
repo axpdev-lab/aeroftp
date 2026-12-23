@@ -6,6 +6,8 @@
 //! comparison, so nothing is saved in the data folder.
 
 use super::*;
+#[cfg(target_os = "linux")]
+use crate::cloud_service::baseline_tests::a_folder_can_be_closed;
 use crate::providers::bulk::{BulkProgress, BulkTransferItem};
 use crate::providers::{ProviderError, ProviderType};
 use crate::sync::{CompareDirection, FileInfo, SyncStatus};
@@ -747,6 +749,9 @@ async fn a_download_the_bulk_hands_back_keeps_a_file_edited_meanwhile() {
 #[tokio::test]
 async fn a_download_the_bulk_hands_back_reports_a_file_it_cannot_look_at() {
     use std::os::unix::fs::PermissionsExt;
+    if !a_folder_can_be_closed() {
+        return;
+    }
     let local = tempfile::tempdir().unwrap();
     let mut provider = BulkMemory::new(true);
     let rows = ["docs/f0.txt", "docs/f1.txt", "other/f2.txt"]
@@ -817,6 +822,9 @@ async fn a_bulk_download_reports_a_destination_it_cannot_use() {
 #[tokio::test]
 async fn a_bulk_download_reports_a_scanned_file_it_cannot_look_at() {
     use std::os::unix::fs::PermissionsExt;
+    if !a_folder_can_be_closed() {
+        return;
+    }
     let local = tempfile::tempdir().unwrap();
     let mut provider = BulkMemory::new(true);
     let rows = ["docs/f0.txt", "docs/f1.txt"]
