@@ -33,6 +33,9 @@ struct Remote {
     /// A local file rewritten while the bulk sends it.
     edited_while_sent: Option<PathBuf>,
     edited_mtime: Option<i64>,
+    /// A local folder that can no longer be entered once the bulk has run.
+    #[cfg(target_os = "linux")]
+    closed_while_sent: Option<PathBuf>,
     /// Names whose listed size is this instead of the length stored.
     listed_size: HashMap<String, u64>,
     /// Names listed with this size claimed by their uploader.
@@ -122,6 +125,11 @@ impl BulkMemory {
                 filetime::set_file_mtime(&path, filetime::FileTime::from_unix_time(time, 0))
                     .unwrap();
             }
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(folder) = remote.closed_while_sent.take() {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o000)).unwrap();
         }
         outcomes
     }
@@ -730,6 +738,47 @@ async fn a_download_the_bulk_hands_back_keeps_a_file_edited_meanwhile() {
     assert_eq!(outcomes[1].as_ref().unwrap(), &SyncAction::Download);
     assert_eq!(outcomes[2].as_ref().unwrap(), &SyncAction::Download);
     assert_eq!(provider.remote().singles, ["down /remote/docs/f1.txt"]);
+}
+
+/// The bulk hands two files back, and their folder can no longer be entered:
+/// each is an error of its row, neither is downloaded alone, and the file of
+/// another folder is downloaded.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_download_the_bulk_hands_back_reports_a_file_it_cannot_look_at() {
+    use std::os::unix::fs::PermissionsExt;
+    let local = tempfile::tempdir().unwrap();
+    let mut provider = BulkMemory::new(true);
+    let rows = ["docs/f0.txt", "docs/f1.txt", "other/f2.txt"]
+        .map(|rel| changed_on_the_server(&provider, local.path(), rel, Some("old")));
+    let folder = local.path().join("docs");
+    {
+        let mut remote = provider.remote();
+        remote.refused = ["f0.txt", "f1.txt"].map(String::from).into();
+        remote.closed_while_sent = Some(folder.clone());
+    }
+    let (_, outcomes) = cycle(&mut provider, &config(local.path()), &rows).await;
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let remote = provider.remote();
+    assert_eq!(remote.bulk_downloads.len(), 1, "the premise");
+    // Alone in its folder, the third file never goes to the bulk.
+    assert_eq!(remote.singles, ["down /remote/other/f2.txt"]);
+    for outcome in &outcomes[..2] {
+        assert!(
+            outcome
+                .as_ref()
+                .is_err_and(|e| e.contains("cannot check the local path")),
+            "{outcome:?}"
+        );
+    }
+    assert_eq!(outcomes[2].as_ref().unwrap(), &SyncAction::Download);
+    for (name, content) in [
+        ("docs/f0.txt", &b"old"[..]),
+        ("docs/f1.txt", b"old"),
+        ("other/f2.txt", b"from the server"),
+    ] {
+        assert_eq!(std::fs::read(local.path().join(name)).unwrap(), content);
+    }
 }
 
 /// A destination that cannot be written, or not even looked at, is an error of
