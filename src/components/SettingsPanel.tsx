@@ -7,7 +7,7 @@ import { useState, useEffect, useCallback, useRef, useLayoutEffect } from 'react
 import { invoke } from '@tauri-apps/api/core';
 import { pickFile, pickSave } from '../utils/pickPath';
 import { sendNotification } from '@tauri-apps/plugin-notification';
-import { X, Settings, Server, Upload, Download, Palette, FolderOpen, Wifi, FileCheck, Cloud, ExternalLink, Key, KeyRound, Clock, Shield, Lock, Eye, EyeOff, ShieldCheck, AlertCircle, CheckCircle2, Power, Sun, Moon, MoonStar, Leaf, Snowflake, Monitor, Image, Shapes, Boxes, Share2, Users, Bell, ShieldOff } from 'lucide-react';
+import { X, Settings, Server, Upload, Download, Palette, FolderOpen, Wifi, FileCheck, Cloud, Key, KeyRound, Clock, Shield, Lock, Eye, EyeOff, ShieldCheck, AlertCircle, CheckCircle2, Power, Sun, Moon, MoonStar, Leaf, Snowflake, Monitor, Image, Shapes, Boxes, Share2, Users, Bell, ShieldOff } from 'lucide-react';
 import { AeroShareContacts } from './AeroShare/AeroShareContacts';
 import { CheckpointEndpoints } from './CheckpointEndpoints';
 import { AeroSharePrivacySettings } from './AeroShare/AeroSharePrivacySettings';
@@ -21,7 +21,6 @@ import { enable as enableAutostart, disable as disableAutostart, isEnabled as is
 import { isKnownStartupTaskState, isMsixInstall, startupTaskEnabled, startupTaskHintKey, storeStartupTaskSet, storeStartupTaskState } from '../utils/storeAutostart';
 import { ServerProfile } from '../types';
 import { LanguageSelector } from './LanguageSelector';
-import { PROVIDER_LOGOS } from './ProviderLogos';
 import { ExportImportDialog } from './ExportImportDialog';
 import { accountChangeGeneration } from '../utils/userPartitions';
 import { KeystoreImportResultModal, KeystoreImportResult } from './KeystoreImportResultModal';
@@ -37,6 +36,7 @@ import { TotpSetup } from './TotpSetup';
 import { PasswordStrengthBar } from './vault/PasswordStrengthBar';
 import { PasswordMatchHint } from './common/PasswordMatchHint';
 import { SettingsAeroCloudTab } from './settings/SettingsAeroCloudTab';
+import { SettingsOAuthApps, type OAuthAppKeys } from './settings/SettingsOAuthApps';
 import { FileAssociationsPanel } from './settings/FileAssociationsPanel';
 import { Checkbox } from './ui/Checkbox';
 import { CustomIconsManager } from './CustomIconsManager';
@@ -72,7 +72,6 @@ import {
 
 import type { UpdateInfo } from '../hooks/useAutoUpdate';
 import { useI18n } from '../i18n';
-import { openUrl } from '../utils/openUrl';
 import { KeystoreImportPreview } from './KeystoreImportPreview';
 import { decisionsPayload, defaultDecisions, type ProfileDecision, type ProfilePreview } from '../utils/keystoreImportPreview';
 import { keystoreImportModalResult, keystoreImportSummary } from '../utils/keystoreImportSummary';
@@ -92,6 +91,8 @@ interface ActivityLogCallback {
 
 interface SettingsPanelProps {
     isOpen: boolean;
+    /** The lock screen is up. The panel stays mounted under it, with its unsaved edits. */
+    isAppLocked?: boolean;
     onClose: () => void;
     onOpenCloudPanel?: () => void;
     onActivityLog?: ActivityLogCallback;
@@ -130,16 +131,7 @@ const getSelectedFontPreset = (fontFamily: string) => {
 };
 const OAUTH_SETTINGS_KEY = 'aeroftp_oauth_settings';
 
-interface OAuthSettings {
-    googledrive: { clientId: string; clientSecret: string };
-    dropbox: { clientId: string; clientSecret: string };
-    onedrive: { clientId: string; clientSecret: string };
-    box: { clientId: string; clientSecret: string };
-    pcloud: { clientId: string; clientSecret: string };
-    fourshared: { clientId: string; clientSecret: string };
-    zohoworkdrive: { clientId: string; clientSecret: string };
-    yandexdisk: { clientId: string; clientSecret: string };
-}
+type OAuthSettings = OAuthAppKeys;
 
 const defaultOAuthSettings: OAuthSettings = {
     googledrive: { clientId: '', clientSecret: '' },
@@ -374,7 +366,7 @@ const CheckUpdateButton: React.FC<CheckUpdateButtonProps> = ({ onActivityLog }) 
     );
 };
 
-export const SettingsPanel: React.FC<SettingsPanelProps> = ({ isOpen, onClose, onOpenCloudPanel, onActivityLog, initialTab, initialAppearanceSubTab, initialKeystoreImportPath, onServersChanged, theme: appThemeProp = 'auto', setTheme: setAppTheme }) => {
+export const SettingsPanel: React.FC<SettingsPanelProps> = ({ isOpen, isAppLocked = false, onClose, onOpenCloudPanel, onActivityLog, initialTab, initialAppearanceSubTab, initialKeystoreImportPath, onServersChanged, theme: appThemeProp = 'auto', setTheme: setAppTheme }) => {
     const { effectiveTheme: previewTheme, mode: appearanceMode } = useAppearance();
     const [activeTab, setActiveTab] = useState<TabId>((initialTab as string) === 'servers' ? 'backup' : initialTab || 'general');
     const [appearanceSubTab, setAppearanceSubTab] = useState<AppearanceSubTabId>('interface');
@@ -518,7 +510,6 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ isOpen, onClose, o
     const { density: myServersDensity, setDensity: setMyServersDensity } = useMyServersDensity();
     const [showMasterPassword, setShowMasterPassword] = useState(false);
     const [masterPasswordError, setMasterPasswordError] = useState('');
-    const [showOAuthSecrets, setShowOAuthSecrets] = useState(false);
 
     // TOTP 2FA state
     const [showTotpSetup, setShowTotpSetup] = useState(false);
@@ -1899,248 +1890,8 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ isOpen, onClose, o
 
                             {activeTab === 'aerocloud' && <SettingsAeroCloudTab onClose={onClose} onOpenCloudPanel={onOpenCloudPanel} />}
 
-                            {activeTab === 'cloudproviders' && (
-                                <div className="space-y-6">
-                                    <h3 className="text-sm font-semibold text-gray-500 uppercase tracking-wide">{t('settings.cloudProviderSettings')}</h3>
-                                    <div className="flex items-center justify-between">
-                                        <p className="text-sm text-gray-500">{t('settings.cloudProviderDesc')}</p>
-                                        <button data-agent="deny" type="button" onClick={() => setShowOAuthSecrets(!showOAuthSecrets)} className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-200 border border-gray-300 dark:border-gray-600 rounded-lg hover:bg-gray-100 dark:hover:bg-gray-700 transition-colors flex-shrink-0">
-                                            {showOAuthSecrets ? <EyeOff size={14} /> : <Eye size={14} />}
-                                            {showOAuthSecrets ? t('settings.hideSecrets') : t('settings.showSecrets')}
-                                        </button>
-                                    </div>
-
-                                    {/* AeroCloud moved to its own tab: see SettingsAeroCloudTab */}
-
-                                    {/* Google API (Drive + Photos) */}
-                                    <div className="p-4 bg-gray-50 dark:bg-gray-700/50 rounded-lg space-y-3">
-                                        <div className="flex items-center justify-between">
-                                            <div className="flex items-center gap-2">
-                                                <div className="w-8 h-8 bg-white dark:bg-gray-600 border border-gray-200 dark:border-gray-500 rounded-lg flex items-center justify-center">{PROVIDER_LOGOS.googledrive ? <PROVIDER_LOGOS.googledrive size={18} /> : <Cloud size={16} />}</div>
-                                                <div>
-                                                    <h4 className="font-medium">Google API</h4>
-                                                    <p className="text-xs text-gray-500">Google Drive, Google Photos</p>
-                                                </div>
-                                            </div>
-                                            <button onClick={() => openUrl('https://console.cloud.google.com/apis/credentials')} className="text-xs text-blue-500 hover:text-blue-600 flex items-center gap-1">
-                                                {t('settings.getCredentials')} <ExternalLink size={12} />
-                                            </button>
-                                        </div>
-                                        <div className="grid grid-cols-2 gap-3">
-                                            <div>
-                                                <label className="block text-xs font-medium mb-1">{t('settings.clientId')}</label>
-                                                <input type="text" value={oauthSettings.googledrive.clientId} onChange={(e) => updateOAuthSetting('googledrive', 'clientId', e.target.value)} placeholder={t('settings.googleClientIdPlaceholder')} className="w-full px-3 py-2 text-sm rounded-lg border dark:bg-gray-800 dark:border-gray-600" />
-                                            </div>
-                                            <div>
-                                                <label className="block text-xs font-medium mb-1">{t('settings.clientSecret')}</label>
-                                                <input type={showOAuthSecrets ? 'text' : 'password'} value={oauthSettings.googledrive.clientSecret} onChange={(e) => updateOAuthSetting('googledrive', 'clientSecret', e.target.value)} placeholder={t('settings.googleClientSecretPlaceholder')} className="w-full px-3 py-2 text-sm rounded-lg border dark:bg-gray-800 dark:border-gray-600" />
-                                            </div>
-                                        </div>
-                                    </div>
-
-                                    {/* Dropbox */}
-                                    <div className="p-4 bg-gray-50 dark:bg-gray-700/50 rounded-lg space-y-3">
-                                        <div className="flex items-center justify-between">
-                                            <div className="flex items-center gap-2">
-                                                <div className="w-8 h-8 bg-white dark:bg-gray-600 border border-gray-200 dark:border-gray-500 rounded-lg flex items-center justify-center">{PROVIDER_LOGOS.dropbox ? <PROVIDER_LOGOS.dropbox size={18} /> : <Cloud size={16} />}</div>
-                                                <div>
-                                                    <h4 className="font-medium">Dropbox</h4>
-                                                    <p className="text-xs text-gray-500">{t('settings.connectWithDropbox')}</p>
-                                                </div>
-                                            </div>
-                                            <button onClick={() => openUrl('https://www.dropbox.com/developers/apps')} className="text-xs text-blue-500 hover:text-blue-600 flex items-center gap-1">
-                                                {t('settings.getCredentials')} <ExternalLink size={12} />
-                                            </button>
-                                        </div>
-                                        <div className="grid grid-cols-2 gap-3">
-                                            <div>
-                                                <label className="block text-xs font-medium mb-1">{t('settings.appKey')}</label>
-                                                <input type="text" value={oauthSettings.dropbox.clientId} onChange={(e) => updateOAuthSetting('dropbox', 'clientId', e.target.value)} placeholder={t('settings.dropboxClientIdPlaceholder')} className="w-full px-3 py-2 text-sm rounded-lg border dark:bg-gray-800 dark:border-gray-600" />
-                                            </div>
-                                            <div>
-                                                <label className="block text-xs font-medium mb-1">{t('settings.appSecret')}</label>
-                                                <input type={showOAuthSecrets ? 'text' : 'password'} value={oauthSettings.dropbox.clientSecret} onChange={(e) => updateOAuthSetting('dropbox', 'clientSecret', e.target.value)} placeholder={t('settings.dropboxClientSecretPlaceholder')} className="w-full px-3 py-2 text-sm rounded-lg border dark:bg-gray-800 dark:border-gray-600" />
-                                            </div>
-                                        </div>
-                                    </div>
-
-                                    {/* OneDrive */}
-                                    <div className="p-4 bg-gray-50 dark:bg-gray-700/50 rounded-lg space-y-3">
-                                        <div className="flex items-center justify-between">
-                                            <div className="flex items-center gap-2">
-                                                <div className="w-8 h-8 bg-white dark:bg-gray-600 border border-gray-200 dark:border-gray-500 rounded-lg flex items-center justify-center">{PROVIDER_LOGOS.onedrive ? <PROVIDER_LOGOS.onedrive size={18} /> : <Cloud size={16} />}</div>
-                                                <div>
-                                                    <h4 className="font-medium">OneDrive</h4>
-                                                    <p className="text-xs text-gray-500">{t('settings.connectWithMicrosoft')}</p>
-                                                </div>
-                                            </div>
-                                            <button onClick={() => openUrl('https://portal.azure.com/#blade/Microsoft_AAD_RegisteredApps')} className="text-xs text-blue-500 hover:text-blue-600 flex items-center gap-1">
-                                                {t('settings.getCredentials')} <ExternalLink size={12} />
-                                            </button>
-                                        </div>
-                                        <div className="grid grid-cols-2 gap-3">
-                                            <div>
-                                                <label className="block text-xs font-medium mb-1">{t('settings.applicationId')}</label>
-                                                <input type="text" value={oauthSettings.onedrive.clientId} onChange={(e) => updateOAuthSetting('onedrive', 'clientId', e.target.value)} placeholder={t('settings.onedriveClientIdPlaceholder')} className="w-full px-3 py-2 text-sm rounded-lg border dark:bg-gray-800 dark:border-gray-600" />
-                                            </div>
-                                            <div>
-                                                <label className="block text-xs font-medium mb-1">{t('settings.clientSecret')}</label>
-                                                <input type={showOAuthSecrets ? 'text' : 'password'} value={oauthSettings.onedrive.clientSecret} onChange={(e) => updateOAuthSetting('onedrive', 'clientSecret', e.target.value)} placeholder={t('settings.onedriveClientSecretPlaceholder')} className="w-full px-3 py-2 text-sm rounded-lg border dark:bg-gray-800 dark:border-gray-600" />
-                                            </div>
-                                        </div>
-                                    </div>
-
-                                    {/* Box */}
-                                    <div className="p-4 bg-gray-50 dark:bg-gray-700/50 rounded-lg space-y-3">
-                                        <div className="flex items-center justify-between">
-                                            <div className="flex items-center gap-2">
-                                                <div className="w-8 h-8 bg-white dark:bg-gray-600 border border-gray-200 dark:border-gray-500 rounded-lg flex items-center justify-center">{PROVIDER_LOGOS.box ? <PROVIDER_LOGOS.box size={18} /> : <Cloud size={16} />}</div>
-                                                <div>
-                                                    <h4 className="font-medium">Box</h4>
-                                                    <p className="text-xs text-gray-500">{t('settings.connectWithBox')}</p>
-                                                </div>
-                                            </div>
-                                            <button onClick={() => openUrl('https://app.box.com/developers/console')} className="text-xs text-blue-500 hover:text-blue-600 flex items-center gap-1">
-                                                {t('settings.getCredentials')} <ExternalLink size={12} />
-                                            </button>
-                                        </div>
-                                        <div className="grid grid-cols-2 gap-3">
-                                            <div>
-                                                <label className="block text-xs font-medium mb-1">{t('settings.clientId')}</label>
-                                                <input type="text" value={oauthSettings.box.clientId} onChange={(e) => updateOAuthSetting('box', 'clientId', e.target.value)} placeholder={t('settings.boxClientIdPlaceholder')} className="w-full px-3 py-2 text-sm rounded-lg border dark:bg-gray-800 dark:border-gray-600" />
-                                            </div>
-                                            <div>
-                                                <label className="block text-xs font-medium mb-1">{t('settings.clientSecret')}</label>
-                                                <input type={showOAuthSecrets ? 'text' : 'password'} value={oauthSettings.box.clientSecret} onChange={(e) => updateOAuthSetting('box', 'clientSecret', e.target.value)} placeholder={t('settings.boxClientSecretPlaceholder')} className="w-full px-3 py-2 text-sm rounded-lg border dark:bg-gray-800 dark:border-gray-600" />
-                                            </div>
-                                        </div>
-                                    </div>
-
-                                    {/* pCloud */}
-                                    <div className="p-4 bg-gray-50 dark:bg-gray-700/50 rounded-lg space-y-3">
-                                        <div className="flex items-center justify-between">
-                                            <div className="flex items-center gap-2">
-                                                <div className="w-8 h-8 bg-white dark:bg-gray-600 border border-gray-200 dark:border-gray-500 rounded-lg flex items-center justify-center">{PROVIDER_LOGOS.pcloud ? <PROVIDER_LOGOS.pcloud size={18} /> : <Cloud size={16} />}</div>
-                                                <div>
-                                                    <h4 className="font-medium">pCloud Drive</h4>
-                                                    <p className="text-xs text-gray-500">{t('settings.connectWithPcloud')}</p>
-                                                </div>
-                                            </div>
-                                            <button onClick={() => openUrl('https://docs.pcloud.com/my_apps/')} className="text-xs text-blue-500 hover:text-blue-600 flex items-center gap-1">
-                                                {t('settings.manageCredentials')} <ExternalLink size={12} />
-                                            </button>
-                                        </div>
-                                        <div className="grid grid-cols-2 gap-3">
-                                            <div>
-                                                <label className="block text-xs font-medium mb-1">{t('settings.clientId')}</label>
-                                                <input type="text" value={oauthSettings.pcloud.clientId} onChange={(e) => updateOAuthSetting('pcloud', 'clientId', e.target.value)} placeholder={t('settings.pcloudClientIdPlaceholder')} className="w-full px-3 py-2 text-sm rounded-lg border dark:bg-gray-800 dark:border-gray-600" />
-                                            </div>
-                                            <div>
-                                                <label className="block text-xs font-medium mb-1">{t('settings.clientSecret')}</label>
-                                                <input type={showOAuthSecrets ? 'text' : 'password'} value={oauthSettings.pcloud.clientSecret} onChange={(e) => updateOAuthSetting('pcloud', 'clientSecret', e.target.value)} placeholder={t('settings.pcloudClientSecretPlaceholder')} className="w-full px-3 py-2 text-sm rounded-lg border dark:bg-gray-800 dark:border-gray-600" />
-                                            </div>
-                                        </div>
-                                    </div>
-
-                                    {/* 4shared (OAuth 1.0) */}
-                                    <div className="p-4 bg-gray-50 dark:bg-gray-700/50 rounded-lg space-y-3">
-                                        <div className="flex items-center justify-between">
-                                            <div className="flex items-center gap-2">
-                                                <div className="w-8 h-8 bg-white dark:bg-gray-600 border border-gray-200 dark:border-gray-500 rounded-lg flex items-center justify-center">{PROVIDER_LOGOS.fourshared ? <PROVIDER_LOGOS.fourshared size={18} /> : <Cloud size={16} />}</div>
-                                                <div>
-                                                    <h4 className="font-medium">4shared</h4>
-                                                    <p className="text-xs text-gray-500">{t('settings.foursharedDesc')}</p>
-                                                </div>
-                                            </div>
-                                            <button onClick={() => openUrl('https://www.4shared.com/developer/docs/app/')} className="text-xs text-blue-500 hover:text-blue-600 flex items-center gap-1">
-                                                {t('settings.getCredentials')} <ExternalLink size={12} />
-                                            </button>
-                                        </div>
-                                        <div className="grid grid-cols-2 gap-3">
-                                            <div>
-                                                <label className="block text-xs font-medium mb-1">{t('settings.consumerKey')}</label>
-                                                <input type="text" value={oauthSettings.fourshared.clientId} onChange={(e) => updateOAuthSetting('fourshared', 'clientId', e.target.value)} placeholder={t('settings.foursharedClientIdPlaceholder')} className="w-full px-3 py-2 text-sm rounded-lg border dark:bg-gray-800 dark:border-gray-600" />
-                                            </div>
-                                            <div>
-                                                <label className="block text-xs font-medium mb-1">{t('settings.consumerSecret')}</label>
-                                                <input type={showOAuthSecrets ? 'text' : 'password'} value={oauthSettings.fourshared.clientSecret} onChange={(e) => updateOAuthSetting('fourshared', 'clientSecret', e.target.value)} placeholder={t('settings.foursharedClientSecretPlaceholder')} className="w-full px-3 py-2 text-sm rounded-lg border dark:bg-gray-800 dark:border-gray-600" />
-                                            </div>
-                                        </div>
-                                    </div>
-
-                                    {/* Zoho WorkDrive */}
-                                    <div className="p-4 bg-gray-50 dark:bg-gray-700/50 rounded-lg space-y-3">
-                                        <div className="flex items-center justify-between">
-                                            <div className="flex items-center gap-2">
-                                                <div className="w-8 h-8 bg-white dark:bg-gray-600 border border-gray-200 dark:border-gray-500 rounded-lg flex items-center justify-center">{PROVIDER_LOGOS.zohoworkdrive ? <PROVIDER_LOGOS.zohoworkdrive size={18} /> : <Cloud size={16} />}</div>
-                                                <div>
-                                                    <h4 className="font-medium">Zoho WorkDrive</h4>
-                                                    <p className="text-xs text-gray-500">{t('settings.zohoWorkDriveDesc')}</p>
-                                                </div>
-                                            </div>
-                                            <button onClick={() => openUrl('https://api-console.zoho.com/')} className="text-xs text-blue-500 hover:text-blue-600 flex items-center gap-1">
-                                                {t('settings.getCredentials')} <ExternalLink size={12} />
-                                            </button>
-                                        </div>
-                                        <div className="grid grid-cols-2 gap-3">
-                                            <div>
-                                                <label className="block text-xs font-medium mb-1">{t('settings.clientId')}</label>
-                                                <input type="text" value={oauthSettings.zohoworkdrive.clientId} onChange={(e) => updateOAuthSetting('zohoworkdrive', 'clientId', e.target.value)} placeholder="1000.XXXXXXXXXXXXXXXXXXXX" className="w-full px-3 py-2 text-sm rounded-lg border dark:bg-gray-800 dark:border-gray-600" />
-                                            </div>
-                                            <div>
-                                                <label className="block text-xs font-medium mb-1">{t('settings.clientSecret')}</label>
-                                                <input type={showOAuthSecrets ? 'text' : 'password'} value={oauthSettings.zohoworkdrive.clientSecret} onChange={(e) => updateOAuthSetting('zohoworkdrive', 'clientSecret', e.target.value)} placeholder="xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" className="w-full px-3 py-2 text-sm rounded-lg border dark:bg-gray-800 dark:border-gray-600" />
-                                            </div>
-                                        </div>
-                                    </div>
-
-                                    {/* Yandex Disk */}
-                                    <div className="p-4 bg-gray-50 dark:bg-gray-700/50 rounded-lg space-y-3">
-                                        <div className="flex items-center justify-between">
-                                            <div className="flex items-center gap-2">
-                                                <div className="w-8 h-8 bg-white dark:bg-gray-600 border border-gray-200 dark:border-gray-500 rounded-lg flex items-center justify-center">{PROVIDER_LOGOS.yandexdisk ? <PROVIDER_LOGOS.yandexdisk size={18} /> : <Cloud size={16} />}</div>
-                                                <div>
-                                                    <h4 className="font-medium">Yandex Disk</h4>
-                                                    <p className="text-xs text-gray-500">{t('settings.yandexDiskDesc')}</p>
-                                                </div>
-                                            </div>
-                                            <button onClick={() => openUrl('https://oauth.yandex.com/client/new')} className="text-xs text-blue-500 hover:text-blue-600 flex items-center gap-1">
-                                                {t('settings.getCredentials')} <ExternalLink size={12} />
-                                            </button>
-                                        </div>
-                                        <div className="grid grid-cols-2 gap-3">
-                                            <div>
-                                                <label className="block text-xs font-medium mb-1">{t('settings.clientId')}</label>
-                                                <input type="text" value={oauthSettings.yandexdisk.clientId} onChange={(e) => updateOAuthSetting('yandexdisk', 'clientId', e.target.value)} placeholder="xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" className="w-full px-3 py-2 text-sm rounded-lg border dark:bg-gray-800 dark:border-gray-600" />
-                                            </div>
-                                            <div>
-                                                <label className="block text-xs font-medium mb-1">{t('settings.clientSecret')}</label>
-                                                <input type={showOAuthSecrets ? 'text' : 'password'} value={oauthSettings.yandexdisk.clientSecret} onChange={(e) => updateOAuthSetting('yandexdisk', 'clientSecret', e.target.value)} placeholder="xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" className="w-full px-3 py-2 text-sm rounded-lg border dark:bg-gray-800 dark:border-gray-600" />
-                                            </div>
-                                        </div>
-                                    </div>
-
-                                    {/* GitHub: Device Flow OAuth */}
-                                    <div className="p-4 bg-gray-50 dark:bg-gray-700/50 rounded-lg space-y-3">
-                                        <div className="flex items-center justify-between">
-                                            <div className="flex items-center gap-2">
-                                                <div className="w-8 h-8 bg-white dark:bg-gray-600 border border-gray-200 dark:border-gray-500 rounded-lg flex items-center justify-center">{PROVIDER_LOGOS.github ? <PROVIDER_LOGOS.github size={18} /> : <Cloud size={16} />}</div>
-                                                <div>
-                                                    <h4 className="font-medium">GitHub</h4>
-                                                    <p className="text-xs text-gray-500">{t('settings.githubOauthDesc') || 'Device Flow OAuth: no Client ID needed'}</p>
-                                                </div>
-                                            </div>
-                                            <span className="text-xs bg-green-100 dark:bg-green-800 text-green-700 dark:text-green-300 px-2 py-0.5 rounded-full">{t('settings.noApiKeysNeeded') || 'No API keys needed'}</span>
-                                        </div>
-                                        <p className="text-sm text-gray-600 dark:text-gray-400">{t('settings.githubOauthInfo') || 'GitHub uses Device Flow OAuth with the built-in AeroFTP App. No client credentials are required. You can also use a Personal Access Token or a GitHub App .pem key from the connection screen.'}</p>
-                                    </div>
-
-                                    <div className="p-3 bg-blue-50 dark:bg-blue-900/30 rounded-lg border border-blue-200 dark:border-blue-700 flex items-start gap-2">
-                                        <Shield size={16} className="mt-0.5 flex-shrink-0 text-blue-500 dark:text-blue-400" />
-                                        <p className="text-sm text-blue-700 dark:text-blue-300">{t('settings.oauthNote')}</p>
-                                    </div>
-                                </div>
-                            )}
+                            {/* Not under the lock screen: the keys leave the page while the vault is locked. */}
+                            {activeTab === 'cloudproviders' && !isAppLocked && <SettingsOAuthApps apps={oauthSettings} onChange={updateOAuthSetting} />}
 
                             {activeTab === 'ui' && (
                                 <div className="space-y-4">

@@ -15,6 +15,25 @@ interface CheckpointEndpoint {
     account: string;
     records: number;
     updatedUnixSecs: number;
+    /** Host and account are hashes that only identify the row: never its name. */
+    hashed: boolean;
+    /** Saved profiles that connect to a hashed destination; null when they could not be read. */
+    profileNames: string[] | null;
+}
+
+const plain = (value: string) => value.toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
+
+/** What a row is called, and the smaller line under it. */
+export function describeEndpoint(row: CheckpointEndpoint, unknownS3: string): { name: string; detail: string } {
+    if (row.hashed) {
+        // Enough of the two hashes to tell unknown servers apart.
+        const code = `${row.host.slice(0, 8)}-${row.account.slice(0, 4)}`;
+        if (row.profileNames?.length) return { name: row.profileNames.join(', '), detail: row.provider };
+        return { name: row.profileNames ? unknownS3 : row.provider, detail: row.profileNames ? `${row.provider} · ${code}` : code };
+    }
+    // The protocol often only repeats the provider or the name above it.
+    const repeated = [row.provider, row.host].some(value => plain(value) === plain(row.protocol));
+    return { name: row.host, detail: [row.provider, repeated ? '' : row.protocol, row.account].filter(Boolean).join(' · ') };
 }
 
 /**
@@ -96,11 +115,11 @@ export const CheckpointEndpoints: React.FC = () => {
             ) : rows.length === 0 ? (
                 <p className="text-xs text-gray-500">{t('settings.resumeRecordsEmpty')}</p>
             ) : (
-                <div className="overflow-x-auto rounded-lg border border-gray-200 dark:border-gray-700">
+                <div className="overflow-hidden rounded-lg border border-gray-200 dark:border-gray-700">
                     <table className="w-full text-xs">
                         <thead className="bg-gray-50 dark:bg-gray-800/60 text-gray-500 dark:text-gray-400">
                             <tr>
-                                <th className="text-left font-medium px-3 py-2">{t('settings.resumeColumnDestination')}</th>
+                                <th className="w-full max-w-0 truncate text-left font-medium px-3 py-2">{t('settings.resumeColumnDestination')}</th>
                                 <th className="text-right font-medium px-3 py-2">{t('settings.resumeColumnRecords')}</th>
                                 <th className="px-3 py-2" />
                             </tr>
@@ -108,13 +127,14 @@ export const CheckpointEndpoints: React.FC = () => {
                         <tbody>
                             {rows.map((row) => {
                                 const id = identity(row);
+                                const { name, detail } = describeEndpoint(row, t('settings.resumeUnknownS3'));
                                 return (
                                     <tr key={id} className="border-t border-gray-100 dark:border-gray-700/60">
-                                        <td className="px-3 py-2">
-                                            <div className="font-medium text-gray-700 dark:text-gray-200">{row.host}</div>
-                                            <div className="text-gray-500 dark:text-gray-400">
-                                                {row.provider} · {row.protocol} · {row.account}
-                                            </div>
+                                        {/* This cell takes what the others leave (w-full) and never widens
+                                            the table (max-w-0), so the last column is always in view. */}
+                                        <td className="w-full max-w-0 px-3 py-2">
+                                            <div className="truncate font-medium text-gray-700 dark:text-gray-200" title={name}>{name}</div>
+                                            <div className="truncate text-gray-500 dark:text-gray-400" title={detail}>{detail}</div>
                                         </td>
                                         <td className="px-3 py-2 text-right tabular-nums text-gray-600 dark:text-gray-300">{row.records}</td>
                                         <td className="px-3 py-2 text-right whitespace-nowrap">
@@ -143,6 +163,7 @@ export const CheckpointEndpoints: React.FC = () => {
                                                     disabled={busy === id}
                                                     className="p-1.5 text-gray-400 hover:text-red-600 rounded transition-colors disabled:opacity-50"
                                                     title={t('settings.resumeForget')}
+                                                    aria-label={`${t('settings.resumeForget')}: ${name}`}
                                                 >
                                                     <Trash2 size={14} />
                                                 </button>

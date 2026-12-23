@@ -57290,7 +57290,12 @@ const TRASH_UNSUPPORTED: &str =
 /// These two are deliberately synchronous and touch no network: the checkpoint
 /// store is a local directory, and the whole point of the escape is that it
 /// works for a server you can no longer reach.
-fn cmd_checkpoints_list(format: OutputFormat) -> i32 {
+///
+/// An S3 destination is stored as two hashes, so `list` names the saved profiles
+/// that connect to it when the vault opens without asking for anything, and
+/// lists the records without names otherwise.
+fn cmd_checkpoints_list(cli: &Cli, format: OutputFormat) -> i32 {
+    use ftp_client_gui_lib::transfer_dag::endpoint_names::{is_hashed_s3, S3EndpointNames};
     let store = match ftp_client_gui_lib::transfer_dag::TransferCheckpointStore::default_store() {
         Ok(store) => store,
         Err(e) => {
@@ -57305,6 +57310,17 @@ fn cmd_checkpoints_list(format: OutputFormat) -> i32 {
             return 1;
         }
     };
+    let names = if endpoints.iter().any(|(id, _, _)| is_hashed_s3(id)) {
+        open_vault_without_asking(cli)
+            .and_then(|vault| load_active_user_profiles_with_account(cli, &vault))
+            .map(|(profiles, _)| {
+                S3EndpointNames::resolve(endpoints.iter().map(|(id, _, _)| id), &profiles)
+            })
+            .map_err(|e| eprintln!("Note: S3 profiles not named, saved profiles not read: {e}"))
+            .ok()
+    } else {
+        None
+    };
     if matches!(format, OutputFormat::Json) {
         let rows: Vec<serde_json::Value> = endpoints
             .iter()
@@ -57316,6 +57332,8 @@ fn cmd_checkpoints_list(format: OutputFormat) -> i32 {
                     "account": id.account,
                     "records": count,
                     "updatedUnixSecs": updated,
+                    "hashed": is_hashed_s3(id),
+                    "profileNames": names.as_ref().map(|names| names.of(id)),
                 })
             })
             .collect();
@@ -57327,13 +57345,20 @@ fn cmd_checkpoints_list(format: OutputFormat) -> i32 {
         return 0;
     }
     println!(
-        "{:<14} {:<10} {:<28} {:<24} {:>7}",
+        "{:<14} {:<10} {:<28} {:<24} {:>7}  PROFILE",
         "PROVIDER", "PROTOCOL", "HOST", "ACCOUNT", "RECORDS"
     );
     for (id, count, _) in &endpoints {
+        let profile = match &names {
+            Some(names) if is_hashed_s3(id) && names.of(id).is_empty() => {
+                "(none of your saved profiles connects here)".to_string()
+            }
+            Some(names) => names.of(id).join(", "),
+            None => String::new(),
+        };
         println!(
-            "{:<14} {:<10} {:<28} {:<24} {:>7}",
-            id.provider, id.protocol, id.host, id.account, count
+            "{:<14} {:<10} {:<28} {:<24} {:>7}  {}",
+            id.provider, id.protocol, id.host, id.account, count, profile
         );
     }
     0
@@ -85834,7 +85859,7 @@ async fn main() {
             }
         }
         Commands::Checkpoints { command } => match command {
-            CheckpointCommands::List => cmd_checkpoints_list(format),
+            CheckpointCommands::List => cmd_checkpoints_list(&cli, format),
             CheckpointCommands::Forget {
                 provider,
                 protocol,

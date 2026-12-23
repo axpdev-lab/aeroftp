@@ -18,6 +18,7 @@
 use log::warn;
 use serde::Serialize;
 
+use super::endpoint_names::{is_hashed_s3, S3EndpointNames};
 use super::TransferCheckpointStore;
 
 /// One destination in the resume store, with how much it occupies.
@@ -30,6 +31,12 @@ pub struct CheckpointEndpoint {
     pub account: String,
     pub records: usize,
     pub updated_unix_secs: u64,
+    /// The host and the account are hashes: they identify the destination for
+    /// `checkpoint_forget_endpoint`, and are not to be shown as its name.
+    pub hashed: bool,
+    /// Saved profiles that connect to a hashed destination. `None` when the
+    /// profiles could not be read, so "no profile" is never claimed unchecked.
+    pub profile_names: Option<Vec<String>>,
 }
 
 /// Lists the destinations holding resume records, newest first.
@@ -48,11 +55,25 @@ pub async fn checkpoint_endpoints() -> Result<Vec<CheckpointEndpoint>, String> {
 }
 
 fn checkpoint_endpoints_blocking() -> Result<Vec<CheckpointEndpoint>, String> {
-    let store = TransferCheckpointStore::default_store()?;
-    Ok(store
-        .endpoints()?
+    let endpoints = TransferCheckpointStore::default_store()?.endpoints()?;
+    let names = if endpoints.iter().any(|(id, _, _)| is_hashed_s3(id)) {
+        crate::credential_store::CredentialStore::from_cache()
+            .and_then(|vault| {
+                crate::user_partitions::mcp_list_active_server_profiles(&vault)
+                    .map_err(|e| warn!("resume records: saved profiles not read: {e}"))
+                    .ok()
+            })
+            .map(|profiles| {
+                S3EndpointNames::resolve(endpoints.iter().map(|(id, _, _)| id), &profiles)
+            })
+    } else {
+        None
+    };
+    Ok(endpoints
         .into_iter()
         .map(|(id, records, updated_unix_secs)| CheckpointEndpoint {
+            hashed: is_hashed_s3(&id),
+            profile_names: names.as_ref().map(|names| names.of(&id).to_vec()),
             provider: id.provider,
             protocol: id.protocol,
             host: id.host,
