@@ -7354,9 +7354,12 @@ const App: React.FC = () => {
   // Returns the activated overlay's vault id + provider prefix, or null when no
   // overlay was activated. The vault info lets callers (switchSession recovery)
   // list through it immediately without waiting for async state to settle.
+  // `heldGeneration`: the connection the caller checked and works on. Without
+  // it an attempt with `isCurrent` holds the one open when it starts.
   const maybeAutoUnlockProfileOverlay = useLatestCallback(async (
     savedServerId?: string,
     isCurrent?: () => boolean,
+    heldGeneration?: number,
   ): Promise<{ vaultId: string; prefix: 'rclone_crypt_provider' | 'aerocrypt_provider'; generation?: number; openingLogId?: string | null } | null> => {
     if (!savedServerId || (isCurrent && !isCurrent())) return null;
     let ownership: OverlayActivationOwnership | undefined;
@@ -7370,7 +7373,7 @@ const App: React.FC = () => {
       }
     };
     try {
-      ownership = isCurrent ? { isCurrent, generation: await invoke<number>('provider_connection_generation'), activationId: makeConnectToken() } : undefined;
+      ownership = isCurrent ? { isCurrent, generation: heldGeneration ?? await invoke<number>('provider_connection_generation'), activationId: makeConnectToken() } : undefined;
       assertOverlayActivationCurrent(ownership);
       const profiles = await loadSavedServerProfiles();
       assertOverlayActivationCurrent(ownership);
@@ -11761,7 +11764,9 @@ const App: React.FC = () => {
     }
   };
   // `guiTarget`: AeroAgent moves the connection of its turn, and no other.
-  const changeRemoteDirectory = async (path: string, overrideProtocol?: string, plainPath?: boolean, guiTarget?: number) => {
+  // `targetMoved` hears the target this call leaves when its own overlay step
+  // moved it.
+  const changeRemoteDirectory = async (path: string, overrideProtocol?: string, plainPath?: boolean, guiTarget?: number, targetMoved?: (target: number) => void) => {
     // Sync navigation guard: prevent navigating above the sync base path
     if (isSyncNavigation && syncBasePaths && path === '..') {
       const norm = (p: string) => p.endsWith('/') && p.length > 1 ? p.slice(0, -1) : p;
@@ -11836,7 +11841,7 @@ const App: React.FC = () => {
           if (!activeSession?.savedServerId) {
             throw new Error('Re-open the crypt overlay to enter its encrypted scope.');
           }
-          const reactivated = await maybeAutoUnlockProfileOverlay(activeSession.savedServerId, () => navId === remoteNavCounter.current);
+          const reactivated = await maybeAutoUnlockProfileOverlay(activeSession.savedServerId, () => navId === remoteNavCounter.current, navGeneration);
           navigationOverlayLogId = reactivated?.openingLogId ?? null;
           if (navId !== remoteNavCounter.current) {
             settleNavigationOverlayLog('error');
@@ -11870,6 +11875,7 @@ const App: React.FC = () => {
         if (navGeneration !== undefined) navTarget = await captureGuiTarget(() => {});
         const generation = navGeneration ?? reactivatedOverlayGeneration;
         response = await invoke('provider_change_dir', { path: providerNavPath, expectedGeneration: generation, expectedGuiTarget: navTarget });
+        if (navTarget !== undefined && navTarget !== guiTarget) targetMoved?.(navTarget);
         if (reactivatedOverlayForNav && navId === remoteNavCounter.current) settleNavigationOverlayLog('success');
       } else {
         // Use FTP API. The server resolves a relative path against its own
@@ -21256,8 +21262,8 @@ const App: React.FC = () => {
       openAeroSync('compare', [], AEROSYNC_DEFAULT_BACKUP_DIR, true);
     },
     aeroSyncClose: () => setAeroSync(null),
-    navigate: async (panel, path, guiTarget) => {
-      const target = panel === 'remote' ? await changeRemoteDirectory(path, undefined, !!(rcloneCryptVaultId || aeroCryptVaultId), guiTarget)
+    navigate: async (panel, path, guiTarget, moved) => {
+      const target = panel === 'remote' ? await changeRemoteDirectory(path, undefined, !!(rcloneCryptVaultId || aeroCryptVaultId), guiTarget, moved)
         : panel === 'local2' ? await changeLocalDirectory2(path) : await changeLocalDirectory(path);
       if (target === null || target === undefined) throw new GuiError('action_failed');
       return target;

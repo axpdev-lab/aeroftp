@@ -82,8 +82,11 @@ export function buildGuiSnapshot(source: GuiSource, revision = 0): GuiSnapshot {
 
 export interface GuiHandlers {
     showView(view: 'servers' | 'files'): void | Promise<void>;
-    /** `target`, here and below: act on that connection only (`GuiController.run`). */
-    navigate(panel: GuiPanel, path: string, target?: number): Promise<string>;
+    /**
+     * `target`, here and below: act on that connection only (`GuiController.run`).
+     * `moved` hears the target the navigation left, if it moved it itself.
+     */
+    navigate(panel: GuiPanel, path: string, target?: number, moved?: (target: number) => void): Promise<string>;
     refresh(panel: GuiPanel, target?: number): Promise<void>;
     select(panel: GuiPanel, names: string[], mode: 'names' | 'all' | 'none'): void;
     connect?(profileId: string, scope: ConnectScope): Promise<ProfileConnectOutcome>;
@@ -109,7 +112,7 @@ export interface GuiRequest {
 }
 export interface GuiReply {
     ok: boolean; error: GuiErrorCode | null; detail?: string; snapshot: GuiSnapshot;
-    /** What a connect, a disconnect or a remote navigate left open, for the turn to go on with. */
+    /** What a connect left open, or a remote navigate moved the target to, for the turn to go on with. */
     gui_target?: number;
 }
 export interface GuiActor { readonly id: string; readonly kind: 'aeroagent' | 'dev' | 'external'; readonly label: string; }
@@ -384,6 +387,8 @@ export class GuiController {
                 this.settingsScope = settingsScope;
             }
             const onTarget: [] | [number] = target === undefined || (args.panel !== undefined && args.panel !== 'remote') ? [] : [target];
+            // The target the turn goes on with, when this moved it.
+            let left: number | undefined;
             const operation = async () => {
                 switch (intent) {
                     case 'connect':
@@ -404,7 +409,11 @@ export class GuiController {
                         await run();
                         break;
                     }
-                    case 'navigate': navigationPath = await h.navigate(panelArg(args), args.path as string, ...onTarget); break;
+                    case 'navigate': {
+                        const [panel, path] = [panelArg(args), args.path as string];
+                        navigationPath = await (onTarget.length ? h.navigate(panel, path, onTarget[0], moved => { left = moved; }) : h.navigate(panel, path));
+                        break;
+                    }
                     case 'refresh': await h.refresh(panelArg(args), ...onTarget); break;
                     case 'select': h.select(panelArg(args), (args.names ?? []) as string[], (args.mode ?? 'names') as 'names' | 'all' | 'none'); break;
                     case 'disconnect': await h.disconnect(...onTarget); break;
@@ -497,9 +506,9 @@ export class GuiController {
             // Keep the mutation lane owned until that handler actually settles.
             this.guard(epoch, deadline);
             // Read while the control is still held: a gesture of the user ends
-            // the lease, so a connection they open meanwhile is never answered.
-            let left: number | undefined;
-            if (h.guiTarget && (intent === 'connect' || intent === 'disconnect' || (intent === 'navigate' && args.panel === 'remote'))) {
+            // the lease, and nothing is answered. A disconnect answers none
+            // either: a connect already on its way can have installed behind it.
+            if (h.guiTarget && intent === 'connect') {
                 left = await Promise.race([
                     h.guiTarget().catch(() => undefined),
                     new Promise<undefined>(resolve => setTimeout(resolve, Math.max(0, Math.min(2000, deadline - Date.now() - 100)))),

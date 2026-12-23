@@ -65,7 +65,7 @@ describe('a gui_run of the turn', () => {
     const leaves = (open: { epoch: number | null }, epoch: number) =>
         async () => { open.epoch = epoch; return { ok: true, gui_target: epoch }; };
 
-    it.each(['connect', 'disconnect', 'navigate'])('%s moves the turn to the target it answers', async (intent) => {
+    it.each(['connect', 'navigate'])('%s moves the turn to the target it answers', async (intent) => {
         const { open, targets } = backend(4);
         targets.start('turn-1');
         await targets.followGuiRun('turn-1', leaves(open, 5));

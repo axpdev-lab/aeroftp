@@ -16,10 +16,10 @@ export interface TurnTargets {
     start(turn: string): void;
     of(turn: string | null | undefined): Promise<number | undefined>;
     /**
-     * Runs a `gui_run` of the turn. One that connects, disconnects or opens
-     * another remote folder answers with the target it left open, read while
-     * it still held the control, and the turn goes on there. The target is
-     * taken out of the result.
+     * Runs a `gui_run` of the turn. One that connects, or whose navigation
+     * moves the target, answers with the one it left, and the turn goes on
+     * there; after a disconnect it stays on the one that was closed. The
+     * target is taken out of the result.
      */
     followGuiRun(turn: string | null | undefined, run: () => Promise<unknown>): Promise<unknown>;
     end(): void;

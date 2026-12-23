@@ -449,8 +449,8 @@ struct Reply {
     /// What to change in a refused request: a field and what it accepts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     detail: Option<String>,
-    /// The connection a connect, a disconnect or a remote navigate left open,
-    /// read while the page still held the control: what the turn goes on with.
+    /// The connection a connect left open, or the target a remote navigate
+    /// moved itself: what the turn goes on with.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     gui_target: Option<u64>,
     snapshot: Snapshot,

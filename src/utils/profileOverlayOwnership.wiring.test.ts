@@ -27,7 +27,7 @@ function signal<T>() {
   return { promise, resolve };
 }
 
-async function activation(hold?: string, setup?: 'generation-error' | 'missing-uuid' | 'uuid-error') {
+async function activation(hold?: string, setup?: 'generation-error' | 'missing-uuid' | 'uuid-error', heldGeneration?: number) {
   let current = true;
   const reached = signal<void>();
   const released = signal<void>();
@@ -86,11 +86,17 @@ async function activation(hold?: string, setup?: 'generation-error' | 'missing-u
     useLatestCallback: <F,>(fn: F) => fn,
   };
   const { code } = await transformWithOxc(source, 'overlay-ownership.ts');
-  const run: Promise<unknown> = new Function(...Object.keys(context), `return (async () => { ${code}\n return maybeAutoUnlockProfileOverlay('old_profile', isCurrent); })();`)(...Object.values(context));
+  const run: Promise<unknown> = new Function(...Object.keys(context), `return (async () => { ${code}\n return maybeAutoUnlockProfileOverlay('old_profile', isCurrent, ${heldGeneration}); })();`)(...Object.values(context));
   return { logRef: context.overlayLogIdRef, run, calls, effects, reached, released, leave: () => { current = false; }, installed: () => installedId, replace: () => { installedId = 'newer'; } };
 }
 
 describe('overlay activation owns every asynchronous boundary', () => {
+  it('works on the connection its caller checked, not on the one open when it starts', async () => {
+    const op = await activation(undefined, undefined, 41);
+    await op.run;
+    expect(op.calls.map(c => c.command)).not.toContain('provider_connection_generation');
+    expect(op.calls.find(c => c.command === 'provider_arm_crypt_capability')?.args).toEqual({ expectedGeneration: 41 });
+  });
   it.each(['profiles', 'password', 'keyfile', 'arm', 'salt', 'apply', 'view', 'cd'])('does not dispatch or publish old state after a switch during %s', async (hold) => {
     const op = await activation(hold);
     await op.reached.promise;

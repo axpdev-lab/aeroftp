@@ -57,7 +57,7 @@ function scope(server: ReturnType<typeof backend>, more: Record<string, unknown>
         overlayUnlockInFlightRef: { current: false }, showToastNotifications: false, ...more,
     };
 }
-type Navigate = (path: string, protocol?: string, plain?: boolean, target?: number) => Promise<string | null>;
+type Navigate = (path: string, protocol?: string, plain?: boolean, target?: number, moved?: (target: number) => void) => Promise<string | null>;
 type Disconnect = (reason?: string, target?: number) => Promise<boolean>;
 
 describe('a gui_run of AeroAgent on a connection that is no longer the one of its turn', () => {
@@ -92,7 +92,9 @@ describe('a gui_run of AeroAgent on a connection that is no longer the one of it
         it('follows the target its own step moved', async () => {
             const server = backend();
             const navigate = await load<Navigate>('changeRemoteDirectory', scope(server, leaving));
-            expect(await navigate('/a', undefined, false, 4)).toBe('/a');
+            const moved = vi.fn();
+            expect(await navigate('/a', undefined, false, 4, moved)).toBe('/a');
+            expect(moved).toHaveBeenCalledExactlyOnceWith(5);
             expect(server.done).toEqual(['provider_clear_crypt_overlay', 'provider_change_dir']);
         });
 
@@ -113,15 +115,40 @@ describe('a gui_run of AeroAgent on a connection that is no longer the one of it
                     return answer;
                 },
             }));
-            expect(await navigate('/a', undefined, false, 4)).toBeNull();
+            const moved = vi.fn();
+            expect(await navigate('/a', undefined, false, 4, moved)).toBeNull();
             expect(server.done).toEqual(['provider_clear_crypt_overlay']);
+            expect(moved).not.toHaveBeenCalled();
+        });
+    });
+
+    describe('coming back into an encrypted folder', () => {
+        const entering = { rawActiveCryptOverlay: () => ({ prefix: 'aerocrypt_provider' }), activeBoundRemoteScope: '/enc', sessions: [{ id: 's', savedServerId: 'p' }], activeSessionId: 's',
+            isWithinCryptScope: (bound: string, path: string) => path.startsWith(bound), logger: { debug: vi.fn(), warn: vi.fn() } };
+
+        it('puts the overlay on the connection of the turn, and follows the target that moved', async () => {
+            const server = backend();
+            const unlock = vi.fn(async (_id: string, _current: () => boolean, generation?: number) => { server.open.epoch += 2; return { vaultId: 'v', prefix: 'aerocrypt_provider', generation }; });
+            const navigate = await load<Navigate>('changeRemoteDirectory', scope(server, { ...entering, maybeAutoUnlockProfileOverlay: unlock }));
+            const moved = vi.fn();
+            expect(await navigate('/enc', undefined, false, 4, moved)).toBe('/enc');
+            expect(unlock).toHaveBeenCalledExactlyOnceWith('p', expect.any(Function), 1);
+            expect(moved).toHaveBeenCalledExactlyOnceWith(6);
+        });
+
+        it('opens nothing on a connection that came in during it', async () => {
+            const server = backend();
+            const unlock = async (_id: string, _current: () => boolean, generation?: number) => { server.replaced(); return { vaultId: 'v', prefix: 'aerocrypt_provider', generation }; };
+            const navigate = await load<Navigate>('changeRemoteDirectory', scope(server, { ...entering, maybeAutoUnlockProfileOverlay: unlock }));
+            expect(await navigate('/enc', undefined, false, 4)).toBeNull();
+            expect(server.done).toEqual([]);
         });
     });
 });
 
 it('every gui_run handler on the remote panel passes the target of the turn', () => {
     const handlers = app.slice(app.indexOf('    aeroSyncCompare: async target =>'), app.indexOf('    ...createSettingsHandlers({'));
-    expect(handlers).toContain('!!(rcloneCryptVaultId || aeroCryptVaultId), guiTarget)');
+    expect(handlers).toContain('!!(rcloneCryptVaultId || aeroCryptVaultId), guiTarget, moved)');
     expect(handlers).toContain('{ epoch: target, check: () => {} }');
     expect(handlers).toContain("disconnectFromFtp('button', target)");
     expect(handlers).toContain('captureGuiTarget(() => {}) !== target');
