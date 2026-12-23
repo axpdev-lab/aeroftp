@@ -801,6 +801,21 @@ impl FtpProvider {
             .is_some_and(crate::providers::types::os_error_kind_closes_the_session)
     }
 
+    /// Whether a failed `SIZE` may redial and be asked once more: what any read
+    /// may ([`Self::read_may_redial`]), or a session the server ended instead
+    /// of answering, with a 421 or by closing it without a reply (suppaftp's
+    /// words). The question moves no data, so asking again repeats nothing.
+    fn size_may_redial(err: &ProviderError) -> bool {
+        Self::read_may_redial(err)
+            || match err {
+                ProviderError::FtpRefused { code, .. } => *code == 421,
+                ProviderError::ServerError(msg) => {
+                    msg.contains("connection closed before the end of the response")
+                }
+                _ => false,
+            }
+    }
+
     /// The part of [`Self::is_stale_data_connection_error`] that says the
     /// session was out of step before anything was sent: a data connection
     /// still open from an earlier operation (425 / "already open") or a
@@ -2930,7 +2945,7 @@ impl StorageProvider for FtpProvider {
             self.ensure_connected().await?;
             match self.size_inner(path).await {
                 Ok(size) => Ok(size),
-                Err(err) if Self::read_may_redial(&err) => {
+                Err(err) if Self::size_may_redial(&err) => {
                     self.reconnect_after_data_error("SIZE", path, &err).await?;
                     self.size_inner(path).await
                 }
@@ -11514,7 +11529,8 @@ mod transfer_verdict_tests {
     /// `/held-N-then-M.bin` (N the first time, M later, and so on), so a test
     /// states in the name what the server holds. A size of `silence` is never
     /// answered; `gone` is a 421, after which the server closes the session
-    /// (see `serve`). Any other path gets no size.
+    /// (see `serve`), and `hangup` closes it without a word. Any other path
+    /// gets no size.
     fn held_size_reply(line: &str, log: &[String]) -> String {
         let sizes = line
             .split_once("/held-")
@@ -11554,7 +11570,10 @@ mod transfer_verdict_tests {
                 "PASS" => "230 logged in\r\n".to_string(),
                 "PWD" => "257 \"/\" is current\r\n".to_string(),
                 "REST" => "350 restarting\r\n".to_string(),
-                "SIZE" => held_size_reply(&line, &log.lock().unwrap()),
+                "SIZE" => match held_size_reply(&line, &log.lock().unwrap()) {
+                    hangup if hangup.contains("hangup") => return,
+                    reply => reply,
+                },
                 "PASV" => format!(
                     "227 Entering Passive Mode (127,0,0,1,{},{})\r\n",
                     data_port / 256,
@@ -12477,6 +12496,30 @@ mod transfer_verdict_tests {
                 );
             }
             assert!(provider.stream.is_some(), "{ask}: no session was dialled");
+        }
+    }
+
+    /// A session the server ends instead of answering a SIZE, with a 421 or
+    /// without a word, is dialled again and the question asked once more. A
+    /// server that ends that one too has given no size.
+    #[tokio::test]
+    async fn a_size_is_asked_again_when_the_server_ends_the_session() {
+        let (port, _) = scripted_server(Script {
+            retr_payload: Vec::new(),
+            retr_reply: "",
+            retr_reply_after_early_close: "",
+            stor_reply: "226 done\r\n",
+            stor_stalls: false,
+            stor_abor_late: false,
+        })
+        .await;
+        for end in ["gone", "hangup"] {
+            let mut provider = connected(port).await;
+            let back = provider.size(&format!("/held-{end}-then-10.bin")).await;
+            assert_eq!(back.expect(end), 10);
+            let ended_again = format!("/held-{end}-then-{end}-then-10.bin");
+            let lost = provider.size(&ended_again).await;
+            assert!(lost.is_err(), "{end}: {lost:?}");
         }
     }
 
