@@ -2536,7 +2536,7 @@ mod tests {
     #[test]
     fn s3_provider_from_endpoint_neon_uses_a_domain_boundary() {
         for endpoint in [
-            "https://br-misty-pine-bagvej1p.storage.c-8.eu-central-1.aws.neon.tech",
+            "https://br-quiet-river-a1b2c3d4.storage.c-1.eu-central-1.aws.neon.tech",
             "br-x.storage.c-1.us-east-1.aws.neon.tech",
             "https://br-x.storage.c-1.us-east-1.aws.neon.tech:443/bucket",
             "https://aws.neon.tech",
