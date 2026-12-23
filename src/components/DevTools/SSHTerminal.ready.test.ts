@@ -25,6 +25,7 @@ const backend = vi.hoisted(() => ({
     closed: [] as string[],
     hosts: [] as string[],
     notices: [] as string[],
+    notes: [] as string[],
 }));
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(async (command: string, args?: unknown) => {
     if (command.startsWith('ssh_shell_')) backend.steps.push(command);
@@ -67,7 +68,7 @@ vi.mock('@xterm/xterm', () => ({ Terminal: class {
     focus() {}
     refresh() {}
     dispose() {}
-    write() {}
+    write(text: string) { if (text.includes('executed')) backend.notes.push(text); }
     clear() { backend.steps.push('clear'); }
     writeln(line: string) {
         if (line.includes('Error')) backend.steps.push(line);
@@ -98,6 +99,7 @@ beforeEach(() => {
     backend.closed = [];
     backend.hosts = [];
     backend.notices = [];
+    backend.notes = [];
     host = document.createElement('div');
     document.body.append(host);
     root = createRoot(host);
@@ -563,6 +565,13 @@ it.each([false, true])('sends a command once to the SSH tab in view while a prog
         vi.useRealTimers();
     }
 });
+
+it.each([['normal', 1], ['alternate', 0]])('notes what the agent ran, but not over the screen of a program (%s)', (type, notes) => withLocalShell(async () => {
+    backend.screens[0].active.type = type;
+    await act(async () => sendTerminalCommand({ command: 'uname', displayOnly: true }));
+    expect(backend.notes).toHaveLength(notes);
+    expect(written()).toEqual([]);
+}));
 
 it('joins no command to a text nobody has submitted in an SSH tab, and says so', async () => {
     vi.useFakeTimers();

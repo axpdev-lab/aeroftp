@@ -1216,7 +1216,8 @@ export const SSHTerminal: React.FC<SSHTerminalProps> = ({
                     : Array.from(connectedTabs.current)[0] || null;
                 if (targetTab) {
                     const xterm = xtermInstances.current.get(targetTab);
-                    if (xterm) {
+                    // Not over the screen of a program; the chat shows it too.
+                    if (xterm && xterm.buffer.active.type !== 'alternate') {
                         // Display as dim comment: ANSI dim (2m) + reset (0m)
                         xterm.write(`\r\n\x1b[2m# [AeroAgent] executed: ${command}\x1b[0m\r\n`);
                     }
