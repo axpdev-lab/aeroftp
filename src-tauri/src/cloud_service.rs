@@ -18209,6 +18209,55 @@ pub(crate) mod baseline_tests {
         });
     }
 
+    /// A file that kept changing while it uploaded never had one content on
+    /// both sides. Gone from one side afterwards, it is copied back: the other
+    /// side may hold edits that were never sent. One that settled is still
+    /// deleted, on either side.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_file_that_never_settled_is_not_deleted() {
+        with_scratch_index(async {
+            for (remote_gone, settled) in
+                [(true, false), (false, false), (true, true), (false, true)]
+            {
+                let local = tempfile::tempdir().unwrap();
+                let mut provider = MemoryProvider::default();
+                let names = ["keep.txt", "moving.txt"];
+                synced_in_setup(&mut provider, local.path(), Some("one"), &names).await;
+                let root = local.path().to_string_lossy().into_owned();
+                let mut index = crate::sync::load_sync_index(&root, GONE_REMOTE)
+                    .unwrap()
+                    .unwrap();
+                if !settled {
+                    index.files.get_mut("moving.txt").unwrap().modified = Some(UNSETTLED_BASELINE);
+                }
+                crate::sync::save_sync_index(&index).unwrap();
+                let here = local.path().join("moving.txt");
+                let there = format!("{GONE_REMOTE}/moving.txt");
+                if remote_gone {
+                    provider.stored.remove(&there).unwrap();
+                } else {
+                    std::fs::remove_file(&here).unwrap();
+                }
+                // The copy left holds an edit the other side never had.
+                let edit = b"an edit never sent".as_slice();
+                if !settled && remote_gone {
+                    std::fs::write(&here, edit).unwrap();
+                } else if !settled {
+                    provider.put(&there, edit);
+                }
+                let next = full_cycle(&mut provider, setup_config(local.path(), Some("one"))).await;
+                assert!(next.errors.is_empty(), "{:?}", next.errors);
+                let case = format!("gone from the remote: {remote_gone}, settled: {settled}");
+                assert_eq!(next.deleted, u32::from(settled), "{case}");
+                let kept = (!settled).then_some(edit);
+                assert_eq!(std::fs::read(&here).ok().as_deref(), kept, "{case}");
+                let sent = provider.stored.get(&there).map(|(content, _)| &content[..]);
+                assert_eq!(sent, kept, "{case}");
+            }
+        });
+    }
+
     /// The app stops after the new setup took over the index and before any
     /// transfer. The restart finds an index of its own setup, in which the file
     /// on one side only is still history: it is copied, not deleted.

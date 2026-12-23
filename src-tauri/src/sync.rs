@@ -5935,9 +5935,20 @@ pub fn classify_with_summary(
         // Also withhold deletion authority whenever an active recovery fence
         // matched this one-sided row so an interrupted alias transfer copies
         // rather than deleting the surviving side (7Abf1T).
+        // An unsettled upload proves no content both sides had: gone from one
+        // side, the other may hold edits that were never sent, so it is
+        // copied too.
+        let one_sided = local.is_some() != remote.is_some();
         let previously_synced = matched_recovery_keys.is_empty()
             && baseline_key.is_some_and(|key| {
-                index.is_none_or(|index| !index.history_only_keys.contains(key))
+                index.is_none_or(|index| {
+                    !index.history_only_keys.contains(key)
+                        && !(one_sided
+                            && index
+                                .files
+                                .get(key)
+                                .is_some_and(|entry| entry.modified == Some(UNSETTLED_BASELINE)))
+                })
             });
 
         // Read before the push below moves `status` into the row.
