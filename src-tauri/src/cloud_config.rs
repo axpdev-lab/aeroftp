@@ -183,7 +183,8 @@ pub struct CloudConfig {
     pub sync_direction: crate::sync::CompareDirection,
     /// For send-only / receive-only: when true (default), do not propagate
     /// deletes toward the read side (additive backup semantics). When false
-    /// the folder acts as a mirror and will delete on the target side.
+    /// the folder acts as a mirror and will delete on the target side, except
+    /// a copy edited there since the last sync, which stays.
     #[serde(default = "default_preserve_remote_deletes")]
     pub preserve_remote_deletes: bool,
     /// One-way Update keeps newer destinations; deletion requires a proven Cloud

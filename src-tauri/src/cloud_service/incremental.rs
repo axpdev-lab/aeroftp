@@ -27,9 +27,9 @@ use crate::cloud_config::{CloudConfig, CloudSyncStatus};
 use crate::credential_store;
 use crate::providers::{ProviderError, RemoteEntry, StorageProvider};
 use crate::sync::{
-    build_comparison_results_with_index, decide_sync_action, local_changed_since,
-    normalize_relative_key, save_sync_index, CompareDirection, CompareOptions, FileComparison,
-    FileInfo, SyncAction, SyncIndex, SyncIndexEntry, SyncStatus, SYNC_INDEX_VERSION,
+    classify_with_summary, decide_sync_action, local_changed_since, normalize_relative_key,
+    save_sync_index, CompareDirection, CompareOptions, FileComparison, FileInfo, SyncAction,
+    SyncIndex, SyncIndexEntry, SyncStatus, SYNC_INDEX_VERSION,
 };
 use crate::sync_ignore::AeroIgnore;
 use chrono::{DateTime, Utc};
@@ -1156,8 +1156,8 @@ impl CloudService {
             super::log_size_only_window("AeroCloud", &config, options.modify_window);
         }
         self.remember_unsettled(Some(&index));
-        let mut comparisons =
-            build_comparison_results_with_index(locals, remotes, &options, Some(&index));
+        let report = classify_with_summary(locals, remotes, &options, Some(&index));
+        let mut comparisons = report.differences;
         // A new child is absent from the remote inventory, so pairing keeps
         // the local spelling. The parent projection above is where the bytes
         // belong. A row that already names another remote path is left as the
@@ -1212,7 +1212,8 @@ impl CloudService {
         };
 
         // A local file whose remote copy is gone reads as deleted on the
-        // remote: a remote change, left to the full scan and its gate.
+        // remote: a remote change, left to the full scan and its gate. One
+        // edited here since is not such a row: it is sent.
         let (deferred, mut comparisons): (Vec<FileComparison>, Vec<FileComparison>) =
             comparisons.into_iter().partition(|c| {
                 self.resolve_action(&config, c, update_policy) == SyncAction::DeleteLocal
@@ -1304,6 +1305,8 @@ impl CloudService {
             }
         }
 
+        // Identical, so never executed, but the baseline has to learn them.
+        done.extend(report.mirrored);
         let mut files = self.post_sync_baseline(&done, &config, Some(&index), update_policy);
         for key in gone_on_both {
             files.remove(&key);

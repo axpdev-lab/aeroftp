@@ -217,8 +217,8 @@ struct SyncPlan {
     inspection_errors: Vec<String>,
     remote_observations: HashMap<String, CloudRemoteObservation>,
     comparisons: Vec<FileComparison>,
-    /// Identical files with two spellings. Not executed. The baseline records
-    /// them so the watcher can stat the remote object.
+    /// Identical files the baseline has to learn (see
+    /// [`crate::sync::CompareReport::mirrored`]). Not executed.
     mirrored: Vec<FileComparison>,
     index: Option<SyncIndex>,
     local_str: String,
@@ -448,6 +448,9 @@ pub struct CloudService {
     keepboth_restored: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     #[cfg(test)]
     before_keepboth_rename: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Runs between the archiving of a local file and its deletion.
+    #[cfg(test)]
+    before_local_delete: Option<Arc<dyn Fn() + Send + Sync>>,
     #[cfg(test)]
     before_intent_begin: Option<Arc<dyn Fn() + Send + Sync>>,
     #[cfg(test)]
@@ -570,6 +573,8 @@ impl CloudService {
             #[cfg(test)]
             before_keepboth_rename: None,
             #[cfg(test)]
+            before_local_delete: None,
+            #[cfg(test)]
             before_intent_begin: None,
             #[cfg(test)]
             before_index_save: None,
@@ -665,6 +670,17 @@ impl CloudService {
             modified: meta.modified().ok().map(DateTime::<Utc>::from),
             identity,
         })
+    }
+
+    /// Whether the file at `path` is still the one the scan listed in `row`.
+    /// One that changed since, or cannot be read, is not.
+    fn local_file_is_as_scanned(path: &Path, row: &FileComparison) -> bool {
+        let (Some(scanned), Ok(now)) = (&row.local_info, std::fs::symlink_metadata(path)) else {
+            return false;
+        };
+        now.is_file()
+            && now.len() == scanned.size
+            && now.modified().ok().map(DateTime::<Utc>::from) == scanned.modified
     }
 
     /// Wait until `path` has been left alone for `window`, until `deadline`
@@ -4845,8 +4861,29 @@ impl CloudService {
                 }
                 let local_path = config.local_folder.join(local_rel);
                 if local_path.exists() {
-                    self.revoke_cloud_receipt(comparison);
                     archive_before_propagated_delete(config, &local_path);
+                    #[cfg(test)]
+                    if let Some(hook) = &self.before_local_delete {
+                        hook();
+                    }
+                    // Read last: archiving a large file takes time.
+                    if !Self::local_file_is_as_scanned(&local_path, comparison) {
+                        if config.update_only
+                            && config.sync_direction == CompareDirection::RemoteToLocal
+                        {
+                            self.withhold_review_update(
+                                comparison,
+                                "Destination changed after the scan; kept for review in AeroSync",
+                            );
+                        } else {
+                            self.withhold_update(
+                                comparison,
+                                "Changed after the scan; kept for the next cycle",
+                            );
+                        }
+                        return Ok(SyncAction::Skip);
+                    }
+                    self.revoke_cloud_receipt(comparison);
                     std::fs::remove_file(&local_path)
                         .map_err(|e| format!("Delete propagation (local) failed: {}", e))?;
                     tracing::info!(
@@ -18254,6 +18291,431 @@ pub(crate) mod baseline_tests {
                 assert_eq!(std::fs::read(&here).ok().as_deref(), kept, "{case}");
                 let sent = provider.stored.get(&there).map(|(content, _)| &content[..]);
                 assert_eq!(sent, kept, "{case}");
+            }
+        });
+    }
+
+    /// A file edited on one side and deleted on the other: the edit is copied
+    /// back, whichever side holds it, even when its size is the same. An
+    /// unedited file is still deleted, also when it was received, and on a
+    /// server that dates a file by its upload.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_edit_outlives_a_deletion_on_the_other_side() {
+        with_scratch_index(async {
+            let old = DateTime::<Utc>::from_timestamp(1_700_000_000, 0).unwrap();
+            let set_time = |file: &std::path::Path, time: DateTime<Utc>| {
+                filetime::set_file_mtime(
+                    file,
+                    filetime::FileTime::from_unix_time(time.timestamp(), 0),
+                )
+                .unwrap();
+            };
+            let mut wrong = Vec::new();
+            for origin in ["sent", "dated by the server", "received"] {
+                for remote_gone in [true, false] {
+                    for edit in [None, Some("a longer edit"), Some("NOTE.TXT")] {
+                        let local = tempfile::tempdir().unwrap();
+                        let mut provider = MemoryProvider::default();
+                        let config = setup_config(local.path(), Some("one"));
+                        let here = local.path().join("note.txt");
+                        let there = format!("{GONE_REMOTE}/note.txt");
+                        std::fs::write(local.path().join("keep.txt"), "keep").unwrap();
+                        if origin == "received" {
+                            provider.put_at(&there, b"note.txt", old);
+                        } else {
+                            std::fs::write(&here, "note.txt").unwrap();
+                            set_time(&here, old);
+                        }
+                        let first = full_cycle(&mut provider, config.clone()).await;
+                        assert!(first.errors.is_empty(), "{:?}", first.errors);
+                        if origin == "dated by the server" {
+                            let root = local.path().to_string_lossy().into_owned();
+                            let index = crate::sync::load_sync_index(&root, GONE_REMOTE)
+                                .unwrap()
+                                .unwrap();
+                            let ended = index.files["note.txt"].uploaded_at.unwrap();
+                            provider.put_at(&there, b"note.txt", ended);
+                        }
+
+                        if remote_gone {
+                            provider.stored.remove(&there).unwrap();
+                            if let Some(edit) = edit {
+                                std::fs::write(&here, edit).unwrap();
+                                set_time(&here, old + chrono::Duration::seconds(1000));
+                            }
+                        } else {
+                            std::fs::remove_file(&here).unwrap();
+                            if let Some(edit) = edit {
+                                let later = Utc::now() + chrono::Duration::seconds(60);
+                                provider.put_at(&there, edit.as_bytes(), later);
+                            }
+                        }
+                        let next = full_cycle(&mut provider, config).await;
+                        assert!(next.errors.is_empty(), "{:?}", next.errors);
+                        let left = std::fs::read(&here).ok();
+                        let sent = provider
+                            .stored
+                            .get(&there)
+                            .map(|(content, _)| content.clone());
+                        let kept = edit.map(|edit| edit.as_bytes().to_vec());
+                        if (next.deleted, &left, &sent) != (u32::from(edit.is_none()), &kept, &kept)
+                        {
+                            wrong.push(format!(
+                                "{origin}, gone from the remote: {remote_gone}, edit: {edit:?}: {} deleted",
+                                next.deleted
+                            ));
+                        }
+                    }
+                }
+            }
+            assert!(wrong.is_empty(), "{wrong:#?}");
+        });
+    }
+
+    /// The same new version put on both sides without AeroCloud (sent by hand,
+    /// or restored from the same copy) is what both sides hold: deleted on one
+    /// side after a cycle saw it, it is deleted on the other.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_version_put_on_both_sides_by_hand_is_history_again() {
+        with_scratch_index(async {
+            for remote_gone in [true, false] {
+                let local = tempfile::tempdir().unwrap();
+                let mut provider = MemoryProvider::default();
+                let names = ["keep.txt", "note.txt"];
+                synced_in_setup(&mut provider, local.path(), Some("one"), &names).await;
+                let config = setup_config(local.path(), Some("one"));
+                let here = local.path().join("note.txt");
+                let there = format!("{GONE_REMOTE}/note.txt");
+                let time = DateTime::<Utc>::from_timestamp(1_700_000_000, 0).unwrap();
+                std::fs::write(&here, "a new version").unwrap();
+                stamp(&here, 1_700_000_000);
+                provider.put_at(&there, b"a new version", time);
+                let seen = full_cycle(&mut provider, config.clone()).await;
+                assert!(seen.errors.is_empty(), "{:?}", seen.errors);
+                assert_eq!((seen.uploaded, seen.downloaded, seen.deleted), (0, 0, 0));
+
+                if remote_gone {
+                    provider.stored.remove(&there).unwrap();
+                } else {
+                    std::fs::remove_file(&here).unwrap();
+                }
+                let next = full_cycle(&mut provider, config).await;
+                assert!(next.errors.is_empty(), "{:?}", next.errors);
+                assert_eq!(next.deleted, 1, "gone from the remote: {remote_gone}");
+                assert!(!here.exists() && !provider.stored.contains_key(&there));
+            }
+        });
+    }
+
+    /// The version put on both sides by hand was not uploaded by AeroCloud. If
+    /// it is dated before the last upload, an edit made on the server dated
+    /// between the two is an edit, not the server's stamp on that upload.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_version_put_by_hand_forgets_the_last_upload() {
+        with_scratch_index(async {
+            let first_at = 1_700_000_000;
+            let local = tempfile::tempdir().unwrap();
+            let mut provider = MemoryProvider::default();
+            let config = setup_config(local.path(), Some("one"));
+            let here = local.path().join("note.txt");
+            let there = format!("{GONE_REMOTE}/note.txt");
+            let at = |secs| DateTime::<Utc>::from_timestamp(secs, 0).unwrap();
+            std::fs::write(local.path().join("keep.txt"), "keep").unwrap();
+            std::fs::write(&here, "version1").unwrap();
+            stamp(&here, first_at);
+            let first = full_cycle(&mut provider, config.clone()).await;
+            assert!(first.errors.is_empty(), "{:?}", first.errors);
+
+            // The same size every time: only the dates tell them apart.
+            std::fs::write(&here, "version2").unwrap();
+            stamp(&here, first_at + 1000);
+            provider.put_at(&there, b"version2", at(first_at as i64 + 1000));
+            let seen = full_cycle(&mut provider, config.clone()).await;
+            assert!(seen.errors.is_empty(), "{:?}", seen.errors);
+            assert_eq!((seen.uploaded, seen.downloaded, seen.deleted), (0, 0, 0));
+
+            provider.put_at(&there, b"version3", at(first_at as i64 + 2000));
+            std::fs::remove_file(&here).unwrap();
+            let next = full_cycle(&mut provider, config).await;
+            assert!(next.errors.is_empty(), "{:?}", next.errors);
+            assert_eq!(next.deleted, 0);
+            assert_eq!(provider.stored[&there].0, b"version3");
+            assert_eq!(std::fs::read(&here).unwrap(), b"version3");
+        });
+    }
+
+    /// Two files whose names differ only in Unicode form, and an old index that
+    /// maps one onto the other. The version equal across the two names is not
+    /// the history of either file: the remote edit is still read as one.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_version_equal_under_another_spelling_is_not_history() {
+        with_scratch_index(async {
+            let (decomposed, composed) = ("cafe\u{301}.txt", "caf\u{e9}.txt");
+            let local = tempfile::tempdir().unwrap();
+            let mut provider = MemoryProvider::default();
+            let config = setup_config(local.path(), None);
+            for (name, content, secs) in [
+                (decomposed, "version2", 2_000_u64),
+                (composed, "one1", 1_000),
+            ] {
+                std::fs::write(local.path().join(name), content).unwrap();
+                stamp(&local.path().join(name), secs);
+            }
+            let at = |secs| DateTime::<Utc>::from_timestamp(secs, 0).unwrap();
+            let there = |name: &str| format!("{GONE_REMOTE}/{name}");
+            provider.put_at(&there(composed), b"version2", at(2_000));
+            provider.put_at(&there(decomposed), b"another file 123", at(4_000));
+            let root = local.path().to_string_lossy().into_owned();
+            let mut index = SyncIndex::new(root, GONE_REMOTE.into());
+            index.files.insert(
+                decomposed.into(),
+                SyncIndexEntry {
+                    size: 4,
+                    modified: Some(at(1_000)),
+                    is_dir: false,
+                    uploaded_at: None,
+                },
+            );
+            index
+                .remote_spellings
+                .insert(decomposed.into(), composed.into());
+            crate::sync::save_sync_index(&index).unwrap();
+
+            let svc = CloudService::new();
+            svc.init(config.clone()).await;
+            let plan = svc
+                .build_sync_plan_with_provider(&mut provider, &config, false)
+                .await
+                .unwrap();
+            let row = plan
+                .comparisons
+                .iter()
+                .find(|row| row.relative_path == composed)
+                .unwrap();
+            assert_eq!(row.status, SyncStatus::RemoteNewer);
+        });
+    }
+
+    /// A cycle that ends with an error records nothing, not even a version it
+    /// saw on both sides. The next clean one does.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_failed_cycle_does_not_record_a_version_put_by_hand() {
+        with_scratch_index(async {
+            let local = tempfile::tempdir().unwrap();
+            let mut provider = MemoryProvider::default();
+            let names = ["keep.txt", "note.txt"];
+            synced_in_setup(&mut provider, local.path(), Some("one"), &names).await;
+            let config = setup_config(local.path(), Some("one"));
+            let root = local.path().to_string_lossy().into_owned();
+            let recorded = || {
+                let index = crate::sync::load_sync_index(&root, GONE_REMOTE)
+                    .unwrap()
+                    .unwrap();
+                index.files["note.txt"].size
+            };
+            assert_eq!(recorded(), 8);
+            std::fs::write(local.path().join("note.txt"), "a new version").unwrap();
+            stamp(&local.path().join("note.txt"), 1_700_000_000);
+            let time = DateTime::<Utc>::from_timestamp(1_700_000_000, 0).unwrap();
+            provider.put_at(&format!("{GONE_REMOTE}/note.txt"), b"a new version", time);
+
+            std::fs::write(local.path().join("fails.txt"), "x").unwrap();
+            provider.fail_upload_path = Some(format!("{GONE_REMOTE}/fails.txt"));
+            let failed = full_cycle(&mut provider, config.clone()).await;
+            assert_eq!(failed.errors.len(), 1, "{:?}", failed.errors);
+            assert_eq!(recorded(), 8, "nothing recorded");
+
+            provider.fail_upload_path = None;
+            let clean = full_cycle(&mut provider, config).await;
+            assert!(clean.errors.is_empty(), "{:?}", clean.errors);
+            assert_eq!(recorded(), 13);
+        });
+    }
+
+    /// A one-way mirror deletes at the destination what left the source, but
+    /// not a copy edited there since: it stays, cycle after cycle.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_mirror_keeps_a_copy_edited_at_the_destination() {
+        with_scratch_index(async {
+            for to_remote in [true, false] {
+                for edited in [true, false] {
+                    let local = tempfile::tempdir().unwrap();
+                    let mut provider = MemoryProvider::default();
+                    let config = CloudConfig {
+                        sync_direction: if to_remote {
+                            CompareDirection::LocalToRemote
+                        } else {
+                            CompareDirection::RemoteToLocal
+                        },
+                        preserve_remote_deletes: false,
+                        ..setup_config(local.path(), Some("one"))
+                    };
+                    let here = local.path().join("note.txt");
+                    let there = format!("{GONE_REMOTE}/note.txt");
+                    for name in ["keep.txt", "note.txt"] {
+                        if to_remote {
+                            std::fs::write(local.path().join(name), "sent").unwrap();
+                        } else {
+                            provider.put(&format!("{GONE_REMOTE}/{name}"), b"sent");
+                        }
+                    }
+                    let first = full_cycle(&mut provider, config.clone()).await;
+                    assert!(first.errors.is_empty(), "{:?}", first.errors);
+                    assert_eq!(first.uploaded + first.downloaded, 2);
+
+                    if to_remote {
+                        std::fs::remove_file(&here).unwrap();
+                    } else {
+                        provider.stored.remove(&there).unwrap();
+                    }
+                    if edited && to_remote {
+                        provider.put(&there, b"edited there");
+                    } else if edited {
+                        std::fs::write(&here, "edited here").unwrap();
+                    }
+                    let case = format!("to the remote: {to_remote}, edited: {edited}");
+                    for cycle in 0..2 {
+                        let next = full_cycle(&mut provider, config.clone()).await;
+                        assert!(next.errors.is_empty(), "{:?}", next.errors);
+                        assert_eq!(
+                            (next.uploaded, next.downloaded, next.deleted),
+                            (0, 0, u32::from(!edited && cycle == 0)),
+                            "{case}"
+                        );
+                        assert_eq!(here.exists(), edited && !to_remote, "{case}");
+                        let left = provider.stored.contains_key(&there);
+                        assert_eq!(left, edited && to_remote, "{case}");
+                    }
+                }
+            }
+        });
+    }
+
+    /// In one-way Update a destination that changed after the scan is kept for
+    /// the user to review, with its receipt, as one that changed before it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_update_destination_changed_after_the_scan_is_kept_for_review() {
+        with_scratch_index(async {
+            let local = tempfile::tempdir().unwrap();
+            let mut provider = MemoryProvider::default();
+            let config = CloudConfig {
+                sync_direction: CompareDirection::RemoteToLocal,
+                preserve_remote_deletes: false,
+                update_only: true,
+                ..setup_config(local.path(), Some("one"))
+            };
+            for name in ["keep.txt", "note.txt"] {
+                provider.put(&format!("{GONE_REMOTE}/{name}"), b"sent");
+            }
+            let first = full_cycle(&mut provider, config.clone()).await;
+            assert!(first.errors.is_empty(), "{:?}", first.errors);
+            provider.stored.remove(&format!("{GONE_REMOTE}/note.txt"));
+
+            let mut svc = CloudService::new();
+            let here = local.path().join("note.txt");
+            let file = here.clone();
+            svc.before_local_delete = Some(Arc::new(move || {
+                std::fs::write(&file, "edited while it was archived").unwrap();
+            }));
+            svc.init(config.clone()).await;
+            let plan = svc
+                .build_sync_plan_with_provider(&mut provider, &config, false)
+                .await
+                .unwrap();
+            let row = plan
+                .comparisons
+                .iter()
+                .find(|row| row.relative_path == "note.txt")
+                .unwrap();
+            assert_eq!(
+                svc.resolve_action(&config, row, plan.update_policy),
+                SyncAction::DeleteLocal
+            );
+            let done = svc
+                .process_comparison_with_provider(&mut provider, &config, row, plan.update_policy)
+                .await
+                .unwrap();
+            assert_eq!(done, SyncAction::Skip);
+            assert_eq!(
+                std::fs::read(&here).unwrap(),
+                b"edited while it was archived"
+            );
+            assert!(svc.cloud_receipt_for(&config, row).is_some());
+            // Marked where it was found: the row still holds the scan's state,
+            // which a change made since would leave looking untouched.
+            let marked = svc.withheld_updates.lock().unwrap()["note.txt"].1;
+            assert!(marked, "to be reviewed");
+        });
+    }
+
+    /// The local file is edited between the scan and the deletion the plan
+    /// holds for it: it is kept, and the next cycle sends it. Left alone, it is
+    /// deleted as planned.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_file_edited_after_the_scan_is_not_deleted() {
+        with_scratch_index(async {
+            for edited in [true, false] {
+                let local = tempfile::tempdir().unwrap();
+                let mut provider = MemoryProvider::default();
+                let names = ["keep.txt", "note.txt"];
+                synced_in_setup(&mut provider, local.path(), Some("one"), &names).await;
+                let here = local.path().join("note.txt");
+                let there = format!("{GONE_REMOTE}/note.txt");
+                provider.stored.remove(&there).unwrap();
+
+                let config = setup_config(local.path(), Some("one"));
+                let svc = CloudService::new();
+                svc.init(config.clone()).await;
+                let plan = svc
+                    .build_sync_plan_with_provider(&mut provider, &config, false)
+                    .await
+                    .unwrap();
+                let row = plan
+                    .comparisons
+                    .iter()
+                    .find(|row| row.relative_path == "note.txt")
+                    .unwrap();
+                assert_eq!(
+                    svc.resolve_action(&config, row, plan.update_policy),
+                    SyncAction::DeleteLocal
+                );
+                if edited {
+                    std::fs::write(&here, "edited after the scan").unwrap();
+                }
+                let done = svc
+                    .process_comparison_with_provider(
+                        &mut provider,
+                        &config,
+                        row,
+                        plan.update_policy,
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(here.exists(), edited);
+                if !edited {
+                    assert_eq!(done, SyncAction::DeleteLocal);
+                    continue;
+                }
+                assert_eq!(done, SyncAction::Skip);
+                let baseline = svc.post_sync_baseline(
+                    std::slice::from_ref(row),
+                    &config,
+                    plan.index.as_ref(),
+                    plan.update_policy,
+                );
+                assert!(baseline.contains_key("note.txt"), "still history");
+                let next = full_cycle(&mut provider, config).await;
+                assert!(next.errors.is_empty(), "{:?}", next.errors);
+                assert_eq!(next.deleted, 0);
+                assert_eq!(provider.stored[&there].0, b"edited after the scan");
             }
         });
     }
