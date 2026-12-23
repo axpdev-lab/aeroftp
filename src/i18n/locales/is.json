@@ -708,7 +708,8 @@
             "queuedOverlayChanged": "Ekki hafið: dulkóðaða yfirlagið sem þessi flutningur var settur í biðröð undir er læst eða nær ekki lengur yfir þessa möppu. Aflæstu því á þeim netþjóni og reyndu aftur.",
             "pasteFromAnotherServer": "Ekki límt: þessar skrár voru klipptar eða afritaðar á netþjóni, reikningi eða dulkóðuðu yfirlagi sem er ekki virkt núna. Farðu aftur á flipa þess og límdu aftur.",
             "resumeConnectConfirm_one": "Tengjast \"{name}\" og halda áfram {count} flutningi?",
-            "resumeConnectConfirm_many": "Tengjast \"{name}\" og halda áfram flutningum ({count})?"
+            "resumeConnectConfirm_many": "Tengjast \"{name}\" og halda áfram flutningum ({count})?",
+            "resumeEndedByUnlock": "Forritið var tekið úr lás eða skipt var um reikning á meðan verið var að halda flutningum áfram. Þeir sem eftir voru voru ekki ræstir. Haltu þeim áfram aftur."
         },
         "settings": {
             "title": "Stillingar",

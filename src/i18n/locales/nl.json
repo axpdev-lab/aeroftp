@@ -708,7 +708,8 @@
             "queuedOverlayChanged": "Niet gestart: de versleutelde overlay waaronder deze overdracht in de wachtrij was gezet, is vergrendeld of dekt deze map niet meer. Ontgrendel hem op die server en probeer het opnieuw.",
             "pasteFromAnotherServer": "Niet geplakt: deze bestanden zijn geknipt of gekopieerd op een server, account of versleutelde overlay die nu niet actief is. Ga terug naar het tabblad ervan en plak opnieuw.",
             "resumeConnectConfirm_one": "Verbinden met \"{name}\" en {count} overdracht hervatten?",
-            "resumeConnectConfirm_many": "Verbinden met \"{name}\" en {count} overdrachten hervatten?"
+            "resumeConnectConfirm_many": "Verbinden met \"{name}\" en {count} overdrachten hervatten?",
+            "resumeEndedByUnlock": "De app werd ontgrendeld of er werd van account gewisseld terwijl overdrachten werden hervat. De resterende zijn niet gestart. Hervat ze opnieuw."
         },
         "settings": {
             "title": "Instellingen",

@@ -486,13 +486,18 @@ export function createFileBatchDispatcher<E>(options: {
     statusOf: (id: string) => string | undefined;
     /** Auto-start OFF: the first callback sends the whole batch. */
     firstStartRunsAll: boolean;
+    /** Taken at a callback that has to wait for its file; the answer says
+     *  whether that click still counts when its turn comes. */
+    gesture?: () => () => boolean;
+    /** A row whose click no longer counts: it is not sent, and still waits. */
+    expired?: (id: string) => void;
 }): FileBatchDispatcher {
     const index = new Map(options.ids.map((id, i) => [id, i]));
     const fired = { all: !options.firstStartRunsAll };
     // Rows whose file is being sent right now, and rows whose callback came
     // while they were (a same-tick Start, or a Retry pressed mid-batch).
     const inFlight = new Set<string>();
-    const deferred = new Set<string>();
+    const deferred = new Map<string, () => boolean>();
 
     const launch = async (ids: string[], userAction: boolean): Promise<void> => {
         if (ids.length === 0) return;
@@ -508,8 +513,12 @@ export function createFileBatchDispatcher<E>(options: {
             // A file that landed is never sent twice.
             const again = ids.filter(id =>
                 deferred.has(id) && !landed.has(id) && options.statusOf(id) === 'pending');
+            const counts = new Set(again.filter(id => deferred.get(id)!()));
             for (const id of ids) deferred.delete(id);
-            for (const id of again) void launch([id], true);
+            for (const id of again) {
+                if (counts.has(id)) void launch([id], true);
+                else options.expired?.(id);
+            }
         }
     };
 
@@ -532,7 +541,7 @@ export function createFileBatchDispatcher<E>(options: {
                 return;
             }
             if (inFlight.has(id)) {
-                deferred.add(id);
+                deferred.set(id, options.gesture?.() ?? (() => true));
                 return;
             }
             void launch([id], true);

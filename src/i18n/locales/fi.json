@@ -708,7 +708,8 @@
             "queuedOverlayChanged": "Ei käynnistynyt: salattu overlay, jonka alla tämä siirto jonotettiin, on lukittu tai ei enää kata tätä kansiota. Avaa se kyseisellä palvelimella ja yritä uudelleen.",
             "pasteFromAnotherServer": "Ei liimattu: nämä tiedostot leikattiin tai kopioitiin palvelimella, tilillä tai salatulla kerroksella, joka ei ole nyt aktiivinen. Vaihda takaisin sen välilehteen ja liimaa uudelleen.",
             "resumeConnectConfirm_one": "Yhdistä kohteeseen \"{name}\" ja jatka {count} siirtoa?",
-            "resumeConnectConfirm_many": "Yhdistä kohteeseen \"{name}\" ja jatka {count} siirtoa?"
+            "resumeConnectConfirm_many": "Yhdistä kohteeseen \"{name}\" ja jatka {count} siirtoa?",
+            "resumeEndedByUnlock": "Sovelluksen lukitus avattiin tai tili vaihdettiin, kun siirtoja jatkettiin. Jäljellä olevia siirtoja ei aloitettu. Jatka niitä uudelleen."
         },
         "settings": {
             "title": "Asetukset",
