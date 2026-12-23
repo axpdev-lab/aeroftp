@@ -478,6 +478,38 @@ fn done(run: IncrementalRun) -> (SyncOperationResult, Vec<FailedPath>) {
     }
 }
 
+/// The watcher never acts on the index of an earlier setup: a deletion it saw
+/// waits for the full scan, which reads that index as history only. A pass of
+/// the setup that wrote the index goes on as before, and so does one where
+/// neither records a setup.
+#[test]
+fn the_index_of_another_setup_is_left_to_a_full_scan() {
+    let dir = tempfile::tempdir().unwrap();
+    let remote = MemRemote::new();
+    let config = |setup: Option<&str>| CloudConfig {
+        setup_id: setup.map(str::to_string),
+        ..pair(dir.path())
+    };
+    let mut index = empty_index(&config(None));
+    synced(&mut index, &remote, dir.path(), "off.txt", b"synced");
+    std::fs::remove_file(dir.path().join("off.txt")).unwrap();
+    for (recorded, current, full_only) in [
+        (Some("one"), Some("two"), true),
+        (None, Some("two"), true),
+        (Some("one"), Some("one"), false),
+        (Some("one"), None, true),
+        (None, None, false),
+    ] {
+        index.setup_id = recorded.map(str::to_string);
+        let prep = prep(&config(current), &index, &["off.txt"]);
+        assert_eq!(
+            matches!(prep, IncrementalPrep::FullScanOnly(_)),
+            full_only,
+            "index of {recorded:?}, config of {current:?}"
+        );
+    }
+}
+
 /// Failed watcher writes are excluded from `done`, but must retire cached clocks.
 #[tokio::test]
 async fn failed_watcher_mutations_retire_only_the_touched_metadata_observation() {
@@ -2461,9 +2493,10 @@ async fn a_refused_rename_past_the_limit_hands_over_to_a_full_scan() {
     assert!(remote.state().uploads.is_empty() && remote.state().deletes.is_empty());
 }
 
-/// A local file whose remote copy is gone reads as deleted on the remote.
-/// The pass does not delete it: a remote change waits for the full scan,
-/// whose gate knows a vanished remote folder from a deleted file.
+/// A local file whose remote copy is gone reads as deleted on the remote. The
+/// pass does not even look at one left as it was synced: the full scan does,
+/// whose gate knows a vanished remote folder from a deleted file. One edited
+/// here since holds what the remote never had, and is sent like a new file.
 #[tokio::test]
 async fn a_missing_remote_copy_never_deletes_the_local_file() {
     let root = tempfile::tempdir().unwrap();
@@ -2471,9 +2504,13 @@ async fn a_missing_remote_copy_never_deletes_the_local_file() {
     let mut remote = MemRemote::new();
     let mut index = empty_index(&config);
     synced(&mut index, &remote, root.path(), "notes.txt", b"v1");
-    std::fs::write(root.path().join("notes.txt"), b"v2, edited").unwrap();
     remote.state().files.clear();
+    assert!(matches!(
+        prep(&config, &index, &["notes.txt"]),
+        IncrementalPrep::Settled { .. }
+    ));
 
+    std::fs::write(root.path().join("notes.txt"), b"v2, edited").unwrap();
     let (run, saved) = execute(
         &config,
         work(prep(&config, &index, &["notes.txt"])),
@@ -2483,10 +2520,40 @@ async fn a_missing_remote_copy_never_deletes_the_local_file() {
     .await;
     let (result, _) = done(run);
     assert!(root.path().join("notes.txt").exists());
-    assert_eq!(result.deleted, 0);
-    assert_eq!(result.skipped, 1);
-    assert!(result.skipped_details[0].reason.contains("next full scan"));
+    assert_eq!((result.uploaded, result.deleted, result.skipped), (1, 0, 0));
+    assert_eq!(remote.state().files["/remote/notes.txt"].0, b"v2, edited");
     assert!(saved.files.contains_key("notes.txt"));
+}
+
+/// The version changed here is already on the remote, sent by hand: nothing to
+/// transfer, and it is the baseline from now on, so that a later deletion is
+/// not read against the version before it.
+#[tokio::test]
+async fn a_version_already_on_the_remote_becomes_the_baseline() {
+    let root = tempfile::tempdir().unwrap();
+    let config = pair(root.path());
+    let mut remote = MemRemote::new();
+    let mut index = empty_index(&config);
+    synced(&mut index, &remote, root.path(), "notes.txt", b"v1");
+    std::fs::write(root.path().join("notes.txt"), b"version 2").unwrap();
+    set_mtime(&root.path().join("notes.txt"), SYNCED_AT + 1000);
+    remote.put("/remote/notes.txt", b"version 2", SYNCED_AT + 1000);
+    let (run, saved) = execute(
+        &config,
+        work(prep(&config, &index, &["notes.txt"])),
+        &mut remote,
+        None,
+    )
+    .await;
+    let (result, _) = done(run);
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    assert_eq!((result.uploaded, result.downloaded), (0, 0));
+    let entry = &saved.files["notes.txt"];
+    assert_eq!(entry.size, 9);
+    assert_eq!(
+        entry.modified,
+        DateTime::<Utc>::from_timestamp(SYNCED_AT + 1000, 0)
+    );
 }
 
 /// Deleting most of a synced folder at once trips the full sync's gate: no

@@ -147,9 +147,11 @@ pub struct CompareReport {
     /// (size only, with the reason), for a frontend to state the size-only
     /// case and preserve the effective policy in Plan and CLI export.
     pub modify_window: ModifyWindow,
-    /// Identical files whose two sides spell the name differently. They are
-    /// not difference rows. The baseline still has to remember them, or the
-    /// next watcher pass stats the local spelling and misses the remote object.
+    /// Identical files the baseline still has to learn. They are not
+    /// difference rows. The two sides spell the name differently, and the next
+    /// watcher pass would stat the local spelling and miss the remote object;
+    /// or both sides changed to the same version without a sync, and the copy
+    /// left after a deletion would read as edited against the older one.
     #[serde(skip)]
     pub mirrored: Vec<FileComparison>,
     /// Non-blocked identical local file entries captured before identical file
@@ -3501,6 +3503,18 @@ pub struct SyncIndex {
     /// an index written before it was recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dav_folder: Option<String>,
+    /// The AeroCloud setup whose clean full cycle published this index
+    /// ([`crate::cloud_config::CloudConfig::setup_id`]). An index of another
+    /// setup is history only; see [`bind_index_to_setup`]. None on an index
+    /// written before setups were recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup_id: Option<String>,
+    /// Keys an earlier setup recorded and this one has not seen equal on both
+    /// sides, nor transferred: history for change detection, no authority for
+    /// a deletion. Persisted, or a restart would trust them; AeroCloud's load
+    /// adds them to `history_only_keys` ([`bind_index_to_setup`]).
+    #[serde(default, skip_serializing_if = "std::collections::HashSet::is_empty")]
+    pub withheld_keys: std::collections::HashSet<String>,
     /// File states at time of last sync (key = relative_path)
     pub files: HashMap<String, SyncIndexEntry>,
     /// Remote spelling of a key whose sides differ. Empty when every saved
@@ -3570,6 +3584,8 @@ impl SyncIndex {
             pending_recovery_tokens: Default::default(),
             target_identity: None,
             dav_folder: None,
+            setup_id: None,
+            withheld_keys: Default::default(),
             history_only_keys: Default::default(),
             read_seq: None,
         }
@@ -4183,6 +4199,26 @@ pub fn bind_index_to_target(index: Option<SyncIndex>, current: &str) -> Option<S
             index.history_only_keys.extend(keys);
         }
     }
+    Some(index)
+}
+
+/// The index as the AeroCloud setup `current` may read it. One another setup
+/// published, or one side of which records no setup, is history: it tells what
+/// changed, so a file edited on both sides is still a conflict, but a file on
+/// one side only is copied, never deleted. What happened while AeroCloud was
+/// off is not a change this setup was asked to propagate. The full cycle gives
+/// each file its authority back once it has seen it equal on both sides.
+///
+/// Strict on purpose: only "neither records a setup" is the setup that goes
+/// on. An app version older than setups drops the value from what it saves.
+pub fn bind_index_to_setup(index: Option<SyncIndex>, current: Option<&str>) -> Option<SyncIndex> {
+    let mut index = index?;
+    if index.setup_id.as_deref() != current {
+        index.withheld_keys = index.files.keys().cloned().collect();
+    }
+    index
+        .history_only_keys
+        .extend(index.withheld_keys.iter().cloned());
     Some(index)
 }
 
@@ -5478,6 +5514,7 @@ fn save_index_with_trust_and_fence_in(
     // Only a page save records the target; any other publisher's index says
     // nothing of which server it describes.
     index.target_identity = page_target.map(str::to_string);
+    let on_disk = page_target.and(stored.clone());
     if let Some(target) = page_target {
         // The stored index as the page's load bound it: another target's is
         // no history of this one, and one with no target is untrusted.
@@ -5492,8 +5529,35 @@ fn save_index_with_trust_and_fence_in(
             .as_ref()
             .map(|stored| stored.history_only_keys.clone())
             .unwrap_or_default();
+    } else {
+        // AeroCloud's own history-only keys are written with the index
+        // (`withheld_keys`), so they stay as history and are not retired.
+        index.history_only_keys.clear();
     }
     let mut index = retire_unproven_baselines(&index, stored.as_ref(), &completed);
+    if page_target.is_some() {
+        // A page run is no cycle of the AeroCloud setup on the same folders:
+        // what it wrote gives that setup no deletion authority, and what the
+        // setup had is neither extended nor lost.
+        index.setup_id = on_disk.as_ref().and_then(|disk| disk.setup_id.clone());
+        index.withheld_keys = match on_disk.filter(|disk| disk.setup_id.is_some()) {
+            Some(disk) => index
+                .files
+                .iter()
+                .filter(|(key, entry)| {
+                    disk.withheld_keys.contains(*key)
+                        || !disk
+                            .files
+                            .get(*key)
+                            .is_some_and(|before| same_entry(before, entry))
+                })
+                .map(|(key, _)| key.clone())
+                .collect(),
+            None => Default::default(),
+        };
+    }
+    let files = &index.files;
+    index.withheld_keys.retain(|key| files.contains_key(key));
     // A read point describes one reader's copy, never the stored file.
     index.read_seq = None;
     // Capture the prior on-disk index bytes before overwriting so any
@@ -5598,6 +5662,13 @@ fn save_index_with_trust_and_fence_in(
     Ok(())
 }
 
+fn same_entry(a: &SyncIndexEntry, b: &SyncIndexEntry) -> bool {
+    a.size == b.size
+        && a.modified == b.modified
+        && a.is_dir == b.is_dir
+        && a.uploaded_at == b.uploaded_at
+}
+
 /// The index to publish, without the baselines it would only carry over
 /// untrusted. A key the version-2 migration rewrote proves no sync at that
 /// path; it is in the publisher's `unverified_keys` (rebuilt at every load,
@@ -5619,12 +5690,6 @@ fn retire_unproven_baselines(
     let Some(stored) = stored else {
         return index;
     };
-    let same = |a: &SyncIndexEntry, b: &SyncIndexEntry| {
-        a.size == b.size
-            && a.modified == b.modified
-            && a.is_dir == b.is_dir
-            && a.uploaded_at == b.uploaded_at
-    };
     // A history-only key (an index with no target) is as unproven here as
     // a migrated one: published as is, it would become this target's
     // deletion authority.
@@ -5639,7 +5704,7 @@ fn retire_unproven_baselines(
             continue;
         }
         let carried_over = match (index.files.get(&key), stored.files.get(&key)) {
-            (Some(published), Some(loaded)) => same(published, loaded),
+            (Some(published), Some(loaded)) => same_entry(published, loaded),
             _ => false,
         };
         if carried_over {
@@ -5839,6 +5904,22 @@ fn current_pair_converged(local: &FileInfo, remote: &FileInfo, options: &Compare
             .modified
             .zip(remote.modified)
             .is_some_and(|(l, r)| l.timestamp() == r.timestamp())
+}
+
+/// Whether both sides changed since `cached` to one and the same file. An
+/// upload that never settled is not such a file, however equal it looks.
+fn converged_since(
+    local: &FileInfo,
+    remote: &FileInfo,
+    cached: &SyncIndexEntry,
+    options: &CompareOptions,
+) -> bool {
+    !local.is_dir
+        && !remote.is_dir
+        && cached.modified != Some(UNSETTLED_BASELINE)
+        && (local_changed_since(local, cached, options.compare_size)
+            || remote_changed_since(remote, cached, options))
+        && current_pair_converged(local, remote, options)
 }
 
 pub(crate) fn nfc_path(path: &str) -> String {
@@ -6477,11 +6558,7 @@ pub fn classify_with_summary(
                 // same-size local edit, and the remote change would then
                 // overwrite it.
                 let local_changed = local_changed_since(l, cached, options.compare_size);
-                let remote_changed = (options.compare_size && r.size != cached.size)
-                    || (r.modified.is_some()
-                        && cached.modified.is_some()
-                        && !timestamps_equal(r.modified, cached.modified, options.modify_window)
-                        && !stamped_by_our_upload(r.modified, cached.modified, cached.uploaded_at));
+                let remote_changed = remote_changed_since(r, cached, options);
 
                 if local_changed && remote_changed {
                     // Both sides changed since last sync → true conflict
@@ -6581,13 +6658,35 @@ pub fn classify_with_summary(
         // Also withhold deletion authority whenever an active recovery fence
         // matched this one-sided row so an interrupted alias transfer copies
         // rather than deleting the surviving side (7Abf1T).
+        // Gone from one side, the copy left may hold edits the other side never
+        // had: when it changed since the baseline, by the rules read above for
+        // a file on both sides, or when the baseline is an upload that never
+        // settled. A two-way sync copies it, a one-way one leaves it where it
+        // is. A folder's date is not content.
+        let holds_unsent_edits = |entry: &SyncIndexEntry| {
+            let changed = match (local, remote) {
+                (Some(l), None) => local_changed_since(l, entry, options.compare_size),
+                (None, Some(r)) => remote_changed_since(r, entry, options),
+                _ => return false,
+            };
+            !is_dir && (changed || entry.modified == Some(UNSETTLED_BASELINE))
+        };
         let previously_synced = matched_recovery_keys.is_empty()
             && baseline_key.is_some_and(|key| {
-                index.is_none_or(|index| !index.history_only_keys.contains(key))
+                index.is_none_or(|index| {
+                    !index.history_only_keys.contains(key)
+                        && !index.files.get(key).is_some_and(holds_unsent_edits)
+                })
             });
 
         // Read before the push below moves `status` into the row.
         let is_identical = status == SyncStatus::Identical;
+        let has_new_version = is_identical
+            && index
+                .zip(baseline_key)
+                .and_then(|(index, key)| index.files.get(key))
+                .zip(local.zip(remote))
+                .is_some_and(|(entry, (l, r))| converged_since(l, r, entry, options));
 
         if !is_identical || is_dir {
             let sync_reason = if recovery_required {
@@ -6616,10 +6715,12 @@ pub fn classify_with_summary(
                     identical_local_files.push((pair.local_path.clone(), local_info.clone()));
                 }
             }
-            if !pair.blocked && pair.local_path != pair.remote_path {
-                // Same file, two spellings. Omitting it from the rows is what
-                // keeps Compare quiet. The baseline still has to learn the remote
-                // spelling, or a later edit stats a path that was never written.
+            if !pair.blocked && (pair.local_path != pair.remote_path || has_new_version) {
+                // Same file, under two spellings or in a version the baseline does
+                // not have. Omitting it from the rows is what keeps Compare quiet.
+                // The baseline still has to learn the remote spelling, or a later
+                // edit stats a path that was never written, and the version, or a
+                // later deletion reads the copy left as edited.
                 mirrored.push(FileComparison {
                     local_relative_path: Some(pair.local_path),
                     remote_relative_path: Some(pair.remote_path),
@@ -6670,6 +6771,20 @@ pub fn local_changed_since(local: &FileInfo, cached: &SyncIndexEntry, compare_si
         || (local.modified.is_some()
             && cached.modified.is_some()
             && !timestamps_equal(local.modified, cached.modified, ModifyWindow::LOCAL))
+}
+
+/// Whether the remote file changed since the baseline `cached` recorded it:
+/// the rule [`classify_with_summary`] reads the remote side with.
+fn remote_changed_since(
+    remote: &FileInfo,
+    cached: &SyncIndexEntry,
+    options: &CompareOptions,
+) -> bool {
+    (options.compare_size && remote.size != cached.size)
+        || (remote.modified.is_some()
+            && cached.modified.is_some()
+            && !timestamps_equal(remote.modified, cached.modified, options.modify_window)
+            && !stamped_by_our_upload(remote.modified, cached.modified, cached.uploaded_at))
 }
 
 /// Whether a remote date that differs from the baseline is the one the server
@@ -11923,11 +12038,21 @@ mod tests {
 
         // The run uploads x (a new entry) and leaves y as it was loaded.
         let mut page = legacy.clone();
-        page.files.insert("x.txt".into(), entry(8));
+        let uploaded_at = Some(Utc::now());
+        page.files.insert(
+            "x.txt".into(),
+            SyncIndexEntry {
+                uploaded_at,
+                ..entry(7)
+            },
+        );
         save_index_with_trust_in(&mut conn, &path, &page, &[], Some("target-a")).unwrap();
         let after = read_sync_index_file(&path).unwrap().unwrap();
         assert_eq!(after.target_identity.as_deref(), Some("target-a"));
-        assert_eq!(after.files["x.txt"].size, 8, "re-established, kept");
+        assert_eq!(
+            after.files["x.txt"].uploaded_at, uploaded_at,
+            "re-established, kept"
+        );
         assert!(
             !after.files.contains_key("y.txt"),
             "carried over unproven, dropped"
@@ -14251,6 +14376,8 @@ mod tests {
             pending_recovery_tokens: Default::default(),
             target_identity: None,
             dav_folder: None,
+            setup_id: None,
+            withheld_keys: Default::default(),
             history_only_keys: Default::default(),
             read_seq: None,
         };
@@ -14296,6 +14423,8 @@ mod tests {
             pending_recovery_tokens: Default::default(),
             target_identity: None,
             dav_folder: None,
+            setup_id: None,
+            withheld_keys: Default::default(),
             history_only_keys: Default::default(),
             read_seq: None,
         };
@@ -14415,6 +14544,8 @@ mod tests {
             pending_recovery_tokens: Default::default(),
             target_identity: None,
             dav_folder: None,
+            setup_id: None,
+            withheld_keys: Default::default(),
             history_only_keys: Default::default(),
             read_seq: None,
         };
@@ -14500,6 +14631,8 @@ mod tests {
             pending_recovery_tokens: Default::default(),
             target_identity: None,
             dav_folder: None,
+            setup_id: None,
+            withheld_keys: Default::default(),
             history_only_keys: Default::default(),
             read_seq: None,
         };
@@ -14548,6 +14681,8 @@ mod tests {
             pending_recovery_tokens: Default::default(),
             target_identity: None,
             dav_folder: None,
+            setup_id: None,
+            withheld_keys: Default::default(),
             history_only_keys: Default::default(),
             read_seq: None,
         };
@@ -14684,6 +14819,8 @@ mod tests {
             pending_recovery_tokens: Default::default(),
             target_identity: None,
             dav_folder: None,
+            setup_id: None,
+            withheld_keys: Default::default(),
             history_only_keys: Default::default(),
             read_seq: None,
         };
@@ -14723,6 +14860,8 @@ mod tests {
             pending_recovery_tokens: Default::default(),
             target_identity: None,
             dav_folder: None,
+            setup_id: None,
+            withheld_keys: Default::default(),
             history_only_keys: Default::default(),
             read_seq: None,
         };
@@ -16342,6 +16481,85 @@ mod tests {
             ),
             SyncAction::Upload
         );
+    }
+
+    /// Of the files equal on both sides the baseline learns only those in a
+    /// version it does not have. An upload that never settled is not one of
+    /// them, however equal the two sides look.
+    #[test]
+    fn only_a_settled_new_version_is_left_for_the_baseline_to_learn() {
+        let now = DateTime::<Utc>::from_timestamp(1_700_000_000, 0).unwrap();
+        let before = now - chrono::Duration::seconds(1000);
+        let file = HashMap::from([("a.txt".to_string(), mk_file_info("a.txt", 100, Some(now)))]);
+        for (modified, learned) in [(before, 1), (now, 0), (UNSETTLED_BASELINE, 0)] {
+            let mut idx = SyncIndex::new("/l".into(), "/r".into());
+            idx.files.insert(
+                "a.txt".to_string(),
+                SyncIndexEntry {
+                    size: 100,
+                    modified: Some(modified),
+                    is_dir: false,
+                    uploaded_at: None,
+                },
+            );
+            let options = CompareOptions {
+                compare_timestamp: true,
+                compare_size: true,
+                ..Default::default()
+            };
+            let report = classify_with_summary(file.clone(), file.clone(), &options, Some(&idx));
+            assert_eq!(report.mirrored.len(), learned, "{modified}");
+            let settled = modified != UNSETTLED_BASELINE;
+            assert_eq!(report.differences.is_empty(), settled, "{modified}");
+        }
+    }
+
+    /// What does not count as an edit of the only copy left: the date of a
+    /// folder, the size of an encrypted file, a listing without dates.
+    #[test]
+    fn an_unproven_edit_leaves_the_deletion_alone() {
+        let then = Utc::now();
+        let later = then + chrono::Duration::seconds(100);
+        let entry = |is_dir| SyncIndexEntry {
+            size: if is_dir { 0 } else { 100 },
+            modified: Some(then),
+            is_dir,
+            uploaded_at: None,
+        };
+        let mut idx = SyncIndex::new("/l".into(), "/r".into());
+        idx.files.insert("folder".to_string(), entry(true));
+        idx.files.insert("sealed.bin".to_string(), entry(false));
+        idx.files.insert("undated.txt".to_string(), entry(false));
+        let folder = FileInfo {
+            modified: Some(later),
+            ..mk_dir_info("folder")
+        };
+        for (left, compare_size, proven) in [
+            (folder, true, false),
+            (mk_file_info("sealed.bin", 164, Some(then)), false, false),
+            (mk_file_info("undated.txt", 100, None), true, false),
+            (mk_file_info("undated.txt", 101, None), true, true),
+            (mk_file_info("undated.txt", 100, Some(later)), true, true),
+        ] {
+            let options = CompareOptions {
+                compare_timestamp: true,
+                compare_size,
+                ..Default::default()
+            };
+            let only = HashMap::from([(left.name.clone(), left.clone())]);
+            for (local, remote) in [
+                (only.clone(), HashMap::new()),
+                (HashMap::new(), only.clone()),
+            ] {
+                let here = !local.is_empty();
+                let rows = build_comparison_results_with_index(local, remote, &options, Some(&idx));
+                assert_eq!(
+                    rows[0].previously_synced, !proven,
+                    "{} {}, here: {here}",
+                    left.name, left.size
+                );
+            }
+        }
     }
 
     #[test]

@@ -152,6 +152,15 @@ pub struct CloudConfig {
     /// identity.
     #[serde(skip)]
     pub resolved_profile_id: Option<String>,
+    /// Which setup of these folders this is: a new value every time the user
+    /// sets AeroCloud up, or moves it to other folders or another profile
+    /// ([`new_setup_id`]). A sync index of another setup is history, never
+    /// authority for a deletion ([`crate::sync::bind_index_to_setup`]): what
+    /// happened to the files while AeroCloud was off is not a change this
+    /// setup was asked to propagate. None for a config saved before setups
+    /// were recorded, which keeps the authority of the index it has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup_id: Option<String>,
     /// Sync interval in seconds (0 = disabled)
     pub sync_interval_secs: u64,
     /// Enable real-time sync on file changes
@@ -174,7 +183,8 @@ pub struct CloudConfig {
     pub sync_direction: crate::sync::CompareDirection,
     /// For send-only / receive-only: when true (default), do not propagate
     /// deletes toward the read side (additive backup semantics). When false
-    /// the folder acts as a mirror and will delete on the target side.
+    /// the folder acts as a mirror and will delete on the target side, except
+    /// a copy edited there since the last sync, which stays.
     #[serde(default = "default_preserve_remote_deletes")]
     pub preserve_remote_deletes: bool,
     /// One-way Update keeps newer destinations; deletion requires a proven Cloud
@@ -282,6 +292,7 @@ impl Default for CloudConfig {
             server_profile: String::new(),
             server_profile_id: None,
             resolved_profile_id: None,
+            setup_id: None,
             sync_interval_secs: 86400, // 24 hours (watcher handles real-time, this is safety net)
             sync_on_change: true,
             sync_on_startup: false,
@@ -321,7 +332,7 @@ impl Default for CloudConfig {
 
 /// Current cloud sync status
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum CloudSyncStatus {
     /// Not configured
     #[default]
@@ -862,7 +873,64 @@ pub fn settings_save(
         draft.last_sync = None;
     }
     draft.paused = stored.paused;
+    draft.setup_id = setup_id_after_edit(stored, &draft);
     Ok(draft)
+}
+
+/// A value no earlier setup had, for [`CloudConfig::setup_id`].
+pub fn new_setup_id() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
+/// The connection parameters that say where a config connects. An unknown one
+/// counts: taking a move for the same setup could delete, the reverse copies.
+fn destination_params(
+    config: &CloudConfig,
+) -> std::collections::BTreeMap<&str, &serde_json::Value> {
+    let how_not_where = |key: &str| {
+        let key = key.to_ascii_lowercase();
+        crate::cloud_provider_factory::is_secret_option(&key)
+            || ["tls", "ssl", "cert", "timeout"]
+                .iter()
+                .any(|word| key.contains(word))
+    };
+    config
+        .connection_params
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(key, _)| !how_not_where(key))
+        .map(|(key, value)| (key.as_str(), value))
+        .collect()
+}
+
+/// The [`CloudConfig::setup_id`] of `edited`, saved over `stored`: the same
+/// setup while it syncs the same folders with the same profile, a new one
+/// when the edit moved it. Folders it returns to later may hold an index from
+/// the first time, which knows nothing of what happened since. A profile
+/// renamed, or whose id is recorded for the first time, is the same profile,
+/// and what does not change the destination (a password, TLS, a timeout) is
+/// the same setup: a new one brings back the files deleted since the last
+/// cycle, so a harmless edit must not make it.
+pub(crate) fn setup_id_after_edit(stored: &CloudConfig, edited: &CloudConfig) -> Option<String> {
+    let same_profile = match (&stored.server_profile_id, &edited.server_profile_id) {
+        (Some(before), Some(after)) => before == after,
+        _ => stored.server_profile == edited.server_profile,
+    };
+    // The protocol of a config that names a profile is a copy of the
+    // profile's, corrected when the vault opens: not a move.
+    let same_protocol =
+        !edited.server_profile.is_empty() || stored.protocol_type == edited.protocol_type;
+    let same_setup = same_profile
+        && same_protocol
+        && stored.local_folder == edited.local_folder
+        && stored.remote_folder == edited.remote_folder
+        && destination_params(stored) == destination_params(edited);
+    if same_setup {
+        stored.setup_id.clone()
+    } else {
+        Some(new_setup_id())
+    }
 }
 
 /// Saves `config`, the settings edited from `read_as` (the configuration
@@ -1456,7 +1524,7 @@ mod tests {
 
     /// Only the two explicit resets may bypass the guard: every caller of
     /// `save_cloud_config_unchecked` in the crate sits inside
-    /// `setup_aerocloud` or `disable_aerocloud`. A new caller elsewhere
+    /// `save_new_setup` or `disable_aerocloud`. A new caller elsewhere
     /// would silently reopen the overwrite-an-unreadable-file path.
     #[test]
     fn only_the_explicit_resets_call_the_unchecked_save() {
@@ -1489,7 +1557,7 @@ mod tests {
                 callers.insert(name);
             }
         }
-        let expected: std::collections::BTreeSet<String> = ["disable_aerocloud", "setup_aerocloud"]
+        let expected: std::collections::BTreeSet<String> = ["disable_aerocloud", "save_new_setup"]
             .iter()
             .map(|s| s.to_string())
             .collect();
@@ -2020,6 +2088,102 @@ mod tests {
         drop(holder);
         assert!(!HOLDS_A_SETTINGS_FILE.get());
         other.try_lock().unwrap();
+    }
+
+    /// The panel and the settings read `type`. Without it every status fell
+    /// into their default, so a paused AeroCloud was shown as synced.
+    #[test]
+    fn a_cloud_status_names_its_type() {
+        let types = [
+            (CloudSyncStatus::NotConfigured, "not_configured"),
+            (
+                CloudSyncStatus::Idle {
+                    last_sync: None,
+                    next_sync: None,
+                },
+                "idle",
+            ),
+            (
+                CloudSyncStatus::Syncing {
+                    current_file: "a".into(),
+                    progress: 1.0,
+                    files_done: 1,
+                    files_total: 2,
+                },
+                "syncing",
+            ),
+            (CloudSyncStatus::Paused, "paused"),
+            (CloudSyncStatus::HasConflicts { count: 3 }, "has_conflicts"),
+            (
+                CloudSyncStatus::Error {
+                    message: "m".into(),
+                },
+                "error",
+            ),
+        ];
+        for (status, name) in types {
+            assert_eq!(serde_json::to_value(&status).unwrap()["type"], name);
+        }
+        let conflicts = serde_json::to_value(CloudSyncStatus::HasConflicts { count: 3 }).unwrap();
+        assert_eq!(conflicts["count"], 3);
+    }
+
+    /// A settings edit keeps the setup unless it moves it. A config saved
+    /// before setups were recorded stays without one, so an app update alone
+    /// changes nothing, and the page cannot set or clear the value.
+    #[test]
+    fn a_settings_edit_is_a_new_setup_only_when_it_moves_the_sync() {
+        let stored = CloudConfig {
+            enabled: true,
+            server_profile: "nas".into(),
+            server_profile_id: Some("srv_1".into()),
+            local_folder: "/l".into(),
+            remote_folder: "/r".into(),
+            setup_id: Some("first".into()),
+            ..Default::default()
+        };
+        let save = |stored: &CloudConfig, edit: &dyn Fn(&mut CloudConfig)| {
+            let mut draft = stored.clone();
+            draft.setup_id = None;
+            edit(&mut draft);
+            settings_save(stored, stored, draft).unwrap().setup_id
+        };
+        let first = Some("first".to_string());
+        assert_eq!(save(&stored, &|c| c.sync_interval_secs = 60), first);
+        assert_eq!(save(&stored, &|c| c.enabled = false), first);
+        assert_eq!(
+            save(&stored, &|c| c.server_profile = "renamed".into()),
+            first
+        );
+        for moved in [
+            save(&stored, &|c| c.remote_folder = "/other".into()),
+            save(&stored, &|c| c.local_folder = "/other".into()),
+            save(&stored, &|c| c.server_profile_id = Some("srv_2".into())),
+            save(&stored, &|c| {
+                c.connection_params = serde_json::json!({"bucket": "b"})
+            }),
+        ] {
+            assert!(moved.is_some());
+            assert_ne!(moved, first);
+        }
+        for how in ["password", "tls_mode", "verify_cert", "timeout_secs"] {
+            assert_eq!(
+                save(&stored, &|c| c.connection_params =
+                    serde_json::json!({how: "x"})),
+                first,
+                "{how} does not move the sync"
+            );
+        }
+        let older = CloudConfig {
+            setup_id: None,
+            server_profile_id: None,
+            ..stored
+        };
+        assert_eq!(save(&older, &|c| c.sync_interval_secs = 60), None);
+        assert_eq!(
+            save(&older, &|c| c.server_profile_id = Some("srv_1".into())),
+            None
+        );
     }
 
     /// The order every process follows, checked on the source: no mutation

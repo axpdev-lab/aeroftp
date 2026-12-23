@@ -27,9 +27,9 @@ use crate::cloud_config::{CloudConfig, CloudSyncStatus};
 use crate::credential_store;
 use crate::providers::{ProviderError, RemoteEntry, StorageProvider};
 use crate::sync::{
-    build_comparison_results_with_index, decide_sync_action, local_changed_since,
-    normalize_relative_key, save_sync_index, CompareDirection, CompareOptions, FileComparison,
-    FileInfo, SyncAction, SyncIndex, SyncIndexEntry, SyncStatus, SYNC_INDEX_VERSION,
+    classify_with_summary, decide_sync_action, local_changed_since, normalize_relative_key,
+    save_sync_index, CompareDirection, CompareOptions, FileComparison, FileInfo, SyncAction,
+    SyncIndex, SyncIndexEntry, SyncStatus, SYNC_INDEX_VERSION,
 };
 use crate::sync_ignore::AeroIgnore;
 use chrono::{DateTime, Utc};
@@ -479,7 +479,16 @@ fn plan_with_packaged(
         ));
     }
     let root_identity = super::LocalRootIdentity::read(root);
-    let Some(mut index) = index else {
+    if index
+        .as_ref()
+        .is_some_and(|index| index.setup_id != config.setup_id)
+    {
+        return Ok(IncrementalPrep::FullScanOnly(
+            "the baseline is of an earlier setup: only a full scan can take it over".to_string(),
+        ));
+    }
+    let Some(mut index) = crate::sync::bind_index_to_setup(index, config.setup_id.as_deref())
+    else {
         return Ok(IncrementalPrep::FullScanOnly(
             "the pair has no baseline yet".to_string(),
         ));
@@ -731,6 +740,15 @@ fn plan_renames(
                 .remote_spellings
                 .keys()
                 .any(|key| key == from || is_under(key, from))
+        {
+            continue;
+        }
+        // A rename moves the remote copy on the word of the baseline, as a
+        // deletion does.
+        if index
+            .history_only_keys
+            .iter()
+            .any(|key| key == from || is_under(key, from))
         {
             continue;
         }
@@ -1264,10 +1282,9 @@ impl CloudService {
             super::log_size_only_window("AeroCloud", &config, options.modify_window);
         }
         self.remember_unsettled(Some(&index));
-        let compare_report =
-            crate::sync::classify_with_summary(locals, remotes, &options, Some(&index));
-        self.record_verified_identical_files(&compare_report.identical_local_files);
-        let mut comparisons = compare_report.differences;
+        let report = classify_with_summary(locals, remotes, &options, Some(&index));
+        self.record_verified_identical_files(&report.identical_local_files);
+        let mut comparisons = report.differences;
         // A new child is absent from the remote inventory, so pairing keeps
         // the local spelling. The parent projection above is where the bytes
         // belong. A row that already names another remote path is left as the
@@ -1322,7 +1339,8 @@ impl CloudService {
         };
 
         // A local file whose remote copy is gone reads as deleted on the
-        // remote: a remote change, left to the full scan and its gate.
+        // remote: a remote change, left to the full scan and its gate. One
+        // edited here since is not such a row: it is sent.
         let (deferred, mut comparisons): (Vec<FileComparison>, Vec<FileComparison>) =
             comparisons.into_iter().partition(|c| {
                 self.resolve_action(&config, c, update_policy) == SyncAction::DeleteLocal
@@ -1448,6 +1466,8 @@ impl CloudService {
             }
         }
 
+        // Identical, so never executed, but the baseline has to learn them.
+        done.extend(report.mirrored);
         let mut files = self.post_sync_baseline(&done, &config, Some(&index), update_policy);
         for key in gone_on_both {
             files.remove(&key);
@@ -1477,6 +1497,8 @@ impl CloudService {
             pending_recovery_tokens: Default::default(),
             target_identity: None,
             dav_folder: self.dav_folder.as_ref().map(|target| target.opened.clone()),
+            setup_id: index.setup_id.clone(),
+            withheld_keys: self.still_withheld(&done, &config, Some(&index), update_policy),
             history_only_keys: Default::default(),
             read_seq: index.read_seq,
         };
