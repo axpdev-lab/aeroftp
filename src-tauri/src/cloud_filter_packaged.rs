@@ -50,9 +50,9 @@ use windows::Win32::Storage::FileSystem::{
     GetFileAttributesW, GetFileInformationByHandle, GetFileInformationByHandleEx, ReadFile,
     SetEndOfFile, SetFileAttributesW, SetFileInformationByHandle, SetFilePointerEx, WriteFile,
     BY_HANDLE_FILE_INFORMATION, CREATE_NEW, DELETE, FILE_ATTRIBUTE_DIRECTORY,
-    FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT,
-    FILE_ATTRIBUTE_SYSTEM, FILE_ATTRIBUTE_TAG_INFO, FILE_BASIC_INFO, FILE_BEGIN,
-    FILE_DISPOSITION_INFO, FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_PINNED, FILE_ATTRIBUTE_READONLY,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SYSTEM, FILE_ATTRIBUTE_TAG_INFO, FILE_BASIC_INFO,
+    FILE_BEGIN, FILE_DISPOSITION_INFO, FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_RENAME_INFO,
     FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA,
     INVALID_FILE_ATTRIBUTES, OPEN_EXISTING, SYNCHRONIZE,
@@ -3595,10 +3595,109 @@ pub fn disconnect_all_packaged_roots() -> Result<(), String> {
     }
 }
 
+/// Clears the Pinned bit of one item on a no-follow handle, so what is checked
+/// is what is written. `Ok(None)` for a reparse point, left as it is: a link's
+/// target is not ours, and a cloud tag belongs to whoever registered its root.
+/// Otherwise says whether the item was pinned, and whether it is a folder.
+fn clear_leftover_pin(path: &Path) -> Result<Option<(bool, bool)>, String> {
+    let handle = open_existing_handle(
+        path,
+        FILE_READ_ATTRIBUTES.0 | FILE_WRITE_ATTRIBUTES.0,
+        FILE_FLAG_OPEN_REPARSE_POINT,
+    )?;
+    let _exposed = ExposedPlaceholders::on_this_thread()?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: handle.0 is a live no-follow handle and info a valid out-parameter.
+    unsafe { GetFileInformationByHandle(handle.0, &mut info) }
+        .map_err(|e| format!("GetFileInformationByHandle failed for {path:?}: {e}"))?;
+    let attributes = info.dwFileAttributes;
+    if attributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+        return Ok(None);
+    }
+    let pinned = attributes & FILE_ATTRIBUTE_PINNED.0 != 0;
+    if pinned {
+        set_handle_file_attributes(handle.0, attributes & !FILE_ATTRIBUTE_PINNED.0, path)?;
+    }
+    Ok(Some((pinned, attributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0)))
+}
+
+/// Clears the Pinned bits a former AeroFTP root left on `folder` when its
+/// registration went away without a restore (an uninstall while paused): with
+/// no root, `CfSetPinState` answers that these are no cloud files. Only that
+/// bit changes. A folder that belongs to a registered root, or for which
+/// Windows cannot tell, is not touched; nor is anything when cloud items cannot
+/// be told from plain ones. Leftover pins do no harm on a plain
+/// folder, so an item that fails is counted and logged and never fails the
+/// caller.
+fn clear_leftover_pins(folder: &Path) {
+    match query_sync_root_by_path(folder) {
+        Ok(None) => {}
+        Ok(Some(info)) => {
+            warn!(
+                "Leaving Pinned attributes in {folder:?}: it belongs to a sync root of {:?}",
+                info.provider_name
+            );
+            return;
+        }
+        Err(e) => {
+            warn!("Leaving Pinned attributes in {folder:?}: {e}");
+            return;
+        }
+    }
+    if let Err(e) = ExposedPlaceholders::on_this_thread() {
+        warn!("Leaving Pinned attributes in {folder:?}: {e}");
+        return;
+    }
+    let (mut cleared, mut failed) = (0usize, 0usize);
+    let mut pending = vec![folder.to_path_buf()];
+    while let Some(path) = pending.pop() {
+        let mut note_failure = |e: String| {
+            // The count says how many; the first ones say why.
+            if failed < 5 {
+                warn!("Could not clear a leftover Pinned attribute: {e}");
+            }
+            failed += 1;
+        };
+        let is_dir = match clear_leftover_pin(&path) {
+            Ok(Some((pinned, is_dir))) => {
+                cleared += usize::from(pinned);
+                is_dir
+            }
+            Ok(None) => false,
+            Err(e) => {
+                note_failure(e);
+                false
+            }
+        };
+        if !is_dir {
+            continue;
+        }
+        match std::fs::read_dir(&path) {
+            Ok(entries) => {
+                for entry in entries {
+                    match entry {
+                        Ok(entry) => pending.push(entry.path()),
+                        Err(e) => note_failure(format!("read_dir failed in {path:?}: {e}")),
+                    }
+                }
+            }
+            Err(e) => note_failure(format!("read_dir failed for {path:?}: {e}")),
+        }
+    }
+    if failed > 0 {
+        warn!(
+            "Cleared {cleared} leftover Pinned attribute(s) in {folder:?}; {failed} item(s) failed"
+        );
+    } else if cleared > 0 {
+        info!("Cleared {cleared} leftover Pinned attribute(s) in {folder:?}");
+    }
+}
+
 /// Disables and restores a packaged root when it is verifiably ours.
 /// Even if the WinRT registration was already removed by a previous partial
-/// attempt, any leftover AeroFTP-owned `desktop.ini` is still cleaned up and
-/// errors are propagated so a retry cannot silently leave residues behind.
+/// attempt, the Pinned attributes it left are cleared and any leftover
+/// AeroFTP-owned `desktop.ini` is still cleaned up, with its errors propagated
+/// so a retry cannot silently leave residues behind.
 pub fn disable_and_unregister_packaged_root(path: &Path) -> Result<(), String> {
     let _ops = PACKAGED_OPS_LOCK
         .lock()
@@ -3609,6 +3708,7 @@ pub fn disable_and_unregister_packaged_root(path: &Path) -> Result<(), String> {
     }
     let removed_root = unregister_packaged_if_owned_inner(path)?;
     if !removed_root && path.is_dir() {
+        clear_leftover_pins(path);
         match remove_our_desktop_ini(path)? {
             DesktopIniRemoval::RemovedOurs => {
                 info!("Removed leftover AeroFTP desktop.ini from {path:?}");
@@ -4448,6 +4548,108 @@ mod windows_tests {
             std::fs::read(root.join("edited.txt")).unwrap(),
             b"EDITED.txt"
         );
+    }
+
+    const PINNED: u32 = FILE_ATTRIBUTE_PINNED.0;
+
+    /// With no root registered, Disable clears the Pinned bit alone, on the
+    /// folder and everything in it, and does not follow a junction out of it.
+    #[test]
+    fn leftover_pins_are_cleared_without_a_registered_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("synced");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(folder.join("sub")).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        let junction = folder.join("junction");
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .args([&junction, &outside])
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+
+        let only_pinned = folder.join("only-pinned.txt");
+        let read_only = folder.join("read-only.txt");
+        let nested = folder.join("sub").join("nested.txt");
+        let elsewhere = outside.join("elsewhere.txt");
+        let time = filetime::FileTime::from_unix_time(1_700_000_000, 0);
+        for file in [&only_pinned, &read_only, &nested, &elsewhere] {
+            std::fs::write(file, b"mine").unwrap();
+            filetime::set_file_mtime(file, time).unwrap();
+        }
+        set_file_attributes(&only_pinned, PINNED).unwrap();
+        set_file_attributes(&read_only, PINNED | FILE_ATTRIBUTE_READONLY.0).unwrap();
+        for path in [&folder, &folder.join("sub"), &nested, &elsewhere] {
+            set_file_attributes(path, file_attributes(path).unwrap() | PINNED).unwrap();
+        }
+
+        clear_leftover_pins(&folder);
+
+        for path in [&folder, &folder.join("sub"), &only_pinned, &nested] {
+            assert_eq!(file_attributes(path).unwrap() & PINNED, 0, "{path:?}");
+        }
+        assert_eq!(
+            file_attributes(&read_only).unwrap(),
+            FILE_ATTRIBUTE_READONLY.0
+        );
+        assert_ne!(file_attributes(&elsewhere).unwrap() & PINNED, 0);
+        for file in [&only_pinned, &read_only, &nested, &elsewhere] {
+            assert_eq!(std::fs::read(file).unwrap(), b"mine");
+            let meta = std::fs::metadata(file).unwrap();
+            assert_eq!(filetime::FileTime::from_last_modification_time(&meta), time);
+        }
+        // Removed here, not by the tempdir: a read-only file, and a junction.
+        set_file_attributes(&read_only, 0x80).unwrap();
+        std::fs::remove_dir(&junction).unwrap();
+    }
+
+    /// Another program's root keeps its pins: asked on a folder inside it, and
+    /// on a plain folder that holds it.
+    #[test]
+    #[ignore = "registers a Cloud Files root: test account or CI only"]
+    fn live_leftover_pins_of_another_root_are_not_touched() {
+        let dir = live_cloud_files_dir();
+        let plain = dir.path().join("plain.txt");
+        let theirs = dir.path().join("theirs");
+        let untagged = theirs.join("untagged");
+        let kept = untagged.join("kept.txt");
+        std::fs::create_dir_all(&untagged).unwrap();
+        for file in [&plain, &kept] {
+            std::fs::write(file, b"mine").unwrap();
+        }
+        let _registered = LiveSyncRoot::register(&theirs);
+        let attributes = |path: &Path| {
+            let _exposed = exposed();
+            file_attributes(path).unwrap()
+        };
+        for path in [&plain, &untagged, &kept] {
+            set_file_attributes(path, attributes(path) | PINNED).unwrap();
+        }
+        let theirs_now = || [&theirs, &untagged, &kept].map(|path| attributes(path));
+        let before = theirs_now();
+        println!("theirs, untagged, kept: {before:#010x?}");
+        assert_ne!(before[0] & FILE_ATTRIBUTE_REPARSE_POINT.0, 0);
+        assert!(before[1] & before[2] & PINNED != 0);
+
+        clear_leftover_pins(&untagged);
+        assert_eq!(theirs_now(), before, "asked inside their root");
+        clear_leftover_pins(dir.path());
+        assert_eq!(theirs_now(), before, "asked on a folder that holds it");
+        assert_eq!(attributes(&plain) & PINNED, 0);
+    }
+
+    /// When cloud items cannot be told from plain ones, no pin is cleared.
+    #[test]
+    fn leftover_pins_stay_when_placeholders_cannot_be_exposed() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("pinned.txt");
+        std::fs::write(&file, b"mine").unwrap();
+        set_file_attributes(&file, PINNED).unwrap();
+        HIDE_PLACEHOLDER_CALLS.with(|hide| hide.set(true));
+        clear_leftover_pins(dir.path());
+        HIDE_PLACEHOLDER_CALLS.with(|hide| hide.set(false));
+        assert_eq!(file_attributes(&file).unwrap(), PINNED);
     }
 
     /// R3-2 Windows regression: sync tree walks skip `.aeroftp_bak_*.aerotmp`,
