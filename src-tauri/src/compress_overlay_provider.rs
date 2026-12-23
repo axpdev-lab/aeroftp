@@ -346,6 +346,14 @@ impl StorageProvider for CompressOverlayProvider {
         self.inner.sync_namespace_identity()
     }
 
+    fn durable_account_identity(&self) -> Option<String> {
+        self.inner.durable_account_identity()
+    }
+
+    fn endpoint_identity(&self) -> crate::transfer_dag::EndpointIdentity {
+        self.inner.endpoint_identity()
+    }
+
     fn manages_upload_retries(&self) -> bool {
         self.inner.manages_upload_retries()
     }
@@ -691,6 +699,31 @@ mod tests {
             wrapped[1].sync_namespace_identity(),
             "main and its working branch are two trees"
         );
+    }
+
+    #[test]
+    fn the_overlay_forwards_durable_and_endpoint_identity() {
+        let (on_main, on_branch) =
+            crate::providers::github::GitHubProvider::on_main_and_on_its_working_branch_for_test();
+        let expected = [
+            (
+                on_main.durable_account_identity(),
+                on_main.endpoint_identity(),
+            ),
+            (
+                on_branch.durable_account_identity(),
+                on_branch.endpoint_identity(),
+            ),
+        ];
+        let wrapped = [
+            CompressOverlayProvider::new(Box::new(on_main), 3),
+            CompressOverlayProvider::new(Box::new(on_branch), 3),
+        ];
+        for (overlay, (durable, endpoint)) in wrapped.iter().zip(&expected) {
+            assert_eq!(&overlay.durable_account_identity(), durable);
+            assert_eq!(&overlay.endpoint_identity(), endpoint);
+        }
+        assert_eq!(expected[0].1, expected[1].1);
     }
 
     /// The in-memory decode trusted the header's plain length: a frame whose

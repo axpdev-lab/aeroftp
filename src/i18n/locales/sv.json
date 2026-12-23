@@ -2288,7 +2288,8 @@
             "discoverMegacmdWebdav": "Lokal WebDAV-brygga till MEGA via det officiella MEGAcmd CLI. Anonym, körs på 127.0.0.1.",
             "discoverOpenDriveWebdav": "OpenDrive molnlagring via WebDAV",
             "discoverS3Drive": "S3-kompatibelt moln byggt på Storj (12 GB gratis). Lagringskvoten exponeras inte av standard-S3 API:t.",
-            "discoverYandexDiskWebdav": "Yandex Disk molnlagring via WebDAV (5 GB gratis)"
+            "discoverYandexDiskWebdav": "Yandex Disk molnlagring via WebDAV (5 GB gratis)",
+            "sponsorProgram": "{provider} stöder AeroFTP genom {program}."
         },
         "shortcuts": {
             "title": "Kortkommandon",

@@ -4181,6 +4181,137 @@ mod tests {
         );
     }
 
+    /// A local download stage folder is left out of every local walk, so the
+    /// remote files under its name have no local counterpart. An upload with
+    /// orphan deletes must bound them instead of planning their deletion, while
+    /// an ordinary remote orphan next to it is still planned: the run is
+    /// bounded, not refused.
+    #[tokio::test]
+    async fn sync_upload_delete_plans_nothing_under_a_local_download_stage() {
+        use crate::providers::RemoteEntry;
+        let stage = ".aeroftp-fallback-dl-x";
+        let local = tempfile::tempdir().expect("tempdir");
+        std::fs::write(local.path().join("a.txt"), b"a").expect("write a.txt");
+        std::fs::create_dir(local.path().join(stage)).expect("create the stage");
+        std::fs::write(local.path().join(stage).join("part"), b"p").expect("write the part");
+        let mut tree = crate::sync_core::scan::tests::PoolTreeProvider::fan(1, 1);
+        tree.dirs = std::collections::HashMap::from([
+            (
+                "/root".to_string(),
+                vec![
+                    RemoteEntry::file("a.txt".to_string(), "/root/a.txt".to_string(), 1),
+                    RemoteEntry::file("gone.txt".to_string(), "/root/gone.txt".to_string(), 1),
+                    RemoteEntry::directory(stage.to_string(), format!("/root/{stage}")),
+                ],
+            ),
+            (
+                format!("/root/{stage}"),
+                vec![RemoteEntry::file(
+                    "photo.jpg".to_string(),
+                    format!("/root/{stage}/photo.jpg"),
+                    1,
+                )],
+            ),
+        ]);
+        let mut provider: Box<dyn StorageProvider> = Box::new(tree);
+        let mut options = opts(SyncDirection::Upload);
+        options.dry_run = true;
+        options.delete_orphans = true;
+        let mut sink = TestSyncSink::default();
+        let report = crate::sync::sync_tree_core(
+            &mut provider,
+            local.path().to_str().unwrap(),
+            "/root",
+            &options,
+            &mut sink,
+        )
+        .await;
+        assert!(
+            sink.starts.iter().any(|rel| rel == "gone.txt"),
+            "the ordinary orphan is planned, so the delete pass ran: {:?} {:?}",
+            sink.starts,
+            report.errors
+        );
+        assert!(
+            !sink.starts.iter().any(|rel| rel.starts_with(stage)),
+            "nothing at or under the local stage may be planned: {:?}",
+            sink.starts
+        );
+        assert!(
+            report
+                .unseen_paths
+                .iter()
+                .any(|path| path.rel_path == stage),
+            "the report names the stage it left out: {:?}",
+            report.unseen_paths
+        );
+    }
+
+    /// Greptile on #1666: a staged download whose bind is refused its pinned
+    /// login stops the run as any refused delta login does. Its failure is
+    /// the delta hard rejection `delta_login_refusal` reads, so no later
+    /// transfer, rename or delete runs; the old local file stays. Control: a
+    /// bind refused for another hard reason stays the file's own failure.
+    #[tokio::test]
+    async fn a_bind_refused_its_login_stops_the_sync_run() {
+        use crate::rsync_over_ssh::RsyncError;
+        #[derive(Debug)]
+        struct RefusingBind(&'static str);
+        #[async_trait]
+        impl crate::delta_transport::ClassicFallbackMetadata for RefusingBind {
+            fn kept(&self) -> &'static str {
+                "extended attributes"
+            }
+            fn can_bind(&self) -> bool {
+                true
+            }
+            fn fail_on_metadata_loss(&self) -> bool {
+                true
+            }
+            async fn bind(
+                &self,
+                _remote_path: &str,
+                _staged: &std::path::Path,
+            ) -> Result<crate::delta_transport::BoundMetadata, RsyncError> {
+                Err(RsyncError::HardRejection(self.0.to_string()))
+            }
+        }
+        for (rejection, stops) in [
+            (
+                "native hard rejection (PinnedLoginRefused): the server refused the key",
+                true,
+            ),
+            (
+                "native hard rejection (InvalidFrame): expected NDX_DONE",
+                false,
+            ),
+        ] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let target = dir.path().join("photo.jpg");
+            std::fs::write(&target, b"old").expect("write the old file");
+            let owed: Arc<dyn crate::delta_transport::ClassicFallbackMetadata> =
+                Arc::new(RefusingBind(rejection));
+            let stage = crate::delta_sync_rsync::ClassicFallbackStage::open_owed(&owed, &target)
+                .await
+                .expect("open the stage");
+            std::fs::write(stage.path(), b"new").expect("the classic download");
+            let error = crate::sync::commit_sync_stage(stage, "/root/photo.jpg")
+                .await
+                .expect_err("a refused bind publishes nothing");
+            let refusal = delta_login_refusal(&FileOutcome::Failed {
+                error: error.clone(),
+            });
+            assert_eq!(refusal.is_some(), stops, "{rejection}: {error}");
+            if stops {
+                assert!(
+                    refusal.unwrap().contains("PinnedLoginRefused"),
+                    "the stop names the refusal"
+                );
+            }
+            assert_eq!(std::fs::read(&target).unwrap(), b"old", "{rejection}");
+        }
+    }
+
     /// A remote tree with a directory that fails to list and a local tree that
     /// holds files under the same path. What the remote directory contains is
     /// unknown (it could be a link to elsewhere), so the upload must not plan

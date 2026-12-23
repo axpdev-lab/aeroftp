@@ -690,6 +690,7 @@
             "developerInfoLine1": "Integrazioni per flussi di lavoro di sviluppo. Esplora repository, gestisci release e carica file direttamente su piattaforme di hosting.",
             "developerInfoLine2": "Richiede un personal access token (PAT) o una chiave SSH per l'autenticazione.",
             "independentProject": "AeroFTP è un progetto indipendente. L'integrazione con {provider} è mantenuta tramite la documentazione ufficiale.",
+            "sponsorProgram": "{provider} sostiene AeroFTP con il {program}.",
             "independentProjectContact": "AeroFTP e un progetto indipendente in contatto diretto con {provider} per garantire un'integrazione affidabile e supporto diretto.",
             "advanced": "Avanzate",
             "advancedWarning": "Questi campi sono preconfigurati per questo provider. Modificarli potrebbe impedire il corretto funzionamento della connessione.",

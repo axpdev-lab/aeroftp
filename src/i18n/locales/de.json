@@ -2288,7 +2288,8 @@
             "discoverMegacmdWebdav": "Lokale WebDAV-Brücke zu MEGA über die offizielle MEGAcmd CLI. Anonym, läuft auf 127.0.0.1.",
             "discoverOpenDriveWebdav": "OpenDrive Cloud-Speicher über WebDAV",
             "discoverS3Drive": "S3-kompatible Cloud auf Basis von Storj (12 GB kostenlos). Das Speicherkontingent wird von der Standard-S3-API nicht bereitgestellt.",
-            "discoverYandexDiskWebdav": "Yandex Disk Cloud-Speicher über WebDAV (5 GB kostenlos)"
+            "discoverYandexDiskWebdav": "Yandex Disk Cloud-Speicher über WebDAV (5 GB kostenlos)",
+            "sponsorProgram": "{provider} unterstützt AeroFTP über das {program}."
         },
         "shortcuts": {
             "title": "Tastenkombinationen",
