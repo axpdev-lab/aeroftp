@@ -708,7 +708,8 @@
             "queuedOverlayChanged": "Ni zagnano: šifrirani overlay, pod katerim je bil ta prenos postavljen v čakalno vrsto, je zaklenjen ali te mape ne pokriva več. Odklenite ga na tem strežniku in poskusite znova.",
             "pasteFromAnotherServer": "Ni prilepljeno: te datoteke so bile izrezane ali kopirane na strežniku, računu ali šifriranem sloju, ki trenutno ni aktiven. Vrnite se na njegov zavihek in prilepite znova.",
             "resumeConnectConfirm_one": "Poveži se z \"{name}\" in nadaljuj {count} prenos?",
-            "resumeConnectConfirm_many": "Poveži se z \"{name}\" in nadaljuj prenose ({count})?"
+            "resumeConnectConfirm_many": "Poveži se z \"{name}\" in nadaljuj prenose ({count})?",
+            "resumeEndedByUnlock": "Aplikacija je bila med nadaljevanjem prenosov odklenjena ali pa je bil zamenjan račun. Preostali niso bili zagnani. Znova jih nadaljujte."
         },
         "settings": {
             "title": "Nastavitve",
@@ -1350,6 +1351,8 @@
                 "stopShell": "Ustavi lupino",
                 "closed": "Terminal zaprt.",
                 "commandInsertedReview": "Ukaz vstavljen v Terminal. Pritisnite Enter za zagon.",
+                "commandNotSent": "Ukaz ni bil poslan v terminal.",
+                "commandUnconfirmed": "Ukaz je morda prispel v terminal le delno ali pa sploh ne. Preden ga pošljete znova, preverite terminal.",
                 "decreaseFont": "Pomanjšaj pisavo (Ctrl+-)",
                 "emptyClickPlus": "Kliknite {plus} za odpiranje terminala",
                 "emptySshHint": "ali {ssh} za oddaljeno lupino na {host}",

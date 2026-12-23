@@ -708,7 +708,8 @@
             "queuedOverlayChanged": "Pole alustatud: krüptitud overlay, mille all see ülekanne järjekorda pandi, on lukus või ei kata enam seda kausta. Avage see lukust sellel serveril ja proovige uuesti.",
             "pasteFromAnotherServer": "Pole kleebitud: need failid lõigati või kopeeriti serveris, kontol või krüpteeritud kihil, mis pole praegu aktiivne. Minge tagasi selle vahekaardile ja kleepige uuesti.",
             "resumeConnectConfirm_one": "Ühenda teenusega \"{name}\" ja jätka {count} ülekannet?",
-            "resumeConnectConfirm_many": "Ühenda teenusega \"{name}\" ja jätka {count} ülekannet?"
+            "resumeConnectConfirm_many": "Ühenda teenusega \"{name}\" ja jätka {count} ülekannet?",
+            "resumeEndedByUnlock": "Rakendus avati lukust või kontot vahetati edastuste jätkamise ajal. Ülejäänuid ei alustatud. Jätkake neid uuesti."
         },
         "settings": {
             "title": "Seaded",
@@ -1350,6 +1351,8 @@
                 "stopShell": "Peata shell",
                 "closed": "Terminal suletud.",
                 "commandInsertedReview": "Käsk sisestatud Terminali. Käivitamiseks vajutage Enter.",
+                "commandNotSent": "Käsku ei saadetud terminali.",
+                "commandUnconfirmed": "Käsk võis terminali jõuda ainult osaliselt või üldse mitte. Enne uuesti saatmist kontrollige terminali.",
                 "decreaseFont": "Vähenda fondi suurust (Ctrl+-)",
                 "emptyClickPlus": "Terminali avamiseks klõpsa {plus}",
                 "emptySshHint": "või {ssh} kaugkesta jaoks hostis {host}",

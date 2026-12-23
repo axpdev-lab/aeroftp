@@ -2,6 +2,7 @@
 // Copyright (c) 2024-2026 axpnet -- AI-assisted (see AI-TRANSPARENCY.md)
 
 import { createIntentFixture, wrapIntentInvoke } from './testFixtures/syncIntents';
+import { unlockCount, unlocksSettled } from './unlockCount';
 import { transformWithOxc } from 'vite';
 import { describe, expect, it, vi } from 'vitest';
 import APP from '../App.tsx?raw';
@@ -2964,6 +2965,7 @@ describe('the sync actions read the generation at the action (E1)', () => {
         let approve: (() => void) | undefined;
         const plan = <T>(value: T) => { order.push('plan'); return value; };
         const ctx: Record<string, unknown> = {
+            unlockCount, unlocksSettled,
             useLatestCallback: <F>(fn: F) => fn,
             useCallback: <F>(fn: F) => fn,
             activeUnifiedRemoteProfile: profile,

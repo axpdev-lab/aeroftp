@@ -6,7 +6,7 @@
         "enHash is the SHA-256 of the flattened current en.json. Change English and run --write in the same commit.",
         "A value listed here fails the gate when a locale still equals it and the current English does not."
     ],
-    "enHash": "4d4707bb8b1c02a3b31710b5a7f8aaf6cbf05f6c43911f19159595ce28c25f94",
+    "enHash": "e10e16778aefc6536c492cb5668b8c60dff2ff288872c0603f123794864ae21c",
     "former": {
         "about.aiCredits": [
             "AI: Claude Opus 4.5 + support models"
@@ -322,6 +322,9 @@
         ],
         "devtools.editorPanel.noFileSelected": [
             "No file selected for editing"
+        ],
+        "devtools.terminalPanel.commandNotSent": [
+            "Command not sent, the terminal is not open: {command}"
         ],
         "devtools.title": [
             "DevTools"
@@ -813,6 +816,9 @@
         ],
         "transfer.restoredHint": [
             "Restored from a previous session. Reconnect to the same server, then press Retry to re-run."
+        ],
+        "transfer.resumeEndedByUnlock": [
+            "The app was locked and unlocked while transfers were being resumed. The remaining ones were not started. Resume them again."
         ],
         "ui.session.transferInProgress": [
             "Transfer in progress — tab switching disabled"

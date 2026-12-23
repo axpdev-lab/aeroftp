@@ -708,7 +708,8 @@
             "queuedOverlayChanged": "Nem indult el: a titkosított overlay, amely alatt ezt az átvitelt sorba állították, zárolva van, vagy már nem fedi le ezt a mappát. Oldja fel azon a szerveren, majd próbálja újra.",
             "pasteFromAnotherServer": "Nincs beillesztve: ezeket a fájlokat egy most nem aktív szerveren, fiókban vagy titkosított rétegen vágták ki vagy másolták. Váltson vissza a lapjára, majd illessze be újra.",
             "resumeConnectConfirm_one": "Csatlakozás a következőhöz: \"{name}\", és {count} átvitel folytatása?",
-            "resumeConnectConfirm_many": "Csatlakozás a következőhöz: \"{name}\", és {count} átvitel folytatása?"
+            "resumeConnectConfirm_many": "Csatlakozás a következőhöz: \"{name}\", és {count} átvitel folytatása?",
+            "resumeEndedByUnlock": "Az alkalmazás zárolását feloldották, vagy fiókot váltottak az átvitelek folytatása közben. A fennmaradók nem indultak el. Folytassa őket újra."
         },
         "settings": {
             "title": "Beállítások",
@@ -1350,6 +1351,8 @@
                 "stopShell": "Shell leállítása",
                 "closed": "Terminál bezárva.",
                 "commandInsertedReview": "Parancs beillesztve a Terminálba. Nyomjon Enter-t a futtatáshoz.",
+                "commandNotSent": "A parancs nem lett elküldve a terminálnak.",
+                "commandUnconfirmed": "Lehet, hogy a parancs csak részben vagy egyáltalán nem jutott el a terminálhoz. Ellenőrizze a terminált, mielőtt újra elküldi.",
                 "decreaseFont": "Betűméret csökkentése (Ctrl+-)",
                 "emptyClickPlus": "Kattintson a {plus} gombra egy terminál megnyitásához",
                 "emptySshHint": "vagy {ssh} távoli héjhoz itt: {host}",

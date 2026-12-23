@@ -991,6 +991,7 @@ pub mod transfer_router;
 pub mod transfer_settings;
 pub mod transfer_speed;
 mod tray_badge;
+pub mod upload_resume;
 mod vault_remote;
 mod windows_acl;
 pub mod winscp_import;
@@ -1063,7 +1064,8 @@ use ftp::{FtpManager, RemoteFile};
 use host_key_check::{sftp_accept_host_key, sftp_check_host_key, sftp_remove_host_key};
 use pty::{create_pty_state, pty_close, pty_resize, pty_write, spawn_shell};
 use ssh_shell::{
-    create_ssh_shell_state, ssh_shell_close, ssh_shell_open, ssh_shell_resize, ssh_shell_write,
+    create_ssh_shell_state, ssh_shell_close, ssh_shell_open, ssh_shell_ready, ssh_shell_resize,
+    ssh_shell_write,
 };
 
 struct AeroVaultOverlaySessionRuntime {
@@ -32594,6 +32596,7 @@ async fn unlock_auto_keyring_credential_store(
     totp_code: String,
     state: State<'_, master_password::MasterPasswordState>,
     totp_state: State<'_, totp::TotpState>,
+    provider_state: State<'_, provider_commands::ProviderState>,
 ) -> Result<(), String> {
     let (vault_path, mut vault_key) =
         credential_store::CredentialStore::verify_auto_keyring().map_err(|e| e.to_string())?;
@@ -32638,6 +32641,7 @@ async fn unlock_auto_keyring_credential_store(
     vault_key.zeroize();
     state.set_locked(false);
     state.update_activity();
+    provider_state.renew_gui_owner_after_unlock();
     Ok(())
 }
 
@@ -34331,6 +34335,7 @@ async fn unlock_credential_store(
     totp_code: Option<String>,
     state: State<'_, master_password::MasterPasswordState>,
     totp_state: State<'_, totp::TotpState>,
+    provider_state: State<'_, provider_commands::ProviderState>,
 ) -> Result<(), String> {
     // A2-08: Verify master password WITHOUT caching vault key.
     // The vault key is only cached after TOTP verification succeeds. The
@@ -34395,6 +34400,7 @@ async fn unlock_credential_store(
     vault_key.zeroize();
     state.set_locked(false);
     state.update_activity();
+    provider_state.renew_gui_owner_after_unlock();
     Ok(())
 }
 
@@ -38757,6 +38763,7 @@ pub fn run() {
             provider_commands::provider_chmod,
             provider_commands::provider_connection_generation,
             provider_commands::provider_gui_target_epoch,
+            provider_commands::provider_gui_overlay_epoch,
             provider_commands::provider_gui_target_binding,
             provider_commands::provider_gui_verify_resume_owner,
             provider_commands::provider_server_copy,
@@ -38997,6 +39004,7 @@ pub fn run() {
             pty_resize,
             pty_close,
             ssh_shell_open,
+            ssh_shell_ready,
             ssh_shell_write,
             ssh_shell_resize,
             ssh_shell_close,

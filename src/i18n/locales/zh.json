@@ -708,7 +708,8 @@
             "queuedOverlayChanged": "未开始：此传输排队时所用的加密覆盖层已锁定，或不再覆盖此文件夹。请在该服务器上解锁，然后重试。",
             "pasteFromAnotherServer": "未粘贴：这些文件是在当前未激活的服务器、账户或加密叠加层上剪切或复制的。请切回其标签页，然后再次粘贴。",
             "resumeConnectConfirm_one": "连接到“{name}”并恢复 {count} 个传输？",
-            "resumeConnectConfirm_many": "连接到“{name}”并恢复 {count} 个传输？"
+            "resumeConnectConfirm_many": "连接到“{name}”并恢复 {count} 个传输？",
+            "resumeEndedByUnlock": "在继续传输的过程中，应用被解锁或账户被切换。其余传输未启动。请再次继续这些传输。"
         },
         "settings": {
             "title": "设置",
@@ -1350,6 +1351,8 @@
                 "stopShell": "停止终端",
                 "closed": "终端已关闭。",
                 "commandInsertedReview": "命令已插入 Terminal。按 Enter 运行。",
+                "commandNotSent": "命令未发送到终端。",
+                "commandUnconfirmed": "命令可能只有一部分到达终端，或者完全没有到达。请先检查终端，再重新发送。",
                 "decreaseFont": "减小字号 (Ctrl+-)",
                 "emptyClickPlus": "点击 {plus} 打开终端",
                 "emptySshHint": "或通过 {ssh} 打开到 {host} 的远程命令行",

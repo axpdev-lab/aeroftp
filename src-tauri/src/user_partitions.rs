@@ -909,6 +909,18 @@ pub(crate) struct GuiAccountSnapshot {
     session_generation: u64,
 }
 
+impl GuiAccountSnapshot {
+    /// The same account with the same key, and no other was selected between
+    /// the two snapshots, whatever was locked or unlocked: a switch away and
+    /// back moves the revision ([`set_active_user_row`]).
+    pub(crate) fn same_selection(&self, other: &Self) -> bool {
+        self.user == other.user
+            && self.dek_verifier == other.dek_verifier
+            && self.has_passphrase == other.has_passphrase
+            && self.activation_revision == other.activation_revision
+    }
+}
+
 /// A snapshot for a test that plays account changes without a database.
 #[cfg(test)]
 pub(crate) fn gui_account_snapshot_for_test(
@@ -938,12 +950,16 @@ pub(crate) fn with_gui_account_snapshot<T>(
     with_gui_account_snapshot_in(&mut conn, expected, publish)
 }
 
-/// [`with_gui_account_snapshot`] for a caller that already holds the
-/// [`ProfileListLock`] of this database (the lock is not re-entrant): the
-/// AeroCloud placement, which resolves the profile names under it and then
-/// writes. The session and the active-account row are held as there, so no
-/// switch, lock or unlock lands between the check and the write.
-pub(crate) fn with_gui_account_snapshot_holding_the_list_lock<T>(
+/// [`with_gui_account_snapshot`] without taking the [`ProfileListLock`]. For a
+/// caller that already holds it (the lock is not re-entrant): the AeroCloud
+/// placement, which resolves the profile names under it and then writes. And
+/// for one that touches no profile: the renewal of the connection's owner,
+/// which must not keep the lock screen waiting for an import. The session and
+/// the active-account row are held as there, so no lock, unlock or change of
+/// that row lands between the check and the write. A switch already under way
+/// has cleared the session but not yet written its row: the next validation of
+/// what was published catches it.
+pub(crate) fn with_gui_account_snapshot_without_the_list_lock<T>(
     expected: &GuiAccountSnapshot,
     publish: impl FnOnce() -> Result<T, String>,
 ) -> Result<T, String> {
@@ -2006,6 +2022,11 @@ fn unwrap_user_dek_with_passphrase(
     unwrap_user_dek_with_key(row, &wrapping_key)
 }
 
+/// Select `user_id`. The row's `updated_at` is the selection's revision: it
+/// moves when the selected account changes, in the same statement, and stays
+/// when an unlock selects the account that is selected already. So an equal
+/// revision means that no other account was selected in between, by this
+/// process or another.
 fn set_active_user_row(conn: &Connection, user_id: i64) -> Result<(), String> {
     let exists: bool = conn
         .query_row(
@@ -2021,7 +2042,8 @@ fn set_active_user_row(conn: &Connection, user_id: i64) -> Result<(), String> {
     conn.execute(
         "INSERT INTO global_state(key, value, updated_at)
          VALUES (?1, ?2, ?3)
-         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = MAX(global_state.updated_at + 1, excluded.updated_at)",
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = MAX(global_state.updated_at + 1, excluded.updated_at)
+         WHERE global_state.value <> excluded.value",
         params![ACTIVE_USER_KEY, user_id.to_string(), now],
     )
     .map_err(|e| format!("Set active user: {e}"))?;
@@ -14689,21 +14711,37 @@ pub async fn user_partitions_copy_user(
 pub async fn user_partitions_unlock_user(
     app: AppHandle,
     user_id: i64,
-    mut passphrase: Option<String>,
+    passphrase: Option<String>,
 ) -> Result<UserUnlockStatus, String> {
     init_or_migrate(&app)?;
     let store = CredentialStore::from_cache().ok_or_else(|| "STORE_NOT_READY".to_string())?;
-    let mut root_key = store.derive_user_partition_wrapping_key();
     let conn = open_or_init(&app)?;
-    let result = unlock_user(&conn, &root_key, user_id, passphrase.as_deref());
+    let state = tauri::Manager::try_state::<crate::provider_commands::ProviderState>(&app);
+    unlock_user_and_renew(&store, &conn, user_id, passphrase, state.as_deref())
+}
+
+/// [`user_partitions_unlock_user`] on an open database: the unlock, and the
+/// live connection given back to the account.
+pub(crate) fn unlock_user_and_renew(
+    store: &CredentialStore,
+    conn: &Connection,
+    user_id: i64,
+    mut passphrase: Option<String>,
+    state: Option<&crate::provider_commands::ProviderState>,
+) -> Result<UserUnlockStatus, String> {
+    let mut root_key = store.derive_user_partition_wrapping_key();
+    let result = unlock_user(conn, &root_key, user_id, passphrase.as_deref());
     if let Some(passphrase) = passphrase.as_mut() {
         passphrase.zeroize();
     }
     // MUV-2 lazy: migrate the just-unlocked passphrase user's legacy secrets.
     if result.is_ok() {
-        let _ = migrate_credentials_for_user(&conn, &store, &root_key, user_id);
+        let _ = migrate_credentials_for_user(conn, store, &root_key, user_id);
     }
     root_key.zeroize();
+    if let (Ok(_), Some(state)) = (&result, state) {
+        state.renew_gui_owner_after_unlock();
+    }
     result
 }
 
@@ -15929,6 +15967,25 @@ mod tests {
             .unwrap();
         assert_eq!(value, "1");
         assert_eq!(revision, 125);
+    }
+
+    #[test]
+    fn only_another_account_moves_the_selection_revision() {
+        let _guard = test_lock();
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrate_legacy_payloads(&mut conn, None, None, &test_root()).unwrap();
+        let first = active_user_id(&conn).unwrap().unwrap();
+        let second = create_user(&mut conn, &test_root(), "Second", None, None, None)
+            .unwrap()
+            .id;
+        set_active_user_row(&conn, first).unwrap();
+        let before = gui_account_snapshot_from(&conn).unwrap();
+        unlock_user(&conn, &test_root(), first, None).unwrap();
+        assert!(before.same_selection(&gui_account_snapshot_from(&conn).unwrap()));
+        set_active_user_row(&conn, second).unwrap();
+        assert!(!before.same_selection(&gui_account_snapshot_from(&conn).unwrap()));
+        set_active_user_row(&conn, first).unwrap();
+        assert!(!before.same_selection(&gui_account_snapshot_from(&conn).unwrap()));
     }
 
     fn test_root() -> [u8; 32] {

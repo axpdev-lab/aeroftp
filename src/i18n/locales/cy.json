@@ -708,7 +708,8 @@
             "queuedOverlayChanged": "Heb ddechrau: mae'r troshaen wedi'i amgryptio y cafodd y trosglwyddiad hwn ei giwio oddi tano wedi'i gloi neu nid yw'n cwmpasu'r ffolder hon mwyach. Datgloiwch ef ar y gweinydd hwnnw, yna ceisiwch eto.",
             "pasteFromAnotherServer": "Heb ludo: cafodd y ffeiliau hyn eu torri neu eu copïo ar weinydd, cyfrif neu droshaen amgryptiedig nad yw'n weithredol nawr. Ewch yn ôl i'w dab, yna gludwch eto.",
             "resumeConnectConfirm_one": "Cysylltu â \"{name}\" ac ailgychwyn {count} trosglwyddiad?",
-            "resumeConnectConfirm_many": "Cysylltu â \"{name}\" ac ailgychwyn {count} o drosglwyddiadau?"
+            "resumeConnectConfirm_many": "Cysylltu â \"{name}\" ac ailgychwyn {count} o drosglwyddiadau?",
+            "resumeEndedByUnlock": "Cafodd yr ap ei ddatgloi neu cafodd y cyfrif ei newid wrth i'r trosglwyddiadau gael eu hailddechrau. Ni chychwynnwyd y rhai sy'n weddill. Ailddechreuwch nhw eto."
         },
         "settings": {
             "title": "Gosodiadau",
@@ -1350,6 +1351,8 @@
                 "stopShell": "Stopio'r plisgyn",
                 "closed": "Terfynell wedi cau.",
                 "commandInsertedReview": "Gorchymyn wedi'i fewnosod yn y derfynell. Pwyswch Enter i redeg.",
+                "commandNotSent": "Ni anfonwyd y gorchymyn i'r derfynell.",
+                "commandUnconfirmed": "Efallai mai dim ond rhan o'r gorchymyn a gyrhaeddodd y derfynell, neu ddim o gwbl. Gwiriwch y derfynell cyn ei anfon eto.",
                 "decreaseFont": "Lleihau maint y ffont (Ctrl+-)",
                 "emptyClickPlus": "Cliciwch {plus} i agor terfynell",
                 "emptySshHint": "neu {ssh} am gragen bell i {host}",

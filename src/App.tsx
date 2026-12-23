@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
+import { sendTerminalCommand } from './components/DevTools/terminalCommands';
 import { useRemoteSearchRequest } from './hooks/useRemoteSearchRequest';
 import { swiftServerOrPresetDefault } from './components/swiftAuthUrl';
 import { ConnectScope, type ProfileConnector, type RegisterProfileConnector } from './gui/connectScope';
@@ -264,6 +265,7 @@ import { MountManagerDialog } from './components/MountManagerDialog';
 import { SettingsPanel } from './components/SettingsPanel';
 import { StatusBar } from './components/StatusBar';
 import { TransferQueue, useTransferQueue } from './components/TransferQueue';
+import { unlockCount, unlocksSettled } from './utils/unlockCount';
 import { createFileBatchDispatcher, dispatchGuardForGesture, rearmedOnUserAction } from './components/transferQueueActions';
 import { useCircuitBreaker } from './hooks/useCircuitBreaker';
 import { RECONNECT_ERROR_KINDS, formatTransferErrorReason, getErrorKindI18nKey, redactCredentialParams, sanitizeTransferErrorText, withoutErrorTag } from './utils/transferErrorClassifier';
@@ -5075,13 +5077,14 @@ const App: React.FC = () => {
     if (sess?.savedServerId) {
       const savedId = sess.savedServerId;
       void (async () => {
-        // The GUI target epoch moves on every lock, clear, re-arm and
-        // connection change. Read when the attempt starts, it tells whether
+        // The overlay epoch moves on every overlay lock, clear, re-arm and
+        // connection change, and not when an unlock of the app renews the
+        // connection. Read when the attempt starts, it tells whether
         // anything else decided the overlay while this attempt was waiting.
         let startEpoch: number | null = null;
         try {
-          startEpoch = await invoke<number>('provider_gui_target_epoch');
-          const rearm = await invoke<{ scope: string; kind: 'rclone-crypt' | 'aerocrypt'; guiTargetEpoch: number }>(
+          startEpoch = await invoke<number>('provider_gui_overlay_epoch');
+          const rearm = await invoke<{ scope: string; kind: 'rclone-crypt' | 'aerocrypt'; guiOverlayEpoch: number }>(
             'provider_rearm_cached_crypt_overlay',
           );
           // The folder as the panel lists it: the cache keeps the one applied.
@@ -5093,7 +5096,7 @@ const App: React.FC = () => {
           // being placed moved the target past this re-arm: that one decided
           // the overlay, so this attempt publishes nothing. No await follows
           // the check, so nothing can land between it and the state below.
-          if (await invoke<number>('provider_gui_target_epoch') !== rearm.guiTargetEpoch) return;
+          if (await invoke<number>('provider_gui_overlay_epoch') !== rearm.guiOverlayEpoch) return;
           const vaultId = cryptOverlaySentinel(rearm.kind, savedId);
           if (rearm.kind === 'rclone-crypt') {
             setAeroCryptVaultId(null);
@@ -5109,7 +5112,7 @@ const App: React.FC = () => {
         } catch {
           // A lock, a connection change or another re-arm since this attempt
           // started decided the overlay: no re-derive behind it.
-          const liveEpoch = await invoke<number>('provider_gui_target_epoch').catch(() => null);
+          const liveEpoch = await invoke<number>('provider_gui_overlay_epoch').catch(() => null);
           if (startEpoch === null || liveEpoch !== startEpoch) return;
           // Cache miss (different connection, disconnect, or hard lock). The
           // profile's binding re-derives only the vault it describes: an overlay
@@ -12428,10 +12431,17 @@ const App: React.FC = () => {
   // checkOverwrite and resetOverwriteSettings provided by useOverwriteCheck hook
 
   const captureGuiTarget = async (check: () => void): Promise<number> => {
+    // An unlock while the read waits renews the target it answers, which the
+    // gesture that asked for it, made before the lock, must not write to.
+    const unlocks = unlockCount();
     check();
     const epoch = await invoke<number>('provider_gui_target_epoch');
     if (!Number.isSafeInteger(epoch) || epoch < 0) throw new Error('CONNECTION_CHANGED: invalid remote target');
     check();
+    // Renewed already, perhaps, by an unlock this page has not heard of yet.
+    await unlocksSettled();
+    check();
+    if (unlockCount() !== unlocks) throw new QueuedTargetChangedError(t('toast.remoteTargetChanged'));
     return epoch;
   };
 
@@ -13023,6 +13033,7 @@ const App: React.FC = () => {
   // after the restore: it runs with the queue and the transfers of now.
   const retryRestoredEntry = useLatestCallback(async (id: string, entry: TransferQueueJournalEntryDto) => {
     const stops = stopCountRef.current;
+    const unlocks = unlockCount();
     while (syncRunnerPendingRef.current || syncCancelPendingRef.current) await (syncRunnerPendingRef.current ?? syncCancelPendingRef.current);
     if (stopCountRef.current !== stops) {
       // As for a queued row (`boundToQueuedServer`): stopped while it waited
@@ -13031,6 +13042,11 @@ const App: React.FC = () => {
       return;
     }
     if (transferQueue.getItemNow(id)?.status !== 'pending') return;
+    // Clicked before a lock: the unlock does not start it. Checked again until
+    // the transfer has read its target, which the backend then holds it to.
+    const checkUnlock = () => {
+      if (unlockCount() !== unlocks) throw new QueuedTargetChangedError(t('toast.remoteTargetChanged'));
+    };
     const direction = entry.direction === 'upload' ? 'upload' : 'download';
     transferQueue.startTransfer(id);
     // Set only once downloadFile/uploadFile is entered: an error before that
@@ -13060,6 +13076,9 @@ const App: React.FC = () => {
         }
         ownership = { profileId: entry.profile_id, generation, requireOverlay, cryptScope };
       }
+      checkUnlock();
+      const checkTarget = queuedTargetGuard(snapshotQueuedTarget());
+      const onDispatch = () => { checkTarget(); checkUnlock(); };
       if (direction === 'download') {
         enteredTransfer = true;
         await downloadFile(
@@ -13071,6 +13090,7 @@ const App: React.FC = () => {
           false,
           'throw',
           ownership,
+          onDispatch,
         );
       } else {
         // Option (a): explicit remote dir from the journal.
@@ -13085,6 +13105,7 @@ const App: React.FC = () => {
           parentDir(entry.remote_path, 'remote') || undefined,
           'throw',
           ownership,
+          onDispatch,
         );
       }
       transferQueue.completeTransfer(id);
@@ -13179,17 +13200,15 @@ const App: React.FC = () => {
     for (const id of ids) {
       const cb = retryCallbacksRef.current.get(id);
       if (!cb) continue;
+      // Called in the turn of the Resume's own checks: a retry takes the unlock
+      // count when it starts, and an unlock that came between the two would
+      // pass as one from before the click.
+      if (profileId && !isLiveOnProfile(profileId, requireOverlay)) continue;
       // Callbacks are often async; Map type is () => void so ignore the
       // return type and still surface rejections.
-      void Promise.resolve()
-        .then(() => {
-          // A queued microtask must not outlive ownership of this profile.
-          if (profileId && !isLiveOnProfile(profileId, requireOverlay)) return;
-          return cb();
-        })
-        .catch((e) => {
-          console.error('resume transfer failed', e);
-        });
+      void (async () => cb())().catch((e) => {
+        console.error('resume transfer failed', e);
+      });
     }
   };
 
@@ -13229,6 +13248,7 @@ const App: React.FC = () => {
    *  the reason instead, and runs again once that target is live. */
   const boundToQueuedServer = useLatestCallback((queuedFor: QueuedTarget, id: string, run: () => unknown): (() => Promise<void>) => async () => {
     const stops = stopCountRef.current;
+    const unlocks = unlockCount();
     while (syncRunnerPendingRef.current || syncCancelPendingRef.current) await (syncRunnerPendingRef.current ?? syncCancelPendingRef.current);
     if (stopCountRef.current !== stops) {
       // Stopped while it waited for a sync run: the row Start or Retry set
@@ -13237,7 +13257,9 @@ const App: React.FC = () => {
       return;
     }
     if (transferQueue.getItemNow(id)?.status !== 'pending') return;
-    const problem = queuedTargetProblem(queuedFor);
+    // Clicked before a lock, it waited past the unlock: `run` would read the
+    // target the unlock renewed, and write without a click made after it.
+    const problem = unlockCount() !== unlocks ? 'toast.remoteTargetChanged' : queuedTargetProblem(queuedFor);
     if (problem) {
       transferQueue.failTransfer(id, t(problem));
       return;
@@ -13348,9 +13370,9 @@ const App: React.FC = () => {
     // tab, the content went to the file at the same path there.
     // A refused or failed save rejects, so the editor keeps the buffer
     // marked modified: it was not saved.
-    const refuse = (): never => {
-      notify.error(t('toast.saveFailed'), t('toast.saveOnAnotherServer'));
-      throw new QueuedTargetChangedError(t('toast.saveOnAnotherServer'));
+    const refuse = (why = t('toast.saveOnAnotherServer')): never => {
+      notify.error(t('toast.saveFailed'), why);
+      throw new QueuedTargetChangedError(why);
     };
     if (file.isRemote && (!file.target || editorTargetProblem(file.target))) refuse();
     const logId = humanLog.logStart('UPLOAD', { filename: file.name, size: formatBytes(content.length) });
@@ -13361,8 +13383,11 @@ const App: React.FC = () => {
         // that comes first gets the save refused, never written to the target
         // now in the slot. Read at save time, not at open, so a reconnect to
         // the same server in between does not refuse the save.
+        const unlocks = unlockCount();
         const expectedGeneration = await invoke<number>('provider_connection_generation');
         const expectedGuiTarget = await captureGuiTarget(() => {
+          // Saved before a lock: the content stays in the editor for a new Save.
+          if (unlockCount() !== unlocks) refuse(t('toast.remoteTargetChanged'));
           if (!file.target || editorTargetProblem(file.target)) refuse();
         });
         try {
@@ -13645,9 +13670,19 @@ const App: React.FC = () => {
   const resumeRestoredTransfers = async (ids: string[]) => {
     if (ids.length === 0) return;
     const groups = groupIdsByProfileId(ids, journalDescriptorsRef.current);
+    // An unlock ends what was clicked before the lock: the rows stay restored,
+    // for a new Resume, and one message says so.
+    const clicked = unlockCount();
+    let ended = false;
 
     for (const group of groups) {
+      if (unlockCount() !== clicked) {
+        ended = true;
+        break;
+      }
       const { profileId, ids: groupIds } = group;
+      // The answer to the dialog below is a new click, for its group only.
+      let unlocks = clicked;
 
       if (!profileId) {
         // Ad-hoc / quick-connect journal entries: only resume if already live.
@@ -13680,8 +13715,8 @@ const App: React.FC = () => {
       }
 
       // Plaintext entries do not wait behind an encrypted sibling. Each
-      // callback retains its own requirement through the queued microtask and
-      // the backend ownership check, even after the user navigates elsewhere.
+      // callback retains its own requirement through the backend ownership
+      // check, even after the user navigates elsewhere.
       // The session is live on the profile here, so a scope under the login
       // folder is placed through it, as on a retry (`retryRestoredEntry`).
       const resumeOwnedEntries = async () => {
@@ -13691,7 +13726,14 @@ const App: React.FC = () => {
           const entry = journalDescriptorsRef.current.get(id);
           if (!entry) return;
           const requireOverlay = await restoredTransferRequiresOverlay(profile, entry.remote_path, cryptScope, placeRemote);
-          if (!await waitForLiveProfile(profileId, requireOverlay)) return;
+          const live = await waitForLiveProfile(profileId, requireOverlay);
+          // Said also when the wait ran out: the overlay may have stayed
+          // locked after that unlock.
+          if (unlockCount() !== unlocks) {
+            ended = true;
+            return;
+          }
+          if (!live) return;
           transferQueue.clearRestoredFlags([id]);
           logResume(1, profile.name);
           fireRetryCallbacks([id], profileId, requireOverlay);
@@ -13722,11 +13764,16 @@ const App: React.FC = () => {
         });
       });
       if (!confirmed) continue;
+      unlocks = unlockCount();
 
       const ok = await connectSavedProfileForResume(profile, false);
-      if (!ok || !isLiveOnProfile(profileId)) continue;
+      if (!ok || !isLiveOnProfile(profileId)) {
+        if (unlockCount() !== unlocks) ended = true;
+        continue;
+      }
       await resumeOwnedEntries();
     }
+    if (ended) notify.error(t('transfer.restoredQueueTitle'), t('transfer.resumeEndedByUnlock'));
   };
 
   // Two-level cancel: Stop (finish current file) → Force Stop (interrupt immediately)
@@ -13887,13 +13934,24 @@ const App: React.FC = () => {
   // Retry all failed items in queue
   const retryAllFailedItems = async () => {
     const stops = stopCountRef.current;
+    const unlocks = unlockCount();
     while (syncRunnerPendingRef.current || syncCancelPendingRef.current) await (syncRunnerPendingRef.current ?? syncCancelPendingRef.current);
     if (stopCountRef.current !== stops) return;
+    if (unlockCount() !== unlocks) {
+      notify.error(t('toast.remoteTargetChanged'));
+      return;
+    }
     const failedIds = transferQueue.retryAllFailed();
     // A Stop during these retries ends them. The flag of a batch stopped
     // before stays set, and would end them before the first.
     for (const id of failedIds) {
       if (stopCountRef.current !== stops) break;
+      if (unlockCount() !== unlocks) {
+        // Locked and unlocked during the retries: this click does not start
+        // the rows still waiting.
+        if (transferQueue.getItemNow(id)?.status === 'pending') transferQueue.failTransfer(id, t('toast.remoteTargetChanged'));
+        continue;
+      }
       const cb = retryCallbacksRef.current.get(id);
       if (cb) await cb();
     }
@@ -16344,11 +16402,20 @@ const App: React.FC = () => {
     const statusOf = (id: string) => queueItemsRef.current.find(q => q.id === id)?.status;
     const batchIds = enqueue(entries, staged);
     const singleIds = enqueue(singles, staged);
+    // A Retry pressed while its file was being sent waits for that: an unlock
+    // meanwhile ends it.
+    const unlockEnds = {
+      gesture: () => {
+        const unlocks = unlockCount();
+        return () => unlockCount() === unlocks;
+      },
+      expired: (id: string) => transferQueue.failTransfer(id, t('toast.remoteTargetChanged')),
+    };
     const batchDispatcher = createFileBatchDispatcher({
-      ids: batchIds, entries, run: launchBatch, statusOf, firstStartRunsAll: staged,
+      ids: batchIds, entries, run: launchBatch, statusOf, firstStartRunsAll: staged, ...unlockEnds,
     });
     const singleDispatcher = createFileBatchDispatcher({
-      ids: singleIds, entries: singles, run: runSingles, statusOf, firstStartRunsAll: staged,
+      ids: singleIds, entries: singles, run: runSingles, statusOf, firstStartRunsAll: staged, ...unlockEnds,
     });
     // A Start of staged rows or a Retry clears a Stop left from an earlier
     // transfer when the user acts; a Stop during this run still holds.
@@ -19350,9 +19417,7 @@ const App: React.FC = () => {
       if (route.kind === 'terminal') {
         setDevToolsOpen(true);
         window.dispatchEvent(new CustomEvent('devtools-panel-ensure', { detail: 'terminal' }));
-        window.dispatchEvent(new CustomEvent('terminal-execute', {
-          detail: { command: route.command, insertOnly: true },
-        }));
+        sendTerminalCommand({ command: route.command, insertOnly: true, local: true });
         notify.success(t('contextMenu.openInTerminal') || 'Open in Terminal', route.command);
         return;
       }
@@ -21656,8 +21721,13 @@ const App: React.FC = () => {
           onRemoveItem={transferQueue.removeItem}
           onRetryItem={async (id: string) => {
             const stops = stopCountRef.current;
+            const unlocks = unlockCount();
             while (syncRunnerPendingRef.current || syncCancelPendingRef.current) await (syncRunnerPendingRef.current ?? syncCancelPendingRef.current);
             if (stopCountRef.current !== stops) return;
+            if (unlockCount() !== unlocks) {
+              notify.error(t('toast.remoteTargetChanged'));
+              return;
+            }
             const item = transferQueue.getItemNow(id);
             if (!item || (item.status !== 'error' && !(item.restored && item.status === 'pending'))) return;
             // TQ-7c: restored items go through smart resume (auto-connect).

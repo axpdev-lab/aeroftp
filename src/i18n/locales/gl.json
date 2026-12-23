@@ -708,7 +708,8 @@
             "queuedOverlayChanged": "Non iniciada: o overlay cifrado baixo o que se puxo en cola esta transferencia está bloqueado ou xa non cobre este cartafol. Desbloquéao nese servidor e téntao de novo.",
             "pasteFromAnotherServer": "Non pegado: estes ficheiros cortáronse ou copiáronse nun servidor, conta ou superposición cifrada que agora non está activa. Volve á súa lapela e pega de novo.",
             "resumeConnectConfirm_one": "Conectar a \"{name}\" e retomar {count} transferencia?",
-            "resumeConnectConfirm_many": "Conectar a \"{name}\" e retomar {count} transferencias?"
+            "resumeConnectConfirm_many": "Conectar a \"{name}\" e retomar {count} transferencias?",
+            "resumeEndedByUnlock": "A aplicación desbloqueouse ou cambiouse de conta mentres se retomaban as transferencias. As restantes non se iniciaron. Retómaas de novo."
         },
         "settings": {
             "title": "Axustes",
@@ -1350,6 +1351,8 @@
                 "stopShell": "Deter shell",
                 "closed": "Terminal pechado.",
                 "commandInsertedReview": "Comando inserido no Terminal. Preme Enter para executar.",
+                "commandNotSent": "O comando non se enviou ao terminal.",
+                "commandUnconfirmed": "É posible que o comando chegase ao terminal só en parte, ou que non chegase. Comproba o terminal antes de envialo de novo.",
                 "decreaseFont": "Reducir tamaño da letra (Ctrl+-)",
                 "emptyClickPlus": "Preme {plus} para abrir un terminal",
                 "emptySshHint": "ou {ssh} para unha shell remota en {host}",

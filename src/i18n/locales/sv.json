@@ -708,7 +708,8 @@
             "queuedOverlayChanged": "Inte startad: det krypterade overlayet som den här överföringen köades under är låst eller täcker inte längre den här mappen. Lås upp det på den servern och försök igen.",
             "pasteFromAnotherServer": "Inte inklistrad: de här filerna klipptes ut eller kopierades på en server, ett konto eller ett krypterat överlägg som inte är aktivt nu. Växla tillbaka till dess flik och klistra in igen.",
             "resumeConnectConfirm_one": "Anslut till \"{name}\" och återuppta {count} överföring?",
-            "resumeConnectConfirm_many": "Anslut till \"{name}\" och återuppta {count} överföringar?"
+            "resumeConnectConfirm_many": "Anslut till \"{name}\" och återuppta {count} överföringar?",
+            "resumeEndedByUnlock": "Appen låstes upp eller så byttes kontot medan överföringar återupptogs. De återstående startades inte. Återuppta dem igen."
         },
         "settings": {
             "title": "Inställningar",
@@ -1350,6 +1351,8 @@
                 "stopShell": "Stoppa skal",
                 "closed": "Terminalen stängd.",
                 "commandInsertedReview": "Kommando infogat i Terminal. Tryck Enter för att köra.",
+                "commandNotSent": "Kommandot skickades inte till terminalen.",
+                "commandUnconfirmed": "Kommandot kan ha nått terminalen bara delvis, eller inte alls. Kontrollera terminalen innan du skickar det igen.",
                 "decreaseFont": "Minska teckenstorlek (Ctrl+-)",
                 "emptyClickPlus": "Klicka på {plus} för att öppna en terminal",
                 "emptySshHint": "eller {ssh} för fjärrskal till {host}",

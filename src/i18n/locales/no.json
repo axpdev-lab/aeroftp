@@ -708,7 +708,8 @@
             "queuedOverlayChanged": "Ikke startet: det krypterte overlayet som denne overføringen ble satt i kø under, er låst eller dekker ikke lenger denne mappen. Lås det opp på den serveren, og prøv igjen.",
             "pasteFromAnotherServer": "Ikke limt inn: disse filene ble klippet ut eller kopiert på en server, konto eller kryptert overlegg som ikke er aktivt nå. Bytt tilbake til fanen og lim inn på nytt.",
             "resumeConnectConfirm_one": "Koble til \"{name}\" og gjenoppta {count} overføring?",
-            "resumeConnectConfirm_many": "Koble til \"{name}\" og gjenoppta {count} overføringer?"
+            "resumeConnectConfirm_many": "Koble til \"{name}\" og gjenoppta {count} overføringer?",
+            "resumeEndedByUnlock": "Appen ble låst opp, eller kontoen ble byttet, mens overføringer ble gjenopptatt. De gjenværende ble ikke startet. Gjenoppta dem på nytt."
         },
         "settings": {
             "title": "Innstillinger",
@@ -1350,6 +1351,8 @@
                 "stopShell": "Stopp skall",
                 "closed": "Terminalen lukket.",
                 "commandInsertedReview": "Kommando satt inn i Terminal. Trykk Enter for å kjøre.",
+                "commandNotSent": "Kommandoen ble ikke sendt til terminalen.",
+                "commandUnconfirmed": "Kommandoen kan ha nådd terminalen bare delvis, eller ikke i det hele tatt. Sjekk terminalen før du sender den på nytt.",
                 "decreaseFont": "Reduser skriftstørrelse (Ctrl+-)",
                 "emptyClickPlus": "Klikk på {plus} for å åpne en terminal",
                 "emptySshHint": "eller {ssh} for eksternt skall til {host}",

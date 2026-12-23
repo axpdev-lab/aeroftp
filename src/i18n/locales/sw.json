@@ -708,7 +708,8 @@
             "queuedOverlayChanged": "Haijaanza: tabaka lililosimbwa ambalo uhamishaji huu uliwekwa kwenye foleni chini yake limefungwa au halifuniki tena folda hii. Lifungue kwenye seva hiyo, kisha jaribu tena.",
             "pasteFromAnotherServer": "Haijabandikwa: faili hizi zilikatwa au kunakiliwa kwenye seva, akaunti au tabaka lililosimbwa ambalo halitumiki sasa. Rudi kwenye kichupo chake, kisha bandika tena.",
             "resumeConnectConfirm_one": "Unganisha na \"{name}\" na uendelee na uhamishaji {count}?",
-            "resumeConnectConfirm_many": "Unganisha na \"{name}\" na uendelee na uhamishaji {count}?"
+            "resumeConnectConfirm_many": "Unganisha na \"{name}\" na uendelee na uhamishaji {count}?",
+            "resumeEndedByUnlock": "Programu ilifunguliwa au akaunti ilibadilishwa wakati uhamishaji ulipokuwa ukiendelezwa. Uhamishaji uliobaki haukuanza. Uendeleze tena."
         },
         "settings": {
             "title": "Mipangilio",
@@ -1350,6 +1351,8 @@
                 "stopShell": "Simamisha ganda",
                 "closed": "Terminali imefungwa.",
                 "commandInsertedReview": "Amri imeingizwa katika Terminal. Bonyeza Enter ili kuendesha.",
+                "commandNotSent": "Amri haikutumwa kwenye terminali.",
+                "commandUnconfirmed": "Huenda amri ilifika kwenye terminali kwa sehemu tu, au haikufika kabisa. Angalia terminali kabla ya kuituma tena.",
                 "decreaseFont": "Punguza ukubwa wa fonti (Ctrl+-)",
                 "emptyClickPlus": "Bofya {plus} ili kufungua terminali",
                 "emptySshHint": "au {ssh} kwa shell ya mbali kwenda {host}",

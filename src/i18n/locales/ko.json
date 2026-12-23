@@ -708,7 +708,8 @@
             "queuedOverlayChanged": "시작되지 않음: 이 전송이 대기열에 추가될 때 사용된 암호화 오버레이가 잠겨 있거나 더 이상 이 폴더를 포함하지 않습니다. 해당 서버에서 잠금을 해제한 후 다시 시도하세요.",
             "pasteFromAnotherServer": "붙여넣지 않음: 이 파일들은 현재 활성 상태가 아닌 서버, 계정 또는 암호화 오버레이에서 잘라내거나 복사되었습니다. 해당 탭으로 돌아간 다음 다시 붙여넣으세요.",
             "resumeConnectConfirm_one": "\"{name}\"에 연결하고 {count}개 전송을 다시 시작하시겠습니까?",
-            "resumeConnectConfirm_many": "\"{name}\"에 연결하고 {count}개 전송을 다시 시작하시겠습니까?"
+            "resumeConnectConfirm_many": "\"{name}\"에 연결하고 {count}개 전송을 다시 시작하시겠습니까?",
+            "resumeEndedByUnlock": "전송을 재개하는 동안 앱이 잠금 해제되었거나 계정이 전환되었습니다. 나머지 전송은 시작되지 않았습니다. 다시 재개하세요."
         },
         "settings": {
             "title": "설정",
@@ -1350,6 +1351,8 @@
                 "stopShell": "셸 중지",
                 "closed": "터미널이 닫혔습니다.",
                 "commandInsertedReview": "Terminal에 명령이 삽입되었습니다. 실행하려면 Enter를 누르세요.",
+                "commandNotSent": "명령이 터미널로 전송되지 않았습니다.",
+                "commandUnconfirmed": "명령이 터미널에 일부만 전달되었거나 전혀 전달되지 않았을 수 있습니다. 다시 보내기 전에 터미널을 확인하세요.",
                 "decreaseFont": "글꼴 크기 줄이기 (Ctrl+-)",
                 "emptyClickPlus": "{plus}을(를) 클릭하여 터미널 열기",
                 "emptySshHint": "또는 {ssh}(으)로 {host}에 원격 셸 연결",
