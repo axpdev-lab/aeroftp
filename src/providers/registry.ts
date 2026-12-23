@@ -141,8 +141,11 @@ export const s3TemplateParams = (
     options?: { accountId?: unknown; jurisdiction?: unknown } | null,
 ): Record<string, string> | undefined => {
     const params: Record<string, string> = {};
-    if (options?.accountId) params.accountId = String(options.accountId);
-    if (options?.jurisdiction) params.jurisdiction = String(options.jurisdiction);
+    // Blank after trimming is no value: a space must not become a host label.
+    const accountId = String(options?.accountId ?? '').trim();
+    const jurisdiction = String(options?.jurisdiction ?? '').trim();
+    if (accountId) params.accountId = accountId;
+    if (jurisdiction) params.jurisdiction = jurisdiction;
     return Object.keys(params).length ? params : undefined;
 };
 
@@ -1419,7 +1422,7 @@ export const PROVIDERS: ProviderConfig[] = [
         contactVerified: true,
         fields: [
             { ...COMMON_FIELDS.accessKeyId, helpText: 'Neon Console → Storage → Connect → S3 credentials (or `neon credentials create --scope storage:read --scope storage:write`)' },
-            { ...COMMON_FIELDS.secretAccessKey, helpText: 'Shown once when the S3 credentials are created' },
+            { ...COMMON_FIELDS.secretAccessKey, helpText: 'Neon Console → Connect → Storage tab → Reveal credential (or `neon credentials reveal <token_id>`); it can be shown again later' },
             { ...COMMON_FIELDS.bucket, placeholder: 'my-neon-bucket', helpText: 'Bucket created in the Neon Console Storage tab' },
             {
                 ...COMMON_FIELDS.endpoint,

@@ -28741,6 +28741,40 @@ mod tests {
         );
     }
 
+    /// The Fetch button of a Neon form whose S3 Endpoint is still empty: the
+    /// request the GUI sends must be refused before anything is signed. It
+    /// used to reach Amazon with the Neon access key.
+    #[tokio::test]
+    async fn bucket_fetch_on_a_preset_without_its_endpoint_is_refused() {
+        // Isolated child: the discovery compares the process-global vault
+        // generation before and after, and another test may change it between.
+        if !crate::provider_commands::isolated_account_fixture::in_isolated_child(
+            "provider_commands::tests::bucket_fetch_on_a_preset_without_its_endpoint_is_refused",
+        ) {
+            return;
+        }
+        for (provider_id, region) in [
+            ("neon-s3", Some("eu-central-1")),
+            ("minio", None),
+            ("oracle-cloud", None),
+            ("storj", None),
+        ] {
+            let mut params = s3_params(None);
+            params.server = String::new();
+            params.port = None;
+            params.provider_id = Some(provider_id.to_string());
+            params.region = region.map(String::from);
+            params.endpoint = Some(String::new());
+            let error = super::provider_discover_targets(params)
+                .await
+                .expect_err(provider_id);
+            assert!(
+                error.contains("S3 endpoint required"),
+                "{provider_id}: {error}"
+            );
+        }
+    }
+
     #[test]
     fn test_s3_provider_params_tigris_fetch_resolves_the_static_endpoint() {
         // Quick Connect Fetch buckets sends the keys and the preset id but no
