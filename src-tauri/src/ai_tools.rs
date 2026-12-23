@@ -2684,6 +2684,7 @@ async fn execute_ai_tool_of_turn(
         session_id,
         cancel: cancel.clone(),
         approved_identities: std::collections::HashMap::new(),
+        gui_target: expected_gui_target,
     }
     .approved_for(&approved_targets);
     // After the approval, which can wait for as long as the window is open.

@@ -242,6 +242,9 @@ type TransferErrorMode = 'notify' | 'throw' | 'notify-stop-on-target';
 const throwsTransferError = (mode: TransferErrorMode, error: unknown): boolean =>
   mode === 'throw' || (mode === 'notify-stop-on-target' && (error instanceof QueuedTargetChangedError || isTargetChangedRefusal(error)));
 
+// Why a request of AeroAgent did nothing: read by the model, not translated.
+const TURN_CONNECTION_GONE = 'the open connection is not the one this turn started on';
+
 import { SessionTabs } from './components/SessionTabs';
 import { PermissionsDialog } from './components/PermissionsDialog';
 import { SiteCommandDialog } from './components/SiteCommand/SiteCommandDialog';
@@ -7736,7 +7739,7 @@ const App: React.FC = () => {
           ? overrideScopePath
           : null;
         if (anchorPath) {
-          await invoke('provider_change_dir', { path: anchorPath });
+          await invoke('provider_change_dir', { path: anchorPath, expectedGuiTarget: ownership?.epoch });
         }
         // Use provider API. Crypt-aware sessions are handled by the live provider
         // decorator, so the browser always talks plain provider_* here.
@@ -10175,12 +10178,14 @@ const App: React.FC = () => {
   // switchSession or disconnectFromFtp, so both are covered from here.
   const closeAeroSyncForTornDownSession = () => setAeroSync(null);
 
-  const disconnectFromFtp = async (reason?: 'button' | 'tab-close' | 'close-all') => {
+  // `guiTarget`: AeroAgent closes the connection of its turn, not one opened
+  // since. Whether the connection was closed is the answer.
+  const disconnectFromFtp = async (reason?: 'button' | 'tab-close' | 'close-all', guiTarget?: number): Promise<boolean> => {
     const logId = humanLog.logStart('DISCONNECT', { server: liveConnectionParams.server });
     try {
       // Provider teardown owns overlay/cache cleanup and may refuse while a
       // restored transfer is pinned. Do not discard UI/session state on refusal.
-      await invoke('provider_disconnect');
+      await invoke('provider_disconnect', { expectedGuiTarget: guiTarget });
       // Legacy FTP has a separate backend. ProviderState disconnect is
       // idempotent when this is the only live transport.
       await invoke('disconnect_ftp');
@@ -10233,9 +10238,11 @@ const App: React.FC = () => {
             : 'toast.disconnectedFrom';
         toast.info(t('toast.disconnectedTitle'), t(msgKey, { server: liveConnectionParams.server }));
       }
+      return true;
     } catch (error) {
       humanLog.logError('DISCONNECT', {}, logId);
-      notify.error(t('common.error'), t('toast.disconnectFailed', { error: String(error) }));
+      notify.error(t('common.error'), t('toast.disconnectFailed', { error: isTargetChangedRefusal(error) ? t('toast.remoteTargetChanged') : String(error) }));
+      return false;
     }
   };
 
@@ -11753,7 +11760,8 @@ const App: React.FC = () => {
       if (ownsPhase()) setLoading(false);
     }
   };
-  const changeRemoteDirectory = async (path: string, overrideProtocol?: string, plainPath?: boolean) => {
+  // `guiTarget`: AeroAgent moves the connection of its turn, and no other.
+  const changeRemoteDirectory = async (path: string, overrideProtocol?: string, plainPath?: boolean, guiTarget?: number) => {
     // Sync navigation guard: prevent navigating above the sync base path
     if (isSyncNavigation && syncBasePaths && path === '..') {
       const norm = (p: string) => p.endsWith('/') && p.length > 1 ? p.slice(0, -1) : p;
@@ -11805,6 +11813,15 @@ const App: React.FC = () => {
       const providerNavPath = (crossingOut || crossingIn) ? targetDisplay : path;
       let reactivatedOverlayForNav = false;
       let reactivatedOverlayGeneration: number | undefined;
+      let navTarget = guiTarget;
+      let navGeneration: number | undefined;
+      // Taking the overlay off or putting it back moves the target, not the
+      // connection: across that step the connection is held by its generation,
+      // which is the turn's because the target read after it still is.
+      if (guiTarget !== undefined && (crossingOut || crossingIn)) {
+        navGeneration = await invoke<number>('provider_connection_generation');
+        if (await captureGuiTarget(() => {}) !== guiTarget) throw new QueuedTargetChangedError(t('toast.remoteTargetChanged'));
+      }
 
       let response: FileListResponse;
       if (isAeroVaultOverlay) {
@@ -11814,7 +11831,7 @@ const App: React.FC = () => {
         });
       } else if (isProvider) {
         if (crossingOut) {
-          await invoke('provider_clear_crypt_overlay', { full: false });
+          await invoke('provider_clear_crypt_overlay', { full: false, expectedGuiTarget: guiTarget });
         } else if (crossingIn) {
           if (!activeSession?.savedServerId) {
             throw new Error('Re-open the crypt overlay to enter its encrypted scope.');
@@ -11850,7 +11867,9 @@ const App: React.FC = () => {
           reactivatedOverlayGeneration = reactivated.generation;
           reactivatedOverlayForNav = true;
         }
-        response = await invoke('provider_change_dir', { path: providerNavPath, ...(reactivatedOverlayGeneration !== undefined ? { expectedGeneration: reactivatedOverlayGeneration } : {}) });
+        if (navGeneration !== undefined) navTarget = await captureGuiTarget(() => {});
+        const generation = navGeneration ?? reactivatedOverlayGeneration;
+        response = await invoke('provider_change_dir', { path: providerNavPath, expectedGeneration: generation, expectedGuiTarget: navTarget });
         if (reactivatedOverlayForNav && navId === remoteNavCounter.current) settleNavigationOverlayLog('success');
       } else {
         // Use FTP API. The server resolves a relative path against its own
@@ -11859,7 +11878,7 @@ const App: React.FC = () => {
         // means. A server reporting folders without a leading slash keeps
         // the path as asked.
         const legacyPath = currentRemotePath.startsWith('/') ? resolveTargetDisplayPath(currentRemotePath, path) : path;
-        response = await invoke('change_directory', { path: legacyPath });
+        response = await invoke('change_directory', { path: legacyPath, expectedGuiTarget: navTarget });
       }
       // Discard response if a newer navigation was initiated while we awaited
       if (navId !== remoteNavCounter.current) return null;
@@ -11939,7 +11958,8 @@ const App: React.FC = () => {
           ));
         }
       }
-      notify.error(t('common.error'), t('toast.changeDirFailed', { error: String(error) }));
+      const targetChanged = error instanceof QueuedTargetChangedError || isTargetChangedRefusal(error);
+      notify.error(t('common.error'), t('toast.changeDirFailed', { error: targetChanged ? t('toast.remoteTargetChanged') : String(error) }));
       return null;
     } finally {
       // A failed or obsolete scope entry must not leave its own log running.
@@ -21229,20 +21249,21 @@ const App: React.FC = () => {
   }, {
     showView: view => setShowConnectionScreen(view === 'servers'),
     aeroSyncOpen: () => openAeroSync('compare'),
-    aeroSyncCompare: () => {
+    aeroSyncCompare: async target => {
       // With one side alone the window opens with nothing to scan, and the caller would wait for a result that never comes.
       if (!showDualLocalPanel && !(isConnected && showRemotePanel)) throw new GuiError('blocked', 'needs a connected server or the second local panel');
+      if (target !== undefined && await captureGuiTarget(() => {}) !== target) throw new GuiError('action_failed', TURN_CONNECTION_GONE);
       openAeroSync('compare', [], AEROSYNC_DEFAULT_BACKUP_DIR, true);
     },
     aeroSyncClose: () => setAeroSync(null),
-    navigate: async (panel, path) => {
-      const target = panel === 'remote' ? await changeRemoteDirectory(path, undefined, !!(rcloneCryptVaultId || aeroCryptVaultId))
+    navigate: async (panel, path, guiTarget) => {
+      const target = panel === 'remote' ? await changeRemoteDirectory(path, undefined, !!(rcloneCryptVaultId || aeroCryptVaultId), guiTarget)
         : panel === 'local2' ? await changeLocalDirectory2(path) : await changeLocalDirectory(path);
       if (target === null || target === undefined) throw new GuiError('action_failed');
       return target;
     },
-    refresh: async panel => {
-      if (panel === 'remote') { if (!await loadRemoteFiles()) throw new GuiError('action_failed'); }
+    refresh: async (panel, target) => {
+      if (panel === 'remote') { if (!await loadRemoteFiles(undefined, undefined, undefined, target === undefined ? undefined : { epoch: target, check: () => {} })) throw new GuiError('action_failed'); }
       else if (panel === 'local2') { if (!await loadLocalFiles2(currentLocalPath2)) throw new GuiError('action_failed'); }
       else if (!await loadLocalFiles(currentLocalPath)) throw new GuiError('action_failed');
     },
@@ -21255,7 +21276,8 @@ const App: React.FC = () => {
       if (!profileConnector.current) throw new GuiError('blocked');
       return profileConnector.current(id, scope);
     },
-    disconnect: async () => { if (isConnected) await disconnectFromFtp('button'); },
+    disconnect: async target => { if (isConnected && !await disconnectFromFtp('button', target)) throw new GuiError('action_failed'); },
+    guiTarget: () => captureGuiTarget(() => {}),
     stop: async () => { await cancelActiveConnect(); if (syncPreflightPendingRef.current || remoteSyncRunningRef.current || batchOperationPendingRef.current || hasActiveTransfer || hasQueueActivity) await cancelTransfer(); },
     // Settings surface: typed open/close/read/update over the SAME public
     // persistence the UI uses. The general update merges allowlisted keys

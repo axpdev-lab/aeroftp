@@ -449,6 +449,10 @@ struct Reply {
     /// What to change in a refused request: a field and what it accepts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     detail: Option<String>,
+    /// The connection a connect, a disconnect or a remote navigate left open,
+    /// read while the page still held the control: what the turn goes on with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    gui_target: Option<u64>,
     snapshot: Snapshot,
 }
 
@@ -600,6 +604,8 @@ impl Drop for RequestGuard {
 }
 
 /// Sends one catalogued operation to the running main window; never falls back to headless work.
+/// `gui_target` is the open connection it is for: the page acts on no other.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn request_intent(
     app: &tauri::AppHandle,
     name: &str,
@@ -608,6 +614,7 @@ pub(crate) async fn request_intent(
     if_revision: Option<u64>,
     session_id: Option<&str>,
     speed_percent: Option<u64>,
+    gui_target: Option<u64>,
 ) -> Result<Value, String> {
     if speed_percent.is_some_and(|v| {
         !(10..=400).contains(&v)
@@ -682,7 +689,7 @@ pub(crate) async fn request_intent(
     app.emit_to(
         "main",
         "gui-intent",
-        json!({ "id": id, "expires_at": now_ms + timeout_ms, "request": request }),
+        json!({ "id": id, "expires_at": now_ms + timeout_ms, "request": request, "gui_target": gui_target }),
     )
     .map_err(|_| "gui_unavailable")?;
     let reply = tokio::time::timeout(Duration::from_millis(timeout_ms), receiver)

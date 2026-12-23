@@ -57,8 +57,8 @@ pub(crate) fn connection_use(tool_name: &str) -> Option<ConnectionUse> {
         "preview_edit" => ConnectionUse::WhenRemote,
         // `gui_run` can connect and disconnect: the page does it under the
         // write side of the gate a target is pinned with, so a pin held here
-        // would make the two wait for each other. What it asks of the page
-        // goes through the GUI commands, which make their own check.
+        // would make the two wait for each other. The intents that work on
+        // the open connection are held to it by `gui_run_target`.
         "gui_state" | "gui_wait" | "gui_run" => ConnectionUse::Never,
         // Two saved profiles, or one, each on a connection of its own.
         "server_list_saved" | "cross_profile_transfer" | "aeroftp_benchmark" => {
@@ -153,15 +153,53 @@ pub(crate) async fn run_on_turn_target<T>(
 ) -> Result<T, String> {
     let _target = if uses_open_connection(tool_name, args) {
         if expected_gui_target.is_none() {
-            return Err(format!(
-                "{CONNECTION_CHANGED_MARKER}: the call does not say which connection it is for; nothing was done"
-            ));
+            return Err(no_target());
         }
         state.pin_gui_target(expected_gui_target).await?
     } else {
         None
     };
     tool.await
+}
+
+/// Whether this `gui_run` works on the connection open in the window. The
+/// GUI commands check a target only when the page names one, so the page has
+/// to be told the turn's for these.
+fn gui_run_uses_open_connection(args: &Value) -> bool {
+    let arg = |name: &str| args.get(name).and_then(Value::as_str);
+    match arg("intent") {
+        Some("navigate" | "refresh") => arg("panel") == Some("remote"),
+        Some("disconnect" | "aerosync_compare") => true,
+        // `connect` replaces the connection whatever it is, the others work
+        // on the page.
+        _ => false,
+    }
+}
+
+/// The target a `gui_run` goes to the page with, when it works on the open
+/// connection: refused here if it is missing, no longer the live one or its
+/// owner's no more, and named by the page to the commands it calls, since the
+/// connection can still change before it gets there.
+pub(crate) async fn gui_run_target(
+    state: &ProviderState,
+    args: &Value,
+    expected_gui_target: Option<u64>,
+) -> Result<Option<u64>, String> {
+    if !gui_run_uses_open_connection(args) {
+        return Ok(None);
+    }
+    if expected_gui_target.is_none() {
+        return Err(no_target());
+    }
+    // Checked, not kept: see `connection_use`.
+    drop(state.pin_gui_target(expected_gui_target).await?);
+    Ok(expected_gui_target)
+}
+
+fn no_target() -> String {
+    format!(
+        "{CONNECTION_CHANGED_MARKER}: the call does not say which connection it is for; nothing was done"
+    )
 }
 
 /// The session an approval belongs to: the chat, under the account selected

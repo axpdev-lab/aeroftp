@@ -282,6 +282,68 @@ fn a_call_that_does_not_name_its_target_is_refused() {
     runs(call(&state, "gui_run", json!({"intent": "connect"}), None));
 }
 
+/// What `gui_run` asks of the page on the open connection.
+const GUI_RUN_ON_THE_CONNECTION: [&str; 4] = [
+    r#"{"intent":"navigate","panel":"remote","path":"/a"}"#,
+    r#"{"intent":"refresh","panel":"remote"}"#,
+    r#"{"intent":"disconnect"}"#,
+    r#"{"intent":"aerosync_compare"}"#,
+];
+
+#[track_caller]
+fn gui_run_refused(state: &ProviderState, target: Option<u64>) {
+    for args in GUI_RUN_ON_THE_CONNECTION {
+        let error = block_on(gui_run_target(
+            state,
+            &serde_json::from_str(args).unwrap(),
+            target,
+        ))
+        .expect_err(args);
+        assert!(error.contains(CONNECTION_CHANGED_MARKER), "{error}");
+    }
+}
+
+/// The page checks a target only when it is told one: a `gui_run` could move
+/// and list the window on the connection every other tool was refused.
+#[test]
+fn a_gui_run_on_the_connection_is_held_to_the_target_of_the_turn() {
+    let state = ProviderState::new();
+    let turn = Some(epoch(&state));
+    for args in GUI_RUN_ON_THE_CONNECTION {
+        let args = serde_json::from_str(args).unwrap();
+        assert_eq!(block_on(gui_run_target(&state, &args, turn)), Ok(turn));
+    }
+    gui_run_refused(&state, None);
+    // What works on the page, or replaces the connection, names none.
+    for args in [
+        json!({"intent": "connect", "profile_id": "p"}),
+        json!({"intent": "navigate", "panel": "local", "path": "/a"}),
+        json!({"intent": "refresh", "panel": "local2"}),
+        json!({"intent": "stop"}),
+    ] {
+        assert_eq!(block_on(gui_run_target(&state, &args, None)), Ok(None));
+    }
+    state.advance_gui_target();
+    gui_run_refused(&state, turn);
+}
+
+#[test]
+fn another_account_cannot_drive_the_window_on_the_open_connection() {
+    if !in_isolated_child(
+        "ai_tool_owner::tests::another_account_cannot_drive_the_window_on_the_open_connection",
+    ) {
+        return;
+    }
+    let _session = partitions::test_lock();
+    let (mut conn, first) = open_first_account();
+    let second = second_account(&mut conn, first);
+    let state = connected();
+    let old_turn = epoch(&state);
+    assert!(!unlock_account(&state, &conn, second, None));
+    gui_run_refused(&state, Some(epoch(&state)));
+    gui_run_refused(&state, Some(old_turn));
+}
+
 #[test]
 fn a_connection_replaced_during_the_turn_is_refused() {
     let state = ProviderState::new();

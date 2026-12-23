@@ -334,10 +334,13 @@ pub async fn dispatch_gui_tool(
             if tool_name == "gui_run" && !["show_view", "navigate", "refresh", "select", "connect", "disconnect", "stop", "settings_open", "settings_read", "settings_update", "settings_close", "tools_open", "tools_read", "tools_close", "aerosync_open", "aerosync_compare", "aerosync_close"].contains(&name) {
                 return Err("unsupported_intent".into());
             }
+            let gui_target = if tool_name == "gui_run" {
+                crate::ai_tool_owner::gui_run_target(&state, args, ctx.gui_target()).await?
+            } else { None };
             let parameters: serde_json::Map<String, Value> = object.iter()
                 .filter(|(key, _)| !["intent", "timeout_ms", "if_revision", "speed_percent"].contains(&key.as_str()))
                 .map(|(key, value)| (key.clone(), value.clone())).collect();
-            crate::gui_controller::request_intent(&app, name, Value::Object(parameters), timeout_ms, if_revision, ctx.session_id(), speed).await
+            crate::gui_controller::request_intent(&app, name, Value::Object(parameters), timeout_ms, if_revision, ctx.session_id(), speed, gui_target).await
         }
         "set_theme" => {
 

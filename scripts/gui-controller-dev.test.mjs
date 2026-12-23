@@ -75,13 +75,15 @@ test('real request pipeline preserves immutable session and does not force fast 
         calls.push([name, args]);
         if (name === 'prepare_ai_tool_approval') return { approvalRequired: true, requestId: 'request-one' };
         if (name === 'grant_ai_tool_approval') return { approved: true, grantId: 'grant-one' };
+        if (name === 'provider_gui_target_epoch') return 6;
         return { ok: true };
     } } });
     assert.deepEqual(result, { ok: true });
     assert.equal(calls[0][1].sessionId, 'session-one');
-    assert.equal(calls[2][1].sessionId, 'session-one');
-    assert.deepEqual(calls[2][1].args, { intent: 'show_view', view: 'servers', timeout_ms: 1234 });
-    assert.equal(calls[2][1].approvalGrantId, 'grant-one');
+    assert.equal(calls[3][1].sessionId, 'session-one');
+    assert.equal(calls[3][1].expectedGuiTarget, 6);
+    assert.deepEqual(calls[3][1].args, { intent: 'show_view', view: 'servers', timeout_ms: 1234 });
+    assert.equal(calls[3][1].approvalGrantId, 'grant-one');
     assert.equal(calls[1][1].rememberForSession, false);
 });
 test('help and malformed envelopes need no personal driver, fixture or running GUI', () => {

@@ -3,6 +3,7 @@
 import { expect, it, vi } from 'vitest';
 import { transformWithOxc } from 'vite';
 import app from '../App.tsx?raw';
+import { isTargetChangedRefusal } from './targetChanged';
 
 async function fixture(busy: boolean, vaultFailure = false) {
   const start = app.indexOf('  const disconnectFromFtp = async');
@@ -12,7 +13,7 @@ async function fixture(busy: boolean, vaultFailure = false) {
     if (vaultFailure && name === 'aerovault_overlay_lock') throw new Error('vault cleanup failed');
     if (busy && name === 'provider_disconnect') throw new Error('Transfer still in progress; connection or overlay was not changed');
   });
-  const ctx = { invoke, quotaVersionRef: { current: 7 }, quotaConnectionRef: { current: 9 }, dropQuotaRefresh: vi.fn(),
+  const ctx = { invoke, isTargetChangedRefusal, quotaVersionRef: { current: 7 }, quotaConnectionRef: { current: 9 }, dropQuotaRefresh: vi.fn(),
     useLatestCallback: (fn: unknown) => fn, switchSession: vi.fn(),
     liveConnectionParams: { server: 'fixture' }, sessions: [{ id: 's' }], activeSessionId: 's',
     aeroVaultOverlaySession: { sessionId: 'vault' }, forgetSiteSession: vi.fn(), closeAeroSyncForTornDownSession: vi.fn(),

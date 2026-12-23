@@ -4,9 +4,6 @@
 import { unlockCount, unlocksSettled } from '../../utils/unlockCount';
 import type { ChatInvoke } from './aiChatCancellableChat';
 
-/** The `gui_run` intents that can leave another target open. */
-const MOVING_INTENTS = new Set<unknown>(['connect', 'disconnect', 'navigate']);
-
 /**
  * The connection each turn works on.
  *
@@ -20,23 +17,28 @@ export interface TurnTargets {
     of(turn: string | null | undefined): Promise<number | undefined>;
     /**
      * Runs a `gui_run` of the turn. One that connects, disconnects or opens
-     * another folder moves the turn to what it left open.
+     * another remote folder answers with the target it left open, read while
+     * it still held the control, and the turn goes on there. The target is
+     * taken out of the result.
      */
-    followGuiRun<T>(turn: string | null | undefined, intent: unknown, run: () => Promise<T>): Promise<T>;
+    followGuiRun(turn: string | null | undefined, run: () => Promise<unknown>): Promise<unknown>;
     end(): void;
 }
+
+const isTarget = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) >= 0;
 
 export function createTurnTargets(invoke: ChatInvoke): TurnTargets {
     let current: string | null = null;
     let target: Promise<number | undefined> = Promise.resolve(undefined);
 
-    const read = async (unlocks = unlockCount()): Promise<number | undefined> => {
+    const read = async (): Promise<number | undefined> => {
+        const unlocks = unlockCount();
         try {
             const epoch = await invoke<number>('provider_gui_target_epoch');
             // An unlock renews the target: what was asked before it must not
             // use the renewed one.
             await unlocksSettled();
-            return Number.isSafeInteger(epoch) && epoch >= 0 && unlockCount() === unlocks ? epoch : undefined;
+            return isTarget(epoch) && unlockCount() === unlocks ? epoch : undefined;
         } catch {
             return undefined;
         }
@@ -45,16 +47,16 @@ export function createTurnTargets(invoke: ChatInvoke): TurnTargets {
     return {
         start: (turn) => { current = turn; target = read(); },
         of: async (turn) => (turn && turn === current ? target : undefined),
-        followGuiRun: async (turn, intent, run) => {
-            if (!turn || turn !== current || !MOVING_INTENTS.has(intent)) return run();
+        followGuiRun: async (turn, run) => {
             const unlocks = unlockCount();
-            // Opening a folder keeps the connection: if the user has switched
-            // it since, the turn does not follow them there.
-            const follows = intent !== 'navigate' || await read() === await target;
             const result = await run();
-            const failed = (result as { success?: unknown } | null | undefined)?.success === false;
-            if (follows && !failed && turn === current) target = read(unlocks);
-            return result;
+            if (!result || typeof result !== 'object' || !('gui_target' in result)) return result;
+            const { gui_target: left, ...answer } = result as { ok?: unknown; gui_target: unknown };
+            await unlocksSettled();
+            if (answer.ok === true && isTarget(left) && turn && turn === current) {
+                target = Promise.resolve(unlockCount() === unlocks ? left : undefined);
+            }
+            return answer;
         },
         end: () => { current = null; target = Promise.resolve(undefined); },
     };

@@ -101,5 +101,7 @@ export function requestBody(request, sessionId) {
             if (!grant.approved || !grant.grantId) throw Error('Native approval refused');
             approvalGrantId = grant.grantId;
         }
-        return await invoke('execute_ai_tool', { toolName, args, sessionId, approvalGrantId });`;
+        // A developer request is for the connection open when it is sent.
+        const expectedGuiTarget = await invoke('provider_gui_target_epoch').catch(() => undefined);
+        return await invoke('execute_ai_tool', { toolName, args, sessionId, approvalGrantId, expectedGuiTarget });`;
 }

@@ -401,3 +401,39 @@ describe('the AeroSync intents', () => {
         expect((await controller.run({ name: 'state' })).ok).toBe(true);
     });
 });
+
+describe('a request held to the connection of its turn', () => {
+    const forTurn = (name: string, args = {}, target: number | undefined = 4) =>
+        controller.run({ name, args, pace: 'fast' }, undefined, undefined, undefined, target);
+
+    it('names the target to what works on the open connection, and to nothing else', async () => {
+        handlers.aeroSyncCompare = vi.fn(() => { source.aerosync = { open: true, scanning: false, entries: 0, busy: false, scan_failed: false }; });
+        await forTurn('navigate', { panel: 'remote', path: '/a' });
+        expect(handlers.navigate).toHaveBeenLastCalledWith('remote', '/a', 4);
+        await forTurn('refresh', { panel: 'remote' });
+        expect(handlers.refresh).toHaveBeenLastCalledWith('remote', 4);
+        await forTurn('navigate', { panel: 'local', path: '/b' });
+        expect(handlers.navigate).toHaveBeenLastCalledWith('local', '/b');
+        await forTurn('disconnect');
+        expect(handlers.disconnect).toHaveBeenLastCalledWith(4);
+        await forTurn('aerosync_compare');
+        expect(handlers.aeroSyncCompare).toHaveBeenLastCalledWith(4);
+    });
+
+    it('answers with the target left open by a remote navigate and a disconnect only', async () => {
+        handlers.guiTarget = vi.fn(async () => 5);
+        expect(await forTurn('navigate', { panel: 'remote', path: '/a' })).toMatchObject({ ok: true, gui_target: 5 });
+        expect(await forTurn('refresh', { panel: 'remote' })).not.toHaveProperty('gui_target');
+        expect(await forTurn('navigate', { panel: 'local', path: '/b' })).not.toHaveProperty('gui_target');
+        expect(await forTurn('disconnect')).toMatchObject({ ok: true, gui_target: 5 });
+    });
+
+    it('answers no target when the user takes over while it is read, or it cannot be read', async () => {
+        handlers.guiTarget = async () => { controller.interrupt(); return 9; };
+        const taken = await forTurn('navigate', { panel: 'remote', path: '/a' });
+        expect(taken).toMatchObject({ ok: true }); expect(taken).not.toHaveProperty('gui_target');
+        handlers.guiTarget = async () => { throw new Error('CONNECTION_CHANGED'); };
+        const unread = await forTurn('navigate', { panel: 'remote', path: '/c' });
+        expect(unread).toMatchObject({ ok: true }); expect(unread).not.toHaveProperty('gui_target');
+    });
+});

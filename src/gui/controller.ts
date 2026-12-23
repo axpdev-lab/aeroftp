@@ -82,11 +82,14 @@ export function buildGuiSnapshot(source: GuiSource, revision = 0): GuiSnapshot {
 
 export interface GuiHandlers {
     showView(view: 'servers' | 'files'): void | Promise<void>;
-    navigate(panel: GuiPanel, path: string): Promise<string>;
-    refresh(panel: GuiPanel): Promise<void>;
+    /** `target`, here and below: act on that connection only (`GuiController.run`). */
+    navigate(panel: GuiPanel, path: string, target?: number): Promise<string>;
+    refresh(panel: GuiPanel, target?: number): Promise<void>;
     select(panel: GuiPanel, names: string[], mode: 'names' | 'all' | 'none'): void;
     connect?(profileId: string, scope: ConnectScope): Promise<ProfileConnectOutcome>;
-    disconnect(): Promise<void>;
+    disconnect(target?: number): Promise<void>;
+    /** The connection open now, as the backend names it to a turn. */
+    guiTarget?(): Promise<number>;
     stop(): Promise<void>;
     settingsOpen?(area: SettingsArea, scope: ConnectScope): Promise<void>;
     settingsClose?(scope: ConnectScope): Promise<void>;
@@ -97,14 +100,18 @@ export interface GuiHandlers {
     toolsClose?(scope: ConnectScope): Promise<void>;
     aeroSyncOpen?(): void;
     /** Open the window and start a Compare of the two panels. */
-    aeroSyncCompare?(): void | Promise<void>;
+    aeroSyncCompare?(target?: number): void | Promise<void>;
     aeroSyncClose?(): void;
 }
 export interface GuiRequest {
     name: string; args?: Record<string, unknown>; timeout_ms?: number;
     if_revision?: number; pace?: 'watch' | 'fast'; speed_percent?: number;
 }
-export interface GuiReply { ok: boolean; error: GuiErrorCode | null; detail?: string; snapshot: GuiSnapshot; }
+export interface GuiReply {
+    ok: boolean; error: GuiErrorCode | null; detail?: string; snapshot: GuiSnapshot;
+    /** What a connect, a disconnect or a remote navigate left open, for the turn to go on with. */
+    gui_target?: number;
+}
 export interface GuiActor { readonly id: string; readonly kind: 'aeroagent' | 'dev' | 'external'; readonly label: string; }
 export const LOCAL_GUI_ACTOR: GuiActor = { id: 'aeroagent:local', kind: 'aeroagent', label: 'AeroAgent' };
 export function validateGuiActor(actor: GuiActor): void {
@@ -270,7 +277,11 @@ export class GuiController {
         }
         this.guard(epoch, deadline, checkEpoch);
     }
-    async run(input: GuiRequest, owner: GuiActor = LOCAL_GUI_ACTOR, brokerDeadline = Infinity, brokerId?: string): Promise<GuiReply> {
+    /**
+     * `target` is the connection the caller's turn is on. It goes to every
+     * handler that works on the open connection, which refuses another one.
+     */
+    async run(input: GuiRequest, owner: GuiActor = LOCAL_GUI_ACTOR, brokerDeadline = Infinity, brokerId?: string, target?: number): Promise<GuiReply> {
         let intent: GuiIntent | undefined;
         let ownsLane = false;
         let laneEpoch: number | undefined;
@@ -372,6 +383,7 @@ export class GuiController {
                 }, undefined, brokerId);
                 this.settingsScope = settingsScope;
             }
+            const onTarget: [] | [number] = target === undefined || (args.panel !== undefined && args.panel !== 'remote') ? [] : [target];
             const operation = async () => {
                 switch (intent) {
                     case 'connect':
@@ -387,15 +399,15 @@ export class GuiController {
                         break;
                     case 'show_view': await h.showView(args.view as 'servers' | 'files'); break;
                     case 'aerosync_open': case 'aerosync_compare': case 'aerosync_close': {
-                        const run = intent === 'aerosync_open' ? h.aeroSyncOpen : intent === 'aerosync_compare' ? h.aeroSyncCompare : h.aeroSyncClose;
+                        const run = intent === 'aerosync_open' ? h.aeroSyncOpen : intent === 'aerosync_compare' ? h.aeroSyncCompare && (() => h.aeroSyncCompare!(...onTarget)) : h.aeroSyncClose;
                         if (!run) throw new GuiError('action_failed');
                         await run();
                         break;
                     }
-                    case 'navigate': navigationPath = await h.navigate(panelArg(args), args.path as string); break;
-                    case 'refresh': await h.refresh(panelArg(args)); break;
+                    case 'navigate': navigationPath = await h.navigate(panelArg(args), args.path as string, ...onTarget); break;
+                    case 'refresh': await h.refresh(panelArg(args), ...onTarget); break;
                     case 'select': h.select(panelArg(args), (args.names ?? []) as string[], (args.mode ?? 'names') as 'names' | 'all' | 'none'); break;
-                    case 'disconnect': await h.disconnect(); break;
+                    case 'disconnect': await h.disconnect(...onTarget); break;
                     case 'settings_open':
                         if (!h.settingsOpen) throw new GuiError('blocked');
                         await h.settingsOpen(settingsAreaArg(args), settingsScope!); break;
@@ -484,6 +496,16 @@ export class GuiController {
             // A handler can already have acted when cancellation or timeout arrives.
             // Keep the mutation lane owned until that handler actually settles.
             this.guard(epoch, deadline);
+            // Read while the control is still held: a gesture of the user ends
+            // the lease, so a connection they open meanwhile is never answered.
+            let left: number | undefined;
+            if (h.guiTarget && (intent === 'connect' || intent === 'disconnect' || (intent === 'navigate' && args.panel === 'remote'))) {
+                left = await Promise.race([
+                    h.guiTarget().catch(() => undefined),
+                    new Promise<undefined>(resolve => setTimeout(resolve, Math.max(0, Math.min(2000, deadline - Date.now() - 100)))),
+                ]);
+                if (epoch !== this.epoch || !committed(this.state())) left = undefined;
+            }
             // The committed result is final. Reading dwell may be shortened, never turn success into timeout/cancellation.
             succeeded = true;
             control.phase = 'dwell'; this.publish();
@@ -495,7 +517,7 @@ export class GuiController {
             if (epoch === this.epoch) {
                 control.phase = 'ready'; this.lease = { owner, intent: null }; this.publish(); this.retain();
             }
-            return { ok: true, error: null, snapshot: this.state() };
+            return { ok: true, error: null, snapshot: this.state(), ...(left === undefined ? {} : { gui_target: left }) };
         } catch (error) {
             settingsScope?.cancel(error instanceof GuiError ? error : new GuiError('action_failed'));
             // A failed/pending-human connect leaves the human dialog intact.

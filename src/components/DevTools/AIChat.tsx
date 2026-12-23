@@ -1647,7 +1647,7 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
                     });
                 };
                 return toolName === 'gui_run'
-                    ? await turnTargetsRef.current.followGuiRun(turnId, args.intent, run)
+                    ? await turnTargetsRef.current.followGuiRun(turnId, run)
                     : await run();
             } finally {
                 // A turn stopped meanwhile has nothing left to stream.
