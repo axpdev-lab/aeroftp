@@ -11,7 +11,7 @@
 #![cfg(feature = "aerorsync")]
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -43,18 +43,16 @@ pub struct RusshSessionTransport {
 
 struct HandleSlot {
     inner: AsyncMutex<Option<Login>>,
-    /// Why this login runs no remote commands, once the server has refused one.
-    /// Shared by every clone of the session and kept across a reconnect (the
-    /// same login gets the same answer), so a batch asks once, not per file.
-    commands_unavailable: OnceLock<AerorsyncError>,
     /// Counts the connections `inner` has held; changes with it, under its
     /// lock.
     connection: AtomicU32,
     silence: std::sync::Mutex<Silence>,
 }
 
-/// Exec requests the server left unanswered. Unlike a refusal this can pass,
-/// so nothing here outlives the connection it was seen on.
+/// Exec requests the server left unanswered. That can pass, so nothing here
+/// outlives the connection it was seen on. A refusal is not kept at all: a
+/// server may refuse one command and run another, and a login that runs none
+/// is found out by the application's probe before any file.
 #[derive(Default)]
 struct Silence {
     /// The connection the last unanswered request was on, until the server
@@ -105,34 +103,19 @@ impl HandleSlot {
     fn new(login: Option<Login>) -> Self {
         Self {
             inner: AsyncMutex::new(login),
-            commands_unavailable: OnceLock::new(),
             connection: AtomicU32::new(0),
             silence: std::sync::Mutex::default(),
         }
     }
 
-    /// Err once the server has shown that it runs no commands, for good or
-    /// on the present connection.
+    /// Err once the present connection has been given up on.
     fn check_commands(&self) -> Result<(), AerorsyncError> {
-        if let Some(error) = self.commands_unavailable.get() {
-            return Err(error.clone());
-        }
         match &self.silence().given_up {
             Some((connection, error)) if *connection == self.connection.load(Ordering::SeqCst) => {
                 Err(error.clone())
             }
             _ => Ok(()),
         }
-    }
-
-    /// The server refused the request on `channel`: the answer for the rest
-    /// of the session. The channel is given back: russh sends no close when a
-    /// `Channel` is dropped.
-    async fn refused(&self, channel: &Channel<Msg>) -> AerorsyncError {
-        let _ = channel.close().await;
-        self.commands_unavailable
-            .get_or_init(commands_refused)
-            .clone()
     }
 
     /// The server answered an exec request, whatever it said.
@@ -713,7 +696,7 @@ impl RusshSessionTransport {
         }
         self.handle.check_commands()?;
         let guard = self.handle.inner.lock().await;
-        // Again: the lock may have been held by a request the server refused.
+        // Again: the lock may have been held by a request left unanswered.
         self.handle.check_commands()?;
         let login = guard.as_ref().ok_or_else(|| {
             AerorsyncError::transport(
@@ -829,7 +812,7 @@ impl RusshSessionTransport {
                     break;
                 }
                 Some(ChannelMsg::Failure) => {
-                    return Err(self.handle.refused(channel).await);
+                    return Err(refused(channel).await);
                 }
                 Some(_) => {
                     // ExitSignal, Success, WindowAdjusted, etc.
@@ -911,7 +894,7 @@ pub struct RusshRawStream {
     eof: bool,
     /// `None` after `shutdown` or after the channel naturally ends.
     channel: Option<Channel<Msg>>,
-    /// The session, to remember a refusal of remote commands.
+    /// The session, to remember a request left unanswered.
     session: Arc<HandleSlot>,
     /// Which connection of `session` the channel is on.
     connection: u32,
@@ -1054,7 +1037,7 @@ impl RawByteStream for RusshRawStream {
                     return Ok(Vec::new());
                 }
                 Some(ChannelMsg::Failure) => {
-                    let error = self.session.refused(channel).await;
+                    let error = refused(channel).await;
                     self.eof = true;
                     self.channel = None;
                     return Err(error);
@@ -1149,7 +1132,7 @@ impl RemoteShellTransport for RusshSessionTransport {
         }
         self.handle.check_commands()?;
         let guard = self.handle.inner.lock().await;
-        // Again: the lock may have been held by a request the server refused.
+        // Again: the lock may have been held by a request left unanswered.
         self.handle.check_commands()?;
         let login = guard.as_ref().ok_or_else(|| {
             AerorsyncError::transport(
@@ -1229,6 +1212,13 @@ impl crate::aerorsync::transport::BidirectionalByteStream for RusshUnusedStream 
     async fn shutdown(&mut self) -> Result<(), AerorsyncError> {
         Ok(())
     }
+}
+
+/// The server refused the request on `channel`. The channel is given back:
+/// russh sends no close when a `Channel` is dropped.
+async fn refused(channel: &Channel<Msg>) -> AerorsyncError {
+    let _ = channel.close().await;
+    commands_refused()
 }
 
 /// The error of an exec request the server refuses. The exec is the only
@@ -2735,6 +2725,8 @@ mod tests {
     struct RunsNoCommand {
         mute: u32,
         recovers: bool,
+        /// With `recovers`: refuses the commands that contain this.
+        refuses: Option<&'static str>,
         execs: Arc<AtomicU32>,
         closed: Arc<AtomicU32>,
     }
@@ -2763,13 +2755,14 @@ mod tests {
         async fn exec_request(
             &mut self,
             channel: russh::ChannelId,
-            _data: &[u8],
+            data: &[u8],
             session: &mut russh::server::Session,
         ) -> Result<(), Self::Error> {
             if self.execs.fetch_add(1, Ordering::SeqCst) < self.mute {
                 return Ok(());
             }
-            if !self.recovers {
+            let command = String::from_utf8_lossy(data);
+            if !self.recovers || self.refuses.is_some_and(|part| command.contains(part)) {
                 return session.channel_failure(channel);
             }
             session.channel_success(channel)?;
@@ -2971,19 +2964,66 @@ mod tests {
         }
     }
 
-    /// Requests queued behind one the server refuses are not sent.
+    /// A server may refuse one command and run another: the refusal is that
+    /// request's own, whichever reader gets it.
     #[tokio::test]
-    async fn a_queued_exec_is_not_sent_after_a_refusal() {
-        let server = RunsNoCommand::default();
+    async fn a_refused_command_does_not_decide_for_another() {
+        for raw_first in [false, true] {
+            let server = RunsNoCommand {
+                refuses: Some("--version"),
+                recovers: true,
+                ..Default::default()
+            };
+            let transport = server.connect().await;
+            let raw = |request| async {
+                let mut stream = transport.open_raw_channel(request).await?;
+                stream.read_bytes(1024).await
+            };
+            let exec = |request| async {
+                let output = transport.exec(request).await?;
+                Ok::<_, AerorsyncError>(output.stdout)
+            };
+            let request = |arg: &str| RemoteExecRequest {
+                args: vec![arg.to_string()],
+                ..dummy_config().probe_request
+            };
+            let (refused, run) = tokio::time::timeout(REFUSAL_LIMIT, async {
+                if raw_first {
+                    let refused = raw(request("--version")).await;
+                    (refused, exec(request("--server")).await)
+                } else {
+                    let refused = exec(request("--version")).await;
+                    (refused, raw(request("--server")).await)
+                }
+            })
+            .await
+            .expect("neither may hang");
+            assert_eq!(refused.unwrap_err().detail, commands_refused().detail);
+            assert_eq!(run.expect("this one runs"), b"ok");
+            assert_eq!(server.execs.load(Ordering::SeqCst), 2);
+            assert_eq!(transport.handshake_count(), 1);
+        }
+    }
+
+    /// Requests queued behind one that makes the connection given up on are
+    /// not sent.
+    #[tokio::test]
+    async fn a_queued_exec_is_not_sent_on_a_connection_given_up_on() {
+        let server = RunsNoCommand {
+            mute: u32::MAX,
+            ..Default::default()
+        };
         let transport = server.connect().await;
         let request = || transport.exec(dummy_config().probe_request);
+        request().await.expect_err("no answer");
+        transport.reconnect().await.unwrap();
         let results = tokio::time::timeout(REFUSAL_LIMIT, async {
             tokio::join!(request(), request(), request())
         })
         .await
         .expect("none may hang");
         assert!(results.0.is_err() && results.1.is_err() && results.2.is_err());
-        assert_eq!(server.execs.load(Ordering::SeqCst), 1);
+        assert_eq!(server.execs.load(Ordering::SeqCst), 2);
     }
 
     /// A batch asks a silent server again on a new connection, and gives that
@@ -3019,11 +3059,11 @@ mod tests {
         assert_eq!(output.stdout, b"ok");
     }
 
-    /// A batch asks once: every file fails softly, for the classic transfer
-    /// to take over, with one login, one exec request and no channel left
-    /// open however many files there are.
+    /// Every file of a batch asks for its own command and fails softly, for
+    /// the classic transfer to take over, on the one login and with no channel
+    /// left open.
     #[tokio::test]
-    async fn a_batch_asks_a_server_that_refuses_commands_only_once() {
+    async fn a_batch_does_not_log_in_again_for_a_refused_command() {
         use crate::aerorsync::delta_transport_impl::AerorsyncBatch;
         let server = RunsNoCommand::default();
         let transport = server.connect().await;
@@ -3053,7 +3093,7 @@ mod tests {
             );
         }
         assert_eq!(watched.handshake_count(), 1, "no reconnect");
-        assert_eq!(server.execs.load(Ordering::SeqCst), 1, "asked once");
-        server.assert_closed(1).await;
+        assert_eq!(server.execs.load(Ordering::SeqCst), 3, "one per file");
+        server.assert_closed(3).await;
     }
 }

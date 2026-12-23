@@ -402,10 +402,11 @@ pub const TRANSIENT_KINDS: &[AerorsyncErrorKind] = &[
     AerorsyncErrorKind::UnsupportedVersion,
 ];
 
-/// Opens the detail of every error that means the server runs no remote
-/// commands for this login: it refused the exec request, or left it
-/// unanswered on one connection after the other. A new login would get the
-/// same answer.
+/// Opens the detail of the errors of an exec request that is not worth a
+/// reconnect: the server refused that request, or left it unanswered right
+/// after doing so on the connection before. The latter also stops the later
+/// requests on that connection, and on no other; a refusal says nothing about
+/// any other request.
 pub(crate) const COMMANDS_UNAVAILABLE: &str = "remote commands unavailable";
 
 /// Detail substrings that veto a retry even when the kind is transient.
