@@ -411,6 +411,27 @@ it('runs a command sent before the panel was shown, once', async () => {
     }
 });
 
+it.each(['before the panel was shown', 'at the same moment'])('runs two commands sent %s in order, once, in one tab', async (when) => {
+    vi.useFakeTimers();
+    try {
+        const sendBoth = () => {
+            sendTerminalCommand({ command: 'uname 1' });
+            sendTerminalCommand({ command: 'uname 2' });
+        };
+        if (when === 'before the panel was shown') sendBoth();
+        await act(async () => root.render(h(SSHTerminal, {})));
+        if (when === 'at the same moment') await act(async () => sendBoth());
+        await act(async () => backend.registered.splice(0).forEach(register => register()));
+        await settle();
+        await settle();
+        expect(host.querySelectorAll('span.font-mono.whitespace-nowrap')).toHaveLength(1);
+        expect(backend.spawns).toBe(1);
+        expect(written()).toEqual(['uname 1\n', 'uname 2\n'].map(data => ['pty_write', { sessionId: 'pty-3', data }]));
+    } finally {
+        vi.useRealTimers();
+    }
+});
+
 it('gives up a command whose panel never opens, and does not run it later', async () => {
     vi.useFakeTimers();
     const notSent = vi.fn();

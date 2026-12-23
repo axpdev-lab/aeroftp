@@ -1006,8 +1006,11 @@ impl RusshRawStream {
                             "russh channel.data: the command ended before it read its input",
                         );
                     }
-                    Some(ChannelMsg::WindowAdjusted { .. }) => {}
-                    Some(message) => self.early.push_back(message),
+                    Some(message @ (ChannelMsg::Data { .. } | ChannelMsg::Eof)) => {
+                        self.early.push_back(message);
+                    }
+                    // Nothing the reader would use.
+                    Some(_) => {}
                 }
             }
         };
@@ -1017,7 +1020,7 @@ impl RusshRawStream {
     }
 }
 
-/// How many messages are kept for the reader while a write waits for room. Past
+/// How many pieces of output are kept for the reader while a write waits for room. Past
 /// that they stay in russh's queue, and once that is full too, russh waits for
 /// the reader and sends nothing more.
 const EARLY_MESSAGES: usize = 64;
@@ -2821,6 +2824,8 @@ mod tests {
         refuses: Option<&'static str>,
         /// Never makes room for input, as a server does until a command runs.
         no_room: bool,
+        /// How many lines a command that runs writes to stderr.
+        complaints: usize,
         execs: Arc<AtomicU32>,
         closed: Arc<AtomicU32>,
     }
@@ -2860,6 +2865,9 @@ mod tests {
                 return session.channel_failure(channel);
             }
             session.channel_success(channel)?;
+            for _ in 0..self.complaints {
+                session.extended_data(channel, 1, b"no space left\n".to_vec())?;
+            }
             session.data(channel, b"ok".to_vec())?;
             session.exit_status_request(channel, 0)?;
             session.eof(channel)?;
@@ -3227,6 +3235,28 @@ mod tests {
                 .expect_err("nothing takes the bytes");
             assert!(err.detail.contains(expected), "{err}");
         }
+    }
+
+    /// What the reader has no use for must not hide the end of the command.
+    #[tokio::test]
+    async fn a_write_sees_the_end_of_a_command_with_much_to_say() {
+        let server = RunsNoCommand {
+            recovers: true,
+            no_room: true,
+            complaints: EARLY_MESSAGES * 2,
+            ..Default::default()
+        };
+        let mut stream = server
+            .connect()
+            .await
+            .open_raw_channel(dummy_config().probe_request)
+            .await
+            .unwrap();
+        let err = tokio::time::timeout(REFUSAL_LIMIT, stream.write_bytes(&[7; 1000]))
+            .await
+            .expect("the write may not hang")
+            .expect_err("nothing takes the bytes");
+        assert!(err.detail.contains("the command ended"), "{err}");
     }
 
     /// A session that went well may be closed while its last bytes are being

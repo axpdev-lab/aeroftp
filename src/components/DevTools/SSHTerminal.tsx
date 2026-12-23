@@ -533,6 +533,9 @@ export const SSHTerminal: React.FC<SSHTerminalProps> = ({
     // Commands waiting for their tab to open. They run in that tab or, when it
     // does not open, not at all: another tab may be another machine.
     const pendingCommands = useRef<Map<string, TerminalCommand[]>>(new Map());
+    // The local tab created for a command, until it is among `tabs`: the
+    // commands that come meanwhile go there too.
+    const commandTab = useRef<string | null>(null);
     // Tabs whose shell is open but has not run its waiting commands yet: a new
     // one goes behind them.
     const settling = useRef<Set<string>>(new Set());
@@ -1160,6 +1163,7 @@ export const SSHTerminal: React.FC<SSHTerminalProps> = ({
 
     // Commands for the terminal, those sent before this panel was shown included
     useEffect(() => {
+        if (tabs.some(t => t.id === commandTab.current)) commandTab.current = null;
         const handleTerminalCommand = ({ command, displayOnly, insertOnly, local }: TerminalRequest) => {
 
             // displayOnly: shell_execute already ran the command in Rust backend.
@@ -1208,7 +1212,8 @@ export const SSHTerminal: React.FC<SSHTerminalProps> = ({
                 return;
             }
             // None: auto-create a local tab and queue the command
-            queueCommand(addTab(), { command, insertOnly });
+            commandTab.current ??= addTab();
+            queueCommand(commandTab.current, { command, insertOnly });
         };
 
         return receiveTerminalCommands(handleTerminalCommand);

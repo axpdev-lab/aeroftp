@@ -108,6 +108,12 @@ pub struct ScpSession<H: Handler> {
     download_limit_bps: Arc<AtomicU64>,
 }
 
+/// How many bytes a command may say during a send before the rest waits.
+const SAID_LIMIT: usize = 64 * 1024;
+
+/// How long a send may still take once the command has ended.
+const LAST_SEND_LIMIT: Duration = Duration::from_millis(250);
+
 /// Bytes from a channel's stdout, read a byte, a line or a length at a time.
 struct Incoming {
     rx: mpsc::Receiver<Vec<u8>>,
@@ -153,6 +159,61 @@ impl Incoming {
             }
             line.push(b);
         }
+    }
+
+    /// Send all of `bytes` as [`send_all`] does, and stop as soon as the
+    /// command ends: no room comes after that. What it says meanwhile is kept
+    /// for the replies, and a refusal in it is the error of a send that fails.
+    async fn send<W: AsyncWrite + Unpin>(
+        &mut self,
+        stdin: &mut W,
+        bytes: &[u8],
+        limit: Duration,
+        path: &str,
+    ) -> Result<(), ProviderError> {
+        let sent = {
+            let send = send_all(stdin, bytes, limit, path);
+            tokio::pin!(send);
+            loop {
+                tokio::select! {
+                    biased;
+                    sent = &mut send => break sent,
+                    chunk = self.rx.recv(), if self.buf.len() - self.pos < SAID_LIMIT => {
+                        if let Some(chunk) = chunk {
+                            self.keep(&chunk);
+                            continue;
+                        }
+                        // The last bytes of a transfer that went well may
+                        // still be on their way.
+                        break tokio::time::timeout(LAST_SEND_LIMIT, send)
+                            .await
+                            .unwrap_or_else(|_| {
+                                Err(ProviderError::TransferFailed(format!(
+                                    "{path}: the command ended before it read its input"
+                                )))
+                            });
+                    }
+                }
+            }
+        };
+        if sent.is_err() {
+            while self.buf.len() - self.pos < SAID_LIMIT {
+                let Ok(chunk) = self.rx.try_recv() else { break };
+                self.keep(&chunk);
+            }
+            let said = &self.buf[self.pos..];
+            if matches!(said.first(), Some(1 | 2)) && said.contains(&b'\n') {
+                reply_ok(self.reply().await?, path)?;
+            }
+        }
+        sent
+    }
+
+    /// Put `chunk` behind the bytes not read yet.
+    fn keep(&mut self, chunk: &[u8]) {
+        self.buf.drain(..self.pos);
+        self.pos = 0;
+        self.buf.extend_from_slice(chunk);
     }
 
     /// Exactly `n` bytes into `sink`, calling `progress` with the bytes so far
@@ -680,11 +741,15 @@ where
         reply_ok(incoming.reply().await?, path)?;
         if let Some(mtime) = mtime {
             let line = codec::times_line(mtime, mtime);
-            send_all(&mut exec.stdin, line.as_ref(), self.write_limit, path).await?;
+            incoming
+                .send(&mut exec.stdin, line.as_ref(), self.write_limit, path)
+                .await?;
             reply_ok(incoming.reply().await?, path)?;
         }
         let line = codec::file_line(mode, size, name)?;
-        send_all(&mut exec.stdin, line.as_ref(), self.write_limit, path).await?;
+        incoming
+            .send(&mut exec.stdin, line.as_ref(), self.write_limit, path)
+            .await?;
         reply_ok(incoming.reply().await?, path)?;
         let mut buf = vec![0u8; UPLOAD_CHUNK];
         let mut sent = 0u64;
@@ -705,7 +770,9 @@ where
                     n as u64,
                 )
                 .await;
-            send_all(&mut exec.stdin, &buf[..n], self.write_limit, path).await?;
+            incoming
+                .send(&mut exec.stdin, &buf[..n], self.write_limit, path)
+                .await?;
             sent += n as u64;
             progress(sent, size);
             crate::throttle_transfer(
@@ -715,7 +782,9 @@ where
             )
             .await;
         }
-        send_all(&mut exec.stdin, &[0], self.write_limit, path).await?;
+        incoming
+            .send(&mut exec.stdin, &[0], self.write_limit, path)
+            .await?;
         // The sink answers once it has written all that was still on its way.
         incoming.io_timeout = self.write_limit;
         reply_ok(incoming.reply().await?, path)?;
@@ -749,7 +818,9 @@ where
             io_timeout: self.io_timeout,
         };
         let io = |e: std::io::Error| ProviderError::TransferFailed(format!("{path}: {e}"));
-        send_all(&mut exec.stdin, &[0], self.write_limit, path).await?;
+        incoming
+            .send(&mut exec.stdin, &[0], self.write_limit, path)
+            .await?;
         let mut mtime = None;
         let size = loop {
             let first = incoming.byte().await?;
@@ -775,14 +846,20 @@ where
                     return Err(ProviderError::InvalidPath(format!("{path} is a directory")));
                 }
             }
-            send_all(&mut exec.stdin, &[0], self.write_limit, path).await?;
+            incoming
+                .send(&mut exec.stdin, &[0], self.write_limit, path)
+                .await?;
         };
-        send_all(&mut exec.stdin, &[0], self.write_limit, path).await?;
+        incoming
+            .send(&mut exec.stdin, &[0], self.write_limit, path)
+            .await?;
         incoming
             .copy_to(size, sink, progress, &self.download_limit_bps)
             .await?;
         reply_ok(incoming.reply().await?, path)?;
-        send_all(&mut exec.stdin, &[0], self.write_limit, path).await?;
+        incoming
+            .send(&mut exec.stdin, &[0], self.write_limit, path)
+            .await?;
         sink.flush().await.map_err(io)?;
         exec.stdin.shutdown().await.map_err(io)?;
         let status = incoming.exit_status(&mut exec.exit_rx).await?;
@@ -1382,9 +1459,11 @@ mod tests {
     }
 
     /// Refuses the command, or runs it and reads none of its input.
-    #[derive(Clone, Copy)]
+    #[derive(Clone, Copy, Default)]
     struct ReadsNothing {
         refuses: bool,
+        /// What the command says before it ends, if it does.
+        last_words: Option<&'static str>,
     }
 
     impl russh::server::Handler for ReadsNothing {
@@ -1415,7 +1494,14 @@ mod tests {
             }
             session.channel_success(channel)?;
             // The sink's "ready".
-            session.data(channel, vec![0])
+            session.data(channel, vec![0])?;
+            if let Some(words) = self.last_words {
+                session.data(channel, words.as_bytes().to_vec())?;
+                session.exit_status_request(channel, 1)?;
+                session.eof(channel)?;
+                session.close(channel)?;
+            }
+            Ok(())
         }
     }
 
@@ -1424,7 +1510,7 @@ mod tests {
     #[tokio::test]
     async fn a_transfer_the_server_makes_no_room_for_ends_at_the_write_limit() {
         let session = session_with(
-            ReadsNothing { refuses: false },
+            ReadsNothing::default(),
             0,
             Duration::from_secs(60),
             Duration::from_millis(300),
@@ -1463,7 +1549,10 @@ mod tests {
     #[tokio::test]
     async fn a_refused_append_does_not_wait_for_room() {
         let session = session_with(
-            ReadsNothing { refuses: true },
+            ReadsNothing {
+                refuses: true,
+                ..Default::default()
+            },
             0,
             Duration::from_secs(60),
             Duration::from_secs(60),
@@ -1479,6 +1568,45 @@ mod tests {
         .expect("the refusal ends the write")
         .unwrap_err();
         assert!(matches!(error, ProviderError::ServerError(_)), "{error}");
+    }
+
+    /// An `scp` that ends before it read its input is reported at once, with
+    /// the reason it gave.
+    #[tokio::test]
+    async fn a_transfer_whose_scp_ends_does_not_wait_for_room() {
+        let full = "\u{1}scp: /d/f: No space left on device\n";
+        for (transfer, last_words, expected) in [
+            ("upload", full, "No space left on device"),
+            ("upload", "", "the command ended"),
+            ("download", "", "the command ended"),
+        ] {
+            let session = session_with(
+                ReadsNothing {
+                    last_words: Some(last_words),
+                    ..Default::default()
+                },
+                0,
+                Duration::from_secs(60),
+                Duration::from_secs(60),
+            )
+            .await;
+            let error = tokio::time::timeout(Duration::from_secs(20), async {
+                if transfer == "download" {
+                    return session
+                        .download("/d/f", &mut Vec::new(), &mut |_, _| {})
+                        .await
+                        .map(drop);
+                }
+                let mut src = &[7u8; 100][..];
+                session
+                    .upload("/d/f", &mut src, 100, 0o644, None, &mut |_, _| {})
+                    .await
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{transfer} hangs: {expected}"))
+            .unwrap_err();
+            assert!(error.to_string().contains(expected), "{transfer}: {error}");
+        }
     }
 
     /// Reads its input as a slow disk takes it, and ends with it.
