@@ -279,10 +279,14 @@ pub(crate) const SHA1_ALGO_NAME: &str = "sha1";
 /// the legacy order is data then seed. CLAUDE-AV-B3-17.
 const CF_CHKSUM_SEED_FIX: i32 = 1 << 5;
 
-/// Chunk size used for raw-stream reads. Large enough to swallow a full
-/// preamble + file list in one go for small transfers, small enough not
-/// to bloat the scratch buffer for idle-ish channels.
-const RAW_READ_CHUNK: usize = 8192;
+/// The most one raw-stream read returns. Not less than an SSH packet (32 KiB
+/// from OpenSSH): a transport hands a larger packet over in pieces, copying
+/// the rest each time.
+const RAW_READ_CHUNK: usize = 64 * 1024;
+
+/// How long [`AerorsyncDriver::close_stream`] waits for a connection that may
+/// be the very thing that failed.
+const CLOSE_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// What the driver learned about the rsync behind an endpoint, keyed by
 /// `(host, port, user)` and read from the preamble of each session.
@@ -1350,6 +1354,10 @@ pub(super) enum TreeFrame {
 
 /// Real-wire rsync session driver. Parameterised on the raw-capable
 /// remote-shell transport so both mock and SSH paths share the machinery.
+///
+/// A driver runs one session: its index baselines, frame reader and counters
+/// are those of that connection. Another transfer needs a new driver, and is
+/// refused with `IllegalStateTransition` on this one.
 pub struct AerorsyncDriver<T: RawRemoteShellTransport> {
     transport: T,
     cancel_handle: CancelHandle,
@@ -1404,6 +1412,9 @@ pub struct AerorsyncDriver<T: RawRemoteShellTransport> {
     /// and file-list decode options must agree, or the stream desynchronises
     /// by the ACL blob sitting between checksum and xattr.
     negotiated_acls: bool,
+
+    /// The one session of this driver got past its preamble.
+    session_used: bool,
 
     /// Effective compact-flag metadata captured from the argv actually sent.
     /// File-list decode options read owner/group from here instead of
@@ -1530,7 +1541,7 @@ pub struct AerorsyncDriver<T: RawRemoteShellTransport> {
     /// `aerorsync_serve` under `#[cfg(test)]` or the
     /// `#[cfg(all(test, feature = "aerorsync"))]` live lane. Do not wire
     /// it into any product-facing code path.
-    remote_command_flavor: RemoteCommandFlavor,
+    pub(super) remote_command_flavor: RemoteCommandFlavor,
 
     /// Fix A: optional GUI progress sink. When set (only on the interactive
     /// command path), the driver reports wire bytes during the network phase
@@ -1560,6 +1571,7 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
             negotiated_compression_algos: String::new(),
             negotiated_xattrs: false,
             negotiated_acls: false,
+            session_used: false,
             effective_metadata: EffectiveMetadataFlags::product(false, false),
             file_list_checksum_enabled: true,
             phase: AerorsyncSessionPhase::PreConnect,
@@ -2401,10 +2413,15 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
     /// channel) is not retried: the argv never reached the server, and on
     /// the libssh2 leg every open authenticates again, so a retry would only
     /// double a refused login. Either way a call opens at most two sessions.
-    async fn open_and_negotiate(
+    pub(super) async fn open_and_negotiate(
         &mut self,
         command_spec: &RemoteCommandSpec,
     ) -> Result<(), AerorsyncError> {
+        if self.session_used {
+            return Err(AerorsyncError::illegal_transition(
+                "this driver already ran its session: a transfer needs a new one",
+            ));
+        }
         let endpoint = self.transport.endpoint();
         if let Some((host, port, _)) = endpoint
             .as_ref()
@@ -2436,7 +2453,7 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
                     if let Some(endpoint) = &endpoint {
                         peer_dialect::forget(endpoint);
                     }
-                    self.close_stream_for_reopen().await;
+                    self.close_stream().await;
                     new_compress_failure = Some(err);
                 }
                 outcome => return self.remember_dialect(endpoint, outcome),
@@ -2445,7 +2462,7 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
         let outcome = match self.open_and_exchange(command_spec).await {
             Err(err) if self.legacy_peer_rejected_z => {
                 self.legacy_peer_rejected_z = false;
-                self.close_stream_for_reopen().await;
+                self.close_stream().await;
                 match new_compress_failure {
                     // The peer wants `--new-compress` and this call already
                     // saw it fail: that failure is the one to report.
@@ -2503,15 +2520,19 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
         let csum_algos = self.preamble_profile.checksum_algos.clone();
         let comp_algos = self.preamble_profile.compression_algos.clone();
         self.perform_preamble_exchange(31, &csum_algos, &comp_algos)
-            .await
+            .await?;
+        self.session_used = true;
+        Ok(())
     }
 
-    /// Close the stream of a session about to be reopened. The server is
-    /// waiting for data it will never get; closing the channel is what ends
-    /// it. A failing teardown changes nothing about the retry.
-    async fn close_stream_for_reopen(&mut self) {
+    /// Close the stream of a session that failed, is about to be reopened, or
+    /// has nothing left to say. The server may be waiting for data it will
+    /// never get, and russh sends nothing for a channel that is only dropped.
+    /// The outcome is already decided: a teardown that fails, or that takes
+    /// longer than [`CLOSE_LIMIT`], changes nothing about it.
+    pub(super) async fn close_stream(&mut self) {
         if let Some(mut stream) = self.stream.take() {
-            let _ = stream.shutdown().await;
+            let _ = tokio::time::timeout(CLOSE_LIMIT, stream.shutdown()).await;
         }
     }
 
@@ -2845,8 +2866,12 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
                             ));
                         }
                         if !entry_seen {
-                            return Err(AerorsyncError::invalid_frame(
-                                "file list ended without any entry",
+                            // What a sender answers for a path it cannot
+                            // list; its own message is in the events.
+                            return Err(AerorsyncError::new(
+                                AerorsyncErrorKind::RemoteError,
+                                "the remote rsync listed no file: the path is missing or \
+                                 cannot be read",
                             ));
                         }
                         self.phase = AerorsyncSessionPhase::FileListReceived;
@@ -4990,8 +5015,13 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
                 match decode_summary_frame(&buf, protocol) {
                     Ok((frame, consumed)) => {
                         buf.drain(..consumed);
-                        self.session_stats.bytes_received = frame.total_read as u64;
-                        self.session_stats.bytes_sent = frame.total_written as u64;
+                        // The frame counts from the remote sender's side:
+                        // what it read is what this side sent. rsync's own
+                        // receiver swaps the two fields the same way
+                        // (`main.c::handle_stats`). `received_summary` keeps
+                        // the frame as it came.
+                        self.session_stats.bytes_sent = frame.total_read.max(0) as u64;
+                        self.session_stats.bytes_received = frame.total_written.max(0) as u64;
                         self.received_summary = Some(frame);
                         self.phase = AerorsyncSessionPhase::SummaryReceived;
                         return Ok(());
@@ -12969,7 +12999,34 @@ mod tests {
             "download A2.4 stays PreCommit; A4 owns the flip"
         );
         assert!(d.reconstructed().is_some());
-        assert!(d.received_summary().is_some());
+        // The remote sender read 12345 bytes and wrote 67890: from here that
+        // is 12345 sent and 67890 received. The frame itself stays as sent.
+        let summary = d.received_summary().expect("the summary arrived");
+        assert_eq!((summary.total_read, summary.total_written), (12345, 67890));
+        let stats = d.session_stats();
+        assert_eq!((stats.bytes_sent, stats.bytes_received), (12345, 67890));
+    }
+
+    /// What rsync 3.2.7 and 3.5.0 answer for a path that is not there: a
+    /// list with no entry and no I/O error. A remote error that says so, not
+    /// a malformed frame.
+    #[tokio::test]
+    async fn download_of_a_missing_path_is_a_remote_error() {
+        let mut inbound = canonical_server_preamble_bytes();
+        inbound.extend_from_slice(&mux_frame(MuxTag::Data, &[0x00, 0x00]));
+        let mut d = make_driver(mock_transport_with_raw_inbound(inbound));
+        let err = d
+            .drive_download(
+                RemoteCommandSpec::capture_download("/remote/missing.bin"),
+                &[],
+                &MockSigAdapter::default(),
+                &mut CollectingSink::default(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, AerorsyncErrorKind::RemoteError, "{}", err.detail);
+        assert!(err.detail.contains("missing"), "{}", err.detail);
+        assert!(!d.committed());
     }
 
     // ---- S8j tests (xxh128 wire layout) ----------------------------------

@@ -4158,7 +4158,11 @@ mod b3_2_reactive {
         rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
         pending: VecDeque<u8>,
         outbound: SharedOutbound,
+        closed: SharedClosed,
     }
+
+    /// Whether the driver shut its stream down.
+    type SharedClosed = Arc<std::sync::atomic::AtomicBool>;
 
     #[async_trait]
     impl RawByteStream for ReactiveStream {
@@ -4191,6 +4195,7 @@ mod b3_2_reactive {
             Ok(())
         }
         async fn shutdown(&mut self) -> Result<(), AerorsyncError> {
+            self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
             Ok(())
         }
     }
@@ -4212,6 +4217,7 @@ mod b3_2_reactive {
     struct ReactiveTransport {
         rx: Arc<Mutex<Option<tokio::sync::mpsc::Receiver<Vec<u8>>>>>,
         outbound: SharedOutbound,
+        closed: SharedClosed,
     }
 
     #[async_trait]
@@ -4256,6 +4262,7 @@ mod b3_2_reactive {
                 rx,
                 pending: VecDeque::new(),
                 outbound: self.outbound.clone(),
+                closed: self.closed.clone(),
             })
         }
     }
@@ -4760,6 +4767,7 @@ mod b3_2_reactive {
         let transport = ReactiveTransport {
             rx: Arc::new(Mutex::new(Some(rx))),
             outbound: outbound.clone(),
+            closed: SharedClosed::default(),
         };
         let mut d = AerorsyncDriver::new(transport, CancelHandle::inert());
         d.open_raw_stream_internal(&RemoteCommandSpec::capture_download("/remote/target"))
@@ -4787,7 +4795,7 @@ mod b3_2_reactive {
         };
         let mut sink = CollectingSink::default();
         let res = d
-            .drive_download_tree(dest.path(), dl_opts, &CurrentDeltaSyncBridge, &mut sink)
+            .receive_download_tree(dest.path(), dl_opts, &CurrentDeltaSyncBridge, &mut sink)
             .await;
         let outcome = match res {
             Ok(o) => o,
@@ -4905,7 +4913,7 @@ mod b3_2_reactive {
 
     // -----------------------------------------------------------------------
     // T3: MSG_NO_SEND in the tree download (synthetic fixtures, no capture
-    // carries a NO_SEND). All tests drive the public drive_download_tree
+    // carries a NO_SEND). All tests drive receive_download_tree
     // entry with a bounded timeout; the role is set by the entry point.
     // -----------------------------------------------------------------------
     mod t3_no_send {
@@ -5136,6 +5144,8 @@ mod b3_2_reactive {
             sink: CollectingSink,
             dest: tempfile::TempDir,
             outbound: SharedOutbound,
+            /// The stream was shut down while the driver was still alive.
+            closed: bool,
         }
 
         async fn run_session(inc: bool, events: Vec<ReplayEvent>, echo_total: usize) -> Session {
@@ -5177,6 +5187,9 @@ mod b3_2_reactive {
             /// `-A` on the session: the list carries ACL fields.
             negotiated_acls: bool,
             opts: TreeDownloadOptions,
+            /// Run the public `drive_download_tree`, which opens and
+            /// negotiates the session itself.
+            public_entry: bool,
         }
 
         /// [`run_session_at`] with `meta` negotiated and applied.
@@ -5191,6 +5204,7 @@ mod b3_2_reactive {
         ) -> Session {
             let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
             let outbound: SharedOutbound = Arc::new(Mutex::new(Vec::new()));
+            let closed = SharedClosed::default();
             let feeder_outbound = outbound.clone();
             let pre = preamble_with(inc, compression);
             tokio::spawn(async move {
@@ -5199,30 +5213,61 @@ mod b3_2_reactive {
             let transport = ReactiveTransport {
                 rx: Arc::new(Mutex::new(Some(rx))),
                 outbound: outbound.clone(),
+                closed: closed.clone(),
             };
             let mut d = AerorsyncDriver::new(transport, CancelHandle::inert());
-            d.open_raw_stream_internal(&RemoteCommandSpec::capture_download("/remote/target"))
-                .await
-                .unwrap();
-            d.perform_preamble_exchange(31, "xxh128", compression)
-                .await
-                .unwrap();
-            d.effective_metadata.preserve_xattrs = meta.negotiated_xattrs;
-            d.negotiated_xattrs = meta.negotiated_xattrs;
-            d.effective_metadata.preserve_acls = meta.negotiated_acls;
+            let spec = RemoteCommandSpec::capture_download("/remote/target");
             let dl_opts = meta.opts;
             let mut sink = CollectingSink::default();
-            let res = tokio::time::timeout(
-                STALL,
-                d.drive_download_tree(root, dl_opts, &CurrentDeltaSyncBridge, &mut sink),
-            )
-            .await
-            .expect("tree download stalled past the bounded timeout");
+            let session = async {
+                if meta.public_entry {
+                    let first = d
+                        .drive_download_tree(
+                            spec.clone(),
+                            root,
+                            dl_opts,
+                            &CurrentDeltaSyncBridge,
+                            &mut sink,
+                        )
+                        .await;
+                    // The indices and counters of the driver are those of
+                    // that session: a second one is refused, not opened.
+                    let again = d
+                        .drive_download_tree(
+                            spec,
+                            root,
+                            dl_opts,
+                            &CurrentDeltaSyncBridge,
+                            &mut sink,
+                        )
+                        .await
+                        .unwrap_err();
+                    assert_eq!(
+                        again.kind,
+                        crate::aerorsync::types::AerorsyncErrorKind::IllegalStateTransition
+                    );
+                    return first;
+                }
+                d.open_raw_stream_internal(&spec).await.unwrap();
+                d.perform_preamble_exchange(31, "xxh128", compression)
+                    .await
+                    .unwrap();
+                d.effective_metadata.preserve_xattrs = meta.negotiated_xattrs;
+                d.negotiated_xattrs = meta.negotiated_xattrs;
+                d.effective_metadata.preserve_acls = meta.negotiated_acls;
+                d.receive_download_tree(root, dl_opts, &CurrentDeltaSyncBridge, &mut sink)
+                    .await
+            };
+            let res = tokio::time::timeout(STALL, session)
+                .await
+                .expect("tree download stalled past the bounded timeout");
+            let closed = closed.load(std::sync::atomic::Ordering::SeqCst);
             Session {
                 outcome: res,
                 sink,
                 dest,
                 outbound,
+                closed,
             }
         }
 
@@ -5385,6 +5430,119 @@ mod b3_2_reactive {
             }
             events.extend(closing_events(total, false, &mut ns));
             events
+        }
+
+        /// Whether the file system of `dir` lets a symlink have its own time.
+        #[cfg(unix)]
+        fn can_date_links(dir: &std::path::Path) -> bool {
+            let link = dir.join("probe");
+            std::os::unix::fs::symlink("nowhere", &link).unwrap();
+            let time = filetime::FileTime::from_unix_time(1_000_000_000, 0);
+            filetime::set_symlink_file_times(&link, time, time).is_ok()
+        }
+
+        /// The public call opens, negotiates and closes the session on its
+        /// own, and a link gets the time the list gives it: its own, never
+        /// written through to what it points at.
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn the_public_tree_download_dates_a_link_and_not_its_target() {
+            let content = b"what the link points at".to_vec();
+            let probe = tempfile::tempdir().unwrap();
+            if !can_date_links(probe.path()) {
+                eprintln!("skipped: this file system cannot date a symlink");
+                return;
+            }
+            let entries = vec![
+                timed(file_entry("target.bin", &content), 1_500_000_000),
+                timed(symlink_entry("link", "target.bin"), 1_700_000_000),
+            ];
+            let ndx = noinc_ndx(&entries);
+            for already_there in [false, true] {
+                let body = content.clone();
+                let events = noinc_walk_events(&entries, |_| true, move |_| body.clone());
+                let dest = tempfile::tempdir().unwrap();
+                let root = dest.path().to_path_buf();
+                if already_there {
+                    std::os::unix::fs::symlink("target.bin", root.join("link")).unwrap();
+                }
+                let meta = SessionMeta {
+                    public_entry: true,
+                    opts: TreeDownloadOptions {
+                        fail_on_metadata_loss: true,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                let s = run_session_meta(false, events, 3, dest, &root, "none", meta).await;
+                let outcome = s.outcome.expect("the session completes");
+                for name in ["link", "target.bin"] {
+                    assert_eq!(
+                        row(&outcome, ndx[name.as_bytes()]),
+                        EntryResult::Committed,
+                        "{name}"
+                    );
+                }
+                let mtime = |name: &str| {
+                    let md = std::fs::symlink_metadata(root.join(name)).unwrap();
+                    filetime::FileTime::from_last_modification_time(&md).unix_seconds()
+                };
+                assert_eq!(mtime("link"), 1_700_000_000, "existing: {already_there}");
+                assert_eq!(mtime("target.bin"), 1_500_000_000);
+                assert_eq!(std::fs::read(root.join("link")).unwrap(), content);
+            }
+        }
+
+        /// The public call ends the session it opened, however it goes: a
+        /// caller that keeps the driver keeps no channel open with it.
+        #[tokio::test]
+        async fn the_public_tree_download_closes_its_stream() {
+            let content = b"some bytes".to_vec();
+            let entries = vec![file_entry("a.bin", &content)];
+            for completes in [true, false] {
+                let body = content.clone();
+                let events = if completes {
+                    noinc_walk_events(&entries, |_| true, move |_| body.clone())
+                } else {
+                    Vec::new()
+                };
+                let dest = tempfile::tempdir().unwrap();
+                let root = dest.path().to_path_buf();
+                let meta = SessionMeta {
+                    public_entry: true,
+                    ..Default::default()
+                };
+                let echoes = if completes { 3 } else { 0 };
+                let s = run_session_meta(false, events, echoes, dest, &root, "none", meta).await;
+                assert_eq!(s.outcome.is_ok(), completes, "{:?}", s.outcome.err());
+                assert!(s.closed, "left open; completed: {completes}");
+            }
+        }
+
+        /// An upload spec is refused before anything is opened.
+        #[tokio::test]
+        async fn a_tree_download_refuses_an_upload_spec() {
+            let transport = ReactiveTransport {
+                rx: Arc::new(Mutex::new(None)),
+                outbound: Arc::new(Mutex::new(Vec::new())),
+                closed: SharedClosed::default(),
+            };
+            let mut d = AerorsyncDriver::new(transport, CancelHandle::inert());
+            let dest = tempfile::tempdir().unwrap();
+            let err = d
+                .drive_download_tree(
+                    RemoteCommandSpec::upload("/remote/target"),
+                    dest.path(),
+                    TreeDownloadOptions::default(),
+                    &CurrentDeltaSyncBridge,
+                    &mut CollectingSink::default(),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err.kind,
+                crate::aerorsync::types::AerorsyncErrorKind::IllegalStateTransition
+            );
         }
 
         /// CodeRabbit on #1648 (review 6422015136, architecture): the tree
@@ -5624,6 +5782,7 @@ mod b3_2_reactive {
                 negotiated_xattrs: true,
                 negotiated_acls: true,
                 opts,
+                public_entry: false,
             };
             run_session_meta(false, events, 3, dest, &root, "none", meta).await
         }

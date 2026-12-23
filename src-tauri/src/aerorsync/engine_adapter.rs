@@ -955,39 +955,87 @@ fn baseline_block_bounds(
 }
 
 /// `BaselineSource` backed by a `tokio::fs::File` opened in read-only mode.
-/// The file handle is held open for the lifetime of the source; reads use
-/// `seek` + `read_exact` without any internal buffering or caching.
+/// The file handle is held open for the lifetime of the source.
 ///
-/// Trade-off: HDD with high seek latency may experience tail-bound reads
-/// when the delta plan walks `CopyBlock` indices out of order. A bounded
-/// LRU cache of `K` recent blocks is a cheap follow-up if profiling shows
-/// it matters; the trait shape supports a `CachedBaseline<S>` decorator
-/// without changes here.
+/// Blocks read one after the other, as the signature pass and a long run of
+/// copies ask for them, come from one read of [`BASELINE_READ_AHEAD`] bytes.
+/// A block out of that order is read alone. A byte leaves the read-ahead when
+/// it is served, so asking for a block again reads the file again: what the
+/// signature pass read never stands in for what the file holds at the copy.
+/// Within one read-ahead a block is what the file held when it was read, as
+/// in rsync's own 256 KiB map window: a file changed or cut meanwhile shows
+/// from the next read on. The whole-file checksum decides about the result.
 pub struct FileBaseline {
     file: tokio::fs::File,
     len: u64,
     path: PathBuf,
+    /// Bytes read and not served yet: `ahead[ahead_pos..]` starts at `next`.
+    ahead: Vec<u8>,
+    ahead_pos: usize,
+    /// Offset after the last byte served: where a sequential read goes on.
+    next: u64,
+    /// Offset of the descriptor when known; `None` seeks before the read. An
+    /// interrupted or failed read leaves it `None`.
+    file_pos: Option<u64>,
+    #[cfg(test)]
+    file_reads: usize,
 }
+
+/// How much [`FileBaseline`] reads at a time while the blocks are asked in
+/// order: a few dozen blocks, and little memory per open basis.
+const BASELINE_READ_AHEAD: usize = 256 * 1024;
 
 impl FileBaseline {
     /// Open `path` for read and snapshot its length via `metadata`. The
-    /// returned source is positioned arbitrarily: every `read_block` does
-    /// its own `seek` so concurrent or out-of-order reads are safe.
+    /// returned source is positioned arbitrarily: `read_block` seeks when
+    /// the block does not follow the last one, so out-of-order reads are
+    /// safe.
     pub async fn open(path: &Path) -> std::io::Result<Self> {
         let file = tokio::fs::File::open(path).await?;
         let metadata = file.metadata().await?;
-        Ok(Self {
-            file,
-            len: metadata.len(),
-            path: path.to_path_buf(),
-        })
+        Ok(Self::from_file(file, metadata.len(), path.to_path_buf()))
     }
 
     /// A source over an already open file of `len` bytes, such as the
     /// descriptor a tree basis was signed through; `path` is diagnostic
     /// only.
     pub(crate) fn from_file(file: tokio::fs::File, len: u64, path: PathBuf) -> Self {
-        Self { file, len, path }
+        Self {
+            file,
+            len,
+            path,
+            ahead: Vec::new(),
+            ahead_pos: 0,
+            next: 0,
+            file_pos: None,
+            #[cfg(test)]
+            file_reads: 0,
+        }
+    }
+
+    /// Fill the read-ahead from `offset` with up to `want` bytes, fewer only
+    /// when the file ends first.
+    async fn fill(&mut self, offset: u64, want: usize) -> std::io::Result<()> {
+        #[cfg(test)]
+        {
+            self.file_reads += 1;
+        }
+        // Taken out while the read runs: one that fails, or is dropped
+        // half-way, leaves nothing to serve.
+        let mut ahead = std::mem::take(&mut self.ahead);
+        ahead.clear();
+        self.ahead_pos = 0;
+        if self.file_pos.take() != Some(offset) {
+            self.file.seek(SeekFrom::Start(offset)).await?;
+        }
+        ahead.reserve_exact(want);
+        let read = (&mut self.file)
+            .take(want as u64)
+            .read_to_end(&mut ahead)
+            .await?;
+        self.ahead = ahead;
+        self.file_pos = Some(offset + read as u64);
+        Ok(())
     }
 
     /// Path the source was opened from. Diagnostic only: the source does
@@ -1008,10 +1056,33 @@ impl BaselineSource for FileBaseline {
         if len == 0 {
             return Ok(Vec::new());
         }
-        self.file.seek(SeekFrom::Start(offset)).await?;
-        let mut buf = vec![0u8; len];
-        self.file.read_exact(&mut buf).await?;
-        Ok(buf)
+        let sequential = offset == self.next;
+        if !sequential || self.ahead.len() - self.ahead_pos < len {
+            let left = usize::try_from(self.len - offset).unwrap_or(usize::MAX);
+            let want = if sequential {
+                // Whole blocks, so the next read starts where this one ends.
+                let blocks = (BASELINE_READ_AHEAD / len).max(1);
+                (blocks * len).min(left)
+            } else {
+                len
+            };
+            self.fill(offset, want).await?;
+        }
+        let end = self.ahead_pos + len;
+        let Some(block) = self.ahead.get(self.ahead_pos..end).map(<[u8]>::to_vec) else {
+            // The file is shorter than when it was opened.
+            self.ahead = Vec::new();
+            self.ahead_pos = 0;
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        };
+        self.ahead_pos = end;
+        self.next = offset + len as u64;
+        if self.ahead_pos == self.ahead.len() && self.next == self.len {
+            // The pass is over: an idle source keeps no buffer.
+            self.ahead = Vec::new();
+            self.ahead_pos = 0;
+        }
+        Ok(block)
     }
 }
 
@@ -1159,13 +1230,16 @@ pub async fn build_signatures_streaming(
 //   bulk path produces.
 //
 // Memory bound: `O(max literal size) + O(block_size)` for the
-// `read_block` allocation. No accumulation of the reconstructed file
-// in memory.
+// `read_block` allocation, plus `APPLY_WRITE_BYTES`. No accumulation of
+// the reconstructed file in memory.
 
 /// Streaming-write counterpart of `delta_engine::apply_delta`. Consumes the
 /// op stream sequentially, reading destination blocks from `baseline`
 /// (typically a `FileBaseline`) and writing reconstructed bytes to
 /// `writer` (typically a `StreamingAtomicWriter`, W2.3).
+///
+/// Small pieces are written together ([`APPLY_WRITE_BYTES`]); by the time
+/// the call returns `Ok` every byte has gone to `writer`.
 ///
 /// Returns the total number of bytes written. Errors propagate from the
 /// baseline (`InvalidInput` for out-of-range `CopyBlock(idx)`, I/O for
@@ -1196,25 +1270,40 @@ where
     }
     let block_size_u32 = block_size as u32;
     let mut bytes_written: u64 = 0;
+    let mut pending: Vec<u8> = Vec::new();
     for op in ops {
-        match op {
-            EngineDeltaOp::Literal(bytes) => {
-                if !bytes.is_empty() {
-                    writer.write_all(&bytes).await?;
-                    bytes_written += bytes.len() as u64;
+        let piece = match op {
+            EngineDeltaOp::Literal(bytes) => bytes,
+            EngineDeltaOp::CopyBlock(idx) => match baseline.read_block(idx, block_size_u32).await {
+                Ok(block) => block,
+                Err(e) => {
+                    // What came before the failure is still written.
+                    writer.write_all(&pending).await?;
+                    return Err(e);
                 }
-            }
-            EngineDeltaOp::CopyBlock(idx) => {
-                let block = baseline.read_block(idx, block_size_u32).await?;
-                if !block.is_empty() {
-                    writer.write_all(&block).await?;
-                    bytes_written += block.len() as u64;
-                }
-            }
+            },
+        };
+        bytes_written += piece.len() as u64;
+        if pending.is_empty() {
+            pending = piece;
+        } else {
+            pending.extend_from_slice(&piece);
         }
+        if pending.len() >= APPLY_WRITE_BYTES {
+            writer.write_all(&pending).await?;
+            pending.clear();
+        }
+    }
+    if !pending.is_empty() {
+        writer.write_all(&pending).await?;
     }
     Ok(bytes_written)
 }
+
+/// How much rebuilt data [`apply_delta_streaming`] collects before it
+/// writes. A block is at most 8 KiB for most files, and each write to a
+/// tokio file is a trip to the blocking pool.
+const APPLY_WRITE_BYTES: usize = 256 * 1024;
 
 #[cfg(test)]
 mod apply_delta_streaming_tests {
@@ -1611,6 +1700,83 @@ mod baseline_source_tests {
         f.write_all(payload).expect("write temp file");
         f.sync_all().expect("sync temp file");
         path
+    }
+
+    /// A pass in order reads the file in large pieces, twice over (the
+    /// signatures, then the copies); any order gives the reference's bytes.
+    #[tokio::test]
+    async fn a_pass_in_order_reads_ahead_and_any_order_is_right() {
+        let block_size: u32 = 7_000;
+        let payload: Vec<u8> = (0..3_000_123u32)
+            .flat_map(|i| (i / 4).wrapping_mul(2654435761).to_le_bytes())
+            .take(3_000_123)
+            .collect();
+        let blocks = payload.len().div_ceil(block_size as usize) as u32;
+        let mut mem = MemoryBaseline::new(payload.clone());
+        let path = write_temp_file("read-ahead", &payload);
+        let mut file = FileBaseline::open(&path).await.unwrap();
+        for _pass in 0..2 {
+            for idx in 0..blocks {
+                assert_eq!(
+                    file.read_block(idx, block_size).await.unwrap(),
+                    mem.read_block(idx, block_size).await.unwrap(),
+                    "block {idx}"
+                );
+            }
+            assert_eq!(file.ahead.capacity(), 0, "an idle source keeps no buffer");
+        }
+        // The first block of the second pass goes back, so it is read alone.
+        let grouped = payload
+            .len()
+            .div_ceil(BASELINE_READ_AHEAD - block_size as usize);
+        assert!(
+            file.file_reads <= 2 * grouped + 2,
+            "{} reads for {blocks} blocks",
+            file.file_reads
+        );
+        let mut at = 1u32;
+        for step in 0..2_000u32 {
+            // Runs, repeats and jumps both ways.
+            at = match step % 7 {
+                0 => at.wrapping_mul(2654435761) % blocks,
+                3 => at,
+                _ => (at + 1) % blocks,
+            };
+            assert_eq!(
+                file.read_block(at, block_size).await.unwrap(),
+                mem.read_block(at, block_size).await.unwrap(),
+                "step {step} block {at}"
+            );
+        }
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// A block asked for again is read from the file again, and a file cut
+    /// short is an error from the next read on.
+    #[tokio::test]
+    async fn a_block_read_again_is_what_the_file_holds_now() {
+        let path = write_temp_file("changed", &[1u8; 300]);
+        let mut file = FileBaseline::open(&path).await.unwrap();
+        for idx in 0..3 {
+            assert_eq!(file.read_block(idx, 100).await.unwrap(), [1u8; 100]);
+        }
+        std::fs::write(&path, [2u8; 300]).unwrap();
+        for idx in 0..3 {
+            assert_eq!(file.read_block(idx, 100).await.unwrap(), [2u8; 100]);
+        }
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(150)
+            .unwrap();
+        assert_eq!(file.read_block(0, 100).await.unwrap(), [2u8; 100]);
+        for _ in 0..2 {
+            let err = file.read_block(1, 100).await.unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+        }
+        assert_eq!(file.read_block(0, 100).await.unwrap(), [2u8; 100]);
+        std::fs::remove_file(&path).ok();
     }
 
     /// `MemoryBaseline` and `FileBaseline` produce byte-identical reads for
