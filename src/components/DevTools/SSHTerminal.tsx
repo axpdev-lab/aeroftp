@@ -404,6 +404,11 @@ interface TerminalTab {
     connection?: SshConnectionInfo;
 }
 
+// What xterm sends on its own, through the same event as the keys: cursor
+// position, device attributes and status, mode and focus reports, colors.
+// eslint-disable-next-line no-control-regex
+const TERMINAL_REPLIES = /^(?:\x1b\[(?:[?>]?[\d;]*(?:[Rcn]|\$y)|[IO])|\x1b\]\d[^\x07\x1b]*(?:\x07|\x1b\\)|\x1bP[^\x1b]*\x1b\\)+$/;
+
 let tabIdCounter = 0;
 function nextTabId(): string {
     return `term-${++tabIdCounter}`;
@@ -807,7 +812,7 @@ export const SSHTerminal: React.FC<SSHTerminalProps> = ({
         terminalDisposables.push(
             xterm.onData(async (data) => {
                 if (connectedTabs.current.has(tabId)) {
-                    used.current.add(tabId);
+                    if (!TERMINAL_REPLIES.test(data)) used.current.add(tabId);
                     // Enter or Ctrl+C; a bracketed paste submits nothing.
                     // eslint-disable-next-line no-control-regex
                     if (!data.startsWith('\x1b[200~') && /[\r\x03]/.test(data)) staged.current.delete(tabId);

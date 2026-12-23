@@ -489,6 +489,23 @@ it('types a local script into the local shell nobody has used', () => withLocalS
     expect(backend.spawns).toBe(1);
 }));
 
+it.each([
+    ['a cursor position', '\x1b[24;80R', 'pty-3'],
+    ['device attributes', '\x1b[?1;2c', 'pty-3'],
+    ['a focus report', '\x1b[I', 'pty-3'],
+    ['a color', '\x1b]11;rgb:1a1a/1b1b/2626\x1b\\', 'pty-3'],
+    ['a letter', 'v', 'pty-4'],
+    ['an arrow key', '\x1b[A', 'pty-4'],
+    ['a reply and a letter', '\x1b[24;80Rv', 'pty-4'],
+])('tells what xterm answers by itself from what the user types: %s', (_what, data, sessionId) => withLocalShell(async () => {
+    await act(async () => backend.type[0](data));
+    // The shell gets it either way.
+    expect(backend.writes).toContainEqual(['pty_write', { sessionId: 'pty-3', data }]);
+    await runCommand(script);
+    await listenAndSettle();
+    expect(written()).toEqual([['pty_write', { sessionId, data: 'bash uname.sh' }]]);
+}));
+
 it.each(['in view', 'out of view'])('types nothing into a local tab %s that may run another program', (where) => withLocalShell(async () => {
     await act(async () => backend.type[0]('vim\r'));
     if (where === 'out of view') {
@@ -543,6 +560,8 @@ it('says a failed write may have arrived, and never repeats the command', () => 
     await runCommand({ command: 'uname --token=not-a-real-secret' });
     expect(backend.notices).toEqual(['\x1b[33mdevtools.terminalPanel.commandUnconfirmed\x1b[0m']);
     expect(failures()).toEqual([{ shown: true, unconfirmed: true }]);
+    // Once: part of it may have run.
+    expect(written()).toHaveLength(1);
 }));
 
 it.each(['tab', 'panel'])('reports a waiting command once when its %s is closed', async (closed) => {
