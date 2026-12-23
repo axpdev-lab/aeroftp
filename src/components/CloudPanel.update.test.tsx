@@ -1475,7 +1475,7 @@ describe('every AeroCloud settings save carries the configuration it was edited 
                 if (unreadable) throw new Error('Failed to read cloud config: expected value at line 1');
                 return { ...disk };
             }
-            if (command === 'get_cloud_status') return { state: 'idle' };
+            if (command === 'get_cloud_status') return { type: 'idle' };
             return null;
         });
         const logged = vi.spyOn(console, 'error').mockImplementation(() => {});
@@ -1492,6 +1492,54 @@ describe('every AeroCloud settings save carries the configuration it was edited 
         expect(host.querySelector<HTMLInputElement>('input[placeholder="/cloud/"]')?.value).toBe('/home/u/docs');
     });
 
+    // The backend names each status in `type` (`a_cloud_status_names_its_type`).
+    it.each([
+        ['syncing', 'cloud.syncing', 'text-cyan-500'],
+        ['paused', 'cloud.paused', 'text-amber-500'],
+        ['error', 'cloud.error', 'text-red-500'],
+        ['idle', 'cloud.idle', 'text-green-500'],
+    ])('in the settings tab: the status %s is shown as itself', async (type, label, color) => {
+        (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
+        mocks.invoke.mockImplementation(async (command: string) => {
+            if (command === 'get_cloud_config') return {
+                enabled: true, cloud_name: 'c', local_folder: '/local', remote_folder: '/r', server_profile: 'nas',
+                sync_interval_secs: 300, sync_on_change: true, sync_on_startup: false, exclude_patterns: [],
+                conflict_strategy: 'ask_user', public_url_base: null, protocol_type: 'sftp', last_sync: null,
+            };
+            if (command === 'get_cloud_status') return { type };
+            return null;
+        });
+        host = document.createElement('div'); document.body.append(host); root = createRoot(host);
+        await React.act(async () => root!.render(<SettingsAeroCloudTab onClose={vi.fn()} />));
+        const shown = [...host.querySelectorAll(`.${color}`)].map(node => node.textContent);
+        expect(shown.some(text => text?.includes(label)), JSON.stringify(shown)).toBe(true);
+    });
+
+    it('in the settings tab: Pause and Resume replace the status read before them', async () => {
+        (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
+        const cfg = {
+            enabled: true, paused: true, cloud_name: 'c', local_folder: '/local', remote_folder: '/r', server_profile: 'nas',
+            sync_interval_secs: 300, sync_on_change: true, sync_on_startup: false, exclude_patterns: [] as string[],
+            conflict_strategy: 'ask_user', public_url_base: null, protocol_type: 'sftp', last_sync: null,
+        };
+        mocks.invoke.mockImplementation(async (command: string) => {
+            if (command === 'get_cloud_config') return cfg;
+            if (command === 'get_cloud_status') return { type: 'paused' };
+            if (command === 'resume_aerocloud') return { ...cfg, paused: false };
+            if (command === 'pause_aerocloud') return cfg;
+            return null;
+        });
+        host = document.createElement('div'); document.body.append(host); root = createRoot(host);
+        await React.act(async () => root!.render(<SettingsAeroCloudTab onClose={vi.fn()} />));
+        const badge = () => host!.querySelector('span.text-xs.font-medium[class*="-500"]')?.textContent;
+        const toggle = async () => React.act(async () => host!.querySelector<HTMLButtonElement>('button[title="cloud.resume"], button[title="cloud.pause"]')!.click());
+        expect(badge()).toBe('cloud.paused');
+        await toggle();
+        expect(badge()).toBe('cloud.idle');
+        await toggle();
+        expect(badge()).toBe('cloud.paused');
+    });
+
     it('in the settings tab: a folder placed since the read is kept, and a refused save is shown', async () => {
         (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
         const disk = {
@@ -1504,7 +1552,7 @@ describe('every AeroCloud settings save carries the configuration it was edited 
         let refusal: string | null = null;
         mocks.invoke.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
             if (command === 'get_cloud_config') return { ...disk };
-            if (command === 'get_cloud_status') return { state: 'idle' };
+            if (command === 'get_cloud_status') return { type: 'idle' };
             if (command === 'save_cloud_config_cmd') {
                 const asked = args as { config: Saved; readAs: Saved };
                 saves.push(asked);
@@ -1556,7 +1604,7 @@ describe('every AeroCloud settings save carries the configuration it was edited 
         const replies: { command: string; settle: (fail: boolean) => void }[] = [];
         mocks.invoke.mockImplementation((command: string, args?: Record<string, unknown>) => {
             if (command === 'get_cloud_config') return Promise.resolve({ ...disk });
-            if (command === 'get_cloud_status') return Promise.resolve({ state: 'idle' });
+            if (command === 'get_cloud_status') return Promise.resolve({ type: 'idle' });
             if (!Object.values(COMMAND).includes(command)) return Promise.resolve(null);
             asked.push(command);
             return new Promise((resolve, reject) => replies.push({

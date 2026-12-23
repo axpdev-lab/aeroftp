@@ -331,7 +331,7 @@ impl Default for CloudConfig {
 
 /// Current cloud sync status
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum CloudSyncStatus {
     /// Not configured
     #[default]
@@ -2087,6 +2087,44 @@ mod tests {
         drop(holder);
         assert!(!HOLDS_A_SETTINGS_FILE.get());
         other.try_lock().unwrap();
+    }
+
+    /// The panel and the settings read `type`. Without it every status fell
+    /// into their default, so a paused AeroCloud was shown as synced.
+    #[test]
+    fn a_cloud_status_names_its_type() {
+        let types = [
+            (CloudSyncStatus::NotConfigured, "not_configured"),
+            (
+                CloudSyncStatus::Idle {
+                    last_sync: None,
+                    next_sync: None,
+                },
+                "idle",
+            ),
+            (
+                CloudSyncStatus::Syncing {
+                    current_file: "a".into(),
+                    progress: 1.0,
+                    files_done: 1,
+                    files_total: 2,
+                },
+                "syncing",
+            ),
+            (CloudSyncStatus::Paused, "paused"),
+            (CloudSyncStatus::HasConflicts { count: 3 }, "has_conflicts"),
+            (
+                CloudSyncStatus::Error {
+                    message: "m".into(),
+                },
+                "error",
+            ),
+        ];
+        for (status, name) in types {
+            assert_eq!(serde_json::to_value(&status).unwrap()["type"], name);
+        }
+        let conflicts = serde_json::to_value(CloudSyncStatus::HasConflicts { count: 3 }).unwrap();
+        assert_eq!(conflicts["count"], 3);
     }
 
     /// A settings edit keeps the setup unless it moves it. A config saved
