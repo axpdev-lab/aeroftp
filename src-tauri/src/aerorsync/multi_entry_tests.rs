@@ -5221,7 +5221,18 @@ mod b3_2_reactive {
             let mut sink = CollectingSink::default();
             let session = async {
                 if meta.public_entry {
-                    return d
+                    let first = d
+                        .drive_download_tree(
+                            spec.clone(),
+                            root,
+                            dl_opts,
+                            &CurrentDeltaSyncBridge,
+                            &mut sink,
+                        )
+                        .await;
+                    // The indices and counters of the driver are those of
+                    // that session: a second one is refused, not opened.
+                    let again = d
                         .drive_download_tree(
                             spec,
                             root,
@@ -5229,7 +5240,13 @@ mod b3_2_reactive {
                             &CurrentDeltaSyncBridge,
                             &mut sink,
                         )
-                        .await;
+                        .await
+                        .unwrap_err();
+                    assert_eq!(
+                        again.kind,
+                        crate::aerorsync::types::AerorsyncErrorKind::IllegalStateTransition
+                    );
+                    return first;
                 }
                 d.open_raw_stream_internal(&spec).await.unwrap();
                 d.perform_preamble_exchange(31, "xxh128", compression)
@@ -5415,6 +5432,15 @@ mod b3_2_reactive {
             events
         }
 
+        /// Whether the file system of `dir` lets a symlink have its own time.
+        #[cfg(unix)]
+        fn can_date_links(dir: &std::path::Path) -> bool {
+            let link = dir.join("probe");
+            std::os::unix::fs::symlink("nowhere", &link).unwrap();
+            let time = filetime::FileTime::from_unix_time(1_000_000_000, 0);
+            filetime::set_symlink_file_times(&link, time, time).is_ok()
+        }
+
         /// The public call opens, negotiates and closes the session on its
         /// own, and a link gets the time the list gives it: its own, never
         /// written through to what it points at.
@@ -5422,6 +5448,11 @@ mod b3_2_reactive {
         #[tokio::test]
         async fn the_public_tree_download_dates_a_link_and_not_its_target() {
             let content = b"what the link points at".to_vec();
+            let probe = tempfile::tempdir().unwrap();
+            if !can_date_links(probe.path()) {
+                eprintln!("skipped: this file system cannot date a symlink");
+                return;
+            }
             let entries = vec![
                 timed(file_entry("target.bin", &content), 1_500_000_000),
                 timed(symlink_entry("link", "target.bin"), 1_700_000_000),

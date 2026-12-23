@@ -12008,6 +12008,31 @@ mod tests {
     }
 
     #[test]
+    fn delta_report_counts_the_wire_both_ways() {
+        let mut report = SyncReport::default();
+        let mut outcome = downloaded_with_delta(900, 10_000, 10.0);
+        if let FileOutcome::Downloaded {
+            delta_stats: Some(stats),
+            ..
+        } = &mut outcome
+        {
+            stats.bytes_sent = 100;
+        }
+        apply_sync_tree_outcome(
+            &mut report,
+            "big.bin",
+            "download",
+            outcome,
+            DeltaPolicy::default(),
+            &mut NoopProgressSink,
+        );
+        assert_eq!(report.delta_files[0].bytes_sent, 1_000);
+        let savings = report.delta_savings.expect("one file used the delta path");
+        assert_eq!(savings.total_bytes_sent, 1_000);
+        assert_eq!(savings.average_speedup, Some(10.0));
+    }
+
+    #[test]
     fn delta_files_caps_at_threshold_and_sets_truncated_flag() {
         // Pin the cap: exactly DELTA_FILES_CAP entries + every extra hit
         // sets `delta_files_truncated=true`. The aggregate savings must

@@ -3633,7 +3633,7 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
     ///   first. Whether the session carries ACLs and xattrs comes from
     ///   `options`, whatever the spec says. The call runs the whole
     ///   session and closes its stream, on an error too: `finish_session`
-    ///   is not called after it.
+    ///   is not called after it, and another download needs a new driver.
     ///
     /// [`RemoteCommandSpec::download`]: crate::aerorsync::remote_command::RemoteCommandSpec::download
     pub async fn drive_download_tree(

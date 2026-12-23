@@ -1354,6 +1354,10 @@ pub(super) enum TreeFrame {
 
 /// Real-wire rsync session driver. Parameterised on the raw-capable
 /// remote-shell transport so both mock and SSH paths share the machinery.
+///
+/// A driver runs one session: its index baselines, frame reader and counters
+/// are those of that connection. Another transfer needs a new driver, and is
+/// refused with `IllegalStateTransition` on this one.
 pub struct AerorsyncDriver<T: RawRemoteShellTransport> {
     transport: T,
     cancel_handle: CancelHandle,
@@ -1408,6 +1412,9 @@ pub struct AerorsyncDriver<T: RawRemoteShellTransport> {
     /// and file-list decode options must agree, or the stream desynchronises
     /// by the ACL blob sitting between checksum and xattr.
     negotiated_acls: bool,
+
+    /// The one session of this driver got past its preamble.
+    session_used: bool,
 
     /// Effective compact-flag metadata captured from the argv actually sent.
     /// File-list decode options read owner/group from here instead of
@@ -1564,6 +1571,7 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
             negotiated_compression_algos: String::new(),
             negotiated_xattrs: false,
             negotiated_acls: false,
+            session_used: false,
             effective_metadata: EffectiveMetadataFlags::product(false, false),
             file_list_checksum_enabled: true,
             phase: AerorsyncSessionPhase::PreConnect,
@@ -2409,6 +2417,11 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
         &mut self,
         command_spec: &RemoteCommandSpec,
     ) -> Result<(), AerorsyncError> {
+        if self.session_used {
+            return Err(AerorsyncError::illegal_transition(
+                "this driver already ran its session: a transfer needs a new one",
+            ));
+        }
         let endpoint = self.transport.endpoint();
         if let Some((host, port, _)) = endpoint
             .as_ref()
@@ -2507,7 +2520,9 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
         let csum_algos = self.preamble_profile.checksum_algos.clone();
         let comp_algos = self.preamble_profile.compression_algos.clone();
         self.perform_preamble_exchange(31, &csum_algos, &comp_algos)
-            .await
+            .await?;
+        self.session_used = true;
+        Ok(())
     }
 
     /// Close the stream of a session that failed, is about to be reopened, or
