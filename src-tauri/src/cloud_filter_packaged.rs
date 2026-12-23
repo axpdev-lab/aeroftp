@@ -15,8 +15,8 @@ use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
-use tracing::{info, warn};
-use windows::core::{Interface, GUID, HRESULT, HSTRING, PCWSTR, PWSTR};
+use tracing::{debug, info, warn};
+use windows::core::{s, w, Interface, GUID, HRESULT, HSTRING, PCWSTR, PWSTR};
 use windows::Storage::Provider::{
     StorageProviderHardlinkPolicy, StorageProviderHydrationPolicy,
     StorageProviderHydrationPolicyModifier, StorageProviderInSyncPolicy,
@@ -61,6 +61,7 @@ use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITH
 use windows::Win32::System::Ioctl::{
     FSCTL_READ_FILE_USN_DATA, USN_RECORD_COMMON_HEADER, USN_RECORD_V2, USN_RECORD_V3,
 };
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::SystemServices::IO_REPARSE_TAG_CLOUD;
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::Win32::System::IO::DeviceIoControl;
@@ -441,9 +442,121 @@ fn read_handle_usn(handle: HANDLE) -> Option<i64> {
     (usn > 0).then_some(usn)
 }
 
+/// What `GetProcAddress` returns before it is cast.
+type ProcAddress = unsafe extern "system" fn() -> isize;
+type SetThreadPlaceholderMode = unsafe extern "system" fn(i8) -> i8;
+type QueryPlaceholderMode = unsafe extern "system" fn() -> i8;
+
+/// The placeholder compatibility calls of `ntdll`. Looked up at run time: a
+/// system without them must not keep the program from starting.
+#[derive(Clone, Copy)]
+struct PlaceholderModeCalls {
+    set_thread: SetThreadPlaceholderMode,
+    query_thread: QueryPlaceholderMode,
+    query_process: QueryPlaceholderMode,
+}
+
+/// The calls, or the name of the one this Windows does not have.
+static PLACEHOLDER_MODE_CALLS: LazyLock<Result<PlaceholderModeCalls, &str>> = LazyLock::new(|| {
+    // SAFETY: ntdll is loaded in every process and never unloaded, the names
+    // are NUL-terminated literals, and each pointer is cast to the signature
+    // ntifs.h declares for that export (`CHAR` is i8).
+    unsafe {
+        let ntdll = GetModuleHandleW(w!("ntdll.dll")).map_err(|_| "ntdll.dll")?;
+        let set_thread = GetProcAddress(ntdll, s!("RtlSetThreadPlaceholderCompatibilityMode"))
+            .ok_or("RtlSetThreadPlaceholderCompatibilityMode")?;
+        let query_thread = GetProcAddress(ntdll, s!("RtlQueryThreadPlaceholderCompatibilityMode"))
+            .ok_or("RtlQueryThreadPlaceholderCompatibilityMode")?;
+        let query_process =
+            GetProcAddress(ntdll, s!("RtlQueryProcessPlaceholderCompatibilityMode"))
+                .ok_or("RtlQueryProcessPlaceholderCompatibilityMode")?;
+        Ok(PlaceholderModeCalls {
+            set_thread: core::mem::transmute::<ProcAddress, SetThreadPlaceholderMode>(set_thread),
+            query_thread: core::mem::transmute::<ProcAddress, QueryPlaceholderMode>(query_thread),
+            query_process: core::mem::transmute::<ProcAddress, QueryPlaceholderMode>(query_process),
+        })
+    }
+});
+
+/// `PHCM_EXPOSE_PLACEHOLDERS` of `ntifs.h`.
+const PHCM_EXPOSE_PLACEHOLDERS: i8 = 2;
+
+/// While it lives, attribute queries of this thread see cloud placeholders.
+///
+/// Windows may hide them from a program: the reparse attribute and the cloud
+/// tag read as absent, so another provider's folder looks like a plain one.
+/// Windows 10 19045 does so for an ordinary executable. The answer depends on
+/// the mode of the thread that asks, not on how the handle was opened. The
+/// mode is changed for the query alone: the rest of the program keeps seeing
+/// what Windows chose for it.
+///
+/// Without it "no cloud tag" means "not known", never "not a placeholder". It
+/// is not `Send`, so it cannot be held across an `await` of a spawned task.
+struct ExposedPlaceholders {
+    set_thread: SetThreadPlaceholderMode,
+    previous: i8,
+    _not_send: core::marker::PhantomData<*const ()>,
+}
+
+impl ExposedPlaceholders {
+    fn on_this_thread() -> Result<Self, String> {
+        #[cfg(test)]
+        if tests_hide_placeholder_calls() {
+            return Self::with_calls(Err("RtlSetThreadPlaceholderCompatibilityMode"));
+        }
+        Self::with_calls(*PLACEHOLDER_MODE_CALLS)
+    }
+
+    fn with_calls(calls: Result<PlaceholderModeCalls, &str>) -> Result<Self, String> {
+        let calls = calls.map_err(|missing| format!("{missing} is missing"))?;
+        // SAFETY: the call takes a plain value and changes only this thread.
+        let previous = unsafe { (calls.set_thread)(PHCM_EXPOSE_PLACEHOLDERS) };
+        if previous < 0 {
+            return Err(format!(
+                "RtlSetThreadPlaceholderCompatibilityMode returned {previous}"
+            ));
+        }
+        let exposed = Self {
+            set_thread: calls.set_thread,
+            previous,
+            _not_send: core::marker::PhantomData,
+        };
+        // SAFETY: the call takes nothing and only reads this thread's mode.
+        let mode = unsafe { (calls.query_thread)() };
+        if mode != PHCM_EXPOSE_PLACEHOLDERS {
+            return Err(format!(
+                "RtlSetThreadPlaceholderCompatibilityMode left mode {mode}"
+            ));
+        }
+        Ok(exposed)
+    }
+}
+
+impl Drop for ExposedPlaceholders {
+    fn drop(&mut self) {
+        // SAFETY: as when it was set, with the mode this thread had.
+        unsafe { (self.set_thread)(self.previous) };
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static HIDE_PLACEHOLDER_CALLS: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
+/// A test asks for a Windows that cannot expose placeholders.
+#[cfg(test)]
+fn tests_hide_placeholder_calls() -> bool {
+    HIDE_PLACEHOLDER_CALLS.with(core::cell::Cell::get)
+}
+
 /// Inspect an open no-follow handle, rejecting foreign reparse points, and
-/// return `(proof, is_dir, is_placeholder)`.
-fn read_handle_proof(handle: HANDLE) -> Option<(VerifiedLocalProof, bool, bool)> {
+/// return `(proof, is_dir, is_placeholder)`, the last `None` when Windows may be
+/// hiding placeholders from us.
+fn read_handle_proof(handle: HANDLE) -> Option<(VerifiedLocalProof, bool, Option<bool>)> {
+    // Without it a cloud placeholder may read as a plain file: that is reported
+    // as not known below, and everything else here reads the same.
+    let exposed = ExposedPlaceholders::on_this_thread();
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     // SAFETY: handle is a live no-follow handle and info is a valid out-param.
     unsafe {
@@ -451,7 +564,7 @@ fn read_handle_proof(handle: HANDLE) -> Option<(VerifiedLocalProof, bool, bool)>
     }
     let attrs = info.dwFileAttributes;
     let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
-    let mut is_placeholder = false;
+    let mut is_placeholder = exposed.is_ok().then_some(false);
     if (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
         let mut tag_info = FILE_ATTRIBUTE_TAG_INFO::default();
         // SAFETY: handle is a live no-follow handle and tag_info matches FileAttributeTagInfo.
@@ -470,7 +583,7 @@ fn read_handle_proof(handle: HANDLE) -> Option<(VerifiedLocalProof, bool, bool)>
             // Foreign reparse point (symlink, junction, mount point): refuse.
             return None;
         }
-        is_placeholder = true;
+        is_placeholder = Some(true);
     }
     let size = if is_dir {
         0
@@ -1525,6 +1638,9 @@ fn classify_tree_entry(
     root_file_id: i64,
     mode: TreeWalkMode,
 ) -> Result<Option<TreeEntry>, String> {
+    // Not being able to see a foreign cloud folder is an error, not a plain
+    // folder: nothing is converted, marked or restored on a guess.
+    let _exposed = ExposedPlaceholders::on_this_thread()?;
     let metadata = std::fs::symlink_metadata(path)
         .map_err(|e| format!("symlink_metadata failed for {path:?}: {e}"))?;
     let file_name = path
@@ -1894,6 +2010,11 @@ fn certify_single_verified_entry(
     if actual_is_dir != entry.is_dir {
         return Err(format!("file kind changed for {item_path:?}"));
     }
+    let Some(is_placeholder) = is_placeholder else {
+        return Err(format!(
+            "cannot tell whether {item_path:?} is a cloud placeholder"
+        ));
+    };
     if !entry.proof.matches_identity_and_version(&current_proof)
         || current_proof.usn != Some(expected_usn)
     {
@@ -2657,6 +2778,13 @@ fn restore_and_unregister_packaged_root_inner(
     path: &Path,
     sync_root_id: &str,
 ) -> Result<(), String> {
+    if path.is_dir() {
+        // The walk below needs it. Asked before the first change, so a refused
+        // Disable leaves the root as it was and can be tried again.
+        ExposedPlaceholders::on_this_thread().map_err(|e| {
+            format!("cannot tell cloud placeholders from plain files in {path:?}: {e}")
+        })?;
+    }
     if let Err(e) = disconnect_tracked_root(path, Some(sync_root_id)) {
         warn!("Failed to disconnect packaged root {path:?} during restore: {e}");
     }
@@ -2813,6 +2941,9 @@ pub fn register_and_connect_root_for_epoch(
     {
         return Err("packaged Cloud Filter sync roots are not supported".to_string());
     }
+    // SAFETY: the call takes nothing and only reads the mode of the process.
+    let mode = PLACEHOLDER_MODE_CALLS.map(|calls| unsafe { (calls.query_process)() });
+    debug!("Cloud placeholder mode of this process: {mode:?} (1 hidden, 2 exposed)");
     if !path.is_dir() {
         return Err(format!("packaged sync root is not a directory: {path:?}"));
     }
@@ -3600,6 +3731,12 @@ pub fn heal_and_check_crash_on_startup(
 #[cfg(test)]
 mod windows_tests {
     use super::*;
+    use windows::Win32::Storage::CloudFilters::{
+        CfRegisterSyncRoot, CF_HYDRATION_POLICY, CF_HYDRATION_POLICY_FULL,
+        CF_HYDRATION_POLICY_MODIFIER_NONE, CF_POPULATION_POLICY, CF_POPULATION_POLICY_ALWAYS_FULL,
+        CF_POPULATION_POLICY_MODIFIER_NONE, CF_REGISTER_FLAG_NONE, CF_SYNC_POLICIES,
+        CF_SYNC_REGISTRATION,
+    };
 
     /// N1 Windows regression: clearing `READONLY | HIDDEN | SYSTEM` when the
     /// `ARCHIVE` bit is NOT set must normalize `0` to `FILE_ATTRIBUTE_NORMAL`
@@ -3749,6 +3886,224 @@ mod windows_tests {
             "concurrent user edit must be preserved untouched"
         );
         assert!(!staging_blocked.exists());
+    }
+
+    /// Folder the live Cloud Files tests create their own root in. They write
+    /// a sync root registration for the current user, so they never run by
+    /// accident: `--ignored` alone is refused.
+    fn live_cloud_files_dir() -> tempfile::TempDir {
+        let base = std::env::var_os("AEROFTP_CLOUD_FILES_LIVE_DIR").expect(
+            "set AEROFTP_CLOUD_FILES_LIVE_DIR to an NTFS folder, in a test account or in CI only",
+        );
+        tempfile::Builder::new()
+            .prefix("aeroftp-cloud-files-")
+            .tempdir_in(base)
+            .unwrap()
+    }
+
+    /// A sync root of this test, registered under a provider of its own. The
+    /// drop restores the tree and unregisters it, after a failure too.
+    struct LiveSyncRoot(PathBuf);
+
+    impl LiveSyncRoot {
+        fn register(path: &Path) -> Self {
+            let name = HSTRING::from("AeroFTP test provider");
+            let version = HSTRING::from("1.0");
+            let identity = b"aeroftp-live-test";
+            let registration = CF_SYNC_REGISTRATION {
+                StructSize: core::mem::size_of::<CF_SYNC_REGISTRATION>() as u32,
+                ProviderName: PCWSTR(name.as_ptr()),
+                ProviderVersion: PCWSTR(version.as_ptr()),
+                SyncRootIdentity: identity.as_ptr() as *const core::ffi::c_void,
+                SyncRootIdentityLength: identity.len() as u32,
+                ProviderId: GUID::from_u128(0x6a1f0c52_9f0e_4a7b_8d55_2f4d3c1b7e90),
+                ..Default::default()
+            };
+            let policies = CF_SYNC_POLICIES {
+                StructSize: core::mem::size_of::<CF_SYNC_POLICIES>() as u32,
+                Hydration: CF_HYDRATION_POLICY {
+                    Primary: CF_HYDRATION_POLICY_FULL,
+                    Modifier: CF_HYDRATION_POLICY_MODIFIER_NONE,
+                },
+                Population: CF_POPULATION_POLICY {
+                    Primary: CF_POPULATION_POLICY_ALWAYS_FULL,
+                    Modifier: CF_POPULATION_POLICY_MODIFIER_NONE,
+                },
+                ..Default::default()
+            };
+            // SAFETY: the path, the registration, the policies and every string
+            // and slice they point to outlive the synchronous call.
+            unsafe {
+                CfRegisterSyncRoot(
+                    &path_hstring(path).unwrap(),
+                    &registration,
+                    &policies,
+                    CF_REGISTER_FLAG_NONE,
+                )
+            }
+            .expect("register the test sync root");
+            Self(path.to_path_buf())
+        }
+    }
+
+    impl Drop for LiveSyncRoot {
+        fn drop(&mut self) {
+            let mut paths = vec![self.0.clone()];
+            let mut next = 0;
+            while let Some(dir) = paths.get(next).cloned() {
+                next += 1;
+                paths.extend(
+                    std::fs::read_dir(&dir)
+                        .into_iter()
+                        .flatten()
+                        .flatten()
+                        .map(|entry| entry.path()),
+                );
+            }
+            for path in paths.iter().skip(1).rev() {
+                if let Err(e) = revert_placeholder(path) {
+                    eprintln!("cleanup: {e}");
+                }
+            }
+            // SAFETY: the path outlives the synchronous call.
+            let unregistered = unsafe { CfUnregisterSyncRoot(&path_hstring(&self.0).unwrap()) };
+            if let Err(e) = unregistered {
+                eprintln!("cleanup: CfUnregisterSyncRoot failed for {:?}: {e}", self.0);
+            }
+        }
+    }
+
+    /// What the tests themselves read, whatever the code under test does.
+    fn exposed() -> ExposedPlaceholders {
+        ExposedPlaceholders::with_calls(*PLACEHOLDER_MODE_CALLS).unwrap()
+    }
+
+    /// The mode is what it was once the guard is gone, nested guards and a
+    /// panic included.
+    #[test]
+    fn placeholders_are_exposed_only_while_the_guard_lives() {
+        let calls = PLACEHOLDER_MODE_CALLS.unwrap();
+        // SAFETY: the calls take a plain value or nothing, on this thread only.
+        let (set, mode) = (
+            |mode: i8| unsafe { (calls.set_thread)(mode) },
+            || unsafe { (calls.query_thread)() },
+        );
+        let hidden = 1;
+        let before = set(hidden);
+        {
+            let _outer = exposed();
+            drop(exposed());
+            assert_eq!(mode(), PHCM_EXPOSE_PLACEHOLDERS, "the outer guard lives");
+        }
+        assert_eq!(mode(), hidden);
+        let panicked = std::panic::catch_unwind(|| {
+            let _exposed = exposed();
+            panic!("while exposed");
+        });
+        assert!(panicked.is_err());
+        assert_eq!(mode(), hidden);
+        set(before);
+    }
+
+    /// Calls that are missing, that fail or that change nothing give no guard.
+    #[test]
+    fn placeholders_that_stay_hidden_give_no_guard() {
+        unsafe extern "system" fn refuses(_mode: i8) -> i8 {
+            -1
+        }
+        unsafe extern "system" fn ignores(_mode: i8) -> i8 {
+            1
+        }
+        unsafe extern "system" fn hidden() -> i8 {
+            1
+        }
+        assert!(ExposedPlaceholders::with_calls(Err("gone")).is_err());
+        for set_thread in [refuses as SetThreadPlaceholderMode, ignores] {
+            let calls = PlaceholderModeCalls {
+                set_thread,
+                query_thread: hidden,
+                query_process: hidden,
+            };
+            assert!(ExposedPlaceholders::with_calls(Ok(calls)).is_err());
+        }
+    }
+
+    /// When placeholders cannot be exposed, a plain-looking item is not taken
+    /// for a plain one: no walk accepts it and no proof says what it is.
+    #[test]
+    fn an_item_that_may_be_a_hidden_placeholder_is_not_taken_for_a_plain_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("file.txt");
+        std::fs::write(&file, b"mine").unwrap();
+        let root_id = path_dir_identity(dir.path()).unwrap().1;
+        let handle =
+            open_existing_handle(&file, FILE_READ_ATTRIBUTES.0, FILE_FLAG_OPEN_REPARSE_POINT)
+                .unwrap();
+        let read = || {
+            let walked = classify_tree_entry(&file, root_id, TreeWalkMode::Restore);
+            let (_, _, is_placeholder) = read_handle_proof(handle.0).unwrap();
+            (walked.is_ok(), is_placeholder)
+        };
+        assert_eq!(read(), (true, Some(false)));
+        HIDE_PLACEHOLDER_CALLS.with(|hide| hide.set(true));
+        let without_calls = read();
+        HIDE_PLACEHOLDER_CALLS.with(|hide| hide.set(false));
+        assert_eq!(without_calls, (false, None));
+    }
+
+    /// A restore that cannot tell placeholders from plain files says which call
+    /// is missing and changes nothing, so it can be tried again.
+    #[test]
+    fn a_restore_without_the_placeholder_calls_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("file.txt"), b"mine").unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let icon = root_icon_resource(exe.to_str().unwrap()).unwrap();
+        ensure_desktop_ini(&root, &icon).unwrap();
+        let root_attributes = file_attributes(&root).unwrap() | FILE_ATTRIBUTE_READONLY.0;
+        set_file_attributes(&root, root_attributes).unwrap();
+        let ini = root.join("desktop.ini");
+        let ini_before = (std::fs::read(&ini).unwrap(), file_attributes(&ini).unwrap());
+
+        HIDE_PLACEHOLDER_CALLS.with(|hide| hide.set(true));
+        let restored = restore_and_unregister_packaged_root_inner(&root, "AeroFTP-test!none!none");
+        HIDE_PLACEHOLDER_CALLS.with(|hide| hide.set(false));
+
+        assert_eq!(file_attributes(&root).unwrap(), root_attributes);
+        let ini_now = std::fs::read(&ini).map(|bytes| (bytes, file_attributes(&ini).unwrap()));
+        assert_eq!(ini_now.ok(), Some(ini_before));
+        let reason = restored.unwrap_err();
+        assert!(
+            reason.contains("RtlSetThreadPlaceholderCompatibilityMode is missing"),
+            "{reason}"
+        );
+        set_file_attributes(&root, root_attributes & !FILE_ATTRIBUTE_READONLY.0).unwrap();
+    }
+
+    /// Another program's cloud folder inside ours is recognised as foreign, so
+    /// no walk converts or restores what is in it.
+    #[test]
+    #[ignore = "registers a Cloud Files root: test account or CI only"]
+    fn live_a_cloud_folder_of_another_root_is_foreign() {
+        let dir = live_cloud_files_dir();
+        let theirs = dir.path().join("theirs");
+        std::fs::create_dir(&theirs).unwrap();
+        std::fs::write(theirs.join("file.txt"), b"theirs").unwrap();
+        std::fs::write(dir.path().join("ours.txt"), b"ours").unwrap();
+        let _registered = LiveSyncRoot::register(&theirs);
+        {
+            let _exposed = exposed();
+            assert!(is_cloud_reparse_tag(reparse_tag(&theirs).unwrap()));
+        }
+
+        let ours = path_dir_identity(dir.path()).unwrap().1;
+        for mode in [TreeWalkMode::Sync, TreeWalkMode::Restore] {
+            let walked = collect_tree_entries(dir.path(), dir.path(), ours, None, mode).unwrap();
+            let paths: Vec<_> = walked.into_iter().map(|entry| entry.path).collect();
+            assert_eq!(paths, [dir.path().join("ours.txt")]);
+        }
     }
 
     /// R3-2 Windows regression: sync tree walks skip `.aeroftp_bak_*.aerotmp`,
