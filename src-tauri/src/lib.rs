@@ -991,6 +991,7 @@ pub mod transfer_router;
 pub mod transfer_settings;
 pub mod transfer_speed;
 mod tray_badge;
+pub mod upload_resume;
 mod vault_remote;
 mod windows_acl;
 pub mod winscp_import;

@@ -52,7 +52,9 @@ pub const DEFAULT_CHECKPOINT_EVICT_GRACE: Duration = Duration::from_secs(5);
 pub struct CheckpointSourceIdentity {
     pub local_path: String,
     pub size: u64,
-    pub modified_unix_nanos: Option<u128>,
+    /// Negative before 1970 ([`modified_unix_nanos`]). Records written when
+    /// such a time was dropped hold `None`, which equals no time read today.
+    pub modified_unix_nanos: Option<i128>,
     /// Device and inode, or volume and file index. Absent on a record
     /// written before this field. A later file at the same path with the
     /// same size and modification time still has a different id.
@@ -113,7 +115,7 @@ impl CheckpointStatus {
 pub struct ObservedSource {
     pub exists: bool,
     pub size: u64,
-    pub modified_unix_nanos: Option<u128>,
+    pub modified_unix_nanos: Option<i128>,
     pub file_id: Option<(u64, u64)>,
 }
 
@@ -174,6 +176,18 @@ pub async fn open_file_id(file: &tokio::fs::File) -> std::io::Result<Option<(u64
     {
         let _ = file;
         Ok(None)
+    }
+}
+
+/// The modification time in nanoseconds from the Unix epoch, negative before
+/// it: two different times never read the same, whichever side they are on.
+pub fn modified_unix_nanos(meta: &fs::Metadata) -> Option<i128> {
+    let modified = meta.modified().ok()?;
+    match modified.duration_since(UNIX_EPOCH) {
+        Ok(after) => i128::try_from(after.as_nanos()).ok(),
+        Err(before) => i128::try_from(before.duration().as_nanos())
+            .ok()
+            .map(|nanos| -nanos),
     }
 }
 
@@ -1003,7 +1017,7 @@ fn same_identity(a: &MultipartCheckpoint, b: &MultipartCheckpoint) -> bool {
 struct KeySourceIdentity<'a> {
     local_path: &'a str,
     size: u64,
-    modified_unix_nanos: Option<u128>,
+    modified_unix_nanos: Option<i128>,
 }
 
 fn transfer_key(
@@ -1324,6 +1338,38 @@ mod tests {
         assert!(store.mark_committed(&mut record).is_err());
     }
 
+    /// Times before 1970 stay apart from each other and from no time at all,
+    /// through the stored record too: they used to read as the same `None`,
+    /// which a record written then still holds.
+    #[test]
+    fn times_before_1970_are_told_apart() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("old.bin");
+        let file = fs::File::create(&path).unwrap();
+        let read = |secs: u64| {
+            file.set_modified(UNIX_EPOCH - Duration::from_secs(secs))
+                .unwrap();
+            modified_unix_nanos(&fs::metadata(&path).unwrap())
+        };
+        assert_eq!(read(100), Some(-100_000_000_000));
+        assert_eq!(read(200), Some(-200_000_000_000));
+        assert_eq!(read(0), Some(0));
+
+        let mut old = source();
+        old.modified_unix_nanos = Some(-100_000_000_000);
+        let json = serde_json::to_string(&old).unwrap();
+        assert_eq!(
+            serde_json::from_str::<CheckpointSourceIdentity>(&json).unwrap(),
+            old
+        );
+        let mut before_the_field_was_signed = source();
+        before_the_field_was_signed.modified_unix_nanos = None;
+        assert_ne!(
+            transfer_key(&old, &destination(), &layout()),
+            transfer_key(&before_the_field_was_signed, &destination(), &layout())
+        );
+    }
+
     /// A crash between verify and commit is safe: the persisted Verified record
     /// is resumable (not terminal), reopens without discarding receipts, and can
     /// be re-verified then committed. A committed record restarts fresh.
@@ -1584,6 +1630,36 @@ mod tests {
         assert_eq!(store.stale_nonterminal().unwrap().len(), 1);
         store.remove(&record.transfer_key).unwrap();
         assert!(store.stale_nonterminal().unwrap().is_empty());
+    }
+
+    /// A session started when a source dated before 1970 was recorded without
+    /// a time is not adopted, since that time tells no version, but it still
+    /// reaches the cleanup that aborts it on the server.
+    #[test]
+    fn a_session_recorded_without_a_time_is_cleaned_up() {
+        let temp = TempDir::new().unwrap();
+        let store = TransferCheckpointStore::with_ttl(temp.path(), Duration::from_secs(1)).unwrap();
+        let mut undated = source();
+        undated.modified_unix_nanos = None;
+        let mut record = store
+            .open_or_create(undated.clone(), destination(), layout())
+            .unwrap()
+            .checkpoint;
+        store.begin(&mut record, "session-1".into()).unwrap();
+        record.updated_unix_secs = now_secs().saturating_sub(2);
+        store.persist(&record).unwrap();
+
+        let mut dated = undated;
+        dated.modified_unix_nanos = Some(-100_000_000_000);
+        let reopened = store
+            .open_or_create(dated, destination(), layout())
+            .unwrap();
+        assert!(!reopened.resumed);
+        assert!(store
+            .stale_nonterminal()
+            .unwrap()
+            .iter()
+            .any(|stale| stale.upload_id.as_deref() == Some("session-1")));
     }
 
     #[test]
