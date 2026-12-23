@@ -709,7 +709,7 @@
             "pasteFromAnotherServer": "No enganxat: aquests fitxers es van retallar o copiar en un servidor, compte o superposició xifrada que ara no és actiu. Torna a la seva pestanya i enganxa de nou.",
             "resumeConnectConfirm_one": "Connecta't a \"{name}\" i reprèn {count} transferència?",
             "resumeConnectConfirm_many": "Connecta't a \"{name}\" i reprèn {count} transferències?",
-            "resumeEndedByUnlock": "L'aplicació s'ha bloquejat i desbloquejat mentre es reprenien les transferències. Les restants no s'han iniciat. Torni a reprendre-les."
+            "resumeEndedByUnlock": "L'aplicació s'ha desbloquejat o s'ha canviat de compte mentre es reprenien les transferències. Les restants no s'han iniciat. Torni a reprendre-les."
         },
         "settings": {
             "title": "Configuració",

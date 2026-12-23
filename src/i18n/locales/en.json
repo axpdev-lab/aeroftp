@@ -4818,7 +4818,7 @@
             "resumeProfileMissing": "The saved server for this transfer was not found (it may have been deleted).",
             "connectingToResume": "Connecting to {name} to resume transfers…",
             "resumeConnectFailed": "Could not connect to {name}. Transfers were not started.",
-            "resumeEndedByUnlock": "The app was locked and unlocked while transfers were being resumed. The remaining ones were not started. Resume them again.",
+            "resumeEndedByUnlock": "The app was unlocked or the account was switched while transfers were being resumed. The remaining ones were not started. Resume them again.",
             "moreActions": "More actions",
             "badgeBatch": "BATCH",
             "badgeDownload": "DOWNLOAD",

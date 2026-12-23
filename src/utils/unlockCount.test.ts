@@ -10,6 +10,7 @@ vi.mock('@tauri-apps/api/core', () => bridge);
 
 import { unlockUser } from './userPartitions';
 import { countUnlock, unlockCount, unlocksSettled } from './unlockCount';
+import { waitedOn } from './waitedOn.testkit';
 
 const sources = import.meta.glob(['../**/*.ts', '../**/*.tsx', '!../**/*.test.ts', '!../**/*.test.tsx'], { query: '?raw', import: 'default', eager: true }) as Record<string, string>;
 
@@ -43,8 +44,9 @@ it.each([true, false])('waits for a running unlock before the count is compared 
     const attempt = countUnlock(() => new Promise<void>((resolve, reject) => { finish = () => (succeeds ? resolve() : reject('refused')); }));
     const outcome = attempt.catch(() => undefined);
     let settled = false;
+    const reached = waitedOn(attempt);
     const waiting = unlocksSettled().then(() => { settled = true; });
-    await new Promise(resolve => setTimeout(resolve, 0));
+    await reached;
     expect(settled).toBe(false);
     finish();
     await waiting;
@@ -61,10 +63,12 @@ it('refuses a target whose server was switched while a refused unlock was runnin
     let server = 'a';
     const check = () => { if (server !== 'a') throw new Error('switched'); };
     let refuse!: () => void;
-    const attempt = countUnlock(() => new Promise<void>((_resolve, reject) => { refuse = () => reject('refused'); })).catch(() => undefined);
+    const unlock = countUnlock(() => new Promise<void>((_resolve, reject) => { refuse = () => reject('refused'); }));
+    const attempt = unlock.catch(() => undefined);
+    const reached = waitedOn(unlock);
     const captured = capture(check);
     captured.catch(() => undefined);
-    await new Promise(resolve => setTimeout(resolve, 0));
+    await reached;
     server = 'b';
     refuse();
     await attempt;

@@ -709,7 +709,7 @@
             "pasteFromAnotherServer": "Nu a fost lipit: aceste fișiere au fost decupate sau copiate pe un server, cont sau strat criptat care nu este activ acum. Reveniți la fila lui, apoi lipiți din nou.",
             "resumeConnectConfirm_one": "Conectează-te la \"{name}\" și reia {count} transfer?",
             "resumeConnectConfirm_many": "Conectează-te la \"{name}\" și reia transferurile ({count})?",
-            "resumeEndedByUnlock": "Aplicația a fost blocată și deblocată în timp ce transferurile erau reluate. Cele rămase nu au fost pornite. Reluați-le din nou."
+            "resumeEndedByUnlock": "Aplicația a fost deblocată sau contul a fost schimbat în timp ce transferurile erau reluate. Cele rămase nu au fost pornite. Reluați-le din nou."
         },
         "settings": {
             "title": "Setări",

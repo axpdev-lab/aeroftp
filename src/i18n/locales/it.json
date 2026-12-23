@@ -1202,7 +1202,7 @@
             "queuedForAnotherServer": "Non avviato: questo trasferimento era in coda per un altro server o account. Torna alla sua scheda, poi riprova.",
             "queuedOverlayChanged": "Non avviato: l'overlay cifrato sotto cui era in coda questo trasferimento è bloccato o non copre più questa cartella. Sbloccalo su quel server, poi riprova.",
             "pasteFromAnotherServer": "Non incollato: questi file sono stati tagliati o copiati su un server, account o overlay cifrato che ora non è attivo. Torna alla sua scheda, poi incolla di nuovo.",
-            "resumeEndedByUnlock": "L'app è stata bloccata e sbloccata mentre i trasferimenti venivano ripresi. Quelli rimasti non sono stati avviati. Riprendili di nuovo."
+            "resumeEndedByUnlock": "L'app è stata sbloccata o l'account è stato cambiato mentre i trasferimenti venivano ripresi. Quelli rimasti non sono stati avviati. Riprendili di nuovo."
         },
         "scanning": {
             "deleting": "Eliminazione",

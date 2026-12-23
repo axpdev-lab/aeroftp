@@ -4,6 +4,8 @@
 
 import { act, createElement } from 'react';
 import { noteUnlock, unlockCount, unlocksSettled } from './unlockCount';
+import { unlockUser } from './userPartitions';
+import english from '../i18n/locales/en.json';
 import { createRoot } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { transformWithOxc } from 'vite';
@@ -14,6 +16,8 @@ import { formatTransferErrorReason } from './transferErrorClassifier';
 import { useResumeProfileGuard } from '../hooks/useResumeProfileGuard';
 import { savedPasswordStaysInRust } from './savedCredentialConnect';
 import type { FtpSession } from '../types';
+
+vi.mock('@tauri-apps/api/core', async importOriginal => ({ ...(await importOriginal<typeof import('@tauri-apps/api/core')>()), invoke: vi.fn(async () => ({})) }));
 
 function block(start: string, end: string) {
     const a = app.indexOf(start);
@@ -109,19 +113,29 @@ it('keeps restored flags and callbacks untouched when the connect did not establ
     expect(fireRetryCallbacks).not.toHaveBeenCalled();
 });
 
-it('does not dispatch a queued retry after ownership changes before its microtask', async () => {
+// CodeRabbit on #1774: the retry takes the unlock count when it starts. Started
+// a microtask later, it took an unlock that came in between for an old one.
+it('starts a resumed retry in the turn of its checks, and none on a profile that is not live', async () => {
     const source = block('  const fireRetryCallbacks =', '  const { isLiveOnProfile, waitForLiveProfile } =');
     const code = (await transformWithOxc(source, 'resume-callback.ts')).code;
-    const retry = vi.fn();
+    const seen: number[] = [];
+    const failed = vi.spyOn(console, 'error').mockImplementation(() => undefined);
     let live = true;
-    const context = { retryCallbacksRef: { current: new Map([['entry', retry]]) }, isLiveOnProfile: () => live };
+    const context = { retryCallbacksRef: { current: new Map<string, () => unknown>([
+        ['throws', () => { throw new Error('broken row'); }], ['entry', () => { seen.push(unlockCount()); }],
+    ]) }, isLiveOnProfile: () => live };
     const fire = new Function(...Object.keys(context), `${code}; return fireRetryCallbacks;`)(...Object.values(context));
-    fire(['entry'], 'profile-B');
+    const clicked = unlockCount();
+    fire(['throws', 'entry'], 'profile-B');
+    noteUnlock();
+    await vi.waitFor(() => expect(failed).toHaveBeenCalledOnce());
+    failed.mockRestore();
+    expect(seen).toEqual([clicked]);
     live = false;
+    fire(['entry'], 'profile-B');
     await Promise.resolve();
-    expect(retry).not.toHaveBeenCalled();
+    expect(seen).toEqual([clicked]);
 });
-
 
 it('waits for the overlay commit before resuming an enabled crypt profile', async () => {
     const f = await fixture();
@@ -228,7 +242,7 @@ it('leaves a restored row for a new Resume when the app was unlocked while it wa
 // Bam on #1774: a Resume covers several servers, and the count was taken anew
 // for each, so a group reached after the unlock started without a new click.
 describe('a Resume of several servers', () => {
-    const resumeAll = async (order: (string | null)[], answer: 'cancel' | 'connect', unlock: boolean, wait: () => boolean = () => true, connect: () => boolean = () => true) => {
+    const resumeAll = async (order: (string | null)[], answer: 'cancel' | 'connect', unlock: boolean, wait: () => boolean | Promise<boolean> = () => true, connect: () => boolean = () => true) => {
         const source = block('  const resumeRestoredTransfers =', '  // Two-level cancel:');
         const code = (await transformWithOxc(source, 'resume-all.ts')).code;
         const live = new Set(['A']);
@@ -262,6 +276,13 @@ describe('a Resume of several servers', () => {
         expect(await resumeAll(['A'], 'cancel', false, () => { noteUnlock(); return false; })).toEqual({ fired: [], errors: said });
         expect(await resumeAll(['A'], 'cancel', false, () => false)).toEqual({ fired: [], errors: [] });
         expect(await resumeAll(['B'], 'connect', false, undefined, () => { noteUnlock(); return false; })).toEqual({ fired: [], errors: said });
+    });
+    // CodeRabbit on #1774: an account switch ends the Resume as well, and the
+    // message named only the lock.
+    it('says so when the account was switched while a row waited for its overlay', async () => {
+        const switching = async () => { await unlockUser(2, 'pass'); return true; };
+        expect(await resumeAll(['A'], 'cancel', false, switching)).toEqual({ fired: [], errors: said });
+        expect(english.translations.transfer.resumeEndedByUnlock).toMatch(/unlocked or the account was switched/);
     });
     it('goes on to the next group when nothing was unlocked', async () => {
         expect(await resumeAll(['B', 'A'], 'cancel', false)).toEqual({ fired: ['row-A'], errors: [] });

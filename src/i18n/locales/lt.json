@@ -709,7 +709,7 @@
             "pasteFromAnotherServer": "Neįklijuota: šie failai buvo iškirpti arba nukopijuoti serveryje, paskyroje ar šifruotame sluoksnyje, kuris dabar neaktyvus. Grįžkite į jo skirtuką ir įklijuokite dar kartą.",
             "resumeConnectConfirm_one": "Prisijungti prie „{name}“ ir tęsti {count} perdavimą?",
             "resumeConnectConfirm_many": "Prisijungti prie „{name}“ ir tęsti perdavimus ({count})?",
-            "resumeEndedByUnlock": "Programa buvo užrakinta ir atrakinta, kol buvo tęsiami perdavimai. Likusieji nepradėti. Tęskite juos dar kartą."
+            "resumeEndedByUnlock": "Kol buvo tęsiami perdavimai, programa buvo atrakinta arba buvo perjungta paskyra. Likusieji nepradėti. Tęskite juos dar kartą."
         },
         "settings": {
             "title": "Nustatymai",

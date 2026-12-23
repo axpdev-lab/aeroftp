@@ -709,7 +709,7 @@
             "pasteFromAnotherServer": "No pegado: estos archivos se cortaron o copiaron en un servidor, cuenta o superposición cifrada que ahora no está activa. Vuelve a su pestaña y pega de nuevo.",
             "resumeConnectConfirm_one": "¿Conectar a \"{name}\" y reanudar {count} transferencia?",
             "resumeConnectConfirm_many": "¿Conectar a \"{name}\" y reanudar {count} transferencias?",
-            "resumeEndedByUnlock": "La aplicación se bloqueó y desbloqueó mientras se reanudaban las transferencias. Las restantes no se iniciaron. Reanúdalas de nuevo."
+            "resumeEndedByUnlock": "La aplicación se desbloqueó o se cambió de cuenta mientras se reanudaban las transferencias. Las restantes no se iniciaron. Reanúdalas de nuevo."
         },
         "settings": {
             "title": "Configuración",

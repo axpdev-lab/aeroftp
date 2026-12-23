@@ -709,7 +709,7 @@
             "pasteFromAnotherServer": "Não colado: estes ficheiros foram cortados ou copiados num servidor, conta ou sobreposição cifrada que não está ativa agora. Volte ao separador dele e cole novamente.",
             "resumeConnectConfirm_one": "Ligar a \"{name}\" e retomar {count} transferência?",
             "resumeConnectConfirm_many": "Ligar a \"{name}\" e retomar {count} transferências?",
-            "resumeEndedByUnlock": "O aplicativo foi bloqueado e desbloqueado enquanto as transferências eram retomadas. As restantes não foram iniciadas. Retome-as novamente."
+            "resumeEndedByUnlock": "O aplicativo foi desbloqueado ou a conta foi trocada enquanto as transferências eram retomadas. As restantes não foram iniciadas. Retome-as novamente."
         },
         "settings": {
             "title": "Configurações",

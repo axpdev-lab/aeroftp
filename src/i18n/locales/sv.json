@@ -709,7 +709,7 @@
             "pasteFromAnotherServer": "Inte inklistrad: de här filerna klipptes ut eller kopierades på en server, ett konto eller ett krypterat överlägg som inte är aktivt nu. Växla tillbaka till dess flik och klistra in igen.",
             "resumeConnectConfirm_one": "Anslut till \"{name}\" och återuppta {count} överföring?",
             "resumeConnectConfirm_many": "Anslut till \"{name}\" och återuppta {count} överföringar?",
-            "resumeEndedByUnlock": "Appen låstes och låstes upp medan överföringar återupptogs. De återstående startades inte. Återuppta dem igen."
+            "resumeEndedByUnlock": "Appen låstes upp eller så byttes kontot medan överföringar återupptogs. De återstående startades inte. Återuppta dem igen."
         },
         "settings": {
             "title": "Inställningar",

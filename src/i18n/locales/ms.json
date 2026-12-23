@@ -709,7 +709,7 @@
             "pasteFromAnotherServer": "Tidak ditampal: fail ini dipotong atau disalin pada pelayan, akaun atau tindanan disulitkan yang tidak aktif sekarang. Kembali ke tabnya, kemudian tampal semula.",
             "resumeConnectConfirm_one": "Sambung ke \"{name}\" dan sambung semula {count} pemindahan?",
             "resumeConnectConfirm_many": "Sambung ke \"{name}\" dan sambung semula {count} pemindahan?",
-            "resumeEndedByUnlock": "Aplikasi telah dikunci dan dibuka kuncinya semasa pemindahan sedang disambung semula. Pemindahan yang selebihnya tidak dimulakan. Sambung semula sekali lagi."
+            "resumeEndedByUnlock": "Aplikasi telah dibuka kuncinya atau akaun telah ditukar semasa pemindahan sedang disambung semula. Pemindahan yang selebihnya tidak dimulakan. Sambung semula sekali lagi."
         },
         "settings": {
             "title": "Tetapan",

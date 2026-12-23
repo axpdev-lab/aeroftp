@@ -709,7 +709,7 @@
             "pasteFromAnotherServer": "Nincs beillesztve: ezeket a fájlokat egy most nem aktív szerveren, fiókban vagy titkosított rétegen vágták ki vagy másolták. Váltson vissza a lapjára, majd illessze be újra.",
             "resumeConnectConfirm_one": "Csatlakozás a következőhöz: \"{name}\", és {count} átvitel folytatása?",
             "resumeConnectConfirm_many": "Csatlakozás a következőhöz: \"{name}\", és {count} átvitel folytatása?",
-            "resumeEndedByUnlock": "Az alkalmazást zárolták, majd feloldották az átvitelek folytatása közben. A fennmaradók nem indultak el. Folytassa őket újra."
+            "resumeEndedByUnlock": "Az alkalmazás zárolását feloldották, vagy fiókot váltottak az átvitelek folytatása közben. A fennmaradók nem indultak el. Folytassa őket újra."
         },
         "settings": {
             "title": "Beállítások",

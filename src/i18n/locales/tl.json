@@ -709,7 +709,7 @@
             "pasteFromAnotherServer": "Hindi na-paste: ang mga file na ito ay na-cut o nakopya sa isang server, account o naka-encrypt na overlay na hindi aktibo ngayon. Bumalik sa tab nito, pagkatapos mag-paste muli.",
             "resumeConnectConfirm_one": "Kumonekta sa \"{name}\" at ipagpatuloy ang {count} paglilipat?",
             "resumeConnectConfirm_many": "Kumonekta sa \"{name}\" at ipagpatuloy ang {count} paglilipat?",
-            "resumeEndedByUnlock": "Na-lock at na-unlock ang app habang ipinagpapatuloy ang mga transfer. Hindi nasimulan ang mga natitira. Ipagpatuloy muli ang mga ito."
+            "resumeEndedByUnlock": "Na-unlock ang app o pinalitan ang account habang ipinagpapatuloy ang mga transfer. Hindi nasimulan ang mga natitira. Ipagpatuloy muli ang mga ito."
         },
         "settings": {
             "title": "Mga Setting",

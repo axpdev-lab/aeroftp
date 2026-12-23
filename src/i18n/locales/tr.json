@@ -709,7 +709,7 @@
             "pasteFromAnotherServer": "Yapıştırılmadı: bu dosyalar şu anda etkin olmayan bir sunucuda, hesapta veya şifreli katmanda kesildi ya da kopyalandı. Sekmesine geri dönün, ardından yeniden yapıştırın.",
             "resumeConnectConfirm_one": "\"{name}\" adresine bağlan ve {count} aktarımı sürdür?",
             "resumeConnectConfirm_many": "\"{name}\" adresine bağlan ve {count} aktarımı sürdür?",
-            "resumeEndedByUnlock": "Aktarımlar devam ettirilirken uygulama kilitlendi ve kilidi açıldı. Kalan aktarımlar başlatılmadı. Bunları yeniden devam ettirin."
+            "resumeEndedByUnlock": "Aktarımlar devam ettirilirken uygulamanın kilidi açıldı veya hesap değiştirildi. Kalan aktarımlar başlatılmadı. Bunları yeniden devam ettirin."
         },
         "settings": {
             "title": "Ayarlar",

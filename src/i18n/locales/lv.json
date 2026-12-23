@@ -709,7 +709,7 @@
             "pasteFromAnotherServer": "Nav ielīmēts: šie faili tika izgriezti vai kopēti serverī, kontā vai šifrētā slānī, kas pašlaik nav aktīvs. Atgriezieties tā cilnē un ielīmējiet vēlreiz.",
             "resumeConnectConfirm_one": "Izveidot savienojumu ar \"{name}\" un atsākt {count} pārsūtīšanu?",
             "resumeConnectConfirm_many": "Izveidot savienojumu ar \"{name}\" un atsākt pārsūtīšanas ({count})?",
-            "resumeEndedByUnlock": "Lietotne tika bloķēta un atbloķēta, kamēr tika atsāktas pārsūtīšanas. Atlikušās netika sāktas. Atsāciet tās vēlreiz."
+            "resumeEndedByUnlock": "Lietotne tika atbloķēta vai konts tika pārslēgts, kamēr tika atsāktas pārsūtīšanas. Atlikušās netika sāktas. Atsāciet tās vēlreiz."
         },
         "settings": {
             "title": "Iestatījumi",

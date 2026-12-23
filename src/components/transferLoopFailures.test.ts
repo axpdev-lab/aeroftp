@@ -3,6 +3,7 @@
 
 import { describe, expect, it, vi } from 'vitest';
 import { countUnlock, noteUnlock } from '../utils/unlockCount';
+import { waitedOn } from '../utils/waitedOn.testkit';
 import { parseSync } from 'rolldown/experimental';
 import { transformWithOxc } from 'vite';
 import { splitForFileBatch } from '../utils/fileBatchRouting';
@@ -570,9 +571,8 @@ describe('a failed file is seen by its queue row, the retry and the circuit brea
       return { completed: 1, failed: 1, cancelled: false, succeeded: [1] };
     });
     await f.drop([local('a.txt'), local('b.txt')], false, REMOTE, 'local');
-    await new Promise(resolve => setTimeout(resolve, 0));
+    await vi.waitFor(() => expect(f.row('q0')).toMatchObject(unlocked ? { status: 'error', error: 'toast.remoteTargetChanged' } : { status: 'completed' }));
     expect(batches.slice(1)).toEqual(unlocked ? [] : [[`${LOCAL}/a.txt`]]);
-    expect(f.row('q0')).toMatchObject(unlocked ? { status: 'error', error: 'toast.remoteTargetChanged' } : { status: 'completed' });
   });
 
   // Bam on #1774: the read of the target can wait in the backend, and an unlock
@@ -598,9 +598,8 @@ describe('a failed file is seen by its queue row, the retry and the circuit brea
     const before = sent();
     f.transferQueue.retryItem('q0');
     await [...f.retryCallbacksRef.current.values()][0]();
-    await new Promise(resolve => setTimeout(resolve, 0));
+    await vi.waitFor(() => expect(f.row('q0')).toMatchObject({ status: 'error', error: expect.stringContaining('toast.remoteTargetChanged') }));
     expect(sent()).toBe(before);
-    expect(f.row('q0')).toMatchObject({ status: 'error', error: expect.stringContaining('toast.remoteTargetChanged') });
   });
 
   // The backend renews the target before the page hears that the unlock
@@ -610,10 +609,12 @@ describe('a failed file is seen by its queue row, the retry and the circuit brea
     await f.drop([local('up.txt')], false, REMOTE, 'local');
     expect(attempts(f, UPLOAD)).toBe(1);
     let finish!: () => void;
-    const unlock = countUnlock(() => new Promise<void>((resolve, reject) => { finish = () => (succeeds ? resolve() : reject('refused')); })).catch(() => undefined);
+    const attempt = countUnlock(() => new Promise<void>((resolve, reject) => { finish = () => (succeeds ? resolve() : reject('refused')); }));
+    const unlock = attempt.catch(() => undefined);
+    const reached = waitedOn(attempt);
     f.transferQueue.retryItem('q0');
     const retrying = [...f.retryCallbacksRef.current.values()][0]();
-    await new Promise(resolve => setTimeout(resolve, 0));
+    await reached;
     expect(attempts(f, UPLOAD)).toBe(1);
     finish();
     await unlock;

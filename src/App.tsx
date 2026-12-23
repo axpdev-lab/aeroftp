@@ -13197,17 +13197,15 @@ const App: React.FC = () => {
     for (const id of ids) {
       const cb = retryCallbacksRef.current.get(id);
       if (!cb) continue;
+      // Called in the turn of the Resume's own checks: a retry takes the unlock
+      // count when it starts, and an unlock that came between the two would
+      // pass as one from before the click.
+      if (profileId && !isLiveOnProfile(profileId, requireOverlay)) continue;
       // Callbacks are often async; Map type is () => void so ignore the
       // return type and still surface rejections.
-      void Promise.resolve()
-        .then(() => {
-          // A queued microtask must not outlive ownership of this profile.
-          if (profileId && !isLiveOnProfile(profileId, requireOverlay)) return;
-          return cb();
-        })
-        .catch((e) => {
-          console.error('resume transfer failed', e);
-        });
+      void (async () => cb())().catch((e) => {
+        console.error('resume transfer failed', e);
+      });
     }
   };
 
@@ -13714,8 +13712,8 @@ const App: React.FC = () => {
       }
 
       // Plaintext entries do not wait behind an encrypted sibling. Each
-      // callback retains its own requirement through the queued microtask and
-      // the backend ownership check, even after the user navigates elsewhere.
+      // callback retains its own requirement through the backend ownership
+      // check, even after the user navigates elsewhere.
       // The session is live on the profile here, so a scope under the login
       // folder is placed through it, as on a retry (`retryRestoredEntry`).
       const resumeOwnedEntries = async () => {

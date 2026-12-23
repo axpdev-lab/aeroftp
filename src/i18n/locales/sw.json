@@ -709,7 +709,7 @@
             "pasteFromAnotherServer": "Haijabandikwa: faili hizi zilikatwa au kunakiliwa kwenye seva, akaunti au tabaka lililosimbwa ambalo halitumiki sasa. Rudi kwenye kichupo chake, kisha bandika tena.",
             "resumeConnectConfirm_one": "Unganisha na \"{name}\" na uendelee na uhamishaji {count}?",
             "resumeConnectConfirm_many": "Unganisha na \"{name}\" na uendelee na uhamishaji {count}?",
-            "resumeEndedByUnlock": "Programu ilifungwa na kufunguliwa wakati uhamishaji ulipokuwa ukiendelezwa. Uhamishaji uliobaki haukuanza. Uendeleze tena."
+            "resumeEndedByUnlock": "Programu ilifunguliwa au akaunti ilibadilishwa wakati uhamishaji ulipokuwa ukiendelezwa. Uhamishaji uliobaki haukuanza. Uendeleze tena."
         },
         "settings": {
             "title": "Mipangilio",

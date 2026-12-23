@@ -709,7 +709,7 @@
             "pasteFromAnotherServer": "Nije zalijepljeno: ove su datoteke izrezane ili kopirane na poslužitelju, računu ili šifriranom sloju koji trenutno nije aktivan. Vratite se na njegovu karticu pa ponovno zalijepite.",
             "resumeConnectConfirm_one": "Poveži se s „{name}“ i nastavi {count} prijenos?",
             "resumeConnectConfirm_many": "Poveži se s „{name}“ i nastavi prijenose ({count})?",
-            "resumeEndedByUnlock": "Aplikacija je zaključana i otključana dok su se prijenosi nastavljali. Preostali nisu pokrenuti. Ponovno ih nastavite."
+            "resumeEndedByUnlock": "Aplikacija je otključana ili je račun promijenjen dok su se prijenosi nastavljali. Preostali nisu pokrenuti. Ponovno ih nastavite."
         },
         "settings": {
             "title": "Postavke",

@@ -709,7 +709,7 @@
             "pasteFromAnotherServer": "Ikke indsat: disse filer blev klippet eller kopieret på en server, konto eller krypteret overlejring, som ikke er aktiv nu. Skift tilbage til dens fane, og indsæt igen.",
             "resumeConnectConfirm_one": "Forbind til \"{name}\" og genoptag {count} overførsel?",
             "resumeConnectConfirm_many": "Forbind til \"{name}\" og genoptag {count} overførsler?",
-            "resumeEndedByUnlock": "Appen blev låst og låst op, mens overførslerne blev genoptaget. De resterende blev ikke startet. Genoptag dem igen."
+            "resumeEndedByUnlock": "Appen blev låst op, eller der blev skiftet konto, mens overførslerne blev genoptaget. De resterende blev ikke startet. Genoptag dem igen."
         },
         "settings": {
             "title": "Indstillinger",

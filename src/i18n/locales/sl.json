@@ -709,7 +709,7 @@
             "pasteFromAnotherServer": "Ni prilepljeno: te datoteke so bile izrezane ali kopirane na strežniku, računu ali šifriranem sloju, ki trenutno ni aktiven. Vrnite se na njegov zavihek in prilepite znova.",
             "resumeConnectConfirm_one": "Poveži se z \"{name}\" in nadaljuj {count} prenos?",
             "resumeConnectConfirm_many": "Poveži se z \"{name}\" in nadaljuj prenose ({count})?",
-            "resumeEndedByUnlock": "Aplikacija je bila med nadaljevanjem prenosov zaklenjena in odklenjena. Preostali niso bili zagnani. Znova jih nadaljujte."
+            "resumeEndedByUnlock": "Aplikacija je bila med nadaljevanjem prenosov odklenjena ali pa je bil zamenjan račun. Preostali niso bili zagnani. Znova jih nadaljujte."
         },
         "settings": {
             "title": "Nastavitve",
