@@ -2209,6 +2209,9 @@ impl CloudService {
             history_only_keys: Default::default(),
             read_seq: None,
         });
+        // The prior's date would hide this publication from another run
+        // (`save_sync_index_if_unchanged`).
+        idx.last_sync = Utc::now();
         // The prior index was migrated when it was loaded, and the keys the
         // migration could not vouch for are not saved with it: written back
         // they would be trusted, and a file never synced would read as synced
@@ -19119,39 +19122,101 @@ pub(crate) mod baseline_tests {
         });
     }
 
-    /// AeroSync publishes the index of the same folders after this cycle read
-    /// it: the takeover does not put the older one back over it.
+    /// Another run publishes the index of the same folders after this cycle
+    /// read it: AeroSync, or a cycle of another process that ends with an error
+    /// or sets a copy aside, and records only that. The takeover does not put
+    /// the older index back over it, and that is no failure.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_takeover_does_not_replace_an_index_published_since_it_was_read() {
         with_scratch_index(async {
-            let local = tempfile::tempdir().unwrap();
-            let mut provider = MemoryProvider::default();
-            let names = ["keep.txt", "note.txt"];
-            synced_in_setup(&mut provider, local.path(), Some("one"), &names).await;
-            let root = local.path().to_string_lossy().into_owned();
-            let two = setup_config(local.path(), Some("two"));
-            let mut svc = CloudService::new();
-            let published = root.clone();
-            svc.before_takeover = Some(Arc::new(move || {
-                let mut page = crate::sync::load_sync_index(&published, GONE_REMOTE)
+            let mut wrong = Vec::new();
+            for publisher in ["page", "failed cycle", "keep both"] {
+                let local = tempfile::tempdir().unwrap();
+                let mut provider = MemoryProvider::default();
+                let names = ["keep.txt", "note.txt"];
+                synced_in_setup(&mut provider, local.path(), Some("one"), &names).await;
+                let root = local.path().to_string_lossy().into_owned();
+                let one = setup_config(local.path(), Some("one"));
+                let two = setup_config(local.path(), Some("two"));
+                let mut svc = CloudService::new();
+                let published = root.clone();
+                svc.before_takeover = Some(Arc::new(move || {
+                    let other = CloudService::new();
+                    let mut index = crate::sync::load_sync_index(&published, GONE_REMOTE)
+                        .unwrap()
+                        .unwrap();
+                    match publisher {
+                        "page" => {
+                            index.files.get_mut("note.txt").unwrap().size = 99;
+                            index.last_sync = Utc::now();
+                            crate::sync::save_sync_index_from_page(
+                                &index,
+                                &[],
+                                &[],
+                                "target",
+                                None,
+                            )
+                            .unwrap();
+                        }
+                        "failed cycle" => {
+                            other.unsettled.lock().unwrap().push("note.txt".into());
+                            let mut errors = Vec::new();
+                            other.save_unsettled_into(
+                                &published,
+                                GONE_REMOTE,
+                                &[],
+                                Some(&index),
+                                None,
+                                None,
+                                &mut errors,
+                            );
+                            assert!(errors.is_empty(), "{errors:?}");
+                        }
+                        _ => {
+                            let row = FileComparison {
+                                relative_path: "note.txt".into(),
+                                local_relative_path: None,
+                                remote_relative_path: None,
+                                name_match_blocked: false,
+                                status: SyncStatus::Conflict,
+                                local_info: None,
+                                remote_info: None,
+                                is_dir: false,
+                                sync_reason: String::new(),
+                                previously_synced: true,
+                                baseline_key: Some("note.txt".into()),
+                                recovery_fence_keys: Vec::new(),
+                                recovery_fence_tokens: Vec::new(),
+                            };
+                            other.drop_baseline_for(&one, &row).unwrap();
+                        }
+                    }
+                }));
+                svc.init(two.clone()).await;
+                let plan = svc
+                    .build_sync_plan_with_provider(&mut provider, &two, true)
+                    .await
+                    .unwrap();
+                let stored = crate::sync::load_sync_index(&root, GONE_REMOTE)
                     .unwrap()
                     .unwrap();
-                page.files.get_mut("note.txt").unwrap().size = 99;
-                page.last_sync = Utc::now();
-                crate::sync::save_sync_index_from_page(&page, &[], &[], "target", None).unwrap();
-            }));
-            svc.init(two.clone()).await;
-            let plan = svc
-                .build_sync_plan_with_provider(&mut provider, &two, true)
-                .await
-                .unwrap();
-            assert!(plan.takeover_unsaved.is_none(), "not a failure");
-            let stored = crate::sync::load_sync_index(&root, GONE_REMOTE)
-                .unwrap()
-                .unwrap();
-            assert_eq!(stored.files["note.txt"].size, 99);
-            assert_eq!(stored.setup_id.as_deref(), Some("one"));
+                let note = stored.files.get("note.txt");
+                let kept = match publisher {
+                    "page" => note.is_some_and(|note| note.size == 99),
+                    "failed cycle" => {
+                        note.is_some_and(|note| note.modified == Some(UNSETTLED_BASELINE))
+                    }
+                    _ => note.is_none(),
+                };
+                if !kept || stored.setup_id.as_deref() != Some("one") {
+                    wrong.push(format!("{publisher}: replaced"));
+                }
+                if let Some(e) = plan.takeover_unsaved {
+                    wrong.push(format!("{publisher}: a failure, {e}"));
+                }
+            }
+            assert!(wrong.is_empty(), "{wrong:?}");
         });
     }
 

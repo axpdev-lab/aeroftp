@@ -4496,7 +4496,7 @@ fn refuse_a_stale_publication(
             .optional()
             .map_err(|e| e.to_string())?;
         if retired.is_some_and(|retired| retired > earliest) {
-            return Err("Sync index changed since this run read it; compare again".into());
+            return Err(INDEX_CHANGED.into());
         }
     }
     Ok(())
@@ -5116,27 +5116,32 @@ pub fn save_sync_index_with_intents(index: &SyncIndex, tokens: &[String]) -> Res
     save_sync_index_with_intents_checked(index, tokens, &[], None)
 }
 
+/// Why a publication is refused when another run published in between.
+const INDEX_CHANGED: &str = "Sync index changed since this run read it; compare again";
+
 /// [`save_sync_index`], unless another run published the index of the same
 /// folders since `index` was read: then nothing is written, and it returns
-/// false. Every publisher dates its index, and `index` has the date it was read
-/// with. For a save before the transfers, which would put an older baseline
-/// over the newer one without having synced anything.
-pub(crate) fn save_sync_index_if_unchanged(index: &SyncIndex) -> Result<bool, String> {
+/// false. Two processes (the app, the CLI) can run a cycle of the same pair at
+/// once. A publisher dates its index, this one too, and `index` has the date it
+/// was read with; one that only drops a baseline does not, and is what
+/// [`refuse_a_stale_publication`] sees. For a save before the transfers, which
+/// would put an older baseline over the newer one without having synced
+/// anything.
+pub(crate) fn save_sync_index_if_unchanged(index: &mut SyncIndex) -> Result<bool, String> {
     let path = sync_index_dir()?.join(index_filename(&index.local_path, &index.remote_path));
-    let (checked, changed) = (std::cell::Cell::new(false), std::cell::Cell::new(false));
+    let read = std::mem::replace(&mut index.last_sync, Utc::now());
+    let checked = std::cell::Cell::new(false);
     let unchanged = || {
         // Called again after the write, when the file holds `index` itself.
-        if checked.replace(true) {
+        if checked.replace(true)
+            || read_sync_index_file(&path)?.is_some_and(|now| now.last_sync == read)
+        {
             return Ok(());
         }
-        if read_sync_index_file(&path)?.is_some_and(|now| now.last_sync == index.last_sync) {
-            return Ok(());
-        }
-        changed.set(true);
-        Err("Sync index changed since this run read it; compare again".to_string())
+        Err(INDEX_CHANGED.to_string())
     };
     match save_sync_index_with_intents_checked(index, &[], &[], Some(&unchanged)) {
-        Err(_) if changed.get() => Ok(false),
+        Err(e) if e == INDEX_CHANGED => Ok(false),
         saved => saved.map(|()| true),
     }
 }
