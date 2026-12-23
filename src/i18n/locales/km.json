@@ -710,7 +710,8 @@
             "resumeConnectConfirm_one": "ភ្ជាប់ទៅ \"{name}\" និងបន្តការផ្ទេរ {count}?",
             "resumeConnectConfirm_many": "ភ្ជាប់ទៅ \"{name}\" និងបន្តការផ្ទេរ {count}?",
             "badgeServerCopy": "ចម្លងលើម៉ាស៊ីនមេ",
-            "serverCopyObjectsProgress": "វត្ថុ: {done}/{total}"
+            "serverCopyObjectsProgress": "វត្ថុ: {done}/{total}",
+            "resumeEndedByUnlock": "កម្មវិធីត្រូវបានដោះសោ ឬគណនីត្រូវបានប្តូរ ខណៈពេលកំពុងបន្តការផ្ទេរ។ ការផ្ទេរដែលនៅសល់មិនបានចាប់ផ្តើមទេ។ សូមបន្តពួកវាម្តងទៀត។"
         },
         "settings": {
             "title": "ការកំណត់",
@@ -1350,6 +1351,8 @@
                 "stopShell": "បញ្ឈប់សែល",
                 "closed": "Terminal បានបិទ។",
                 "commandInsertedReview": "បានបញ្ចូលពាក្យបញ្ជាទៅក្នុង Terminal។ ចុច Enter ដើម្បីដំណើរការ។",
+                "commandNotSent": "មិនបានផ្ញើពាក្យបញ្ជាទៅ Terminal ទេ។",
+                "commandUnconfirmed": "ពាក្យបញ្ជាប្រហែលជាបានទៅដល់ Terminal តែមួយផ្នែក ឬមិនបានទៅដល់ទាល់តែសោះ។ សូមពិនិត្យ Terminal មុនពេលផ្ញើវាម្តងទៀត។",
                 "decreaseFont": "បន្ថយទំហំពុម្ពអក្សរ (Ctrl+-)",
                 "emptyClickPlus": "ចុច {plus} ដើម្បីបើកស្ថានីយ",
                 "emptySshHint": "ឬ {ssh} សម្រាប់សែលពីចម្ងាយទៅ {host}",

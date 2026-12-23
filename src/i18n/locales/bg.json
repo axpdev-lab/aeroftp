@@ -710,7 +710,8 @@
             "resumeConnectConfirm_one": "Свържи се с \"{name}\" и възобнови {count} прехвърляне?",
             "resumeConnectConfirm_many": "Свържи се с \"{name}\" и възобнови {count} прехвърляния?",
             "badgeServerCopy": "КОПИЕ НА СЪРВЪРА",
-            "serverCopyObjectsProgress": "Обекти: {done}/{total}"
+            "serverCopyObjectsProgress": "Обекти: {done}/{total}",
+            "resumeEndedByUnlock": "Приложението беше отключено или акаунтът беше сменен, докато прехвърлянията се възобновяваха. Останалите не бяха стартирани. Възобновете ги отново."
         },
         "settings": {
             "title": "Настройки",
@@ -1350,6 +1351,8 @@
                 "stopShell": "Спри обвивка",
                 "closed": "Терминалът е затворен.",
                 "commandInsertedReview": "Командата е въведена в Terminal. Натиснете Enter за изпълнение.",
+                "commandNotSent": "Командата не е изпратена до терминала.",
+                "commandUnconfirmed": "Командата може да е стигнала до терминала само частично или изобщо да не е стигнала. Проверете терминала, преди да я изпратите отново.",
                 "decreaseFont": "Намали шрифта (Ctrl+-)",
                 "emptyClickPlus": "Щракнете върху {plus}, за да отворите терминал",
                 "emptySshHint": "или {ssh} за отдалечена обвивка към {host}",

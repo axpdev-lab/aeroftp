@@ -710,7 +710,8 @@
             "resumeConnectConfirm_one": "Ligar a \"{name}\" e retomar {count} transferência?",
             "resumeConnectConfirm_many": "Ligar a \"{name}\" e retomar {count} transferências?",
             "badgeServerCopy": "CÓPIA NO SERVIDOR",
-            "serverCopyObjectsProgress": "Objetos: {done}/{total}"
+            "serverCopyObjectsProgress": "Objetos: {done}/{total}",
+            "resumeEndedByUnlock": "O aplicativo foi desbloqueado ou a conta foi trocada enquanto as transferências eram retomadas. As restantes não foram iniciadas. Retome-as novamente."
         },
         "settings": {
             "title": "Configurações",
@@ -1350,6 +1351,8 @@
                 "stopShell": "Parar shell",
                 "closed": "Terminal encerrado.",
                 "commandInsertedReview": "Comando inserido no Terminal. Pressione Enter para executar.",
+                "commandNotSent": "O comando não foi enviado ao terminal.",
+                "commandUnconfirmed": "O comando pode ter chegado ao terminal apenas em parte, ou nem ter chegado. Verifique o terminal antes de o enviar novamente.",
                 "decreaseFont": "Diminuir tamanho da fonte (Ctrl+-)",
                 "emptyClickPlus": "Clique em {plus} para abrir um terminal",
                 "emptySshHint": "ou {ssh} para um shell remoto em {host}",

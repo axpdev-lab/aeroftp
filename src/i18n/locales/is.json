@@ -710,7 +710,8 @@
             "resumeConnectConfirm_one": "Tengjast \"{name}\" og halda áfram {count} flutningi?",
             "resumeConnectConfirm_many": "Tengjast \"{name}\" og halda áfram flutningum ({count})?",
             "badgeServerCopy": "AFRITUN Á NETÞJÓNI",
-            "serverCopyObjectsProgress": "Hlutir: {done}/{total}"
+            "serverCopyObjectsProgress": "Hlutir: {done}/{total}",
+            "resumeEndedByUnlock": "Forritið var tekið úr lás eða skipt var um reikning á meðan verið var að halda flutningum áfram. Þeir sem eftir voru voru ekki ræstir. Haltu þeim áfram aftur."
         },
         "settings": {
             "title": "Stillingar",
@@ -1350,6 +1351,8 @@
                 "stopShell": "Stöðva skel",
                 "closed": "Útstöð lokuð.",
                 "commandInsertedReview": "Skipun sett inn í útstöðina. Ýttu á Enter til að keyra.",
+                "commandNotSent": "Skipunin var ekki send í útstöðina.",
+                "commandUnconfirmed": "Verið getur að skipunin hafi aðeins borist útstöðinni að hluta eða alls ekki. Athugaðu útstöðina áður en þú sendir hana aftur.",
                 "decreaseFont": "Minnka leturstærð (Ctrl+-)",
                 "emptyClickPlus": "Smelltu á {plus} til að opna útstöð",
                 "emptySshHint": "eða {ssh} fyrir fjarskel á {host}",

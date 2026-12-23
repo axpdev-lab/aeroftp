@@ -710,7 +710,8 @@
             "resumeConnectConfirm_one": "Подключиться к \"{name}\" и возобновить {count} передачу?",
             "resumeConnectConfirm_many": "Подключиться к \"{name}\" и возобновить передачи ({count})?",
             "badgeServerCopy": "КОПИЯ НА СЕРВЕРЕ",
-            "serverCopyObjectsProgress": "Объекты: {done}/{total}"
+            "serverCopyObjectsProgress": "Объекты: {done}/{total}",
+            "resumeEndedByUnlock": "Во время возобновления передач приложение было разблокировано или был переключён аккаунт. Оставшиеся не были запущены. Возобновите их снова."
         },
         "settings": {
             "title": "Настройки",
@@ -1350,6 +1351,8 @@
                 "stopShell": "Остановить оболочку",
                 "closed": "Терминал закрыт.",
                 "commandInsertedReview": "Команда вставлена в Terminal. Нажмите Enter для запуска.",
+                "commandNotSent": "Команда не отправлена в терминал.",
+                "commandUnconfirmed": "Возможно, команда дошла до терминала лишь частично или не дошла совсем. Проверьте терминал, прежде чем отправлять её снова.",
                 "decreaseFont": "Уменьшить шрифт (Ctrl+-)",
                 "emptyClickPlus": "Нажмите {plus}, чтобы открыть терминал",
                 "emptySshHint": "или {ssh} для удалённой оболочки на {host}",

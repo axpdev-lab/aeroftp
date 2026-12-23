@@ -298,11 +298,7 @@ fn observe_source(path: &str) -> crate::transfer_dag::ObservedSource {
         Ok((meta, file_id)) => crate::transfer_dag::ObservedSource {
             exists: true,
             size: meta.len(),
-            modified_unix_nanos: meta
-                .modified()
-                .ok()
-                .and_then(|stamp| stamp.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|stamp| stamp.as_nanos()),
+            modified_unix_nanos: crate::transfer_dag::modified_unix_nanos(&meta),
             file_id,
         },
         Err(_) => crate::transfer_dag::ObservedSource {
@@ -1644,11 +1640,7 @@ pub async fn execute_single_file_dag_with(
         let source = crate::transfer_dag::CheckpointSourceIdentity {
             local_path: local_path.clone(),
             size: source_meta.len(),
-            modified_unix_nanos: source_meta
-                .modified()
-                .ok()
-                .and_then(|stamp| stamp.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|stamp| stamp.as_nanos()),
+            modified_unix_nanos: crate::transfer_dag::modified_unix_nanos(&source_meta),
             file_id: source_id,
         };
         let destination = crate::transfer_dag::CheckpointDestinationIdentity {

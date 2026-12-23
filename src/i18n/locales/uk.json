@@ -710,7 +710,8 @@
             "resumeConnectConfirm_one": "Підключитися до \"{name}\" і відновити {count} передачу?",
             "resumeConnectConfirm_many": "Підключитися до \"{name}\" і відновити передачі ({count})?",
             "badgeServerCopy": "КОПІЯ НА СЕРВЕРІ",
-            "serverCopyObjectsProgress": "Об'єкти: {done}/{total}"
+            "serverCopyObjectsProgress": "Об'єкти: {done}/{total}",
+            "resumeEndedByUnlock": "Під час відновлення передач додаток було розблоковано або обліковий запис було змінено. Решту не було запущено. Відновіть їх знову."
         },
         "settings": {
             "title": "Налаштування",
@@ -1350,6 +1351,8 @@
                 "stopShell": "Зупинити оболонку",
                 "closed": "Термінал закрито.",
                 "commandInsertedReview": "Команду вставлено в Terminal. Натисніть Enter, щоб запустити.",
+                "commandNotSent": "Команду не надіслано до термінала.",
+                "commandUnconfirmed": "Можливо, команда дійшла до термінала лише частково або не дійшла зовсім. Перевірте термінал, перш ніж надсилати її знову.",
                 "decreaseFont": "Зменшити шрифт (Ctrl+-)",
                 "emptyClickPlus": "Натисніть {plus}, щоб відкрити термінал",
                 "emptySshHint": "або {ssh} для віддаленої оболонки на {host}",

@@ -11,6 +11,7 @@ use semver::Version;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sigstore::bundle::verify::{blocking::Verifier as SigstoreVerifier, policy};
+use sigstore::trust::sigstore::SigstoreTrustRoot;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -991,6 +992,7 @@ pub mod transfer_router;
 pub mod transfer_settings;
 pub mod transfer_speed;
 mod tray_badge;
+pub mod upload_resume;
 mod vault_remote;
 mod windows_acl;
 pub mod winscp_import;
@@ -1063,7 +1065,8 @@ use ftp::{FtpManager, RemoteFile};
 use host_key_check::{sftp_accept_host_key, sftp_check_host_key, sftp_remove_host_key};
 use pty::{create_pty_state, pty_close, pty_resize, pty_write, spawn_shell};
 use ssh_shell::{
-    create_ssh_shell_state, ssh_shell_close, ssh_shell_open, ssh_shell_resize, ssh_shell_write,
+    create_ssh_shell_state, ssh_shell_close, ssh_shell_open, ssh_shell_ready, ssh_shell_resize,
+    ssh_shell_write,
 };
 
 struct AeroVaultOverlaySessionRuntime {
@@ -3572,6 +3575,79 @@ struct DownloadUpdateResponse {
     verification: UpdateVerificationInfo,
 }
 
+/// A file the Sigstore TUF repository always serves, used to tell an
+/// unreachable repository from an unusable one.
+const SIGSTORE_TUF_PROBE_URL: &str = "https://tuf-repo-cdn.sigstore.dev/timestamp.json";
+
+/// HTTP client for the Sigstore TUF repository, on rustls on every platform.
+///
+/// The repository accepts TLS 1.3 only. reqwest's default backend in this
+/// build is native-tls (the `sigstore` feature turns it on), which on Windows
+/// is SChannel, and SChannel on Windows 10 stops at TLS 1.2.
+fn sigstore_http_client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .tls_backend_rustls()
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .map_err(|error| format!("Failed to create the Sigstore HTTP client: {}", error))
+}
+
+/// Load the Sigstore public-good trust root.
+///
+/// `SigstoreVerifier::production()` does the same with reqwest's default
+/// client, see [`sigstore_http_client`]. Runs its own runtime because the
+/// caller is a blocking task.
+fn load_sigstore_trust_root() -> Result<SigstoreTrustRoot, String> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| format!("Failed to start the Sigstore runtime: {}", error))?;
+    runtime.block_on(async {
+        let client = sigstore_http_client()?;
+        match SigstoreTrustRoot::with_client(None, client.clone()).await {
+            Ok(trust_root) => Ok(trust_root),
+            Err(error) => {
+                Err(
+                    describe_trust_root_error(&client, SIGSTORE_TUF_PROBE_URL, &error.to_string())
+                        .await,
+                )
+            }
+        }
+    })
+}
+
+/// Say whether a trust root failed to load because Sigstore is unreachable.
+///
+/// The TUF client takes any failed request for a newer root as "there is no
+/// newer root", so with no connection it reports the root shipped in the
+/// binary as expired. Asking the repository directly gives the real cause.
+async fn describe_trust_root_error(
+    client: &reqwest::Client,
+    probe_url: &str,
+    error: &str,
+) -> String {
+    let probe = client
+        .get(probe_url)
+        .send()
+        .await
+        .and_then(|response| response.error_for_status());
+    match probe {
+        Ok(_) => format!("Failed to initialize Sigstore trust root: {}", error),
+        Err(network) => {
+            let mut detail = network.to_string();
+            let mut source = std::error::Error::source(&network);
+            while let Some(cause) = source {
+                detail.push_str(&format!(": {}", cause));
+                source = cause.source();
+            }
+            format!(
+                "Could not reach Sigstore to verify the update, so it was not installed: {}",
+                detail
+            )
+        }
+    }
+}
+
 /// Verify a Sigstore bundle against a downloaded artifact.
 ///
 /// # Return value contract
@@ -3660,8 +3736,8 @@ fn verify_sigstore_bundle(
     let mut artifact_file = std::fs::File::open(artifact_path)
         .map_err(|error| format!("Failed to open downloaded artifact: {}", error))?;
 
-    let verifier = SigstoreVerifier::production()
-        .map_err(|error| format!("Failed to initialize Sigstore trust root: {}", error))?;
+    let verifier = SigstoreVerifier::new(Default::default(), load_sigstore_trust_root()?)
+        .map_err(|error| format!("Failed to initialize the Sigstore verifier: {}", error))?;
     let identity = format!("{}{}", SIGSTORE_WORKFLOW_IDENTITY_PREFIX, tag);
     let verification_policy = policy::Identity::new(identity.clone(), SIGSTORE_OIDC_ISSUER);
 
@@ -3701,6 +3777,49 @@ fn verify_sigstore_bundle(
             })
         }
     }
+}
+
+/// Pass a verified download on, delete one that is not.
+///
+/// A verification that failed and one that could not run (no trust root, for
+/// example) both leave an artifact nobody vouched for, and both delete it with
+/// its bundle.
+async fn keep_only_verified_download(
+    outcome: Result<UpdateVerificationInfo, String>,
+    artifact_path: &Path,
+    bundle_path: &Path,
+) -> Result<UpdateVerificationInfo, String> {
+    keep_only_verified_download_with(outcome, artifact_path, bundle_path, |path| async move {
+        let _ = tokio::fs::remove_file(path).await;
+    })
+    .await
+}
+
+/// [`keep_only_verified_download`] with the unlink step supplied by the
+/// caller, so a test can see the order of the two removals.
+async fn keep_only_verified_download_with<R, RFut>(
+    outcome: Result<UpdateVerificationInfo, String>,
+    artifact_path: &Path,
+    bundle_path: &Path,
+    mut remove: R,
+) -> Result<UpdateVerificationInfo, String>
+where
+    R: FnMut(PathBuf) -> RFut,
+    RFut: std::future::Future<Output = ()>,
+{
+    let refusal = match outcome {
+        Ok(info) if !matches!(info.mode, VerificationMode::VerificationFailed) => return Ok(info),
+        Ok(info) => info.message,
+        Err(error) => error,
+    };
+    // The bundle goes first. A concurrent attempt for the same release picks
+    // its artifact name with `unique_download_path` and derives the bundle
+    // name from it, so the artifact name must stay taken until the sidecar
+    // that belongs to it is gone; otherwise the new attempt could reuse the
+    // name and lose its fresh bundle to this cleanup.
+    remove(bundle_path.to_path_buf()).await;
+    remove(artifact_path.to_path_buf()).await;
+    Err(refusal)
 }
 
 /// True on Arch and its pacman-based derivatives. `/etc/arch-release` covers
@@ -4326,22 +4445,20 @@ async fn download_update(app: AppHandle, url: String) -> Result<DownloadUpdateRe
     let verify_destination = destination.clone();
     let verify_bundle = bundle_path.clone();
     let verify_tag = asset.tag.clone();
-    let mut verification_info = tokio::task::spawn_blocking(move || {
+    let outcome = tokio::task::spawn_blocking(move || {
         verify_sigstore_bundle(&verify_destination, &verify_bundle, &verify_tag)
     })
     .await
-    .map_err(|error| format!("Sigstore verification task failed: {}", error))??;
-
-    if let Some(error) = bundle_fetch_error {
-        verification_info.bundle_fetch_failed = true;
-        verification_info.message = format!("Sigstore bundle download failed: {error}");
-    }
-
-    if matches!(verification_info.mode, VerificationMode::VerificationFailed) {
-        let _ = tokio::fs::remove_file(&destination).await;
-        let _ = tokio::fs::remove_file(&bundle_path).await;
-        return Err(verification_info.message);
-    }
+    .unwrap_or_else(|error| Err(format!("Sigstore verification task failed: {}", error)))
+    .map(|mut info| {
+        if let Some(error) = bundle_fetch_error {
+            info.bundle_fetch_failed = true;
+            info.message = format!("Sigstore bundle download failed: {error}");
+        }
+        info
+    });
+    let verification_info =
+        keep_only_verified_download(outcome, &destination, &bundle_path).await?;
 
     validate_update_path(destination.to_string_lossy().as_ref())?;
     emit_update_download_progress(
@@ -32480,6 +32597,7 @@ async fn unlock_auto_keyring_credential_store(
     totp_code: String,
     state: State<'_, master_password::MasterPasswordState>,
     totp_state: State<'_, totp::TotpState>,
+    provider_state: State<'_, provider_commands::ProviderState>,
 ) -> Result<(), String> {
     let (vault_path, mut vault_key) =
         credential_store::CredentialStore::verify_auto_keyring().map_err(|e| e.to_string())?;
@@ -32524,6 +32642,7 @@ async fn unlock_auto_keyring_credential_store(
     vault_key.zeroize();
     state.set_locked(false);
     state.update_activity();
+    provider_state.renew_gui_owner_after_unlock();
     Ok(())
 }
 
@@ -34217,6 +34336,7 @@ async fn unlock_credential_store(
     totp_code: Option<String>,
     state: State<'_, master_password::MasterPasswordState>,
     totp_state: State<'_, totp::TotpState>,
+    provider_state: State<'_, provider_commands::ProviderState>,
 ) -> Result<(), String> {
     // A2-08: Verify master password WITHOUT caching vault key.
     // The vault key is only cached after TOTP verification succeeds. The
@@ -34281,6 +34401,7 @@ async fn unlock_credential_store(
     vault_key.zeroize();
     state.set_locked(false);
     state.update_activity();
+    provider_state.renew_gui_owner_after_unlock();
     Ok(())
 }
 
@@ -38643,6 +38764,7 @@ pub fn run() {
             provider_commands::provider_chmod,
             provider_commands::provider_connection_generation,
             provider_commands::provider_gui_target_epoch,
+            provider_commands::provider_gui_overlay_epoch,
             provider_commands::provider_gui_target_binding,
             provider_commands::provider_gui_verify_resume_owner,
             provider_commands::provider_server_copy,
@@ -38883,6 +39005,7 @@ pub fn run() {
             pty_resize,
             pty_close,
             ssh_shell_open,
+            ssh_shell_ready,
             ssh_shell_write,
             ssh_shell_resize,
             ssh_shell_close,
@@ -44789,6 +44912,116 @@ mod update_verification_fails_closed_tests {
             assert_eq!(mode(&info), "VerificationFailed", "{name}");
             assert!(info.bundle_present, "{name}");
         }
+    }
+
+    #[tokio::test]
+    async fn only_a_verified_download_stays_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let artifact = dir.path().join("AeroFTP_9.9.9_x64_en-US.msi");
+        let bundle = dir.path().join("AeroFTP_9.9.9_x64_en-US.msi.sigstore.json");
+        std::fs::write(&artifact, b"artifact").unwrap();
+        let failed = || {
+            verify_sigstore_bundle(&artifact, &dir.path().join("absent.json"), "v9.9.9").unwrap()
+        };
+        let mut verified = failed();
+        verified.mode = VerificationMode::SigstoreVerified;
+
+        for (name, outcome, kept) in [
+            ("verified", Ok(verified), true),
+            ("refused", Ok(failed()), false),
+            (
+                "trust root not loaded",
+                Err("Could not reach Sigstore".to_string()),
+                false,
+            ),
+        ] {
+            std::fs::write(&artifact, b"artifact").unwrap();
+            std::fs::write(&bundle, b"{}").unwrap();
+            let result = keep_only_verified_download(outcome, &artifact, &bundle).await;
+            assert_eq!(result.is_ok(), kept, "{name}");
+            assert_eq!(artifact.exists(), kept, "{name}");
+            assert_eq!(bundle.exists(), kept, "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_download_drops_its_bundle_before_its_artifact() {
+        let dir = tempfile::tempdir().unwrap();
+        let artifact = dir.path().join("AeroFTP_9.9.9_x64_en-US.msi");
+        let bundle = dir.path().join("AeroFTP_9.9.9_x64_en-US.msi.sigstore.json");
+        let refused =
+            verify_sigstore_bundle(&artifact, &dir.path().join("absent.json"), "v9.9.9").unwrap();
+        for (name, outcome) in [
+            ("refused", Ok(refused)),
+            (
+                "trust root not loaded",
+                Err("Could not reach Sigstore".to_string()),
+            ),
+        ] {
+            let removed = std::sync::Mutex::new(Vec::new());
+            let result = keep_only_verified_download_with(outcome, &artifact, &bundle, |path| {
+                removed.lock().unwrap().push(path);
+                async {}
+            })
+            .await;
+            assert!(result.is_err(), "{name}");
+            assert_eq!(
+                *removed.lock().unwrap(),
+                vec![bundle.clone(), artifact.clone()],
+                "{name}: the bundle must be removed before its artifact"
+            );
+        }
+    }
+
+    /// Serve one request on a loopback port with the given status line.
+    async fn serve_once(status: &'static str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/timestamp.json", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 1024];
+            let _ = stream.read(&mut request).await;
+            let reply =
+                format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            let _ = stream.write_all(reply.as_bytes()).await;
+        });
+        url
+    }
+
+    const EXPIRED: &str = "root metadata is expired";
+
+    #[tokio::test]
+    async fn an_unreachable_sigstore_is_not_reported_as_an_expired_root() {
+        let closed = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            format!("http://{}/timestamp.json", listener.local_addr().unwrap())
+        };
+        let failing = serve_once("503 Service Unavailable").await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        for url in [closed, failing] {
+            let message = describe_trust_root_error(&client, &url, EXPIRED).await;
+            assert!(message.starts_with("Could not reach Sigstore"), "{message}");
+            assert!(!message.contains(EXPIRED), "{message}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reachable_sigstore_keeps_the_trust_root_error() {
+        let url = serve_once("200 OK").await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let message = describe_trust_root_error(&client, &url, EXPIRED).await;
+        assert_eq!(
+            message,
+            format!("Failed to initialize Sigstore trust root: {EXPIRED}")
+        );
+    }
+
+    /// Needs the network: `cargo test -- --ignored sigstore_trust_root_loads`.
+    #[test]
+    #[ignore = "contacts the Sigstore TUF repository"]
+    fn the_sigstore_trust_root_loads() {
+        load_sigstore_trust_root().expect("the public-good trust root must load");
     }
 }
 

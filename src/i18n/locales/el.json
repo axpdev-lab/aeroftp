@@ -710,7 +710,8 @@
             "resumeConnectConfirm_one": "Σύνδεση στο \"{name}\" και συνέχιση {count} μεταφοράς;",
             "resumeConnectConfirm_many": "Σύνδεση στο \"{name}\" και συνέχιση {count} μεταφορών;",
             "badgeServerCopy": "ΑΝΤΙΓΡΑΦΗ ΔΙΑΚΟΜΙΣΤΗ",
-            "serverCopyObjectsProgress": "Αντικείμενα: {done}/{total}"
+            "serverCopyObjectsProgress": "Αντικείμενα: {done}/{total}",
+            "resumeEndedByUnlock": "Η εφαρμογή ξεκλειδώθηκε ή έγινε αλλαγή λογαριασμού κατά τη συνέχιση των μεταφορών. Οι υπόλοιπες δεν ξεκίνησαν. Συνεχίστε τις ξανά."
         },
         "settings": {
             "title": "Ρυθμίσεις",
@@ -1350,6 +1351,8 @@
                 "stopShell": "Διακοπή κελύφους",
                 "closed": "Το τερματικό έκλεισε.",
                 "commandInsertedReview": "Η εντολή εισήχθη στο Terminal. Πατήστε Enter για εκτέλεση.",
+                "commandNotSent": "Η εντολή δεν στάλθηκε στο τερματικό.",
+                "commandUnconfirmed": "Η εντολή ίσως έφτασε στο τερματικό μόνο εν μέρει ή καθόλου. Ελέγξτε το τερματικό πριν τη στείλετε ξανά.",
                 "decreaseFont": "Μείωση μεγέθους γραμματοσειράς (Ctrl+-)",
                 "emptyClickPlus": "Κάντε κλικ στο {plus} για να ανοίξετε τερματικό",
                 "emptySshHint": "ή {ssh} για απομακρυσμένο κέλυφος στο {host}",

@@ -3740,7 +3740,8 @@ const COPY_MONITOR_STALL: std::time::Duration = if cfg!(test) {
 /// Wait as long as Graph `asked` before the monitor is read again, never less
 /// than the usual pace. A wait that does not fit in what is left of
 /// [`COPY_MONITOR_STALL`], `waited` of it gone, ends the copy's wait at once:
-/// the monitor is not read before the time Graph named.
+/// the monitor is not read before the time Graph named, up to the 300 seconds
+/// `parse_retry_after` keeps of a longer one.
 async fn wait_out_throttle(
     asked: std::time::Duration,
     waited: std::time::Duration,

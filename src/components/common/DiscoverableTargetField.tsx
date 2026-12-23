@@ -26,6 +26,8 @@ interface DiscoverableTargetFieldProps {
     onChange: (value: string) => void;
     onDiscover: () => Promise<ConnectionTarget[]>;
     canDiscover: boolean;
+    /** Why Fetch is disabled, when the form can tell the user what to fill in. */
+    blockedHint?: string;
     disabled?: boolean;
     placeholder?: string;
     helpText?: string;
@@ -46,6 +48,7 @@ export const DiscoverableTargetField: React.FC<DiscoverableTargetFieldProps> = (
     onChange,
     onDiscover,
     canDiscover,
+    blockedHint,
     disabled = false,
     placeholder,
     helpText,
@@ -151,6 +154,7 @@ export const DiscoverableTargetField: React.FC<DiscoverableTargetFieldProps> = (
                 </p>
             )}
             {error && <p className="text-xs text-red-600 dark:text-red-400 mt-1">{error}</p>}
+            {blockedHint && <p className="text-xs text-amber-600 dark:text-amber-400 mt-1">{blockedHint}</p>}
             {helpText && <p className="text-xs text-gray-500 mt-1">{helpText}</p>}
         </div>
     );

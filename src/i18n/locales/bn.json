@@ -710,7 +710,8 @@
             "resumeConnectConfirm_one": "\"{name}\"-এ সংযোগ করে {count}টি স্থানান্তর পুনরায় শুরু করবেন?",
             "resumeConnectConfirm_many": "\"{name}\"-এ সংযোগ করে {count}টি স্থানান্তর পুনরায় শুরু করবেন?",
             "badgeServerCopy": "সার্ভার কপি",
-            "serverCopyObjectsProgress": "অবজেক্ট: {done}/{total}"
+            "serverCopyObjectsProgress": "অবজেক্ট: {done}/{total}",
+            "resumeEndedByUnlock": "স্থানান্তরগুলি পুনরায় শুরু করার সময় অ্যাপটি আনলক করা হয়েছিল বা অ্যাকাউন্ট পরিবর্তন করা হয়েছিল। বাকিগুলি শুরু হয়নি। সেগুলি আবার পুনরায় শুরু করুন।"
         },
         "settings": {
             "title": "সেটিংস",
@@ -1350,6 +1351,8 @@
                 "stopShell": "শেল থামান",
                 "closed": "টার্মিনাল বন্ধ হয়েছে।",
                 "commandInsertedReview": "টার্মিনালে কমান্ড সন্নিবেশিত হয়েছে। চালানোর জন্য Enter চাপুন।",
+                "commandNotSent": "কমান্ডটি টার্মিনালে পাঠানো হয়নি।",
+                "commandUnconfirmed": "কমান্ডটি টার্মিনালে হয়তো আংশিক পৌঁছেছে, অথবা একেবারেই পৌঁছায়নি। আবার পাঠানোর আগে টার্মিনাল দেখে নিন।",
                 "decreaseFont": "ফন্টের আকার কমান (Ctrl+-)",
                 "emptyClickPlus": "টার্মিনাল খুলতে {plus} ক্লিক করুন",
                 "emptySshHint": "অথবা {host}-এ রিমোট শেলের জন্য {ssh}",

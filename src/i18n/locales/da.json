@@ -710,7 +710,8 @@
             "resumeConnectConfirm_one": "Forbind til \"{name}\" og genoptag {count} overførsel?",
             "resumeConnectConfirm_many": "Forbind til \"{name}\" og genoptag {count} overførsler?",
             "badgeServerCopy": "SERVERKOPI",
-            "serverCopyObjectsProgress": "Objekter: {done}/{total}"
+            "serverCopyObjectsProgress": "Objekter: {done}/{total}",
+            "resumeEndedByUnlock": "Appen blev låst op, eller der blev skiftet konto, mens overførslerne blev genoptaget. De resterende blev ikke startet. Genoptag dem igen."
         },
         "settings": {
             "title": "Indstillinger",
@@ -1350,6 +1351,8 @@
                 "stopShell": "Stop shell",
                 "closed": "Terminal lukket.",
                 "commandInsertedReview": "Kommando indsat i Terminal. Tryk Enter for at køre.",
+                "commandNotSent": "Kommandoen blev ikke sendt til terminalen.",
+                "commandUnconfirmed": "Kommandoen er måske kun nået delvist frem til terminalen eller slet ikke. Tjek terminalen, før du sender den igen.",
                 "decreaseFont": "Formindsk skriftstørrelse (Ctrl+-)",
                 "emptyClickPlus": "Klik på {plus} for at åbne en terminal",
                 "emptySshHint": "eller {ssh} for fjern-shell til {host}",

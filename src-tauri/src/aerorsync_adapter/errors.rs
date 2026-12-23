@@ -16,12 +16,16 @@ use crate::aerorsync::types::{AerorsyncError, TransferError, TransferReport};
 use crate::rsync_over_ssh::{RsyncCapability, RsyncError, RsyncStats};
 
 /// Render a crate-owned [`TransferReport`] into the application
-/// statistics type. Same arithmetic as the `build_stats` it replaces:
-/// the speedup is the total size over the bytes actually sent, and 1.0
-/// when nothing was sent (never a division by zero).
+/// statistics type. The speedup is rsync's: the total size over the bytes
+/// that crossed the wire, both ways, and 1.0 when none did (never a
+/// division by zero).
 pub fn report_to_rsync_stats(report: TransferReport) -> RsyncStats {
-    let speedup = if report.session.bytes_sent > 0 {
-        report.total_size as f64 / report.session.bytes_sent as f64
+    let on_wire = report
+        .session
+        .bytes_sent
+        .saturating_add(report.session.bytes_received);
+    let speedup = if on_wire > 0 {
+        report.total_size as f64 / on_wire as f64
     } else {
         1.0
     };
@@ -280,10 +284,10 @@ mod tests {
     }
 
     #[test]
-    fn build_stats_speedup_is_total_over_bytes_sent_when_nonzero() {
+    fn build_stats_speedup_is_total_over_the_bytes_on_the_wire() {
         let ss = SessionStats {
-            bytes_sent: 25,
-            bytes_received: 10,
+            bytes_sent: 5,
+            bytes_received: 20,
             ..SessionStats::default()
         };
         let stats = report_to_rsync_stats(TransferReport {
@@ -293,8 +297,8 @@ mod tests {
             warnings: Vec::new(),
         });
         assert!((stats.speedup - 4.0).abs() < 1e-9);
-        assert_eq!(stats.bytes_sent, 25);
-        assert_eq!(stats.bytes_received, 10);
+        assert_eq!(stats.bytes_sent, 5);
+        assert_eq!(stats.bytes_received, 20);
     }
 
     /// Every string the module hands the application, pinned whole.

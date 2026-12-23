@@ -710,7 +710,8 @@
             "resumeConnectConfirm_one": "เชื่อมต่อกับ \"{name}\" และดำเนินการต่อการถ่ายโอน {count} รายการหรือไม่?",
             "resumeConnectConfirm_many": "เชื่อมต่อกับ \"{name}\" และดำเนินการต่อการถ่ายโอน {count} รายการหรือไม่?",
             "badgeServerCopy": "คัดลอกบนเซิร์ฟเวอร์",
-            "serverCopyObjectsProgress": "ออบเจ็กต์: {done}/{total}"
+            "serverCopyObjectsProgress": "ออบเจ็กต์: {done}/{total}",
+            "resumeEndedByUnlock": "แอปถูกปลดล็อกหรือมีการสลับบัญชีขณะกำลังดำเนินการถ่ายโอนต่อ รายการที่เหลือยังไม่เริ่ม โปรดดำเนินการต่ออีกครั้ง"
         },
         "settings": {
             "title": "การตั้งค่า",
@@ -1350,6 +1351,8 @@
                 "stopShell": "หยุดเชลล์",
                 "closed": "ปิดเทอร์มินัลแล้ว",
                 "commandInsertedReview": "แทรกคำสั่งใน Terminal แล้ว กด Enter เพื่อรัน",
+                "commandNotSent": "ไม่ได้ส่งคำสั่งไปยังเทอร์มินัล",
+                "commandUnconfirmed": "คำสั่งอาจไปถึงเทอร์มินัลเพียงบางส่วนหรือไม่ถึงเลย โปรดตรวจสอบเทอร์มินัลก่อนส่งอีกครั้ง",
                 "decreaseFont": "ลดขนาดตัวอักษร (Ctrl+-)",
                 "emptyClickPlus": "คลิก {plus} เพื่อเปิดเทอร์มินัล",
                 "emptySshHint": "หรือ {ssh} สำหรับเชลล์ระยะไกลไปยัง {host}",

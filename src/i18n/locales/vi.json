@@ -710,7 +710,8 @@
             "resumeConnectConfirm_one": "Kết nối tới \"{name}\" và tiếp tục {count} lần truyền?",
             "resumeConnectConfirm_many": "Kết nối tới \"{name}\" và tiếp tục {count} lần truyền?",
             "badgeServerCopy": "SAO CHÉP MÁY CHỦ",
-            "serverCopyObjectsProgress": "Đối tượng: {done}/{total}"
+            "serverCopyObjectsProgress": "Đối tượng: {done}/{total}",
+            "resumeEndedByUnlock": "Ứng dụng đã được mở khóa hoặc tài khoản đã được chuyển trong khi các quá trình truyền đang được tiếp tục. Các quá trình còn lại chưa được bắt đầu. Hãy tiếp tục lại."
         },
         "settings": {
             "title": "Cài đặt",
@@ -1350,6 +1351,8 @@
                 "stopShell": "Dừng terminal",
                 "closed": "Đã đóng terminal.",
                 "commandInsertedReview": "Đã chèn lệnh vào Terminal. Nhấn Enter để chạy.",
+                "commandNotSent": "Lệnh chưa được gửi đến terminal.",
+                "commandUnconfirmed": "Lệnh có thể chỉ đến terminal một phần hoặc không đến được. Hãy kiểm tra terminal trước khi gửi lại.",
                 "decreaseFont": "Giảm cỡ chữ (Ctrl+-)",
                 "emptyClickPlus": "Nhấp {plus} để mở thiết bị đầu cuối",
                 "emptySshHint": "hoặc {ssh} để mở shell từ xa tới {host}",

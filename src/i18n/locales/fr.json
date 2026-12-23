@@ -710,7 +710,8 @@
             "resumeConnectConfirm_one": "Se connecter à « {name} » et reprendre {count} transfert ?",
             "resumeConnectConfirm_many": "Se connecter à « {name} » et reprendre {count} transferts ?",
             "badgeServerCopy": "COPIE SERVEUR",
-            "serverCopyObjectsProgress": "Objets : {done}/{total}"
+            "serverCopyObjectsProgress": "Objets : {done}/{total}",
+            "resumeEndedByUnlock": "L'application a été déverrouillée ou le compte a été changé pendant la reprise des transferts. Les transferts restants n'ont pas démarré. Reprenez-les à nouveau."
         },
         "settings": {
             "title": "Paramètres",
@@ -1350,6 +1351,8 @@
                 "stopShell": "Arrêter le shell",
                 "closed": "Terminal fermé.",
                 "commandInsertedReview": "Commande insérée dans le Terminal. Appuyez sur Enter pour exécuter.",
+                "commandNotSent": "La commande n'a pas été envoyée au terminal.",
+                "commandUnconfirmed": "La commande n'est peut-être arrivée au terminal qu'en partie, ou pas du tout. Vérifiez le terminal avant de la renvoyer.",
                 "decreaseFont": "Réduire la taille de police (Ctrl+-)",
                 "emptyClickPlus": "Cliquez sur {plus} pour ouvrir un terminal",
                 "emptySshHint": "ou {ssh} pour un shell distant vers {host}",

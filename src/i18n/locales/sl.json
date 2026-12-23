@@ -710,7 +710,8 @@
             "resumeConnectConfirm_one": "Poveži se z \"{name}\" in nadaljuj {count} prenos?",
             "resumeConnectConfirm_many": "Poveži se z \"{name}\" in nadaljuj prenose ({count})?",
             "badgeServerCopy": "KOPIJA NA STREŽNIKU",
-            "serverCopyObjectsProgress": "Objekti: {done}/{total}"
+            "serverCopyObjectsProgress": "Objekti: {done}/{total}",
+            "resumeEndedByUnlock": "Aplikacija je bila med nadaljevanjem prenosov odklenjena ali pa je bil zamenjan račun. Preostali niso bili zagnani. Znova jih nadaljujte."
         },
         "settings": {
             "title": "Nastavitve",
@@ -1350,6 +1351,8 @@
                 "stopShell": "Ustavi lupino",
                 "closed": "Terminal zaprt.",
                 "commandInsertedReview": "Ukaz vstavljen v Terminal. Pritisnite Enter za zagon.",
+                "commandNotSent": "Ukaz ni bil poslan v terminal.",
+                "commandUnconfirmed": "Ukaz je morda prispel v terminal le delno ali pa sploh ne. Preden ga pošljete znova, preverite terminal.",
                 "decreaseFont": "Pomanjšaj pisavo (Ctrl+-)",
                 "emptyClickPlus": "Kliknite {plus} za odpiranje terminala",
                 "emptySshHint": "ali {ssh} za oddaljeno lupino na {host}",

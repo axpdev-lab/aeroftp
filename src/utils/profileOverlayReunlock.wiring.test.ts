@@ -32,7 +32,7 @@ const sftp = { id: 'S', username: 'u', protocol: 'sftp', initialPath: 'docs', ae
 function overlayOf(loginFolder: string | Error, profile: object = sftp, place = async (path: string) => path) {
     const invoke = vi.fn(async (cmd: string, args?: { path: string }) => {
         if (cmd === 'provider_place_path') return place(args!.path);
-        if (cmd === 'provider_gui_target_epoch') return 5;
+        if (cmd === 'provider_gui_overlay_epoch') return 5;
         if (cmd !== 'provider_login_folder') throw new Error('cache miss');
         if (loginFolder instanceof Error) throw loginFolder;
         return loginFolder;
@@ -80,9 +80,9 @@ it('binds a re-armed overlay in the spelling of the session', async () => {
     const rearmCode = (await transformWithOxc(block('          const rearm = await invoke<', '        } catch {'), 're-arm.ts')).code;
     const run = async (place: (path: string) => Promise<string>) => {
         const invoke = vi.fn(async (cmd: string, args?: { path: string }) => {
-            if (cmd === 'provider_rearm_cached_crypt_overlay') return { scope: '/Vault', kind: 'rclone-crypt', guiTargetEpoch: 5 };
+            if (cmd === 'provider_rearm_cached_crypt_overlay') return { scope: '/Vault', kind: 'rclone-crypt', guiOverlayEpoch: 5 };
             if (cmd === 'provider_place_path') return place(args!.path);
-            if (cmd === 'provider_gui_target_epoch') return 5;
+            if (cmd === 'provider_gui_overlay_epoch') return 5;
             throw new Error(`unexpected ${cmd}`);
         });
         const bindSessionCryptOverlay = vi.fn();
@@ -104,9 +104,9 @@ it('publishes a re-armed overlay only once its folder is placed', async () => {
     let answer!: (path: string) => void;
     const placing = new Promise<string>((resolve) => { answer = resolve; });
     const invoke = vi.fn(async (cmd: string) => {
-        if (cmd === 'provider_rearm_cached_crypt_overlay') return { scope: '/Vault', kind: 'rclone-crypt', guiTargetEpoch: 5 };
+        if (cmd === 'provider_rearm_cached_crypt_overlay') return { scope: '/Vault', kind: 'rclone-crypt', guiOverlayEpoch: 5 };
         if (cmd === 'provider_place_path') return placing;
-        if (cmd === 'provider_gui_target_epoch') return 5;
+        if (cmd === 'provider_gui_overlay_epoch') return 5;
         throw new Error(`unexpected ${cmd}`);
     });
     const published: string[] = [];
@@ -136,9 +136,9 @@ it('publishes nothing when the target moved while the folder was placed', async 
     const placing = new Promise<string>((resolve) => { answer = resolve; });
     let epoch = 5;
     const invoke = vi.fn(async (cmd: string) => {
-        if (cmd === 'provider_rearm_cached_crypt_overlay') return { scope: '/Vault', kind: 'rclone-crypt', guiTargetEpoch: 5 };
+        if (cmd === 'provider_rearm_cached_crypt_overlay') return { scope: '/Vault', kind: 'rclone-crypt', guiOverlayEpoch: 5 };
         if (cmd === 'provider_place_path') return placing;
-        if (cmd === 'provider_gui_target_epoch') return epoch;
+        if (cmd === 'provider_gui_overlay_epoch') return epoch;
         throw new Error(`unexpected ${cmd}`);
     });
     const published: string[] = [];
@@ -163,7 +163,7 @@ it('publishes nothing when the target moved while the folder was placed', async 
 it('does not re-derive after a cache miss when the target moved during the attempt', async () => {
     let epoch = 5;
     const invoke = vi.fn(async (cmd: string) => {
-        if (cmd === 'provider_gui_target_epoch') return epoch;
+        if (cmd === 'provider_gui_overlay_epoch') return epoch;
         if (cmd === 'provider_rearm_cached_crypt_overlay') { epoch = 6; throw new Error('no cached overlay key for this connection'); }
         throw new Error(`unexpected ${cmd}`);
     });
@@ -174,7 +174,7 @@ it('does not re-derive after a cache miss when the target moved during the attem
         invoke, getEnabledProfileOverlay, isLoginRelativeScope, normCryptScope, openAdHocCryptUnlock, setPendingOverlayUnlock,
         overlayReloadedVaultRef: { current: 'x' } };
     new Function(...Object.keys(deps), `return (() => { ${reunlock} })();`)(...Object.values(deps));
-    await vi.waitFor(() => expect(invoke.mock.calls.filter(([cmd]) => cmd === 'provider_gui_target_epoch')).toHaveLength(2));
+    await vi.waitFor(() => expect(invoke.mock.calls.filter(([cmd]) => cmd === 'provider_gui_overlay_epoch')).toHaveLength(2));
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(setPendingOverlayUnlock).not.toHaveBeenCalled();
     expect(openAdHocCryptUnlock).not.toHaveBeenCalled();

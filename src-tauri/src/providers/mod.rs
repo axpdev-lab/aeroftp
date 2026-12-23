@@ -4460,12 +4460,30 @@ pub trait StorageProvider: Send + Sync {
     /// bytes from a given offset (the GUI "Resume" action on the overwrite
     /// dialog). Kept deliberately separate from the DAG `transfer_capabilities`
     /// hints so enabling append-resume never reshapes DAG upload planning.
-    /// Default false; only providers with a real append path (currently SFTP)
-    /// override it. Crypt overlay providers MUST leave it false: a partial
-    /// ciphertext is not byte-resumable (per-file nonce / AEAD framing), so a
-    /// crypt-bound resume falls back to a full re-encrypt instead.
+    /// Default false; only providers with a real append path (SFTP, FTP and
+    /// the local folder) override it. Answering true only says the wire can
+    /// append: every caller that resumes must still prove the remote partial
+    /// is this upload's own bytes (`upload_resume::plan_upload`), because a
+    /// size check alone appends the local tail to whatever shorter file
+    /// happens to sit at the destination. Crypt overlay providers MUST leave
+    /// it false: a partial ciphertext is not byte-resumable (per-file nonce /
+    /// AEAD framing), so a crypt-bound resume falls back to a full re-encrypt
+    /// instead. OneDrive also stays false: its `resume_upload` opens a NEW
+    /// session at a middle offset and must never receive one from an
+    /// unproven source.
     fn supports_resume_upload_append(&self) -> bool {
         false
+    }
+
+    /// The exact storage an append would write to, for the record that proves
+    /// a remote partial is this upload's own. Unlike [`Self::endpoint_identity`],
+    /// a key for sharing a transfer budget that folds case and leaves the port
+    /// out, two different targets must never answer the same here: the host
+    /// with its port, the account as the server reads it, a local folder by
+    /// its real root. `None` (the default) means it cannot be told, and the
+    /// upload goes whole. Every provider that can append overrides it.
+    fn resume_target(&self) -> Option<crate::transfer_dag::EndpointIdentity> {
+        None
     }
 
     /// Resume a download from a given byte offset
@@ -4479,15 +4497,38 @@ pub trait StorageProvider: Send + Sync {
         Err(ProviderError::NotSupported("resume_download".to_string()))
     }
 
-    /// Resume an upload from a given byte offset
-    async fn resume_upload(
+    /// Append `source` from `offset` on to a remote file that holds exactly
+    /// `offset` bytes. The caller proved that offset, so any other length
+    /// found here is an error before a byte is written, never a reason to
+    /// write somewhere else or to send the whole file: that is the caller's
+    /// decision. `source` is the open file the caller checked, not a path
+    /// another file can take meanwhile. Every provider that answers
+    /// [`Self::supports_resume_upload_append`] with true implements it.
+    async fn append_tail(
         &mut self,
-        _local_path: &str,
+        _source: std::fs::File,
         _remote_path: &str,
         _offset: u64,
         _on_progress: Option<Box<dyn Fn(u64, u64) + Send>>,
     ) -> Result<(), ProviderError> {
-        Err(ProviderError::NotSupported("resume_upload".to_string()))
+        Err(ProviderError::NotSupported("append_tail".to_string()))
+    }
+
+    /// Resume an upload from a given byte offset: [`Self::append_tail`] of the
+    /// file at `local_path`, where there is one.
+    async fn resume_upload(
+        &mut self,
+        local_path: &str,
+        remote_path: &str,
+        offset: u64,
+        on_progress: Option<Box<dyn Fn(u64, u64) + Send>>,
+    ) -> Result<(), ProviderError> {
+        if !self.supports_resume_upload_append() {
+            return Err(ProviderError::NotSupported("resume_upload".to_string()));
+        }
+        let source = std::fs::File::open(local_path).map_err(ProviderError::IoError)?;
+        self.append_tail(source, remote_path, offset, on_progress)
+            .await
     }
 
     /// Whether [`Self::delete_version`] removes a single version here: the

@@ -710,7 +710,8 @@
             "resumeConnectConfirm_one": "დავუკავშირდეთ „{name}“-ს და გავაგრძელოთ {count} გადაცემა?",
             "resumeConnectConfirm_many": "დავუკავშირდეთ „{name}“-ს და გავაგრძელოთ {count} გადაცემა?",
             "badgeServerCopy": "სერვერული კოპირება",
-            "serverCopyObjectsProgress": "ობიექტები: {done}/{total}"
+            "serverCopyObjectsProgress": "ობიექტები: {done}/{total}",
+            "resumeEndedByUnlock": "გადაცემების გაგრძელებისას აპი განიბლოკა ან ანგარიში შეიცვალა. დარჩენილი გადაცემები არ დაიწყო. ხელახლა გააგრძელეთ ისინი."
         },
         "settings": {
             "title": "პარამეტრები",
@@ -1350,6 +1351,8 @@
                 "stopShell": "ტერმინალის გაჩერება",
                 "closed": "ტერმინალი დაიხურა.",
                 "commandInsertedReview": "ბრძანება ჩასმულია ტერმინალში. დააჭირეთ Enter-ს გასაშვებად.",
+                "commandNotSent": "ბრძანება ტერმინალში არ გაიგზავნა.",
+                "commandUnconfirmed": "შესაძლოა, ბრძანებამ ტერმინალამდე მხოლოდ ნაწილობრივ მიაღწია ან საერთოდ ვერ მიაღწია. ხელახლა გაგზავნამდე შეამოწმეთ ტერმინალი.",
                 "decreaseFont": "შრიფტის შემცირება (Ctrl+-)",
                 "emptyClickPlus": "დააწკაპუნეთ {plus}-ზე ტერმინალის გასახსნელად",
                 "emptySshHint": "ან {ssh} დისტანციური გარსისთვის {host}-ზე",

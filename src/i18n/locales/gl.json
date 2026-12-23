@@ -710,7 +710,8 @@
             "resumeConnectConfirm_one": "Conectar a \"{name}\" e retomar {count} transferencia?",
             "resumeConnectConfirm_many": "Conectar a \"{name}\" e retomar {count} transferencias?",
             "badgeServerCopy": "COPIA NO SERVIDOR",
-            "serverCopyObjectsProgress": "Obxectos: {done}/{total}"
+            "serverCopyObjectsProgress": "Obxectos: {done}/{total}",
+            "resumeEndedByUnlock": "A aplicación desbloqueouse ou cambiouse de conta mentres se retomaban as transferencias. As restantes non se iniciaron. Retómaas de novo."
         },
         "settings": {
             "title": "Axustes",
@@ -1350,6 +1351,8 @@
                 "stopShell": "Deter shell",
                 "closed": "Terminal pechado.",
                 "commandInsertedReview": "Comando inserido no Terminal. Preme Enter para executar.",
+                "commandNotSent": "O comando non se enviou ao terminal.",
+                "commandUnconfirmed": "É posible que o comando chegase ao terminal só en parte, ou que non chegase. Comproba o terminal antes de envialo de novo.",
                 "decreaseFont": "Reducir tamaño da letra (Ctrl+-)",
                 "emptyClickPlus": "Preme {plus} para abrir un terminal",
                 "emptySshHint": "ou {ssh} para unha shell remota en {host}",

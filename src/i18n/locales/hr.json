@@ -710,7 +710,8 @@
             "resumeConnectConfirm_one": "Poveži se s „{name}“ i nastavi {count} prijenos?",
             "resumeConnectConfirm_many": "Poveži se s „{name}“ i nastavi prijenose ({count})?",
             "badgeServerCopy": "KOPIJA NA POSLUŽITELJU",
-            "serverCopyObjectsProgress": "Objekti: {done}/{total}"
+            "serverCopyObjectsProgress": "Objekti: {done}/{total}",
+            "resumeEndedByUnlock": "Aplikacija je otključana ili je račun promijenjen dok su se prijenosi nastavljali. Preostali nisu pokrenuti. Ponovno ih nastavite."
         },
         "settings": {
             "title": "Postavke",
@@ -1350,6 +1351,8 @@
                 "stopShell": "Zaustavi ljusku",
                 "closed": "Terminal zatvoren.",
                 "commandInsertedReview": "Naredba umetnuta u Terminal. Pritisnite Enter za pokretanje.",
+                "commandNotSent": "Naredba nije poslana u terminal.",
+                "commandUnconfirmed": "Naredba je možda stigla u terminal samo djelomično ili uopće nije. Provjerite terminal prije nego što je ponovno pošaljete.",
                 "decreaseFont": "Smanji veličinu fonta (Ctrl+-)",
                 "emptyClickPlus": "Kliknite {plus} za otvaranje terminala",
                 "emptySshHint": "ili {ssh} za udaljenu ljusku na {host}",

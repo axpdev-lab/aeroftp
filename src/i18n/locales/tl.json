@@ -710,7 +710,8 @@
             "resumeConnectConfirm_one": "Kumonekta sa \"{name}\" at ipagpatuloy ang {count} paglilipat?",
             "resumeConnectConfirm_many": "Kumonekta sa \"{name}\" at ipagpatuloy ang {count} paglilipat?",
             "badgeServerCopy": "KOPYA SA SERVER",
-            "serverCopyObjectsProgress": "Mga object: {done}/{total}"
+            "serverCopyObjectsProgress": "Mga object: {done}/{total}",
+            "resumeEndedByUnlock": "Na-unlock ang app o pinalitan ang account habang ipinagpapatuloy ang mga transfer. Hindi nasimulan ang mga natitira. Ipagpatuloy muli ang mga ito."
         },
         "settings": {
             "title": "Mga Setting",
@@ -1350,6 +1351,8 @@
                 "stopShell": "Ihinto ang shell",
                 "closed": "Nakasara ang terminal.",
                 "commandInsertedReview": "Naipasok ang utos sa Terminal. Pindutin ang Enter upang patakbuhin.",
+                "commandNotSent": "Hindi naipadala ang utos sa terminal.",
+                "commandUnconfirmed": "Maaaring bahagi lang ng utos ang nakarating sa terminal, o hindi ito nakarating. Tingnan ang terminal bago ito ipadala muli.",
                 "decreaseFont": "Paliitin ang laki ng font (Ctrl+-)",
                 "emptyClickPlus": "I-click ang {plus} para magbukas ng terminal",
                 "emptySshHint": "o {ssh} para sa malayuang shell sa {host}",

@@ -710,7 +710,8 @@
             "resumeConnectConfirm_one": "Mit \"{name}\" verbinden und {count} Übertragung fortsetzen?",
             "resumeConnectConfirm_many": "Mit \"{name}\" verbinden und {count} Übertragungen fortsetzen?",
             "badgeServerCopy": "SERVER-KOPIE",
-            "serverCopyObjectsProgress": "Objekte: {done}/{total}"
+            "serverCopyObjectsProgress": "Objekte: {done}/{total}",
+            "resumeEndedByUnlock": "Die App wurde entsperrt oder das Konto wurde gewechselt, während Übertragungen fortgesetzt wurden. Die verbleibenden wurden nicht gestartet. Setzen Sie sie erneut fort."
         },
         "settings": {
             "title": "Einstellungen",
@@ -1350,6 +1351,8 @@
                 "stopShell": "Shell stoppen",
                 "closed": "Terminal geschlossen.",
                 "commandInsertedReview": "Befehl im Terminal eingefügt. Enter drücken zum Ausführen.",
+                "commandNotSent": "Der Befehl wurde nicht an das Terminal gesendet.",
+                "commandUnconfirmed": "Der Befehl ist möglicherweise nur teilweise oder gar nicht im Terminal angekommen. Prüfen Sie das Terminal, bevor Sie ihn erneut senden.",
                 "decreaseFont": "Schrift verkleinern (Ctrl+-)",
                 "emptyClickPlus": "Klicken Sie auf {plus}, um ein Terminal zu öffnen",
                 "emptySshHint": "oder {ssh} für eine Remote-Shell zu {host}",

@@ -710,7 +710,8 @@
             "resumeConnectConfirm_one": "Yhdistä kohteeseen \"{name}\" ja jatka {count} siirtoa?",
             "resumeConnectConfirm_many": "Yhdistä kohteeseen \"{name}\" ja jatka {count} siirtoa?",
             "badgeServerCopy": "PALVELINKOPIO",
-            "serverCopyObjectsProgress": "Objektit: {done}/{total}"
+            "serverCopyObjectsProgress": "Objektit: {done}/{total}",
+            "resumeEndedByUnlock": "Sovelluksen lukitus avattiin tai tili vaihdettiin, kun siirtoja jatkettiin. Jäljellä olevia siirtoja ei aloitettu. Jatka niitä uudelleen."
         },
         "settings": {
             "title": "Asetukset",
@@ -1350,6 +1351,8 @@
                 "stopShell": "Pysäytä komentotulkki",
                 "closed": "Terminaali suljettu.",
                 "commandInsertedReview": "Komento lisätty Terminaliin. Suorita painamalla Enter.",
+                "commandNotSent": "Komentoa ei lähetetty terminaaliin.",
+                "commandUnconfirmed": "Komento on voinut päästä terminaaliin vain osittain tai ei lainkaan. Tarkista terminaali ennen kuin lähetät sen uudelleen.",
                 "decreaseFont": "Pienennä fonttikokoa (Ctrl+-)",
                 "emptyClickPlus": "Avaa pääte napsauttamalla {plus}",
                 "emptySshHint": "tai {ssh} etäkuoreen kohteessa {host}",

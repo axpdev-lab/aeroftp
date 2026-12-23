@@ -710,7 +710,8 @@
             "resumeConnectConfirm_one": "Unganisha na \"{name}\" na uendelee na uhamishaji {count}?",
             "resumeConnectConfirm_many": "Unganisha na \"{name}\" na uendelee na uhamishaji {count}?",
             "badgeServerCopy": "NAKALA YA SEVA",
-            "serverCopyObjectsProgress": "Vipengee: {done}/{total}"
+            "serverCopyObjectsProgress": "Vipengee: {done}/{total}",
+            "resumeEndedByUnlock": "Programu ilifunguliwa au akaunti ilibadilishwa wakati uhamishaji ulipokuwa ukiendelezwa. Uhamishaji uliobaki haukuanza. Uendeleze tena."
         },
         "settings": {
             "title": "Mipangilio",
@@ -1350,6 +1351,8 @@
                 "stopShell": "Simamisha ganda",
                 "closed": "Terminali imefungwa.",
                 "commandInsertedReview": "Amri imeingizwa katika Terminal. Bonyeza Enter ili kuendesha.",
+                "commandNotSent": "Amri haikutumwa kwenye terminali.",
+                "commandUnconfirmed": "Huenda amri ilifika kwenye terminali kwa sehemu tu, au haikufika kabisa. Angalia terminali kabla ya kuituma tena.",
                 "decreaseFont": "Punguza ukubwa wa fonti (Ctrl+-)",
                 "emptyClickPlus": "Bofya {plus} ili kufungua terminali",
                 "emptySshHint": "au {ssh} kwa shell ya mbali kwenda {host}",

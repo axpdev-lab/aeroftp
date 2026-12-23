@@ -710,7 +710,8 @@
             "resumeConnectConfirm_one": "\"{name}\"-ra konektatu eta {count} transferentziari berrekin?",
             "resumeConnectConfirm_many": "\"{name}\"-ra konektatu eta {count} transferentziari berrekin?",
             "badgeServerCopy": "ZERBITZARI-KOPIA",
-            "serverCopyObjectsProgress": "Objektuak: {done}/{total}"
+            "serverCopyObjectsProgress": "Objektuak: {done}/{total}",
+            "resumeEndedByUnlock": "Aplikazioa desblokeatu edo kontua aldatu egin da transferentziak berrekiten ari ziren bitartean. Gainerakoak ez dira hasi. Berrekin itzazu berriro."
         },
         "settings": {
             "title": "Ezarpenak",
@@ -1350,6 +1351,8 @@
                 "stopShell": "Gelditu shell-a",
                 "closed": "Terminala itxita.",
                 "commandInsertedReview": "Komandoa Terminalean txertatuta. Sakatu Enter exekutatzeko.",
+                "commandNotSent": "Komandoa ez da terminalera bidali.",
+                "commandUnconfirmed": "Baliteke komandoa zati batean bakarrik iritsi izana terminalera, edo batere ez. Egiaztatu terminala berriro bidali aurretik.",
                 "decreaseFont": "Txikitu letra-tamaina (Ctrl+-)",
                 "emptyClickPlus": "Egin klik {plus} botoian terminal bat irekitzeko",
                 "emptySshHint": "edo {ssh} {host} ostalariko urruneko shellerako",

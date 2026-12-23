@@ -710,7 +710,8 @@
             "resumeConnectConfirm_one": "「{name}」に接続して {count} 件の転送を再開しますか？",
             "resumeConnectConfirm_many": "「{name}」に接続して {count} 件の転送を再開しますか？",
             "badgeServerCopy": "サーバーコピー",
-            "serverCopyObjectsProgress": "オブジェクト：{done}/{total}"
+            "serverCopyObjectsProgress": "オブジェクト：{done}/{total}",
+            "resumeEndedByUnlock": "転送の再開中に、アプリのロックが解除されたか、アカウントが切り替えられました。残りの転送は開始されませんでした。もう一度再開してください。"
         },
         "settings": {
             "title": "設定",
@@ -1350,6 +1351,8 @@
                 "stopShell": "シェルを停止",
                 "closed": "ターミナルが閉じました。",
                 "commandInsertedReview": "コマンドを Terminal に挿入しました。Enter を押して実行します。",
+                "commandNotSent": "コマンドはターミナルに送信されませんでした。",
+                "commandUnconfirmed": "コマンドは一部しかターミナルに届いていないか、まったく届いていない可能性があります。再送信する前にターミナルを確認してください。",
                 "decreaseFont": "フォントサイズを小さく (Ctrl+-)",
                 "emptyClickPlus": "{plus} をクリックしてターミナルを開く",
                 "emptySshHint": "または {ssh} で {host} へのリモートシェル",

@@ -710,7 +710,8 @@
             "resumeConnectConfirm_one": "Připojit se k \"{name}\" a obnovit {count} přenos?",
             "resumeConnectConfirm_many": "Připojit se k \"{name}\" a obnovit přenosy ({count})?",
             "badgeServerCopy": "KOPIE NA SERVERU",
-            "serverCopyObjectsProgress": "Objekty: {done}/{total}"
+            "serverCopyObjectsProgress": "Objekty: {done}/{total}",
+            "resumeEndedByUnlock": "Během obnovování přenosů byla aplikace odemknuta nebo byl přepnut účet. Zbývající přenosy nebyly spuštěny. Obnovte je znovu."
         },
         "settings": {
             "title": "Nastavení",
@@ -1350,6 +1351,8 @@
                 "stopShell": "Zastavit shell",
                 "closed": "Terminál uzavřen.",
                 "commandInsertedReview": "Příkaz vložen do Terminalu. Stiskněte Enter pro spuštění.",
+                "commandNotSent": "Příkaz nebyl do terminálu odeslán.",
+                "commandUnconfirmed": "Příkaz se do terminálu mohl dostat jen zčásti, nebo vůbec. Než ho odešlete znovu, zkontrolujte terminál.",
                 "decreaseFont": "Zmenšit písmo (Ctrl+-)",
                 "emptyClickPlus": "Kliknutím na {plus} otevřete terminál",
                 "emptySshHint": "nebo {ssh} pro vzdálený shell na {host}",

@@ -710,7 +710,8 @@
             "resumeConnectConfirm_one": "Cysylltu â \"{name}\" ac ailgychwyn {count} trosglwyddiad?",
             "resumeConnectConfirm_many": "Cysylltu â \"{name}\" ac ailgychwyn {count} o drosglwyddiadau?",
             "badgeServerCopy": "COPI GWEINYDD",
-            "serverCopyObjectsProgress": "Gwrthrychau: {done}/{total}"
+            "serverCopyObjectsProgress": "Gwrthrychau: {done}/{total}",
+            "resumeEndedByUnlock": "Cafodd yr ap ei ddatgloi neu cafodd y cyfrif ei newid wrth i'r trosglwyddiadau gael eu hailddechrau. Ni chychwynnwyd y rhai sy'n weddill. Ailddechreuwch nhw eto."
         },
         "settings": {
             "title": "Gosodiadau",
@@ -1350,6 +1351,8 @@
                 "stopShell": "Stopio'r plisgyn",
                 "closed": "Terfynell wedi cau.",
                 "commandInsertedReview": "Gorchymyn wedi'i fewnosod yn y derfynell. Pwyswch Enter i redeg.",
+                "commandNotSent": "Ni anfonwyd y gorchymyn i'r derfynell.",
+                "commandUnconfirmed": "Efallai mai dim ond rhan o'r gorchymyn a gyrhaeddodd y derfynell, neu ddim o gwbl. Gwiriwch y derfynell cyn ei anfon eto.",
                 "decreaseFont": "Lleihau maint y ffont (Ctrl+-)",
                 "emptyClickPlus": "Cliciwch {plus} i agor terfynell",
                 "emptySshHint": "neu {ssh} am gragen bell i {host}",

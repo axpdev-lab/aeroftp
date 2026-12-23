@@ -710,7 +710,8 @@
             "resumeConnectConfirm_one": "Повежи се на „{name}“ и настави {count} пренос?",
             "resumeConnectConfirm_many": "Повежи се на „{name}“ и настави преносе ({count})?",
             "badgeServerCopy": "КОПИЈА НА СЕРВЕРУ",
-            "serverCopyObjectsProgress": "Објекти: {done}/{total}"
+            "serverCopyObjectsProgress": "Објекти: {done}/{total}",
+            "resumeEndedByUnlock": "Апликација је откључана или је налог промењен док су се преноси настављали. Преостали нису покренути. Поново их наставите."
         },
         "settings": {
             "title": "Подешавања",
@@ -1350,6 +1351,8 @@
                 "stopShell": "Заустави љуску",
                 "closed": "Терминал затворен.",
                 "commandInsertedReview": "Команда је уметнута у терминал. Притисните Enter за покретање.",
+                "commandNotSent": "Команда није послата у терминал.",
+                "commandUnconfirmed": "Команда је можда стигла у терминал само делимично или уопште није стигла. Проверите терминал пре него што је поново пошаљете.",
                 "decreaseFont": "Смањи величину фонта (Ctrl+-)",
                 "emptyClickPlus": "Кликните {plus} да отворите терминал",
                 "emptySshHint": "или {ssh} за удаљену љуску на {host}",

@@ -710,7 +710,8 @@
             "resumeConnectConfirm_one": "Połącz z „{name}” i wznów {count} transfer?",
             "resumeConnectConfirm_many": "Połącz z „{name}” i wznów transfery ({count})?",
             "badgeServerCopy": "KOPIA NA SERWERZE",
-            "serverCopyObjectsProgress": "Obiekty: {done}/{total}"
+            "serverCopyObjectsProgress": "Obiekty: {done}/{total}",
+            "resumeEndedByUnlock": "Aplikacja została odblokowana lub przełączono konto podczas wznawiania transferów. Pozostałe nie zostały uruchomione. Wznów je ponownie."
         },
         "settings": {
             "title": "Ustawienia",
@@ -1350,6 +1351,8 @@
                 "stopShell": "Zatrzymaj powłokę",
                 "closed": "Terminal zamknięty.",
                 "commandInsertedReview": "Polecenie wstawione do Terminalu. Naciśnij Enter, aby uruchomić.",
+                "commandNotSent": "Polecenie nie zostało wysłane do terminala.",
+                "commandUnconfirmed": "Polecenie mogło dotrzeć do terminala tylko częściowo albo wcale. Sprawdź terminal, zanim wyślesz je ponownie.",
                 "decreaseFont": "Zmniejsz rozmiar czcionki (Ctrl+-)",
                 "emptyClickPlus": "Kliknij {plus}, aby otworzyć terminal",
                 "emptySshHint": "lub {ssh}, aby otworzyć zdalną powłokę na {host}",

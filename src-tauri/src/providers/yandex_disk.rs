@@ -105,6 +105,8 @@ fn yandex_upload_refused(status: reqwest::StatusCode) -> bool {
 
 /// Whether an attempt to send the chunk ending at `chunk_end` cannot have
 /// stored the file: it was turned away, or bytes of the file still follow.
+/// Measured on Yandex Disk on 2026-12-23: an upload over an existing file,
+/// killed after three chunks of five, left that file as it was.
 fn chunk_stored_nothing(refused: bool, chunk_end: u64, total: u64) -> bool {
     refused || chunk_end + 1 < total
 }
