@@ -36,7 +36,7 @@ afterEach(async () => {
 
 describe('the resume records list', () => {
     it('names an S3 destination by the profiles that connect to it, never by its hashes', async () => {
-        expect(await show(s3)).toEqual([['Photos, Backups', 'S3']]);
+        expect(await show(s3)).toEqual([['Photos, Backups', 'S3 · 5b50f5ad-fb09']]);
         expect(host.innerHTML).not.toContain(HOST);
         expect(host.innerHTML).not.toContain(ACCOUNT);
     });
@@ -62,6 +62,23 @@ describe('the resume records list', () => {
             ['drime', 'DrimeCloud'],
             ['nas.example.com', 'WebDav · webdavs · me'],
         ]);
+    });
+
+    it('tells apart two rows of one profile, and forgets the one chosen', async () => {
+        const bridge = { ...s3, profileNames: ['Bridge'] };
+        const other = { ...bridge, host: '77aa00bb'.padEnd(64, 'c') };
+        const rows = await show(bridge, other);
+        expect(rows.map(([name]) => name)).toEqual(['Bridge', 'Bridge']);
+        expect(rows[0][1]).not.toBe(rows[1][1]);
+        const labels = () => [...host.querySelectorAll<HTMLButtonElement>('button[title="settings.resumeForget"]')];
+        expect(new Set(labels().map(b => b.getAttribute('aria-label'))).size).toBe(2);
+        for (const [index, row] of [bridge, other].entries()) {
+            await act(async () => { labels()[index].click(); });
+            await act(async () => { [...host.querySelectorAll('button')].find(b => b.textContent === 'settings.resumeForgetConfirm')!.click(); });
+            expect(invoke).toHaveBeenLastCalledWith('checkpoint_endpoints');
+            const forgotten = invoke.mock.calls.filter(([command]) => command === 'checkpoint_forget_endpoint');
+            expect(forgotten[index][1]).toEqual({ provider: 'S3', protocol: 's3', host: row.host, account: ACCOUNT });
+        }
     });
 
     it('still forgets a named row by its exact stored identity', async () => {

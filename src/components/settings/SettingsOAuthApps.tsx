@@ -93,7 +93,7 @@ const KeyField: React.FC<{ label: string; value: string; placeholder: string; se
                     className={`w-full pl-3 py-2 text-sm rounded-lg border dark:bg-gray-800 dark:border-gray-600 ${secret ? 'pr-16' : 'pr-9'}`}
                 />
                 <div className="absolute right-2 top-1/2 -translate-y-1/2 flex items-center gap-2">
-                    {canCopy && <CopySecretButton value={value} className="inline-flex" />}
+                    {canCopy && <CopySecretButton value={value} className="inline-flex" tabStop />}
                     {secret && (
                         <button
                             data-agent="deny"

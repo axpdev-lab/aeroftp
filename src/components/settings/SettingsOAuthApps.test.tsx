@@ -65,6 +65,16 @@ describe('Settings > OAuth Providers', () => {
         expect(field('secret-dropbox').type).toBe('password');
     });
 
+    it('reaches the copy buttons with Tab, for an id and for a shown secret', async () => {
+        await click(eye('secret-dropbox'));
+        for (const value of ['id-dropbox', 'secret-dropbox']) {
+            const button = copyButton(value)!;
+            expect(button.tabIndex).toBe(0);
+            button.focus();
+            expect(document.activeElement).toBe(button);
+        }
+    });
+
     it('hides a shown secret again after the tab was left', async () => {
         await act(async () => { eye('secret-box').click(); });
         await render(null);

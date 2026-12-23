@@ -83,7 +83,8 @@ pub fn is_hashed_s3(id: &CheckpointDestinationIdentity) -> bool {
 }
 
 /// The identities a saved S3 profile can connect under. One, except for a
-/// local bridge, whose scheme is detected at connect time: both are given.
+/// local bridge, whose scheme and loopback address are settled at connect time
+/// (`reconcile_bridge_endpoint`): the saved address and all it can become.
 /// Empty for another protocol and for a profile that cannot connect.
 fn profile_identities(profile: &Value) -> Vec<EndpointIdentity> {
     let text = |key: &str| {
@@ -133,34 +134,21 @@ fn profile_identities(profile: &Value) -> Vec<EndpointIdentity> {
     }) else {
         return Vec::new();
     };
+    let bridge = config
+        .endpoint
+        .as_deref()
+        .map(crate::local_bridge::possible_bridge_urls)
+        .unwrap_or_default();
     let mut configs = vec![config.clone()];
-    if let Some(endpoint) = config.endpoint.as_deref().and_then(other_bridge_scheme) {
-        configs.push(S3Config {
-            endpoint: Some(endpoint),
-            ..config
-        });
-    }
+    configs.extend(bridge.into_iter().map(|endpoint| S3Config {
+        endpoint: Some(endpoint),
+        ..config.clone()
+    }));
     configs
         .into_iter()
         .filter_map(|config| S3Provider::new(config).ok())
         .map(|provider| provider.endpoint_identity())
         .collect()
-}
-
-/// The endpoint of a local bridge with the other scheme, `None` elsewhere.
-fn other_bridge_scheme(endpoint: &str) -> Option<String> {
-    let url = url::Url::parse(endpoint).ok()?;
-    let port = url.port_or_known_default()?;
-    if !crate::local_bridge::is_local_bridge_authority(url.host_str()?, port) {
-        return None;
-    }
-    let (scheme, rest) = endpoint.split_once("://")?;
-    let other = if scheme.eq_ignore_ascii_case("https") {
-        "http"
-    } else {
-        "https"
-    };
-    Some(format!("{other}://{rest}"))
 }
 
 #[cfg(test)]
@@ -246,6 +234,39 @@ mod tests {
             let names = S3EndpointNames::resolve([&id], &profiles);
             assert_eq!(names.of(&id), ["Bridge"], "{endpoint}");
         }
+    }
+
+    /// The connection replaces the preset's hostname, and `localhost`, with
+    /// the loopback address before it writes its records.
+    #[test]
+    fn a_bridge_saved_by_hostname_is_named_under_its_loopback_address() {
+        for (saved, reached) in [
+            ("https://local.s3.filen.io:1800", "127.0.0.1"),
+            ("http://localhost:1800", "127.0.0.1"),
+            ("http://[::1]:1800", "[::1]"),
+        ] {
+            let profiles = [
+                json!({"name": "Filen", "protocol": "s3", "username": "admin",
+                "providerId": "filen-desktop-s3",
+                "options": {"endpoint": saved, "bucket": "filen"}}),
+            ];
+            for endpoint in [
+                saved.to_string(),
+                format!("http://{reached}:1800"),
+                format!("https://{reached}:1800"),
+            ] {
+                let id = connected(Some(&endpoint), "us-east-1", "admin");
+                let names = S3EndpointNames::resolve([&id], &profiles);
+                assert_eq!(names.of(&id), ["Filen"], "{saved} reached at {endpoint}");
+            }
+        }
+        // The two loopback families can be two different services.
+        let profiles = [json!({"name": "V6", "protocol": "s3", "username": "admin",
+            "options": {"endpoint": "http://[::1]:1800", "bucket": "filen"}})];
+        let v4 = connected(Some("http://127.0.0.1:1800"), "us-east-1", "admin");
+        assert!(S3EndpointNames::resolve([&v4], &profiles)
+            .of(&v4)
+            .is_empty());
     }
 
     #[test]

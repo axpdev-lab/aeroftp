@@ -876,6 +876,15 @@ const App: React.FC = () => {
   // Path of a .aeroftp-keystore opened via OS file association: routes the
   // Settings panel to the Backup tab with the file preloaded (issue #214 pt.4a).
   const [settingsInitialKeystorePath, setSettingsInitialKeystorePath] = useState<string | undefined>(undefined);
+  // The one way to close Settings: what an opening asked for (a tab, a
+  // provider, a file) must not come back at the next ordinary one.
+  const closeSettings = useCallback(() => {
+    setShowSettingsPanel(false);
+    setSettingsInitialTab(undefined);
+    setSettingsInitialAppearanceSubTab(undefined);
+    setSettingsInitialOAuthProvider(undefined);
+    setSettingsInitialKeystorePath(undefined);
+  }, []);
 
   const localFilesInitStarted = useRef(false);  // Guard against re-running init effect
 
@@ -3901,7 +3910,7 @@ const App: React.FC = () => {
       else if (showCyberTools) setShowCyberTools(false);
       else if (showShortcutsDialog) setShowShortcutsDialog(false);
       else if (showAboutDialog) setShowAboutDialog(false);
-      else if (showSettingsPanel) setShowSettingsPanel(false);
+      else if (showSettingsPanel) closeSettings();
       // The input and confirm dialogs answer ESC themselves (useGuardedClose),
       // the confirm through its onCancel: several confirmations are awaited as
       // promises (trash choices, overwrite prompts) and settle only there.
@@ -21272,15 +21281,13 @@ const App: React.FC = () => {
         setShowSettingsPanel(true);
       },
       openAi: () => {
-        setShowSettingsPanel(false);
+        closeSettings();
         setDevToolsOpen(true);
         window.dispatchEvent(new CustomEvent('devtools-panel-solo', { detail: 'agent' }));
         setAiSettingsOpenRequest(true);
       },
       closeAll: () => {
-        setShowSettingsPanel(false);
-        setSettingsInitialTab(undefined);
-        setSettingsInitialAppearanceSubTab(undefined);
+        closeSettings();
         setAiSettingsOpenRequest(false);
       },
       onAiProjection: setAiPublicSettings,
@@ -22491,7 +22498,7 @@ const App: React.FC = () => {
         <SettingsPanel
           isOpen={showSettingsPanel}
           isAppLocked={isAppLocked || accountLockState === 'needed'}
-          onClose={() => { setShowSettingsPanel(false); setSettingsInitialTab(undefined); setSettingsInitialAppearanceSubTab(undefined); setSettingsInitialOAuthProvider(undefined); setSettingsInitialKeystorePath(undefined); }}
+          onClose={closeSettings}
           onOpenCloudPanel={() => setShowCloudPanel(true)}
           onActivityLog={{ logRaw: humanLog.logRaw }}
           initialTab={settingsInitialTab}

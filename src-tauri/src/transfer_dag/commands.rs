@@ -54,12 +54,13 @@ pub async fn checkpoint_endpoints() -> Result<Vec<CheckpointEndpoint>, String> {
         })
 }
 
-fn checkpoint_endpoints_blocking() -> Result<Vec<CheckpointEndpoint>, String> {
+/// Only reads: naming the rows never unlocks an account or migrates anything.
+pub(crate) fn checkpoint_endpoints_blocking() -> Result<Vec<CheckpointEndpoint>, String> {
     let endpoints = TransferCheckpointStore::default_store()?.endpoints()?;
     let names = if endpoints.iter().any(|(id, _, _)| is_hashed_s3(id)) {
         crate::credential_store::CredentialStore::from_cache()
             .and_then(|vault| {
-                crate::user_partitions::mcp_list_active_server_profiles(&vault)
+                crate::user_partitions::read_profiles_without_unlocking(&vault, None)
                     .map_err(|e| warn!("resume records: saved profiles not read: {e}"))
                     .ok()
             })

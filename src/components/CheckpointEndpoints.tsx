@@ -26,10 +26,11 @@ const plain = (value: string) => value.toLowerCase().replace(/[^\p{L}\p{N}]/gu, 
 /** What a row is called, and the smaller line under it. */
 export function describeEndpoint(row: CheckpointEndpoint, unknownS3: string): { name: string; detail: string } {
     if (row.hashed) {
-        // Enough of the two hashes to tell unknown servers apart.
+        // Enough of the two hashes to tell servers apart: also named ones, since
+        // one profile can own two rows (a local bridge over HTTP and HTTPS).
         const code = `${row.host.slice(0, 8)}-${row.account.slice(0, 4)}`;
-        if (row.profileNames?.length) return { name: row.profileNames.join(', '), detail: row.provider };
-        return { name: row.profileNames ? unknownS3 : row.provider, detail: row.profileNames ? `${row.provider} · ${code}` : code };
+        if (!row.profileNames) return { name: row.provider, detail: code };
+        return { name: row.profileNames.join(', ') || unknownS3, detail: `${row.provider} · ${code}` };
     }
     // The protocol often only repeats the provider or the name above it.
     const repeated = [row.provider, row.host].some(value => plain(value) === plain(row.protocol));
@@ -163,7 +164,7 @@ export const CheckpointEndpoints: React.FC = () => {
                                                     disabled={busy === id}
                                                     className="p-1.5 text-gray-400 hover:text-red-600 rounded transition-colors disabled:opacity-50"
                                                     title={t('settings.resumeForget')}
-                                                    aria-label={`${t('settings.resumeForget')}: ${name}`}
+                                                    aria-label={`${t('settings.resumeForget')}: ${name} (${detail})`}
                                                 >
                                                     <Trash2 size={14} />
                                                 </button>

@@ -12537,6 +12537,43 @@ pub fn read_active_profiles_from_db(
     result
 }
 
+/// The saved profiles of the active account, or of the account named `user`,
+/// for a screen that can do without them (the names in the resume list). It
+/// only reads: the database is opened read-only, so nothing is created,
+/// upgraded or migrated, and an account that is locked stays locked
+/// (`USER_LOCKED`), even when its passphrase is at hand.
+///
+/// Before the first move to accounts the legacy list is the only one and
+/// belongs to the one user there is, so it is the answer. After it, that list
+/// mirrors whichever account was active when it was written, so it never
+/// stands in for an account that could not be read: that is an error here.
+pub fn read_profiles_without_unlocking(
+    store: &CredentialStore,
+    user: Option<&str>,
+) -> Result<Vec<Value>, String> {
+    let db_path = cli_db_path()?;
+    let has_db = db_path
+        .try_exists()
+        .map_err(|e| format!("Find user partitions DB: {e}"))?;
+    if !has_db && user.is_none() {
+        return read_legacy_server_profiles_blob(store);
+    }
+    let conn = Connection::open_with_flags(
+        &db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|e| format!("Open user partitions DB: {e}"))?;
+    let user_id = match user {
+        Some(name) => find_user_by_name(&conn, name)?.id,
+        None if !legacy_payloads_moved(&conn)? => return read_legacy_server_profiles_blob(store),
+        None => active_user_id(&conn)?.ok_or_else(|| "NO_ACTIVE_USER".to_string())?,
+    };
+    let mut root_key = store.derive_user_partition_wrapping_key();
+    let result = list_server_profiles_for(&conn, &root_key, user_id);
+    root_key.zeroize();
+    result
+}
+
 /// Read server profiles for a specific user id without touching
 /// `active_user_id`. Used by the CLI when `--user <name>` scopes a single
 /// invocation to a partition without persisting the switch.
@@ -13124,9 +13161,12 @@ pub fn cli_relocate_server_profile(
 /// or `Err("USER_NOT_FOUND: <name>")` if the canonical lookup fails.
 pub fn cli_find_user_by_name(store: &CredentialStore, name: &str) -> Result<UserMetadata, String> {
     init_or_migrate_cli(store)?;
-    let conn = open_cli_for(store)?;
+    find_user_by_name(&open_cli_for(store)?, name)
+}
+
+fn find_user_by_name(conn: &Connection, name: &str) -> Result<UserMetadata, String> {
     let (_, canonical) = normalize_name(name)?;
-    let users = list_users(&conn)?;
+    let users = list_users(conn)?;
     users
         .into_iter()
         .find(|u| {
@@ -16087,6 +16127,134 @@ mod tests {
         (
             env, guard, root_guard, temporary, store, conn, root, user_id,
         )
+    }
+
+    /// The resume list of the app only reads. An account locked by a
+    /// passphrase stays locked with `AEROFTP_USER_PASSPHRASE` in the
+    /// environment, a wrong one there is not counted as an attempt, and its
+    /// rows have no name; once the user unlocks it, they have one.
+    #[test]
+    fn the_resume_list_names_rows_without_unlocking_the_account() {
+        use crate::transfer_dag::commands::checkpoint_endpoints_blocking;
+        use crate::transfer_dag::{
+            CheckpointDestinationIdentity, CheckpointLayout, CheckpointSourceIdentity,
+            TransferCheckpointStore,
+        };
+        let (_env, _guard, _root, _tmp, store, mut conn, root, _legacy) =
+            atomic_save_fixture("resume-list-pass");
+        let user = create_user(&mut conn, &root, "Carol", None, None, Some("carol-pass"))
+            .unwrap()
+            .id;
+        unlock_user(&conn, &root, user, Some("carol-pass")).unwrap();
+        let profile = json!({"id": "srv_a", "name": "Photos", "protocol": "s3",
+            "username": "KEY-A",
+            "options": {"endpoint": "https://minio.example.com:9000", "bucket": "one"}});
+        replace_server_profiles_for(&mut conn, &root, user, &[profile]).unwrap();
+        clear_user_session();
+
+        let config =
+            crate::providers::S3Config::from_provider_config(&crate::providers::ProviderConfig {
+                name: String::new(),
+                provider_type: crate::providers::ProviderType::S3,
+                host: String::new(),
+                port: None,
+                username: Some("KEY-A".into()),
+                password: None,
+                initial_path: None,
+                extra: std::collections::HashMap::from([
+                    ("bucket".to_string(), "one".to_string()),
+                    (
+                        "endpoint".to_string(),
+                        "https://minio.example.com:9000".to_string(),
+                    ),
+                ]),
+            })
+            .unwrap();
+        let identity = crate::providers::StorageProvider::endpoint_identity(
+            &crate::providers::S3Provider::new(config).unwrap(),
+        );
+        TransferCheckpointStore::default_store()
+            .unwrap()
+            .open_or_create(
+                CheckpointSourceIdentity {
+                    local_path: "/a".into(),
+                    size: 1,
+                    modified_unix_nanos: None,
+                    file_id: None,
+                },
+                CheckpointDestinationIdentity {
+                    provider: "S3".into(),
+                    protocol: identity.protocol,
+                    host: identity.host,
+                    account: identity.account,
+                    remote_path: "/a".into(),
+                },
+                CheckpointLayout {
+                    total_size: 1,
+                    total_parts: 1,
+                    preferred_part_size: 1,
+                },
+            )
+            .unwrap();
+        let names = || {
+            let rows = checkpoint_endpoints_blocking().unwrap();
+            assert_eq!(rows.len(), 1);
+            rows[0].profile_names.clone()
+        };
+        let database = || std::fs::read(cli_db_path().unwrap()).unwrap();
+
+        let before = database();
+        for passphrase in ["carol-pass", "not-the-passphrase"] {
+            std::env::set_var("AEROFTP_USER_PASSPHRASE", passphrase);
+            let listed = names();
+            std::env::remove_var("AEROFTP_USER_PASSPHRASE");
+            assert_eq!(listed, None, "{passphrase}");
+            assert_eq!(session_user_id(), None, "{passphrase}");
+        }
+        assert!(
+            database() == before,
+            "listing changed the accounts database"
+        );
+
+        unlock_user(&conn, &root, user, Some("carol-pass")).unwrap();
+        assert_eq!(names(), Some(vec!["Photos".to_string()]));
+        clear_user_session();
+        drop(store);
+    }
+
+    /// Before the first move to accounts the legacy list is the user's own and
+    /// is read as it is; the database is neither created nor upgraded for it.
+    /// After the move it never stands in for an account.
+    #[test]
+    fn a_passive_profile_read_uses_the_legacy_list_only_before_accounts() {
+        let _env = crate::test_env::lock();
+        let _guard = test_lock();
+        let temporary = tempfile::tempdir().unwrap();
+        let _root = LegacyStoreDataRoot::new(temporary.path());
+        let store = throwaway_vault(temporary.path());
+        store
+            .store(
+                "config_server_profiles",
+                r#"[{"id":"srv_l","name":"Legacy"}]"#,
+            )
+            .unwrap();
+        let db = cli_db_path().unwrap();
+        let listed = read_profiles_without_unlocking(&store, None).unwrap();
+        assert_eq!(listed[0]["name"], "Legacy");
+        assert!(!db.exists(), "a read created the accounts database");
+
+        drop(open_or_init_path(db.clone()).unwrap());
+        let listed = read_profiles_without_unlocking(&store, None).unwrap();
+        assert_eq!(listed[0]["name"], "Legacy");
+
+        let conn = open_or_init_path(db).unwrap();
+        let tx = conn.unchecked_transaction().unwrap();
+        upsert_global_state(&tx, SCHEMA_VERSION_KEY, SCHEMA_VERSION, now_ms()).unwrap();
+        tx.commit().unwrap();
+        assert_eq!(
+            read_profiles_without_unlocking(&store, None).unwrap_err(),
+            "NO_ACTIVE_USER"
+        );
     }
 
     /// A revision made stale by another writer is refused even when the save

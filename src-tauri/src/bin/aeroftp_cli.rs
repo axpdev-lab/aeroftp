@@ -14756,6 +14756,21 @@ fn open_vault_without_asking(
     open_vault_asking(cli, Asking::Never)
 }
 
+/// [`open_vault_without_asking`] for a command that only reads: a computer
+/// with no vault is left without one, and the accounts database is not
+/// created, upgraded or migrated.
+fn open_vault_to_read(
+    cli: &Cli,
+) -> Result<ftp_client_gui_lib::credential_store::CredentialStore, String> {
+    use ftp_client_gui_lib::credential_store::CredentialStore;
+    if !CredentialStore::vault_exists() {
+        return Err("there is no vault on this computer".to_string());
+    }
+    vault_once(CredentialStore::from_cache, || {
+        unlock_vault(cli, Asking::Never)
+    })
+}
+
 fn open_vault_asking(
     cli: &Cli,
     asking: Asking,
@@ -57445,8 +57460,8 @@ const TRASH_UNSUPPORTED: &str =
 /// works for a server you can no longer reach.
 ///
 /// An S3 destination is stored as two hashes, so `list` names the saved profiles
-/// that connect to it when the vault opens without asking for anything, and
-/// lists the records without names otherwise.
+/// that connect to it when they can be read ([`profiles_to_name_checkpoints`]),
+/// and lists the records without names otherwise.
 fn cmd_checkpoints_list(cli: &Cli, format: OutputFormat) -> i32 {
     use ftp_client_gui_lib::transfer_dag::endpoint_names::{is_hashed_s3, S3EndpointNames};
     let store = match ftp_client_gui_lib::transfer_dag::TransferCheckpointStore::default_store() {
@@ -57464,9 +57479,8 @@ fn cmd_checkpoints_list(cli: &Cli, format: OutputFormat) -> i32 {
         }
     };
     let names = if endpoints.iter().any(|(id, _, _)| is_hashed_s3(id)) {
-        open_vault_without_asking(cli)
-            .and_then(|vault| load_active_user_profiles_with_account(cli, &vault))
-            .map(|(profiles, _)| {
+        profiles_to_name_checkpoints(cli)
+            .map(|profiles| {
                 S3EndpointNames::resolve(endpoints.iter().map(|(id, _, _)| id), &profiles)
             })
             .map_err(|e| eprintln!("Note: S3 profiles not named, saved profiles not read: {e}"))
@@ -57515,6 +57529,22 @@ fn cmd_checkpoints_list(cli: &Cli, format: OutputFormat) -> i32 {
         );
     }
     0
+}
+
+/// The saved profiles `checkpoints list` names its rows by. Listing only
+/// reads: it asks for nothing, creates no vault, unlocks no account and
+/// migrates nothing, so a profile list that would need any of these is an
+/// error here and the rows stay unnamed.
+fn profiles_to_name_checkpoints(cli: &Cli) -> Result<Vec<serde_json::Value>, String> {
+    let vault = open_vault_to_read(cli)?;
+    ftp_client_gui_lib::user_partitions::read_profiles_without_unlocking(
+        &vault,
+        cli.user.as_deref(),
+    )
+    .map_err(|e| match e.as_str() {
+        "USER_LOCKED" => "the account is locked, and listing does not unlock it".to_string(),
+        _ => e,
+    })
 }
 
 fn cmd_checkpoints_forget(
@@ -93453,6 +93483,125 @@ mod tests {
                 ("AEROFTP_MASTER_PASSWORD", "test-vault-master-password"),
             ],
         );
+    }
+
+    /// Runs `check` in a child with its own data root and a vault that opens
+    /// from the environment alone.
+    fn in_checkpoint_list_child(test: &str, check: fn()) {
+        const CHILD: &str = "AEROFTP_CLI_TEST_CHECKPOINT_LIST_CHILD";
+        if std::env::var(CHILD).is_ok() {
+            assert_child_data_root_is_private();
+            on_big_stack(check);
+            return;
+        }
+        let root = crate::isolated_cli::root();
+        assert_child_finishes_in(root.path(), &format!("tests::{test}"), &[(CHILD, "1")]);
+    }
+
+    fn checkpoint_list_cli() -> Cli {
+        let mut cli = test_cli();
+        cli.master_password = std::env::var("AEROFTP_MASTER_PASSWORD").ok();
+        cli
+    }
+
+    /// `checkpoints list` with a protected account: the vault opens by itself,
+    /// the account does not. Its profiles stay unread with a reason, even with
+    /// the passphrase at hand, and the account stays locked.
+    #[test]
+    fn checkpoints_list_leaves_a_protected_account_locked() {
+        in_checkpoint_list_child("checkpoints_list_leaves_a_protected_account_locked", || {
+            use ftp_client_gui_lib::user_partitions as up;
+            let mut cli = checkpoint_list_cli();
+            let store = open_vault(&cli).expect("open CLI test vault");
+            let user = up::cli_create_user(&store, "Carol", None, None, Some("carol-pass"))
+                .unwrap()
+                .id;
+            up::cli_unlock_user(&store, user, Some("carol-pass")).unwrap();
+            up::cli_lock_session();
+            for passphrase in [Some("carol-pass"), Some("wrong"), None] {
+                cli.user_passphrase = passphrase.map(str::to_string);
+                let before = std::fs::read(up::cli_db_path().unwrap()).unwrap();
+                let error = profiles_to_name_checkpoints(&cli).unwrap_err();
+                assert!(error.contains("the account is locked"), "{error}");
+                assert_eq!(
+                    up::ensure_credential_user_unlocked(user).unwrap_err(),
+                    "USER_LOCKED"
+                );
+                assert!(before == std::fs::read(up::cli_db_path().unwrap()).unwrap());
+            }
+        });
+    }
+
+    /// The legacy list mirrors whichever account was active when it was
+    /// written: when the account's own list cannot be read, no name comes from
+    /// it and nobody is told that no profile uses a server.
+    #[test]
+    fn checkpoints_list_never_names_from_the_legacy_list_of_an_unread_account() {
+        in_checkpoint_list_child(
+            "checkpoints_list_never_names_from_the_legacy_list_of_an_unread_account",
+            || {
+                use ftp_client_gui_lib::user_partitions as up;
+                let cli = checkpoint_list_cli();
+                let store = open_vault(&cli).expect("open CLI test vault");
+                let user = up::cli_get_active_user(&store).unwrap().unwrap().id;
+                let own = [serde_json::json!({"id": "srv-own", "name": "Own"})];
+                up::cli_replace_server_profiles_for_user(&store, user, &own).unwrap();
+                store
+                    .store(
+                        "config_server_profiles",
+                        r#"[{"id":"srv-other","name":"Another account"}]"#,
+                    )
+                    .unwrap();
+                let listed = profiles_to_name_checkpoints(&cli).unwrap();
+                assert_eq!(listed[0]["name"], "Own");
+
+                let conn = rusqlite::Connection::open(up::cli_db_path().unwrap()).unwrap();
+                conn.execute("UPDATE server_profiles SET encrypted_blob = x'00'", [])
+                    .unwrap();
+                assert!(profiles_to_name_checkpoints(&cli).is_err());
+                // The commands that need a list keep their fallback.
+                let (fallback, account) =
+                    load_active_user_profiles_with_account(&cli, &store).unwrap();
+                assert_eq!(
+                    (fallback[0]["name"].as_str(), account),
+                    (Some("Another account"), None)
+                );
+            },
+        );
+    }
+
+    /// Listing only reads: a computer without a vault gets none, and an
+    /// accounts database from an older build is not upgraded.
+    #[test]
+    fn checkpoints_list_creates_and_upgrades_nothing() {
+        in_checkpoint_list_child("checkpoints_list_creates_and_upgrades_nothing", || {
+            use ftp_client_gui_lib::credential_store::CredentialStore;
+            use ftp_client_gui_lib::user_partitions as up;
+            let cli = checkpoint_list_cli();
+            let error = profiles_to_name_checkpoints(&cli).unwrap_err();
+            assert!(error.contains("no vault"), "{error}");
+            assert!(!CredentialStore::vault_exists());
+            assert!(!up::cli_db_path().unwrap().exists());
+
+            drop(open_vault(&cli).expect("open CLI test vault"));
+            let conn = rusqlite::Connection::open(up::cli_db_path().unwrap()).unwrap();
+            let changed = conn
+                .execute(
+                    "UPDATE global_state SET value = '4' WHERE key = 'schema_version'",
+                    [],
+                )
+                .unwrap();
+            assert_eq!(changed, 1);
+            profiles_to_name_checkpoints(&cli).expect("an older list is still readable");
+            let version: String = conn
+                .query_row(
+                    "SELECT value FROM global_state WHERE key = 'schema_version'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(version, "4");
+        });
     }
 
     /// T4 / F2: a CLI connect of a profile whose stored answer is "present"
