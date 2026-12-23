@@ -1785,6 +1785,9 @@ impl S3Config {
             .to_string();
 
         let (endpoint, path_style) = s3_endpoint_and_path_style(config);
+        if endpoint.is_none() {
+            refuse_s3_preset_without_endpoint(config)?;
+        }
         if let Some(zone) = endpoint.as_deref().and_then(mega_s4_zone) {
             let allowed = mega_s4_regions(zone);
             if !allowed.contains(&region.as_str()) {
@@ -1949,6 +1952,46 @@ fn s3_provider_id(config: &ProviderConfig) -> Option<&str> {
     })
 }
 
+/// Refuses a service preset (Neon, MinIO, Storj, ...) that reached the config
+/// with no endpoint. `S3Provider::endpoint` would build Amazon's host from the
+/// region, so a bucket Fetch on a Neon form with the endpoint still empty was
+/// signed with the Neon key, sent to Amazon, and answered with Amazon's
+/// `InvalidAccessKeyId`. Checked here, where every surface builds its config,
+/// so nothing is signed for connect, Fetch, the CLI, the MCP or a sync.
+pub(crate) fn refuse_s3_preset_without_endpoint(
+    config: &ProviderConfig,
+) -> Result<(), ProviderError> {
+    match s3_provider_id(config).and_then(s3_preset_without_endpoint_reason) {
+        Some(reason) => Err(ProviderError::InvalidConfig(reason)),
+        None => Ok(()),
+    }
+}
+
+/// Why an S3 profile on this preset cannot go anywhere without an endpoint, or
+/// `None` where Amazon's own host is the right answer (Amazon S3, the generic
+/// tile, no preset). One reason for the connection and for every profile
+/// export: an exported entry with no endpoint would send this service's key to
+/// Amazon from the other tool.
+pub(crate) fn s3_preset_without_endpoint_reason(provider_id: &str) -> Option<String> {
+    let preset = crate::connection_manifest::preset(provider_id)
+        .filter(|_| crate::connection_manifest::s3_preset_needs_endpoint(provider_id))?;
+    let takes_account_id = preset
+        .defaults
+        .get("endpointTemplate")
+        .and_then(|template| template.as_str())
+        .is_some_and(|template| template.contains("{accountId}"));
+    let field = if takes_account_id {
+        "Account ID"
+    } else {
+        "Endpoint"
+    };
+    Some(format!(
+        "S3 endpoint required: this {} profile has no endpoint, so there is no server to ask. \
+         Fill in the {field} field.",
+        preset.id
+    ))
+}
+
 /// Whether `mkdir` should skip the zero-byte `key/` directory marker.
 ///
 /// An explicit `s3_dir_markers` wins: `false` skips the marker on any preset
@@ -1979,11 +2022,9 @@ pub(crate) fn s3_endpoint_and_path_style(config: &ProviderConfig) -> (Option<Str
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
     let endpoint_raw = explicit_endpoint.or_else(|| {
-        if !config.host.is_empty() && config.host != "s3.amazonaws.com" {
-            Some(config.host.trim().to_string())
-        } else {
-            None
-        }
+        // Blank after trimming is no host: it used to become the endpoint "".
+        let host = config.host.trim();
+        (!host.is_empty() && host != "s3.amazonaws.com").then(|| host.to_string())
     });
     // Only whether each field is set: a server field or an explicit endpoint
     // can carry a connection-string parameter, which must stay out of the log.
@@ -4142,11 +4183,118 @@ mod tests {
 }
 
 #[cfg(test)]
+mod s3_preset_without_endpoint_tests {
+    use super::*;
+
+    fn build(provider_id: &str, host: &str, extra: &[(&str, &str)]) -> Result<S3Config, String> {
+        let mut map = std::collections::HashMap::from([
+            ("provider_id".to_string(), provider_id.to_string()),
+            ("bucket".to_string(), "b".to_string()),
+            // A real AWS region: the guard on `auto` and empty regions in
+            // `S3Provider` does not stop this one.
+            ("region".to_string(), "eu-central-1".to_string()),
+        ]);
+        for (key, value) in extra {
+            map.insert(key.to_string(), value.to_string());
+        }
+        S3Config::from_provider_config(&ProviderConfig {
+            name: "test".to_string(),
+            provider_type: ProviderType::S3,
+            host: host.to_string(),
+            port: None,
+            username: Some("key".to_string()),
+            password: Some("secret".to_string()),
+            initial_path: None,
+            extra: map,
+        })
+        .map_err(|error| error.to_string())
+    }
+
+    /// Every S3 preset of the manifest, so a new one is covered on arrival.
+    #[test]
+    fn no_service_preset_falls_back_to_amazon() {
+        let mut refused = Vec::new();
+        for preset in &crate::connection_manifest::manifest().presets {
+            if preset.protocol != "s3" || preset.generic || preset.id == "amazon-s3" {
+                continue;
+            }
+            for (host, endpoint) in [("", ""), ("  ", "  "), ("s3.amazonaws.com", "")] {
+                let error = build(&preset.id, host, &[("endpoint", endpoint)])
+                    .err()
+                    .unwrap_or_else(|| panic!("{} went on without an endpoint", preset.id));
+                assert!(
+                    error.contains("S3 endpoint required"),
+                    "{}: {error}",
+                    preset.id
+                );
+            }
+            refused.push(preset.id.as_str());
+        }
+        for id in [
+            "backblaze",
+            "idrive-e2",
+            "minio",
+            "neon-s3",
+            "oracle-cloud",
+            "storj",
+        ] {
+            assert!(refused.contains(&id), "{id} left the manifest");
+        }
+    }
+
+    #[test]
+    fn the_refusal_names_the_field_to_fill_in() {
+        assert!(build("neon-s3", "", &[])
+            .unwrap_err()
+            .contains("Endpoint field"));
+        assert!(build("cloudflare-r2", "", &[])
+            .unwrap_err()
+            .contains("Account ID field"));
+    }
+
+    #[test]
+    fn an_alias_of_a_preset_is_refused_too() {
+        let (alias, _) = crate::connection_manifest::manifest()
+            .preset_aliases
+            .iter()
+            .find(|(_, id)| crate::connection_manifest::s3_preset_needs_endpoint(id))
+            .expect("an S3 preset with an alias");
+        assert!(build(alias, "", &[]).is_err(), "{alias}");
+    }
+
+    /// Amazon S3 and the generic tile keep the endpoint built from the region,
+    /// and a preset whose endpoint is typed or sits in the host is let through.
+    #[test]
+    fn amazon_generic_and_filled_in_presets_still_build() {
+        for id in ["amazon-s3", "custom-s3"] {
+            assert_eq!(build(id, "", &[]).expect(id).endpoint, None, "{id}");
+        }
+        let typed = build("neon-s3", "", &[("endpoint", "https://s3.example.test")]);
+        assert_eq!(
+            typed.unwrap().endpoint.as_deref(),
+            Some("https://s3.example.test")
+        );
+        let in_host = build("minio", "minio.example.test", &[]);
+        assert_eq!(
+            in_host.unwrap().endpoint.as_deref(),
+            Some("https://minio.example.test")
+        );
+    }
+}
+
+#[cfg(test)]
 mod s3_config_assume_role_tests {
     use super::*;
     use secrecy::ExposeSecret;
 
-    fn s3_cfg(extra: std::collections::HashMap<String, String>) -> S3Config {
+    fn s3_cfg(mut extra: std::collections::HashMap<String, String>) -> S3Config {
+        // Every surface stamps the Filen Desktop preset's own endpoint; without
+        // one the config is refused.
+        if extra.values().any(|value| value == "filen-desktop-s3") {
+            extra
+                .entry("endpoint".to_string())
+                .or_insert_with(|| "https://local.s3.filen.io:1800".to_string());
+        }
         let config = ProviderConfig {
             name: "test".to_string(),
             provider_type: ProviderType::S3,

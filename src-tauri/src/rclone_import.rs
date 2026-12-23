@@ -6319,7 +6319,14 @@ pub fn export_rclone(
                 let resolved_endpoint = endpoint_from_opts
                     .or_else(|| {
                         let h = server.host.trim();
-                        if h.is_empty() {
+                        // Amazon's host on a service preset is no endpoint,
+                        // as the connection reads it.
+                        if h.is_empty()
+                            || (h == "s3.amazonaws.com"
+                                && crate::connection_manifest::s3_preset_needs_endpoint(
+                                    provider_id,
+                                ))
+                        {
                             None
                         } else {
                             Some(h.to_string())
@@ -6346,6 +6353,23 @@ pub fn export_rclone(
                             "",
                         )
                     });
+
+                // A service preset with no endpoint anywhere: rclone would
+                // send this service's key to Amazon. The connection refuses
+                // the profile, so the export skips it with the same reason.
+                if resolved_endpoint.is_none() {
+                    if let Some(reason) =
+                        crate::providers::types::s3_preset_without_endpoint_reason(provider_id)
+                    {
+                        output.push_str(&format!(
+                            "# skipped profile '{}': {}\n\n",
+                            sanitized, reason
+                        ));
+                        outcome.skip(&server.name, &reason);
+                        names.release(&remote_name);
+                        continue;
+                    }
+                }
 
                 // Fastly signs with the host label as the region. A parsable
                 // endpoint wins over a mismatched stored value; otherwise the
@@ -6535,6 +6559,7 @@ pub fn export_rclone(
                         sanitized, reason
                     ));
                     outcome.skip(&server.name, &reason);
+                    names.release(&remote_name);
                     continue;
                 }
                 // Nextcloud-derived presets (TAB.DIGITAL, FeliCloud, Murena,
@@ -6614,6 +6639,7 @@ pub fn export_rclone(
                             sanitized, reason
                         ));
                         outcome.skip(&server.name, &reason);
+                        names.release(&remote_name);
                         continue;
                     }
                 };

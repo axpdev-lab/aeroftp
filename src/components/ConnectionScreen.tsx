@@ -6565,6 +6565,7 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
                                             server={connectionParams.server}
                                             port={connectionParams.port}
                                             onEndpointReset={(options, port) => onConnectionParamsChange({ ...connectionParams, options, port })}
+                                            onEndpointCleared={(options) => onConnectionParamsChange({ ...connectionParams, server: '', options })}
                                             onChange={(options) => onConnectionParamsChange({ ...connectionParams, options })}
                                             disabled={loading}
                                             onBrowseKeyFile={isSshProtocol(protocol) ? handleBrowseSshKey : undefined}

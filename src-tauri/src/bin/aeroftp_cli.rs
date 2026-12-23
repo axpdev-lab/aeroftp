@@ -47028,6 +47028,7 @@ async fn cmd_export_filezilla(
             username: p.username.clone(),
             protocol: Some(p.protocol.clone()),
             options: p.options.clone(),
+            provider_id: p.provider_id.clone(),
             initial_path: p.initial_path.clone(),
         })
         .collect();

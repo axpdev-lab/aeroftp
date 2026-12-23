@@ -1086,7 +1086,7 @@ pub fn apply_s3_profile_defaults(
     provider_id: Option<&str>,
     host: &str,
 ) -> Option<String> {
-    let provider_id = provider_id?;
+    let provider_id = provider_id?.trim();
     extra.insert(S3_PROVIDER_ID_META_KEY.to_string(), provider_id.to_string());
 
     // The explicit endpoint, if any: the stored option first, then a non-AWS
