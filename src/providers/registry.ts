@@ -141,8 +141,11 @@ export const s3TemplateParams = (
     options?: { accountId?: unknown; jurisdiction?: unknown } | null,
 ): Record<string, string> | undefined => {
     const params: Record<string, string> = {};
-    if (options?.accountId) params.accountId = String(options.accountId);
-    if (options?.jurisdiction) params.jurisdiction = String(options.jurisdiction);
+    // Blank after trimming is no value: a space must not become a host label.
+    const accountId = String(options?.accountId ?? '').trim();
+    const jurisdiction = String(options?.jurisdiction ?? '').trim();
+    if (accountId) params.accountId = accountId;
+    if (jurisdiction) params.jurisdiction = jurisdiction;
     return Object.keys(params).length ? params : undefined;
 };
 
