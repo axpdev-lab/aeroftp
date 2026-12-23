@@ -1398,7 +1398,7 @@ describe('every reply applied belongs to the operation that asked', () => {
         ["const schedule = await invoke<Record<string, unknown>>('get_sync_schedule_cmd');", 'asked === configOperation.current'],
         ["await invoke('save_sync_schedule_cmd', {", TAB_ASKED],
         ["await invoke('trigger_cloud_sync');", null, 'the status read follows, nothing of the configuration'],
-        ["const st = await invoke<CloudSyncStatus>('get_cloud_status')", null, 'the status shown, which no configuration reply replaces'],
+        ["const st = await invoke<CloudSyncStatus>('get_cloud_status')", TAB_ASKED],
         ['const result = await invoke<CloudConfig>(cmd);', TAB_ASKED],
         ["const result = await invoke<string>('install_shell_extension_cmd');", null, 'the shell integration, not the AeroCloud configuration'],
         ["const result = await invoke<string>('uninstall_shell_extension_cmd');", null, 'the shell integration, not the AeroCloud configuration'],
@@ -1538,6 +1538,36 @@ describe('every AeroCloud settings save carries the configuration it was edited 
         expect(badge()).toBe('cloud.idle');
         await toggle();
         expect(badge()).toBe('cloud.paused');
+    });
+
+    it('in the settings tab: a status Sync Now read before Pause and Resume is dropped', async () => {
+        (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
+        const cfg = {
+            enabled: true, paused: false, cloud_name: 'c', local_folder: '/local', remote_folder: '/r', server_profile: 'nas',
+            sync_interval_secs: 300, sync_on_change: true, sync_on_startup: false, exclude_patterns: [] as string[],
+            conflict_strategy: 'ask_user', public_url_base: null, protocol_type: 'sftp', last_sync: null,
+        };
+        let late: ((status: { type: string }) => void) | null = null;
+        let hold = false;
+        mocks.invoke.mockImplementation(async (command: string) => {
+            if (command === 'get_cloud_config') return cfg;
+            if (command === 'get_cloud_status') return hold ? new Promise(resolve => { late = resolve; }) : { type: 'idle' };
+            if (command === 'pause_aerocloud') return { ...cfg, paused: true };
+            if (command === 'resume_aerocloud') return cfg;
+            return null;
+        });
+        host = document.createElement('div'); document.body.append(host); root = createRoot(host);
+        await React.act(async () => root!.render(<SettingsAeroCloudTab onClose={vi.fn()} />));
+        const badge = () => host!.querySelector('span.text-xs.font-medium[class*="-500"]')?.textContent;
+        const click = async (title: string) => React.act(async () => host!.querySelector<HTMLButtonElement>(`button[title="${title}"]`)!.click());
+        hold = true;
+        await React.act(async () => [...host!.querySelectorAll('button')].find(b => b.textContent?.includes('cloud.syncNow'))!.click());
+        expect(late).not.toBeNull();
+        await click('cloud.pause');
+        await click('cloud.resume');
+        expect(badge()).toBe('cloud.idle');
+        await React.act(async () => late!({ type: 'paused' }));
+        expect(badge()).toBe('cloud.idle');
     });
 
     it('in the settings tab: a folder placed since the read is kept, and a refused save is shown', async () => {

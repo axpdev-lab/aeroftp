@@ -158,7 +158,10 @@ export const SettingsAeroCloudTab: React.FC<SettingsAeroCloudTabProps> = ({
     setSyncing(true);
     try {
       await invoke('trigger_cloud_sync');
+      const asked = configOperation.current;
       const st = await invoke<CloudSyncStatus>('get_cloud_status').catch(() => null);
+      // Paused or resumed meanwhile: the reply is of before.
+      if (asked !== configOperation.current) return;
       setStatus(st);
     } catch (e) {
       console.error('Sync trigger failed:', e);
