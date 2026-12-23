@@ -999,6 +999,9 @@ impl RusshRawStream {
                 match message {
                     Some(ChannelMsg::Failure) => break refused(channel).await,
                     None | Some(ChannelMsg::Close) => {
+                        if sent_at_the_end(send.as_mut()).await {
+                            return Ok(());
+                        }
                         break AerorsyncError::transport(
                             "russh channel.data: the command ended before it read its input",
                         );
@@ -1015,8 +1018,24 @@ impl RusshRawStream {
 }
 
 /// How many messages are kept for the reader while a write waits for room. Past
-/// that they stay with russh, whose own queue is bounded.
+/// that they stay in russh's queue, and once that is full too, russh waits for
+/// the reader and sends nothing more.
 const EARLY_MESSAGES: usize = 64;
+
+/// How long a send may still take once the command has ended.
+const LAST_SEND_LIMIT: Duration = Duration::from_millis(250);
+
+/// Whether the send goes through although the command has ended. A server may
+/// close right after the last bytes of a session that went well, while the send
+/// waits for something other than room, such as russh's queue.
+async fn sent_at_the_end(
+    send: impl std::future::Future<Output = Result<(), russh::Error>>,
+) -> bool {
+    matches!(
+        tokio::time::timeout(LAST_SEND_LIMIT, send).await,
+        Ok(Ok(()))
+    )
+}
 
 /// Append raw channel bytes when the existing wire-dump diagnostic is
 /// enabled. Unlike the annotated preamble dumps this preserves exact
@@ -3208,6 +3227,21 @@ mod tests {
                 .expect_err("nothing takes the bytes");
             assert!(err.detail.contains(expected), "{err}");
         }
+    }
+
+    /// A session that went well may be closed while its last bytes are being
+    /// sent. Bytes the server made no room for still count as not sent.
+    #[tokio::test]
+    async fn a_send_that_completes_as_the_command_ends_is_sent() {
+        assert!(
+            sent_at_the_end(async {
+                tokio::time::sleep(LAST_SEND_LIMIT / 10).await;
+                Ok(())
+            })
+            .await
+        );
+        assert!(!sent_at_the_end(async { Err(russh::Error::SendError) }).await);
+        assert!(!sent_at_the_end(std::future::pending()).await);
     }
 
     /// Sends a line as the command starts, before it reads anything.
