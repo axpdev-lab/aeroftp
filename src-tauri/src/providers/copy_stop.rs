@@ -247,7 +247,7 @@ pub(crate) mod fixture {
                 let (log, answer) = (Arc::clone(&log), Arc::clone(&answer));
                 async move {
                     let (method, uri) = (req.method().clone(), req.uri().clone());
-                    let body = axum::body::to_bytes(req.into_body(), 1 << 20)
+                    let body = axum::body::to_bytes(req.into_body(), 1 << 24)
                         .await
                         .unwrap();
                     let line = format!("{method} {uri} {}", String::from_utf8_lossy(&body));
@@ -426,7 +426,8 @@ mod tests {
         })
         .await;
         let closed = refusal::BoundRefusal::bind();
-        for (url, sent) in [(base, 1), (format!("http://{}", closed.addr()), 0)] {
+        let refused = format!("http://{}", closed.addr());
+        for (url, sent) in [(&base, 1), (&refused, 0)] {
             seen.stop_on(None);
             let client = reqwest::Client::builder().no_proxy().build().unwrap();
             let builds = AtomicU32::new(0);
@@ -434,11 +435,13 @@ mod tests {
             let upload = async {
                 let answer = send_rebuilt_async(
                     || async {
-                        if builds.fetch_add(1, Ordering::SeqCst) == 1 {
-                            seen.press_stop();
-                            tokio::time::sleep(STOP_CHECK * 3).await;
+                        if builds.fetch_add(1, Ordering::SeqCst) == 0 {
+                            return Ok(client.post(url).body("contents"));
                         }
-                        Ok(client.post(&url).body("contents"))
+                        seen.press_stop();
+                        tokio::time::sleep(STOP_CHECK * 3).await;
+                        // This one answers: sent, it would be counted.
+                        Ok(client.post(&base).body("contents"))
                     },
                     &config,
                     |error| ProviderError::NetworkError(error.to_string()),

@@ -4710,6 +4710,34 @@ mod tests {
         );
     }
 
+    /// The same for a Keystone login (CodeRabbit on #1752).
+    #[tokio::test]
+    async fn a_renewed_keystone_login_retires_the_token_before_it() {
+        use crate::providers::copy_stop::fixture;
+        let (origin, _) = fixture::serve(|_, _| {
+            fixture::reply(
+                200,
+                r#"{"access":{"token":{"id":"tok-NEW-123456"},"serviceCatalog":[{"type":"object-store","endpoints":[{"publicURL":"http://127.0.0.1/v1/AUTH_a"}]}]}}"#,
+            )
+        })
+        .await;
+        let mut provider = cleartext_opted_in_provider();
+        provider.auth = Some(SwiftAuth {
+            token: SecretString::from("tok-OLD-123456".to_string()),
+            storage_url: format!("{origin}/v1/AUTH_a"),
+            obtained_at: Instant::now(),
+        });
+        provider.auth_keystone_v2(&origin).await.expect("login");
+        assert_eq!(
+            provider.withhold_session("tok-OLD-123456 tok-NEW-123456"),
+            "[REDACTED] [REDACTED]"
+        );
+        let values = provider.session_values().expect("session values");
+        for token in ["tok-OLD-123456", "tok-NEW-123456"] {
+            assert!(values.iter().any(|value| value == token), "{token}");
+        }
+    }
+
     /// CodeRabbit on #1752: a page that repeats the row of its marker does not
     /// make the copy meet its own object and stop there.
     #[tokio::test]

@@ -103,6 +103,12 @@ fn yandex_upload_refused(status: reqwest::StatusCode) -> bool {
     matches!(status.as_u16(), 408 | 425 | 429)
 }
 
+/// Whether an attempt to send the chunk ending at `chunk_end` cannot have
+/// stored the file: it was turned away, or bytes of the file still follow.
+fn chunk_stored_nothing(refused: bool, chunk_end: u64, total: u64) -> bool {
+    refused || chunk_end + 1 < total
+}
+
 /// How an upload ends when it is stopped before it is sent again: `Cancelled`
 /// when no attempt can have stored the file, else what may be there.
 fn stopped_upload(maybe_stored: Option<ProviderError>) -> ProviderError {
@@ -957,6 +963,15 @@ impl YandexDiskProvider {
     /// upload after a transient failure must re-acquire a new one rather than
     /// re-PUT to the same href.
     async fn acquire_upload_target(&mut self, encoded: &str) -> Result<YdLink, ProviderError> {
+        // A test double is plain HTTP on this machine, which the check of the
+        // real target below refuses.
+        #[cfg(test)]
+        if let Some(base) = &self.api_base_override {
+            return Ok(serde_json::from_value(
+                serde_json::json!({ "href": format!("{base}/target") }),
+            )
+            .unwrap());
+        }
         let url = format!(
             "{}/resources/upload?path={}&overwrite=true",
             API_BASE, encoded
@@ -1125,7 +1140,11 @@ impl YandexDiskProvider {
                                     "Upload failed at byte {}: HTTP {}",
                                     uploaded, status
                                 ));
-                                let refused = yandex_upload_refused(status);
+                                let refused = chunk_stored_nothing(
+                                    yandex_upload_refused(status),
+                                    chunk_end,
+                                    total,
+                                );
                                 wait_to_repeat_upload(
                                     backoff_ms,
                                     refused,
@@ -1154,7 +1173,8 @@ impl YandexDiskProvider {
                                     e,
                                     backoff_ms
                                 ));
-                                let refused = e.is_connect();
+                                let refused =
+                                    chunk_stored_nothing(e.is_connect(), chunk_end, total);
                                 let error = crate::providers::http_send_error(e, |e| {
                                     ProviderError::TransferFailed(e.to_string())
                                 });
@@ -3009,6 +3029,60 @@ mod tests {
                     }
                     other => panic!("{statuses:?}: {other:?}"),
                 }
+            }
+        }
+    }
+
+    /// CodeRabbit on #1752: only an attempt at the closing chunk can have
+    /// stored a chunked upload, in this session or in one before it.
+    #[tokio::test]
+    async fn a_stopped_chunked_upload_is_partial_only_after_a_closing_chunk() {
+        use crate::providers::copy_stop::{fixture, stoppable};
+        // The answer that drops the connection.
+        const LOST: u16 = 0;
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mut contents = vec![b'.'; YANDEX_UPLOAD_CHUNK_SIZE_BYTES as usize];
+        contents.extend_from_slice(b"closing");
+        std::fs::write(file.path(), &contents).unwrap();
+        let total = contents.len() as u64;
+
+        // Answers to the first chunk, to the closing one, and whether the
+        // file may be there once Stop follows the last answer.
+        for (first, closing, stored) in [
+            (&[500, 202][..], &[429][..], false),
+            (&[LOST, 202], &[429], false),
+            (&[202], &[500, 429], true),
+            (&[202], &[LOST, 429], true),
+            (&[202, 202], &[500, 410, 429], true),
+        ] {
+            let (base, seen) = fixture::serve(move |request, nth| {
+                let answers = if request.ends_with("closing") {
+                    closing
+                } else {
+                    first
+                };
+                match answers[nth.min(answers.len()) - 1] {
+                    LOST => panic!("the test drops this connection"),
+                    status => fixture::reply(status, ""),
+                }
+            })
+            .await;
+            let mut provider = YandexDiskProvider::new("t".to_string(), None);
+            provider.connected = true;
+            provider.api_base_override = Some(base);
+            let path = file.path().to_str().unwrap();
+            let upload = provider.upload_chunked(path, "f", total, None);
+            let press = async {
+                while seen.count("closing") < closing.len() {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+                seen.press_stop();
+            };
+            let (outcome, ()) = tokio::join!(stoppable(seen.as_ref(), upload), press);
+            match outcome {
+                Err(ProviderError::Cancelled) => assert!(!stored, "{first:?} {closing:?}"),
+                Err(ProviderError::PartialCopy(_)) => assert!(stored, "{first:?} {closing:?}"),
+                other => panic!("{first:?} {closing:?}: {other:?}"),
             }
         }
     }

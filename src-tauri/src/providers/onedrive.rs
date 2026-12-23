@@ -3732,7 +3732,7 @@ fn redirects_to_an_item(location: Option<&str>) -> bool {
 /// it runs; a job stuck in one state, or in a status Graph adds later, does
 /// not hold the paste forever.
 const COPY_MONITOR_STALL: std::time::Duration = if cfg!(test) {
-    std::time::Duration::from_millis(60)
+    std::time::Duration::from_millis(150)
 } else {
     std::time::Duration::from_secs(600)
 };
@@ -3880,12 +3880,17 @@ async fn wait_for_copy_monitor(
             // Not a failed read: it is repeated when Graph says so, for as
             // long as a job that does not move is waited for.
             MonitorRead::Throttled(delay) => {
-                if unchanged_since.elapsed() >= COPY_MONITOR_STALL {
+                let waited = unchanged_since.elapsed();
+                if waited >= COPY_MONITOR_STALL {
                     return Err(ProviderError::Other(format!(
                         "Stopped waiting for the copy: the server has not let its progress be read for {} minutes, and may still complete it",
                         COPY_MONITOR_STALL.as_secs() / 60
                     )));
                 }
+                // Never sooner than the usual pace, never past the bound.
+                let delay = delay
+                    .max(COPY_MONITOR_POLL)
+                    .min(COPY_MONITOR_STALL.saturating_sub(waited));
                 tokio::select! {
                     () = super::copy_stop::stop_asked(observer) => {
                         observer.server_job_continues();
@@ -4308,10 +4313,11 @@ mod tests {
                                         >(),
                                     ))
                                     .unwrap(),
-                                // Throttled, with the wait Graph asks for.
+                                // Throttled, with the wait Graph asks for: the
+                                // seconds in `body`, or one.
                                 429 => axum::response::Response::builder()
                                     .status(429)
-                                    .header("Retry-After", "1")
+                                    .header("Retry-After", if body.is_empty() { "1" } else { body })
                                     .body(axum::body::Body::empty())
                                     .unwrap(),
                                 // A redirect with a body and no `Location`.
@@ -4771,27 +4777,44 @@ mod tests {
     }
 
     /// CodeRabbit on #1752: a throttled monitor is read again after the wait
-    /// Graph asks for, not at the usual pace; a throttle that never ends does
-    /// not hold the copy, and a Stop ends the wait at once.
+    /// Graph asks for, not at the usual pace, and never without a pause; a
+    /// throttle does not hold the copy past its bound, however long the wait
+    /// it asks for, and a Stop ends the wait at once.
     #[tokio::test]
     async fn a_throttled_monitor_is_read_again_when_graph_says_so() {
         use std::sync::atomic::Ordering;
-        const ASKED: std::time::Duration = std::time::Duration::from_secs(1);
         let done = (200, r#"{"status":"completed"}"#);
         let (mut p, reads, _) = copy_double(vec![(429, ""), done]).await;
         let started = std::time::Instant::now();
         p.server_side_copy("/a.txt", "/b.txt")
             .await
             .expect("completed after the throttle");
-        assert!(started.elapsed() >= ASKED, "{:?}", started.elapsed());
+        // One second was asked for: the wait ends at the bound before it.
+        assert!(
+            started.elapsed() >= COPY_MONITOR_STALL,
+            "{:?}",
+            started.elapsed()
+        );
         assert_eq!(reads.load(Ordering::SeqCst), 2);
 
+        let (mut p, reads, _) = copy_double(vec![(429, "0")]).await;
+        p.server_side_copy("/a.txt", "/b.txt").await.unwrap_err();
+        let paced = COPY_MONITOR_STALL.as_millis() / COPY_MONITOR_POLL.as_millis() + 1;
+        let reads = reads.load(Ordering::SeqCst);
+        assert!(reads as u128 <= paced, "{reads} reads without a pause");
+
         let (mut p, _, _) = copy_double(vec![(429, "")]).await;
+        let started = std::time::Instant::now();
         let error = p
             .server_side_copy("/a.txt", "/b.txt")
             .await
             .unwrap_err()
             .to_string();
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "{:?}",
+            started.elapsed()
+        );
         assert!(error.contains("Stopped waiting for the copy"), "{error}");
         assert!(error.contains("may still complete it"), "{error}");
 
@@ -4833,7 +4856,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_copy_that_keeps_moving_is_waited_for_past_the_stall_bound() {
-        // 40 reads at 5 ms each outlast the 60 ms bound, but every one moves.
+        // 40 reads at 5 ms each outlast the 150 ms bound, but every one moves.
         let mut answers: Vec<(u16, &'static str)> = (0..40)
             .map(|n| {
                 (

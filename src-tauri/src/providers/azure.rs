@@ -1342,10 +1342,13 @@ impl AzureProvider {
                         "The server's list of blobs ends before it is complete".to_string(),
                     ));
                 }
-                Err(e) => {
-                    return Err(ProviderError::ParseError(format!(
-                        "The server's list of blobs cannot be read: {e}"
-                    )));
+                // The reader's own text quotes the page, which can repeat the
+                // session signature it was asked with.
+                Err(_) => {
+                    return Err(ProviderError::ParseError(
+                        "The server's list of blobs cannot be read: it is not valid XML"
+                            .to_string(),
+                    ));
                 }
                 _ => {}
             }
@@ -6650,6 +6653,24 @@ Time:2026-01-01</Message>
                 "{broken}"
             );
         }
+    }
+
+    /// CodeRabbit on #1752: the error of a page that cannot be read does not
+    /// repeat the page, which can hold the session signature.
+    #[tokio::test]
+    async fn a_listing_error_does_not_repeat_the_session_signature() {
+        use crate::providers::copy_stop::fixture;
+        let (base, seen) =
+            fixture::serve(|_, _| fixture::reply(200, "<EnumerationResults></REFLECT1234>")).await;
+        let mut config = test_config();
+        config.endpoint = Some(base);
+        config.sas_token = Some(secrecy::SecretString::from("sig=REFLECT1234".to_string()));
+        let mut provider = AzureProvider::new(config);
+        provider.connected = true;
+        let error = provider.list("/").await.expect_err("not a listing");
+        assert!(matches!(error, ProviderError::ParseError(_)), "{error:?}");
+        assert!(!error.to_string().contains("REFLECT1234"), "{error}");
+        assert_eq!(seen.count("REFLECT1234"), 1, "sent with the signature");
     }
 
     /// CR-536 regression: a whitespace-ONLY Text fragment is indentation
