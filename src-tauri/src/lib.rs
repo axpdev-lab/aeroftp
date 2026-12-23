@@ -678,6 +678,79 @@ mod parent_step_save_tests {
         }
     }
 
+    /// The pair list outlives Disable, and the CLI turns AeroCloud on again
+    /// without the wizard. Whatever ends a setup or starts one makes each pair
+    /// a new one: Disable itself, `aerocloud set` on other folders, and
+    /// `aerocloud enable`, also after a Disable by a version that left the pairs
+    /// as they were. An edit of a setup that goes on leaves them alone. With a
+    /// list that cannot be read, nothing is turned on.
+    #[test]
+    fn a_setup_started_from_the_cli_is_new_for_the_pairs_that_were_kept() {
+        let _env = crate::test_env::lock();
+        let data = tempfile::tempdir().unwrap();
+        let prev_xdg = std::env::var_os("XDG_CONFIG_HOME");
+        std::env::set_var("XDG_CONFIG_HOME", data.path());
+        let outcome = std::panic::catch_unwind(|| {
+            let running = cloud_config::CloudConfig {
+                enabled: true,
+                server_profile: "nas".to_string(),
+                setup_id: Some("one".to_string()),
+                ..Default::default()
+            };
+            let mut pair = cloud_pairs::CloudPathPair::from_legacy(&running);
+            pair.id = "a".to_string();
+            cloud_pairs::save_cloud_pairs_config(&cloud_pairs::CloudPairsConfig {
+                pairs: vec![pair],
+                ..Default::default()
+            })
+            .unwrap();
+            let setup_of_the_pair = || pairs_on_disk().pairs[0].setup_id.clone();
+            let edit = |change: &dyn Fn(&mut cloud_config::CloudConfig)| {
+                let read_as = cloud_config::load_cloud_config_strict().unwrap();
+                let mut draft = read_as.clone();
+                change(&mut draft);
+                cloud_config::save_settings_edit(draft, &read_as)
+            };
+
+            cloud_config::save_cloud_config(&running).unwrap();
+            edit(&|c| c.sync_interval_secs = 60).unwrap();
+            assert_eq!(setup_of_the_pair().as_deref(), Some("one"), "goes on");
+
+            let mut wrong = Vec::new();
+            let mut before = setup_of_the_pair();
+            let mut renewed = |step: &str| {
+                let now = setup_of_the_pair();
+                if now.is_none() || now == before {
+                    wrong.push(step.to_string());
+                }
+                before = now;
+            };
+            end_setup().unwrap();
+            renewed("Disable");
+            edit(&|c| c.local_folder = "/sync".into()).unwrap();
+            renewed("aerocloud set");
+            edit(&|c| c.enabled = true).unwrap();
+            renewed("aerocloud enable");
+            assert!(wrong.is_empty(), "the pairs kept their setup: {wrong:?}");
+
+            end_setup().unwrap();
+            std::fs::write(cloud_pairs::get_pairs_path(), b"{").unwrap();
+            assert!(edit(&|c| c.enabled = true).is_err());
+            assert!(!cloud_config::load_cloud_config().enabled);
+            // A setup can always be ended.
+            cloud_config::save_cloud_config(&running).unwrap();
+            end_setup().unwrap();
+            assert!(!cloud_config::load_cloud_config().enabled);
+        });
+        match prev_xdg {
+            Some(value) => std::env::set_var("XDG_CONFIG_HOME", value),
+            None => std::env::remove_var("XDG_CONFIG_HOME"),
+        }
+        if let Err(panic) = outcome {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
     /// The pair editor read pairs `a` (folder `docs`) and `b`; a sync then
     /// places `a` as `/home/u/docs`. The editor's save of an edit to `b`
     /// keeps `a`'s placed folder and applies the edit to `b`. A folder the
@@ -28185,17 +28258,11 @@ async fn walk_cloud_folder_tree(
 }
 
 /// Save the configuration of a new AeroCloud setup. Disable leaves the pair
-/// list, which the sync runs on when it is not empty: each pair is a new setup
-/// too, or it would delete on the word of its old index. First and strictly, so
-/// that nothing is turned on while the list still holds the old setups. A config
-/// that then cannot be saved costs those pairs one more takeover, no file.
+/// list: each pair is a new setup too. First and strictly, so that nothing is
+/// turned on while the list still holds the old setups. A config that then
+/// cannot be saved costs those pairs one more takeover, no file.
 fn save_new_setup(config: &CloudConfig) -> Result<(), String> {
-    cloud_pairs::with_cloud_pairs_mut(|stored| {
-        for pair in &mut stored.pairs {
-            pair.setup_id = Some(cloud_config::new_setup_id());
-        }
-        Ok(())
-    })?;
+    cloud_pairs::start_new_setups()?;
     // Save configuration. The wizard may overwrite even an unreadable file:
     // setting up AeroCloud from scratch is the explicit intent.
     cloud_config::save_cloud_config_unchecked(config)
@@ -28376,6 +28443,18 @@ async fn resume_aerocloud(
     Ok(config)
 }
 
+/// Save the configuration of no AeroCloud setup, as Disable leaves it. The
+/// pairs stay, and `aerocloud pair sync` runs them without turning AeroCloud on:
+/// their setup ends here too. A list that cannot be written does not keep
+/// AeroCloud on: whatever turns it on again renews them or refuses.
+fn end_setup() -> Result<(), String> {
+    if let Err(e) = cloud_pairs::start_new_setups() {
+        warn!("AeroCloud pairs kept their setup on Disable: {e}");
+    }
+    // Explicit reset to defaults: may overwrite even an unreadable file.
+    cloud_config::save_cloud_config_unchecked(&CloudConfig::default())
+}
+
 /// Fully disable AeroCloud: stop the worker and reset the configuration to
 /// defaults. Re-enabling requires going through the setup wizard again.
 #[tauri::command]
@@ -28405,8 +28484,7 @@ async fn disable_aerocloud(app: AppHandle) -> Result<(), String> {
         }
     }
 
-    // Explicit reset to defaults: may overwrite even an unreadable file.
-    cloud_config::save_cloud_config_unchecked(&CloudConfig::default())?;
+    end_setup()?;
     tray_badge::set_tray_cloud_actions_enabled(&app, false);
 
     let _ = app.emit(

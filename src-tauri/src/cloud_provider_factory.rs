@@ -157,9 +157,16 @@ impl OpenedCloudProvider {
 /// where it goes.
 pub(crate) fn is_secret_option(key: &str) -> bool {
     let key = key.to_ascii_lowercase();
-    ["pass", "secret", "token", "private_key", "credential"]
-        .iter()
-        .any(|word| key.contains(word))
+    [
+        "pass",
+        "secret",
+        "token",
+        "private_key",
+        "api_key",
+        "credential",
+    ]
+    .iter()
+    .any(|word| key.contains(word))
 }
 
 /// What a direct-auth connection connects to: protocol, host, port, user,

@@ -226,6 +226,9 @@ struct SyncPlan {
     /// Baseline paths gone from both sides, forgotten when the cycle ends
     /// clean (see [`CloudService::gone_on_both`]).
     gone_on_both: Vec<String>,
+    /// Why the takeover of an earlier setup's index was not saved before the
+    /// transfers. A clean cycle saves it with its own index.
+    takeover_unsaved: Option<String>,
 }
 
 /// Timestamp and deletion authority from this cycle's actual scans. The
@@ -452,6 +455,9 @@ pub struct CloudService {
     /// download that replaces it.
     #[cfg(test)]
     after_local_archive: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Runs between the read of the index and the save of its takeover.
+    #[cfg(test)]
+    before_takeover: Option<Arc<dyn Fn() + Send + Sync>>,
     #[cfg(test)]
     before_intent_begin: Option<Arc<dyn Fn() + Send + Sync>>,
     #[cfg(test)]
@@ -576,6 +582,8 @@ impl CloudService {
             #[cfg(test)]
             after_local_archive: None,
             #[cfg(test)]
+            before_takeover: None,
+            #[cfg(test)]
             before_intent_begin: None,
             #[cfg(test)]
             before_index_save: None,
@@ -674,14 +682,20 @@ impl CloudService {
     }
 
     /// Whether the file at `path` is still the one the scan listed in `row`.
-    /// One that changed since, or cannot be read, is not.
-    fn local_file_is_as_scanned(path: &Path, row: &FileComparison) -> bool {
-        let (Some(scanned), Ok(now)) = (&row.local_info, std::fs::symlink_metadata(path)) else {
-            return false;
+    /// One that changed since, or is gone, is not; one that cannot be looked at
+    /// is an error, and the caller touches nothing.
+    fn local_file_is_as_scanned(path: &Path, row: &FileComparison) -> Result<bool, String> {
+        let Some(scanned) = &row.local_info else {
+            return Ok(false);
         };
-        now.is_file()
+        let now = match std::fs::symlink_metadata(path) {
+            Ok(now) => now,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(format!("cannot check the local path: {e}")),
+        };
+        Ok(now.is_file()
             && now.len() == scanned.size
-            && now.modified().ok().map(DateTime::<Utc>::from) == scanned.modified
+            && now.modified().ok().map(DateTime::<Utc>::from) == scanned.modified)
     }
 
     /// Whether the download of `row` may write to `path`: the file there is
@@ -701,7 +715,9 @@ impl CloudService {
             return Ok(true);
         }
         if row.local_info.is_some() {
-            return Ok(Self::local_file_is_as_scanned(path, row)
+            let as_scanned = Self::local_file_is_as_scanned(path, row)
+                .map_err(|e| format!("Download failed: {e}"))?;
+            return Ok(as_scanned
                 || self.withhold_update(row, "Changed after the scan; kept for the next cycle"));
         }
         match std::fs::symlink_metadata(path) {
@@ -1789,7 +1805,7 @@ impl CloudService {
         // changing while it uploaded: without it the next cycle reads the
         // remote's last send, possibly torn, as the newer copy.
         if !result.errors.is_empty() {
-            self.save_unsettled_into(
+            let saves = self.save_unsettled_into(
                 &plan.local_str,
                 &plan.remote_str,
                 &plan.comparisons,
@@ -1798,6 +1814,13 @@ impl CloudService {
                 Some((config, plan.update_policy.root_identity)),
                 &mut result.errors,
             );
+            // Nothing after the takeover wrote the index: what it withholds
+            // stays withheld, and the user is told why.
+            if let Some(e) = plan.takeover_unsaved.as_ref().filter(|_| !saves) {
+                result
+                    .errors
+                    .push(format!("Failed to save AeroCloud sync index: {e}"));
+            }
             return;
         }
         let mut rows = plan.comparisons.clone();
@@ -2075,7 +2098,8 @@ impl CloudService {
     }
 
     /// Record in the prior index, and in nothing else, the sentinel of each
-    /// file of this cycle that kept changing while it uploaded.
+    /// file of this cycle that kept changing while it uploaded. False when there
+    /// was nothing to record, and so no save; one that fails is in `errors`.
     #[allow(clippy::too_many_arguments)]
     fn save_unsettled_into(
         &self,
@@ -2086,7 +2110,7 @@ impl CloudService {
         profile_id: Option<&str>,
         transfer_context: Option<(&CloudConfig, Option<LocalRootIdentity>)>,
         errors: &mut Vec<String>,
-    ) {
+    ) -> bool {
         let unsettled = self
             .unsettled
             .lock()
@@ -2153,7 +2177,7 @@ impl CloudService {
             && keepboth_restored.is_empty()
             && !has_landed_recovery
         {
-            return;
+            return false;
         }
         // KeepBoth tokens are published only while the local root is the one
         // the cycle captured; a missing captured root counts as a mismatch
@@ -2513,6 +2537,7 @@ impl CloudService {
             tracing::warn!("Failed to save AeroCloud sync index: {}", e);
             errors.push(format!("Failed to save AeroCloud sync index: {}", e));
         }
+        true
     }
 
     /// Restore migrated-key authority only after a complete comparison proves both copies identical.
@@ -2574,6 +2599,21 @@ impl CloudService {
     ) -> bool {
         let mut changed = prior.setup_id != config.setup_id;
         prior.setup_id = config.setup_id.clone();
+        // Names one side holds in more than one Unicode spelling: which of them
+        // an entry is about, only the comparison of the whole inventories says.
+        let mut twins = std::collections::HashSet::new();
+        if !prior.history_only_keys.is_empty() {
+            for side in [locals, remotes] {
+                let mut seen = std::collections::HashSet::new();
+                for name in side.keys().map(|key| crate::sync::nfc_path(key)) {
+                    if seen.contains(&name) {
+                        twins.insert(name);
+                    } else {
+                        seen.insert(name);
+                    }
+                }
+            }
+        }
         for key in prior.history_only_keys.clone() {
             // An interrupted run, or a migration, withholds it for its own
             // reason, and gives it back in its own way.
@@ -2581,6 +2621,12 @@ impl CloudService {
                 continue;
             }
             let remote_key = prior.remote_spellings.get(&key).unwrap_or(&key);
+            if [&key, remote_key]
+                .iter()
+                .any(|name| twins.contains(&crate::sync::nfc_path(name)))
+            {
+                continue;
+            }
             // Its remote side could not be read in this scan.
             if quarantined.contains(&key) || quarantined.contains(remote_key) {
                 continue;
@@ -2632,7 +2678,9 @@ impl CloudService {
 
     /// The keys of `prior` that still decide no deletion after the cycle of
     /// `rows`: those it did not transfer. A row left alone (a conflict for the
-    /// user, a difference a one-way folder tolerates) has not converged.
+    /// user, a difference a one-way folder tolerates) has not converged. When
+    /// such a row moves its baseline to another spelling
+    /// ([`Self::post_sync_baseline`]), the mark goes with it.
     fn still_withheld(
         &self,
         rows: &[FileComparison],
@@ -2650,16 +2698,23 @@ impl CloudService {
             return withheld;
         };
         for row in rows {
-            if !row.name_match_blocked
-                && !refused.contains_key(&row.relative_path)
-                && matches!(
-                    self.resolve_action(config, row, policy),
-                    SyncAction::Upload | SyncAction::Download | SyncAction::KeepBoth
-                )
-            {
+            if row.name_match_blocked || refused.contains_key(&row.relative_path) {
+                continue;
+            }
+            if matches!(
+                self.resolve_action(config, row, policy),
+                SyncAction::Upload | SyncAction::Download | SyncAction::KeepBoth
+            ) {
                 for key in Self::row_owned_keys(row) {
                     withheld.remove(&key);
                 }
+            } else if row
+                .baseline_key
+                .as_ref()
+                .is_some_and(|key| withheld.contains(key))
+            {
+                // The save drops the mark of a key that is no longer there.
+                withheld.insert(row.relative_path.clone());
             }
         }
         withheld
@@ -3117,9 +3172,14 @@ impl CloudService {
                 config.sync_direction,
             );
         }
+        let mut takeover_unsaved = None;
         if let Some(prior) = index.as_mut().filter(|prior| {
             prior.setup_id != config.setup_id || !prior.history_only_keys.is_empty()
         }) {
+            #[cfg(test)]
+            if let Some(hook) = &self.before_takeover {
+                hook();
+            }
             let whole = local_complete && remote_complete;
             if whole
                 && Self::settle_setup(
@@ -3135,8 +3195,16 @@ impl CloudService {
                 // Before the transfers: a file that fails in every cycle must
                 // not keep the others from their authority. Unsaved, the
                 // index stays another setup's, and is history again.
-                if let Err(e) = crate::sync::save_sync_index(prior) {
-                    tracing::warn!("Failed to save the AeroCloud index of a new setup: {e}");
+                match crate::sync::save_sync_index_if_unchanged(prior) {
+                    Ok(true) => {}
+                    Ok(false) => tracing::info!(
+                        "AeroCloud: the sync index changed since this cycle read it; \
+                         a later cycle takes it over"
+                    ),
+                    Err(e) => {
+                        tracing::warn!("Failed to save the AeroCloud index of a new setup: {e}");
+                        takeover_unsaved = Some(e);
+                    }
                 }
             }
         }
@@ -3263,6 +3331,7 @@ impl CloudService {
             local_str,
             remote_str,
             gone_on_both,
+            takeover_unsaved,
         })
     }
 
@@ -4901,14 +4970,20 @@ impl CloudService {
                     }
                 }
                 let local_path = config.local_folder.join(local_rel);
-                if local_path.exists() {
+                let unchecked = |e: String| format!("Delete propagation (local) failed: {e}");
+                if local_path
+                    .try_exists()
+                    .map_err(|e| unchecked(format!("cannot check the local path: {e}")))?
+                {
                     archive_before_propagated_delete(config, &local_path);
                     #[cfg(test)]
                     if let Some(hook) = &self.after_local_archive {
                         hook();
                     }
                     // Read last: archiving a large file takes time.
-                    if !Self::local_file_is_as_scanned(&local_path, comparison) {
+                    if !Self::local_file_is_as_scanned(&local_path, comparison)
+                        .map_err(unchecked)?
+                    {
                         if config.update_only
                             && config.sync_direction == CompareDirection::RemoteToLocal
                         {
@@ -10137,6 +10212,7 @@ pub(crate) mod baseline_tests {
             };
             let mut plan5 = SyncPlan {
                 inventory_complete: true,
+                takeover_unsaved: None,
                 delete_refusal: None,
                 inspection_errors: Vec::new(),
                 gone_on_both: Vec::new(),
@@ -18496,48 +18572,58 @@ pub(crate) mod baseline_tests {
     fn a_version_equal_under_another_spelling_is_not_history() {
         with_scratch_index(async {
             let (decomposed, composed) = ("cafe\u{301}.txt", "caf\u{e9}.txt");
-            let local = tempfile::tempdir().unwrap();
-            let mut provider = MemoryProvider::default();
-            let config = setup_config(local.path(), None);
-            for (name, content, secs) in [
-                (decomposed, "version2", 2_000_u64),
-                (composed, "one1", 1_000),
-            ] {
-                std::fs::write(local.path().join(name), content).unwrap();
-                stamp(&local.path().join(name), secs);
-            }
-            let at = |secs| DateTime::<Utc>::from_timestamp(secs, 0).unwrap();
-            let there = |name: &str| format!("{GONE_REMOTE}/{name}");
-            provider.put_at(&there(composed), b"version2", at(2_000));
-            provider.put_at(&there(decomposed), b"another file 123", at(4_000));
-            let root = local.path().to_string_lossy().into_owned();
-            let mut index = SyncIndex::new(root, GONE_REMOTE.into());
-            index.files.insert(
-                decomposed.into(),
-                SyncIndexEntry {
-                    size: 4,
-                    modified: Some(at(1_000)),
-                    is_dir: false,
-                    uploaded_at: None,
-                },
-            );
-            index
-                .remote_spellings
-                .insert(decomposed.into(), composed.into());
-            crate::sync::save_sync_index(&index).unwrap();
+            // The setup that wrote the index, and one that takes it over.
+            for current in ["one", "two"] {
+                let local = tempfile::tempdir().unwrap();
+                let mut provider = MemoryProvider::default();
+                let config = setup_config(local.path(), Some(current));
+                for (name, content, secs) in [
+                    (decomposed, "version2", 2_000_u64),
+                    (composed, "one1", 1_000),
+                ] {
+                    std::fs::write(local.path().join(name), content).unwrap();
+                    stamp(&local.path().join(name), secs);
+                }
+                let at = |secs| DateTime::<Utc>::from_timestamp(secs, 0).unwrap();
+                let there = |name: &str| format!("{GONE_REMOTE}/{name}");
+                provider.put_at(&there(composed), b"version2", at(2_000));
+                provider.put_at(&there(decomposed), b"another file 123", at(4_000));
+                let root = local.path().to_string_lossy().into_owned();
+                let mut index = SyncIndex::new(root, GONE_REMOTE.into());
+                index.setup_id = Some("one".into());
+                index.files.insert(
+                    decomposed.into(),
+                    SyncIndexEntry {
+                        size: 4,
+                        modified: Some(at(1_000)),
+                        is_dir: false,
+                        uploaded_at: None,
+                    },
+                );
+                index
+                    .remote_spellings
+                    .insert(decomposed.into(), composed.into());
+                crate::sync::save_sync_index(&index).unwrap();
 
-            let svc = CloudService::new();
-            svc.init(config.clone()).await;
-            let plan = svc
-                .build_sync_plan_with_provider(&mut provider, &config, false)
-                .await
-                .unwrap();
-            let row = plan
-                .comparisons
-                .iter()
-                .find(|row| row.relative_path == composed)
-                .unwrap();
-            assert_eq!(row.status, SyncStatus::RemoteNewer);
+                let svc = CloudService::new();
+                svc.init(config.clone()).await;
+                let plan = svc
+                    .build_sync_plan_with_provider(&mut provider, &config, false)
+                    .await
+                    .unwrap();
+                let row = plan
+                    .comparisons
+                    .iter()
+                    .find(|row| row.relative_path == composed)
+                    .unwrap();
+                assert_eq!(row.status, SyncStatus::RemoteNewer, "setup {current}");
+                full_cycle(&mut provider, config).await;
+                assert_eq!(
+                    provider.stored[&there(composed)].0,
+                    b"version2",
+                    "setup {current}: the edit made there is not overwritten"
+                );
+            }
         });
     }
 
@@ -18886,6 +18972,245 @@ pub(crate) mod baseline_tests {
             assert!(svc.withheld_updates.lock().unwrap().is_empty());
         }
         assert_eq!(std::fs::read(local.path().join("folder")).unwrap(), b"mine");
+    }
+
+    /// The scan listed the file, and its folder can no longer be entered: that
+    /// is an error of the row, not a file changed here, and the file stays,
+    /// whether the row downloads over it or deletes it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_scanned_file_that_cannot_be_looked_at_is_an_error_not_a_skip() {
+        use std::os::unix::fs::PermissionsExt;
+        with_scratch_index(async {
+            for deletes in [false, true] {
+                let local = tempfile::tempdir().unwrap();
+                let mut provider = MemoryProvider::default();
+                let folder = local.path().join("docs");
+                std::fs::create_dir(&folder).unwrap();
+                for name in ["keep.txt", "docs/note.txt"] {
+                    std::fs::write(local.path().join(name), name).unwrap();
+                }
+                let first =
+                    full_cycle(&mut provider, setup_config(local.path(), Some("one"))).await;
+                assert!(first.errors.is_empty(), "{:?}", first.errors);
+                let there = format!("{GONE_REMOTE}/docs/note.txt");
+                if deletes {
+                    provider.stored.remove(&there).unwrap();
+                } else {
+                    let later = Utc::now() + chrono::Duration::hours(1);
+                    provider.put_at(&there, b"changed on the server", later);
+                }
+                let config = setup_config(local.path(), Some("one"));
+                for closed_before_the_archive in [true, false] {
+                    let mut svc = CloudService::new();
+                    svc.init(config.clone()).await;
+                    let plan = svc
+                        .build_sync_plan_with_provider(&mut provider, &config, false)
+                        .await
+                        .unwrap();
+                    let row = plan
+                        .comparisons
+                        .iter()
+                        .find(|row| row.relative_path == "docs/note.txt")
+                        .unwrap();
+                    let planned = if deletes {
+                        SyncAction::DeleteLocal
+                    } else {
+                        SyncAction::Download
+                    };
+                    assert_eq!(
+                        svc.resolve_action(&config, row, plan.update_policy),
+                        planned
+                    );
+                    let _restore = ModeReset(&folder);
+                    let closed = folder.clone();
+                    let close = move || {
+                        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o000))
+                            .unwrap();
+                    };
+                    if closed_before_the_archive {
+                        close();
+                    } else {
+                        svc.after_local_archive = Some(Arc::new(close));
+                    }
+                    let done = svc
+                        .process_comparison_with_provider(
+                            &mut provider,
+                            &config,
+                            row,
+                            plan.update_policy,
+                        )
+                        .await;
+                    let case = format!("{planned:?}, closed first: {closed_before_the_archive}");
+                    assert!(
+                        done.as_ref()
+                            .is_err_and(|e| e.contains("cannot check the local path")),
+                        "{case}: {done:?}"
+                    );
+                    assert!(svc.withheld_updates.lock().unwrap().is_empty(), "{case}");
+                    drop(_restore);
+                    assert_eq!(
+                        std::fs::read(folder.join("note.txt")).unwrap(),
+                        b"docs/note.txt",
+                        "{case}"
+                    );
+                }
+            }
+        });
+    }
+
+    /// The index as the file stores it.
+    #[cfg(target_os = "linux")]
+    fn stored_index(root: &str) -> serde_json::Value {
+        let path = crate::sync::sync_index_dir()
+            .unwrap()
+            .join(crate::sync::index_filename(root, GONE_REMOTE));
+        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+    }
+
+    /// A version older than setups reads the file and knows nothing of what is
+    /// withheld: it must not find those entries, nor their receipts, where it
+    /// reads its deletion authority. This version finds them as they were.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_older_version_finds_no_authority_in_what_is_withheld() {
+        with_scratch_index(async {
+            let local = tempfile::tempdir().unwrap();
+            let mut provider = MemoryProvider::default();
+            let names = ["keep.txt", "off.txt"];
+            synced_in_setup(&mut provider, local.path(), Some("one"), &names).await;
+            let root = local.path().to_string_lossy().into_owned();
+            let load = || {
+                crate::sync::load_sync_index(&root, GONE_REMOTE)
+                    .unwrap()
+                    .unwrap()
+            };
+            let before = load();
+            assert!(before.cloud_receipts.contains_key("off.txt"));
+            std::fs::remove_file(local.path().join("off.txt")).unwrap();
+            let two = setup_config(local.path(), Some("two"));
+            let interrupted = CloudService::new();
+            interrupted.init(two.clone()).await;
+            interrupted
+                .build_sync_plan_with_provider(&mut provider, &two, true)
+                .await
+                .unwrap();
+            drop(interrupted);
+
+            let stored = stored_index(&root);
+            for map in ["files", "cloud_receipts"] {
+                assert!(stored[map].get("keep.txt").is_some(), "{map}");
+                assert!(stored[map].get("off.txt").is_none(), "{map}");
+            }
+            let after = load();
+            assert_eq!(after.withheld_keys, ["off.txt".to_string()].into());
+            for index in [&before, &after] {
+                assert_eq!(index.files["off.txt"].size, 7);
+            }
+            assert_eq!(
+                serde_json::to_value(&after.cloud_receipts).unwrap(),
+                serde_json::to_value(&before.cloud_receipts).unwrap()
+            );
+            // The file comes back, and its deletion is a deletion again.
+            let clean = full_cycle(&mut provider, two).await;
+            assert!(clean.errors.is_empty(), "{:?}", clean.errors);
+            assert!(stored_index(&root)["files"].get("off.txt").is_some());
+            assert!(load().withheld_keys.is_empty());
+        });
+    }
+
+    /// AeroSync publishes the index of the same folders after this cycle read
+    /// it: the takeover does not put the older one back over it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_takeover_does_not_replace_an_index_published_since_it_was_read() {
+        with_scratch_index(async {
+            let local = tempfile::tempdir().unwrap();
+            let mut provider = MemoryProvider::default();
+            let names = ["keep.txt", "note.txt"];
+            synced_in_setup(&mut provider, local.path(), Some("one"), &names).await;
+            let root = local.path().to_string_lossy().into_owned();
+            let two = setup_config(local.path(), Some("two"));
+            let mut svc = CloudService::new();
+            let published = root.clone();
+            svc.before_takeover = Some(Arc::new(move || {
+                let mut page = crate::sync::load_sync_index(&published, GONE_REMOTE)
+                    .unwrap()
+                    .unwrap();
+                page.files.get_mut("note.txt").unwrap().size = 99;
+                page.last_sync = Utc::now();
+                crate::sync::save_sync_index_from_page(&page, &[], &[], "target", None).unwrap();
+            }));
+            svc.init(two.clone()).await;
+            let plan = svc
+                .build_sync_plan_with_provider(&mut provider, &two, true)
+                .await
+                .unwrap();
+            assert!(plan.takeover_unsaved.is_none(), "not a failure");
+            let stored = crate::sync::load_sync_index(&root, GONE_REMOTE)
+                .unwrap()
+                .unwrap();
+            assert_eq!(stored.files["note.txt"].size, 99);
+            assert_eq!(stored.setup_id.as_deref(), Some("one"));
+        });
+    }
+
+    /// The takeover could not be saved. A clean cycle saves the same later, and
+    /// so does one that fails after it began a transfer: nothing to report. One
+    /// that fails before any transfer saves nothing, and says it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_takeover_that_was_not_saved_is_reported_when_nothing_saves_it_later() {
+        use std::os::unix::fs::PermissionsExt;
+        with_scratch_index(async {
+            for (case, errors, setup) in [
+                ("clean", 0, "two"),
+                ("upload refused", 1, "two"),
+                ("folder closed", 2, "one"),
+            ] {
+                let local = tempfile::tempdir().unwrap();
+                let mut provider = MemoryProvider::default();
+                let folder = local.path().join("docs");
+                std::fs::create_dir(&folder).unwrap();
+                for name in ["keep.txt", "docs/note.txt"] {
+                    std::fs::write(local.path().join(name), name).unwrap();
+                }
+                let one = setup_config(local.path(), Some("one"));
+                let first = full_cycle(&mut provider, one).await;
+                assert!(first.errors.is_empty(), "{:?}", first.errors);
+
+                let mut svc = CloudService::new();
+                svc.init(setup_config(local.path(), Some("two"))).await;
+                let _restore = ModeReset(&folder);
+                if case == "upload refused" {
+                    std::fs::write(local.path().join("fails.txt"), "x").unwrap();
+                    provider.fail_upload_path = Some(format!("{GONE_REMOTE}/fails.txt"));
+                } else if case == "folder closed" {
+                    let later = Utc::now() + chrono::Duration::hours(1);
+                    let there = format!("{GONE_REMOTE}/docs/note.txt");
+                    provider.put_at(&there, b"changed on the server", later);
+                    let closed = folder.clone();
+                    svc.before_takeover = Some(Arc::new(move || {
+                        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o000))
+                            .unwrap();
+                    }));
+                }
+                let root = local.path().to_string_lossy().into_owned();
+                let _full = crate::sync::fail_next_sync_index_save_for_test(
+                    &root,
+                    GONE_REMOTE,
+                    "disk full",
+                );
+                let done = svc
+                    .perform_full_sync_with_provider(&mut provider)
+                    .await
+                    .unwrap();
+                assert_eq!(done.errors.len(), errors, "{case}: {:?}", done.errors);
+                let told = done.errors.iter().any(|e| e.contains("disk full"));
+                assert_eq!(told, setup == "one", "{case}: {:?}", done.errors);
+                assert_eq!(stored_index(&root)["setup_id"], setup, "{case}");
+            }
+        });
     }
 
     /// The app stops after the new setup took over the index and before any

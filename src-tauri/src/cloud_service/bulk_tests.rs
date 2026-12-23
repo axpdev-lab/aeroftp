@@ -762,6 +762,37 @@ async fn a_bulk_download_reports_a_destination_it_cannot_use() {
     assert_eq!(std::fs::read(local.path().join("file")).unwrap(), b"mine");
 }
 
+/// The scan listed the files and their folder can no longer be entered: each is
+/// an error of its row, not a file changed here, and nothing is downloaded.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_bulk_download_reports_a_scanned_file_it_cannot_look_at() {
+    use std::os::unix::fs::PermissionsExt;
+    let local = tempfile::tempdir().unwrap();
+    let mut provider = BulkMemory::new(true);
+    let rows = ["docs/f0.txt", "docs/f1.txt"]
+        .map(|rel| changed_on_the_server(&provider, local.path(), rel, Some("old")));
+    let folder = local.path().join("docs");
+    let mode = |path: &Path, mode| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let mut svc = CloudService::new();
+    let closed = folder.clone();
+    svc.after_local_archive = Some(Arc::new(move || mode(&closed, 0o000)));
+    let outcomes = cycle_of(&svc, &mut provider, &config(local.path()), &rows).await;
+    mode(&folder, 0o755);
+    for outcome in &outcomes {
+        assert!(
+            outcome
+                .as_ref()
+                .is_err_and(|e| e.contains("cannot check the local path")),
+            "{outcome:?}"
+        );
+    }
+    assert!(provider.remote().bulk_downloads.is_empty());
+    assert_eq!(std::fs::read(folder.join("f0.txt")).unwrap(), b"old");
+}
+
 /// Proton Drive lists the stored, encrypted size of a file whose uploader
 /// claimed none: a listing (after a bulk) or a `stat` (after one upload)
 /// that shows only that size says nothing of what was sent, and the file

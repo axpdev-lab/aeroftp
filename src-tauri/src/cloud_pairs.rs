@@ -263,6 +263,25 @@ where
     with_cloud_pairs_mut_at(&get_pairs_path(), f)
 }
 
+/// Make every pair a new setup ([`CloudPathPair::setup_id`]), at an explicit
+/// path. The list outlives the setup of the single config, and the sync runs on
+/// it when it is not empty: with the setup it had, a pair would delete on the
+/// word of an index from before AeroCloud was turned off. Never called inside
+/// the mutation of the config, whose lock admits no second one.
+pub(crate) fn start_new_setups_at(path: &Path) -> Result<(), String> {
+    with_cloud_pairs_mut_at(path, |stored| {
+        for pair in &mut stored.pairs {
+            pair.setup_id = Some(crate::cloud_config::new_setup_id());
+        }
+        Ok(())
+    })
+}
+
+/// [`start_new_setups_at`] on the real pairs file.
+pub(crate) fn start_new_setups() -> Result<(), String> {
+    start_new_setups_at(&get_pairs_path())
+}
+
 /// The list a whole-list save writes over `stored`, the file as it is now,
 /// from `draft`, the list edited after it was read as `read_as`. What a pair
 /// gained in the file since that read and the edit did not change stays as

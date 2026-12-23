@@ -3477,9 +3477,10 @@ pub struct SyncIndex {
     pub setup_id: Option<String>,
     /// Keys an earlier setup recorded and this one has not seen equal on both
     /// sides, nor transferred: history for change detection, no authority for
-    /// a deletion. Persisted, or a restart would trust them; AeroCloud's load
-    /// adds them to `history_only_keys` ([`bind_index_to_setup`]).
-    #[serde(default, skip_serializing_if = "std::collections::HashSet::is_empty")]
+    /// a deletion. Persisted, or a restart would trust them, by where the file
+    /// keeps their entries ([`WithheldHistory`]); AeroCloud's load adds them to
+    /// `history_only_keys` ([`bind_index_to_setup`]).
+    #[serde(skip)]
     pub withheld_keys: std::collections::HashSet<String>,
     /// File states at time of last sync (key = relative_path)
     pub files: HashMap<String, SyncIndexEntry>,
@@ -3794,6 +3795,40 @@ pub fn load_sync_index(local_path: &str, remote_path: &str) -> Result<Option<Syn
     load_sync_index_with_recovery(local_path, remote_path, false)
 }
 
+/// What the index file holds of its withheld keys ([`SyncIndex::withheld_keys`]),
+/// apart from `files` and `cloud_receipts`: a version that does not know them
+/// reads no entry there, and copies a file left on one side instead of deleting
+/// it. Only the file has this form: [`index_file_bytes`] writes it and
+/// [`read_sync_index_file`] puts the entries back.
+#[derive(Default, Serialize, Deserialize)]
+struct WithheldHistory {
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    withheld_files: HashMap<String, SyncIndexEntry>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    withheld_receipts: HashMap<String, CloudTransferReceipt>,
+}
+
+/// `index` as its file stores it; see [`WithheldHistory`].
+fn index_file_bytes(mut index: SyncIndex) -> Result<Vec<u8>, String> {
+    #[derive(Serialize)]
+    struct IndexFile {
+        #[serde(flatten)]
+        index: SyncIndex,
+        #[serde(flatten)]
+        withheld: WithheldHistory,
+    }
+    let mut withheld = WithheldHistory::default();
+    for key in std::mem::take(&mut index.withheld_keys) {
+        if let Some(receipt) = index.cloud_receipts.remove(&key) {
+            withheld.withheld_receipts.insert(key.clone(), receipt);
+        }
+        if let Some(entry) = index.files.remove(&key) {
+            withheld.withheld_files.insert(key, entry);
+        }
+    }
+    serde_json::to_vec(&IndexFile { index, withheld }).map_err(|e| e.to_string())
+}
+
 fn read_sync_index_file(path: &Path) -> Result<Option<SyncIndex>, String> {
     let data = match std::fs::read_to_string(path) {
         Ok(data) => data,
@@ -3802,6 +3837,11 @@ fn read_sync_index_file(path: &Path) -> Result<Option<SyncIndex>, String> {
     };
     let mut index: SyncIndex = serde_json::from_str(&data)
         .map_err(|error| format!("Failed to parse sync index: {error}"))?;
+    let withheld: WithheldHistory = serde_json::from_str(&data)
+        .map_err(|error| format!("Failed to parse sync index: {error}"))?;
+    index.withheld_keys = withheld.withheld_files.keys().cloned().collect();
+    index.files.extend(withheld.withheld_files);
+    index.cloud_receipts.extend(withheld.withheld_receipts);
     migrate_sync_index(&mut index);
     Ok(Some(index))
 }
@@ -4879,7 +4919,7 @@ fn save_index_with_trust_and_fence_in(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(format!("Failed to snapshot prior sync index: {e}")),
     };
-    let data = serde_json::to_vec(&index).map_err(|e| e.to_string())?;
+    let data = index_file_bytes(index)?;
     if let Err(write_err) = atomic_write_checked(path, &data) {
         if matches!(write_err, AtomicWriteError::AfterRename(_)) {
             // `sync_parent_dir` failed after the rename already replaced `path`:
@@ -5074,6 +5114,31 @@ pub(crate) fn fail_next_sync_index_save_for_test(
 
 pub fn save_sync_index_with_intents(index: &SyncIndex, tokens: &[String]) -> Result<(), String> {
     save_sync_index_with_intents_checked(index, tokens, &[], None)
+}
+
+/// [`save_sync_index`], unless another run published the index of the same
+/// folders since `index` was read: then nothing is written, and it returns
+/// false. Every publisher dates its index, and `index` has the date it was read
+/// with. For a save before the transfers, which would put an older baseline
+/// over the newer one without having synced anything.
+pub(crate) fn save_sync_index_if_unchanged(index: &SyncIndex) -> Result<bool, String> {
+    let path = sync_index_dir()?.join(index_filename(&index.local_path, &index.remote_path));
+    let (checked, changed) = (std::cell::Cell::new(false), std::cell::Cell::new(false));
+    let unchanged = || {
+        // Called again after the write, when the file holds `index` itself.
+        if checked.replace(true) {
+            return Ok(());
+        }
+        if read_sync_index_file(&path)?.is_some_and(|now| now.last_sync == index.last_sync) {
+            return Ok(());
+        }
+        changed.set(true);
+        Err("Sync index changed since this run read it; compare again".to_string())
+    };
+    match save_sync_index_with_intents_checked(index, &[], &[], Some(&unchanged)) {
+        Err(_) if changed.get() => Ok(false),
+        saved => saved.map(|()| true),
+    }
 }
 
 /// Like [`save_sync_index_with_intents`], with optional

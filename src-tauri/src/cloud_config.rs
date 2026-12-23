@@ -873,7 +873,12 @@ pub fn settings_save(
         draft.last_sync = None;
     }
     draft.paused = stored.paused;
-    draft.setup_id = setup_id_after_edit(stored, &draft);
+    draft.setup_id = if draft.enabled && !stored.enabled {
+        // Turned on again: what happened meanwhile is not this setup's.
+        Some(new_setup_id())
+    } else {
+        setup_id_after_edit(stored, &draft)
+    };
     Ok(draft)
 }
 
@@ -937,29 +942,49 @@ pub(crate) fn setup_id_after_edit(stored: &CloudConfig, edited: &CloudConfig) ->
 /// read before the edit), and returns the configuration saved: the file is
 /// read, merged by [`settings_save`] and written under its locks, so what
 /// another writer (the app, the CLI, a placement) saved meanwhile is never
-/// lost. The settings view and the CLI save through it.
+/// lost. The settings view and the CLI save through it. An edit that starts a
+/// new setup makes each pair a new one first
+/// ([`crate::cloud_pairs::start_new_setups_at`]); if it cannot, nothing is saved.
 pub fn save_settings_edit(
     config: CloudConfig,
     read_as: &CloudConfig,
 ) -> Result<CloudConfig, String> {
-    save_settings_edit_at(&get_config_path(), config, read_as)
+    save_settings_edit_at(
+        &get_config_path(),
+        &crate::cloud_pairs::get_pairs_path(),
+        config,
+        read_as,
+    )
 }
 
 fn save_settings_edit_at(
     path: &Path,
+    pairs_path: &Path,
     config: CloudConfig,
     read_as: &CloudConfig,
 ) -> Result<CloudConfig, String> {
-    with_cloud_config_mut_at(path, |stored| {
-        let saved = settings_save(stored, read_as, config)?;
-        // A folder kept as saved (another setting edited) follows the saved rule.
-        refuse_an_unusable_remote_folder(
-            &saved.remote_folder,
-            Some(stored.remote_folder.as_str()),
-        )?;
-        *stored = saved.clone();
-        Ok(saved)
-    })
+    let mut pairs_renewed = false;
+    loop {
+        let saved = with_cloud_config_mut_at(path, |stored| {
+            let saved = settings_save(stored, read_as, config.clone())?;
+            // A folder kept as saved (another setting edited) follows the saved rule.
+            refuse_an_unusable_remote_folder(
+                &saved.remote_folder,
+                Some(stored.remote_folder.as_str()),
+            )?;
+            if saved.setup_id != stored.setup_id && !pairs_renewed {
+                return Ok(None);
+            }
+            *stored = saved.clone();
+            Ok(Some(saved))
+        })?;
+        if let Some(saved) = saved {
+            return Ok(saved);
+        }
+        // Outside the lock of the config, which admits no second one.
+        crate::cloud_pairs::start_new_setups_at(pairs_path)?;
+        pairs_renewed = true;
+    }
 }
 
 pub fn with_cloud_config_mut<F, T>(f: F) -> Result<T, String>
@@ -1524,7 +1549,7 @@ mod tests {
 
     /// Only the two explicit resets may bypass the guard: every caller of
     /// `save_cloud_config_unchecked` in the crate sits inside
-    /// `save_new_setup` or `disable_aerocloud`. A new caller elsewhere
+    /// `save_new_setup` or `end_setup`, the setup and Disable. A new caller elsewhere
     /// would silently reopen the overwrite-an-unreadable-file path.
     #[test]
     fn only_the_explicit_resets_call_the_unchecked_save() {
@@ -1557,7 +1582,7 @@ mod tests {
                 callers.insert(name);
             }
         }
-        let expected: std::collections::BTreeSet<String> = ["disable_aerocloud", "save_new_setup"]
+        let expected: std::collections::BTreeSet<String> = ["end_setup", "save_new_setup"]
             .iter()
             .map(|s| s.to_string())
             .collect();
@@ -1952,7 +1977,7 @@ mod tests {
                         enabled: true,
                         ..read_as.clone()
                     };
-                    save_settings_edit_at(&config, edit, &read_as).map(|_| ())
+                    save_settings_edit_at(&config, &pairs, edit, &read_as).map(|_| ())
                 }),
             ),
             (
@@ -1993,6 +2018,7 @@ mod tests {
     fn a_command_edit_keeps_what_another_writer_saved_after_its_read() {
         let data = tempfile::tempdir().unwrap();
         let config = data.path().join("cloud_config.json");
+        let pairs = data.path().join("cloud_pairs.json");
         crate::user_partitions::NO_FILE_LOCKS_IN_TEST.set(true);
         let read_as = CloudConfig {
             server_profile: "nas".to_string(),
@@ -2012,7 +2038,7 @@ mod tests {
             enabled: true,
             ..read_as.clone()
         };
-        let saved = save_settings_edit_at(&config, edit, &read_as);
+        let saved = save_settings_edit_at(&config, &pairs, edit, &read_as);
         crate::user_partitions::NO_FILE_LOCKS_IN_TEST.set(false);
         let saved = saved.unwrap();
         let stored = load_cloud_config_strict_at(&config).unwrap();
@@ -2166,7 +2192,13 @@ mod tests {
             assert!(moved.is_some());
             assert_ne!(moved, first);
         }
-        for how in ["password", "tls_mode", "verify_cert", "timeout_secs"] {
+        for how in [
+            "password",
+            "filen_api_key",
+            "tls_mode",
+            "verify_cert",
+            "timeout_secs",
+        ] {
             assert_eq!(
                 save(&stored, &|c| c.connection_params =
                     serde_json::json!({how: "x"})),
@@ -2174,6 +2206,14 @@ mod tests {
                 "{how} does not move the sync"
             );
         }
+        // Turned on again: what was deleted while it was off is not its own.
+        let off = CloudConfig {
+            enabled: false,
+            ..stored.clone()
+        };
+        let on_again = save(&off, &|c| c.enabled = true);
+        assert!(on_again.is_some());
+        assert_ne!(on_again, first);
         let older = CloudConfig {
             setup_id: None,
             server_profile_id: None,

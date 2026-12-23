@@ -497,6 +497,152 @@ fn the_index_of_another_setup_is_left_to_a_full_scan() {
     }
 }
 
+/// A rename moves the remote copy on the word of the baseline. A withheld file,
+/// or a folder that holds one, has no such word: its paths go one by one, and
+/// nothing is deleted on the remote.
+#[tokio::test]
+async fn a_withheld_file_is_not_renamed_on_the_remote() {
+    for (withheld, moved) in [(None, true), (Some("docs/a.txt"), false)] {
+        for (from, to) in [("docs/a.txt", "docs/b.txt"), ("docs", "papers")] {
+            let root = tempfile::tempdir().unwrap();
+            let config = CloudConfig {
+                setup_id: Some("one".into()),
+                ..pair(root.path())
+            };
+            let mut remote = MemRemote::new();
+            let mut index = empty_index(&config);
+            index.setup_id = Some("one".into());
+            synced(&mut index, &remote, root.path(), "docs/a.txt", b"text");
+            index.withheld_keys = withheld.map(String::from).into_iter().collect();
+            std::fs::rename(root.path().join(from), root.path().join(to)).unwrap();
+            let prep = plan(
+                &config,
+                Some(index),
+                &changes(root.path(), &[from, to], &[(from, to)]),
+                EXACT,
+            )
+            .unwrap();
+            let IncrementalPrep::Work { plan, .. } = prep else {
+                assert!(!moved, "{from}: a full scan takes it");
+                continue;
+            };
+            assert_eq!(
+                plan.renames.len(),
+                usize::from(moved),
+                "{from}, {withheld:?}"
+            );
+            execute(&config, plan, &mut remote, None).await;
+            let state = remote.state();
+            assert_eq!(state.renames.len(), usize::from(moved), "{from}");
+            assert_eq!(
+                state.files.contains_key("/remote/docs/a.txt"),
+                !moved,
+                "{from}, {withheld:?}"
+            );
+        }
+    }
+}
+
+/// In one-way Update a deletion needs the receipt of the transfer. The receipt
+/// of a withheld file is of another setup: the copy left is kept.
+#[tokio::test]
+async fn a_withheld_file_has_no_receipt_for_a_one_way_deletion() {
+    for withheld in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let config = CloudConfig {
+            update_only: true,
+            preserve_remote_deletes: false,
+            sync_direction: CompareDirection::LocalToRemote,
+            setup_id: Some("one".into()),
+            ..pair(root.path())
+        };
+        let mut remote = MemRemote::new();
+        let mut index = empty_index(&config);
+        std::fs::write(root.path().join("photo"), b"old").unwrap();
+        set_mtime(&root.path().join("photo"), SYNCED_AT);
+        index.setup_id = Some("one".into());
+        synced(&mut index, &remote, root.path(), "keep", b"keep");
+        let sent = work(prep(&config, &index, &["photo"]));
+        let (run, mut saved) = execute(&config, sent, &mut remote, None).await;
+        assert!(done(run).0.errors.is_empty());
+        assert!(saved.cloud_receipts.contains_key("photo"));
+        if withheld {
+            saved.withheld_keys.insert("photo".into());
+        }
+        let bound = crate::sync::bind_index_to_setup(Some(saved), Some("one"));
+        std::fs::remove_file(root.path().join("photo")).unwrap();
+        let row = update_row(&config, &remote, "photo", true);
+        let svc = CloudService::new();
+        svc.init(config.clone()).await;
+        svc.remember_cloud_receipts(bound.as_ref());
+        let policy = UpdatePolicy {
+            root_identity: super::super::LocalRootIdentity::read(root.path()),
+            allow_orphan_deletes: true,
+            ..Default::default()
+        };
+        let expected = if withheld {
+            SyncAction::Skip
+        } else {
+            SyncAction::DeleteRemote
+        };
+        assert_eq!(svc.resolve_action(&config, &row, policy), expected);
+    }
+}
+
+/// A file of a withheld entry comes back here in another Unicode spelling, equal
+/// to the remote copy. The baseline moves to the new spelling, and so does the
+/// mark: after a restart its deletion is still not trusted.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_withheld_mark_follows_the_baseline_to_another_spelling() {
+    let _env = crate::test_env::lock();
+    let data = tempfile::tempdir().unwrap();
+    let prev_xdg = std::env::var_os("XDG_CONFIG_HOME");
+    std::env::set_var("XDG_CONFIG_HOME", data.path());
+    let outcome = std::panic::catch_unwind(|| {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (decomposed, composed) = ("cafe\u{301}.txt", "caf\u{e9}.txt");
+            let root = tempfile::tempdir().unwrap();
+            let config = CloudConfig {
+                setup_id: Some("one".into()),
+                ..pair(root.path())
+            };
+            let mut remote = MemRemote::new();
+            let mut index = empty_index(&config);
+            index.setup_id = Some("one".into());
+            synced(&mut index, &remote, root.path(), composed, b"text");
+            index.withheld_keys.insert(composed.into());
+            std::fs::rename(root.path().join(composed), root.path().join(decomposed)).unwrap();
+
+            let pass = work(prep(&config, &index, &[decomposed]));
+            let (run, saved) = execute(&config, pass, &mut remote, None).await;
+            assert!(done(run).0.errors.is_empty());
+            assert!(remote.state().uploads.is_empty(), "equal: nothing is sent");
+            assert!(saved.files.contains_key(decomposed), "the premise");
+            assert!(!saved.files.contains_key(composed), "the premise");
+            crate::sync::save_sync_index(&saved).unwrap();
+            let loaded = crate::sync::load_sync_index(&saved.local_path, "/remote").unwrap();
+            let bound = crate::sync::bind_index_to_setup(loaded, Some("one")).unwrap();
+            assert_eq!(
+                bound.history_only_keys,
+                [decomposed.to_string()].into(),
+                "still history after a restart"
+            );
+        });
+    });
+    match prev_xdg {
+        Some(value) => std::env::set_var("XDG_CONFIG_HOME", value),
+        None => std::env::remove_var("XDG_CONFIG_HOME"),
+    }
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+}
+
 /// Failed watcher writes are excluded from `done`, but must retire cached clocks.
 #[tokio::test]
 async fn failed_watcher_mutations_retire_only_the_touched_metadata_observation() {
