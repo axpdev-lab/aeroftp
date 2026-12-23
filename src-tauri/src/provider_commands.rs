@@ -36495,7 +36495,7 @@ mod owner_after_unlock_tests {
         let (path, key) = CredentialStore::verify_auto_keyring().unwrap();
         CredentialStore::cache_vault(path, key);
         let store = CredentialStore::from_cache().unwrap();
-        store.store("totp_secret", TOTP_SECRET).unwrap();
+        store.store_internal("totp_secret", TOTP_SECRET).unwrap();
         partitions::init_or_migrate_cli(&store).unwrap();
 
         let app = tauri::test::mock_app();
