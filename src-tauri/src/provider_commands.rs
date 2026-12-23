@@ -36244,17 +36244,17 @@ mod installer_account_switch_tests {
 /// A connection that lives through a lock of the app: it writes again once
 /// its own account has unlocked its own vault, and nothing else brings it back.
 #[cfg(test)]
-mod owner_after_unlock_tests {
+pub(crate) mod owner_after_unlock_tests {
     use super::isolated_account_fixture::in_isolated_child;
     use super::*;
     use crate::credential_store::CredentialStore;
     use crate::sync_owner::GuiOwnerContext;
     use crate::user_partitions as partitions;
 
-    const MASTER: &str = "owner-after-unlock-master";
+    pub(crate) const MASTER: &str = "owner-after-unlock-master";
 
     /// A real vault with its first account selected, in the isolated child.
-    fn open_first_account() -> (rusqlite::Connection, i64) {
+    pub(crate) fn open_first_account() -> (rusqlite::Connection, i64) {
         CredentialStore::clear_cache();
         CredentialStore::bootstrap_master_password(MASTER).unwrap();
         let store = CredentialStore::from_cache().unwrap();
@@ -36264,13 +36264,13 @@ mod owner_after_unlock_tests {
         (conn, user)
     }
 
-    fn root() -> [u8; 32] {
+    pub(crate) fn root() -> [u8; 32] {
         CredentialStore::from_cache()
             .unwrap()
             .derive_user_partition_wrapping_key()
     }
 
-    fn connected() -> ProviderState {
+    pub(crate) fn connected() -> ProviderState {
         let state = ProviderState::new();
         state
             .set_legacy_gui_owner(GuiOwnerContext::capture().unwrap(), None)
@@ -36278,7 +36278,7 @@ mod owner_after_unlock_tests {
         state
     }
 
-    fn epoch(state: &ProviderState) -> u64 {
+    pub(crate) fn epoch(state: &ProviderState) -> u64 {
         state.gui_target_epoch.load(Ordering::SeqCst)
     }
 
@@ -36291,7 +36291,7 @@ mod owner_after_unlock_tests {
 
     /// The body of the `user_partitions_unlock_user` command; whether the
     /// connection was renewed.
-    fn unlock_account(
+    pub(crate) fn unlock_account(
         state: &ProviderState,
         conn: &rusqlite::Connection,
         user: i64,

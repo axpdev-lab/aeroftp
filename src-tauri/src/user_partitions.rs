@@ -919,6 +919,16 @@ impl GuiAccountSnapshot {
             && self.has_passphrase == other.has_passphrase
             && self.activation_revision == other.activation_revision
     }
+
+    /// Names this selection of the account: another account, or this one after
+    /// a switch away and back, has another key. A lock does not change it.
+    pub(crate) fn selection_key(&self) -> String {
+        format!(
+            "{}:{}",
+            self.user.map(|user| user.to_string()).unwrap_or_default(),
+            self.activation_revision
+        )
+    }
 }
 
 /// A snapshot for a test that plays account changes without a database.

@@ -55,6 +55,7 @@ pub mod ai_core;
 mod ai_model_catalog;
 pub mod ai_native;
 pub mod ai_stream;
+mod ai_tool_owner;
 mod ai_tools;
 /// The approval text of an AI tool call, shared with the CLI agent's prompt.
 pub use ai_tools::approval_message_for as ai_tool_approval_message;
@@ -27178,6 +27179,9 @@ async fn ai_delegate_local(
             );
         });
     let transport = std::sync::Arc::new(ai_core::runner::worker_coordinator::LiveWorkerTransport);
+    let credentials = credential_store::off_async_worker(
+        ai_core::runner::worker_credentials::VaultWorkerCredentialSource::for_the_account_of_now,
+    )?;
     let result = ai_core::runner::delegation::run_local_delegation_with_events(
         ai_core::runner::delegation::DelegationRequest {
             provider_id,
@@ -27186,7 +27190,7 @@ async fn ai_delegate_local(
             goal,
             remote_profiles: remote_profiles.unwrap_or_default(),
         },
-        std::sync::Arc::new(ai_core::runner::worker_credentials::VaultWorkerCredentialSource),
+        std::sync::Arc::new(credentials),
         transport.clone(),
         transport,
         (*token).clone(),

@@ -21,7 +21,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 /// Allowed tool names (whitelist)
-const ALLOWED_TOOLS: &[&str] = &[
+pub(crate) const ALLOWED_TOOLS: &[&str] = &[
     "remote_list",
     "remote_read",
     "remote_upload",
@@ -837,6 +837,24 @@ pub(crate) async fn ensure_ai_tool_approval(
     }
 
     Err(AI_APPROVAL_REQUIRED_REASON.to_string())
+}
+
+/// A chat-wide grant, as the approval window would leave it.
+#[cfg(test)]
+pub(crate) async fn insert_grant_for_test(session: &str, tool: &str, scope: &str) -> String {
+    let id = Uuid::new_v4().to_string();
+    AI_TOOL_APPROVAL_GRANTS.lock().await.insert(
+        id.clone(),
+        AiToolApprovalGrant {
+            session_key: cache_session_key(Some(session)),
+            tool_name: tool.into(),
+            scope_key: scope.into(),
+            created_at_ms: current_time_ms(),
+            expires_at_ms: current_time_ms() + AI_SESSION_GRANT_TTL_MS,
+            remember_for_session: true,
+        },
+    );
+    id
 }
 
 pub(crate) async fn prepare_backend_approval_request(
@@ -2293,6 +2311,7 @@ pub async fn prepare_ai_tool_approval(
     args: Value,
     context_local_path: Option<String>,
     session_id: Option<String>,
+    expected_gui_target: Option<u64>,
 ) -> Result<AiToolApprovalPreparation, String> {
     if !ALLOWED_TOOLS.contains(&tool_name.as_str()) {
         return Err(format!("Unknown or disallowed tool: {}", tool_name));
@@ -2305,6 +2324,16 @@ pub async fn prepare_ai_tool_approval(
             allow_session_grant: false,
         });
     }
+    // Refused here too, so the window never asks about a connection the turn
+    // is no longer on. The call checks again after the approval.
+    crate::ai_tool_owner::run_on_turn_target(
+        &state,
+        &tool_name,
+        &args,
+        expected_gui_target,
+        std::future::ready(Ok(())),
+    )
+    .await?;
     // A change on a server named only in part, or on no saved server, is
     // refused before the window asks, so no approval is given for a server
     // the user did not name. The key binds the profiles from the same read.
@@ -2330,7 +2359,9 @@ pub async fn prepare_ai_tool_approval(
     )?;
     let allow_session_grant = allows_session_grant(&tool_name, &args);
     Ok(prepare_backend_approval_request(
-        session_id.as_deref(),
+        Some(&crate::ai_tool_owner::approval_session(
+            session_id.as_deref(),
+        )?),
         &tool_name,
         scope_key,
         session_scope_key,
@@ -2551,6 +2582,7 @@ pub async fn execute_ai_tool(
     session_id: Option<String>,
     approval_grant_id: Option<String>,
     turn_id: Option<String>,
+    expected_gui_target: Option<u64>,
 ) -> Result<serde_json::Value, String> {
     if !ALLOWED_TOOLS.contains(&tool_name.as_str()) {
         return Err(format!("Unknown or disallowed tool: {}", tool_name));
@@ -2569,6 +2601,7 @@ pub async fn execute_ai_tool(
         session_id,
         approval_grant_id,
         cancel,
+        expected_gui_target,
     )
     .await;
     if let Some(turn) = turn_id.as_deref() {
@@ -2590,6 +2623,7 @@ async fn execute_ai_tool_of_turn(
     session_id: Option<String>,
     approval_grant_id: Option<String>,
     cancel: Option<CancellationToken>,
+    expected_gui_target: Option<u64>,
 ) -> Result<serde_json::Value, String> {
     // M9: a tool of a turn the user already stopped does not start, also not
     // its approval.
@@ -2616,7 +2650,9 @@ async fn execute_ai_tool_of_turn(
             remote_context.as_deref(),
         )?;
         ensure_ai_tool_approval(
-            session_id.as_deref(),
+            Some(&crate::ai_tool_owner::approval_session(
+                session_id.as_deref(),
+            )?),
             &tool_name,
             &scope_key,
             &session_scope_key,
@@ -2650,7 +2686,18 @@ async fn execute_ai_tool_of_turn(
         approved_identities: std::collections::HashMap::new(),
     }
     .approved_for(&approved_targets);
-    let dispatch = crate::ai_core::tools::dispatch_tool(&ctx, &tool_name, &pinned);
+    // After the approval, which can wait for as long as the window is open.
+    let dispatch = crate::ai_tool_owner::run_on_turn_target(
+        &state,
+        &tool_name,
+        &pinned,
+        expected_gui_target,
+        async {
+            crate::ai_core::tools::dispatch_tool(&ctx, &tool_name, &pinned)
+                .await
+                .map_err(|e| e.to_string())
+        },
+    );
     match cancel {
         // The cancel point inside the tool ends a loop between two items; a
         // tool waiting on one request (a large remote read) ends here, the
@@ -2661,9 +2708,9 @@ async fn execute_ai_tool_of_turn(
         // its result is discarded.
         Some(token) => tokio::select! {
             _ = token.cancelled() => Err(crate::ai_core::tools::CANCELLED.to_string()),
-            res = dispatch => res.map_err(|e| e.to_string()),
+            res = dispatch => res,
         },
-        None => dispatch.await.map_err(|e| e.to_string()),
+        None => dispatch.await,
     }
 }
 

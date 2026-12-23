@@ -1,0 +1,331 @@
+use super::*;
+use crate::ai_core::runner::worker_credentials::{
+    VaultWorkerCredentialSource, WorkerCredentialSource,
+};
+use crate::credential_store::CredentialStore;
+use crate::provider_commands::isolated_account_fixture::in_isolated_child;
+use crate::provider_commands::owner_after_unlock_tests::{
+    connected, epoch, open_first_account, root, unlock_account, MASTER,
+};
+use crate::user_partitions as partitions;
+use serde_json::json;
+use std::cell::Cell;
+use std::time::Duration;
+
+fn block_on<T>(work: impl Future<Output = T>) -> T {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap()
+        .block_on(work)
+}
+
+/// One agent call; the error when it is refused, and whether the tool ran.
+fn call(
+    state: &ProviderState,
+    tool: &str,
+    args: Value,
+    target: Option<u64>,
+) -> (Result<(), String>, bool) {
+    let ran = Cell::new(false);
+    let result = block_on(run_on_turn_target(state, tool, &args, target, async {
+        ran.set(true);
+        Ok(())
+    }));
+    (result, ran.get())
+}
+
+#[track_caller]
+fn refused(outcome: (Result<(), String>, bool)) {
+    let (result, ran) = outcome;
+    assert!(!ran, "the tool ran on the connection");
+    let error = result.expect_err("the call was not refused");
+    assert!(error.contains(CONNECTION_CHANGED_MARKER), "{error}");
+}
+
+#[track_caller]
+fn runs(outcome: (Result<(), String>, bool)) {
+    assert_eq!(outcome, (Ok(()), true));
+}
+
+fn second_account(conn: &mut rusqlite::Connection, first: i64) -> i64 {
+    let second = partitions::create_user(conn, &root(), "Second", None, None, None)
+        .unwrap()
+        .id;
+    partitions::set_active_user(conn, first).unwrap();
+    second
+}
+
+/// The defect: the first account's connection stays open when the second one
+/// comes in, and the agent of the second one could read, write and delete on it.
+#[test]
+fn another_account_cannot_use_the_open_connection() {
+    if !in_isolated_child("ai_tool_owner::tests::another_account_cannot_use_the_open_connection") {
+        return;
+    }
+    let _session = partitions::test_lock();
+    let (mut conn, first) = open_first_account();
+    let second = second_account(&mut conn, first);
+    let state = connected();
+    let old_turn = epoch(&state);
+    runs(call(
+        &state,
+        "remote_delete",
+        json!({"path": "/a"}),
+        Some(old_turn),
+    ));
+
+    assert!(!unlock_account(&state, &conn, second, None));
+    // A turn the second account starts now, and one the first had started.
+    for target in [epoch(&state), old_turn] {
+        refused(call(
+            &state,
+            "remote_list",
+            json!({"path": "/"}),
+            Some(target),
+        ));
+        refused(call(
+            &state,
+            "remote_delete",
+            json!({"path": "/a"}),
+            Some(target),
+        ));
+        refused(call(
+            &state,
+            "upload_files",
+            json!({"paths": ["/x"]}),
+            Some(target),
+        ));
+    }
+    // What does not touch that connection is still the second account's to use.
+    runs(call(&state, "local_list", json!({"path": "/"}), None));
+    runs(call(
+        &state,
+        "remote_list",
+        json!({"server": "mine", "path": "/"}),
+        None,
+    ));
+
+    // Back on the first account: the connection crossed another one.
+    assert!(!unlock_account(&state, &conn, first, None));
+    refused(call(
+        &state,
+        "remote_list",
+        json!({"path": "/"}),
+        Some(epoch(&state)),
+    ));
+}
+
+#[test]
+fn a_turn_does_not_go_on_during_a_lock_nor_after_its_unlock() {
+    if !in_isolated_child(
+        "ai_tool_owner::tests::a_turn_does_not_go_on_during_a_lock_nor_after_its_unlock",
+    ) {
+        return;
+    }
+    let _session = partitions::test_lock();
+    let (_conn, _) = open_first_account();
+    let state = connected();
+    let before = epoch(&state);
+    CredentialStore::lock();
+    refused(call(&state, "remote_list", json!({}), Some(before)));
+    refused(call(&state, "remote_edit", json!({}), Some(epoch(&state))));
+
+    CredentialStore::unlock_with_master(MASTER, None).unwrap();
+    assert!(state.renew_gui_owner_after_unlock());
+    refused(call(&state, "remote_list", json!({}), Some(before)));
+    // A message sent after the unlock.
+    runs(call(&state, "remote_list", json!({}), Some(epoch(&state))));
+}
+
+/// The approval is awaited before the target is pinned, so an account that
+/// changes while the window is open is seen after it.
+#[test]
+fn an_account_changed_while_the_approval_waited_is_refused() {
+    if !in_isolated_child(
+        "ai_tool_owner::tests::an_account_changed_while_the_approval_waited_is_refused",
+    ) {
+        return;
+    }
+    let _session = partitions::test_lock();
+    let (mut conn, first) = open_first_account();
+    let second = second_account(&mut conn, first);
+    let state = connected();
+    let target = Some(epoch(&state));
+    let chat = Some("chat");
+    let asked = approval_session(chat).unwrap();
+    let request = |session: String| async move {
+        crate::ai_tools::prepare_backend_approval_request(
+            Some(&session),
+            "remote_mkdir",
+            "call".into(),
+            "chat-scope".into(),
+            true,
+            "m".into(),
+        )
+        .await
+        .approval_required
+    };
+    assert!(block_on(request(asked.clone())));
+
+    partitions::unlock_user(&conn, &root(), second, None).unwrap();
+    // Given for the first account, presented under the second.
+    let grant = block_on(crate::ai_tools::insert_grant_for_test(
+        &asked,
+        "remote_mkdir",
+        "chat-scope",
+    ));
+    let now = approval_session(chat).unwrap();
+    assert!(block_on(crate::ai_tools::ensure_ai_tool_approval(
+        Some(&now),
+        "remote_mkdir",
+        "call",
+        "chat-scope",
+        Some(&grant),
+    ))
+    .is_err());
+    // And without any approval, the target alone refuses it.
+    refused(call(&state, "remote_mkdir", json!({"path": "/n"}), target));
+}
+
+#[test]
+fn what_an_account_allowed_for_the_chat_ends_with_it() {
+    if !in_isolated_child("ai_tool_owner::tests::what_an_account_allowed_for_the_chat_ends_with_it")
+    {
+        return;
+    }
+    let _session = partitions::test_lock();
+    let (mut conn, first) = open_first_account();
+    let second = second_account(&mut conn, first);
+    let chat = Some("chat");
+    let allowed = || {
+        let session = approval_session(chat).unwrap();
+        block_on(crate::ai_tools::ensure_ai_tool_approval(
+            Some(&session),
+            "local_write",
+            "call",
+            "chat-scope",
+            None,
+        ))
+        .is_ok()
+    };
+    block_on(crate::ai_tools::insert_grant_for_test(
+        &approval_session(chat).unwrap(),
+        "local_write",
+        "chat-scope",
+    ));
+    assert!(allowed());
+    // A lock and unlock of the same account keeps it.
+    CredentialStore::lock();
+    CredentialStore::unlock_with_master(MASTER, None).unwrap();
+    assert!(allowed());
+
+    partitions::unlock_user(&conn, &root(), second, None).unwrap();
+    assert!(!allowed(), "the second account inherited it");
+    partitions::unlock_user(&conn, &root(), first, None).unwrap();
+    assert!(!allowed(), "it came back with the first account");
+}
+
+/// A delegated worker reads the key again before each step. Without a check of
+/// its own it stopped at the lock and went on after the unlock.
+#[test]
+fn a_delegated_worker_ends_with_the_lock_of_its_account() {
+    if !in_isolated_child(
+        "ai_tool_owner::tests::a_delegated_worker_ends_with_the_lock_of_its_account",
+    ) {
+        return;
+    }
+    let _session = partitions::test_lock();
+    let (mut conn, first) = open_first_account();
+    let second = second_account(&mut conn, first);
+    CredentialStore::from_cache()
+        .unwrap()
+        .store(
+            "config_ai_settings",
+            &json!({"providers": [{
+                "id": "local", "type": "ollama", "isEnabled": true,
+                "baseUrl": "http://127.0.0.1:11434",
+            }]})
+            .to_string(),
+        )
+        .unwrap();
+    let source = VaultWorkerCredentialSource::for_the_account_of_now().unwrap();
+    assert!(source.model_pin("local").is_ok());
+    CredentialStore::lock();
+    assert!(source.model_pin("local").is_err());
+    CredentialStore::unlock_with_master(MASTER, None).unwrap();
+    assert!(
+        source.model_pin("local").is_err(),
+        "it went on after the unlock"
+    );
+    assert!(source.model_key("local").is_err());
+
+    let source = VaultWorkerCredentialSource::for_the_account_of_now().unwrap();
+    assert!(source.model_pin("local").is_ok());
+    partitions::unlock_user(&conn, &root(), second, None).unwrap();
+    assert!(
+        source.model_pin("local").is_err(),
+        "it went on for another account"
+    );
+}
+
+#[test]
+fn a_call_that_does_not_name_its_target_is_refused() {
+    let state = ProviderState::new();
+    refused(call(&state, "remote_list", json!({}), None));
+    refused(call(&state, "remote_list", json!({"server": "  "}), None));
+    refused(call(&state, "remote_edit", json!({"server": "s"}), None));
+    refused(call(&state, "preview_edit", json!({"remote": true}), None));
+    refused(call(&state, "a_tool_nobody_classified", json!({}), None));
+    runs(call(&state, "remote_list", json!({"server": "s"}), None));
+    runs(call(&state, "preview_edit", json!({}), None));
+    runs(call(&state, "gui_run", json!({"intent": "connect"}), None));
+}
+
+#[test]
+fn a_connection_replaced_during_the_turn_is_refused() {
+    let state = ProviderState::new();
+    let turn = Some(epoch(&state));
+    runs(call(&state, "remote_list", json!({}), turn));
+    state.advance_gui_target();
+    refused(call(&state, "remote_list", json!({}), turn));
+}
+
+/// A tool keeps its target to the end, `gui_run` never holds it, and Stop
+/// (which drops the call) gives it back at once.
+#[tokio::test]
+async fn a_disconnect_waits_for_the_tool_and_not_for_gui_run() {
+    let state = ProviderState::new();
+    let target = Some(epoch(&state));
+    let brief = Duration::from_millis(50);
+    let none = json!({});
+    let mut upload = Box::pin(run_on_turn_target(
+        &state,
+        "upload_files",
+        &none,
+        target,
+        std::future::pending::<Result<(), String>>(),
+    ));
+    assert!(tokio::time::timeout(brief, &mut upload).await.is_err());
+    assert!(state.transfer_owner_write(brief).await.is_err());
+    drop(upload);
+    assert!(state.transfer_owner_write(brief).await.is_ok());
+
+    run_on_turn_target(&state, "gui_run", &none, target, async {
+        state.transfer_owner_write(brief).await.map(|_| ())
+    })
+    .await
+    .expect("gui_run held the gate the page needs to connect");
+}
+
+#[test]
+fn every_allowed_tool_says_how_it_uses_the_connection() {
+    let missing: Vec<_> = crate::ai_tools::ALLOWED_TOOLS
+        .iter()
+        .filter(|tool| connection_use(tool).is_none())
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "say in `connection_use` how these use the open connection: {missing:?}"
+    );
+}
