@@ -852,13 +852,18 @@ impl CloudService {
         // A baseline is reused only in the folder it was made in: the saved
         // Jianguoyun `dav` answer moves the folder under the same paths and
         // profile id (`history_serves_dav_folder`).
-        Ok(crate::sync::bind_index_to_dav_folder(
+        let index = crate::sync::bind_index_to_dav_folder(
             crate::sync::load_sync_index_for_profile(
                 &local,
                 &remote,
                 config.server_profile_id.as_deref(),
             )?,
             self.dav_folder.as_ref(),
+        );
+        // Another setup's index detects changes and decides no deletion.
+        Ok(crate::sync::bind_index_to_setup(
+            index,
+            config.setup_id.as_deref(),
         ))
     }
 
@@ -1002,7 +1007,10 @@ impl CloudService {
                     index
                         .cloud_receipts
                         .iter()
-                        .filter(|(key, _)| !index.unverified_keys.contains(*key))
+                        .filter(|(key, _)| {
+                            !index.unverified_keys.contains(*key)
+                                && !index.history_only_keys.contains(*key)
+                        })
                         .map(|(key, value)| (key.clone(), value.clone()))
                         .collect()
                 })
@@ -1787,6 +1795,18 @@ impl CloudService {
             target_identity: None,
             // The folder this run opened (`history_serves_dav_folder`).
             dav_folder: self.dav_folder.as_ref().map(|target| target.opened.clone()),
+            // An index this cycle could not take over (an incomplete scan)
+            // keeps the setup it was read with, and stays history.
+            setup_id: plan
+                .index
+                .as_ref()
+                .map_or_else(|| config.setup_id.clone(), |index| index.setup_id.clone()),
+            withheld_keys: self.still_withheld(
+                &rows,
+                config,
+                plan.index.as_ref(),
+                plan.update_policy,
+            ),
             history_only_keys: Default::default(),
             read_seq: plan.index.as_ref().and_then(|index| index.read_seq),
         };
@@ -2111,6 +2131,8 @@ impl CloudService {
             pending_recovery_tokens: Default::default(),
             target_identity: None,
             dav_folder: None,
+            setup_id: transfer_context.and_then(|(config, _)| config.setup_id.clone()),
+            withheld_keys: Default::default(),
             history_only_keys: Default::default(),
             read_seq: None,
         });
@@ -2486,6 +2508,112 @@ impl CloudService {
                 }
             }
         }
+    }
+
+    /// Take over the index of an earlier setup, after a scan that saw both
+    /// sides whole. A file equal on both sides, now or by what the index
+    /// recorded, has its deletion authority back; one on a single side, or
+    /// that differs, stays withheld until a cycle transfers it or sees it
+    /// equal. Returns whether anything changed that a restart must find.
+    fn settle_setup(
+        prior: &mut SyncIndex,
+        config: &CloudConfig,
+        locals: &HashMap<String, FileInfo>,
+        remotes: &HashMap<String, FileInfo>,
+        quarantined: &std::collections::HashSet<String>,
+        options: &CompareOptions,
+    ) -> bool {
+        let mut changed = prior.setup_id != config.setup_id;
+        prior.setup_id = config.setup_id.clone();
+        for key in prior.history_only_keys.clone() {
+            // An interrupted run, or a migration, withholds it for its own
+            // reason, and gives it back in its own way.
+            if prior.unverified_keys.contains(&key) {
+                continue;
+            }
+            let remote_key = prior.remote_spellings.get(&key).unwrap_or(&key);
+            // Its remote side could not be read in this scan.
+            if quarantined.contains(&key) || quarantined.contains(remote_key) {
+                continue;
+            }
+            let (Some(local), Some(remote), Some(entry)) = (
+                locals.get(&key),
+                remotes.get(remote_key),
+                prior.files.get(&key),
+            ) else {
+                continue;
+            };
+            let identical = |history: Option<&SyncIndex>| {
+                let checked = classify_with_summary(
+                    HashMap::from([(key.clone(), local.clone())]),
+                    HashMap::from([(key.clone(), remote.clone())]),
+                    options,
+                    history,
+                );
+                checked.summary.examined_count == 1
+                    && checked.summary.identical_count == 1
+                    && checked.differences.is_empty()
+            };
+            if !(local.is_dir && remote.is_dir) {
+                let mut history = SyncIndex::new(String::new(), String::new());
+                history.files.insert(key.clone(), entry.clone());
+                if !identical(Some(&history)) {
+                    continue;
+                }
+                // Equal now, whatever the entry recorded: it is the baseline
+                // of this content. Otherwise the entry itself vouches for it.
+                if identical(None) {
+                    if let Some(entry) = Self::baseline_entry_for(
+                        &SyncAction::Skip,
+                        config.sync_direction,
+                        Some(local),
+                        Some(remote),
+                        false,
+                    ) {
+                        prior.files.insert(key.clone(), entry);
+                    }
+                }
+            }
+            prior.history_only_keys.remove(&key);
+            changed = true;
+        }
+        prior.withheld_keys = prior.history_only_keys.clone();
+        changed
+    }
+
+    /// The keys of `prior` that still decide no deletion after the cycle of
+    /// `rows`: those it did not transfer. A row left alone (a conflict for the
+    /// user, a difference a one-way folder tolerates) has not converged.
+    fn still_withheld(
+        &self,
+        rows: &[FileComparison],
+        config: &CloudConfig,
+        prior: Option<&SyncIndex>,
+        policy: UpdatePolicy,
+    ) -> std::collections::HashSet<String> {
+        let mut withheld = prior
+            .map(|index| index.withheld_keys.clone())
+            .unwrap_or_default();
+        if withheld.is_empty() {
+            return withheld;
+        }
+        let Ok(refused) = self.withheld_updates.lock().map(|rows| rows.clone()) else {
+            return withheld;
+        };
+        for row in rows {
+            if !row.name_match_blocked
+                && !refused.contains_key(&row.relative_path)
+                && matches!(
+                    self.resolve_action(config, row, policy),
+                    SyncAction::Upload | SyncAction::Download | SyncAction::KeepBoth
+                )
+            {
+                for key in Self::row_owned_keys(row) {
+                    withheld.remove(&key);
+                }
+            }
+        }
+        withheld
     }
 
     /// The baseline to persist after a clean cycle. The comparator OMITS
@@ -2940,7 +3068,50 @@ impl CloudService {
                 config.sync_direction,
             );
         }
+        if let Some(prior) = index.as_mut().filter(|prior| {
+            prior.setup_id != config.setup_id || !prior.history_only_keys.is_empty()
+        }) {
+            let whole = local_complete && remote_complete;
+            if whole
+                && Self::settle_setup(
+                    prior,
+                    config,
+                    &local_files,
+                    &remote_files,
+                    &quarantined,
+                    &options,
+                )
+                && ensure_remote
+            {
+                // Before the transfers: a file that fails in every cycle must
+                // not keep the others from their authority. Unsaved, the
+                // index stays another setup's, and is history again.
+                if let Err(e) = crate::sync::save_sync_index(prior) {
+                    tracing::warn!("Failed to save the AeroCloud index of a new setup: {e}");
+                }
+            }
+        }
         let report = classify_with_summary(local_files, remote_files, &options, index.as_ref());
+        if let Some(prior) = index.as_ref().filter(|_| ensure_remote) {
+            let kept = report
+                .differences
+                .iter()
+                .filter(|row| {
+                    !row.is_dir
+                        && matches!(row.status, SyncStatus::LocalOnly | SyncStatus::RemoteOnly)
+                        && row
+                            .baseline_key
+                            .as_ref()
+                            .is_some_and(|key| prior.history_only_keys.contains(key))
+                })
+                .count();
+            if kept > 0 {
+                tracing::info!(
+                    "AeroCloud: {kept} file(s) synced by an earlier setup are on one side only: \
+                     synced as new, not deleted"
+                );
+            }
+        }
         let mut comparisons = report.differences;
         let mirrored = report.mirrored;
         self.remember_cloud_receipts(index.as_ref());
@@ -5951,6 +6122,8 @@ pub(crate) mod baseline_tests {
                 pending_recovery_tokens: Default::default(),
                 target_identity: None,
                 dav_folder: None,
+                setup_id: None,
+                withheld_keys: Default::default(),
                 history_only_keys: Default::default(),
                 read_seq: None,
             };
@@ -6125,6 +6298,57 @@ pub(crate) mod baseline_tests {
         assert!(!index.unverified_keys.contains("migrated.txt"));
         assert_eq!(index.files["migrated.txt"].size, 5);
         assert!(index.cloud_receipts.is_empty());
+    }
+
+    /// Taking over the index of an earlier setup gives the deletion authority
+    /// back only to a file seen equal on both sides. No entry is dropped, so
+    /// what changed is still known.
+    #[test]
+    fn a_setup_takeover_releases_only_files_equal_on_both_sides() {
+        let entry = |size| SyncIndexEntry {
+            size,
+            modified: fi(size, 1000).modified,
+            is_dir: false,
+            uploaded_at: None,
+        };
+        let mut index = SyncIndex::new("/local".into(), "/remote".into());
+        let held = ["differs", "fenced", "here", "nowhere", "there", "unread"];
+        for key in held.into_iter().chain(["equal"]) {
+            index.files.insert(key.into(), entry(5));
+        }
+        index.unverified_keys.insert("fenced".into());
+        index.setup_id = Some("one".into());
+        let mut index = crate::sync::bind_index_to_setup(Some(index), Some("two")).unwrap();
+        let side = |names: &[&str], differs: u64| -> HashMap<String, FileInfo> {
+            names
+                .iter()
+                .map(|name| (name.to_string(), fi(5, 1000)))
+                .chain([("differs".to_string(), fi(differs, 9000))])
+                .collect()
+        };
+        let locals = side(&["equal", "fenced", "here", "unread"], 6);
+        let remotes = side(&["equal", "fenced", "there", "unread"], 7);
+        let config = CloudConfig {
+            setup_id: Some("two".into()),
+            ..Default::default()
+        };
+        let unread = std::collections::HashSet::from(["unread".to_string()]);
+        let settle = |index: &mut SyncIndex| {
+            CloudService::settle_setup(
+                index,
+                &config,
+                &locals,
+                &remotes,
+                &unread,
+                &CompareOptions::default(),
+            )
+        };
+        assert!(settle(&mut index));
+        assert_eq!(index.setup_id.as_deref(), Some("two"));
+        assert_eq!(index.files.len(), 7);
+        assert_eq!(index.withheld_keys, held.map(String::from).into());
+        assert_eq!(index.history_only_keys, index.withheld_keys);
+        assert!(!settle(&mut index), "nothing left to publish");
     }
 
     #[test]
@@ -7390,6 +7614,8 @@ pub(crate) mod baseline_tests {
             pending_recovery_tokens: Default::default(),
             target_identity: None,
             dav_folder: None,
+            setup_id: None,
+            withheld_keys: Default::default(),
             history_only_keys: Default::default(),
             read_seq: None,
         };
@@ -11124,6 +11350,8 @@ pub(crate) mod baseline_tests {
                 pending_recovery_tokens: Default::default(),
                 target_identity: None,
                 dav_folder: None,
+                setup_id: None,
+                withheld_keys: Default::default(),
                 history_only_keys: Default::default(),
                 read_seq: None,
             };
@@ -17684,6 +17912,373 @@ pub(crate) mod baseline_tests {
         provider.stored.remove(&format!("{GONE_REMOTE}/gone.txt"));
     }
 
+    /// `gone_config` as one setup of the wizard saves it.
+    fn setup_config(local: &std::path::Path, setup: Option<&str>) -> CloudConfig {
+        CloudConfig {
+            setup_id: setup.map(str::to_string),
+            ..gone_config(local)
+        }
+    }
+
+    /// A clean cycle over `names`, in the setup `setup`.
+    async fn synced_in_setup(
+        provider: &mut MemoryProvider,
+        local: &std::path::Path,
+        setup: Option<&str>,
+        names: &[&str],
+    ) {
+        for name in names {
+            std::fs::write(local.join(name), name).unwrap();
+        }
+        let first = full_cycle(provider, setup_config(local, setup)).await;
+        assert!(first.errors.is_empty(), "{:?}", first.errors);
+        assert_eq!(first.uploaded as usize, names.len());
+    }
+
+    /// One full cycle of a service that remembers nothing of an earlier one,
+    /// as after a restart.
+    async fn full_cycle(provider: &mut MemoryProvider, config: CloudConfig) -> SyncOperationResult {
+        let svc = CloudService::new();
+        svc.init(config).await;
+        svc.perform_full_sync_with_provider(provider).await.unwrap()
+    }
+
+    /// The reported case: AeroCloud disabled, a file deleted on one side,
+    /// AeroCloud set up again on the same folders and profile. The index of
+    /// the first setup is still there, and read as authority it deleted the
+    /// surviving copy in the first cycle, unasked. Both ways round the file
+    /// comes back, as it is on the side that kept it. Once that cycle is
+    /// clean, a deletion is a deletion again.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_new_setup_restores_a_file_deleted_while_aerocloud_was_off() {
+        with_scratch_index(async {
+            for deleted_locally in [true, false] {
+                let local = tempfile::tempdir().unwrap();
+                let mut provider = MemoryProvider::default();
+                synced_in_setup(
+                    &mut provider,
+                    local.path(),
+                    Some("one"),
+                    &["keep.txt", "off.txt"],
+                )
+                .await;
+                let here = local.path().join("off.txt");
+                let there = format!("{GONE_REMOTE}/off.txt");
+                // Edited on the side that keeps it, too.
+                if deleted_locally {
+                    std::fs::remove_file(&here).unwrap();
+                    provider.put(&there, b"edited while off");
+                } else {
+                    provider.stored.remove(&there).unwrap();
+                    std::fs::write(&here, b"edited while off").unwrap();
+                }
+
+                let two = setup_config(local.path(), Some("two"));
+                let again = full_cycle(&mut provider, two.clone()).await;
+                assert!(again.errors.is_empty(), "{:?}", again.errors);
+                assert_eq!(again.deleted, 0, "deleted locally: {deleted_locally}");
+                assert_eq!(std::fs::read(&here).unwrap(), b"edited while off");
+                assert_eq!(provider.stored[&there].0, b"edited while off");
+
+                // The setup has seen both sides: its deletions propagate.
+                if deleted_locally {
+                    std::fs::remove_file(&here).unwrap();
+                } else {
+                    provider.stored.remove(&there).unwrap();
+                }
+                let later = full_cycle(&mut provider, two).await;
+                assert!(later.errors.is_empty(), "{:?}", later.errors);
+                assert_eq!(later.deleted, 1, "deleted locally: {deleted_locally}");
+                assert!(!here.exists());
+                assert!(!provider.stored.contains_key(&there));
+                assert!(local.path().join("keep.txt").exists());
+            }
+        });
+    }
+
+    /// The setup that goes on is not a new one: after a restart, an app
+    /// update (neither the config nor the index records a setup) or a
+    /// reinstall that keeps the config, a deletion propagates as before.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_continuing_setup_still_propagates_a_deletion() {
+        with_scratch_index(async {
+            for setup in [Some("one"), None] {
+                let local = tempfile::tempdir().unwrap();
+                let mut provider = MemoryProvider::default();
+                synced_in_setup(&mut provider, local.path(), setup, &["keep.txt", "off.txt"]).await;
+                std::fs::remove_file(local.path().join("off.txt")).unwrap();
+                let next = full_cycle(&mut provider, setup_config(local.path(), setup)).await;
+                assert!(next.errors.is_empty(), "{:?}", next.errors);
+                assert_eq!(next.deleted, 1, "{setup:?}");
+                assert!(!provider
+                    .stored
+                    .contains_key(&format!("{GONE_REMOTE}/off.txt")));
+            }
+        });
+    }
+
+    /// The old index still says which files changed: one edited on both sides
+    /// while AeroCloud was off is a conflict, not a newer copy that wins.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_new_setup_still_reads_a_file_edited_on_both_sides_as_a_conflict() {
+        with_scratch_index(async {
+            let local = tempfile::tempdir().unwrap();
+            let mut provider = MemoryProvider::default();
+            synced_in_setup(&mut provider, local.path(), Some("one"), &["both.txt"]).await;
+            let here = local.path().join("both.txt");
+            std::fs::write(&here, b"edited here").unwrap();
+            filetime::set_file_mtime(&here, filetime::FileTime::from_unix_time(1_900_000_000, 0))
+                .unwrap();
+            let there = format!("{GONE_REMOTE}/both.txt");
+            provider.stored.insert(
+                there.clone(),
+                (
+                    b"edited there too".to_vec(),
+                    "2031-01-01T00:00:00+00:00".into(),
+                ),
+            );
+            let config = CloudConfig {
+                conflict_strategy: ConflictStrategy::AskUser,
+                ..setup_config(local.path(), Some("two"))
+            };
+            let again = full_cycle(&mut provider, config).await;
+            assert_eq!(again.conflicts, 1, "{:?}", again.errors);
+            assert_eq!(std::fs::read(&here).unwrap(), b"edited here");
+            assert_eq!(provider.stored[&there].0, b"edited there too");
+        });
+    }
+
+    /// The match is strict: an older app version drops the setup from the file
+    /// it saves, so one side without it is another setup, not any setup.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_setup_recorded_on_one_side_only_is_another_setup() {
+        with_scratch_index(async {
+            for (index, config) in [(Some("one"), None), (None, Some("two"))] {
+                let local = tempfile::tempdir().unwrap();
+                let mut provider = MemoryProvider::default();
+                synced_in_setup(&mut provider, local.path(), index, &["keep.txt", "off.txt"]).await;
+                std::fs::remove_file(local.path().join("off.txt")).unwrap();
+                let next = full_cycle(&mut provider, setup_config(local.path(), config)).await;
+                assert!(next.errors.is_empty(), "{:?}", next.errors);
+                assert_eq!(next.deleted, 0, "index {index:?}, config {config:?}");
+                assert!(local.path().join("off.txt").exists());
+            }
+        });
+    }
+
+    /// The authority comes back file by file. One file that fails in every
+    /// cycle never gets it, also across a restart, and does not hold the
+    /// others: a deletion of a file seen equal on both sides propagates while
+    /// the failing one still fails.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_file_that_always_fails_withholds_only_its_own_deletion() {
+        with_scratch_index(async {
+            let local = tempfile::tempdir().unwrap();
+            let mut provider = MemoryProvider::default();
+            synced_in_setup(
+                &mut provider,
+                local.path(),
+                Some("one"),
+                &["keep.txt", "stuck.txt", "later.txt"],
+            )
+            .await;
+            std::fs::remove_file(local.path().join("stuck.txt")).unwrap();
+            let stuck = format!("{GONE_REMOTE}/stuck.txt");
+            provider.fail_download_path = Some(stuck.clone());
+            let two = setup_config(local.path(), Some("two"));
+            let first = full_cycle(&mut provider, two.clone()).await;
+            assert!(!first.errors.is_empty());
+            assert_eq!(first.deleted, 0);
+
+            std::fs::remove_file(local.path().join("later.txt")).unwrap();
+            let second = full_cycle(&mut provider, two).await;
+            assert!(!second.errors.is_empty());
+            assert_eq!(second.deleted, 1);
+            assert!(!provider
+                .stored
+                .contains_key(&format!("{GONE_REMOTE}/later.txt")));
+            assert!(provider.stored.contains_key(&stuck));
+        });
+    }
+
+    /// A cycle of the old setup that ends after the new one was saved writes
+    /// its own setup: the index stays history for the new one.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_late_save_of_the_old_setup_gives_the_new_one_no_authority() {
+        with_scratch_index(async {
+            let local = tempfile::tempdir().unwrap();
+            let mut provider = MemoryProvider::default();
+            let names = ["keep.txt", "off.txt"];
+            synced_in_setup(&mut provider, local.path(), Some("one"), &names).await;
+            let two = setup_config(local.path(), Some("two"));
+            full_cycle(&mut provider, two.clone()).await;
+            // The late one, then a deletion before the next cycle.
+            full_cycle(&mut provider, setup_config(local.path(), Some("one"))).await;
+            std::fs::remove_file(local.path().join("off.txt")).unwrap();
+            let next = full_cycle(&mut provider, two).await;
+            assert_eq!(next.deleted, 0, "{:?}", next.errors);
+            assert!(local.path().join("off.txt").exists());
+        });
+    }
+
+    /// AeroSync saves the index of the same two folders. What its run wrote is
+    /// no deletion authority for AeroCloud.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_page_save_gives_aerocloud_no_authority() {
+        with_scratch_index(async {
+            let local = tempfile::tempdir().unwrap();
+            let mut provider = MemoryProvider::default();
+            synced_in_setup(&mut provider, local.path(), Some("one"), &["keep.txt"]).await;
+            let one = setup_config(local.path(), Some("one"));
+            // AeroSync sends a second file and publishes its index.
+            let root = local.path().to_string_lossy().into_owned();
+            std::fs::write(local.path().join("page.txt"), b"page.txt").unwrap();
+            provider.put(&format!("{GONE_REMOTE}/page.txt"), b"page.txt");
+            let mut page = crate::sync::load_sync_index(&root, GONE_REMOTE)
+                .unwrap()
+                .unwrap();
+            let entry = page.files["keep.txt"].clone();
+            page.files.insert("page.txt".into(), entry);
+            crate::sync::save_sync_index_from_page(&page, &[], &[], "target", None).unwrap();
+
+            std::fs::remove_file(local.path().join("page.txt")).unwrap();
+            let next = full_cycle(&mut provider, one).await;
+            assert!(next.errors.is_empty(), "{:?}", next.errors);
+            assert_eq!(next.deleted, 0);
+            assert!(local.path().join("page.txt").exists());
+        });
+    }
+
+    /// The remote folder is saved as `~/docs` and becomes absolute only on the
+    /// first connect. The index of the first setup is under the absolute one,
+    /// which nothing knew at setup time: it is still another setup's.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_new_setup_with_a_login_relative_folder_deletes_nothing_either() {
+        with_scratch_index(async {
+            let local = tempfile::tempdir().unwrap();
+            let mut provider = MemoryProvider {
+                login_folder: Some("/home/u".to_string()),
+                ..Default::default()
+            };
+            let absolute = CloudConfig {
+                remote_folder: "/home/u/docs".into(),
+                server_profile: "nas".into(),
+                protocol_type: "sftp".into(),
+                ..setup_config(local.path(), Some("one"))
+            };
+            for name in ["keep.txt", "off.txt"] {
+                std::fs::write(local.path().join(name), name).unwrap();
+            }
+            let first = full_cycle(&mut provider, absolute.clone()).await;
+            assert_eq!(first.uploaded, 2, "{:?}", first.errors);
+            std::fs::remove_file(local.path().join("off.txt")).unwrap();
+
+            // Disabled, and set up again as the wizard saves it.
+            let saved = CloudConfig {
+                remote_folder: "~/docs".into(),
+                setup_id: Some("two".into()),
+                ..absolute
+            };
+            cloud_config::with_cloud_config_mut(|stored| {
+                *stored = saved.clone();
+                Ok(())
+            })
+            .unwrap();
+            let placed = anchor_login_relative_remote_folder(
+                &mut provider,
+                &saved,
+                &resolved_as("p"),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(placed.as_deref(), Some("/home/u/docs"));
+            let next = full_cycle(&mut provider, cloud_config::load_cloud_config()).await;
+            assert!(next.errors.is_empty(), "{:?}", next.errors);
+            assert_eq!(next.deleted, 0);
+            assert!(local.path().join("off.txt").exists());
+        });
+    }
+
+    /// The app stops after the new setup took over the index and before any
+    /// transfer. The restart finds an index of its own setup, in which the file
+    /// on one side only is still history: it is copied, not deleted.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_interruption_before_the_transfers_leaves_the_file_to_be_copied() {
+        with_scratch_index(async {
+            for deleted_locally in [true, false] {
+                let local = tempfile::tempdir().unwrap();
+                let mut provider = MemoryProvider::default();
+                let names = ["keep.txt", "off.txt"];
+                synced_in_setup(&mut provider, local.path(), Some("one"), &names).await;
+                let here = local.path().join("off.txt");
+                let there = format!("{GONE_REMOTE}/off.txt");
+                if deleted_locally {
+                    std::fs::remove_file(&here).unwrap();
+                } else {
+                    provider.stored.remove(&there).unwrap();
+                }
+                let two = setup_config(local.path(), Some("two"));
+                let interrupted = CloudService::new();
+                interrupted.init(two.clone()).await;
+                interrupted
+                    .build_sync_plan_with_provider(&mut provider, &two, true)
+                    .await
+                    .unwrap();
+                drop(interrupted);
+
+                let next = full_cycle(&mut provider, two).await;
+                assert!(next.errors.is_empty(), "{:?}", next.errors);
+                assert_eq!(next.deleted, 0, "deleted locally: {deleted_locally}");
+                assert!(here.exists());
+                assert!(provider.stored.contains_key(&there));
+            }
+        });
+    }
+
+    /// A first cycle that fails gives the failing file no authority: the next
+    /// cycle, after a restart, brings it back.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_failed_first_cycle_of_a_new_setup_grants_no_deletion() {
+        with_scratch_index(async {
+            let local = tempfile::tempdir().unwrap();
+            let mut provider = MemoryProvider::default();
+            synced_in_setup(
+                &mut provider,
+                local.path(),
+                Some("one"),
+                &["keep.txt", "off.txt"],
+            )
+            .await;
+            std::fs::remove_file(local.path().join("off.txt")).unwrap();
+            let there = format!("{GONE_REMOTE}/off.txt");
+            let two = setup_config(local.path(), Some("two"));
+            provider.fail_download_path = Some(there.clone());
+            let failed = full_cycle(&mut provider, two.clone()).await;
+            assert!(!failed.errors.is_empty());
+            assert!(provider.stored.contains_key(&there));
+            provider.fail_download_path = None;
+            let again = full_cycle(&mut provider, two).await;
+            assert!(again.errors.is_empty(), "{:?}", again.errors);
+            assert_eq!(again.deleted, 0);
+            assert_eq!(
+                std::fs::read(local.path().join("off.txt")).unwrap(),
+                b"off.txt"
+            );
+        });
+    }
+
     /// A file deleted here and on another device between two cycles is in
     /// neither scan, so no comparison named it and its baseline entry stayed
     /// for good. A file created later at that path then read as synced before
@@ -17960,6 +18555,8 @@ pub(crate) mod baseline_tests {
             pending_recovery_tokens: Default::default(),
             target_identity: None,
             dav_folder: None,
+            setup_id: None,
+            withheld_keys: Default::default(),
             history_only_keys: Default::default(),
             read_seq: None,
         };
@@ -18410,6 +19007,8 @@ mod secval_b_tests {
                             pending_recovery_tokens: Default::default(),
                             target_identity: None,
                             dav_folder: None,
+                            setup_id: None,
+                            withheld_keys: Default::default(),
                             history_only_keys: Default::default(),
                             read_seq: None,
                         })

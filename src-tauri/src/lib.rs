@@ -577,6 +577,107 @@ mod parent_step_save_tests {
         }
     }
 
+    /// A pair that is added is a new setup, whatever id it comes with: the one
+    /// of a pair removed before would bring its old index back.
+    #[test]
+    fn an_added_pair_is_a_new_setup() {
+        let _env = crate::test_env::lock();
+        let data = tempfile::tempdir().unwrap();
+        let prev_xdg = std::env::var_os("XDG_CONFIG_HOME");
+        std::env::set_var("XDG_CONFIG_HOME", data.path());
+        let outcome = std::panic::catch_unwind(|| {
+            let mut seen = std::collections::HashSet::from([String::new()]);
+            for (at, came_with) in [None, Some("one".to_string())].into_iter().enumerate() {
+                let pair = cloud_pairs::CloudPathPair {
+                    id: format!("p{at}"),
+                    local_path: format!("/sync/{at}").into(),
+                    remote_path: format!("/srv/{at}"),
+                    setup_id: came_with.clone(),
+                    ..cloud_pairs::CloudPathPair::from_legacy(&cloud_config::CloudConfig::default())
+                };
+                let mut returned = add_cloud_pair_blocking(pair.clone()).unwrap().pairs;
+                let mut added = returned.pop().unwrap();
+                assert_eq!(pairs_on_disk().pairs[at].setup_id, added.setup_id);
+                assert_ne!(added.setup_id, came_with);
+                assert!(
+                    seen.insert(added.setup_id.clone().unwrap()),
+                    "never used before"
+                );
+                added.setup_id = came_with;
+                assert_eq!(
+                    serde_json::to_value(&added).unwrap(),
+                    serde_json::to_value(&pair).unwrap()
+                );
+            }
+        });
+        match prev_xdg {
+            Some(value) => std::env::set_var("XDG_CONFIG_HOME", value),
+            None => std::env::remove_var("XDG_CONFIG_HOME"),
+        }
+        if let Err(panic) = outcome {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    /// Disable resets the single config and leaves the pair list, which the
+    /// sync then runs on again: a new setup is new for every pair too, and
+    /// nothing else of a pair changes. A list that cannot be read may hold
+    /// pairs of the old setup, so nothing is turned on.
+    #[test]
+    fn a_new_setup_is_new_for_the_pairs_that_were_kept() {
+        let _env = crate::test_env::lock();
+        let data = tempfile::tempdir().unwrap();
+        let prev_xdg = std::env::var_os("XDG_CONFIG_HOME");
+        std::env::set_var("XDG_CONFIG_HOME", data.path());
+        let outcome = std::panic::catch_unwind(|| {
+            let setup = |id: &str| cloud_config::CloudConfig {
+                enabled: true,
+                setup_id: Some(id.to_string()),
+                ..Default::default()
+            };
+            let mut old = cloud_pairs::CloudPathPair::from_legacy(&setup("one"));
+            old.id = "a".to_string();
+            let older = cloud_pairs::CloudPathPair {
+                id: "b".to_string(),
+                setup_id: None,
+                ..old.clone()
+            };
+            cloud_pairs::save_cloud_pairs_config(&cloud_pairs::CloudPairsConfig {
+                pairs: vec![old, older],
+                ..Default::default()
+            })
+            .unwrap();
+            let before = pairs_on_disk();
+            save_new_setup(&setup("two")).unwrap();
+            let mut after = pairs_on_disk();
+            for (pair, was) in after.pairs.iter_mut().zip(&before.pairs) {
+                assert!(pair.setup_id.is_some());
+                assert_ne!(pair.setup_id, was.setup_id);
+                pair.setup_id = was.setup_id.clone();
+            }
+            assert_eq!(
+                serde_json::to_value(&after).unwrap(),
+                serde_json::to_value(&before).unwrap()
+            );
+
+            cloud_config::with_cloud_config_mut(|stored| {
+                *stored = Default::default();
+                Ok(())
+            })
+            .unwrap();
+            std::fs::write(cloud_pairs::get_pairs_path(), b"{").unwrap();
+            assert!(save_new_setup(&setup("three")).is_err());
+            assert!(!cloud_config::load_cloud_config().enabled);
+        });
+        match prev_xdg {
+            Some(value) => std::env::set_var("XDG_CONFIG_HOME", value),
+            None => std::env::remove_var("XDG_CONFIG_HOME"),
+        }
+        if let Err(panic) = outcome {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
     /// The pair editor read pairs `a` (folder `docs`) and `b`; a sync then
     /// places `a` as `/home/u/docs`. The editor's save of an edit to `b`
     /// keeps `a`'s placed folder and applies the edit to `b`. A folder the
@@ -27413,6 +27514,7 @@ fn add_cloud_pair_blocking(
 ) -> Result<cloud_pairs::CloudPairsConfig, String> {
     cloud_config::refuse_an_unusable_remote_folder(&pair.remote_path, None)?;
     let mut pair = pair;
+    pair.setup_id = Some(cloud_config::new_setup_id());
     if let Some(store) = credential_store::CredentialStore::from_cache() {
         cloud_provider_factory::apply_saved_profile_protocol_to_pair(&store, &mut pair);
     }
@@ -28082,6 +28184,23 @@ async fn walk_cloud_folder_tree(
     Ok(folders)
 }
 
+/// Save the configuration of a new AeroCloud setup. Disable leaves the pair
+/// list, which the sync runs on when it is not empty: each pair is a new setup
+/// too, or it would delete on the word of its old index. First and strictly, so
+/// that nothing is turned on while the list still holds the old setups. A config
+/// that then cannot be saved costs those pairs one more takeover, no file.
+fn save_new_setup(config: &CloudConfig) -> Result<(), String> {
+    cloud_pairs::with_cloud_pairs_mut(|stored| {
+        for pair in &mut stored.pairs {
+            pair.setup_id = Some(cloud_config::new_setup_id());
+        }
+        Ok(())
+    })?;
+    // Save configuration. The wizard may overwrite even an unreadable file:
+    // setting up AeroCloud from scratch is the explicit intent.
+    cloud_config::save_cloud_config_unchecked(config)
+}
+
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 async fn setup_aerocloud(
@@ -28107,6 +28226,9 @@ async fn setup_aerocloud(
         sync_interval_secs,
         protocol_type: protocol_type.unwrap_or_else(|| "ftp".to_string()),
         connection_params: connection_params.unwrap_or(serde_json::Value::Null),
+        // The folders may have an index from before a Disable: this setup
+        // never deletes on its word.
+        setup_id: Some(cloud_config::new_setup_id()),
         ..CloudConfig::default()
     };
 
@@ -28122,9 +28244,7 @@ async fn setup_aerocloud(
         let _ = std::fs::write(&aeroignore_path, sync_ignore::DEFAULT_AEROIGNORE_TEMPLATE);
     }
 
-    // Save configuration. The wizard may overwrite even an unreadable file:
-    // setting up AeroCloud from scratch is the explicit intent.
-    cloud_config::save_cloud_config_unchecked(&config)?;
+    save_new_setup(&config)?;
     tray_badge::set_tray_cloud_actions_enabled(&app, true);
 
     info!(

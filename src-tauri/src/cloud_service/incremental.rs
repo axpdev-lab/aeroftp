@@ -438,7 +438,16 @@ fn plan(
         ));
     }
     let root_identity = super::LocalRootIdentity::read(root);
-    let Some(mut index) = index else {
+    if index
+        .as_ref()
+        .is_some_and(|index| index.setup_id != config.setup_id)
+    {
+        return Ok(IncrementalPrep::FullScanOnly(
+            "the baseline is of an earlier setup: only a full scan can take it over".to_string(),
+        ));
+    }
+    let Some(mut index) = crate::sync::bind_index_to_setup(index, config.setup_id.as_deref())
+    else {
         return Ok(IncrementalPrep::FullScanOnly(
             "the pair has no baseline yet".to_string(),
         ));
@@ -688,6 +697,15 @@ fn plan_renames(
                 .remote_spellings
                 .keys()
                 .any(|key| key == from || is_under(key, from))
+        {
+            continue;
+        }
+        // A rename moves the remote copy on the word of the baseline, as a
+        // deletion does.
+        if index
+            .history_only_keys
+            .iter()
+            .any(|key| key == from || is_under(key, from))
         {
             continue;
         }
@@ -1315,6 +1333,8 @@ impl CloudService {
             pending_recovery_tokens: Default::default(),
             target_identity: None,
             dav_folder: self.dav_folder.as_ref().map(|target| target.opened.clone()),
+            setup_id: index.setup_id.clone(),
+            withheld_keys: self.still_withheld(&done, &config, Some(&index), update_policy),
             history_only_keys: Default::default(),
             read_seq: index.read_seq,
         };

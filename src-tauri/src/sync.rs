@@ -3467,6 +3467,18 @@ pub struct SyncIndex {
     /// an index written before it was recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dav_folder: Option<String>,
+    /// The AeroCloud setup whose clean full cycle published this index
+    /// ([`crate::cloud_config::CloudConfig::setup_id`]). An index of another
+    /// setup is history only; see [`bind_index_to_setup`]. None on an index
+    /// written before setups were recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup_id: Option<String>,
+    /// Keys an earlier setup recorded and this one has not seen equal on both
+    /// sides, nor transferred: history for change detection, no authority for
+    /// a deletion. Persisted, or a restart would trust them; AeroCloud's load
+    /// adds them to `history_only_keys` ([`bind_index_to_setup`]).
+    #[serde(default, skip_serializing_if = "std::collections::HashSet::is_empty")]
+    pub withheld_keys: std::collections::HashSet<String>,
     /// File states at time of last sync (key = relative_path)
     pub files: HashMap<String, SyncIndexEntry>,
     /// Remote spelling of a key whose sides differ. Empty when every saved
@@ -3536,6 +3548,8 @@ impl SyncIndex {
             pending_recovery_tokens: Default::default(),
             target_identity: None,
             dav_folder: None,
+            setup_id: None,
+            withheld_keys: Default::default(),
             history_only_keys: Default::default(),
             read_seq: None,
         }
@@ -4149,6 +4163,26 @@ pub fn bind_index_to_target(index: Option<SyncIndex>, current: &str) -> Option<S
             index.history_only_keys.extend(keys);
         }
     }
+    Some(index)
+}
+
+/// The index as the AeroCloud setup `current` may read it. One another setup
+/// published, or one side of which records no setup, is history: it tells what
+/// changed, so a file edited on both sides is still a conflict, but a file on
+/// one side only is copied, never deleted. What happened while AeroCloud was
+/// off is not a change this setup was asked to propagate. The full cycle gives
+/// each file its authority back once it has seen it equal on both sides.
+///
+/// Strict on purpose: only "neither records a setup" is the setup that goes
+/// on. An app version older than setups drops the value from what it saves.
+pub fn bind_index_to_setup(index: Option<SyncIndex>, current: Option<&str>) -> Option<SyncIndex> {
+    let mut index = index?;
+    if index.setup_id.as_deref() != current {
+        index.withheld_keys = index.files.keys().cloned().collect();
+    }
+    index
+        .history_only_keys
+        .extend(index.withheld_keys.iter().cloned());
     Some(index)
 }
 
@@ -4788,6 +4822,7 @@ fn save_index_with_trust_and_fence_in(
     // Only a page save records the target; any other publisher's index says
     // nothing of which server it describes.
     index.target_identity = page_target.map(str::to_string);
+    let on_disk = page_target.and(stored.clone());
     if let Some(target) = page_target {
         // The stored index as the page's load bound it: another target's is
         // no history of this one, and one with no target is untrusted.
@@ -4802,8 +4837,35 @@ fn save_index_with_trust_and_fence_in(
             .as_ref()
             .map(|stored| stored.history_only_keys.clone())
             .unwrap_or_default();
+    } else {
+        // AeroCloud's own history-only keys are written with the index
+        // (`withheld_keys`), so they stay as history and are not retired.
+        index.history_only_keys.clear();
     }
     let mut index = retire_unproven_baselines(&index, stored.as_ref(), &completed);
+    if page_target.is_some() {
+        // A page run is no cycle of the AeroCloud setup on the same folders:
+        // what it wrote gives that setup no deletion authority, and what the
+        // setup had is neither extended nor lost.
+        index.setup_id = on_disk.as_ref().and_then(|disk| disk.setup_id.clone());
+        index.withheld_keys = match on_disk.filter(|disk| disk.setup_id.is_some()) {
+            Some(disk) => index
+                .files
+                .iter()
+                .filter(|(key, entry)| {
+                    disk.withheld_keys.contains(*key)
+                        || !disk
+                            .files
+                            .get(*key)
+                            .is_some_and(|before| same_entry(before, entry))
+                })
+                .map(|(key, _)| key.clone())
+                .collect(),
+            None => Default::default(),
+        };
+    }
+    let files = &index.files;
+    index.withheld_keys.retain(|key| files.contains_key(key));
     // A read point describes one reader's copy, never the stored file.
     index.read_seq = None;
     // Capture the prior on-disk index bytes before overwriting so any
@@ -4890,6 +4952,13 @@ fn save_index_with_trust_and_fence_in(
     Ok(())
 }
 
+fn same_entry(a: &SyncIndexEntry, b: &SyncIndexEntry) -> bool {
+    a.size == b.size
+        && a.modified == b.modified
+        && a.is_dir == b.is_dir
+        && a.uploaded_at == b.uploaded_at
+}
+
 /// The index to publish, without the baselines it would only carry over
 /// untrusted. A key the version-2 migration rewrote proves no sync at that
 /// path; it is in the publisher's `unverified_keys` (rebuilt at every load,
@@ -4911,12 +4980,6 @@ fn retire_unproven_baselines(
     let Some(stored) = stored else {
         return index;
     };
-    let same = |a: &SyncIndexEntry, b: &SyncIndexEntry| {
-        a.size == b.size
-            && a.modified == b.modified
-            && a.is_dir == b.is_dir
-            && a.uploaded_at == b.uploaded_at
-    };
     // A history-only key (an index with no target) is as unproven here as
     // a migrated one: published as is, it would become this target's
     // deletion authority.
@@ -4931,7 +4994,7 @@ fn retire_unproven_baselines(
             continue;
         }
         let carried_over = match (index.files.get(&key), stored.files.get(&key)) {
-            (Some(published), Some(loaded)) => same(published, loaded),
+            (Some(published), Some(loaded)) => same_entry(published, loaded),
             _ => false,
         };
         if carried_over {
@@ -13509,6 +13572,8 @@ mod tests {
             pending_recovery_tokens: Default::default(),
             target_identity: None,
             dav_folder: None,
+            setup_id: None,
+            withheld_keys: Default::default(),
             history_only_keys: Default::default(),
             read_seq: None,
         };
@@ -13554,6 +13619,8 @@ mod tests {
             pending_recovery_tokens: Default::default(),
             target_identity: None,
             dav_folder: None,
+            setup_id: None,
+            withheld_keys: Default::default(),
             history_only_keys: Default::default(),
             read_seq: None,
         };
@@ -13673,6 +13740,8 @@ mod tests {
             pending_recovery_tokens: Default::default(),
             target_identity: None,
             dav_folder: None,
+            setup_id: None,
+            withheld_keys: Default::default(),
             history_only_keys: Default::default(),
             read_seq: None,
         };
@@ -13758,6 +13827,8 @@ mod tests {
             pending_recovery_tokens: Default::default(),
             target_identity: None,
             dav_folder: None,
+            setup_id: None,
+            withheld_keys: Default::default(),
             history_only_keys: Default::default(),
             read_seq: None,
         };
@@ -13806,6 +13877,8 @@ mod tests {
             pending_recovery_tokens: Default::default(),
             target_identity: None,
             dav_folder: None,
+            setup_id: None,
+            withheld_keys: Default::default(),
             history_only_keys: Default::default(),
             read_seq: None,
         };
@@ -13942,6 +14015,8 @@ mod tests {
             pending_recovery_tokens: Default::default(),
             target_identity: None,
             dav_folder: None,
+            setup_id: None,
+            withheld_keys: Default::default(),
             history_only_keys: Default::default(),
             read_seq: None,
         };
@@ -13981,6 +14056,8 @@ mod tests {
             pending_recovery_tokens: Default::default(),
             target_identity: None,
             dav_folder: None,
+            setup_id: None,
+            withheld_keys: Default::default(),
             history_only_keys: Default::default(),
             read_seq: None,
         };

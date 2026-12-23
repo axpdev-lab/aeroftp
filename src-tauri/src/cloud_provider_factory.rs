@@ -153,6 +153,15 @@ impl OpenedCloudProvider {
     }
 }
 
+/// Whether a connection option is a secret: how a connection logs in, not
+/// where it goes.
+pub(crate) fn is_secret_option(key: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    ["pass", "secret", "token", "private_key", "credential"]
+        .iter()
+        .any(|word| key.contains(word))
+}
+
 /// What a direct-auth connection connects to: protocol, host, port, user,
 /// starting folder and every endpoint option (base path, bucket, region,
 /// share), as the builder receives them before the connect. Secrets are left
@@ -160,16 +169,10 @@ impl OpenedCloudProvider {
 /// memory only, to tell whether the saved settings still name the endpoint a
 /// session connected to.
 fn endpoint_fingerprint(config: &ProviderConfig) -> String {
-    let secret = |key: &str| {
-        let key = key.to_ascii_lowercase();
-        ["pass", "secret", "token", "private_key", "credential"]
-            .iter()
-            .any(|word| key.contains(word))
-    };
     let options: std::collections::BTreeMap<&str, &str> = config
         .extra
         .iter()
-        .filter(|(key, _)| !secret(key))
+        .filter(|(key, _)| !is_secret_option(key))
         .map(|(key, value)| (key.as_str(), value.as_str()))
         .collect();
     identity_digest(serde_json::json!({

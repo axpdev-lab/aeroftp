@@ -465,6 +465,38 @@ fn done(run: IncrementalRun) -> (SyncOperationResult, Vec<FailedPath>) {
     }
 }
 
+/// The watcher never acts on the index of an earlier setup: a deletion it saw
+/// waits for the full scan, which reads that index as history only. A pass of
+/// the setup that wrote the index goes on as before, and so does one where
+/// neither records a setup.
+#[test]
+fn the_index_of_another_setup_is_left_to_a_full_scan() {
+    let dir = tempfile::tempdir().unwrap();
+    let remote = MemRemote::new();
+    let config = |setup: Option<&str>| CloudConfig {
+        setup_id: setup.map(str::to_string),
+        ..pair(dir.path())
+    };
+    let mut index = empty_index(&config(None));
+    synced(&mut index, &remote, dir.path(), "off.txt", b"synced");
+    std::fs::remove_file(dir.path().join("off.txt")).unwrap();
+    for (recorded, current, full_only) in [
+        (Some("one"), Some("two"), true),
+        (None, Some("two"), true),
+        (Some("one"), Some("one"), false),
+        (Some("one"), None, true),
+        (None, None, false),
+    ] {
+        index.setup_id = recorded.map(str::to_string);
+        let prep = prep(&config(current), &index, &["off.txt"]);
+        assert_eq!(
+            matches!(prep, IncrementalPrep::FullScanOnly(_)),
+            full_only,
+            "index of {recorded:?}, config of {current:?}"
+        );
+    }
+}
+
 /// Failed watcher writes are excluded from `done`, but must retire cached clocks.
 #[tokio::test]
 async fn failed_watcher_mutations_retire_only_the_touched_metadata_observation() {

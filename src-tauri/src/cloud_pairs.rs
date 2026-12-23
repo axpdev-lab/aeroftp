@@ -73,6 +73,11 @@ pub struct CloudPathPair {
 
     /// Per-pair last successful sync (for future per-pair telemetry / UI).
     pub last_sync: Option<DateTime<Utc>>,
+
+    /// As [`CloudConfig::setup_id`]: new when the pair is added, or moved to
+    /// other folders or another profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup_id: Option<String>,
 }
 
 fn default_protocol_type() -> String {
@@ -111,6 +116,7 @@ impl CloudPathPair {
             excluded_folders: legacy.excluded_folders.clone(),
             exclude_patterns: legacy.exclude_patterns.clone(),
             last_sync: legacy.last_sync,
+            setup_id: legacy.setup_id.clone(),
         }
     }
 
@@ -135,6 +141,7 @@ impl CloudPathPair {
                 self.exclude_patterns.clone()
             },
             last_sync: self.last_sync,
+            setup_id: self.setup_id.clone(),
             conflict_strategy: self.conflict_strategy.clone(),
             public_url_base: None,
             sync_direction: self.sync_direction,
@@ -330,6 +337,15 @@ pub fn pairs_save(
         }
         *pair = serde_json::from_value(edited).map_err(|e| e.to_string())?;
     }
+    for pair in &mut draft.pairs {
+        pair.setup_id = match stored.pairs.iter().find(|now| now.id == pair.id) {
+            Some(now) => crate::cloud_config::setup_id_after_edit(
+                &now.to_cloud_config(),
+                &pair.to_cloud_config(),
+            ),
+            None => Some(crate::cloud_config::new_setup_id()),
+        };
+    }
     Ok(draft)
 }
 
@@ -429,6 +445,7 @@ pub fn new_cloud_path_pair(
         excluded_folders: Vec::new(),
         exclude_patterns: Vec::new(),
         last_sync: None,
+        setup_id: Some(crate::cloud_config::new_setup_id()),
     }
 }
 
@@ -632,6 +649,7 @@ mod tests {
             excluded_folders: vec![],
             exclude_patterns: vec![],
             last_sync: None,
+            setup_id: None,
         };
         let mut cfg = CloudPairsConfig {
             pairs: vec![p1.clone()],
@@ -715,6 +733,48 @@ mod tests {
         let c = p.to_cloud_config();
         assert!(c.compress_enabled);
         assert_eq!(c.compress_level, 11);
+    }
+
+    /// A pair keeps its setup while it syncs the same folders with the same
+    /// profile. Added, or moved away and back, it is a new one each time: the
+    /// index of the first time never decides a deletion again.
+    #[test]
+    fn a_pair_added_or_moved_is_a_new_setup_and_an_edited_one_is_not() {
+        let list = |pairs: Vec<CloudPathPair>| CloudPairsConfig {
+            pairs,
+            ..Default::default()
+        };
+        let new = |id: &str| {
+            new_cloud_path_pair(id.into(), "n".into(), "/l".into(), "/r".into(), "p".into())
+        };
+        let first = new("a");
+        assert!(first.setup_id.is_some());
+        assert_ne!(first.setup_id, new("a").setup_id);
+        assert_eq!(first.to_cloud_config().setup_id, first.setup_id);
+
+        let stored = list(vec![first.clone()]);
+        let save = |stored: &CloudPairsConfig, edit: &dyn Fn(&mut CloudPairsConfig)| {
+            let mut draft = stored.clone();
+            edit(&mut draft);
+            pairs_save(stored, stored, draft).unwrap()
+        };
+        let edited = save(&stored, &|list| {
+            list.pairs[0].enabled = false;
+            list.pairs[0].setup_id = None;
+        });
+        assert_eq!(edited.pairs[0].setup_id, first.setup_id);
+
+        let away = save(&stored, &|list| list.pairs[0].remote_path = "/other".into());
+        assert_ne!(away.pairs[0].setup_id, first.setup_id);
+        let back = save(&away, &|list| list.pairs[0].remote_path = "/r".into());
+        assert_ne!(back.pairs[0].setup_id, first.setup_id);
+        assert_ne!(back.pairs[0].setup_id, away.pairs[0].setup_id);
+
+        let added = save(&stored, &|list| {
+            list.pairs[0].id = "b".into();
+        });
+        assert!(added.pairs[0].setup_id.is_some());
+        assert_ne!(added.pairs[0].setup_id, first.setup_id);
     }
 
     /// A sync placed pair `a`'s `docs` as `/home/a/docs` on profile `nas`
