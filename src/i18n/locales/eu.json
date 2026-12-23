@@ -1348,6 +1348,7 @@
                 "stopShell": "Gelditu shell-a",
                 "closed": "Terminala itxita.",
                 "commandInsertedReview": "Komandoa Terminalean txertatuta. Sakatu Enter exekutatzeko.",
+                "commandNotSent": "Komandoa ez da bidali, terminala ez dago irekita: {command}",
                 "decreaseFont": "Txikitu letra-tamaina (Ctrl+-)",
                 "emptyClickPlus": "Egin klik {plus} botoian terminal bat irekitzeko",
                 "emptySshHint": "edo {ssh} {host} ostalariko urruneko shellerako",

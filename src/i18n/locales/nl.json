@@ -1348,6 +1348,7 @@
                 "stopShell": "Shell stoppen",
                 "closed": "Terminal gesloten.",
                 "commandInsertedReview": "Opdracht ingevoegd in Terminal. Druk op Enter om uit te voeren.",
+                "commandNotSent": "Opdracht niet verzonden, de terminal is niet geopend: {command}",
                 "decreaseFont": "Lettergrootte verkleinen (Ctrl+-)",
                 "emptyClickPlus": "Klik op {plus} om een terminal te openen",
                 "emptySshHint": "of {ssh} voor een externe shell naar {host}",

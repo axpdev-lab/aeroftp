@@ -1348,6 +1348,7 @@
                 "stopShell": "Ihinto ang shell",
                 "closed": "Nakasara ang terminal.",
                 "commandInsertedReview": "Naipasok ang utos sa Terminal. Pindutin ang Enter upang patakbuhin.",
+                "commandNotSent": "Hindi naipadala ang utos, hindi bukas ang terminal: {command}",
                 "decreaseFont": "Paliitin ang laki ng font (Ctrl+-)",
                 "emptyClickPlus": "I-click ang {plus} para magbukas ng terminal",
                 "emptySshHint": "o {ssh} para sa malayuang shell sa {host}",

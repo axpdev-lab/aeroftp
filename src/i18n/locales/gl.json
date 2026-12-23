@@ -1348,6 +1348,7 @@
                 "stopShell": "Deter shell",
                 "closed": "Terminal pechado.",
                 "commandInsertedReview": "Comando inserido no Terminal. Preme Enter para executar.",
+                "commandNotSent": "Comando non enviado, o terminal non está aberto: {command}",
                 "decreaseFont": "Reducir tamaño da letra (Ctrl+-)",
                 "emptyClickPlus": "Preme {plus} para abrir un terminal",
                 "emptySshHint": "ou {ssh} para unha shell remota en {host}",

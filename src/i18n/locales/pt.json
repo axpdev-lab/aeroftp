@@ -1348,6 +1348,7 @@
                 "stopShell": "Parar shell",
                 "closed": "Terminal encerrado.",
                 "commandInsertedReview": "Comando inserido no Terminal. Pressione Enter para executar.",
+                "commandNotSent": "Comando não enviado, o terminal não está aberto: {command}",
                 "decreaseFont": "Diminuir tamanho da fonte (Ctrl+-)",
                 "emptyClickPlus": "Clique em {plus} para abrir um terminal",
                 "emptySshHint": "ou {ssh} para um shell remoto em {host}",

@@ -1348,6 +1348,7 @@
                 "stopShell": "Запри школка",
                 "closed": "Терминалот е затворен.",
                 "commandInsertedReview": "Командата е вметната во Terminal. Притиснете Enter за извршување.",
+                "commandNotSent": "Командата не е испратена, терминалот не е отворен: {command}",
                 "decreaseFont": "Намали фонт (Ctrl+-)",
                 "emptyClickPlus": "Кликнете {plus} за да отворите терминал",
                 "emptySshHint": "или {ssh} за далечинска школка до {host}",

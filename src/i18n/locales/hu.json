@@ -1348,6 +1348,7 @@
                 "stopShell": "Shell leállítása",
                 "closed": "Terminál bezárva.",
                 "commandInsertedReview": "Parancs beillesztve a Terminálba. Nyomjon Enter-t a futtatáshoz.",
+                "commandNotSent": "A parancs nem lett elküldve, a terminál nincs megnyitva: {command}",
                 "decreaseFont": "Betűméret csökkentése (Ctrl+-)",
                 "emptyClickPlus": "Kattintson a {plus} gombra egy terminál megnyitásához",
                 "emptySshHint": "vagy {ssh} távoli héjhoz itt: {host}",

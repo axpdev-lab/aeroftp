@@ -1348,6 +1348,7 @@
                 "stopShell": "シェルを停止",
                 "closed": "ターミナルが閉じました。",
                 "commandInsertedReview": "コマンドを Terminal に挿入しました。Enter を押して実行します。",
+                "commandNotSent": "ターミナルが開いていないため、コマンドは送信されませんでした: {command}",
                 "decreaseFont": "フォントサイズを小さく (Ctrl+-)",
                 "emptyClickPlus": "{plus} をクリックしてターミナルを開く",
                 "emptySshHint": "または {ssh} で {host} へのリモートシェル",

@@ -1348,6 +1348,7 @@
                 "stopShell": "Simamisha ganda",
                 "closed": "Terminali imefungwa.",
                 "commandInsertedReview": "Amri imeingizwa katika Terminal. Bonyeza Enter ili kuendesha.",
+                "commandNotSent": "Amri haikutumwa, terminali haijafunguliwa: {command}",
                 "decreaseFont": "Punguza ukubwa wa fonti (Ctrl+-)",
                 "emptyClickPlus": "Bofya {plus} ili kufungua terminali",
                 "emptySshHint": "au {ssh} kwa shell ya mbali kwenda {host}",

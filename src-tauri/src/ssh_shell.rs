@@ -113,6 +113,9 @@ pub struct SshShellState {
     sessions: HashMap<String, SshShellSession>,
     next_id: u64,
     places: Arc<Semaphore>,
+    /// The sessions still opening, by the id their caller chose. Dropping the
+    /// sender ends the opening.
+    openings: HashMap<String, oneshot::Sender<()>>,
 }
 
 impl SshShellState {
@@ -135,6 +138,7 @@ impl Default for SshShellState {
             sessions: HashMap::new(),
             next_id: 1,
             places: Arc::new(Semaphore::new(MAX_SSH_SESSIONS)),
+            openings: HashMap::new(),
         }
     }
 }
@@ -145,12 +149,46 @@ pub fn create_ssh_shell_state() -> SshShellManager {
     Arc::new(Mutex::new(SshShellState::default()))
 }
 
-/// Open an SSH shell session to a remote server
+/// Take a place for one more session and run `open` in it, for as long as
+/// `limit` and until `opening_id` is closed. The place is given back at once
+/// when it does not open.
+async fn open_in_place<T>(
+    state: &SshShellManager,
+    opening_id: &str,
+    limit: Duration,
+    open: impl std::future::Future<Output = Result<T, String>>,
+) -> Result<(T, OwnedSemaphorePermit), String> {
+    let (place, closed) = {
+        let mut mgr = state.lock().await;
+        let place = mgr.take_place()?;
+        let (closer, closed) = oneshot::channel::<()>();
+        mgr.openings.insert(opening_id.to_string(), closer);
+        (place, closed)
+    };
+    let opened = tokio::select! {
+        biased;
+        _ = closed => Err("The terminal was closed while it was opening".to_string()),
+        opened = tokio::time::timeout(limit, open) => opened.unwrap_or_else(|_| {
+            Err(format!(
+                "The server did not open a session within {} s",
+                limit.as_secs()
+            ))
+        }),
+    };
+    state.lock().await.openings.remove(opening_id);
+    Ok((opened?, place))
+}
+
+/// Open an SSH shell session to a remote server.
+///
+/// `opening_id` is the caller's own: [`ssh_shell_close`] with it ends the
+/// opening before there is a session id.
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn ssh_shell_open(
     app: AppHandle,
     state: State<'_, SshShellManager>,
+    opening_id: String,
     host: String,
     port: u16,
     username: String,
@@ -158,82 +196,16 @@ pub async fn ssh_shell_open(
     private_key_path: Option<String>,
     key_passphrase: Option<String>,
 ) -> Result<String, String> {
-    // Enforce session limit
-    let place = state.lock().await.take_place()?;
-
-    let config = Config {
-        inactivity_timeout: Some(std::time::Duration::from_secs(120)),
-        keepalive_interval: Some(std::time::Duration::from_secs(15)),
-        keepalive_max: 3,
-        preferred: crate::ssh_client_config::preferred(),
-        ..Default::default()
-    };
-
-    let addr = format!("{}:{}", host, port);
-    let mut handle = client::connect(Arc::new(config), &addr, ShellSshHandler::new(&host, port))
-        .await
-        .map_err(|e| format!("SSH connect failed: {}", e))?;
-
-    // Authenticate. `none` first, as the SFTP provider does: an account the
-    // server lets in with no credential (OpenWrt's root with no password
-    // set) is reachable only through it.
-    let mut authenticated = matches!(
-        handle.authenticate_none(&username).await,
-        Ok(AuthResult::Success)
+    let open = connect_shell(
+        &host,
+        port,
+        &username,
+        password.as_deref(),
+        private_key_path.as_deref(),
+        key_passphrase.as_deref(),
     );
-
-    // Then the key
-    if !authenticated {
-        if let Some(ref key_path) = private_key_path {
-            let path = std::path::Path::new(key_path);
-            if path.exists() {
-                let passphrase = key_passphrase.as_deref();
-                if let Ok(key_data) = std::fs::read_to_string(path) {
-                    if let Ok(key) = keys::decode_secret_key(&key_data, passphrase) {
-                        let key_pair = PrivateKeyWithHashAlg::new(Arc::new(key), None);
-                        if let Ok(AuthResult::Success) =
-                            handle.authenticate_publickey(&username, key_pair).await
-                        {
-                            authenticated = true;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // Try password auth
-    if !authenticated {
-        if let Some(ref pw) = password {
-            if let Ok(AuthResult::Success) = handle.authenticate_password(&username, pw).await {
-                authenticated = true;
-            }
-        }
-    }
-
-    if !authenticated {
-        return Err("SSH authentication failed".to_string());
-    }
-
-    // Open shell channel with PTY
-    let mut channel = handle
-        .channel_open_session()
-        .await
-        .map_err(|e| format!("Open session: {}", e))?;
-
-    channel
-        .request_pty(true, "xterm-256color", 80, 24, 0, 0, &[])
-        .await
-        .map_err(|e| format!("Request PTY: {}", e))?;
-
-    channel
-        .request_shell(true)
-        .await
-        .map_err(|e| format!("Request shell: {}", e))?;
-
-    // A refusal is this command's error, not an event of a session that never
-    // came to be.
-    let answered = await_shell(&mut channel, SHELL_REPLY_LIMIT).await?;
+    let ((handle, channel, answered), place) =
+        open_in_place(state.inner(), &opening_id, OPEN_LIMIT, open).await?;
 
     let channel_id = channel.id();
 
@@ -278,6 +250,103 @@ pub async fn ssh_shell_open(
 
     Ok(format!("SSH shell opened [session:{}]", session_id))
 }
+
+/// Connect, log in and get a shell from the server.
+async fn connect_shell(
+    host: &str,
+    port: u16,
+    username: &str,
+    password: Option<&str>,
+    private_key_path: Option<&str>,
+    key_passphrase: Option<&str>,
+) -> Result<OpenedShell, String> {
+    let config = Config {
+        inactivity_timeout: Some(std::time::Duration::from_secs(120)),
+        keepalive_interval: Some(std::time::Duration::from_secs(15)),
+        keepalive_max: 3,
+        preferred: crate::ssh_client_config::preferred(),
+        ..Default::default()
+    };
+
+    let addr = format!("{}:{}", host, port);
+    let mut handle = client::connect(Arc::new(config), &addr, ShellSshHandler::new(host, port))
+        .await
+        .map_err(|e| format!("SSH connect failed: {}", e))?;
+
+    // Authenticate. `none` first, as the SFTP provider does: an account the
+    // server lets in with no credential (OpenWrt's root with no password
+    // set) is reachable only through it.
+    let mut authenticated = matches!(
+        handle.authenticate_none(username).await,
+        Ok(AuthResult::Success)
+    );
+
+    // Then the key
+    if !authenticated {
+        if let Some(key_path) = private_key_path {
+            let path = std::path::Path::new(key_path);
+            if path.exists() {
+                if let Ok(key_data) = std::fs::read_to_string(path) {
+                    if let Ok(key) = keys::decode_secret_key(&key_data, key_passphrase) {
+                        let key_pair = PrivateKeyWithHashAlg::new(Arc::new(key), None);
+                        if let Ok(AuthResult::Success) =
+                            handle.authenticate_publickey(username, key_pair).await
+                        {
+                            authenticated = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Try password auth
+    if !authenticated {
+        if let Some(pw) = password {
+            if let Ok(AuthResult::Success) = handle.authenticate_password(username, pw).await {
+                authenticated = true;
+            }
+        }
+    }
+
+    if !authenticated {
+        return Err("SSH authentication failed".to_string());
+    }
+
+    // Open shell channel with PTY
+    let mut channel = handle
+        .channel_open_session()
+        .await
+        .map_err(|e| format!("Open session: {}", e))?;
+
+    channel
+        .request_pty(true, "xterm-256color", 80, 24, 0, 0, &[])
+        .await
+        .map_err(|e| format!("Request PTY: {}", e))?;
+
+    channel
+        .request_shell(true)
+        .await
+        .map_err(|e| format!("Request shell: {}", e))?;
+
+    // A refusal is this command's error, not an event of a session that never
+    // came to be.
+    let answered = await_shell(&mut channel, SHELL_REPLY_LIMIT).await?;
+
+    Ok((handle, channel, answered))
+}
+
+/// The connection, its shell channel, and what [`await_shell`] gave.
+type OpenedShell = (
+    Handle<ShellSshHandler>,
+    Channel<Msg>,
+    (Vec<ChannelMsg>, OwedAnswers),
+);
+
+/// How long a session may take to open, from the connection to the shell.
+/// russh waits for the server's greeting without a limit of its own. Long
+/// enough for a login the user confirms on another device.
+const OPEN_LIMIT: Duration = Duration::from_secs(120);
 
 /// How long the server may take to answer the PTY and shell requests before
 /// the terminal opens without the answer.
@@ -447,13 +516,15 @@ pub async fn ssh_shell_resize(
     Ok(())
 }
 
-/// Close an SSH shell session
+/// Close an SSH shell session, or end one still opening by the id its caller
+/// gave to [`ssh_shell_open`]
 #[tauri::command]
 pub async fn ssh_shell_close(
     state: State<'_, SshShellManager>,
     session_id: String,
 ) -> Result<(), String> {
     let mut mgr = state.lock().await;
+    mgr.openings.remove(&session_id);
     if let Some(session) = mgr.sessions.remove(&session_id) {
         let _ = session
             .handle
@@ -657,16 +728,18 @@ mod tests {
     #[tokio::test]
     async fn shells_opening_together_do_not_pass_the_limit() {
         let state = create_ssh_shell_state();
-        let open = |shell: Option<bool>| {
+        let open = |id: &'static str, shell: Option<bool>| {
             let state = state.clone();
             async move {
-                let place = state.lock().await.take_place()?;
-                let (_client, mut channel) = requested(Answers {
-                    delay: SHORT,
-                    ..Answers::new(Some(true), shell)
-                })
-                .await;
-                await_shell(&mut channel, PLENTY).await?;
+                let open = async {
+                    let (_client, mut channel) = requested(Answers {
+                        delay: SHORT,
+                        ..Answers::new(Some(true), shell)
+                    })
+                    .await;
+                    await_shell(&mut channel, PLENTY).await.map(|_| ())
+                };
+                let ((), place) = open_in_place(&state, id, PLENTY, open).await?;
                 Ok::<_, String>(place)
             }
         };
@@ -674,7 +747,7 @@ mod tests {
         for _ in 1..MAX_SSH_SESSIONS {
             stored.push(state.lock().await.take_place().unwrap());
         }
-        let (one, other) = tokio::join!(open(Some(true)), open(Some(true)));
+        let (one, other) = tokio::join!(open("one", Some(true)), open("other", Some(true)));
         let (opened, refused): (Vec<_>, Vec<_>) =
             [one, other].into_iter().partition(|result| result.is_ok());
         assert_eq!((opened.len(), refused.len()), (1, 1));
@@ -682,10 +755,92 @@ mod tests {
         assert!(error.contains("limit reached"), "{error}");
 
         stored.pop();
-        assert_eq!(open(Some(false)).await.unwrap_err(), SHELL_REFUSED);
-        let reopened = open(Some(true)).await;
+        assert_eq!(open("one", Some(false)).await.unwrap_err(), SHELL_REFUSED);
+        let reopened = open("one", Some(true)).await;
         assert!(reopened.is_ok(), "{reopened:?}");
-        assert!(open(Some(true)).await.is_err(), "full again");
+        assert!(open("one", Some(true)).await.is_err(), "full again");
+    }
+
+    /// Accepts connections and never answers a login, or never even greets.
+    async fn start_silent_server(greets: bool) -> std::net::SocketAddr {
+        struct NeverLogsIn;
+        impl russh::server::Handler for NeverLogsIn {
+            type Error = russh::Error;
+            async fn auth_none(
+                &mut self,
+                _user: &str,
+            ) -> Result<russh::server::Auth, russh::Error> {
+                std::future::pending().await
+            }
+        }
+        let host_key =
+            keys::PrivateKey::random(&mut rand_010::rng(), keys::Algorithm::Ed25519).unwrap();
+        let config = Arc::new(russh::server::Config {
+            keys: vec![host_key],
+            ..Default::default()
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            if !greets {
+                std::future::pending::<()>().await;
+            }
+            if let Ok(running) = russh::server::run_stream(config, stream, NeverLogsIn).await {
+                let _ = running.await;
+            }
+        });
+        address
+    }
+
+    /// An opening the server leaves hanging, at the greeting or at the login,
+    /// ends when its tab is closed or its time is up, and its place is free
+    /// again at once.
+    #[tokio::test]
+    async fn a_pending_opening_gives_its_place_back_when_closed_or_late() {
+        for greets in [true, false] {
+            for closed in [true, false] {
+                let address = start_silent_server(greets).await;
+                let state = create_ssh_shell_state();
+                let (logging_in, reached) = oneshot::channel();
+                let open = async {
+                    if greets {
+                        let mut client =
+                            client::connect(Arc::new(Config::default()), address, AnyHost)
+                                .await
+                                .unwrap();
+                        let _ = logging_in.send(());
+                        let _ = client.authenticate_none("any").await;
+                    } else {
+                        let _ = logging_in.send(());
+                        let _ =
+                            client::connect(Arc::new(Config::default()), address, AnyHost).await;
+                    }
+                    Ok(())
+                };
+                let limit = if closed { PLENTY * 2 } else { SHORT * 5 };
+                let opening = open_in_place(&state, "tab", limit, open);
+                let close = async {
+                    reached.await.unwrap();
+                    tokio::time::sleep(SHORT).await;
+                    let mut mgr = state.lock().await;
+                    assert_eq!(mgr.places.available_permits(), MAX_SSH_SESSIONS - 1);
+                    if closed {
+                        assert!(mgr.openings.remove("tab").is_some());
+                    }
+                };
+                let (opened, ()) =
+                    tokio::time::timeout(PLENTY, async { tokio::join!(opening, close) })
+                        .await
+                        .expect("the opening must end");
+                let error = opened.unwrap_err();
+                let expected = if closed { "was closed" } else { "did not open" };
+                assert!(error.contains(expected), "{error}");
+                let mgr = state.lock().await;
+                assert_eq!(mgr.places.available_permits(), MAX_SSH_SESSIONS);
+                assert!(mgr.openings.is_empty());
+            }
+        }
     }
 
     /// Nothing is shown while nobody listens; then all of it, in order, from

@@ -1348,6 +1348,7 @@
                 "stopShell": "Oprire shell",
                 "closed": "Terminalul s-a închis.",
                 "commandInsertedReview": "Comandă inserată în Terminal. Apăsați Enter pentru a executa.",
+                "commandNotSent": "Comanda nu a fost trimisă, terminalul nu este deschis: {command}",
                 "decreaseFont": "Micșorați fontul (Ctrl+-)",
                 "emptyClickPlus": "Faceți clic pe {plus} pentru a deschide un terminal",
                 "emptySshHint": "sau {ssh} pentru un shell la distanță pe {host}",

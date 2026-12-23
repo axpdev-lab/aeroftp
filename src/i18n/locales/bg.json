@@ -1348,6 +1348,7 @@
                 "stopShell": "Спри обвивка",
                 "closed": "Терминалът е затворен.",
                 "commandInsertedReview": "Командата е въведена в Terminal. Натиснете Enter за изпълнение.",
+                "commandNotSent": "Командата не е изпратена, терминалът не е отворен: {command}",
                 "decreaseFont": "Намали шрифта (Ctrl+-)",
                 "emptyClickPlus": "Щракнете върху {plus}, за да отворите терминал",
                 "emptySshHint": "или {ssh} за отдалечена обвивка към {host}",

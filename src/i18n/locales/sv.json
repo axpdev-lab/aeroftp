@@ -1348,6 +1348,7 @@
                 "stopShell": "Stoppa skal",
                 "closed": "Terminalen stängd.",
                 "commandInsertedReview": "Kommando infogat i Terminal. Tryck Enter för att köra.",
+                "commandNotSent": "Kommandot skickades inte, terminalen är inte öppen: {command}",
                 "decreaseFont": "Minska teckenstorlek (Ctrl+-)",
                 "emptyClickPlus": "Klicka på {plus} för att öppna en terminal",
                 "emptySshHint": "eller {ssh} för fjärrskal till {host}",

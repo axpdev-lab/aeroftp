@@ -1348,6 +1348,7 @@
                 "stopShell": "शेल रोकें",
                 "closed": "टर्मिनल बंद हो गया।",
                 "commandInsertedReview": "टर्मिनल में कमांड डाला गया। चलाने के लिए Enter दबाएं।",
+                "commandNotSent": "कमांड नहीं भेजा गया, टर्मिनल खुला नहीं है: {command}",
                 "decreaseFont": "फ़ॉन्ट आकार घटाएँ (Ctrl+-)",
                 "emptyClickPlus": "टर्मिनल खोलने के लिए {plus} पर क्लिक करें",
                 "emptySshHint": "या {host} पर रिमोट शेल के लिए {ssh}",

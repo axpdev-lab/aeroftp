@@ -1348,6 +1348,7 @@
                 "stopShell": "Peata shell",
                 "closed": "Terminal suletud.",
                 "commandInsertedReview": "Käsk sisestatud Terminali. Käivitamiseks vajutage Enter.",
+                "commandNotSent": "Käsku ei saadetud, terminal ei ole avatud: {command}",
                 "decreaseFont": "Vähenda fondi suurust (Ctrl+-)",
                 "emptyClickPlus": "Terminali avamiseks klõpsa {plus}",
                 "emptySshHint": "või {ssh} kaugkesta jaoks hostis {host}",

@@ -217,10 +217,12 @@ export const DevToolsV2: React.FC<DevToolsV2Props> = ({
         if (!command) return;
 
         setPanels(prev => ({ ...prev, terminal: true }));
+        // Before the command goes out: the terminal takes the message back when
+        // it cannot insert it.
+        setDropInfoToast(t('devtools.terminalPanel.commandInsertedReview'));
         window.dispatchEvent(new CustomEvent('terminal-execute', {
             detail: { command, insertOnly: true },
         }));
-        setDropInfoToast(t('devtools.terminalPanel.commandInsertedReview'));
         if (dropInfoTimeoutRef.current) {
             window.clearTimeout(dropInfoTimeoutRef.current);
         }
@@ -228,7 +230,13 @@ export const DevToolsV2: React.FC<DevToolsV2Props> = ({
             setDropInfoToast(null);
             dropInfoTimeoutRef.current = null;
         }, 2200);
-    }, [buildScriptRunCommand, getPathFromDataTransfer]);
+    }, [buildScriptRunCommand, getPathFromDataTransfer, t]);
+
+    useEffect(() => {
+        const takeBack = () => setDropInfoToast(null);
+        window.addEventListener('terminal-command-not-sent', takeBack);
+        return () => window.removeEventListener('terminal-command-not-sent', takeBack);
+    }, []);
 
     useEffect(() => {
         return () => {

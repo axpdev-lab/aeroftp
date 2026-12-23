@@ -1348,6 +1348,7 @@
                 "stopShell": "Zastavit shell",
                 "closed": "Terminál uzavřen.",
                 "commandInsertedReview": "Příkaz vložen do Terminalu. Stiskněte Enter pro spuštění.",
+                "commandNotSent": "Příkaz nebyl odeslán, terminál není otevřený: {command}",
                 "decreaseFont": "Zmenšit písmo (Ctrl+-)",
                 "emptyClickPlus": "Kliknutím na {plus} otevřete terminál",
                 "emptySshHint": "nebo {ssh} pro vzdálený shell na {host}",

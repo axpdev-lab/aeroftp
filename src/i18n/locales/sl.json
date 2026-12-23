@@ -1348,6 +1348,7 @@
                 "stopShell": "Ustavi lupino",
                 "closed": "Terminal zaprt.",
                 "commandInsertedReview": "Ukaz vstavljen v Terminal. Pritisnite Enter za zagon.",
+                "commandNotSent": "Ukaz ni bil poslan, terminal ni odprt: {command}",
                 "decreaseFont": "Pomanjšaj pisavo (Ctrl+-)",
                 "emptyClickPlus": "Kliknite {plus} za odpiranje terminala",
                 "emptySshHint": "ali {ssh} za oddaljeno lupino na {host}",

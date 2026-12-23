@@ -2394,6 +2394,7 @@
                 "launchPrompt": "Click \"Start\" to launch your shell.",
                 "newShellPrompt": "Click \"Start\" to launch a new shell.",
                 "commandInsertedReview": "Command inserted in terminal. Press Enter to run.",
+                "commandNotSent": "Command not sent, the terminal is not open: {command}",
                 "remoteServer": "remote server",
                 "restart": "Restart shell",
                 "start": "Start",

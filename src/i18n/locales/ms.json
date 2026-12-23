@@ -1348,6 +1348,7 @@
                 "stopShell": "Hentikan shell",
                 "closed": "Terminal ditutup.",
                 "commandInsertedReview": "Arahan dimasukkan ke dalam Terminal. Tekan Enter untuk menjalankan.",
+                "commandNotSent": "Arahan tidak dihantar, terminal tidak dibuka: {command}",
                 "decreaseFont": "Kecilkan saiz fon (Ctrl+-)",
                 "emptyClickPlus": "Klik {plus} untuk membuka terminal",
                 "emptySshHint": "atau {ssh} untuk shell jauh ke {host}",

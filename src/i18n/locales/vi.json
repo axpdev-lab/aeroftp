@@ -1348,6 +1348,7 @@
                 "stopShell": "Dừng terminal",
                 "closed": "Đã đóng terminal.",
                 "commandInsertedReview": "Đã chèn lệnh vào Terminal. Nhấn Enter để chạy.",
+                "commandNotSent": "Chưa gửi lệnh, terminal chưa được mở: {command}",
                 "decreaseFont": "Giảm cỡ chữ (Ctrl+-)",
                 "emptyClickPlus": "Nhấp {plus} để mở thiết bị đầu cuối",
                 "emptySshHint": "hoặc {ssh} để mở shell từ xa tới {host}",

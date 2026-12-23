@@ -1348,6 +1348,7 @@
                 "stopShell": "Aturar shell",
                 "closed": "Terminal tancat.",
                 "commandInsertedReview": "Ordre inserida al Terminal. Premi Enter per executar.",
+                "commandNotSent": "Ordre no enviada, el terminal no està obert: {command}",
                 "decreaseFont": "Redueix la mida de la lletra (Ctrl+-)",
                 "emptyClickPlus": "Faci clic a {plus} per obrir un terminal",
                 "emptySshHint": "o {ssh} per a un intèrpret remot a {host}",

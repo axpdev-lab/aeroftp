@@ -1348,6 +1348,7 @@
                 "stopShell": "শেল থামান",
                 "closed": "টার্মিনাল বন্ধ হয়েছে।",
                 "commandInsertedReview": "টার্মিনালে কমান্ড সন্নিবেশিত হয়েছে। চালানোর জন্য Enter চাপুন।",
+                "commandNotSent": "কমান্ড পাঠানো হয়নি, টার্মিনাল খোলা নেই: {command}",
                 "decreaseFont": "ফন্টের আকার কমান (Ctrl+-)",
                 "emptyClickPlus": "টার্মিনাল খুলতে {plus} ক্লিক করুন",
                 "emptySshHint": "অথবা {host}-এ রিমোট শেলের জন্য {ssh}",

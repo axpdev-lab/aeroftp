@@ -1348,6 +1348,7 @@
                 "stopShell": "Stopio'r plisgyn",
                 "closed": "Terfynell wedi cau.",
                 "commandInsertedReview": "Gorchymyn wedi'i fewnosod yn y derfynell. Pwyswch Enter i redeg.",
+                "commandNotSent": "Ni anfonwyd y gorchymyn, nid yw'r derfynell ar agor: {command}",
                 "decreaseFont": "Lleihau maint y ffont (Ctrl+-)",
                 "emptyClickPlus": "Cliciwch {plus} i agor terfynell",
                 "emptySshHint": "neu {ssh} am gragen bell i {host}",

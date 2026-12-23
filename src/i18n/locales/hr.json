@@ -1348,6 +1348,7 @@
                 "stopShell": "Zaustavi ljusku",
                 "closed": "Terminal zatvoren.",
                 "commandInsertedReview": "Naredba umetnuta u Terminal. Pritisnite Enter za pokretanje.",
+                "commandNotSent": "Naredba nije poslana, terminal nije otvoren: {command}",
                 "decreaseFont": "Smanji veličinu fonta (Ctrl+-)",
                 "emptyClickPlus": "Kliknite {plus} za otvaranje terminala",
                 "emptySshHint": "ili {ssh} za udaljenu ljusku na {host}",

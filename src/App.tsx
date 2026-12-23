@@ -19349,7 +19349,7 @@ const App: React.FC = () => {
         setDevToolsOpen(true);
         window.dispatchEvent(new CustomEvent('devtools-panel-ensure', { detail: 'terminal' }));
         window.dispatchEvent(new CustomEvent('terminal-execute', {
-          detail: { command: route.command, insertOnly: true },
+          detail: { command: route.command, insertOnly: true, local: true },
         }));
         notify.success(t('contextMenu.openInTerminal') || 'Open in Terminal', route.command);
         return;

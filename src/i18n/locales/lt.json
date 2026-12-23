@@ -1348,6 +1348,7 @@
                 "stopShell": "Sustabdyti apvalkalą",
                 "closed": "Terminalas uždarytas.",
                 "commandInsertedReview": "Komanda įterpta į terminalą. Paspauskite Enter, kad paleistumėte.",
+                "commandNotSent": "Komanda neišsiųsta, terminalas neatidarytas: {command}",
                 "decreaseFont": "Sumažinti šrifto dydį (Ctrl+-)",
                 "emptyClickPlus": "Spustelėkite {plus}, kad atidarytumėte terminalą",
                 "emptySshHint": "arba {ssh} nuotoliniam apvalkalui į {host}",

@@ -1348,6 +1348,7 @@
                 "stopShell": "Apturēt čaulu",
                 "closed": "Terminālis aizvērts.",
                 "commandInsertedReview": "Komanda ievietota Terminal. Nospiediet Enter, lai palaistu.",
+                "commandNotSent": "Komanda nav nosūtīta, terminālis nav atvērts: {command}",
                 "decreaseFont": "Samazināt fonta lielumu (Ctrl+-)",
                 "emptyClickPlus": "Noklikšķiniet uz {plus}, lai atvērtu termināli",
                 "emptySshHint": "vai {ssh} attālai čaulai uz {host}",

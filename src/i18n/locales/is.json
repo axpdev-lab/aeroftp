@@ -1348,6 +1348,7 @@
                 "stopShell": "Stöðva skel",
                 "closed": "Útstöð lokuð.",
                 "commandInsertedReview": "Skipun sett inn í útstöðina. Ýttu á Enter til að keyra.",
+                "commandNotSent": "Skipun ekki send, útstöðin er ekki opin: {command}",
                 "decreaseFont": "Minnka leturstærð (Ctrl+-)",
                 "emptyClickPlus": "Smelltu á {plus} til að opna útstöð",
                 "emptySshHint": "eða {ssh} fyrir fjarskel á {host}",

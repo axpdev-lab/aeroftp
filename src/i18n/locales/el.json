@@ -1348,6 +1348,7 @@
                 "stopShell": "Διακοπή κελύφους",
                 "closed": "Το τερματικό έκλεισε.",
                 "commandInsertedReview": "Η εντολή εισήχθη στο Terminal. Πατήστε Enter για εκτέλεση.",
+                "commandNotSent": "Η εντολή δεν στάλθηκε, το τερματικό δεν είναι ανοιχτό: {command}",
                 "decreaseFont": "Μείωση μεγέθους γραμματοσειράς (Ctrl+-)",
                 "emptyClickPlus": "Κάντε κλικ στο {plus} για να ανοίξετε τερματικό",
                 "emptySshHint": "ή {ssh} για απομακρυσμένο κέλυφος στο {host}",

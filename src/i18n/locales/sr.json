@@ -1348,6 +1348,7 @@
                 "stopShell": "Заустави љуску",
                 "closed": "Терминал затворен.",
                 "commandInsertedReview": "Команда је уметнута у терминал. Притисните Enter за покретање.",
+                "commandNotSent": "Команда није послата, терминал није отворен: {command}",
                 "decreaseFont": "Смањи величину фонта (Ctrl+-)",
                 "emptyClickPlus": "Кликните {plus} да отворите терминал",
                 "emptySshHint": "или {ssh} за удаљену љуску на {host}",

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
-import React, { useEffect, useRef, useState, useCallback } from 'react';
+import React, { useEffect, useLayoutEffect, useRef, useState, useCallback } from 'react';
 import { useTranslation } from '../../i18n';
 import { Terminal as XTerm, type IDisposable } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
@@ -9,7 +9,7 @@ import { WebLinksAddon } from '@xterm/addon-web-links';
 import { Terminal as TerminalIcon, Play, Square, RotateCcw, Plus, X, Palette, ZoomIn, ZoomOut, ChevronDown, Globe } from 'lucide-react';
 import { invoke } from '@tauri-apps/api/core';
 import '@xterm/xterm/css/xterm.css';
-import { listen } from '@tauri-apps/api/event';
+import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { guardedUnlisten } from '../../hooks/useTauriListener';
 import { onVaultReady, secureGetWithFallback, secureStoreAndClean } from '../../utils/secureStorage';
 
@@ -399,6 +399,8 @@ interface TerminalTab {
     isConnected: boolean;
     isConnecting: boolean;
     type: 'local' | 'ssh';  // local PTY or SSH remote shell
+    /** The server of an SSH tab. The panel may be on another one by now. */
+    connection?: SshConnectionInfo;
 }
 
 let tabIdCounter = 0;
@@ -421,9 +423,7 @@ interface TerminalSettings {
 
 const DEFAULT_TERMINAL_SETTINGS: TerminalSettings = { themeName: 'tokyo-night', fontSize: 14 };
 
-type PendingTerminalCommand = {
-    /** The tab created for the command: no other may run it. */
-    tabId: string;
+type TerminalCommand = {
     command: string;
     insertOnly?: boolean;
 };
@@ -517,6 +517,9 @@ export const SSHTerminal: React.FC<SSHTerminalProps> = ({
     // Tabs: start empty, user clicks "+" to create first tab
     const [tabs, setTabs] = useState<TerminalTab[]>([]);
     const [activeTabId, setActiveTabId] = useState<string>('');
+    // The tabs as last rendered, for a start that was asked for earlier.
+    const tabsRef = useRef(tabs);
+    useLayoutEffect(() => { tabsRef.current = tabs; }, [tabs]);
 
     // Per-tab refs
     const xtermInstances = useRef<Map<string, XTerm>>(new Map());
@@ -526,8 +529,14 @@ export const SSHTerminal: React.FC<SSHTerminalProps> = ({
     const connectedTabs = useRef<Set<string>>(new Set());
     // Map tabId → pty session id (backend)
     const ptySessionIds = useRef<Map<string, string>>(new Map());
-    // Pending command queued by AeroAgent when no terminal was open
-    const pendingCommandRef = useRef<PendingTerminalCommand | null>(null);
+    // Commands waiting for their tab to open. They run in that tab or, when it
+    // does not open, not at all: another tab may be another machine.
+    const pendingCommands = useRef<Map<string, TerminalCommand[]>>(new Map());
+    // Tabs whose shell is open but has not run its waiting commands yet: a new
+    // one goes behind them.
+    const settling = useRef<Set<string>>(new Set());
+    // The SSH shells still opening, by the id that cancels them.
+    const openings = useRef<Map<string, string>>(new Map());
 
     // One xterm container per tab. xterm.open(container) is called ONCE per
     // tab when its xterm instance is created, then we just show/hide the
@@ -558,6 +567,39 @@ export const SSHTerminal: React.FC<SSHTerminalProps> = ({
             unlistenFns.current.delete(tabId);
         }
     }, []);
+
+    // Tell the user, and whoever announced the command, that it went nowhere.
+    const reportNotSent = useCallback((tabId: string, command: string) => {
+        // On one line, and without escape sequences of its own.
+        // eslint-disable-next-line no-control-regex
+        const shown = command.replace(/[\x00-\x1f\x7f-\x9f]+/g, ' ').trim();
+        xtermInstances.current.get(tabId)?.writeln(`\x1b[33m${t('devtools.terminalPanel.commandNotSent', { command: shown })}\x1b[0m`);
+        window.dispatchEvent(new CustomEvent('terminal-command-not-sent'));
+    }, [t]);
+
+    const sendCommand = useCallback(async (tab: TerminalTab, sessionId: string | undefined, { command, insertOnly }: TerminalCommand) => {
+        try {
+            if (!sessionId) throw new Error('no session');
+            await invoke(tab.type === 'ssh' ? 'ssh_shell_write' : 'pty_write', {
+                sessionId,
+                data: insertOnly ? command : command + '\n',
+            });
+        } catch {
+            reportNotSent(tab.id, command);
+        }
+    }, [reportNotSent]);
+
+    const queueCommand = useCallback((tabId: string, command: TerminalCommand) => {
+        pendingCommands.current.set(tabId, [...(pendingCommands.current.get(tabId) ?? []), command]);
+    }, []);
+
+    // The tab did not open, or ended before its commands ran.
+    const dropCommands = useCallback((tabId: string) => {
+        const commands = pendingCommands.current.get(tabId) ?? [];
+        pendingCommands.current.delete(tabId);
+        settling.current.delete(tabId);
+        commands.forEach(({ command }) => reportNotSent(tabId, command));
+    }, [reportNotSent]);
 
     // Releases xterm-side handlers (onData, etc.) for a tab that's being torn
     // down. Call alongside disposeTabListeners on tab close / unmount.
@@ -829,7 +871,9 @@ export const SSHTerminal: React.FC<SSHTerminalProps> = ({
             const xterm = xtermInstances.current.get(tabId);
             if (xterm) xterm.write(event.payload);
         });
-        const outputUnlisten = guardedUnlisten(output);
+        // A registration that fails is reported by the wait below.
+        const unlisten = (source: Promise<UnlistenFn>) => guardedUnlisten(source.catch(() => () => {}));
+        const outputUnlisten = unlisten(output);
 
         // Listen for SSH shell close events
         if (sessionId?.startsWith('ssh-shell-')) {
@@ -842,8 +886,9 @@ export const SSHTerminal: React.FC<SSHTerminalProps> = ({
                     xterm.writeln('');
                     xterm.writeln('\x1b[33mSSH connection closed.\x1b[0m');
                 }
+                dropCommands(tabId);
             });
-            const closeUnlisten = guardedUnlisten(closed);
+            const closeUnlisten = unlisten(closed);
             unlistenFns.current.set(tabId, () => {
                 outputUnlisten();
                 closeUnlisten();
@@ -853,44 +898,55 @@ export const SSHTerminal: React.FC<SSHTerminalProps> = ({
             unlistenFns.current.set(tabId, outputUnlisten);
             await output;
         }
-    }, [disposeTabListeners]);
+    }, [disposeTabListeners, dropCommands]);
 
-    // Start shell for active tab (local PTY or SSH remote)
-    const startShell = useCallback(async () => {
-        const tabId = activeTabId;
-        const tab = tabs.find(t => t.id === tabId);
+    // Start the shell of a tab, the active one by default (local PTY or SSH remote)
+    const startShell = useCallback(async (tabId: string = activeTabId) => {
+        const tab = tabsRef.current.find(t => t.id === tabId);
         if (!tab || tab.isConnecting || tab.isConnected) return;
-
-        // The command queued for this tab belongs to this attempt to open it:
-        // taken now, it runs in this shell or, when the shell fails, not at all.
-        const queued = pendingCommandRef.current?.tabId === tabId ? pendingCommandRef.current : null;
-        if (queued) pendingCommandRef.current = null;
 
         setTabs(prev => prev.map(t => t.id === tabId ? { ...t, isConnecting: true } : t));
 
+        let sessionId: string | undefined;
         try {
-            let sessionId: string | undefined;
-
-            if (tab.type === 'ssh' && sshConnection) {
+            if (tab.type === 'ssh') {
+                // The server the tab was opened for, with its present
+                // credentials when the panel is still on it.
+                const connection = [sshConnection, tab.connection].find(c => c
+                    && c.host === tab.connection?.host
+                    && c.port === tab.connection.port
+                    && c.username === tab.connection.username);
+                if (!connection) throw new Error('SSH connection not available');
                 // SEC-P1-06: TOFU host key check before SSH shell open
                 if (onCheckHostKey) {
-                    const accepted = await onCheckHostKey(sshConnection.host, sshConnection.port);
+                    const accepted = await onCheckHostKey(connection.host, connection.port);
                     if (!accepted) {
+                        dropCommands(tabId);
                         setTabs(prev => prev.map(t => t.id === tabId ? { ...t, isConnecting: false } : t));
                         return;
                     }
                 }
-                // Open SSH remote shell
-                const result = await invoke<string>('ssh_shell_open', {
-                    host: sshConnection.host,
-                    port: sshConnection.port,
-                    username: sshConnection.username,
-                    password: sshConnection.password || null,
-                    privateKeyPath: sshConnection.privateKeyPath || null,
-                    keyPassphrase: sshConnection.keyPassphrase || null,
-                });
-                const match = result.match(/\[session:([^\]]+)\]/);
-                sessionId = match ? match[1] : undefined;
+                // Closed while the user looked at the host key.
+                if (!mounted.current || !xtermInstances.current.has(tabId)) return;
+                // Open SSH remote shell. Closing the tab meanwhile cancels it
+                // through its id.
+                const openingId = `ssh-shell-opening-${crypto.randomUUID()}`;
+                openings.current.set(tabId, openingId);
+                try {
+                    const result = await invoke<string>('ssh_shell_open', {
+                        openingId,
+                        host: connection.host,
+                        port: connection.port,
+                        username: connection.username,
+                        password: connection.password || null,
+                        privateKeyPath: connection.privateKeyPath || null,
+                        keyPassphrase: connection.keyPassphrase || null,
+                    });
+                    const match = result.match(/\[session:([^\]]+)\]/);
+                    sessionId = match ? match[1] : undefined;
+                } finally {
+                    openings.current.delete(tabId);
+                }
             } else {
                 // Spawn local PTY shell
                 const cwdToUse = (localPath && localPath !== '~') ? localPath : null;
@@ -913,6 +969,7 @@ export const SSHTerminal: React.FC<SSHTerminalProps> = ({
             const listening = setupListener(tabId);
 
             connectedTabs.current.add(tabId);
+            settling.current.add(tabId);
             setTabs(prev => prev.map(t => t.id === tabId ? { ...t, isConnected: true, isConnecting: false } : t));
 
             const xterm = xtermInstances.current.get(tabId);
@@ -924,6 +981,8 @@ export const SSHTerminal: React.FC<SSHTerminalProps> = ({
             // The backend holds the shell's output back until the listeners
             // are in place and the screen is cleared.
             await listening;
+            // Closed, or closed and started again, in the meantime.
+            if (sessionId && ptySessionIds.current.get(tabId) !== sessionId) return;
             if (tab.type === 'ssh' && sessionId) {
                 // Fails only when the session is already gone.
                 await invoke('ssh_shell_ready', { sessionId }).catch(() => {});
@@ -936,7 +995,8 @@ export const SSHTerminal: React.FC<SSHTerminalProps> = ({
                     const dims = fa.proposeDimensions();
                     if (dims) {
                         if (sessionId) {
-                            await invoke('pty_resize', { rows: dims.rows, cols: dims.cols, sessionId });
+                            // The shell works at its first size too.
+                            await invoke('pty_resize', { rows: dims.rows, cols: dims.cols, sessionId }).catch(() => {});
                         }
                     }
                 }
@@ -958,29 +1018,37 @@ export const SSHTerminal: React.FC<SSHTerminalProps> = ({
                 }, 300);
             }
 
-            // Execute pending command queued by AeroAgent (auto-start flow)
-            if (queued) {
-                // Wait for shell prompt to be ready (after clear screen)
-                setTimeout(async () => {
-                    try {
-                        const data = queued.insertOnly ? queued.command : queued.command + '\n';
-                        if (tab.type === 'ssh' && sessionId) {
-                            await invoke('ssh_shell_write', { sessionId, data });
-                        } else {
-                            if (sessionId) {
-                                await invoke('pty_write', { data, sessionId });
-                            }
-                        }
-                    } catch { /* ignore */ }
-                }, 600);
-            }
+            // The commands given while the tab was opening
+            // Wait for shell prompt to be ready (after clear screen)
+            setTimeout(async () => {
+                // Until the tab is closed, or closed and started again.
+                while (mounted.current && ptySessionIds.current.get(tabId) === sessionId) {
+                    const command = pendingCommands.current.get(tabId)?.shift();
+                    if (!command) {
+                        pendingCommands.current.delete(tabId);
+                        settling.current.delete(tabId);
+                        return;
+                    }
+                    await sendCommand(tab, sessionId, command);
+                }
+            }, 600);
 
         } catch (e) {
+            if (sessionId) {
+                // Closed, or closed and started again: not this attempt's tab.
+                if (ptySessionIds.current.get(tabId) !== sessionId) return;
+                // A shell nobody can see the output of is of no use.
+                disposeTabListeners(tabId);
+                connectedTabs.current.delete(tabId);
+                ptySessionIds.current.delete(tabId);
+                closeSession(sessionId);
+            }
             const xterm = xtermInstances.current.get(tabId);
             if (xterm) xterm.writeln(`\x1b[31mError: ${e}\x1b[0m`);
-            setTabs(prev => prev.map(t => t.id === tabId ? { ...t, isConnecting: false } : t));
+            dropCommands(tabId);
+            setTabs(prev => prev.map(t => t.id === tabId ? { ...t, isConnected: false, isConnecting: false } : t));
         }
-    }, [activeTabId, tabs, localPath, sshConnection, setupListener]);
+    }, [activeTabId, localPath, sshConnection, onCheckHostKey, setupListener, disposeTabListeners, dropCommands, sendCommand]);
 
     // Stop shell for active tab
     const stopShell = useCallback(async () => {
@@ -1007,12 +1075,14 @@ export const SSHTerminal: React.FC<SSHTerminalProps> = ({
             xterm.writeln(`\x1b[33m${t('devtools.terminalPanel.closed')}\x1b[0m`);
             xterm.writeln(`\x1b[90m${t('devtools.terminalPanel.newShellPrompt')}\x1b[0m`);
         }
-    }, [activeTabId, tabs, disposeTabListeners]);
+        dropCommands(tabId);
+    }, [activeTabId, tabs, disposeTabListeners, dropCommands, t]);
 
     const restartShell = useCallback(async () => {
+        const tabId = activeTabId;
         await stopShell();
-        setTimeout(startShell, 500);
-    }, [stopShell, startShell]);
+        setTimeout(() => startShell(tabId), 500);
+    }, [activeTabId, stopShell, startShell]);
 
     // Add local tab
     const addTab = useCallback(() => {
@@ -1028,7 +1098,7 @@ export const SSHTerminal: React.FC<SSHTerminalProps> = ({
         if (!sshConnection) return;
         const id = nextTabId();
         const label = `SSH ${sshConnection.host}`;
-        setTabs(prev => [...prev, { id, label, isConnected: false, isConnecting: false, type: 'ssh' }]);
+        setTabs(prev => [...prev, { id, label, isConnected: false, isConnecting: false, type: 'ssh', connection: sshConnection }]);
         setActiveTabId(id);
     }, [sshConnection]);
 
@@ -1048,12 +1118,15 @@ export const SSHTerminal: React.FC<SSHTerminalProps> = ({
         }
         connectedTabs.current.delete(tabId);
         ptySessionIds.current.delete(tabId);
+        const openingId = openings.current.get(tabId);
+        if (openingId) closeSession(openingId);
         const xterm = xtermInstances.current.get(tabId);
         if (xterm) {
             xterm.dispose();
         }
         xtermInstances.current.delete(tabId);
         fitAddons.current.delete(tabId);
+        dropCommands(tabId);
 
         setTabs(prev => {
             const remaining = prev.filter(t => t.id !== tabId);
@@ -1064,7 +1137,7 @@ export const SSHTerminal: React.FC<SSHTerminalProps> = ({
             }
             return remaining;
         });
-    }, [activeTabId, disposeTabListeners, disposeXtermHandlers, tabs]);
+    }, [activeTabId, disposeTabListeners, disposeXtermHandlers, dropCommands, tabs]);
 
     // Cleanup on unmount: dispose every tab
     useEffect(() => {
@@ -1080,13 +1153,14 @@ export const SSHTerminal: React.FC<SSHTerminalProps> = ({
                 const sessionId = ptySessionIds.current.get(tabId);
                 if (sessionId) closeSession(sessionId);
             });
+            openings.current.forEach(closeSession);
         };
     }, [disposeTabListeners, disposeXtermHandlers]);
 
     // Listen for terminal-execute events from AeroAgent
     useEffect(() => {
         const handleTerminalExecute = (e: Event) => {
-            const { command, displayOnly, insertOnly } = (e as CustomEvent).detail;
+            const { command, displayOnly, insertOnly, local } = (e as CustomEvent).detail;
             if (!command) return;
 
             // displayOnly: shell_execute already ran the command in Rust backend.
@@ -1106,44 +1180,45 @@ export const SSHTerminal: React.FC<SSHTerminalProps> = ({
                 return;
             }
 
-            // Find active connected tab
-            const tabId = activeTabId;
-            if (!tabId || !connectedTabs.current.has(tabId)) {
-                // No active terminal: use a connected local tab. Never an SSH tab the
-                // user is not looking at: the command would run on that server.
-                const localTab = tabs.find(t => t.type === 'local' && connectedTabs.current.has(t.id));
-                if (!localTab) {
-                    // None: auto-create a local tab and queue the command
-                    pendingCommandRef.current = { tabId: addTab(), command, insertOnly };
-                    return;
-                }
-                const sessionId = ptySessionIds.current.get(localTab.id);
-                const data = insertOnly ? command : command + '\n';
-                if (sessionId) {
-                    invoke('pty_write', { data, sessionId }).catch(() => {});
-                }
+            const inView = tabs.find(t => t.id === activeTabId);
+            // `local`: the command names a file of this machine, so an SSH tab
+            // is not a place for it.
+            const active = local && inView?.type === 'ssh' ? undefined : inView;
+            // The tab in view is where the user means the command to go. While
+            // it opens the command waits for it; an SSH tab that is closed gets
+            // no command, and neither does this machine in its place.
+            if (active && (active.isConnecting || settling.current.has(active.id))) {
+                queueCommand(active.id, { command, insertOnly });
+                return;
+            }
+            if (active && connectedTabs.current.has(active.id)) {
+                void sendCommand(active, ptySessionIds.current.get(active.id), { command, insertOnly });
+                return;
+            }
+            if (active?.type === 'ssh') {
+                reportNotSent(active.id, command);
+                return;
+            }
+            // No terminal open in view: use a connected local tab. Never an SSH
+            // tab the user is not looking at: the command would run on that server.
+            const localTab = tabs.find(t => t.type === 'local' && connectedTabs.current.has(t.id));
+            if (localTab) {
+                if (settling.current.has(localTab.id)) queueCommand(localTab.id, { command, insertOnly });
+                else void sendCommand(localTab, ptySessionIds.current.get(localTab.id), { command, insertOnly });
                 setActiveTabId(localTab.id);
                 return;
             }
-
-            // Write to active tab
-            const sessionId = ptySessionIds.current.get(tabId);
-            const tab = tabs.find(t => t.id === tabId);
-            const data = insertOnly ? command : command + '\n';
-            if (tab?.type === 'ssh' && sessionId) {
-                invoke('ssh_shell_write', { sessionId, data }).catch(() => {});
-            } else if (sessionId) {
-                invoke('pty_write', { data, sessionId }).catch(() => {});
-            }
+            // None: auto-create a local tab and queue the command
+            queueCommand(addTab(), { command, insertOnly });
         };
 
         window.addEventListener('terminal-execute', handleTerminalExecute);
         return () => window.removeEventListener('terminal-execute', handleTerminalExecute);
-    }, [activeTabId, tabs, addTab]);
+    }, [activeTabId, tabs, addTab, sendCommand, queueCommand, reportNotSent]);
 
     // Auto-start shell when AeroAgent queued a command on a new tab
     useEffect(() => {
-        if (pendingCommandRef.current?.tabId !== activeTabId) return;
+        if (!pendingCommands.current.has(activeTabId)) return;
         const tab = tabs.find(t => t.id === activeTabId);
         if (tab && !tab.isConnected && !tab.isConnecting) {
             startShell();
@@ -1260,7 +1335,7 @@ export const SSHTerminal: React.FC<SSHTerminalProps> = ({
                     {/* Shell controls */}
                     {activeTab && !activeTab.isConnected ? (
                         <button
-                            onClick={startShell}
+                            onClick={() => startShell()}
                             disabled={activeTab.isConnecting}
                             className="flex items-center gap-1 px-2 py-1 text-xs bg-green-600 hover:bg-green-500 disabled:bg-gray-600 text-white rounded transition-colors"
                             title={t('devtools.terminalPanel.start')}
