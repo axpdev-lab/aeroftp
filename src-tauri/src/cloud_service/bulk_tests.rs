@@ -109,7 +109,9 @@ impl BulkMemory {
                     remote.files.insert(item.remote_path.clone(), bytes);
                 } else {
                     let bytes = remote.files[&item.remote_path].clone();
-                    std::fs::write(&item.local_path, bytes).unwrap();
+                    if let Err(e) = std::fs::write(&item.local_path, bytes) {
+                        return BulkTransferOutcome::Failed(ProviderError::Other(e.to_string()));
+                    }
                 }
                 BulkTransferOutcome::Completed
             })
@@ -728,6 +730,36 @@ async fn a_download_the_bulk_hands_back_keeps_a_file_edited_meanwhile() {
     assert_eq!(outcomes[1].as_ref().unwrap(), &SyncAction::Download);
     assert_eq!(outcomes[2].as_ref().unwrap(), &SyncAction::Download);
     assert_eq!(provider.remote().singles, ["down /remote/docs/f1.txt"]);
+}
+
+/// A destination that cannot be written, or not even looked at, is an error of
+/// its row, not a file changed here. The rest of the run is downloaded.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_bulk_download_reports_a_destination_it_cannot_use() {
+    let local = tempfile::tempdir().unwrap();
+    let mut provider = BulkMemory::new(true);
+    let too_long = format!("docs/{}", "n".repeat(300));
+    let rows = [
+        too_long.as_str(),
+        "docs/f1.txt",
+        "docs/f2.txt",
+        "file/f3.txt",
+        "file/f4.txt",
+    ]
+    .map(|rel| changed_on_the_server(&provider, local.path(), rel, None));
+    // A file stands where the folder of the last two should be.
+    std::fs::remove_dir(local.path().join("file")).unwrap();
+    std::fs::write(local.path().join("file"), "mine").unwrap();
+    let (_, outcomes) = cycle(&mut provider, &config(local.path()), &rows).await;
+    for index in [0, 3, 4] {
+        assert!(outcomes[index].is_err(), "{index}: {:?}", outcomes[index]);
+    }
+    for index in [1, 2] {
+        assert_eq!(outcomes[index].as_ref().unwrap(), &SyncAction::Download);
+    }
+    assert_eq!(provider.remote().bulk_downloads.len(), 1);
+    assert_eq!(std::fs::read(local.path().join("file")).unwrap(), b"mine");
 }
 
 /// Proton Drive lists the stored, encrypted size of a file whose uploader

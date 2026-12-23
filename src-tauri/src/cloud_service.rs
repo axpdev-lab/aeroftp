@@ -686,24 +686,34 @@ impl CloudService {
 
     /// Whether the download of `row` may write to `path`: the file there is
     /// still the one the scan listed, or there is still none. If not, the row
-    /// is withheld, and the next cycle decides with a new scan. One-way Update
-    /// has its own check, [`Self::recheck_update_transfer`].
+    /// is withheld, and the next cycle decides with a new scan. A name this disk
+    /// does not accept goes on: the download fails and says why. Any other path
+    /// that cannot be looked at is an error, never a file changed here. One-way
+    /// Update has its own check, [`Self::recheck_update_transfer`].
     fn download_may_replace(
         &self,
         config: &CloudConfig,
         row: &FileComparison,
         path: &Path,
-    ) -> bool {
+    ) -> Result<bool, String> {
+        use std::io::ErrorKind;
         if config.update_only && config.sync_direction != CompareDirection::Bidirectional {
-            return true;
+            return Ok(true);
         }
-        let as_scanned = if row.local_info.is_some() {
-            Self::local_file_is_as_scanned(path, row)
-        } else {
-            std::fs::symlink_metadata(path)
-                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-        };
-        as_scanned || self.withhold_update(row, "Changed after the scan; kept for the next cycle")
+        if row.local_info.is_some() {
+            return Ok(Self::local_file_is_as_scanned(path, row)
+                || self.withhold_update(row, "Changed after the scan; kept for the next cycle"));
+        }
+        match std::fs::symlink_metadata(path) {
+            Ok(_) => Ok(self.withhold_update(
+                row,
+                "A file is already at this path; kept for the next cycle",
+            )),
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::InvalidFilename) => {
+                Ok(true)
+            }
+            Err(e) => Err(format!("Download failed: cannot check the local path: {e}")),
+        }
     }
 
     /// Wait until `path` has been left alone for `window`, until `deadline`
@@ -4553,7 +4563,7 @@ impl CloudService {
                         hook();
                     }
                     // Read last: archiving a large file takes time.
-                    if !self.download_may_replace(config, comparison, &local_path) {
+                    if !self.download_may_replace(config, comparison, &local_path)? {
                         return Ok(SyncAction::Skip);
                     }
                     self.revoke_cloud_receipt(comparison);
@@ -18812,6 +18822,13 @@ pub(crate) mod baseline_tests {
                 }
                 assert_eq!(content, b"written after the scan", "{name}");
                 assert_eq!(done, SyncAction::Skip, "{name}");
+                let reason = svc.withheld_updates.lock().unwrap()[name].0.clone();
+                let expected = if name == "note.txt" {
+                    "Changed after the scan"
+                } else {
+                    "A file is already at this path"
+                };
+                assert!(reason.starts_with(expected), "{name}: {reason}");
                 let before = plan.index.as_ref().unwrap().files.get(name);
                 let baseline = svc.post_sync_baseline(
                     std::slice::from_ref(row),
@@ -18834,6 +18851,41 @@ pub(crate) mod baseline_tests {
                 }
             }
         });
+    }
+
+    /// A destination that cannot be written, or not even looked at, is an error
+    /// of its row, not a file changed here: a name this disk does not accept,
+    /// and a folder whose place a file took after the scan.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_destination_the_disk_refuses_is_an_error_not_a_skip() {
+        let local = tempfile::tempdir().unwrap();
+        std::fs::write(local.path().join("folder"), "mine").unwrap();
+        let mut provider = MemoryProvider::default();
+        let config = setup_config(local.path(), Some("one"));
+        for name in ["n".repeat(300), "folder/new.txt".to_string()] {
+            let there = format!("{GONE_REMOTE}/{name}");
+            provider.put(&there, b"from the server");
+            let mut remote = fi(15, 1_700_000_000);
+            remote.path = there;
+            let mut row = cmp(SyncStatus::RemoteOnly, None, Some(remote), false, false);
+            row.relative_path = name;
+            let svc = CloudService::new();
+            let policy = UpdatePolicy::default();
+            assert_eq!(
+                svc.resolve_action(&config, &row, policy),
+                SyncAction::Download
+            );
+            let done = svc
+                .process_comparison_with_provider(&mut provider, &config, &row, policy)
+                .await;
+            assert!(
+                done.as_ref().is_err_and(|e| e.contains("Download failed")),
+                "{done:?}"
+            );
+            assert!(svc.withheld_updates.lock().unwrap().is_empty());
+        }
+        assert_eq!(std::fs::read(local.path().join("folder")).unwrap(), b"mine");
     }
 
     /// The app stops after the new setup took over the index and before any
