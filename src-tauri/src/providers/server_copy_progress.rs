@@ -97,6 +97,16 @@ pub fn diagnostic_without(text: &str, secrets: &[String]) -> String {
     super::without_sent_values(text, secrets).unwrap_or_else(|| WITHHELD.to_string())
 }
 
+/// The log line of a rename, its paths without the values in `secrets` (the
+/// provider's `session_values`; `None` when one of them is no longer known).
+pub fn rename_log_line(from: &str, to: &str, secrets: Option<&[String]>) -> String {
+    let shown = |path: &str| match secrets {
+        Some(secrets) => diagnostic_without(path, secrets),
+        None => WITHHELD.to_string(),
+    };
+    format!("Renaming: {} -> {}", shown(from), shown(to))
+}
+
 /// [`diagnostic_without`] for the message of a partial copy, which still says
 /// what to do when its details are withheld.
 pub fn partial_copy_without(text: &str, secrets: &[String]) -> String {
@@ -184,6 +194,17 @@ mod tests {
         for status in [408, 500, 502, 503, 504, 507] {
             assert!(!write_was_refused(status), "{status}");
         }
+    }
+
+    #[test]
+    fn a_rename_log_line_never_shows_a_session_value() {
+        let sent = ["s3cr3t-t0ken".to_string()];
+        assert_eq!(
+            rename_log_line("/d/s3cr3t-t0ken.txt", "/d/b.txt", Some(&sent)),
+            "Renaming: /d/[REDACTED].txt -> /d/b.txt"
+        );
+        let unknown = rename_log_line("/d/a.txt", "/d/b.txt", None);
+        assert!(!unknown.contains("/d/"), "{unknown}");
     }
 
     #[test]

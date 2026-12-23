@@ -3187,6 +3187,53 @@ impl S3Provider {
         line
     }
 
+    fn log_copied_in_parts(
+        &self,
+        from_key: &str,
+        to_key: &str,
+        bytes: u64,
+        parts: usize,
+    ) -> String {
+        let sent = self.sent_secrets();
+        let line = format!(
+            "Server-side multipart copied {} -> {} ({bytes} bytes in {parts} parts)",
+            shown_path(from_key, &sent),
+            shown_path(to_key, &sent)
+        );
+        info!("{line}");
+        line
+    }
+
+    fn log_filelu_rename_start(&self, from_key: &str, to_key: &str) -> String {
+        let sent = self.sent_secrets();
+        let line = format!(
+            "FileLu S3 safe rename start: {} -> {}",
+            shown_path(from_key, &sent),
+            shown_path(to_key, &sent)
+        );
+        debug!("{line}");
+        line
+    }
+
+    /// `seen` is what the check of `to_key` found, with no path in it.
+    fn log_rename_check(&self, attempt: u32, to_key: &str, seen: &str) -> String {
+        let line = format!(
+            "S3 rename verify attempt {attempt}: '{}' {seen}",
+            shown_path(to_key, &self.sent_secrets())
+        );
+        debug!("{line}");
+        line
+    }
+
+    fn log_marker_not_read(&self, status: StatusCode, key: &str) -> String {
+        let line = format!(
+            "Directory marker HEAD returned {status} for '{}'; preserving the slashless key",
+            shown_path(key, &self.sent_secrets())
+        );
+        warn!("{line}");
+        line
+    }
+
     /// A request URL as the request logs show it: the key and the query can
     /// hold this session's token.
     fn logged_url(&self, url: &str) -> String {
@@ -3220,12 +3267,7 @@ impl S3Provider {
         for attempt in 0..5 {
             let response = self.s3_request(Method::HEAD, to_key, None, None).await?;
             let status = response.status();
-            debug!(
-                "S3 rename verify attempt {}: HEAD {} -> {}",
-                attempt + 1,
-                to_key,
-                status
-            );
+            self.log_rename_check(attempt + 1, to_key, &format!("HEAD answered {status}"));
 
             if status == StatusCode::OK {
                 return Ok(());
@@ -3238,18 +3280,13 @@ impl S3Provider {
                 StatusCode::NOT_FOUND | StatusCode::FORBIDDEN | StatusCode::METHOD_NOT_ALLOWED
             ) {
                 let listed_keys = self.list_keys_with_prefix(to_key).await?;
-                debug!(
-                    "S3 rename verify attempt {}: list prefix '{}' returned {} keys",
+                self.log_rename_check(
                     attempt + 1,
                     to_key,
-                    listed_keys.len()
+                    &format!("as a prefix lists {} keys", listed_keys.len()),
                 );
                 if listed_keys.iter().any(|k| k == to_key) {
-                    debug!(
-                        "S3 rename verify attempt {}: destination '{}' found via list",
-                        attempt + 1,
-                        to_key
-                    );
+                    self.log_rename_check(attempt + 1, to_key, "found via list");
                     return Ok(());
                 }
             }
@@ -3686,7 +3723,7 @@ impl S3Provider {
         let from_key = from.trim_start_matches('/');
         let to_key = to.trim_start_matches('/');
 
-        debug!("FileLu S3 safe rename start: {} -> {}", from_key, to_key);
+        self.log_filelu_rename_start(from_key, to_key);
 
         let source_response = self.s3_request(Method::GET, from_key, None, None).await?;
         let source_status = source_response.status();
@@ -3728,7 +3765,7 @@ impl S3Provider {
         }
 
         self.delete(from).await?;
-        info!("Renamed file (FileLu safe path) {} to {}", from, to);
+        self.log_renamed_file("FileLu safe path", from, to);
         Ok(())
     }
 
@@ -5750,13 +5787,7 @@ impl S3Provider {
             return Err(e);
         }
 
-        info!(
-            "Server-side multipart copied {} -> {} ({} bytes in {} parts)",
-            from_key,
-            to_key,
-            source_size,
-            parts.len()
-        );
+        self.log_copied_in_parts(from_key, to_key, source_size, parts.len());
         Ok(())
     }
 
@@ -6422,11 +6453,7 @@ impl S3Provider {
             StatusCode::OK => Ok(response_is_zero_byte_directory_marker(response.headers())),
             StatusCode::NOT_FOUND => Ok(false),
             status => {
-                tracing::warn!(
-                    "Directory marker HEAD returned {} for '{}'; preserving the slashless key",
-                    status,
-                    key
-                );
+                self.log_marker_not_read(status, key);
                 Ok(false)
             }
         }
@@ -16431,14 +16458,19 @@ mod tests {
             provider.log_renamed_file("copy+delete", &from, &to),
             provider.log_renamed_file("Tigris rename, Copied", &from, &to),
             provider.log_renamed_folder(1, 1, &from, &to),
+            provider.log_copied_in_parts(&from[1..], &to[1..], 6 << 30, 2),
+            provider.log_filelu_rename_start(&from[1..], &to[1..]),
+            provider.log_rename_check(1, &to[1..], "found via list"),
+            provider.log_marker_not_read(StatusCode::FORBIDDEN, &from[1..]),
             provider.logged_url(&format!(
                 "http://127.0.0.1/test-bucket{from}?prefix=p-{TOKEN}%2F"
             )),
         ];
-        for line in &lines {
-            assert!(!line.contains(TOKEN), "{line}");
-            assert!(line.contains("p-[REDACTED]"), "{line}");
-        }
+        let shown: Vec<&String> = lines
+            .iter()
+            .filter(|line| line.contains(TOKEN) || !line.contains("p-[REDACTED]"))
+            .collect();
+        assert!(shown.is_empty(), "{shown:#?}");
         // A token holding `/` and `+`: the request URL keeps the slash and
         // encodes the rest, a spelling neither raw nor fully encoded.
         const MIXED: &str = "SESSIONabc/def+TOKEN=";

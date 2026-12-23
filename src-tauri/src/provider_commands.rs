@@ -10082,7 +10082,11 @@ pub async fn provider_rename(
         .as_mut()
         .ok_or("Not connected to any provider")?;
 
-    info!("Renaming: {} -> {}", from, to);
+    let secrets = provider.session_values();
+    info!(
+        "{}",
+        crate::providers::server_copy_progress::rename_log_line(&from, &to, secrets.as_deref())
+    );
 
     // Reject names with characters this provider's backend forbids before the
     // rename hits the API, so the user sees a clear message instead of a silent
