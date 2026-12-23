@@ -40,6 +40,11 @@ export interface TrashExtraColumn {
     header: React.ReactNode;
     /** Width/alignment classes for both the header and the cells. */
     className?: string;
+    /** Width in pixels (the table has a fixed layout); 120 when omitted. */
+    width?: number;
+    /** Keep the column in view at the right edge while the others scroll
+     *  under it: for the row's buttons, which must never be out of reach. */
+    pinned?: boolean;
     render: (row: TrashRow) => React.ReactNode;
 }
 
@@ -77,6 +82,14 @@ const alignClass = (align: TableColAlign): string => align === 'right'
 const justifyClass = (align: TableColAlign): string => align === 'right'
     ? 'justify-end'
     : align === 'center' ? 'justify-center' : 'justify-start';
+
+const DEFAULT_EXTRA_WIDTH = 120;
+const MANAGER_WIDTH = 40;
+
+const extraWidth = (column: TrashExtraColumn): number => column.width ?? DEFAULT_EXTRA_WIDTH;
+
+const PINNED_HEADER = 'sticky bg-gray-50 dark:bg-gray-800';
+const PINNED_CELL = 'sticky bg-white dark:bg-gray-800 group-hover:bg-gray-100 dark:group-hover:bg-gray-700';
 
 const NO_SELECTION: Set<string> = new Set();
 
@@ -165,7 +178,7 @@ export const TrashTable: React.FC<TrashTableProps> = ({
                     ? <Folder size={13} className="inline-block text-yellow-500" />
                     : <File size={13} className="inline-block text-gray-500 dark:text-gray-500" />;
             case 'name':
-                return <span className="block truncate text-gray-900 dark:text-gray-100">{row.name}</span>;
+                return <span className="block truncate text-gray-900 dark:text-gray-100" title={row.name}>{row.name}</span>;
             case 'size':
                 return <span className="tabular-nums text-gray-600 dark:text-gray-400">{row.isDir || row.size == null ? '-' : formatSize(row.size)}</span>;
             case 'deletedAt': {
@@ -179,8 +192,18 @@ export const TrashTable: React.FC<TrashTableProps> = ({
 
     const tableMinWidth = (selectable ? 32 : 0)
         + visibleColumns.reduce((sum, column) => sum + liveWidths[column.id], 0)
-        + extraColumns.length * 120
-        + 40;
+        + extraColumns.reduce((sum, column) => sum + extraWidth(column), 0)
+        + MANAGER_WIDTH;
+
+    // How far from the right edge a pinned column stays: the pinned ones after
+    // it and the column manager, which is pinned with them.
+    const hasPinned = extraColumns.some((column) => column.pinned);
+    const pinnedRight = (index: number): React.CSSProperties | undefined => extraColumns[index].pinned
+        ? {
+            right: MANAGER_WIDTH + extraColumns.slice(index + 1)
+                .reduce((sum, column) => sum + (column.pinned ? extraWidth(column) : 0), 0),
+        }
+        : undefined;
 
     return (
         <div ref={containerRef} className="relative h-full min-h-0 overflow-auto" onMouseDown={marquee.onMouseDown}>
@@ -188,8 +211,8 @@ export const TrashTable: React.FC<TrashTableProps> = ({
                 <colgroup>
                     {selectable && <col style={{ width: '32px' }} />}
                     {visibleColumns.map((column) => <col key={column.id} style={{ width: `${liveWidths[column.id]}px` }} />)}
-                    {extraColumns.map((column) => <col key={column.key} />)}
-                    <col style={{ width: '40px' }} />
+                    {extraColumns.map((column) => <col key={column.key} style={{ width: `${extraWidth(column)}px` }} />)}
+                    <col style={{ width: `${MANAGER_WIDTH}px` }} />
                 </colgroup>
                 <thead className="sticky top-0 z-10 bg-gray-50 dark:bg-gray-800 border-b border-gray-200 dark:border-gray-700">
                     <tr className="text-left text-gray-500 dark:text-gray-500">
@@ -225,12 +248,12 @@ export const TrashTable: React.FC<TrashTableProps> = ({
                             </th>
                             );
                         })}
-                        {extraColumns.map((col) => (
-                            <th key={col.key} className={`px-2 py-1.5 ${col.className ?? ''}`}>
+                        {extraColumns.map((col, i) => (
+                            <th key={col.key} style={pinnedRight(i)} className={`px-2 py-1.5 ${col.className ?? ''} ${col.pinned ? PINNED_HEADER : ''}`}>
                                 {col.header}
                             </th>
                         ))}
-                        <th className="px-1 py-1.5 text-right">
+                        <th className={`px-1 py-1.5 text-right ${hasPinned ? `${PINNED_HEADER} right-0` : ''}`}>
                             <div ref={managerRef} className="relative inline-block">
                                 <button
                                     type="button"
@@ -267,7 +290,7 @@ export const TrashTable: React.FC<TrashTableProps> = ({
                                 data-file-row
                                 data-file-name={row.id}
                                 data-file-index={index}
-                                className={`hover:bg-gray-100 dark:hover:bg-gray-700 border-b border-gray-200 dark:border-gray-700/30 ${
+                                className={`group hover:bg-gray-100 dark:hover:bg-gray-700 border-b border-gray-200 dark:border-gray-700/30 ${
                                     selectable ? 'cursor-pointer' : ''
                                 } ${isSelected ? rowTintClass : ''}`}
                                 onClick={(e) => onRowClick(index, e)}
@@ -286,12 +309,12 @@ export const TrashTable: React.FC<TrashTableProps> = ({
                                         {renderCoreCell(row, column.id)}
                                     </td>
                                 ))}
-                                {extraColumns.map((col) => (
-                                    <td key={col.key} className={`px-2 py-1.5 ${col.className ?? ''}`}>
+                                {extraColumns.map((col, i) => (
+                                    <td key={col.key} style={pinnedRight(i)} className={`px-2 py-1.5 ${col.className ?? ''} ${col.pinned ? PINNED_CELL : ''}`}>
                                         {col.render(row)}
                                     </td>
                                 ))}
-                                <td />
+                                <td className={hasPinned ? `${PINNED_CELL} right-0` : undefined} />
                             </tr>
                         );
                     })}

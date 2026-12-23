@@ -11410,12 +11410,14 @@ pub async fn provider_set_speed_limit(
 // --- File Versions ---
 
 #[tauri::command]
-pub async fn provider_supports_versions(state: State<'_, ProviderState>) -> Result<bool, String> {
+pub async fn provider_versions_kept(
+    state: State<'_, ProviderState>,
+) -> Result<crate::providers::VersionsKept, String> {
     let provider_guard = state.provider.lock().await;
     let provider = provider_guard
         .as_ref()
         .ok_or_else(|| "Not connected to any provider".to_string())?;
-    Ok(provider.supports_versions())
+    Ok(provider.versions_kept().await)
 }
 
 #[tauri::command]

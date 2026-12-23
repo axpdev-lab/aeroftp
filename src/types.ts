@@ -433,9 +433,15 @@ export const telnyxProfileLabel = async (apiKey: string): Promise<string> => {
   return `telnyx-${hex.slice(0, 12)}`;
 };
 
-/** Fastly has no object versions, so it has no version-based trash view. */
-export const s3PresetOffersTrash = (providerId?: string | null): boolean =>
-  canonicalPresetId(providerId) !== "fastly";
+// Providers whose Delete moves the item to the provider's trash (the
+// backend's `delete` is a soft delete; purging stays in the trash manager),
+// so the file menu names it "Move to Trash".
+const DELETE_MOVES_TO_TRASH = new Set<string>([
+  "zohoworkdrive", "opendrive", "jottacloud", "googledrive", "mega",
+]);
+
+export const deleteMovesToTrash = (type?: ProviderType | null): boolean =>
+  !!type && DELETE_MOVES_TO_TRASH.has(type);
 
 // Whether a native share link can be made for a folder row. An object store
 // signs a link for one object: its folders are key prefixes, so a link made

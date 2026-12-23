@@ -38943,7 +38943,7 @@ pub fn run() {
             provider_commands::provider_find,
             provider_commands::provider_set_speed_limit,
             // File versions
-            provider_commands::provider_supports_versions,
+            provider_commands::provider_versions_kept,
             provider_commands::provider_supports_version_delete,
             provider_commands::provider_supports_version_restore,
             provider_commands::provider_list_versions,

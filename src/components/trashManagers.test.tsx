@@ -177,6 +177,21 @@ describe.each(CASES)('the $name trash manager', ({ Component, restore, selectAll
         expect(tauri.invoke.mock.calls.length).toBe(callsBefore);
     });
 
+    // The items restored before the failure are back in the folder behind.
+    it('reads the files behind it again when a restore fails part way', async () => {
+        const onRefreshFiles = vi.fn();
+        act(() => root.render(<Component onClose={vi.fn()} onRefreshFiles={onRefreshFiles} />));
+        await flush();
+        const answer = tauri.invoke.getMockImplementation()!;
+        tauri.invoke.mockImplementation((cmd: string) =>
+            cmd === restore ? Promise.reject('refused by the service') : answer(cmd));
+        await startRestore();
+        await flush();
+        expect(onRefreshFiles).toHaveBeenCalledTimes(1);
+        expect(host.querySelector('[role="alert"]')?.textContent).toContain('refused by the service');
+        expect(host.textContent).toContain(ENTRY.name);
+    });
+
     it('closes at once from the X, ESC and the backdrop (where they always did) when idle', async () => {
         const onClose = vi.fn();
         await mount(onClose);
@@ -199,33 +214,40 @@ interface ConfirmCase {
     selectAll?: string;
     /** Button (by its text) that opens the manager's own confirmation. */
     opens: string;
+    /** FileLu's ESC never closed the manager itself: only its X does. */
+    xOnly?: boolean;
 }
 const del = { selectAll: 'contextMenu.trashSelectAll', opens: 'contextMenu.permanentDelete' };
 const empty = { opens: 'contextMenu.emptyTrash' };
+// Every action a trash manager offers that cannot be undone: deleting the
+// selection permanently, and emptying the whole trash.
 const CONFIRM_CASES: ConfirmCase[] = [
-    { name: 'Box', Component: BoxTrashManager, ...del },
-    { name: 'Dropbox', Component: withPath(DropboxTrashManager, { currentPath: '/' }), ...del },
-    { name: 'Google Drive', Component: GoogleDriveTrashManager, ...del },
-    { name: 'Jottacloud', Component: JottacloudTrashManager, ...del },
-    { name: 'kDrive', Component: KDriveTrashManager, ...empty },
-    { name: 'Koofr', Component: KoofrTrashManager, ...empty },
-    { name: 'MEGA', Component: MegaTrashManager, ...del },
-    { name: 'Nextcloud', Component: withPath(NextcloudTrashManager, { generation: 7 }), ...empty },
-    { name: 'OneDrive', Component: OneDriveTrashManager, ...del },
-    { name: 'OpenDrive', Component: OpenDriveTrashManager, ...empty },
-    { name: 'pCloud', Component: PCloudTrashManager, ...empty },
-    { name: 'S3', Component: S3TrashManager, opens: 'contextMenu.s3TrashPurge' },
-    { name: 'Yandex', Component: YandexTrashManager, ...empty },
-    { name: 'Zoho', Component: ZohoTrashManager, ...del },
-    { name: 'B2 hidden files', Component: withPath(B2HiddenManager, { currentPath: '/' }), ...del },
+    { name: 'Box (delete)', Component: BoxTrashManager, ...del },
+    { name: 'Dropbox (delete)', Component: withPath(DropboxTrashManager, { currentPath: '/' }), ...del },
+    { name: 'Dropbox (empty)', Component: withPath(DropboxTrashManager, { currentPath: '/' }), ...empty },
+    { name: 'FileLu (delete)', Component: FileLuTrashManager, selectAll: 'common.selectAll', opens: 'filelu.permanentDelete', xOnly: true },
+    { name: 'Google Drive (delete)', Component: GoogleDriveTrashManager, ...del },
+    { name: 'Jottacloud (delete)', Component: JottacloudTrashManager, ...del },
+    { name: 'Jottacloud (empty)', Component: JottacloudTrashManager, ...empty },
+    { name: 'kDrive (delete)', Component: KDriveTrashManager, ...del },
+    { name: 'kDrive (empty)', Component: KDriveTrashManager, ...empty },
+    { name: 'Koofr (empty)', Component: KoofrTrashManager, ...empty },
+    { name: 'MEGA (delete)', Component: MegaTrashManager, ...del },
+    { name: 'Nextcloud (delete)', Component: withPath(NextcloudTrashManager, { generation: 7 }), ...del },
+    { name: 'Nextcloud (empty)', Component: withPath(NextcloudTrashManager, { generation: 7 }), ...empty },
+    { name: 'OneDrive (delete)', Component: OneDriveTrashManager, ...del },
+    { name: 'OpenDrive (delete)', Component: OpenDriveTrashManager, ...del },
+    { name: 'OpenDrive (empty)', Component: OpenDriveTrashManager, ...empty },
+    { name: 'pCloud (delete)', Component: PCloudTrashManager, ...del },
+    { name: 'pCloud (empty)', Component: PCloudTrashManager, ...empty },
+    { name: 'S3 (purge)', Component: S3TrashManager, opens: 'contextMenu.s3TrashPurge' },
+    { name: 'Yandex (delete)', Component: YandexTrashManager, ...del },
+    { name: 'Yandex (empty)', Component: YandexTrashManager, ...empty },
+    { name: 'Zoho (delete)', Component: ZohoTrashManager, ...del },
+    { name: 'B2 hidden files (delete)', Component: withPath(B2HiddenManager, { currentPath: '/' }), ...del },
 ];
 
-/**
- * Discussion #1527: with a delete or empty confirmation open over a trash
- * manager, one ESC closed the whole manager. ESC now dismisses the
- * innermost surface: the confirmation first, the manager on the next press.
- */
-describe.each(CONFIRM_CASES)('ESC in the $name trash manager', ({ Component, selectAll, opens }) => {
+describe.each(CONFIRM_CASES)('the $name confirmation', ({ Component, selectAll, opens, xOnly }) => {
     let host: HTMLDivElement;
     let root: Root;
     beforeEach(() => {
@@ -247,23 +269,103 @@ describe.each(CONFIRM_CASES)('ESC in the $name trash manager', ({ Component, sel
     const flush = () => act(async () => { await Promise.resolve(); await Promise.resolve(); });
     const button = (label: string) => [...host.querySelectorAll('button')].find(b =>
         !b.disabled && [...b.childNodes].some(n => n.nodeType === Node.TEXT_NODE && n.textContent?.trim() === label)) as HTMLButtonElement | undefined;
-    const dialogs = () => host.querySelectorAll('[role="dialog"], [role="alertdialog"]').length;
+    const dialogs = () => host.querySelectorAll('[role="dialog"], [role="alertdialog"]');
     const escape = () => act(() => { window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })); });
+    // Commands that change the trash: everything but the listing reads.
+    const changesSince = (from: number) => tauri.invoke.mock.calls.slice(from)
+        .map(([cmd]) => String(cmd)).filter(cmd => !cmd.includes('list') && cmd !== 'dropbox_account_type');
 
-    it('closes the open confirmation first, and the manager on the next press', async () => {
+    it('sends nothing before the confirmation is accepted, and the action after it', async () => {
+        act(() => root.render(<Component onClose={vi.fn()} />));
+        await flush();
+        if (selectAll) act(() => { button(selectAll)!.click(); });
+        const from = tauri.invoke.mock.calls.length;
+        act(() => { button(opens)!.click(); });
+        await flush();
+        expect(changesSince(from)).toEqual([]);
+        const open = dialogs();
+        const confirm = [...open[open.length - 1].querySelectorAll('button')].pop()!;
+        await act(async () => { confirm.click(); });
+        await flush();
+        expect(changesSince(from).length).toBeGreaterThan(0);
+    });
+
+    /**
+     * Gral G7: aria-modal alone left the keyboard on the manager behind the
+     * confirmation, where Space on a row or on Select all changed what the
+     * yes acted on. Focus starts on Cancel, Tab stays inside, and focus goes
+     * back to the opener when the confirmation closes.
+     */
+    it('holds the keyboard while open and gives it back after', async () => {
+        act(() => root.render(<Component onClose={vi.fn()} />));
+        await flush();
+        if (selectAll) act(() => { button(selectAll)!.click(); });
+        const opener = button(opens)!;
+        opener.focus();
+        act(() => { opener.click(); });
+        await flush();
+        const open = dialogs();
+        const confirmation = open[open.length - 1];
+        expect(document.activeElement?.textContent?.trim()).toBe('common.cancel');
+        const buttons = [...confirmation.querySelectorAll('button')];
+        const tab = (shiftKey: boolean) => {
+            const event = new KeyboardEvent('keydown', { key: 'Tab', shiftKey, bubbles: true, cancelable: true });
+            act(() => { document.activeElement!.dispatchEvent(event); });
+            // A synthetic Tab moves nothing by itself: the dialog moves the
+            // focus and keeps the browser from doing it.
+            expect(event.defaultPrevented).toBe(true);
+            return buttons.indexOf(document.activeElement as HTMLButtonElement);
+        };
+        expect([false, false, false, true, true].map(tab)).toEqual([1, 0, 1, 0, 1]);
+        escape();
+        expect(document.activeElement).toBe(opener);
+    });
+
+    /**
+     * Discussion #1527: with a delete or empty confirmation open over a trash
+     * manager, one ESC closed the whole manager. ESC now dismisses the
+     * innermost surface: the confirmation first, the manager on the next press.
+     */
+    it('closes on ESC before the manager does', async () => {
         const onClose = vi.fn();
         act(() => root.render(<Component onClose={onClose} />));
         await flush();
-        const before = dialogs();
+        const before = dialogs().length;
         if (selectAll) act(() => { button(selectAll)!.click(); });
         act(() => { button(opens)!.click(); });
         await flush();
-        expect(dialogs()).toBe(before + 1);
+        expect(dialogs().length).toBe(before + 1);
         escape();
-        expect(dialogs()).toBe(before);
+        expect(dialogs().length).toBe(before);
         expect(onClose).not.toHaveBeenCalled();
         escape();
-        expect(onClose).toHaveBeenCalledTimes(1);
+        expect(onClose).toHaveBeenCalledTimes(xOnly ? 0 : 1);
+    });
+});
+
+// FileLu also deletes one row from its own button: that path asks first too.
+describe('the FileLu per-row delete', () => {
+    it('asks before it sends, and sends only that row', async () => {
+        const host = document.createElement('div');
+        document.body.appendChild(host);
+        const root = createRoot(host);
+        tauri.invoke.mockImplementation((cmd: string) => Promise.resolve(cmd.includes('list') ? [ENTRY] : undefined));
+        const flush = () => act(async () => { await Promise.resolve(); await Promise.resolve(); });
+        act(() => root.render(<FileLuTrashManager onClose={() => undefined} />));
+        await flush();
+        const rowDelete = host.querySelector('button[title="filelu.permanentDeleteOne"]') as HTMLButtonElement;
+        act(() => { rowDelete.click(); });
+        await flush();
+        expect(tauri.invoke.mock.calls.some(([cmd]) => cmd === 'filelu_permanent_delete')).toBe(false);
+        const open = host.querySelectorAll('[role="dialog"]');
+        const confirm = [...open[open.length - 1].querySelectorAll('button')].pop()!;
+        await act(async () => { confirm.click(); });
+        await flush();
+        const sent = tauri.invoke.mock.calls.filter(([cmd]) => cmd === 'filelu_permanent_delete');
+        expect(sent).toEqual([['filelu_permanent_delete', { fileCode: ENTRY.file_code }]]);
+        act(() => root.unmount());
+        host.remove();
+        vi.clearAllMocks();
     });
 });
 
@@ -316,6 +418,10 @@ describe('the Nextcloud trash manager commands', () => {
         click(button('contextMenu.trashSelectAll'));
         click(button('contextMenu.permanentDelete'));
         await flush();
+        // Delete asks first too: the dialog's own button, the second one, sends.
+        expect(tauri.invoke.mock.calls.some(([cmd]) => cmd === 'webdav_delete_trash')).toBe(false);
+        click([...document.querySelectorAll('button')].filter(b => b.textContent?.includes('contextMenu.permanentDelete'))[1] as HTMLButtonElement);
+        await flush();
         click(button('contextMenu.emptyTrash'));
         await flush();
         // The toolbar button only opens the confirmation: its own button,
@@ -361,6 +467,8 @@ describe('the Nextcloud trash manager log', () => {
         click(button('contextMenu.trashSelectAll')[0]);
         click(button('contextMenu.permanentDelete')[0]);
         await flush();
+        click(button('contextMenu.permanentDelete')[1]);
+        await flush();
         click(button('contextMenu.emptyTrash')[0]);
         await flush();
         click(button('contextMenu.emptyTrash')[1]);
@@ -374,5 +482,65 @@ describe('the Nextcloud trash manager log', () => {
         act(() => root.unmount());
         host.remove();
         vi.clearAllMocks();
+    });
+});
+
+/**
+ * Gral R2: the S3 empty-trash confirmation shows a dry-run summary, and the
+ * sweep it confirms runs with the scope that summary counted. The scope
+ * cannot change while the dry-run runs, and a change after it drops the
+ * summary, so a yes never deletes the noncurrent versions it did not count.
+ */
+describe('the S3 empty-trash confirmation', () => {
+    let host: HTMLDivElement;
+    let root: Root;
+    afterEach(() => {
+        act(() => root.unmount());
+        host.remove();
+        vi.clearAllMocks();
+    });
+
+    it('runs with the scope its dry-run counted', async () => {
+        host = document.createElement('div');
+        document.body.appendChild(host);
+        root = createRoot(host);
+        let release: (summary: unknown) => void = () => {};
+        tauri.invoke.mockImplementation((cmd: string, args?: { dryRun?: boolean }) => {
+            if (cmd === 's3_list_trash') return Promise.resolve([ENTRY]);
+            if (cmd === 's3_empty_trash' && args?.dryRun) return new Promise(resolve => { release = resolve; });
+            return Promise.resolve({ count: 1, bytes: 1 });
+        });
+        const flush = () => act(async () => { await Promise.resolve(); await Promise.resolve(); });
+        const button = (label: string) => [...host.querySelectorAll('button')].find(b =>
+            !b.disabled && b.textContent?.trim() === label) as HTMLButtonElement | undefined;
+        const scope = () => host.querySelector('input[type="checkbox"]') as HTMLInputElement;
+        const sweeps = () => tauri.invoke.mock.calls.filter(([cmd, args]) => cmd === 's3_empty_trash' && !args?.dryRun);
+        // The manager is a dialog too: the confirmation is the one above it.
+        const confirmation = () => {
+            const open = host.querySelectorAll('[role="dialog"]');
+            if (open.length < 2) return undefined;
+            return [...open[open.length - 1].querySelectorAll('button')].find(b => b.textContent === 'contextMenu.emptyTrash') as HTMLButtonElement | undefined;
+        };
+
+        act(() => root.render(<S3TrashManager onClose={vi.fn()} />));
+        await flush();
+        act(() => { button('contextMenu.emptyTrash')!.click(); });
+        await flush();
+        expect(scope().disabled).toBe(true);
+        await act(async () => { release({ count: 1, bytes: 1 }); });
+        await flush();
+        expect(confirmation()).toBeDefined();
+        act(() => { scope().click(); });
+        await flush();
+        expect(confirmation()).toBeUndefined();
+        expect(sweeps()).toEqual([]);
+
+        act(() => { button('contextMenu.emptyTrash')!.click(); });
+        await flush();
+        await act(async () => { release({ count: 2, bytes: 2 }); });
+        await flush();
+        act(() => { confirmation()!.click(); });
+        await flush();
+        expect(sweeps().map(([, args]) => args)).toEqual([{ prefix: '', includeNoncurrent: true, dryRun: false }]);
     });
 });

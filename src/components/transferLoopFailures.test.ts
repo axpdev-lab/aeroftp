@@ -248,12 +248,12 @@ describe('a failed file is seen by its queue row, the retry and the circuit brea
     expect(f.errorLogEntries()).toHaveLength(1);
   });
 
-  it('a failed single-file upload with toast notifications off shows no toast and logs exactly one error line', async () => {
+  it('a failed single-file upload with toast notifications off still shows its error toast and logs exactly one error line', async () => {
     const f = fixture({ folders: { [LOCAL]: [local('up.txt')] }, breaker: breaker(), fail: () => 'No such file or directory', toastNotifications: false });
     const ok = await f.uploadFile(`${LOCAL}/up.txt`, 'up.txt', false, 10, true);
     expect(ok).toBe(false);
     expect(attempts(f, UPLOAD)).toBe(1);
-    expect(f.toastError).not.toHaveBeenCalled();
+    expect(f.toastError).toHaveBeenCalledTimes(1);
     expect(f.notify.errorToastOnly).toHaveBeenCalledTimes(1);
     const errorUpdates = f.humanLog.updateEntry.mock.calls.filter(([, u]) => (u as { status?: string })?.status === 'error');
     expect(errorUpdates).toHaveLength(1);

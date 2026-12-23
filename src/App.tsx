@@ -43,7 +43,7 @@ import { getVersion } from '@tauri-apps/api/app';
 import {
   FileListResponse, ConnectionParams, DownloadParams, UploadParams,
   LocalFile, TransferEvent, TransferProgress, RemoteFile, FtpSession, ServerProfile,
-  ProviderType, isOAuthProvider, isFourSharedProvider, isNativeApiProtocol, isNonFtpProvider, usesProviderApi, isFtpProtocol, isSshProtocol, providerSupportsCryptOverlay, connectionSupportsStorageQuota, s3PresetReportsUsage, s3PresetOffersObjectTags, s3PresetOffersTrash, s3OffersShareLinks, supportsNativeShareLink, sharesFoldersByLink,
+  ProviderType, isOAuthProvider, isFourSharedProvider, isNativeApiProtocol, isNonFtpProvider, usesProviderApi, isFtpProtocol, isSshProtocol, providerSupportsCryptOverlay, connectionSupportsStorageQuota, s3PresetReportsUsage, s3PresetOffersObjectTags, s3OffersShareLinks, supportsNativeShareLink, deleteMovesToTrash, sharesFoldersByLink,
   resolveEffectiveQuota, effectiveManualCap,
   AeroVaultOverlaySession,
   DeltaEligibilityProbeResult,
@@ -381,6 +381,7 @@ import { NextcloudTrashManager } from './components/NextcloudTrashManager';
 import { OpenDriveTrashManager } from './components/OpenDriveTrashManager';
 import { YandexTrashManager } from './components/YandexTrashManager';
 import { PCloudTrashManager } from './components/PCloudTrashManager';
+import { deleteNotice, type VersionsKept } from './utils/deleteNotice';
 import { S3TrashManager } from './components/S3TrashManager';
 import { KDriveTrashManager } from './components/KDriveTrashManager';
 import { AzureTrashManager } from './components/AzureTrashManager';
@@ -958,7 +959,7 @@ const App: React.FC = () => {
   // WebDAV file locks
   const [lockedFiles, setLockedFiles] = useState<Map<string, string>>(new Map());
   // Provider capabilities (cached per session)
-  const [providerCaps, setProviderCaps] = useState<{ versions: boolean; versionDelete: boolean; versionRestore: boolean; thumbnails: boolean; permissions: boolean; locking: boolean }>({ versions: false, versionDelete: false, versionRestore: false, thumbnails: false, permissions: false, locking: false });
+  const [providerCaps, setProviderCaps] = useState<{ versions: boolean; versionsKept?: VersionsKept; versionDelete: boolean; versionRestore: boolean; thumbnails: boolean; permissions: boolean; locking: boolean }>({ versions: false, versionDelete: false, versionRestore: false, thumbnails: false, permissions: false, locking: false });
   const providerCapsVersionRef = useRef(0); // Guard against stale async capability responses across session switches/disconnects
   const [remoteFiles, setRemoteFiles] = useState<RemoteFile[]>([]);
   const localPanel = useLocalPanel({ panelId: 'local' });
@@ -2726,6 +2727,8 @@ const App: React.FC = () => {
   // Wrapper: ActivityLog gets clean messages, Debug Panel gets full details via console
   // Built from functions that keep their identity, so `notify` changes only
   // with the toast setting: about 50 callbacks and effects of App depend on it.
+  // The setting governs success, info and warning toasts. An error always shows:
+  // without it a refused action looks as if nothing had happened.
   const notify = React.useMemo(() => ({
     success: (title: string, message?: string): string | null => {
       logActivity('INFO', message ? `${title}: ${message}` : title, 'success');
@@ -2743,7 +2746,7 @@ const App: React.FC = () => {
       // Activity log: short title only. Debug panel: full details via console.error
       logActivity('INFO', message ? `${safeTitle}: ${message}` : safeTitle, 'error');
       if (message) console.error(`[ERROR] ${safeTitle}: ${message}`);
-      return showToastNotifications ? toastError(safeTitle, message) : null;
+      return toastError(safeTitle, message);
     },
     // Toast + Debug panel only, NO Activity Log line: for failures whose log
     // line was already written, so the log keeps exactly one entry per failure.
@@ -2751,7 +2754,7 @@ const App: React.FC = () => {
       const safeTitle = sanitizeTransferErrorText(title);
       const message = rawMessage === undefined ? undefined : sanitizeTransferErrorText(rawMessage);
       if (message) console.error(`[ERROR] ${safeTitle}: ${message}`);
-      return showToastNotifications ? toastError(safeTitle, message) : null;
+      return toastError(safeTitle, message);
     },
     info: (title: string, message?: string): string | null => {
       logActivity('INFO', message ? `${title}: ${message}` : title, 'success');
@@ -3288,10 +3291,10 @@ const App: React.FC = () => {
           }
         | undefined;
       if (!detail?.title) return;
-      // Ambient toasts honour the user's notifications setting, but a direct
-      // user-action failure (e.g. eject failed) marked `important` must always
-      // surface, otherwise the click looks like it silently did nothing.
-      if (!showToastNotifications && !detail.important) return;
+      // Ambient toasts honour the user's notifications setting, but an error, or
+      // a notice marked `important`, must always surface, otherwise the click
+      // looks like it silently did nothing.
+      if (!showToastNotifications && !detail.important && detail.type !== 'error') return;
       const type = detail.type || 'info';
       if (detail.action) {
         addToastWithAction(
@@ -7950,8 +7953,6 @@ const App: React.FC = () => {
       // An empty list would read as "nothing matches".
       setRemoteSearchResults([]);
       notify.error(t('common.error'), String(error));
-      // With notifications off too: the empty panel alone would say the same.
-      if (!showToastNotifications) toastError(t('common.error'), String(error));
     } finally {
       finish();
     }
@@ -7969,8 +7970,8 @@ const App: React.FC = () => {
       return;
     }
     try {
-      const [versions, versionDelete, versionRestore, thumbnails, permissions, locking] = await Promise.all([
-        invoke<boolean>('provider_supports_versions').catch(() => false),
+      const [versionsKept, versionDelete, versionRestore, thumbnails, permissions, locking] = await Promise.all([
+        invoke<VersionsKept>('provider_versions_kept').catch(() => null),
         invoke<boolean>('provider_supports_version_delete').catch(() => false),
         invoke<boolean>('provider_supports_version_restore').catch(() => false),
         invoke<boolean>('provider_supports_thumbnails').catch(() => false),
@@ -7978,7 +7979,7 @@ const App: React.FC = () => {
         invoke<boolean>('provider_supports_locking').catch(() => false),
       ]);
       if (reqVersion !== providerCapsVersionRef.current) return;
-      setProviderCaps({ versions, versionDelete, versionRestore, thumbnails, permissions, locking });
+      setProviderCaps({ versions: versionsKept === 'yes' || versionsKept === 'unknown', versionsKept: versionsKept ?? undefined, versionDelete, versionRestore, thumbnails, permissions, locking });
     } catch {
       if (reqVersion !== providerCapsVersionRef.current) return;
       setProviderCaps({ versions: false, versionDelete: false, versionRestore: false, thumbnails: false, permissions: false, locking: false });
@@ -8844,13 +8845,12 @@ const App: React.FC = () => {
 
   // A failed connect says why on its own log row. It used to say "Check
   // credentials" for every failure, a server that refused SFTP included. The
-  // reason is logged once: the toast, when toasts are on, is the only other
-  // notice of it.
+  // reason is logged once: the toast is the only other notice of it.
   const reportConnectFailure = (logId: string, error: unknown) => {
     const reason = String(error);
     humanLog.updateEntry(logId, { status: 'error', message: t('toast.connectionFailed', { error: reason }) });
     console.error(`[ERROR] connect failed: ${reason}`);
-    if (showToastNotifications) toastError(t('connection.connectionFailed'), reason);
+    toastError(t('connection.connectionFailed'), reason);
   };
 
   const logConnectionSuccess = (
@@ -17447,6 +17447,24 @@ const App: React.FC = () => {
     return t('dialog.deleteFiles', { count: fileCount });
   };
 
+  // The confirmation of a remote delete: the question, and what is known about
+  // getting the items back from the connected place.
+  const remoteDeleteDialog = (question: string) => {
+    const notice = aeroVaultOverlaySession?.sessionId
+      ? null
+      : deleteNotice(
+        liveConnectionParams.protocol,
+        liveConnectionParams.providerId,
+        providerCaps.versionsKept ?? 'unknown',
+        (liveConnectionParams.protocol === 's3' && liveConnectionParams.options?.endpoint) || liveConnectionParams.server,
+      );
+    if (!notice) return { message: question };
+    return {
+      message: [question, t(notice.key, notice.params)].join('\n\n'),
+      ...(notice.permanent ? { confirmLabel: t('trash.deletePermanently'), confirmColor: 'red' as const } : {}),
+    };
+  };
+
   const deleteMultipleRemoteFiles = withBatchLatch((filesOverride?: string[]) => {
     const names = filesOverride || Array.from(selectedRemoteFiles);
     if (names.length === 0) return;
@@ -17648,9 +17666,9 @@ const App: React.FC = () => {
         .filter(Boolean)
         .map(f => ({ name: f!.name, isDir: f!.is_dir }));
       setConfirmDialog({
-        message: entries.length > 0
+        ...remoteDeleteDialog(entries.length > 0
           ? buildDeleteConfirmMessage(entries)
-          : t('dialog.deleteFiles', { count: names.length }),
+          : t('dialog.deleteFiles', { count: names.length })),
         onConfirm: async () => {
           setConfirmDialog(null);
           await withBatchLatch(performDelete)();
@@ -17854,7 +17872,7 @@ const App: React.FC = () => {
     // Check if confirmation is enabled
     if (confirmBeforeDelete) {
       setConfirmDialog({
-        message: t('dialog.deleteFile', { name: fileName }),
+        ...remoteDeleteDialog(t('dialog.deleteFile', { name: fileName })),
         onConfirm: async () => {
           setConfirmDialog(null);
           await performDelete();
@@ -18302,7 +18320,7 @@ const App: React.FC = () => {
       {
         label: t('contextMenu.properties'), icon: <Info size={14} />, action: () => openRemoteProperties('general')
       },
-      { actionId: 'delete', label: ['zohoworkdrive', 'opendrive', 'jottacloud'].includes(currentProtocol || '') ? t('contextMenu.moveToTrash') : (currentProtocol === 'github' || currentProtocol === 'gitlab') ? t('github.deleteCommit') : t('contextMenu.delete'), icon: currentProtocol === 'github' ? <Github size={14} className="text-red-500" /> : currentProtocol === 'gitlab' ? <GitLabLogo size={14} /> : <Trash2 size={14} />, action: () => deleteMultipleRemoteFiles(filesToUse), danger: true, divider: !['jottacloud', 'mega', 'googledrive', 'box', 'dropbox', 'onedrive', 'zohoworkdrive', 'opendrive'].includes(currentProtocol || '') },
+      { actionId: 'delete', label: deleteMovesToTrash(currentProtocol) ? t('contextMenu.moveToTrash') : (currentProtocol === 'github' || currentProtocol === 'gitlab') ? t('github.deleteCommit') : t('contextMenu.delete'), icon: currentProtocol === 'github' ? <Github size={14} className="text-red-500" /> : currentProtocol === 'gitlab' ? <GitLabLogo size={14} /> : <Trash2 size={14} />, action: () => deleteMultipleRemoteFiles(filesToUse), danger: true, divider: !['jottacloud', 'mega', 'googledrive', 'box', 'dropbox', 'onedrive', 'zohoworkdrive', 'opendrive'].includes(currentProtocol || '') },
       // Jottacloud: Delete now does soft-delete (Trash mountpoint) via the trait,
       // so the separate "Move to Trash" item was a second button doing exactly
       // the same call; the entry above carries the honest label instead (#397).
@@ -24189,7 +24207,8 @@ const App: React.FC = () => {
                         s3: () => setShowS3Trash(true),
                       };
                       let handler: (() => void) | undefined = trashMap[proto || ''];
-                      if (proto === 's3' && !s3PresetOffersTrash(activeProviderId)) {
+                      // The S3 trash is made of versions: none on a bucket that keeps none.
+                      if (proto === 's3' && !providerCaps.versions) {
                         handler = undefined;
                       }
                       // Azure rides on the s3 protocol key: its own trash view wins

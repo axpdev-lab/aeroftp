@@ -430,7 +430,9 @@ impl VersionListingBudget {
 /// A version listing answer as text, read up to [`VERSION_LISTING_MAX_BYTES`].
 pub async fn version_listing_text(resp: reqwest::Response) -> Result<String, ProviderError> {
     version_listing_text_with(resp, |e| {
-        http_send_error(e, |e| ProviderError::TransferFailed(e.to_string()))
+        http_send_error(e, |e| {
+            ProviderError::TransferFailed(e.without_url().to_string())
+        })
     })
     .await
 }
@@ -606,7 +608,8 @@ async fn stage_version_body_in(
         .map_err(ProviderError::IoError)?;
     let mut written: u64 = 0;
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|e| ProviderError::TransferFailed(format!("{what}: {e}")))?;
+        let chunk = chunk
+            .map_err(|e| ProviderError::TransferFailed(format!("{what}: {}", e.without_url())))?;
         atomic
             .write_all(&chunk)
             .await
@@ -1929,7 +1932,9 @@ pub async fn response_bytes_with_limit(
     limit: u64,
 ) -> Result<Vec<u8>, ProviderError> {
     body_bytes_with_limit(resp, limit, |e| {
-        http_send_error(e, |e| ProviderError::TransferFailed(e.to_string()))
+        http_send_error(e, |e| {
+            ProviderError::TransferFailed(e.without_url().to_string())
+        })
     })
     .await
 }
@@ -3305,6 +3310,26 @@ pub(crate) fn still_the_captured_folder(
     }
 }
 
+/// The answer of [`StorageProvider::versions_kept`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum VersionsKept {
+    Yes,
+    /// The server can, this bucket is not set to.
+    NotEnabled,
+    NotSupported,
+    /// The server does not say, or versioning is suspended: old versions may
+    /// be there, a new delete may not keep one.
+    Unknown,
+}
+
+impl VersionsKept {
+    /// Versions are offered unless they are known to be missing.
+    pub fn offered(self) -> bool {
+        matches!(self, Self::Yes | Self::Unknown)
+    }
+}
+
 /// Unified storage provider trait
 ///
 /// All storage backends must implement this trait to be used with AeroFTP.
@@ -4456,6 +4481,17 @@ pub trait StorageProvider: Send + Sync {
     /// Check if provider supports file versions
     fn supports_versions(&self) -> bool {
         false
+    }
+
+    /// Whether the place this session is connected to keeps versions: the
+    /// provider can, and what it is connected to (an S3 bucket) does. Decides
+    /// what the interface offers and what it says before a delete.
+    async fn versions_kept(&self) -> VersionsKept {
+        if self.supports_versions() {
+            VersionsKept::Yes
+        } else {
+            VersionsKept::NotSupported
+        }
     }
 
     /// List versions of a file
@@ -6399,7 +6435,8 @@ async fn stream_answer_to_part(
     let mut transferred = part.offset();
 
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_http_err(|e| ProviderError::TransferFailed(e.to_string()))?;
+        let chunk =
+            chunk.map_http_err(|e| ProviderError::TransferFailed(e.without_url().to_string()))?;
         crate::transfer_dag::throttle::charge(
             crate::transfer_dag::governor::TransferDirection::Download,
             chunk.len() as u64,
@@ -6711,7 +6748,9 @@ where
                 request
                     .send()
                     .await
-                    .map_http_err(|e| ProviderError::NetworkError(e.to_string()))
+                    // reqwest puts the URL in the text, and a presigned one
+                    // carries its signature in the query.
+                    .map_http_err(|e| ProviderError::NetworkError(e.without_url().to_string()))
             }
         },
         on_progress,
@@ -6970,6 +7009,24 @@ mod http_resume_tests {
             );
             assert_eq!(std::fs::read(case.local()).unwrap(), b"old destination");
         }
+    }
+
+    /// A presigned URL is a credential: a failed request must not put it in
+    /// the error, which ends in logs and on screen.
+    #[tokio::test]
+    async fn a_failed_request_keeps_the_presigned_url_out_of_the_error() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("f.bin");
+        let url = format!("http://{addr}/f.bin?X-Amz-Signature=secret");
+        let said = download(&url, local.to_str().unwrap())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(!said.contains("secret"), "{said}");
+        assert!(!said.contains("f.bin?"), "{said}");
     }
 
     #[tokio::test]

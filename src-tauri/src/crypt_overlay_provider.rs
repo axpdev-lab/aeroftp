@@ -2238,6 +2238,10 @@ impl StorageProvider for CryptOverlayProvider {
         self.inner.supports_versions()
     }
 
+    async fn versions_kept(&self) -> crate::providers::VersionsKept {
+        self.inner.versions_kept().await
+    }
+
     fn supports_version_delete(&self) -> bool {
         self.inner.supports_version_delete()
     }

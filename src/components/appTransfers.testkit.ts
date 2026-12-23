@@ -291,11 +291,11 @@ export function fixture(options: Options = {}) {
     updateEntry,
   };
   // Mirrors App's notify: error/success/info/warning write an Activity Log
-  // line, errorToastOnly does not; toasts only when notifications are on.
+  // line, errorToastOnly does not; an error toast shows whatever the setting.
   const notify = {
     success: vi.fn((title: string, msg?: string) => { logActivity('INFO', msg ? `${title}: ${msg}` : title, 'success'); return null; }),
-    error: vi.fn((title: string, msg?: string) => { logActivity('INFO', msg ? `${title}: ${msg}` : title, 'error'); return showToastNotifications ? toastError(title, msg) : null; }),
-    errorToastOnly: vi.fn((title: string, msg?: string) => (showToastNotifications ? toastError(title, msg) : null)),
+    error: vi.fn((title: string, msg?: string) => { logActivity('INFO', msg ? `${title}: ${msg}` : title, 'error'); return toastError(title, msg); }),
+    errorToastOnly: vi.fn((title: string, msg?: string) => toastError(title, msg)),
     info: vi.fn((title: string, msg?: string) => { logActivity('INFO', msg ? `${title}: ${msg}` : title, 'success'); return null; }),
     warning: vi.fn((title: string, msg?: string) => { logActivity('INFO', msg ? `${title}: ${msg}` : title, 'success'); return null; }),
   };
