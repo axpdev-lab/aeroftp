@@ -327,6 +327,8 @@ impl ScanLedger {
 
     /// The key the scan started at `started` under `key` is kept under now: a
     /// pair keyed again while it ran took its state along (see [`Self::moved`]).
+    /// No other scan can change `last_full_scan` meanwhile: every scan path
+    /// holds the same `CloudSyncGuard`.
     fn key_of_scan(&self, key: &str, started: Instant) -> String {
         if self.pairs.contains_key(key) {
             return key.to_string();
