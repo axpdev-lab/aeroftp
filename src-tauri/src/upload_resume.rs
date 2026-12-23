@@ -81,9 +81,20 @@ struct UploadResumeRecord {
 pub enum UploadAction {
     /// Append the local tail at this offset; the remote bytes checked match
     /// the local ones and a record proves this machine started the upload.
-    Resume { offset: u64 },
+    /// Carried out by [`append_and_check`], which holds the proof to it.
+    Resume { offset: u64, proof: ResumeProof },
     /// Send the whole file.
     Whole,
+}
+
+/// Which two files the checks were made on, so the append can tell that it
+/// still has the same ones.
+#[derive(Debug)]
+pub struct ResumeProof {
+    source: CheckpointSourceIdentity,
+    /// The modification time of the remote partial when its bytes were read,
+    /// or `None` when the server does not tell.
+    remote_modified: Option<String>,
 }
 
 /// The plan for one upload, with the ticket holding the record lock.
@@ -252,7 +263,8 @@ fn remove_unlocked(path: &Path, file: File) -> bool {
 
 /// The outcome of the resume checks.
 enum ResumeCheck {
-    Resume(u64),
+    /// The offset, and the remote modification time it was proved at.
+    Resume(u64, Option<String>),
     Whole,
     /// The session is gone; reported, not swallowed into a whole upload.
     LostSession(ProviderError),
@@ -366,9 +378,15 @@ pub async fn plan_upload(
             )
             .await
             {
-                ResumeCheck::Resume(offset) => {
+                ResumeCheck::Resume(offset, remote_modified) => {
                     return Ok(UploadPlan {
-                        action: UploadAction::Resume { offset },
+                        action: UploadAction::Resume {
+                            offset,
+                            proof: ResumeProof {
+                                source,
+                                remote_modified,
+                            },
+                        },
                         ticket: Some(UploadTicket {
                             record_path,
                             _lock: lock,
@@ -484,29 +502,64 @@ async fn wait_for_record_lock(path: &Path) -> Result<Option<File>, String> {
     }
 }
 
-/// Append the tail of the local file at `offset`, then read back the windows
-/// the plan compared. The provider is handed an offset, not the file that was
-/// checked: one put in its place between the check and the append has the
-/// right length afterwards and the wrong beginning. That is reported as a
-/// failure, never a success; a rerun finds a file of full size and sends it
-/// whole. As in the plan, bytes outside the windows are not compared.
+/// Append the tail of the local file at `offset`, holding both files to the
+/// proof: the provider is handed a path and an offset, not the files that were
+/// checked.
+///
+/// Before the append the local file must be the one that was checked, and the
+/// remote one must still have the modification time it had then; otherwise
+/// nothing is sent. No protocol here appends on a condition, so a writer that
+/// lands between that question and the append is looked for afterwards: the
+/// windows the plan compared are read again. The local file is checked last,
+/// since its tail may have come from a version that took its place meanwhile.
+/// A failure is reported, never a success; a rerun plans from what is there.
+/// As in the plan, bytes outside the windows are not compared.
 pub async fn append_and_check(
     provider: &mut dyn StorageProvider,
     local_path: &str,
     remote_path: &str,
     offset: u64,
+    proof: &ResumeProof,
     on_progress: Option<Box<dyn Fn(u64, u64) + Send>>,
 ) -> Result<(), ProviderError> {
+    let source_changed = || {
+        ProviderError::TransferFailed(format!(
+            "{local_path} was changed while its upload was being resumed: upload it again"
+        ))
+    };
+    let remote_changed = || {
+        ProviderError::TransferFailed(format!(
+            "{remote_path} was changed while its upload was being resumed: upload it again whole"
+        ))
+    };
+    if !source_is(local_path, &proof.source) {
+        return Err(source_changed());
+    }
+    if proof.remote_modified.is_some()
+        && provider.stat(remote_path).await?.modified != proof.remote_modified
+    {
+        return Err(remote_changed());
+    }
     provider
         .resume_upload(local_path, remote_path, offset, on_progress)
         .await?;
     let mut local_file = File::open(local_path).map_err(ProviderError::IoError)?;
-    if windows_match(provider, remote_path, &mut local_file, offset).await? {
-        return Ok(());
+    let same_bytes = windows_match(provider, remote_path, &mut local_file, offset).await?;
+    if !source_is(local_path, &proof.source) {
+        return Err(source_changed());
     }
-    Err(ProviderError::TransferFailed(format!(
-        "{remote_path} was changed while the upload was being resumed: upload it again whole"
-    )))
+    if !same_bytes {
+        return Err(remote_changed());
+    }
+    Ok(())
+}
+
+/// Whether the file at `local_path` is still the one identified.
+fn source_is(local_path: &str, checked: &CheckpointSourceIdentity) -> bool {
+    File::open(local_path)
+        .ok()
+        .and_then(|file| source_identity(&file, &checked.local_path))
+        .is_some_and(|current| same_source(checked, &current))
 }
 
 /// Whether `path` still names the open file.
@@ -575,8 +628,15 @@ async fn check_resume(
     if r == 0 || r >= source.size || !remote_before_allows(record.remote_before, r) {
         return ResumeCheck::Whole;
     }
+    // Asked before the bytes are read: they are then those of this file or of
+    // a later one, whose time differs at the append.
+    let modified = match provider.stat(remote_path).await {
+        Ok(entry) => entry.modified,
+        Err(e) if session_lost(&e) => return ResumeCheck::LostSession(e),
+        Err(_) => None,
+    };
     match windows_match(provider, remote_path, local_file, r).await {
-        Ok(true) => ResumeCheck::Resume(r),
+        Ok(true) => ResumeCheck::Resume(r, modified),
         Ok(false) => ResumeCheck::Whole,
         Err(e) => {
             if session_lost(&e) {
@@ -710,6 +770,10 @@ mod tests {
         resume_bytes_sent: u64,
         upload_calls: usize,
         size_error: Option<SizeError>,
+        /// The modification time `stat` tells, if any.
+        modified: Option<String>,
+        /// Runs once while an append is being stored.
+        during_resume: Option<Box<dyn FnOnce() + Send>>,
     }
 
     /// An in-memory provider with an append path, counting every request the
@@ -825,11 +889,13 @@ mod tests {
                 .files
                 .get(path)
                 .ok_or_else(|| ProviderError::NotFound(path.to_string()))?;
-            Ok(RemoteEntry::file(
+            let mut entry = RemoteEntry::file(
                 path.rsplit('/').next().unwrap_or(path).to_string(),
                 path.to_string(),
                 bytes.len() as u64,
-            ))
+            );
+            entry.modified = st.modified.clone();
+            Ok(entry)
         }
         async fn size(&mut self, path: &str) -> Result<u64, ProviderError> {
             let mut st = self.state.lock().unwrap();
@@ -880,6 +946,9 @@ mod tests {
             let local = std::fs::read(local_path).map_err(ProviderError::IoError)?;
             let mut st = self.state.lock().unwrap();
             st.resume_offsets.push(offset);
+            if let Some(meanwhile) = st.during_resume.take() {
+                meanwhile();
+            }
             st.resume_bytes_sent += (local.len() as u64).saturating_sub(offset);
             st.files
                 .entry(remote_path.to_string())
@@ -931,6 +1000,15 @@ mod tests {
             .expect("open for mtime")
             .set_modified(when)
             .expect("set mtime");
+    }
+
+    /// Another file at the same path, with the same bytes, size and time.
+    fn replace_keeping_size_and_time(path: &str) {
+        let modified = fs::metadata(path).unwrap().modified().unwrap();
+        let other = format!("{path}.other");
+        fs::copy(path, &other).expect("copy");
+        set_mtime(Path::new(&other), modified);
+        fs::rename(&other, path).expect("replace");
     }
 
     fn remote_bytes(state: &Arc<Mutex<MockState>>, path: &str) -> Vec<u8> {
@@ -1002,7 +1080,7 @@ mod tests {
         let plan = plan_upload(&mut provider, Some(&store), &local, "/big.bin", true)
             .await
             .expect("plan");
-        assert!(matches!(plan.action, UploadAction::Resume { offset } if offset == r as u64));
+        assert!(matches!(plan.action, UploadAction::Resume { offset, .. } if offset == r as u64));
     }
 
     /// An interrupted upload of the same source resumes, and only the tail
@@ -1028,7 +1106,7 @@ mod tests {
             .await
             .expect("plan");
         let offset = match plan.action {
-            UploadAction::Resume { offset } => offset,
+            UploadAction::Resume { offset, .. } => offset,
             UploadAction::Whole => panic!("own partial with matching windows must resume"),
         };
         assert_eq!(offset, r as u64);
@@ -1321,7 +1399,7 @@ mod tests {
             }
         );
         let plan = plan.expect("the record is free again");
-        assert!(matches!(plan.action, UploadAction::Resume { offset } if offset == r as u64));
+        assert!(matches!(plan.action, UploadAction::Resume { offset, .. } if offset == r as u64));
     }
 
     /// The limit the guide states: only the head and tail windows are
@@ -1373,16 +1451,88 @@ mod tests {
         let local = local_file(local_dir.path(), "big.bin", &bytes);
         let (mut provider, state) = MockProvider::new(true);
         let r = 8 * 1024 * 1024;
+        let proof = ResumeProof {
+            source: source_identity(&File::open(&local).unwrap(), &local).unwrap(),
+            remote_modified: None,
+        };
         for (partial, accepted) in [(bytes[..r].to_vec(), true), (content(r, 77), false)] {
             state
                 .lock()
                 .unwrap()
                 .files
                 .insert("/big.bin".to_string(), partial);
-            let outcome = append_and_check(&mut provider, &local, "/big.bin", r as u64, None).await;
+            let outcome =
+                append_and_check(&mut provider, &local, "/big.bin", r as u64, &proof, None).await;
             assert_eq!(remote_bytes(&state, "/big.bin").len(), bytes.len());
             assert_eq!(outcome.is_ok(), accepted, "{outcome:?}");
         }
+    }
+
+    /// The remote partial, or the local file, that changed after the check is
+    /// not the one that was proved: nothing is appended, whatever the bytes of
+    /// the windows and the length say.
+    #[tokio::test]
+    async fn a_file_changed_between_the_check_and_the_append_gets_nothing() {
+        for change_remote in [true, false] {
+            let local_dir = tempfile::tempdir().unwrap();
+            let store_dir = tempfile::tempdir().unwrap();
+            let bytes = content(18 * 1024 * 1024, 3);
+            let local = local_file(local_dir.path(), "big.bin", &bytes);
+            let store = UploadResumeStore::new(store_dir.path());
+            let (mut provider, state) = MockProvider::new(true);
+            let r = 8 * 1024 * 1024;
+            seed_interrupted(&store, &mut provider, &local, "/big.bin").await;
+            {
+                let mut st = state.lock().unwrap();
+                st.files.insert("/big.bin".to_string(), bytes[..r].to_vec());
+                st.modified = Some("2026-12-23 08:00:00".to_string());
+            }
+            let plan = plan_upload(&mut provider, Some(&store), &local, "/big.bin", true)
+                .await
+                .expect("plan");
+            let UploadAction::Resume { offset, proof } = plan.action else {
+                panic!("its own partial resumes");
+            };
+            if change_remote {
+                state.lock().unwrap().modified = Some("2026-12-23 08:00:01".to_string());
+            } else {
+                replace_keeping_size_and_time(&local);
+            }
+            let outcome =
+                append_and_check(&mut provider, &local, "/big.bin", offset, &proof, None).await;
+            assert!(
+                matches!(&outcome, Err(ProviderError::TransferFailed(m)) if m.contains("was changed")),
+                "remote={change_remote}: {outcome:?}"
+            );
+            assert!(state.lock().unwrap().resume_offsets.is_empty());
+        }
+    }
+
+    /// The provider opens the local path by itself: a version put there while
+    /// the tail is being sent may have supplied it, which no window shows.
+    #[tokio::test]
+    async fn a_source_replaced_during_the_append_is_reported() {
+        let local_dir = tempfile::tempdir().unwrap();
+        let bytes = content(18 * 1024 * 1024, 3);
+        let local = local_file(local_dir.path(), "big.bin", &bytes);
+        let (mut provider, state) = MockProvider::new(true);
+        let r = 8 * 1024 * 1024;
+        let proof = ResumeProof {
+            source: source_identity(&File::open(&local).unwrap(), &local).unwrap(),
+            remote_modified: None,
+        };
+        let replaced = local.clone();
+        {
+            let mut st = state.lock().unwrap();
+            st.files.insert("/big.bin".to_string(), bytes[..r].to_vec());
+            st.during_resume = Some(Box::new(move || replace_keeping_size_and_time(&replaced)));
+        }
+        let outcome =
+            append_and_check(&mut provider, &local, "/big.bin", r as u64, &proof, None).await;
+        assert!(
+            matches!(&outcome, Err(ProviderError::TransferFailed(m)) if m.contains("was changed")),
+            "{outcome:?}"
+        );
     }
 
     /// Another port, or an account that differs only in case, is another
@@ -1777,7 +1927,7 @@ mod tests {
             .await
             .expect("plan");
         let offset = match plan.action {
-            UploadAction::Resume { offset } => offset,
+            UploadAction::Resume { offset, .. } => offset,
             UploadAction::Whole => panic!("own partial with matching windows must resume"),
         };
         assert_eq!(offset, r as u64);

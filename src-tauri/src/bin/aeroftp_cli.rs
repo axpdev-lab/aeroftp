@@ -12195,6 +12195,75 @@ async fn staged_sync_download_job(
     )
 }
 
+/// `--immutable`, and `--no-clobber` where the provider has no create-if-absent
+/// of its own: refuse the upload when the destination exists.
+async fn refuse_existing_remote(
+    provider: &mut dyn StorageProvider,
+    local_path: &str,
+    remote_path: &str,
+    cli: &Cli,
+) -> Result<(), TransferOnError> {
+    match provider.stat(remote_path).await {
+        Ok(entry) => {
+            let local_size = std::fs::metadata(local_path).map(|m| m.len()).ok();
+            let refusal = if put_run_left_incomplete(remote_path) {
+                Some(left_incomplete_refusal(remote_path))
+            } else {
+                let exact = remote_size_is_exact(provider, &entry);
+                immutable_size_mismatch(cli, remote_path, &entry, local_size, exact)
+            };
+            if let Some(message) = refusal {
+                put_run_note_refused();
+                return Err(TransferOnError {
+                    message,
+                    session_lost: false,
+                    retry_safe: true,
+                    untouched: false,
+                    #[cfg(feature = "aerorsync")]
+                    login_refused: false,
+                });
+            }
+            let flag = if cli.immutable {
+                "--immutable"
+            } else {
+                "--no-clobber"
+            };
+            return Err(TransferOnError::skipped(format!(
+                "{UPLOAD_SKIP_PREFIX}{flag}): {remote_path}"
+            )));
+        }
+        Err(ProviderError::NotFound(_)) => {}
+        // As a single `put` does: under `--immutable` a `stat` that fails
+        // for another reason fails closed, and `--no-clobber` proceeds,
+        // unless the check lost the session or the provider cannot prove
+        // absence from its listing. A worker's connection can end
+        // between two jobs, and its `stat` then fails at once (SFTP's does
+        // not dial again) while the upload dials again by itself and would
+        // truncate the very file `--no-clobber` protects. Nothing is
+        // written yet, so the job runs again on a new connection instead
+        // (`untouched`), which sees the file.
+        Err(e) => {
+            let mut err = TransferOnError::from_provider(provider, e, &[local_path, remote_path]);
+            err.untouched = err.session_lost;
+            if cli.immutable {
+                err.message = format!(
+                    "--immutable: cannot verify that {} does not exist ({}); refusing to write rather than risk an overwrite",
+                    remote_path, err.message
+                );
+                return Err(err);
+            }
+            if err.session_lost || !provider.listing_is_authoritative() {
+                err.message = format!(
+                    "--no-clobber: cannot verify that {} does not exist ({}); not written",
+                    remote_path, err.message
+                );
+                return Err(err);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// One upload on a connection the caller holds: it neither opens nor closes
 /// it (see [`run_on_worker_connections`]). With `create_parent` it creates the
 /// remote parent first; a caller that created every parent before its
@@ -12237,66 +12306,9 @@ async fn upload_transfer_on(
         });
     }
     // --immutable / --no-clobber: never overwrite a remote file.
-    if cli.immutable || (no_clobber && !native_guard) {
-        match provider.stat(&remote_path).await {
-            Ok(entry) => {
-                let local_size = std::fs::metadata(&local_path).map(|m| m.len()).ok();
-                let refusal = if put_run_left_incomplete(&remote_path) {
-                    Some(left_incomplete_refusal(&remote_path))
-                } else {
-                    let exact = remote_size_is_exact(&*provider, &entry);
-                    immutable_size_mismatch(cli, &remote_path, &entry, local_size, exact)
-                };
-                if let Some(message) = refusal {
-                    put_run_note_refused();
-                    return Err(TransferOnError {
-                        message,
-                        session_lost: false,
-                        retry_safe: true,
-                        untouched: false,
-                        #[cfg(feature = "aerorsync")]
-                        login_refused: false,
-                    });
-                }
-                let flag = if cli.immutable {
-                    "--immutable"
-                } else {
-                    "--no-clobber"
-                };
-                return Err(TransferOnError::skipped(format!(
-                    "{UPLOAD_SKIP_PREFIX}{flag}): {remote_path}"
-                )));
-            }
-            Err(ProviderError::NotFound(_)) => {}
-            // As a single `put` does: under `--immutable` a `stat` that fails
-            // for another reason fails closed, and `--no-clobber` proceeds,
-            // unless the check lost the session or the provider cannot prove
-            // absence from its listing. A worker's connection can end
-            // between two jobs, and its `stat` then fails at once (SFTP's does
-            // not dial again) while the upload dials again by itself and would
-            // truncate the very file `--no-clobber` protects. Nothing is
-            // written yet, so the job runs again on a new connection instead
-            // (`untouched`), which sees the file.
-            Err(e) => {
-                let mut err =
-                    TransferOnError::from_provider(provider, e, &[&local_path, &remote_path]);
-                err.untouched = err.session_lost;
-                if cli.immutable {
-                    err.message = format!(
-                        "--immutable: cannot verify that {} does not exist ({}); refusing to write rather than risk an overwrite",
-                        remote_path, err.message
-                    );
-                    return Err(err);
-                }
-                if err.session_lost || !provider.listing_is_authoritative() {
-                    err.message = format!(
-                        "--no-clobber: cannot verify that {} does not exist ({}); not written",
-                        remote_path, err.message
-                    );
-                    return Err(err);
-                }
-            }
-        }
+    let checked_guard = cli.immutable || (no_clobber && !native_guard);
+    if checked_guard {
+        refuse_existing_remote(provider, &local_path, &remote_path, cli).await?;
     }
 
     if create_parent {
@@ -12326,6 +12338,7 @@ async fn upload_transfer_on(
         }
         None => (None, None),
     };
+    let mut refused = None;
     let transfer = async {
         if native_guard {
             provider
@@ -12345,13 +12358,31 @@ async fn upload_transfer_on(
             .await
             {
                 Ok(plan) => {
+                    // The plan can have waited for another upload of this file
+                    // to end, and that one created the destination.
+                    if let (true, Some(_)) = (checked_guard, &plan.ticket) {
+                        if let Err(e) =
+                            refuse_existing_remote(provider, &local_path, &remote_path, cli).await
+                        {
+                            // Nothing was sent: no resume to prove.
+                            if let Some(ticket) = plan.ticket {
+                                ticket.completed();
+                            }
+                            refused = Some(e);
+                            return Ok(());
+                        }
+                    }
                     let result = match plan.action {
-                        ftp_client_gui_lib::upload_resume::UploadAction::Resume { offset } => {
+                        ftp_client_gui_lib::upload_resume::UploadAction::Resume {
+                            offset,
+                            proof,
+                        } => {
                             ftp_client_gui_lib::upload_resume::append_and_check(
                                 provider,
                                 &local_path,
                                 &remote_path,
                                 offset,
+                                &proof,
                                 progress_cb,
                             )
                             .await
@@ -12382,6 +12413,12 @@ async fn upload_transfer_on(
         },
         None => (transfer.await, false),
     };
+    if let Some(refused) = refused {
+        if let Some(attempt) = attempt {
+            attempt.take_back();
+        }
+        return Err(refused);
+    }
     if stopped {
         if let Some(attempt) = attempt {
             attempt.take_back();
@@ -41757,8 +41794,43 @@ async fn cmd_put(
         match planned {
             Err(e) => (provider, Err(e)),
             Ok(plan) => {
+                // The plan can have waited for another upload of this file to
+                // end, and that one created the destination: ask again.
+                if (no_clobber || cli.immutable) && plan.ticket.is_some() {
+                    let exists = run_until_interrupted(
+                        &cancelled,
+                        skip_if_destination_exists(
+                            provider.as_mut(),
+                            remote_path,
+                            if cli.immutable {
+                                "--immutable"
+                            } else {
+                                "--no-clobber"
+                            },
+                            Some(file_size),
+                            cli,
+                            format,
+                        ),
+                    )
+                    .await;
+                    if exists != Some(None) {
+                        // Nothing was sent: no resume to prove.
+                        if let Some(ticket) = plan.ticket {
+                            ticket.completed();
+                        }
+                        if let Some(pb) = pb {
+                            pb.finish_and_clear();
+                        }
+                        let Some(Some(code)) = exists else {
+                            return interrupted_exit(Some(&mut *provider), format, NOT_STARTED)
+                                .await;
+                        };
+                        let _ = provider.disconnect().await;
+                        return code;
+                    }
+                }
                 let (provider, res) = match plan.action {
-                    UploadAction::Resume { offset } => {
+                    UploadAction::Resume { offset, proof } => {
                         let res = run_until_interrupted(
                             &cancelled,
                             ftp_client_gui_lib::upload_resume::append_and_check(
@@ -41766,6 +41838,7 @@ async fn cmd_put(
                                 local,
                                 remote_path,
                                 offset,
+                                &proof,
                                 progress_cb,
                             ),
                         )
@@ -107958,6 +108031,107 @@ mod tests {
             .await
         });
         assert_eq!(code, 130, "-1 means the put was still waiting");
+    }
+
+    /// An upload that waits for another one of the same file checks again,
+    /// when the wait ends, that it would not overwrite: the other one created
+    /// the destination after the first check. Single and recursive path.
+    #[test]
+    fn an_immutable_put_checks_again_after_waiting_for_another_upload() {
+        use ftp_client_gui_lib::providers::directory::DirectoryProvider;
+        use ftp_client_gui_lib::upload_resume::{plan_upload, UploadResumeStore};
+        for single in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("remote");
+            std::fs::create_dir(&root).unwrap();
+            let store = dir.path().join("store");
+            let local = dir.path().join("big.bin");
+            std::fs::write(&local, vec![1u8; 17 * 1024 * 1024]).unwrap();
+            let local = local.to_string_lossy().into_owned();
+            let code = std::thread::scope(|scope| {
+                std::thread::Builder::new()
+                    .stack_size(64 * 1024 * 1024)
+                    .spawn_scoped(scope, || {
+                        let rt = tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                            .unwrap();
+                        rt.block_on(async {
+                            let cli = Cli {
+                                quiet: true,
+                                immutable: true,
+                                ..test_cli()
+                            };
+                            let mut first = DirectoryProvider::local(root.clone());
+                            first.connect().await.unwrap();
+                            let mut second = DirectoryProvider::local(root.clone());
+                            second.connect().await.unwrap();
+                            // The first upload is running, its file not there yet.
+                            let running = plan_upload(
+                                &mut first,
+                                Some(&UploadResumeStore::new(&store)),
+                                &local,
+                                "/big.bin",
+                                false,
+                            )
+                            .await
+                            .unwrap();
+                            TEST_UPLOAD_RESUME_DIR
+                                .with(|slot| *slot.borrow_mut() = Some(store.clone()));
+                            let put = async {
+                                if single {
+                                    TEST_CONNECTED_PROVIDER
+                                        .with(|slot| *slot.borrow_mut() = Some(Box::new(second)));
+                                    return cmd_put(
+                                        "memory://",
+                                        &local,
+                                        Some("/big.bin"),
+                                        false,
+                                        false,
+                                        false,
+                                        None,
+                                        &cli,
+                                        OutputFormat::Json,
+                                        Arc::new(AtomicBool::new(false)),
+                                    )
+                                    .await;
+                                }
+                                let outcome = upload_transfer_on(
+                                    &mut second,
+                                    local.clone(),
+                                    "/big.bin".to_string(),
+                                    &cli,
+                                    false,
+                                    false,
+                                    None,
+                                    None,
+                                    None,
+                                    None,
+                                )
+                                .await;
+                                match outcome {
+                                    Err(e) if e.message.starts_with(UPLOAD_SKIP_PREFIX) => 9,
+                                    Err(e) => panic!("{}", e.message),
+                                    Ok(()) => 0,
+                                }
+                            };
+                            let finish = async {
+                                tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                                std::fs::write(root.join("big.bin"), vec![2u8; 17 * 1024 * 1024])
+                                    .unwrap();
+                                running.ticket.expect("ticket").completed();
+                            };
+                            tokio::join!(put, finish).0
+                        })
+                    })
+                    .unwrap()
+                    .join()
+                    .unwrap()
+            });
+            assert_eq!(code, 9, "single={single}");
+            let kept = std::fs::read(root.join("big.bin")).unwrap();
+            assert!(kept.iter().all(|b| *b == 2), "single={single}: overwritten");
+        }
     }
 
     /// The reported bug, end to end through `cmd_put`: a `--partial` put over

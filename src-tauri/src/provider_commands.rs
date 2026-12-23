@@ -9252,7 +9252,7 @@ async fn upload_file_for_ipc<R: tauri::Runtime>(
             }
         };
         match plan.action {
-            crate::upload_resume::UploadAction::Resume { offset } => {
+            crate::upload_resume::UploadAction::Resume { offset, proof } => {
                 info!("Resuming upload from offset {} bytes: {}", offset, filename);
                 // FINDING-4 Part B parity: race the append against the live cancel
                 // token so an in-flight Stop drops the resume future (the russh
@@ -9262,6 +9262,7 @@ async fn upload_file_for_ipc<R: tauri::Runtime>(
                     &local_path,
                     &remote_path,
                     offset,
+                    &proof,
                     progress_cb,
                 );
                 tokio::pin!(up_fut);

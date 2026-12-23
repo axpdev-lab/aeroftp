@@ -3361,15 +3361,27 @@ impl StorageProvider for FtpProvider {
                 return Err(Self::transfer_verdict_error(e));
             }
 
-            // The file can still have grown between that check and the APPE.
-            // A server that no longer answers SIZE keeps its 226 as the verdict.
-            if let Ok(stored) = self.size_inner(remote_path).await {
-                if stored != total_size {
-                    return Err(ProviderError::TransferFailed(format!(
-                        "{remote_path} holds {stored} bytes after the resume instead of \
-                         {total_size}: upload it again whole"
-                    )));
+            // The file can still have grown between that check and the APPE,
+            // and the 226 does not say where the tail landed: only the length
+            // does. One question that failed is asked again on a session that
+            // answers; without an answer the resume is not a success.
+            let stored = match self.size_inner(remote_path).await {
+                Ok(stored) => stored,
+                Err(_) => {
+                    self.ensure_connected().await?;
+                    self.size_inner(remote_path).await.map_err(|e| {
+                        ProviderError::TransferFailed(format!(
+                            "the length of {remote_path} after the resume could not be \
+                             confirmed ({e}): upload it again whole"
+                        ))
+                    })?
                 }
+            };
+            if stored != total_size {
+                return Err(ProviderError::TransferFailed(format!(
+                    "{remote_path} holds {stored} bytes after the resume instead of \
+                     {total_size}: upload it again whole"
+                )));
             }
 
             if let Some(progress) = on_progress {
@@ -6995,6 +7007,10 @@ mod tests {
             (
                 r#"aeroftp-cli mkdir -p '{parent}' (the server refused the upload with: {err})""#,
                 "a ProviderError already classified",
+            ),
+            (
+                r#"confirmed ({e}): upload it again whole""#,
+                "a ProviderError already classified by size_inner",
             ),
             (
                 "other => other.to_string(),",
@@ -11494,8 +11510,8 @@ mod transfer_verdict_tests {
     }
 
     /// What SIZE answers for `/held-N.bin` (N bytes) and for
-    /// `/held-N-then-M.bin` (N the first time, M later), so a test states in
-    /// the name what the server holds. A size of `silence` is never answered.
+    /// `/held-N-then-M.bin` (N the first time, M later, and so on), so a test
+    /// states in the name what the server holds. A size of `silence` is never answered.
     /// Any other path gets no size.
     fn held_size_reply(line: &str, log: &[String]) -> String {
         let sizes = line
@@ -11505,11 +11521,8 @@ mod transfer_verdict_tests {
             return "200 ok\r\n".to_string();
         };
         let asked = log.iter().filter(|seen| *seen == line).count();
-        let size = match sizes.split_once("-then-") {
-            Some((_, later)) if asked > 1 => later,
-            Some((first, _)) => first,
-            None => sizes,
-        };
+        let sizes: Vec<&str> = sizes.split("-then-").collect();
+        let size = sizes[asked.clamp(1, sizes.len()) - 1];
         if size == "silence" {
             return String::new();
         }
@@ -12430,8 +12443,10 @@ mod transfer_verdict_tests {
     }
 
     /// A SIZE the server never answers ends by itself and takes the session,
-    /// whose reply is still owed: before the append nothing is sent, after it
-    /// the 226 already read stays the verdict.
+    /// whose reply is still owed. Before the append nothing is sent. After it
+    /// the length is asked once more on a new session: it can show a tail that
+    /// landed after bytes it repeats, and a length nobody confirms is not a
+    /// success, whatever the 226 said.
     #[tokio::test]
     async fn a_resume_does_not_wait_forever_for_a_size() {
         let (port, log) = scripted_server(Script {
@@ -12447,9 +12462,19 @@ mod transfer_verdict_tests {
         let local = dir.path().join("f.bin");
         std::fs::write(&local, b"0123456789").unwrap();
         let local = local.to_str().unwrap();
-        for (remote, confirmed) in [
-            ("/held-silence.bin", false),
-            ("/held-4-then-silence.bin", true),
+        for (remote, appends, error) in [
+            ("/held-silence.bin", 0, Some("did not answer SIZE")),
+            (
+                "/held-4-then-silence.bin",
+                1,
+                Some("could not be confirmed"),
+            ),
+            (
+                "/held-4-then-silence-then-12.bin",
+                1,
+                Some("holds 12 bytes"),
+            ),
+            ("/held-4-then-silence-then-10.bin", 1, None),
         ] {
             let mut provider = connected(port).await;
             let outcome = tokio::time::timeout(
@@ -12458,15 +12483,20 @@ mod transfer_verdict_tests {
             )
             .await
             .unwrap_or_else(|_| panic!("{remote}: still waiting for the SIZE"));
-            assert_eq!(outcome.is_ok(), confirmed, "{remote}: {outcome:?}");
-            assert!(provider.stream.is_none(), "{remote}: the session was kept");
+            match error {
+                Some(text) => assert!(
+                    matches!(&outcome, Err(e) if e.to_string().contains(text)),
+                    "{remote}: {outcome:?}"
+                ),
+                None => assert!(outcome.is_ok(), "{remote}: {outcome:?}"),
+            }
             let sent = log
                 .lock()
                 .unwrap()
                 .iter()
                 .filter(|line| **line == format!("APPE {remote}"))
                 .count();
-            assert_eq!(sent, usize::from(confirmed), "{remote}");
+            assert_eq!(sent, appends, "{remote}");
         }
     }
 
