@@ -20,6 +20,7 @@ const backend = vi.hoisted(() => ({
     failListen: false,
     failWrite: false,
     type: [] as Array<(data: string) => void>,
+    screens: [] as Array<{ active: { type: string } }>,
     openings: [] as string[],
     closed: [] as string[],
     hosts: [] as string[],
@@ -57,6 +58,9 @@ vi.mock('../../i18n', () => ({ useTranslation: () => backend.translate }));
 vi.mock('@xterm/xterm', () => ({ Terminal: class {
     options = {};
     rows = 24;
+    buffer = { active: { type: 'normal' } };
+    constructor() { backend.screens.push(this.buffer); }
+    reset() { this.buffer.active.type = 'normal'; }
     loadAddon() {}
     attachCustomKeyEventHandler() {}
     open() {}
@@ -89,6 +93,7 @@ beforeEach(() => {
     backend.failListen = false;
     backend.failWrite = false;
     backend.type = [];
+    backend.screens = [];
     backend.openings = [];
     backend.closed = [];
     backend.hosts = [];
@@ -481,6 +486,10 @@ const listenAndSettle = async () => {
     await act(async () => backend.registered.splice(0).forEach(register => register()));
     await settle();
 };
+const openSshTab = async () => {
+    await act(async () => root.render(h(SSHTerminal, { sshConnection: { host: 'example.test', port: 22, username: 'user' } })));
+    await click('button:has(svg.lucide-globe)');
+};
 const script = { command: 'bash uname.sh', insertOnly: true, local: true };
 
 it('types a local script into the local shell nobody has used', () => withLocalShell(async () => {
@@ -501,22 +510,84 @@ it.each([
     await act(async () => backend.type[0](data));
     // The shell gets it either way.
     expect(backend.writes).toContainEqual(['pty_write', { sessionId: 'pty-3', data }]);
+    await openSshTab();
     await runCommand(script);
     await listenAndSettle();
     expect(written()).toEqual([['pty_write', { sessionId, data: 'bash uname.sh' }]]);
 }));
 
-it.each(['in view', 'out of view'])('types nothing into a local tab %s that may run another program', (where) => withLocalShell(async () => {
-    await act(async () => backend.type[0]('vim\r'));
-    if (where === 'out of view') {
-        await act(async () => root.render(h(SSHTerminal, { sshConnection: { host: 'example.test', port: 22, username: 'user' } })));
-        await click('button:has(svg.lucide-globe)');
-    }
+it('types nothing into a used local tab out of view, which may run another program', () => withLocalShell(async () => {
+    await act(async () => backend.type[0]('python\r'));
+    await openSshTab();
     await runCommand(script);
     await listenAndSettle();
     expect(written()).toEqual([['pty_write', { sessionId: 'pty-4', data: 'bash uname.sh' }]]);
     expect(backend.spawns).toBe(2);
 }));
+
+it('types a local script into the tab in view, used and back at its prompt', () => withLocalShell(async () => {
+    await act(async () => backend.type[0]('cd scripts\r'));
+    await runCommand(script);
+    expect(written()).toEqual([['pty_write', { sessionId: 'pty-3', data: 'bash uname.sh' }]]);
+    expect(backend.spawns).toBe(1);
+}));
+
+it.each([
+    ['a text to review', script, 'bash uname.sh'],
+    ['a command', { command: 'uname' }, 'uname\n'],
+])('gives %s to another local tab while a program has the whole screen', (_what, request, data) => withLocalShell(async () => {
+    backend.screens[0].active.type = 'alternate';
+    await runCommand(request);
+    await listenAndSettle();
+    expect(written()).toEqual([['pty_write', { sessionId: 'pty-4', data }]]);
+}));
+
+it('sends a command for an SSH tab nowhere while a program has the whole screen, and says so', async () => {
+    vi.useFakeTimers();
+    const failed = vi.fn();
+    try {
+        window.addEventListener('terminal-command-not-sent', failed);
+        await openSshShell();
+        await listenAndSettle();
+        backend.screens[0].active.type = 'alternate';
+        await runCommand({ command: 'uname' });
+        await settle();
+        expect(written()).toEqual([]);
+        expect(backend.spawns).toBe(0);
+        // Not over the program's screen: the panel says it.
+        expect(backend.notices).toEqual([]);
+        expect(failed.mock.calls.map(([event]) => event.detail)).toEqual([{ shown: false, unconfirmed: false }]);
+    } finally {
+        window.removeEventListener('terminal-command-not-sent', failed);
+        vi.useRealTimers();
+    }
+});
+
+it('takes commands again in a tab restarted out of a program', () => withLocalShell(async () => {
+    backend.screens[0].active.type = 'alternate';
+    await click('button[title="devtools.terminalPanel.restart"]');
+    await settle();
+    await listenAndSettle();
+    await runCommand({ command: 'uname' });
+    await listenAndSettle();
+    // The second shell, in the same tab.
+    expect(written()).toEqual([['pty_write', { sessionId: 'pty-4', data: 'uname\n' }]]);
+    expect(host.querySelectorAll('span.font-mono.whitespace-nowrap')).toHaveLength(1);
+}));
+
+it('does not put a text to review behind a command that waits', async () => {
+    vi.useFakeTimers();
+    try {
+        await act(async () => root.render(h(SSHTerminal, {})));
+        await runCommand({ command: 'uname' });
+        await runCommand(script);
+        await listenAndSettle();
+        await listenAndSettle();
+        expect(new Set(written().map(([, args]) => (args as { sessionId: string }).sessionId)).size).toBe(2);
+    } finally {
+        vi.useRealTimers();
+    }
+});
 
 it('runs a command apart from a text nobody has submitted, and after it once submitted', () => withLocalShell(async () => {
     await runCommand(script);

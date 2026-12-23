@@ -545,8 +545,8 @@ export const SSHTerminal: React.FC<SSHTerminalProps> = ({
     // that come meanwhile go there too.
     const commandTab = useRef<string | null>(null);
     // Tabs whose shell was given anything, by the user or by a command. Only
-    // one without any is surely at its prompt: another may be running an
-    // editor, or hold half a line.
+    // one without any is surely at its prompt while nobody looks at it:
+    // another may be running a program, or hold half a line.
     const used = useRef<Set<string>>(new Set());
     // Tabs with a command typed at the prompt that nobody has submitted yet.
     const staged = useRef<Set<string>>(new Set());
@@ -589,7 +589,9 @@ export const SSHTerminal: React.FC<SSHTerminalProps> = ({
     // Tell the user, and whoever announced the command, that it did not run,
     // or that nobody knows.
     const reportFailure = useCallback((tabId: string, unconfirmed = false) => {
-        const xterm = xtermInstances.current.get(tabId);
+        let xterm = xtermInstances.current.get(tabId);
+        // Not over the screen of a program, which would lose it when it ends.
+        if (xterm?.buffer.active.type === 'alternate') xterm = undefined;
         xterm?.writeln(`\x1b[33m${t(`devtools.terminalPanel.${unconfirmed ? 'commandUnconfirmed' : 'commandNotSent'}`)}\x1b[0m`);
         announceCommandFailure({ shown: !!xterm && tabId === activeTabRef.current, unconfirmed });
     }, [t]);
@@ -1004,6 +1006,8 @@ export const SSHTerminal: React.FC<SSHTerminalProps> = ({
 
             const xterm = xtermInstances.current.get(tabId);
             if (xterm) {
+                // Left there by a program that ended with the last shell.
+                if (xterm.buffer.active.type === 'alternate') xterm.reset();
                 xterm.clear();
                 xterm.writeln('');
             }
@@ -1221,30 +1225,35 @@ export const SSHTerminal: React.FC<SSHTerminalProps> = ({
             }
 
             const request = { command, insertOnly };
-            // A text nobody has submitted would run together with the command.
-            const isStaged = (id: string) => staged.current.has(id)
-                || !!pendingCommands.current.get(id)?.some(waiting => waiting.insertOnly);
+            // Not at a prompt that is free. A text nobody has submitted would
+            // run together with the command, and a program that has the whole
+            // screen, such as an editor, would take it as keys. One that has
+            // not, such as a Python prompt, cannot be told from a shell.
+            const isBusy = (id: string) => staged.current.has(id)
+                || !!pendingCommands.current.get(id)?.some(waiting => waiting.insertOnly)
+                || (connectedTabs.current.has(id) && xtermInstances.current.get(id)?.buffer.active.type === 'alternate');
             const inView = tabs.find(t => t.id === activeTabId);
             // The tab in view is where the user means the command to go. While
             // it opens the command waits for it; an SSH tab that is closed gets
             // no command, and neither does this machine in its place. `local`:
             // the command names a file of this machine, so not an SSH tab.
             if (inView?.type === 'ssh' && !local) {
-                if (isStaged(inView.id)) reportFailure(inView.id);
+                if (isBusy(inView.id)) reportFailure(inView.id);
                 else if (inView.isConnecting || settling.current.has(inView.id)) queueCommand(inView.id, request);
                 else if (connectedTabs.current.has(inView.id)) void sendCommand(inView, ptySessionIds.current.get(inView.id), request);
                 else reportFailure(inView.id);
                 return;
             }
-            // On this machine a text to review needs a shell that is at its
-            // prompt, and a command one without such a text. Out of view, only
-            // a shell nobody has used is safe to type into.
-            const takes = (id: string) => !isStaged(id) && !(insertOnly && used.current.has(id));
-            const tabId = [
-                inView?.type === 'local' ? inView.id : null,
-                commandTab.current,
-                ...tabs.filter(t => t.type === 'local' && !used.current.has(t.id)).map(t => t.id),
-            ].find(id => id !== null && takes(id)) ?? addTab();
+            // On this machine the tab in view takes it unless it is busy; a
+            // text to review does not wait behind a command, which may start a
+            // program. Out of view, only a shell nobody has used is safe.
+            const viewTakes = inView?.type === 'local' && !isBusy(inView.id)
+                && !(insertOnly && pendingCommands.current.has(inView.id));
+            const chosen = commandTab.current;
+            const tabId = (viewTakes ? inView.id : null)
+                ?? (chosen && !isBusy(chosen) && !insertOnly ? chosen : null)
+                ?? tabs.find(t => t.type === 'local' && !used.current.has(t.id) && !isBusy(t.id))?.id
+                ?? addTab();
             // Not among `tabs` yet when it was just created.
             const tab = tabs.find(t => t.id === tabId);
             used.current.add(tabId);
