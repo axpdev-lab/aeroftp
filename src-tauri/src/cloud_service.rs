@@ -6414,6 +6414,8 @@ pub struct ManualSyncOutcome {
     pub result: SyncOperationResult,
     pub preserved_backups: Vec<(String, String)>,
     pub wrote_local_files: bool,
+    /// See [`PairCycleReport::needs_retry_full_scan`].
+    pub needs_retry_full_scan: bool,
     pub scheduler_key: String,
 }
 
@@ -6436,17 +6438,24 @@ pub async fn sync_one_config_detailed(
 ) -> Result<ManualSyncOutcome, String> {
     let mut config = config;
     let opened = open_aerocloud_connection(&mut config, store, !dry_run).await?;
-    if !dry_run {
-        // "Sync now" is a full scan: the background scheduler counts it, so
-        // a provider's floor between two scans spans it too. It is recorded
-        // under the key the scheduler reads the entry by after this
-        // connect: the placed folder's when a `~/...` folder was placed and
-        // saved here (its ledger state moved with it), the saved one's when
-        // the placement is for this run only.
-        crate::cloud_scan_schedule::ledger()
-            .record_full_scan(&opened.scheduler_key(&config), std::time::Instant::now());
+    if dry_run {
+        return sync_opened_config_detailed(config, opened, app, true).await;
     }
-    sync_opened_config_detailed(config, opened, app, dry_run).await
+    // "Sync now" is a full scan: the background scheduler counts it, so a
+    // provider's floor between two scans spans it too. It is recorded under the
+    // key the scheduler reads the entry by after this connect: the placed
+    // folder's when a `~/...` folder was placed and saved here (its ledger
+    // state moved with it), the saved one's when the placement is for this run
+    // only. A request it cannot answer goes back when `scan` is dropped.
+    let scan = crate::cloud_scan_schedule::ManualFullScan::start(
+        &opened.scheduler_key(&config),
+        crate::windows_packaging::is_packaged(),
+    );
+    let outcome = sync_opened_config_detailed(config, opened, app, false).await?;
+    if outcome.result.errors.is_empty() && !outcome.needs_retry_full_scan {
+        scan.complete(outcome.wrote_local_files || outcome.result.uploaded > 0);
+    }
+    Ok(outcome)
 }
 
 #[cfg(test)]
@@ -6504,6 +6513,7 @@ async fn sync_opened_config_detailed(
             svc.take_merged_preserved_backups(&config)
         },
         wrote_local_files: !dry_run && svc.take_wrote_local_files(),
+        needs_retry_full_scan: svc.take_needs_retry_full_scan(),
         scheduler_key,
     })
 }

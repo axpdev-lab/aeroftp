@@ -269,8 +269,72 @@ impl ScanLedger {
     }
 
     /// A full scan of the pair started at `at`: it answers any request.
+    #[cfg(test)]
     pub fn record_full_scan(&mut self, key: &str, at: Instant) {
         self.record_full_scan_attempt(key, at, true);
+    }
+
+    /// "Sync now" starts a full scan of the pair at `at`. Only the time is
+    /// recorded, for the provider's floor: how the scan ends is not known yet.
+    ///
+    /// On an unpackaged build the scan answers the request made before it, so
+    /// that request is handed to the caller. It must leave the ledger now: the
+    /// background worker keeps asking while the scan runs, and a request made
+    /// in the meantime is about something the scan may have missed. A packaged
+    /// request stays, since only the background cycle publishes the Explorer
+    /// states it waits for.
+    fn start_manual_full_scan(
+        &mut self,
+        key: &str,
+        at: Instant,
+        packaged: bool,
+    ) -> Option<AnsweredRequest> {
+        let state = self.pairs.entry(key.to_string()).or_default();
+        state.last_full_scan = Some(at);
+        if packaged {
+            return None;
+        }
+        let retry_after = state.retry_after.take();
+        state.pending.take().map(|reason| AnsweredRequest {
+            reason,
+            retry_after,
+        })
+    }
+
+    /// "Sync now" did not finish its scan: the request it had answered counts
+    /// again, unless a newer one took its place, and the pair waits the longer
+    /// of the delays. A packaged pair asks for a scan if it had not, as it does
+    /// after a failed background scan.
+    fn manual_full_scan_unfinished(
+        &mut self,
+        key: &str,
+        now: Instant,
+        answered: Option<AnsweredRequest>,
+        packaged: bool,
+    ) {
+        let state = self.pairs.entry(key.to_string()).or_default();
+        if let Some(answered) = answered {
+            state.pending.get_or_insert(answered.reason);
+            state.retry_after = state.retry_after.max(answered.retry_after);
+        }
+        if packaged && state.pending.is_none() {
+            state.pending = Some("Sync now did not finish its scan".to_string());
+        }
+        if state.pending.is_some() {
+            state.retry_after = state.retry_after.max(Some(now + FAILED_SCAN_RETRY_BACKOFF));
+        }
+    }
+
+    /// The key the scan started at `started` under `key` is kept under now: a
+    /// pair keyed again while it ran took its state along (see [`Self::moved`]).
+    fn key_of_scan(&self, key: &str, started: Instant) -> String {
+        if self.pairs.contains_key(key) {
+            return key.to_string();
+        }
+        self.pairs
+            .iter()
+            .find(|(_, state)| state.last_full_scan == Some(started))
+            .map_or_else(|| key.to_string(), |(moved, _)| moved.clone())
     }
 
     /// Record a full-scan attempt at `at`. Always updates `last_full_scan` for
@@ -278,6 +342,7 @@ impl ScanLedger {
     /// `succeeded` is true; on failure (e.g. connect error) keeps `pending`
     /// armed with retry backoff so gap edits sync once connectivity returns
     /// without needing a second watcher event (7Abf1K).
+    #[cfg(test)]
     pub fn record_full_scan_attempt(&mut self, key: &str, at: Instant, succeeded: bool) {
         let state = self.pairs.entry(key.to_string()).or_default();
         state.last_full_scan = Some(at);
@@ -344,6 +409,67 @@ impl ScanLedger {
             // The compress overlay always sizes on the wire.
             compare_size: exact_sizes && !config.compress_enabled,
         }
+    }
+}
+
+/// A request a "Sync now" took out of the ledger, to put back if it fails.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AnsweredRequest {
+    reason: String,
+    retry_after: Option<Instant>,
+}
+
+/// The full scan of a "Sync now", from its start to its end. Dropped without
+/// [`Self::complete`] (an error, an early return, a cancelled task), it puts
+/// back the request the scan had answered.
+#[derive(Debug)]
+#[must_use = "dropping it at once reports the scan as unfinished"]
+pub struct ManualFullScan {
+    key: String,
+    started: Instant,
+    packaged: bool,
+    answered: Option<AnsweredRequest>,
+    completed: bool,
+}
+
+impl ManualFullScan {
+    pub fn start(key: &str, packaged: bool) -> Self {
+        let started = Instant::now();
+        Self {
+            key: key.to_string(),
+            started,
+            packaged,
+            answered: ledger().start_manual_full_scan(key, started, packaged),
+            completed: false,
+        }
+    }
+
+    /// The scan read everything and nothing failed. On a packaged build,
+    /// `badges_to_confirm` says that it left files whose Explorer state only a
+    /// background cycle can publish: one is asked for.
+    pub fn complete(mut self, badges_to_confirm: bool) {
+        self.completed = true;
+        if self.packaged && badges_to_confirm {
+            let mut ledger = ledger();
+            let key = ledger.key_of_scan(&self.key, self.started);
+            ledger.request_full_scan(&key, "Sync now left Explorer states to confirm");
+        }
+    }
+}
+
+impl Drop for ManualFullScan {
+    fn drop(&mut self) {
+        if self.completed {
+            return;
+        }
+        let mut ledger = ledger();
+        let key = ledger.key_of_scan(&self.key, self.started);
+        ledger.manual_full_scan_unfinished(
+            &key,
+            Instant::now(),
+            self.answered.take(),
+            self.packaged,
+        );
     }
 }
 
@@ -692,6 +818,117 @@ mod tests {
 
     const HOUR: Duration = Duration::from_secs(3600);
     const FIVE_MIN: Duration = Duration::from_secs(300);
+
+    /// What the shared ledger holds for a pair of its own per test.
+    fn pending(key: &str) -> Option<String> {
+        ledger()
+            .pairs
+            .get(key)
+            .and_then(|state| state.pending.clone())
+    }
+
+    fn waits_a_backoff(key: &str) -> bool {
+        let now = Instant::now();
+        let ledger = ledger();
+        !ledger.full_scan_allowed(key, now)
+            && ledger.full_scan_allowed(key, now + FAILED_SCAN_RETRY_BACKOFF)
+    }
+
+    /// A packaged pair whose badges diverged keeps its request through a
+    /// successful "Sync now", which publishes none: the next background cycle
+    /// confirms them, closes the request, and asks for nothing more.
+    #[test]
+    fn a_packaged_sync_now_leaves_the_confirmation_to_the_background_cycle() {
+        let key = "manual|packaged|diverged";
+        ledger().request_full_scan(key, "badge verification diverged");
+        ManualFullScan::start(key, true).complete(false);
+        assert_eq!(pending(key).as_deref(), Some("badge verification diverged"));
+        assert!(ledger().pending_full_scan_due(key, Instant::now()));
+
+        let now = Instant::now();
+        ledger().record_full_scan_reconciliation(key, now, now, true, false, true, false, false);
+        assert_eq!(pending(key), None);
+        let job = choose_pair_job(
+            &ledger(),
+            key,
+            now + Duration::from_secs(60),
+            HOUR,
+            false,
+            true,
+            true,
+        );
+        assert_eq!(job, PairJob::Changes, "no scan starts on its own");
+    }
+
+    /// Without a request, a packaged "Sync now" asks for one only when it left
+    /// states to confirm.
+    #[test]
+    fn a_packaged_sync_now_asks_for_a_cycle_only_for_states_it_left() {
+        let quiet = "manual|packaged|quiet";
+        ManualFullScan::start(quiet, true).complete(false);
+        assert_eq!(pending(quiet), None);
+        let wrote = "manual|packaged|wrote";
+        ManualFullScan::start(wrote, true).complete(true);
+        assert!(ledger().pending_full_scan_due(wrote, Instant::now()));
+        let unpackaged = "manual|unpackaged|wrote";
+        ManualFullScan::start(unpackaged, false).complete(true);
+        assert_eq!(pending(unpackaged), None);
+    }
+
+    /// An unfinished "Sync now" answered nothing: the request it had taken is
+    /// back, with a delay, however the scan ended.
+    #[test]
+    fn an_unfinished_sync_now_puts_the_request_back() {
+        for packaged in [false, true] {
+            let key = format!("manual|unfinished|{packaged}");
+            ledger().request_full_scan(&key, "the watcher lost events");
+            drop(ManualFullScan::start(&key, packaged));
+            assert_eq!(pending(&key).as_deref(), Some("the watcher lost events"));
+            assert!(waits_a_backoff(&key));
+        }
+        let idle = "manual|unfinished|idle";
+        drop(ManualFullScan::start(idle, false));
+        assert_eq!(pending(idle), None, "nothing had been asked for");
+    }
+
+    /// The background worker keeps asking while an unpackaged "Sync now" runs:
+    /// its scan answers the earlier request, never the one made meanwhile.
+    #[test]
+    fn an_unpackaged_sync_now_answers_only_the_requests_made_before_it() {
+        let key = "manual|unpackaged|answered";
+        ledger().request_full_scan(key, "earlier");
+        ManualFullScan::start(key, false).complete(false);
+        assert_eq!(pending(key), None);
+
+        let key = "manual|unpackaged|meanwhile";
+        ledger().request_full_scan(key, "earlier");
+        let scan = ManualFullScan::start(key, false);
+        ledger().request_full_scan(key, "meanwhile");
+        scan.complete(false);
+        assert_eq!(pending(key).as_deref(), Some("meanwhile"));
+
+        // The scan fails: the newer request stays, the longer delay holds.
+        let far = Instant::now() + HOUR;
+        ledger().request_full_scan_with_backoff(key, "meanwhile", far);
+        let scan = ManualFullScan::start(key, false);
+        ledger().request_full_scan(key, "newer");
+        drop(scan);
+        assert_eq!(pending(key).as_deref(), Some("newer"));
+        assert!(!ledger().full_scan_allowed(key, far));
+    }
+
+    /// The pair can be keyed again while the scan runs (its `~/...` folder is
+    /// placed): the request goes back under the key it has then.
+    #[test]
+    fn an_unfinished_sync_now_follows_the_pair_to_its_new_key() {
+        let (from, to) = ("manual|moved|~/docs", "manual|moved|/home/u/docs");
+        ledger().request_full_scan(from, "the watcher lost events");
+        let scan = ManualFullScan::start(from, false);
+        ledger().moved(from, to);
+        drop(scan);
+        assert_eq!(pending(from), None);
+        assert_eq!(pending(to).as_deref(), Some("the watcher lost events"));
+    }
 
     fn traits(floor: Option<Duration>) -> ProviderScanTraits {
         ProviderScanTraits {
