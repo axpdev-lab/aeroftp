@@ -940,7 +940,7 @@ impl AzureProvider {
             if lists_a_blob(&body) {
                 return Ok(true);
             }
-            match Self::parse_blob_list(&body, "").1 {
+            match Self::parse_blob_list(&body, "")?.1 {
                 Some(next) if !next.is_empty() => marker = next,
                 _ => return Ok(false),
             }
@@ -1064,7 +1064,13 @@ impl AzureProvider {
     /// absent unless the request sent `include=metadata`. Size is never
     /// enough. A `BlobPrefix` and a directory blob of the same name collapse
     /// to one directory; a file that only shares the display name stays.
-    fn parse_blob_list(xml: &str, strip_prefix: &str) -> (Vec<BlobItem>, Option<String>) {
+    /// The items of one page and the marker of the next. A page that is cut off
+    /// or is not well-formed is an error, not a shorter page: a copy or a sync
+    /// would take the blobs it lost for blobs that do not exist.
+    fn parse_blob_list(
+        xml: &str,
+        strip_prefix: &str,
+    ) -> Result<(Vec<BlobItem>, Option<String>), ProviderError> {
         let mut items = Vec::new();
         let mut directories = HashMap::new();
         let mut next_marker: Option<String> = None;
@@ -1107,9 +1113,22 @@ impl AzureProvider {
         // to zero. Later keys must not be read as blob fields.
         let mut metadata_depth: u32 = 0;
         let mut buf = Vec::new();
+        // The reader ends quietly inside an open element, so they are counted.
+        let mut open_elements: usize = 0;
+        let mut any_element = false;
 
         loop {
-            match reader.read_event_into(&mut buf) {
+            let event = reader.read_event_into(&mut buf);
+            match &event {
+                Ok(Event::Start(_)) => {
+                    open_elements += 1;
+                    any_element = true;
+                }
+                Ok(Event::Empty(_)) => any_element = true,
+                Ok(Event::End(_)) => open_elements = open_elements.saturating_sub(1),
+                _ => {}
+            }
+            match event {
                 Ok(Event::Start(ref e)) => {
                     let owned = e.name();
                     let tag = owned.as_ref();
@@ -1317,18 +1336,23 @@ impl AzureProvider {
                         }
                     }
                 }
-                Ok(Event::Eof) => break,
-                // AZ-002: Log XML parse errors at debug level instead of silently swallowing
+                Ok(Event::Eof) if any_element && open_elements == 0 => break,
+                Ok(Event::Eof) => {
+                    return Err(ProviderError::ParseError(
+                        "The server's list of blobs ends before it is complete".to_string(),
+                    ));
+                }
                 Err(e) => {
-                    debug!("Azure XML parse error: {}", e);
-                    break;
+                    return Err(ProviderError::ParseError(format!(
+                        "The server's list of blobs cannot be read: {e}"
+                    )));
                 }
                 _ => {}
             }
             buf.clear();
         }
 
-        (items, next_marker.map(|m| m.trim().to_string()))
+        Ok((items, next_marker.map(|m| m.trim().to_string())))
     }
 
     fn resolve_blob_path(&self, path: &str) -> String {
@@ -1392,7 +1416,7 @@ impl AzureProvider {
                 .await
                 .map_http_err(|e| ProviderError::ParseError(e.without_url().to_string()))?;
 
-            let (items, next_marker) = Self::parse_blob_list(&body, strip_prefix);
+            let (items, next_marker) = Self::parse_blob_list(&body, strip_prefix)?;
             // The same directory can be a blob on one page and a BlobPrefix
             // on the next. Collapse those, and only those.
             for item in items {
@@ -1727,6 +1751,24 @@ impl AzureProvider {
         }
     }
 
+    /// Logs a stopped folder copy, and `during` which blob. The names can
+    /// repeat a session value, so the line is withheld too; it is returned so
+    /// that a test can read what was logged.
+    fn log_stopped_copy(
+        &self,
+        source: &str,
+        copied: usize,
+        total: usize,
+        during: Option<&str>,
+    ) -> String {
+        let during = during.map_or(String::new(), |name| format!(", while copying {name}"));
+        let line = self.withhold_session(&format!(
+            "Server copy of {source} stopped after {copied} of {total} objects{during}"
+        ));
+        info!("{line}");
+        line
+    }
+
     async fn copy_folder_blobs_unwithheld(
         &mut self,
         from: &str,
@@ -1755,7 +1797,9 @@ impl AzureProvider {
                 "{target} already exists, and copying a folder into it would merge the two: nothing was copied"
             )));
         }
-        let mut folders = vec![String::new()];
+        // Each folder with the bytes its own marker blob holds: a blob named
+        // `d/` can have content, which an empty marker would lose.
+        let mut folders: Vec<(String, u64)> = Vec::new();
         let mut blobs: Vec<(String, u64)> = Vec::new();
         let mut pending = vec![String::new()];
         while let Some(relative) = pending.pop() {
@@ -1778,30 +1822,39 @@ impl AzureProvider {
                         ))
                     })?;
                 if entry.is_walkable_dir() {
-                    folders.push(inside.clone());
                     pending.push(inside);
                 } else {
                     blobs.push((inside, entry.size));
                 }
             }
+            let marker = match self.stat(&format!("{folder}/")).await {
+                Ok(marker) => marker.size,
+                Err(ProviderError::NotFound(_)) => 0,
+                Err(error) => return Err(error),
+            };
+            folders.push((relative, marker));
         }
         // Nothing listed: the folder is its `<source>/` marker or its
-        // directory stub, or it does not exist.
-        if blobs.is_empty()
-            && folders.len() == 1
-            && !self.exists(&format!("/{source}")).await?
-            && !self.exists(&format!("/{source}/")).await?
-        {
-            return Err(ProviderError::NotFound(from.to_string()));
+        // directory stub, or it does not exist. A plain blob of that name is
+        // a file, not the folder.
+        if blobs.is_empty() && folders.len() == 1 && !self.exists(&format!("/{source}/")).await? {
+            match self.stat(&format!("/{source}")).await {
+                Ok(stub) if stub.is_dir => {}
+                Ok(_) | Err(ProviderError::NotFound(_)) => {
+                    return Err(ProviderError::NotFound(from.to_string()));
+                }
+                Err(error) => return Err(error),
+            }
         }
         // The markers are objects the copy writes, counted like the blobs:
         // a Stop after one of them says the destination holds it.
         let total = folders.len() + blobs.len();
-        observer.planned(total as u64, Some(blobs.iter().map(|(_, size)| size).sum()));
+        let bytes = folders.iter().chain(&blobs).map(|(_, size)| size).sum();
+        observer.planned(total as u64, Some(bytes));
         let mut copied = 0;
-        for folder in &folders {
+        for (folder, content) in &folders {
             if observer.should_stop() {
-                info!("Server copy of {source} stopped before its folders were all created");
+                self.log_stopped_copy(&source, copied, total, None);
                 return Err(ProviderError::Cancelled);
             }
             let path = if folder.is_empty() {
@@ -1811,9 +1864,19 @@ impl AzureProvider {
             };
             // Written only where nothing is: the emptiness check above does
             // not reserve the destination against another writer.
-            let marked = self.put_marker(&path, true).await;
+            let marked = if *content > 0 {
+                let marker = if folder.is_empty() {
+                    format!("/{source}/")
+                } else {
+                    format!("/{source}/{folder}/")
+                };
+                self.copy_blob(&marker, &format!("{path}/"), true, observer)
+                    .await
+            } else {
+                self.put_marker(&path, true).await
+            };
             if matches!(marked, Err(ProviderError::Cancelled)) {
-                info!("Server copy of {source} stopped before its folders were all created");
+                self.log_stopped_copy(&source, copied, total, None);
                 return Err(ProviderError::Cancelled);
             }
             if let Err(error) = marked {
@@ -1822,11 +1885,11 @@ impl AzureProvider {
                 ));
             }
             copied += 1;
-            observer.object_done(&self.withhold_session(&format!("{path}/")), Some(0));
+            observer.object_done(&self.withhold_session(&format!("{path}/")), Some(*content));
         }
         for (inside, size) in &blobs {
             if observer.should_stop() {
-                info!("Server copy of {source} stopped after {copied} of {total} blobs");
+                self.log_stopped_copy(&source, copied, total, None);
                 return Err(ProviderError::Cancelled);
             }
             let name = format!("{source}/{inside}");
@@ -1841,7 +1904,7 @@ impl AzureProvider {
             // A Stop while the service copies this blob is a stop, not a
             // failed copy.
             if matches!(outcome, Err(ProviderError::Cancelled)) {
-                info!("Server copy of {source} stopped while {name} was being copied");
+                self.log_stopped_copy(&source, copied, total, Some(&name));
                 return Err(ProviderError::Cancelled);
             }
             if let Err(error) = outcome {
@@ -3996,7 +4059,11 @@ mod tests {
                                 reply(if source_is_copy(&seen) { 202 } else { 201 }, String::new())
                             }
                         }
-                        "HEAD" if existing.contains(&path.as_str()) => reply(200, String::new()),
+                        // A blob whose name says so holds bytes.
+                        "HEAD" if existing.contains(&path.as_str()) => {
+                            let full = path.trim_end_matches('/').ends_with("_FULL");
+                            reply(200, if full { "full" } else { "" }.to_string())
+                        }
                         _ => reply(404, String::new()),
                     }
                 }
@@ -4210,6 +4277,65 @@ mod tests {
                 .await
                 .unwrap_or_else(|error| panic!("{from}: {error:?}"));
             assert_eq!(*recorder.done.lock().unwrap(), done, "{from}");
+        }
+    }
+
+    /// CodeRabbit on #1752: the log of a stopped copy names the folder and the
+    /// blob, which can repeat the SAS signature.
+    #[tokio::test]
+    async fn the_log_of_a_stopped_copy_withholds_the_sas_signature() {
+        let (provider, _) = provider_on_copy_storage(&[], &[], Some("sig=REFLECT1234")).await;
+        for during in [None, Some("REFLECT1234/a.txt")] {
+            let line = provider.log_stopped_copy("REFLECT1234", 1, 3, during);
+            assert!(line.contains("stopped after 1 of 3"), "{line}");
+            assert!(!line.contains("REFLECT1234"), "{line}");
+        }
+    }
+
+    /// CodeRabbit on #1752: a plain blob `d` is not the folder `d/`, so a copy
+    /// of that folder finds nothing and writes nothing.
+    #[tokio::test]
+    async fn a_plain_blob_does_not_stand_for_a_missing_folder() {
+        let (mut provider, puts) = provider_on_copy_storage(&[], &["/mycontainer/d"], None).await;
+        let outcome = provider.server_side_copy("/d/", "/e").await;
+        assert!(
+            matches!(outcome, Err(ProviderError::NotFound(_))),
+            "{outcome:?}"
+        );
+        assert!(puts.lock().unwrap().is_empty());
+    }
+
+    /// CodeRabbit on #1752: a blob named `d/` that holds bytes is copied with
+    /// them, for the folder itself and for one inside it.
+    #[tokio::test]
+    async fn a_folder_marker_that_holds_bytes_is_copied_with_them() {
+        let (mut provider, puts) = provider_on_copy_storage(
+            &[
+                ("d_FULL/", &["d_FULL/s_FULL/", "d_FULL/plain/"]),
+                ("d_FULL/s_FULL/", &["d_FULL/s_FULL/a.txt"]),
+            ],
+            &["/mycontainer/d_FULL/", "/mycontainer/d_FULL/s_FULL/"],
+            None,
+        )
+        .await;
+        provider.server_side_copy("/d_FULL", "/e").await.unwrap();
+        let puts = puts.lock().unwrap();
+        for (target, source) in [
+            ("/mycontainer/e/", Some("/mycontainer/d_FULL/")),
+            (
+                "/mycontainer/e/s_FULL/",
+                Some("/mycontainer/d_FULL/s_FULL/"),
+            ),
+            ("/mycontainer/e/plain/", None),
+        ] {
+            let put = puts
+                .iter()
+                .find(|put| put.0 == target)
+                .unwrap_or_else(|| panic!("no {target} in {puts:?}"));
+            match source {
+                Some(source) => assert!(put.1.as_deref().unwrap().ends_with(source), "{put:?}"),
+                None => assert_eq!(put.1, None),
+            }
         }
     }
 
@@ -6014,7 +6140,7 @@ Time:2026-01-01</Message>
   <NextMarker>2!ABC</NextMarker>
 </EnumerationResults>"#;
 
-        let (items, marker) = AzureProvider::parse_blob_list(xml, "");
+        let (items, marker) = AzureProvider::parse_blob_list(xml, "").unwrap();
 
         // The nested blob (photos/deep.jpg) is filtered -> only the prefix and
         // the top-level file survive.
@@ -6061,7 +6187,7 @@ Time:2026-01-01</Message>
   </Blobs>
 </EnumerationResults>"#;
 
-        let (items, marker) = AzureProvider::parse_blob_list(xml, "photos/");
+        let (items, marker) = AzureProvider::parse_blob_list(xml, "photos/").unwrap();
         assert_eq!(items.len(), 2);
 
         let file = items.iter().find(|i| !i.is_prefix).unwrap();
@@ -6136,7 +6262,7 @@ Time:2026-01-01</Message>
   <NextMarker>page-2</NextMarker>
 </EnumerationResults>"#;
 
-        let (items, marker) = AzureProvider::parse_blob_list(root, "");
+        let (items, marker) = AzureProvider::parse_blob_list(root, "").unwrap();
         assert_eq!(marker.as_deref(), Some("page-2"));
 
         let find = |name: &str| {
@@ -6215,7 +6341,7 @@ Time:2026-01-01</Message>
     </Blob>
   </Blobs>
 </EnumerationResults>"#;
-        let (children, marker) = AzureProvider::parse_blob_list(nested, "photos/");
+        let (children, marker) = AzureProvider::parse_blob_list(nested, "photos/").unwrap();
         assert_eq!(marker, None);
         assert!(
             !children.iter().any(|item| item.name == "photos"),
@@ -6246,7 +6372,7 @@ Time:2026-01-01</Message>
             <Properties><Content-Length>4</Content-Length></Properties>\
             <Metadata><Metadata>project</Metadata><Name>backup</Name></Metadata>\
             </Blob></Blobs></EnumerationResults>";
-        let (items, _) = AzureProvider::parse_blob_list(xml, "");
+        let (items, _) = AzureProvider::parse_blob_list(xml, "").unwrap();
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].name, "notes.txt");
         assert_eq!(items[0].size, 4);
@@ -6261,7 +6387,7 @@ Time:2026-01-01</Message>
             <Properties><Content-Length>0</Content-Length></Properties>\
             <Metadata><Metadata>project</Metadata><hdi_isfolder>true</hdi_isfolder></Metadata>\
             </Blob></Blobs></EnumerationResults>";
-        let (items, _) = AzureProvider::parse_blob_list(xml, "");
+        let (items, _) = AzureProvider::parse_blob_list(xml, "").unwrap();
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].name, "empty-dir");
         assert!(items[0].is_prefix);
@@ -6275,7 +6401,7 @@ Time:2026-01-01</Message>
             <Properties><Content-Length>4</Content-Length></Properties>\
             <Metadata><Name>backup</Name></Metadata>\
             </Blob></Blobs></EnumerationResults>";
-        let (items, _) = AzureProvider::parse_blob_list(xml, "");
+        let (items, _) = AzureProvider::parse_blob_list(xml, "").unwrap();
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].name, "notes.txt");
         assert!(!items[0].is_prefix);
@@ -6309,7 +6435,7 @@ Time:2026-01-01</Message>
     </Blob>
   </Blobs>
 </EnumerationResults>"#;
-        let (items, _) = AzureProvider::parse_blob_list(xml, "");
+        let (items, _) = AzureProvider::parse_blob_list(xml, "").unwrap();
         assert_eq!(
             items
                 .iter()
@@ -6481,7 +6607,7 @@ Time:2026-01-01</Message>
 </EnumerationResults>"#;
 
         // What `list("/backup/2026")` now passes down: the prefix it queried.
-        let (items, _) = AzureProvider::parse_blob_list(xml, "backup/2026/");
+        let (items, _) = AzureProvider::parse_blob_list(xml, "backup/2026/").unwrap();
         assert_eq!(items.len(), 2, "nested blobs must not be swallowed");
 
         let file = items.iter().find(|i| !i.is_prefix).unwrap();
@@ -6494,20 +6620,36 @@ Time:2026-01-01</Message>
         // The old behaviour, reproduced: stripping the (empty) current_prefix
         // leaves full paths, so the depth filter eats the file and the
         // directory keeps a bogus multi-segment name.
-        let (broken, _) = AzureProvider::parse_blob_list(xml, &p.current_prefix);
+        let (broken, _) = AzureProvider::parse_blob_list(xml, &p.current_prefix).unwrap();
         assert!(
             !broken.iter().any(|i| !i.is_prefix),
             "regression guard: this is exactly the empty-directory bug"
         );
     }
 
-    /// A malformed / non-list body never panics: it yields no items and no
-    /// marker (the async caller then surfaces the HTTP error instead).
+    /// CodeRabbit on #1752: a listing that is cut off or malformed is an error,
+    /// never a page with fewer blobs, wherever it breaks.
     #[test]
-    fn parse_blob_list_tolerates_garbage_body() {
-        let (items, marker) = AzureProvider::parse_blob_list("not xml at all <<<", "");
-        assert!(items.is_empty());
-        assert_eq!(marker, None);
+    fn a_listing_that_is_not_whole_is_an_error() {
+        let whole = "<EnumerationResults><Blobs><Blob><Name>d/a.txt</Name></Blob></Blobs><NextMarker/></EnumerationResults>";
+        assert_eq!(
+            AzureProvider::parse_blob_list(whole, "d/").unwrap().0.len(),
+            1
+        );
+        for broken in [
+            "not xml at all <<<",
+            "",
+            &whole[..whole.len() - 1],
+            &whole[..whole.find("</Blobs>").unwrap()],
+            &whole[..whole.find("<NextMarker").unwrap()],
+            &whole.replace("</Blobs>", "</Blob>"),
+        ] {
+            let outcome = AzureProvider::parse_blob_list(broken, "d/");
+            assert!(
+                matches!(outcome, Err(ProviderError::ParseError(_))),
+                "{broken}"
+            );
+        }
     }
 
     /// CR-536 regression: a whitespace-ONLY Text fragment is indentation
@@ -6535,7 +6677,7 @@ Time:2026-01-01</Message>
   </Blobs>
 </EnumerationResults>"#;
 
-        let (items, marker) = AzureProvider::parse_blob_list(xml, "");
+        let (items, marker) = AzureProvider::parse_blob_list(xml, "").unwrap();
         assert_eq!(marker, None);
         assert_eq!(items.len(), 2);
         assert_eq!(items[0].name, "a& &b.txt");
@@ -6685,7 +6827,7 @@ mod recorded_enumeration_fixture {
     #[test]
     fn parses_recorded_enumeration() {
         let xml = include_str!("fixtures/quickxml/azure-enumeration.xml");
-        let (items, marker) = AzureProvider::parse_blob_list(xml, "");
+        let (items, marker) = AzureProvider::parse_blob_list(xml, "").unwrap();
         assert_eq!(marker.as_deref(), Some("2!ABC"));
         let dir = items.iter().find(|i| i.name == "reports").expect("prefix");
         assert!(dir.is_prefix);

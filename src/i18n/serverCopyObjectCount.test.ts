@@ -43,3 +43,22 @@ describe('the server copy object count', () => {
         });
     });
 });
+
+/**
+ * CodeRabbit on #1752: a name opened with a low quotation mark was closed with
+ * a straight one in Polish, Macedonian and Lithuanian.
+ */
+describe('a low quotation mark is closed by a curly one', () => {
+    const unpaired = (node: unknown, path = ''): string[] =>
+        typeof node === 'string'
+            ? [...node.matchAll(/„[^„“”"]*(.?)/gu)].some((match) => !['“', '”'].includes(match[1])) ? [path] : []
+            : Object.entries(node ?? {}).flatMap(([key, value]) => unpaired(value, `${path}.${key}`));
+
+    it('finds an unpaired mark', () => {
+        expect(unpaired({ a: 'x „y" z', b: 'x „y” z', c: 'x „y“ z', d: 'x „y' })).toEqual(['.a', '.d']);
+    });
+
+    it.each(entries)('%s', (_lang, translations) => {
+        expect(unpaired(translations)).toEqual([]);
+    });
+});

@@ -90,11 +90,27 @@ pub async fn finish_anyway<T>(step: impl Future<Output = T>) -> T {
 
 /// `part`, to be spawned on another task as a piece of the current copy.
 pub fn carried<T>(part: impl Future<Output = T>) -> impl Future<Output = T> {
-    let stop = current();
-    async move {
-        match stop {
-            Some(stop) => COPY_STOP.scope(stop, part).await,
-            None => part.await,
+    carrier().carry(part)
+}
+
+/// The Stop of the copy this task runs, to hand to code that makes its pieces
+/// on other tasks. Outside a copy it changes nothing.
+pub fn carrier() -> Carrier {
+    Carrier(current())
+}
+
+/// See [`carrier`].
+pub struct Carrier(Option<Arc<CopyStop>>);
+
+impl Carrier {
+    /// `part` as a piece of the copy this was taken from.
+    pub fn carry<T>(&self, part: impl Future<Output = T>) -> impl Future<Output = T> {
+        let stop = self.0.clone();
+        async move {
+            match stop {
+                Some(stop) => COPY_STOP.scope(stop, part).await,
+                None => part.await,
+            }
         }
     }
 }
@@ -263,6 +279,7 @@ mod tests {
     use super::fixture::{reply, serve};
     use super::*;
     use crate::providers::http_retry::{send_with_retry_replayable, HttpRetryConfig};
+    use std::sync::atomic::AtomicU32;
 
     async fn post(url: &str) -> Result<u16, ProviderError> {
         let client = reqwest::Client::new();
@@ -392,6 +409,51 @@ mod tests {
                 "{url}: {outcome:?}"
             );
             assert_eq!(attempts, 1, "{url}");
+        }
+    }
+
+    /// CodeRabbit on #1752: a Stop pressed while the next attempt is being
+    /// built, after the wait, does not let that attempt be sent.
+    #[tokio::test]
+    async fn a_stop_while_an_upload_is_rebuilt_does_not_send_it() {
+        use crate::providers::http_retry::{refusal, send_rebuilt_async};
+        let (base, seen) = serve(|_, _| {
+            let mut answer = reply(429, "");
+            answer
+                .headers_mut()
+                .insert("retry-after", axum::http::HeaderValue::from_static("0"));
+            answer
+        })
+        .await;
+        let closed = refusal::BoundRefusal::bind();
+        for (url, sent) in [(base, 1), (format!("http://{}", closed.addr()), 0)] {
+            seen.stop_on(None);
+            let client = reqwest::Client::builder().no_proxy().build().unwrap();
+            let builds = AtomicU32::new(0);
+            let config = HttpRetryConfig::default();
+            let upload = async {
+                let answer = send_rebuilt_async(
+                    || async {
+                        if builds.fetch_add(1, Ordering::SeqCst) == 1 {
+                            seen.press_stop();
+                            tokio::time::sleep(STOP_CHECK * 3).await;
+                        }
+                        Ok(client.post(&url).body("contents"))
+                    },
+                    &config,
+                    |error| ProviderError::NetworkError(error.to_string()),
+                    true,
+                )
+                .await?;
+                Err::<(), _>(ProviderError::ServerError(answer.status().to_string()))
+            };
+            let outcome = stoppable(seen.as_ref(), upload).await;
+            assert!(
+                matches!(outcome, Err(ProviderError::Cancelled)),
+                "{url}: {outcome:?}"
+            );
+            assert_eq!(builds.load(Ordering::SeqCst), 2, "{url}");
+            assert_eq!(seen.count("POST"), sent, "{url}");
         }
     }
 }

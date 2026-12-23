@@ -707,8 +707,8 @@
             "queuedForAnotherServer": "Nie rozpoczęto: ten transfer czekał w kolejce dla innego serwera lub konta. Wróć do jego karty i spróbuj ponownie.",
             "queuedOverlayChanged": "Nie rozpoczęto: zaszyfrowany overlay, pod którym ten transfer został umieszczony w kolejce, jest zablokowany lub nie obejmuje już tego folderu. Odblokuj go na tym serwerze, a następnie spróbuj ponownie.",
             "pasteFromAnotherServer": "Nie wklejono: te pliki zostały wycięte lub skopiowane na serwerze, koncie lub zaszyfrowanej nakładce, które nie są teraz aktywne. Wróć do jego karty i wklej ponownie.",
-            "resumeConnectConfirm_one": "Połącz z „{name}\" i wznów {count} transfer?",
-            "resumeConnectConfirm_many": "Połącz z „{name}\" i wznów transfery ({count})?",
+            "resumeConnectConfirm_one": "Połącz z „{name}” i wznów {count} transfer?",
+            "resumeConnectConfirm_many": "Połącz z „{name}” i wznów transfery ({count})?",
             "badgeServerCopy": "KOPIA NA SERWERZE",
             "serverCopyObjectsProgress": "Obiekty: {done}/{total}"
         },

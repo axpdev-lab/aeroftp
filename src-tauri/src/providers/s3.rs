@@ -3962,10 +3962,12 @@ impl S3Provider {
 
     /// The error for a request that failed before any answer. A TLS name
     /// failure on a Tigris bucket with dots in its name gets its own message
-    /// (C6); everything else keeps the transport text.
+    /// (C6); everything else keeps the transport text, without the values this
+    /// session sent: it names the URL, whose `uploadId` the server chose.
     fn transport_error(&self, error: &reqwest::Error) -> ProviderError {
-        self.dotted_bucket_tls_error(error)
-            .unwrap_or_else(|| ProviderError::NetworkError(error.to_string()))
+        self.dotted_bucket_tls_error(error).unwrap_or_else(|| {
+            ProviderError::NetworkError(listed_key_cause_text(error, &self.sent_secrets()))
+        })
     }
 
     /// [`Self::transport_error`] for a streaming upload, which keeps the URL
@@ -15212,6 +15214,24 @@ mod tests {
             let aborted = provider.abort_multipart_upload(handle).await;
             assert_eq!(aborted.is_err(), remains, "{answer}: {aborted:?}");
         }
+    }
+
+    /// CodeRabbit on #1752: an `UploadId` can repeat the session token, and an
+    /// abort that never reaches the server names its URL in the error.
+    #[tokio::test]
+    async fn an_abort_that_is_not_answered_withholds_the_session_token() {
+        const TOKEN: &str = "tok-SECRET-123456";
+        let closed = crate::providers::http_retry::refusal::BoundRefusal::bind();
+        let mut provider = make_provider(Some(&format!("http://{}", closed.addr())));
+        provider.config.session_token = Some(secrecy::SecretString::from(TOKEN));
+        let error = provider
+            .abort_multipart_upload_internal("big", TOKEN)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("parts may remain"), "{error}");
+        assert!(error.contains("uploadId="), "{error}");
+        assert!(!error.contains(TOKEN), "{error}");
     }
 
     /// The values an event of a copy must not show: this session's token, and

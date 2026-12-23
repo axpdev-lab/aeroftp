@@ -8893,6 +8893,38 @@ pub(crate) mod tests {
         }
     }
 
+    /// CodeRabbit on #1752: every way to ask for a server copy hands the inner
+    /// provider the encrypted source and the encrypted destination, in that
+    /// order.
+    #[tokio::test]
+    async fn every_server_copy_maps_both_its_ends() {
+        let observer = &crate::providers::NoopServerCopyObserver;
+        let (from, to) = ("/Vault/a.txt", "/Vault/b.txt");
+        for (op, (label, keys)) in ["server_copy", "plain", "observed", "started"]
+            .into_iter()
+            .flat_map(|op| both_kinds().into_iter().map(move |kind| (op, kind)))
+        {
+            let mut p = CryptOverlayProvider::new(Box::new(WireLog::default()), keys, "/Vault");
+            let ends = [from, to].map(|path| p.map(path, false, AccessKind::Write).unwrap());
+            assert_ne!(ends[0], ends[1]);
+            match op {
+                "server_copy" => p.server_copy(from, to).await.unwrap(),
+                "plain" => p.server_side_copy(from, to).await.unwrap(),
+                "observed" => p
+                    .server_side_copy_observed(from, to, observer)
+                    .await
+                    .unwrap(),
+                _ => {
+                    let job = p.start_server_side_copy(from, to, observer).await.unwrap();
+                    assert!(job.is_none());
+                }
+            }
+            let log = p.inner.as_any_mut().downcast_mut::<WireLog>().unwrap();
+            let seen = log.seen.lock().unwrap();
+            assert!(seen.ends_with(&ends), "{op}, {label}: {seen:?}");
+        }
+    }
+
     /// Every call that takes a remote path, run first after a `cd` whose
     /// alias probe failed, with a path under the server's name for the
     /// anchor. Each one must settle the probe before it maps the path: the

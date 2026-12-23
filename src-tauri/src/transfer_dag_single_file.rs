@@ -382,8 +382,8 @@ impl CopyProviderHandle {
     }
 }
 
-/// Forwards only [`ServerCopyObserver::should_stop`] and the news that a
-/// stopped wait left a server job running.
+/// Forwards only [`ServerCopyObserver::should_stop`] and the news of what a copy
+/// left on the server: a job still running, an unfinished upload.
 struct StopOnlyObserver(Arc<dyn ServerCopyObserver>);
 
 impl ServerCopyObserver for StopOnlyObserver {
@@ -986,6 +986,64 @@ async fn folder_without_an_object(
     }
 }
 
+/// What a listing of `folder` names to copy: each item once, without the
+/// folder's own `.` and `..`. A name that is not one path component is refused,
+/// and so are two different items of one name (Google Drive and MEGA keep them):
+/// they have one path, which reaches only one of them, and the other would be
+/// left out without a word. A repeated entry with no id of its own could be
+/// either, so it is refused too.
+fn folder_children(
+    folder: &str,
+    listing: Vec<RemoteEntry>,
+) -> Result<Vec<RemoteEntry>, ProviderError> {
+    let mut seen = HashMap::new();
+    let mut children = Vec::with_capacity(listing.len());
+    for entry in listing {
+        if entry.name == "." || entry.name == ".." {
+            continue;
+        }
+        listed_name_is_one_component(folder, &entry.name)?;
+        let item = (
+            entry.is_symlink,
+            entry.size,
+            entry.modified.clone(),
+            entry.metadata.clone(),
+        );
+        match seen.get(&(entry.name.clone(), entry.is_dir)) {
+            // Named twice, copied once: the second time its own copy would be
+            // found at the destination.
+            Some(first) if *first == item && has_item_id(&entry) => continue,
+            Some(first) if *first == item => {
+                return Err(ProviderError::InvalidPath(format!(
+                    "{folder} lists {:?} twice, and nothing tells whether that is one item or two of the same name: if there are two, rename one of them first",
+                    entry.name
+                )))
+            }
+            Some(_) => {
+                return Err(ProviderError::InvalidPath(format!(
+                    "{folder} holds two different items named {:?}, and a copy by path cannot tell them apart: rename one of them first",
+                    entry.name
+                )))
+            }
+            None => {
+                seen.insert((entry.name.clone(), entry.is_dir), item);
+                children.push(entry);
+            }
+        }
+    }
+    Ok(children)
+}
+
+/// Whether the provider says which item an entry is: an id of its own, not its
+/// parent's.
+fn has_item_id(entry: &RemoteEntry) -> bool {
+    entry.metadata.iter().any(|(key, value)| {
+        let is_id = ["id", "uid", "uuid", "handle"].contains(&key.as_str())
+            || (key.ends_with("_id") && !key.starts_with("parent"));
+        is_id && !value.is_empty()
+    })
+}
+
 /// Copy a folder as its files, after [`folder_copy_preflight`]: create `to`,
 /// copy each file through the file DAG, descend into subfolders. A link to a
 /// folder is not followed (`up -> ..` would copy the tree into itself without
@@ -1016,34 +1074,12 @@ async fn copy_folder_by_files(
             if provider.stop_requested() {
                 return Err(ProviderError::Cancelled);
             }
+            // Read before the folder is made: a listing that cannot be copied
+            // whole leaves nothing of this folder behind.
+            let entries = folder_children(&source_dir, provider.list(&source_dir).await?)?;
             provider.mkdir(&target_dir).await?;
             root_created = true;
-            let mut listed = std::collections::HashMap::new();
-            for entry in provider.list(&source_dir).await? {
-                // The listing's own entries, not children.
-                if entry.name == "." || entry.name == ".." {
-                    continue;
-                }
-                listed_name_is_one_component(&source_dir, &entry.name)?;
-                // Named twice, copied once: the second time its own copy would
-                // be found at the destination. Two different items of one name
-                // (Google Drive keeps them) have one path, which reaches only
-                // one of them: the other would be left out without a word.
-                let item = (entry.size, entry.modified.clone(), entry.metadata.clone());
-                match listed.entry((entry.name.clone(), entry.is_dir)) {
-                    std::collections::hash_map::Entry::Vacant(first) => {
-                        first.insert(item);
-                    }
-                    std::collections::hash_map::Entry::Occupied(first) if *first.get() == item => {
-                        continue;
-                    }
-                    std::collections::hash_map::Entry::Occupied(_) => {
-                        return Err(ProviderError::InvalidPath(format!(
-                            "{source_dir} holds two different items named {:?}, and a copy by path cannot tell them apart: rename one of them first",
-                            entry.name
-                        )))
-                    }
-                }
+            for entry in entries {
                 let source = format!("{source_dir}/{}", entry.name);
                 let target = format!("{target_dir}/{}", entry.name);
                 if entry.is_dir && !entry.is_walkable_dir() {
@@ -3729,11 +3765,15 @@ mod tests {
 
     fn entry(path: &str, is_dir: bool, size: u64) -> RemoteEntry {
         let name = path.rsplit('/').next().unwrap_or_default().to_string();
-        if is_dir {
+        let mut entry = if is_dir {
             RemoteEntry::directory(name, path.to_string())
         } else {
             RemoteEntry::file(name, path.to_string(), size)
-        }
+        };
+        entry
+            .metadata
+            .insert("id".to_string(), format!("id-{path}"));
+        entry
     }
 
     fn seed_tree(state: &CopyMockState) {
@@ -4535,18 +4575,6 @@ mod tests {
             .lock()
             .expect("copy mock files poisoned")
             .insert("/src/a\\b".to_string(), b"ab".to_vec());
-        state
-            .extra_entries
-            .lock()
-            .expect("copy mock extra_entries poisoned")
-            .insert(
-                "/src".to_string(),
-                vec![RemoteEntry::file(
-                    "a\\b".to_string(),
-                    "/src/a\\b".to_string(),
-                    2,
-                )],
-            );
         let observer = Arc::new(CollectingDagObserver::default());
         execute_copy_dag(
             copy_handle(provider),
@@ -4565,16 +4593,44 @@ mod tests {
     /// name are refused, because the path reaches only one of them.
     #[tokio::test]
     async fn an_item_listed_twice_is_copied_once_and_two_of_one_name_are_refused() {
-        let file = |size| RemoteEntry::file("a.txt".to_string(), "/src/a.txt".to_string(), size);
-        let folder = || RemoteEntry::directory("sub".to_string(), "/src/sub".to_string());
-        let mut other_folder = folder();
-        other_folder
-            .metadata
-            .insert("id".to_string(), "2".to_string());
+        let with = |mut entry: RemoteEntry, key: &str, id: &str| {
+            entry.metadata.insert(key.to_string(), id.to_string());
+            entry
+        };
+        let file = |size| RemoteEntry::file("x.txt".to_string(), "/src/x.txt".to_string(), size);
+        let folder = || RemoteEntry::directory("new".to_string(), "/src/new".to_string());
+        let link = |mut entry: RemoteEntry| {
+            entry.is_symlink = true;
+            entry
+        };
+        let different = "two different items named";
+        let unknown = "one item or two of the same name";
         for (extra, refused) in [
-            (vec![file(5), folder(), file(5)], None),
-            (vec![file(6)], Some("a.txt")),
-            (vec![other_folder], Some("sub")),
+            (
+                vec![entry("/src/a.txt", false, 5), entry("/src/sub", true, 0)],
+                None,
+            ),
+            (vec![entry("/src/a.txt", false, 6)], Some(different)),
+            (
+                vec![with(folder(), "handle", "1"), with(folder(), "handle", "2")],
+                Some(different),
+            ),
+            // CodeRabbit on #1752: a link to a folder is not copied, so it must
+            // not stand for the folder of the same name.
+            (
+                vec![link(with(folder(), "id", "1")), with(folder(), "id", "1")],
+                Some(different),
+            ),
+            // Bam on #1752: two folders made in the same second look the same.
+            (vec![folder(), folder()], Some(unknown)),
+            (vec![file(5), file(5)], Some(unknown)),
+            (
+                vec![
+                    with(folder(), "parent_id", "9"),
+                    with(folder(), "parent_id", "9"),
+                ],
+                Some(unknown),
+            ),
         ] {
             let (provider, state) = DagCopyMockProvider::new(false, None, 0);
             seed_tree(&state);
@@ -4595,12 +4651,13 @@ mod tests {
                     outcome.expect("copied once");
                     assert_eq!(state.upload_calls.load(Ordering::SeqCst), 2);
                 }
-                Some(name) => {
+                Some(why) => {
                     let error = outcome.unwrap_err().to_string();
-                    assert!(
-                        error.contains(&format!("two different items named \"{name}\"")),
-                        "{error}"
-                    );
+                    assert!(error.contains(why), "{error}");
+                    // Found before anything was written.
+                    assert!(error.contains("Nothing was copied"), "{error}");
+                    assert_eq!(state.upload_calls.load(Ordering::SeqCst), 0);
+                    assert!(!state.dirs.lock().unwrap().contains("/dst"));
                 }
             }
         }
@@ -6711,15 +6768,16 @@ mod tests {
     }
 
     /// CodeRabbit on #1752: the file-by-file handle forwards the news that a
-    /// stopped wait left a server job running, so the end of the copy can
-    /// still say the job may complete; it drops the counts, and the news that
-    /// a job was accepted: that is one file of a walk which still needs the
+    /// stopped wait left a server job or an unfinished upload, so the end of
+    /// the copy can still say so. It drops the counts, and the news that a job
+    /// was accepted: that is one file of a walk which still needs the
     /// connection, so the target must stay pinned.
     #[test]
-    fn the_stop_only_observer_forwards_a_server_job_that_continues() {
+    fn the_stop_only_observer_forwards_what_a_copy_left_on_the_server() {
         #[derive(Default)]
         struct Outer {
             continues: std::sync::atomic::AtomicBool,
+            upload_remains: std::sync::atomic::AtomicBool,
             counted: std::sync::atomic::AtomicUsize,
         }
         impl ServerCopyObserver for Outer {
@@ -6738,6 +6796,10 @@ mod tests {
                 self.continues
                     .store(true, std::sync::atomic::Ordering::SeqCst);
             }
+            fn unfinished_upload_remains(&self) {
+                self.upload_remains
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
             fn server_job_accepted(&self) {
                 self.counted
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -6750,6 +6812,13 @@ mod tests {
         adapter.server_job_accepted();
         adapter.server_job_continues();
         assert!(outer.continues.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!outer
+            .upload_remains
+            .load(std::sync::atomic::Ordering::SeqCst));
+        adapter.unfinished_upload_remains();
+        assert!(outer
+            .upload_remains
+            .load(std::sync::atomic::Ordering::SeqCst));
         assert_eq!(outer.counted.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 

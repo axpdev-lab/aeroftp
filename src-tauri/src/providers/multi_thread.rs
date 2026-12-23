@@ -1813,6 +1813,8 @@ where
     let r_ignored = server_ignored.clone();
     let r_first_error = first_error.clone();
     let r_report_progress = report_progress.clone();
+    // The graph runs each range on a task of its own.
+    let copy_stop = super::copy_stop::carrier();
 
     let runner: Arc<dyn DagNodeRunner> = Arc::new(move |node: TransferNode| -> NodeFuture {
         let ranges = r_ranges.clone();
@@ -1823,7 +1825,7 @@ where
         let server_ignored = r_ignored.clone();
         let first_error = r_first_error.clone();
         let report_progress = r_report_progress.clone();
-        Box::pin(async move {
+        Box::pin(copy_stop.carry(async move {
             let (start, end) = ranges[node.id];
             // Mirror the JoinSet path's pre-write cancel check.
             if cancel.is_cancelled() {
@@ -1874,7 +1876,7 @@ where
                     NodeOutcome::Failed(typed)
                 }
             }
-        })
+        }))
     });
 
     // Parent cancel token is the caller's; the executor creates a graph child
@@ -3282,6 +3284,35 @@ pub(crate) mod pin_server {
 mod tests {
     use super::*;
     use crate::providers::HttpResultExt;
+
+    /// CodeRabbit on #1752: so do the ranges a download graph runs (B2).
+    #[tokio::test]
+    async fn a_stop_is_seen_by_every_range_of_a_graph() {
+        use crate::providers::copy_stop::{fixture, stop_if_requested, stoppable};
+        let (_, seen) = fixture::serve(|_, _| fixture::reply(200, "")).await;
+        seen.press_stop();
+        let dir = tempfile::tempdir().unwrap();
+        let temp = dir.path().join("temp");
+        std::fs::write(&temp, b"contents").unwrap();
+        let download = run_ranges_via_graph(
+            &[(0, 3), (4, 7)],
+            &temp,
+            8,
+            2,
+            crate::providers::ProviderType::Backblaze,
+            crate::transfer_dag::EndpointIdentity::new("b2", "h", ""),
+            Arc::new(|_, _, _, _, _, _| async {
+                stop_if_requested().map(|()| ConcurrentRangeOutcome::Completed)
+            }),
+            CancellationToken::new(),
+            None,
+        );
+        let outcome = stoppable(seen.as_ref(), download).await;
+        assert!(
+            matches!(outcome, Err(ProviderError::Cancelled)),
+            "ranges ran on"
+        );
+    }
 
     /// Ranges and parts run on tasks of their own, which see the Stop of the
     /// copy they are a piece of.

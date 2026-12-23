@@ -202,6 +202,9 @@ pub struct SwiftProvider {
     config: SwiftConfig,
     client: Client,
     auth: Option<SwiftAuth>,
+    /// The tokens and storage URLs of the logins this session renewed: a remote
+    /// name can still repeat one, so they stay out of what is shown.
+    retired: Vec<(SecretString, String)>,
     container: String,
     current_path: String,
     connected: bool,
@@ -237,6 +240,7 @@ impl SwiftProvider {
             config,
             client,
             auth: None,
+            retired: Vec::new(),
             container: String::new(),
             current_path: "/".to_string(),
             connected: false,
@@ -494,6 +498,7 @@ impl SwiftProvider {
                 let storage_url = self.validate_storage_endpoint(&storage_url)?;
 
                 info!("Swift TempAuth OK: storage: {}", storage_url);
+                self.retire_auth();
                 self.auth = Some(SwiftAuth {
                     token: SecretString::from(token),
                     storage_url,
@@ -719,6 +724,7 @@ impl SwiftProvider {
                 let storage_url = self.validate_storage_endpoint(storage_url_str)?;
 
                 info!("Swift Keystone v2 OK: storage: {}", storage_url);
+                self.retire_auth();
                 self.auth = Some(SwiftAuth {
                     token: SecretString::from(token),
                     storage_url,
@@ -991,17 +997,52 @@ impl SwiftProvider {
         super::server_copy_progress::diagnostic_without(&text, &secrets)
     }
 
-    /// `text` with the storage URL withheld, and the token still to withhold.
+    /// End the current login, keeping what [`Self::withhold_session`] needs.
+    fn retire_auth(&mut self) {
+        let Some(auth) = self.auth.take() else {
+            return;
+        };
+        let known = self.retired.iter().any(|(token, storage_url)| {
+            token.expose_secret() == auth.token.expose_secret() && *storage_url == auth.storage_url
+        });
+        if !known {
+            self.retired.push((auth.token, auth.storage_url));
+        }
+    }
+
+    /// Every (token, storage URL) this session used, the current one first.
+    fn logins(&self) -> impl Iterator<Item = (&str, &str)> {
+        let current = self
+            .auth
+            .iter()
+            .map(|auth| (&auth.token, &auth.storage_url));
+        let retired = self.retired.iter().map(|(token, url)| (token, url));
+        current
+            .chain(retired)
+            .map(|(token, url)| (token.expose_secret(), url.as_str()))
+    }
+
+    /// `text` with the storage URLs withheld, and the tokens still to withhold.
     fn text_and_secrets(&self, text: &str) -> (String, Vec<String>) {
-        let Some(auth) = &self.auth else {
-            return (text.to_string(), Vec::new());
-        };
-        let text = if auth.storage_url.is_empty() {
-            text.to_string()
-        } else {
-            text.replace(auth.storage_url.as_str(), "[storage]")
-        };
-        (text, vec![auth.token.expose_secret().to_string()])
+        let mut text = text.to_string();
+        let mut secrets = Vec::new();
+        for (token, storage_url) in self.logins() {
+            if !storage_url.is_empty() {
+                text = text.replace(storage_url, "[storage]");
+            }
+            secrets.push(token.to_string());
+        }
+        (text, secrets)
+    }
+
+    /// Logs a stopped folder copy. `from` can repeat a session value, so the
+    /// line is withheld too; it is returned so that a test can read it.
+    fn log_stopped_copy(&self, from: &str, copied: usize, total: usize) -> String {
+        let line = self.withhold_session(&format!(
+            "Server copy of {from} stopped after {copied} of {total} objects"
+        ));
+        info!("{line}");
+        line
     }
 
     /// [`Self::withhold_session`] over the text an error carries.
@@ -1123,6 +1164,9 @@ impl SwiftProvider {
     async fn names_under(&mut self, prefix: &str) -> Result<Vec<String>, ProviderError> {
         let base = format!("{}/{}", self.storage_url()?, self.container);
         let mut names = Vec::new();
+        // A server can repeat a row it already sent, the marker's above all:
+        // copied twice, an object would look like someone else's.
+        let mut seen = std::collections::HashSet::new();
         let mut marker = String::new();
         loop {
             let mut url = format!(
@@ -1161,7 +1205,7 @@ impl SwiftProvider {
                     "Listing {prefix}/ did not move past {marker}: the copy was not started"
                 )));
             }
-            names.extend(page);
+            names.extend(page.into_iter().filter(|name| seen.insert(name.clone())));
             marker = last;
         }
         Ok(names)
@@ -1218,7 +1262,7 @@ impl SwiftProvider {
         observer.planned(total as u64, None);
         for (copied, name) in names.iter().enumerate() {
             if observer.should_stop() {
-                info!("Server copy of {from} stopped after {copied} of {total} objects");
+                self.log_stopped_copy(from, copied, total);
                 return Err(ProviderError::Cancelled);
             }
             let rest = &name[from.len() + 1..];
@@ -1232,7 +1276,7 @@ impl SwiftProvider {
                 // A Stop pressed during the look ends the walk before this
                 // object is asked for.
                 Ok(false) if observer.should_stop() => {
-                    info!("Server copy of {from} stopped after {copied} of {total} objects");
+                    self.log_stopped_copy(from, copied, total);
                     return Err(ProviderError::Cancelled);
                 }
                 Ok(false) => match self.copy_object(name, &target).await {
@@ -1254,7 +1298,7 @@ impl SwiftProvider {
             // A Stop while a refused request waited is a stop, not a failed
             // object: the refused write was not sent again.
             if matches!(outcome, Err(ProviderError::Cancelled)) {
-                info!("Server copy of {from} stopped after {copied} of {total} objects");
+                self.log_stopped_copy(from, copied, total);
                 return Err(ProviderError::Cancelled);
             }
             if let Err(error) = outcome {
@@ -1655,7 +1699,7 @@ impl StorageProvider for SwiftProvider {
     }
 
     async fn disconnect(&mut self) -> Result<(), ProviderError> {
-        self.auth = None;
+        self.retire_auth();
         self.connected = false;
         Ok(())
     }
@@ -2348,13 +2392,10 @@ impl StorageProvider for SwiftProvider {
     }
 
     fn session_values(&self) -> Option<Vec<String>> {
-        let values = self.auth.as_ref().map(|auth| {
-            vec![
-                auth.storage_url.clone(),
-                auth.token.expose_secret().to_string(),
-            ]
-        });
-        Some(values.unwrap_or_default())
+        let values = self
+            .logins()
+            .flat_map(|(token, url)| [url.to_string(), token.to_string()]);
+        Some(values.collect())
     }
 
     fn supports_server_side_copy(&self) -> bool {
@@ -4614,5 +4655,98 @@ mod tests {
             "{outcome:?}"
         );
         assert_eq!(seen.count("PUT /v1/AUTH_a/c/e/b.txt"), 2);
+    }
+
+    /// CodeRabbit on #1752: the token of a login renewed during the session is
+    /// still withheld, from what is shown, from the values an event checks and
+    /// from the log of a stopped copy.
+    #[tokio::test]
+    async fn a_retired_session_token_stays_withheld() {
+        let mut provider = cleartext_opted_in_provider();
+        for token in ["tok-OLD-123456", "tok-OLD-123456", "tok-NEW-123456"] {
+            provider.retire_auth();
+            provider.auth = Some(SwiftAuth {
+                token: SecretString::from(token.to_string()),
+                storage_url: format!("http://h/{token}"),
+                obtained_at: Instant::now(),
+            });
+        }
+        assert_eq!(provider.retired.len(), 1);
+        for token in ["tok-OLD-123456", "tok-NEW-123456"] {
+            let shown = provider.withhold_session(&format!("d/{token} failed"));
+            assert_eq!(shown, "d/[REDACTED] failed");
+            let line = provider.log_stopped_copy(&format!("d/{token}"), 1, 2);
+            assert!(!line.contains(token), "{line}");
+            let values = provider.session_values().unwrap();
+            assert!(values.contains(&token.to_string()));
+        }
+        provider.disconnect().await.unwrap();
+        let shown = provider.withhold_session("d/tok-NEW-123456");
+        assert_eq!(shown, "d/[REDACTED]");
+    }
+
+    /// A new login during a copy retires the old token by itself.
+    #[tokio::test]
+    async fn a_renewed_login_retires_the_token_before_it() {
+        use crate::providers::copy_stop::fixture;
+        let (origin, _) = fixture::serve(|_, _| {
+            let mut answer = fixture::reply(200, "");
+            let headers = answer.headers_mut();
+            headers.insert("x-storage-url", "http://127.0.0.1/v1/a".parse().unwrap());
+            headers.insert("x-auth-token", "tok-NEW-123456".parse().unwrap());
+            answer
+        })
+        .await;
+        let mut provider = cleartext_opted_in_provider();
+        provider.auth = Some(SwiftAuth {
+            token: SecretString::from("tok-OLD-123456".to_string()),
+            storage_url: format!("{origin}/v1/AUTH_a"),
+            obtained_at: Instant::now(),
+        });
+        provider.auth_tempauth_v1(&origin).await.expect("login");
+        assert_eq!(
+            provider.withhold_session("tok-OLD-123456 tok-NEW-123456"),
+            "[REDACTED] [REDACTED]"
+        );
+    }
+
+    /// CodeRabbit on #1752: a page that repeats the row of its marker does not
+    /// make the copy meet its own object and stop there.
+    #[tokio::test]
+    async fn a_repeated_listing_row_is_copied_once() {
+        use crate::providers::copy_stop::fixture;
+        let (base, seen) = fixture::serve(|request, nth| {
+            if request.starts_with("HEAD") {
+                // The look before each write: there once it was written.
+                let written = nth > 1 && request.contains("/c/e/");
+                return fixture::reply(if written { 200 } else { 404 }, "");
+            }
+            if request.starts_with("PUT") {
+                return fixture::reply(201, "");
+            }
+            let page = if !request.contains("prefix=d") || request.contains("marker=d%2Fc") {
+                "[]"
+            } else if request.contains("marker=d%2Fb") {
+                r#"[{"name":"d/b","bytes":1},{"name":"d/c","bytes":1}]"#
+            } else {
+                r#"[{"name":"d/a","bytes":1},{"name":"d/b","bytes":1}]"#
+            };
+            fixture::reply(200, page)
+        })
+        .await;
+        let mut provider = cleartext_opted_in_provider();
+        provider.auth = Some(SwiftAuth {
+            token: SecretString::from("test-token".to_string()),
+            storage_url: format!("{base}/v1/AUTH_a"),
+            obtained_at: Instant::now(),
+        });
+        provider.container = "c".to_string();
+        provider
+            .server_side_copy_observed("/d", "/e", seen.as_ref())
+            .await
+            .expect("copied");
+        for name in ["a", "b", "c"] {
+            assert_eq!(seen.count(&format!("PUT /v1/AUTH_a/c/e/{name}")), 1);
+        }
     }
 }

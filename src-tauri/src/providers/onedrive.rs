@@ -3700,6 +3700,8 @@ enum MonitorRead {
     Redirect(Option<String>, Option<serde_json::Value>),
     /// A JSON answer, or `None` when it could not be read in time.
     Answer(Option<serde_json::Value>),
+    /// Graph asked for this wait (`Retry-After`) before the next read.
+    Throttled(std::time::Duration),
 }
 
 /// Whether a monitor redirect goes to a drive item: its path, whatever the
@@ -3840,6 +3842,12 @@ async fn wait_for_copy_monitor(
                 Ok(response) if response.status().is_success() => {
                     MonitorRead::Answer(response.json::<serde_json::Value>().await.ok())
                 }
+                Ok(response) if onedrive_is_rate_limited(response.status().as_u16()) => {
+                    match super::http_retry::parse_retry_after(&response) {
+                        Some(delay) => MonitorRead::Throttled(delay),
+                        None => MonitorRead::Answer(None),
+                    }
+                }
                 Ok(_) | Err(_) => MonitorRead::Answer(None),
             }
         };
@@ -3869,6 +3877,23 @@ async fn wait_for_copy_monitor(
             // there completes the copy, and no status reads as unreadable.
             MonitorRead::Redirect(_, body) => body,
             MonitorRead::Answer(answer) => answer,
+            // Not a failed read: it is repeated when Graph says so, for as
+            // long as a job that does not move is waited for.
+            MonitorRead::Throttled(delay) => {
+                if unchanged_since.elapsed() >= COPY_MONITOR_STALL {
+                    return Err(ProviderError::Other(format!(
+                        "Stopped waiting for the copy: the server has not let its progress be read for {} minutes, and may still complete it",
+                        COPY_MONITOR_STALL.as_secs() / 60
+                    )));
+                }
+                tokio::select! {
+                    () = super::copy_stop::stop_asked(observer) => {
+                        observer.server_job_continues();
+                        return Err(ProviderError::Cancelled);
+                    }
+                    () = tokio::time::sleep(delay) => continue,
+                }
+            }
         };
         match answer.as_ref().and_then(|a| a["status"].as_str()) {
             Some("completed") => return Ok(()),
@@ -4282,6 +4307,12 @@ mod tests {
                                             Result<bytes::Bytes, std::io::Error>,
                                         >(),
                                     ))
+                                    .unwrap(),
+                                // Throttled, with the wait Graph asks for.
+                                429 => axum::response::Response::builder()
+                                    .status(429)
+                                    .header("Retry-After", "1")
+                                    .body(axum::body::Body::empty())
                                     .unwrap(),
                                 // A redirect with a body and no `Location`.
                                 NO_LOCATION => axum::response::Response::builder()
@@ -4737,6 +4768,52 @@ mod tests {
             reads.load(std::sync::atomic::Ordering::SeqCst),
             super::COPY_MONITOR_FAILURES as usize
         );
+    }
+
+    /// CodeRabbit on #1752: a throttled monitor is read again after the wait
+    /// Graph asks for, not at the usual pace; a throttle that never ends does
+    /// not hold the copy, and a Stop ends the wait at once.
+    #[tokio::test]
+    async fn a_throttled_monitor_is_read_again_when_graph_says_so() {
+        use std::sync::atomic::Ordering;
+        const ASKED: std::time::Duration = std::time::Duration::from_secs(1);
+        let done = (200, r#"{"status":"completed"}"#);
+        let (mut p, reads, _) = copy_double(vec![(429, ""), done]).await;
+        let started = std::time::Instant::now();
+        p.server_side_copy("/a.txt", "/b.txt")
+            .await
+            .expect("completed after the throttle");
+        assert!(started.elapsed() >= ASKED, "{:?}", started.elapsed());
+        assert_eq!(reads.load(Ordering::SeqCst), 2);
+
+        let (mut p, _, _) = copy_double(vec![(429, "")]).await;
+        let error = p
+            .server_side_copy("/a.txt", "/b.txt")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("Stopped waiting for the copy"), "{error}");
+        assert!(error.contains("may still complete it"), "{error}");
+
+        let (_, seen) = crate::providers::copy_stop::fixture::serve(|_, _| {
+            crate::providers::copy_stop::fixture::reply(200, "")
+        })
+        .await;
+        let (mut p, reads, _) = copy_double(vec![(429, ""), done]).await;
+        let press = async {
+            while reads.load(Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+            seen.press_stop();
+        };
+        let copy = p.server_side_copy_observed("/a.txt", "/b.txt", seen.as_ref());
+        let (outcome, ()) = tokio::join!(copy, press);
+        assert!(
+            matches!(outcome, Err(ProviderError::Cancelled)),
+            "{outcome:?}"
+        );
+        assert_eq!(seen.continues.load(Ordering::SeqCst), 1);
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
     }
 
     /// Quick F8: a job that keeps answering the same non-final state ends

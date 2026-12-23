@@ -4722,8 +4722,8 @@
             "deleteFile": "Ištrinti \"{name}\"?",
             "newFolder": "Naujas aplankas",
             "selectFilesToUpload": "Pasirinkite failus įkėlimui",
-            "deleteOneFile": "Ar ištrinti failą „{name}\"?",
-            "deleteOneFolder": "Ar ištrinti aplanką „{name}\"?",
+            "deleteOneFile": "Ar ištrinti failą „{name}“?",
+            "deleteOneFolder": "Ar ištrinti aplanką „{name}“?",
             "deleteFiles": "Ar ištrinti failus ({count})?",
             "deleteFolders": "Ar ištrinti aplankus ({count})?",
             "deleteFilesAndFolders": "Ar ištrinti failus ({files}) ir aplankus ({folders})?"

@@ -381,6 +381,8 @@ where
     Fut: std::future::Future<Output = Result<reqwest::RequestBuilder, E>>,
     C: FnMut(reqwest::Error) -> E,
 {
+    // As in `send_with_retry_replayable`: the refusal the next attempt answers.
+    let mut refused: Option<Result<Response, reqwest::Error>> = None;
     loop {
         let attempt = config.max_retries.saturating_sub(*remaining_retries);
         // The same toll as the shared wrapper, including a definite refusal.
@@ -391,6 +393,13 @@ where
             Ok(request) => request,
             Err(error) => return Err(on_transport(error)),
         };
+        // The limiter and `build` wait too: a Stop pressed meanwhile is seen
+        // here, right before the write.
+        if let Some(refusal) = refused.take() {
+            if super::copy_stop::stop_requested() {
+                return super::copy_stop::keep_refusal(refusal).map_err(on_transport);
+            }
+        }
         let method = request.method().clone();
         let attempt_start = std::time::Instant::now();
         match attempt_client.execute(request).await {
@@ -410,6 +419,7 @@ where
                             return super::copy_stop::keep_refusal(Ok(response))
                                 .map_err(on_transport);
                         }
+                        refused = Some(Ok(response));
                         continue;
                     }
                     drop(response);
@@ -429,6 +439,7 @@ where
                     if super::copy_stop::stopped_during(calculate_delay(attempt, config)).await {
                         return super::copy_stop::keep_refusal(Err(error)).map_err(on_transport);
                     }
+                    refused = super::copy_stop::in_copy().then_some(Err(error));
                     continue;
                 }
                 return Err(on_transport(error));

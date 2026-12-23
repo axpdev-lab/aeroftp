@@ -4937,6 +4937,10 @@ impl StorageProvider for ZohoWorkdriveProvider {
 
         let file = found.ok_or_else(|| ProviderError::NotFound(from.to_string()))?;
 
+        // Before anything is written, as for `rename`: the copy gets its name
+        // in a second call, and a taken one would leave it under another.
+        super::refuse_occupied_destination(self, from, to).await?;
+
         // Resolve destination folder
         let to_path = to.trim_matches('/');
         let dest_parent = if let Some(pos) = to_path.rfind('/') {
@@ -8113,7 +8117,7 @@ mod tests {
         ZohoWorkdriveProvider,
         std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     ) {
-        let listing = r#"{"data":[{"id":"F","attributes":{"name":"a.txt","type":"file"}}]}"#;
+        let listing = r#"{"data":[{"id":"F","attributes":{"name":"a.txt","type":"file"}},{"id":"SUB","attributes":{"name":"sub","type":"folder"}}]}"#;
         let renames: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
         let seen = std::sync::Arc::clone(&renames);
         let app = axum::Router::new()
@@ -8128,6 +8132,16 @@ mod tests {
             .route(
                 "/workdrive/api/v1/files/F/copy",
                 axum::routing::post(move || async move { copy_answer }),
+            )
+            .route(
+                "/workdrive/api/v1/files/SUB/files",
+                axum::routing::get(|| async { r#"{"data":[]}"# }),
+            )
+            .route(
+                "/workdrive/api/v1/files/SUB",
+                axum::routing::get(|| async {
+                    r#"{"data":{"id":"SUB","attributes":{"name":"sub","type":"folder","parent_id":"ROOT","status":"1"}}}"#
+                }),
             )
             .route(
                 "/workdrive/api/v1/files/{id}",
@@ -8253,11 +8267,34 @@ mod tests {
 
     #[tokio::test]
     async fn a_copy_that_keeps_its_name_sends_no_rename() {
-        // The leaf is what decides: the same name needs no rename, wherever
-        // the copy lands (the double has one folder).
         let (mut p, renames) = copy_double(r#"{"data":[{"id":"C"}]}"#).await;
-        p.server_side_copy("/a.txt", "/a.txt").await.unwrap();
+        p.server_side_copy("/a.txt", "/sub/a.txt").await.unwrap();
         assert!(renames.lock().unwrap().is_empty());
+    }
+
+    /// CodeRabbit on #1752: a taken name is refused before the copy is made,
+    /// under a new name and under the source's own.
+    #[tokio::test]
+    async fn a_copy_onto_a_taken_name_makes_no_copy() {
+        use crate::providers::copy_stop::fixture;
+        let listing = r#"{"data":[{"id":"F","attributes":{"name":"a.txt","type":"file"}},{"id":"G","attributes":{"name":"b.txt","type":"file"}}]}"#;
+        let (base, seen) = fixture::serve(move |request, _| {
+            let copied = r#"{"data":[{"id":"C","attributes":{"name":"a.txt"}}]}"#;
+            let copy = request.starts_with("POST");
+            fixture::reply(200, if copy { copied } else { listing })
+        })
+        .await;
+        let (mut p, _) = copy_double("").await;
+        p.endpoint_override = Some(base);
+        for (to, taken) in [("/b.txt", true), ("/a.txt", true), ("/c.txt", false)] {
+            let outcome = p.server_side_copy("/a.txt", to).await;
+            assert_eq!(
+                matches!(outcome, Err(ProviderError::AlreadyExists(_))),
+                taken,
+                "{to}: {outcome:?}"
+            );
+            assert_eq!(seen.count("POST"), usize::from(!taken), "{to}");
+        }
     }
 
     #[tokio::test]
