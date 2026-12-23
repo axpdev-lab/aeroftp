@@ -788,6 +788,12 @@ async fn check_resume(
     if !record.is_for(source, destination) {
         return ResumeCheck::Whole;
     }
+    // Nothing the server says can make this record prove anything, so it is not
+    // asked: one that ends the session at the question would otherwise turn
+    // every resume into an error, where a plain upload goes through.
+    if record.remote_before == RemoteBefore::Unknown {
+        return ResumeCheck::Whole;
+    }
     let r = match provider.size(remote_path).await {
         Ok(r) => r,
         Err(e) => {

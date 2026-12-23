@@ -12304,8 +12304,8 @@ mod transfer_verdict_tests {
 
     /// Before a large upload the server is asked what it holds, for the resume
     /// record. One that ends every session at that question, but takes files,
-    /// must still get the file: the upload dials again instead of starting on
-    /// the session that is gone.
+    /// must still get the file, also when a resume is asked for: the upload
+    /// dials again instead of starting on the session that is gone.
     #[tokio::test]
     async fn an_upload_does_not_start_on_the_session_its_questions_ended() {
         use crate::upload_resume::{plan_upload, UploadAction, UploadResumeStore};
@@ -12349,6 +12349,12 @@ mod transfer_verdict_tests {
             let stored = log.contains(&format!("stored {length}"));
             if sent.is_err() || !stored || (ends_at == "SIZE" && asked < 2) {
                 failures.push(format!("{case}: {sent:?}, asked {asked}, stored: {stored}"));
+            }
+            // Its record, left as by a cut upload, knows nothing about the
+            // remote, so a resume goes whole too and does not end in an error.
+            let resumed = plan_upload(&mut provider, Some(&store), local, "/x.bin", true).await;
+            if !matches!(&resumed, Ok(plan) if matches!(plan.action, UploadAction::Whole)) {
+                failures.push(format!("{case}, then a resume: {resumed:?}"));
             }
         }
         assert!(failures.is_empty(), "{failures:#?}");
