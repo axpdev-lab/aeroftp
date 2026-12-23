@@ -4761,15 +4761,19 @@ const App: React.FC = () => {
     })();
   };
 
-  // Check provider capabilities when connected
+  // Check provider capabilities when connected. Not while the active tab is
+  // still connecting: the backend then holds the tab being left, and its
+  // answer would show here. switchSession reads them when it ends.
   useEffect(() => {
     if (isConnected) {
+      if (sessions.find(s => s.id === activeSessionId)?.status === 'connecting') return;
       void refreshProviderCaps();
       setLockedFiles(new Map());
     } else {
       providerCapsVersionRef.current++;
       setProviderCaps({ versions: false, versionDelete: false, versionRestore: false, thumbnails: false, permissions: false, locking: false });
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- a tab's status is read when the connection changes, not watched
   }, [isConnected, liveConnectionParams.protocol]);
 
   // Keep-Alive: Send periodic pings to prevent connection timeout
