@@ -604,8 +604,7 @@ pub struct VerifiedLocalProof {
     /// captured from the verified file handle.
     pub file_index: Option<u64>,
     /// NTFS USN observed on the verified file handle. `None` or `Some(0)` is
-    /// never treated as an authoritative USN match because `CfSetInSyncState`
-    /// treats zero as NULL.
+    /// never treated as an authoritative USN match: zero names no record.
     pub usn: Option<i64>,
     /// SHA-256 content digest captured under a protected handle when no NTFS
     /// USN is available (exFAT, FAT32, SMB shares, Unix tests) and for
@@ -615,7 +614,7 @@ pub struct VerifiedLocalProof {
 
 impl VerifiedLocalProof {
     /// True when this proof carries a usable, non-zero NTFS USN together with
-    /// file identity so Windows CFAPI can validate it atomically.
+    /// file identity, so the certification can compare it on its own handle.
     pub fn has_authoritative_windows_proof(&self) -> bool {
         self.volume_serial.is_some() && self.file_index.is_some() && self.usn.is_some_and(|u| u > 0)
     }
