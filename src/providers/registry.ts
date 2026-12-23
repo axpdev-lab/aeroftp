@@ -1411,6 +1411,12 @@ export const PROVIDERS: ProviderConfig[] = [
         icon: 'Cloud',
         color: '#84CC16',
         stable: true,
+        // Neon accepted AeroFTP in its Open Source Program (2026-12). The
+        // direct-contact line is set ahead of the dev contact requested from
+        // the program team (owner, 2026-12-22): if that contact is not in
+        // place before the release tag, drop contactVerified here.
+        sponsorProgram: 'Neon Open Source Program',
+        contactVerified: true,
         fields: [
             { ...COMMON_FIELDS.accessKeyId, helpText: 'Neon Console → Storage → Connect → S3 credentials (or `neon credentials create --scope storage:read --scope storage:write`)' },
             { ...COMMON_FIELDS.secretAccessKey, helpText: 'Shown once when the S3 credentials are created' },

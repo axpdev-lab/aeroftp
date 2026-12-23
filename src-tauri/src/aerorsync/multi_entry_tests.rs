@@ -5082,7 +5082,7 @@ mod b3_2_reactive {
             let block = crate::aerorsync::delta_engine::compute_block_size(len as u64);
             signed_head_with(
                 len,
-                crate::aerorsync::tree_driver::tree_s2length(len as u64, block as u64),
+                crate::aerorsync::tree_driver::signature_s2length(len as u64, block as u64),
             )
         }
 

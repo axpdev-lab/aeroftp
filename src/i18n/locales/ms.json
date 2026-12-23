@@ -2288,7 +2288,8 @@
             "discoverMegacmdWebdav": "Jambatan WebDAV tempatan ke MEGA melalui CLI rasmi MEGAcmd. Tanpa nama, berjalan pada 127.0.0.1.",
             "discoverOpenDriveWebdav": "Storan awan OpenDrive melalui WebDAV",
             "discoverS3Drive": "Awan serasi S3 yang dibina atas Storj (12 GB percuma). Kuota storan tidak didedahkan oleh API S3 standard.",
-            "discoverYandexDiskWebdav": "Storan awan Yandex Disk melalui WebDAV (5 GB percuma)"
+            "discoverYandexDiskWebdav": "Storan awan Yandex Disk melalui WebDAV (5 GB percuma)",
+            "sponsorProgram": "{provider} menyokong AeroFTP melalui {program}."
         },
         "shortcuts": {
             "title": "Pintasan Papan Kekunci",

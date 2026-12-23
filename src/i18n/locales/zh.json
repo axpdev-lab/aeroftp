@@ -2288,7 +2288,8 @@
             "discoverMegacmdWebdav": "通过官方 MEGAcmd CLI 连接 MEGA 的本地 WebDAV 桥接。匿名，在 127.0.0.1 上运行。",
             "discoverOpenDriveWebdav": "通过 WebDAV 访问 OpenDrive 云存储",
             "discoverS3Drive": "基于 Storj 构建的 S3 兼容云（12 GB 免费）。标准 S3 API 不提供存储配额信息。",
-            "discoverYandexDiskWebdav": "通过 WebDAV 访问 Yandex Disk 云存储（5 GB 免费）"
+            "discoverYandexDiskWebdav": "通过 WebDAV 访问 Yandex Disk 云存储（5 GB 免费）",
+            "sponsorProgram": "{provider} 通过 {program} 支持 AeroFTP。"
         },
         "shortcuts": {
             "title": "键盘快捷键",

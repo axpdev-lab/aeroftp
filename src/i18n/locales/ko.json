@@ -2288,7 +2288,8 @@
             "discoverMegacmdWebdav": "공식 MEGAcmd CLI를 통한 MEGA 로컬 WebDAV 브리지입니다. 익명, 127.0.0.1에서 실행됩니다.",
             "discoverOpenDriveWebdav": "WebDAV를 통한 OpenDrive 클라우드 스토리지",
             "discoverS3Drive": "Storj 기반 S3 호환 클라우드 (12 GB 무료). 저장 용량 할당량은 표준 S3 API로 제공되지 않습니다.",
-            "discoverYandexDiskWebdav": "WebDAV를 통한 Yandex Disk 클라우드 스토리지 (5 GB 무료)"
+            "discoverYandexDiskWebdav": "WebDAV를 통한 Yandex Disk 클라우드 스토리지 (5 GB 무료)",
+            "sponsorProgram": "{provider}은(는) {program}을(를) 통해 AeroFTP를 지원합니다."
         },
         "shortcuts": {
             "title": "단축키",

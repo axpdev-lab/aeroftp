@@ -1094,7 +1094,7 @@ struct BasisSignature {
 /// below `SHORT_SUM_LENGTH` (2) nor above `SUM_LENGTH` (16). A redo signs
 /// with the full `SUM_LENGTH` instead (generator.c:2159,
 /// `csum_length = SUM_LENGTH`).
-pub(crate) fn tree_s2length(len: u64, blength: u64) -> i32 {
+pub(crate) fn signature_s2length(len: u64, blength: u64) -> i32 {
     const BLOCKSUM_BIAS: i32 = 10;
     let mut b = BLOCKSUM_BIAS;
     let mut l = len;
@@ -4216,7 +4216,7 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
     /// negotiated block algo truncated to s2length), read through a bounded
     /// buffer one block at a time; the signature table, as in the
     /// single-file path, grows with the block count. The s2length is
-    /// rsync's for the file and block size ([`tree_s2length`]), or the full
+    /// rsync's for the file and block size ([`signature_s2length`]), or the full
     /// `SUM_LENGTH` for a `redo`, never more than the algo's sum. Returns
     /// the descriptor as the signed basis with its signed length, the block
     /// size, the request's sum_head and blocks and every block's full sum;
@@ -4238,7 +4238,7 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
         let s2length = if redo {
             TREE_SUM_LENGTH
         } else {
-            tree_s2length(len, block_size as u64)
+            signature_s2length(len, block_size as u64)
         }
         .min(i32::try_from(strong_len).unwrap_or(TREE_SUM_LENGTH));
         let mut blocks = Vec::new();
@@ -6268,7 +6268,7 @@ mod tests {
         ];
         for (len, blength, s2) in rsync {
             assert_eq!(
-                tree_s2length(len, blength),
+                signature_s2length(len, blength),
                 s2,
                 "len {len} blength {blength}"
             );
@@ -6360,7 +6360,7 @@ mod tests {
             .expect("the basis is signed");
         assert_eq!(block_size, adapter.compute_block_size(data.len() as u64));
         let expected = adapter.build_signatures(&data, block_size);
-        let s2 = tree_s2length(data.len() as u64, block_size as u64);
+        let s2 = signature_s2length(data.len() as u64, block_size as u64);
         assert_eq!(head.count as usize, expected.len());
         assert_eq!(head.block_length as usize, block_size);
         assert_eq!(head.checksum_length, s2);
