@@ -59,7 +59,8 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 use windows::Win32::System::Ioctl::{
-    FSCTL_READ_FILE_USN_DATA, USN_RECORD_COMMON_HEADER, USN_RECORD_V2, USN_RECORD_V3,
+    FSCTL_READ_FILE_USN_DATA, FSCTL_WRITE_USN_CLOSE_RECORD, USN_RECORD_COMMON_HEADER,
+    USN_RECORD_V2, USN_RECORD_V3,
 };
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::SystemServices::IO_REPARSE_TAG_CLOUD;
@@ -554,6 +555,14 @@ fn tests_hide_placeholder_calls() -> bool {
 /// return `(proof, is_dir, is_placeholder)`, the last `None` when Windows may be
 /// hiding placeholders from us.
 fn read_handle_proof(handle: HANDLE) -> Option<(VerifiedLocalProof, bool, Option<bool>)> {
+    read_handle_proof_with(handle, read_handle_usn)
+}
+
+/// [`read_handle_proof`] with the USN read by `read_usn`.
+fn read_handle_proof_with(
+    handle: HANDLE,
+    read_usn: fn(HANDLE) -> Option<i64>,
+) -> Option<(VerifiedLocalProof, bool, Option<bool>)> {
     // Without it a cloud placeholder may read as a plain file: that is reported
     // as not known below, and everything else here reads the same.
     let exposed = ExposedPlaceholders::on_this_thread();
@@ -595,7 +604,7 @@ fn read_handle_proof(handle: HANDLE) -> Option<(VerifiedLocalProof, bool, Option
         info.ftLastWriteTime.dwHighDateTime,
     );
     let file_index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
-    let usn = read_handle_usn(handle);
+    let usn = read_usn(handle);
     Some((
         VerifiedLocalProof {
             size,
@@ -669,43 +678,141 @@ pub(crate) fn capture_local_proof(path: &Path) -> Option<VerifiedLocalProof> {
     Some(proof)
 }
 
-/// Atomically verify `expected` on a write/delete-exclusive (`FILE_SHARE_READ`)
-/// no-follow handle, optionally apply `new_mtime` via `FileBasicInfo` on that
-/// same handle, and read the resulting NTFS USN before releasing the handle.
-/// Returns `None` if the file diverged or could not be locked/verified.
-pub(crate) fn stamp_mtime_and_verify_proof(
-    path: &Path,
-    expected: &VerifiedLocalProof,
-    new_mtime: Option<chrono::DateTime<chrono::Utc>>,
-) -> Option<(VerifiedLocalProof, Option<chrono::DateTime<chrono::Utc>>)> {
+/// What [`stamp_mtime_and_verify_proof`] left on an uploaded file.
+#[derive(Debug)]
+pub(crate) enum UploadStampOutcome {
+    /// The file is the version that was sent: `proof` names it as it stays on
+    /// disk once every handle of ours is closed.
+    Verified {
+        proof: VerifiedLocalProof,
+        stamped: Option<chrono::DateTime<chrono::Utc>>,
+    },
+    /// The file was the version that was sent and `stamped` says which time
+    /// was written on it, but no proof could be obtained: another program
+    /// holds it open for writing, the volume keeps no USN (exFAT, FAT32, a
+    /// network share), or the close record could not be written. The caller
+    /// records the time, never a certification.
+    Unproven {
+        stamped: Option<chrono::DateTime<chrono::Utc>>,
+    },
+    /// The file is no longer the version that was sent, or could not be read.
+    /// Nothing was written on it.
+    Diverged,
+}
+
+/// Open an uploaded file, no-follow, to stamp and prove it. The second value
+/// says whether the handle keeps writers, renames and deletes out: Windows
+/// checks share modes only for handles that ask for data or delete access, so
+/// `FILE_SHARE_READ` protects nothing unless `FILE_READ_DATA` is requested too.
+/// When another program already writes to the file that handle is refused, and
+/// an attribute-only one is returned instead.
+fn open_uploaded_file(path: &Path, stamps: bool) -> Option<(SafeHandle, bool)> {
     let h_path = path_hstring(path).ok()?;
-    let access = if new_mtime.is_some() {
+    let attributes = if stamps {
         FILE_READ_ATTRIBUTES.0 | FILE_WRITE_ATTRIBUTES.0
     } else {
         FILE_READ_ATTRIBUTES.0
     };
-    // SAFETY: h_path is alive, FILE_SHARE_READ prevents concurrent writers or
-    // renames/deletes while we verify and optionally stamp LastWriteTime.
-    let raw = unsafe {
-        CreateFileW(
-            &h_path,
-            access,
-            FILE_SHARE_READ,
+    let open = |access: u32| {
+        // SAFETY: h_path is alive for the call, OPEN_EXISTING neither creates
+        // nor truncates, and the handle is moved into SafeHandle at once.
+        unsafe {
+            CreateFileW(
+                &h_path,
+                access,
+                FILE_SHARE_READ,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAG_OPEN_REPARSE_POINT,
+                None,
+            )
+        }
+        .ok()
+        .map(SafeHandle)
+    };
+    match open(attributes | FILE_READ_DATA.0 | SYNCHRONIZE.0) {
+        Some(handle) => Some((handle, true)),
+        None => open(attributes).map(|handle| (handle, false)),
+    }
+}
+
+/// Have NTFS write now the USN close record it would otherwise write when
+/// `handle` closes. A handle that changed a file leaves one more record at
+/// close, so a USN read before it is already old once the handle is gone.
+/// False when the volume keeps no USN journal.
+fn write_usn_close_record(handle: HANDLE) -> bool {
+    let mut usn: i64 = 0;
+    let mut bytes_returned: u32 = 0;
+    // SAFETY: handle is a live file handle, usn is a writable, aligned i64
+    // whose size is passed, and bytes_returned is a valid out-parameter.
+    unsafe {
+        DeviceIoControl(
+            handle,
+            FSCTL_WRITE_USN_CLOSE_RECORD,
             None,
-            OPEN_EXISTING,
-            FILE_FLAG_OPEN_REPARSE_POINT,
+            0,
+            Some(&mut usn as *mut _ as *mut core::ffi::c_void),
+            core::mem::size_of::<i64>() as u32,
+            Some(&mut bytes_returned),
             None,
         )
-        .ok()?
+    }
+    .is_ok()
+}
+
+/// Verify that `path` is still the `expected` version, optionally apply
+/// `new_mtime` via `FileBasicInfo`, and prove the result, all on one no-follow
+/// handle that keeps writers out (see [`open_uploaded_file`]). The close record
+/// is written before the USN is read, so the proof still names the file after
+/// the handle closes.
+///
+/// A file another program holds open for writing is still checked and stamped,
+/// so the baseline agrees with the remote's time, but it gets no proof. Nor
+/// does a file on a volume without USNs: there its content is compared with the
+/// digest taken when it was sent, which only a handle that keeps writers out
+/// can do, so one that is being written counts as changed.
+pub(crate) fn stamp_mtime_and_verify_proof(
+    path: &Path,
+    expected: &VerifiedLocalProof,
+    new_mtime: Option<chrono::DateTime<chrono::Utc>>,
+) -> UploadStampOutcome {
+    stamp_and_prove_with(
+        path,
+        expected,
+        new_mtime,
+        read_handle_usn,
+        write_usn_close_record,
+    )
+}
+
+/// [`stamp_mtime_and_verify_proof`] with the two calls that depend on the
+/// volume's USN journal passed in.
+fn stamp_and_prove_with(
+    path: &Path,
+    expected: &VerifiedLocalProof,
+    new_mtime: Option<chrono::DateTime<chrono::Utc>>,
+    read_usn: fn(HANDLE) -> Option<i64>,
+    write_close_record: fn(HANDLE) -> bool,
+) -> UploadStampOutcome {
+    let Some((handle, writers_kept_out)) = open_uploaded_file(path, new_mtime.is_some()) else {
+        return UploadStampOutcome::Diverged;
     };
-    let handle = SafeHandle(raw);
-    let (current, is_dir, _) = read_handle_proof(handle.0)?;
-    if is_dir
-        || !expected.matches_identity_and_version(&current)
-        || expected.usn.is_none()
-        || current.usn != expected.usn
-    {
-        return None;
+    let Some((mut current, is_dir, _)) = read_handle_proof_with(handle.0, read_usn) else {
+        return UploadStampOutcome::Diverged;
+    };
+    if is_dir || current.usn != expected.usn {
+        return UploadStampOutcome::Diverged;
+    }
+    if current.usn.is_none() {
+        current.content_sha256 = writers_kept_out
+            .then(|| hash_handle_sha256(handle.0).ok())
+            .flatten();
+        if current.content_sha256.is_none() || current.content_sha256 != expected.content_sha256 {
+            return UploadStampOutcome::Diverged;
+        }
+    }
+    if !expected.matches_identity_and_version(&current) {
+        return UploadStampOutcome::Diverged;
     }
     let mut stamped = None;
     if let Some(dt) = new_mtime {
@@ -732,15 +839,20 @@ pub(crate) fn stamp_mtime_and_verify_proof(
             }
         }
     }
-    let (post_proof, _, _) = read_handle_proof(handle.0)?;
-    if post_proof.size != expected.size
-        || post_proof.volume_serial != expected.volume_serial
-        || post_proof.file_index != expected.file_index
-        || !post_proof.has_authoritative_windows_proof()
-    {
-        return None;
+    if !writers_kept_out || (stamped.is_some() && !write_close_record(handle.0)) {
+        return UploadStampOutcome::Unproven { stamped };
     }
-    Some((post_proof, stamped))
+    match read_handle_proof_with(handle.0, read_usn) {
+        Some((proof, _, _))
+            if proof.size == expected.size
+                && proof.volume_serial == expected.volume_serial
+                && proof.file_index == expected.file_index
+                && proof.has_authoritative_windows_proof() =>
+        {
+            UploadStampOutcome::Verified { proof, stamped }
+        }
+        _ => UploadStampOutcome::Unproven { stamped },
+    }
 }
 
 /// Rename an already-open handle with `SetFileInformationByHandle(FileRenameInfo)`
@@ -3823,6 +3935,178 @@ mod windows_tests {
         // CfSetInSyncState does not fail on the handle's USN_REASON_CLOSE.
         let disk_after = capture_local_proof(&dest).unwrap();
         assert_eq!(installed.usn, disk_after.usn);
+    }
+
+    /// The proof of a stamped upload names the USN the file keeps once every
+    /// handle is closed: the same one `capture_local_proof` reads next.
+    #[test]
+    fn a_stamped_upload_proof_still_names_the_file_after_the_handle_closes() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("sent.bin");
+        std::fs::write(&file, b"payload").unwrap();
+        let sent = capture_local_proof(&file).unwrap();
+        let server_time = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+
+        for new_mtime in [Some(server_time), None] {
+            let expected = capture_local_proof(&file).unwrap();
+            let UploadStampOutcome::Verified { proof, stamped } =
+                stamp_mtime_and_verify_proof(&file, &expected, new_mtime)
+            else {
+                panic!("a file nobody else has open must be proven");
+            };
+            assert_eq!(stamped, new_mtime);
+            let on_disk = capture_local_proof(&file).unwrap();
+            assert_eq!(proof.usn, on_disk.usn, "stamp {new_mtime:?}");
+            assert_eq!(on_disk.modified_nanos, Some(1_700_000_000_000_000_000));
+            assert!(proof.matches_identity_and_version(&on_disk));
+        }
+
+        // `sent` is now an old version: nothing is written over the file.
+        let other_time = chrono::DateTime::from_timestamp(1_600_000_000, 0).unwrap();
+        let before = capture_local_proof(&file).unwrap();
+        assert!(matches!(
+            stamp_mtime_and_verify_proof(&file, &sent, Some(other_time)),
+            UploadStampOutcome::Diverged
+        ));
+        assert_eq!(capture_local_proof(&file).unwrap(), before);
+    }
+
+    /// `FILE_SHARE_READ` keeps writers out only on a handle that asks for data.
+    #[test]
+    fn the_upload_stamp_handle_keeps_writers_and_renames_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("sent.bin");
+        std::fs::write(&file, b"payload").unwrap();
+        let write = || std::fs::OpenOptions::new().write(true).open(&file);
+
+        let (handle, writers_kept_out) = open_uploaded_file(&file, true).unwrap();
+        assert!(writers_kept_out);
+        assert!(write().is_err(), "a writer opened the file being stamped");
+        assert!(std::fs::rename(&file, dir.path().join("moved.bin")).is_err());
+        drop(handle);
+        assert!(write().is_ok());
+    }
+
+    /// A file another program holds open for writing keeps the stamp, so the
+    /// baseline agrees with the remote, and gets no proof. A changed one gets
+    /// neither.
+    #[test]
+    fn an_upload_held_open_by_a_writer_is_stamped_but_not_proven() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("sent.bin");
+        std::fs::write(&file, b"payload").unwrap();
+        let mut writer = std::fs::OpenOptions::new().write(true).open(&file).unwrap();
+        let expected = capture_local_proof(&file).unwrap();
+        let server_time = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+
+        let outcome = stamp_mtime_and_verify_proof(&file, &expected, Some(server_time));
+        assert!(
+            matches!(outcome, UploadStampOutcome::Unproven { stamped } if stamped == Some(server_time)),
+            "{outcome:?}"
+        );
+        let stamped = capture_local_proof(&file).unwrap();
+        assert_eq!(stamped.modified_nanos, Some(1_700_000_000_000_000_000));
+
+        writer.write_all(b"EDITED!").unwrap();
+        writer.sync_all().unwrap();
+        let edited = capture_local_proof(&file).unwrap();
+        let outcome = stamp_mtime_and_verify_proof(&file, &stamped, Some(server_time));
+        assert!(
+            matches!(outcome, UploadStampOutcome::Diverged),
+            "{outcome:?}"
+        );
+        assert_eq!(capture_local_proof(&file).unwrap(), edited);
+    }
+
+    /// When the close record cannot be written, the USN would be old as soon as
+    /// the handle closes: the time stays on the file, without a proof.
+    #[test]
+    fn an_upload_whose_close_record_fails_is_stamped_but_not_proven() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("sent.bin");
+        std::fs::write(&file, b"payload").unwrap();
+        let expected = capture_local_proof(&file).unwrap();
+        let server_time = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+
+        let outcome =
+            stamp_and_prove_with(&file, &expected, Some(server_time), read_handle_usn, |_| {
+                false
+            });
+        assert!(
+            matches!(outcome, UploadStampOutcome::Unproven { stamped } if stamped == Some(server_time)),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            capture_local_proof(&file).unwrap().modified_nanos,
+            Some(1_700_000_000_000_000_000)
+        );
+    }
+
+    /// On a volume without USNs (exFAT, FAT32, a network share) an unchanged
+    /// upload keeps the server's time, or every upload would be downloaded
+    /// again, and gets no proof. One whose bytes changed behind the same size
+    /// and time, one being written, and one with a USN on a single side are
+    /// changed files: nothing is written on them.
+    #[test]
+    fn an_upload_on_a_volume_without_usns_is_stamped_but_not_proven() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("sent.bin");
+        std::fs::write(&file, b"payload").unwrap();
+        let sent_time = filetime::FileTime::from_unix_time(1_600_000_000, 0);
+        filetime::set_file_mtime(&file, sent_time).unwrap();
+        let with_usn = capture_local_proof(&file).unwrap();
+        let handle = open_existing_handle(
+            &file,
+            FILE_READ_DATA.0 | FILE_READ_ATTRIBUTES.0 | SYNCHRONIZE.0,
+            FILE_FLAG_OPEN_REPARSE_POINT,
+        )
+        .unwrap();
+        let expected = VerifiedLocalProof {
+            usn: None,
+            content_sha256: Some(hash_handle_sha256(handle.0).unwrap()),
+            ..with_usn
+        };
+        let without_digest = VerifiedLocalProof {
+            content_sha256: None,
+            ..expected
+        };
+        drop(handle);
+        let server_time = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+        let stamp = |expected: &VerifiedLocalProof, read_usn: fn(HANDLE) -> Option<i64>| {
+            stamp_and_prove_with(&file, expected, Some(server_time), read_usn, |_| false)
+        };
+        let time = || capture_local_proof(&file).unwrap().modified_nanos;
+        let unstamped = Some(1_600_000_000_000_000_000);
+
+        for (outcome, case) in [
+            (stamp(&with_usn, |_| None), "USN only when sent"),
+            (stamp(&expected, read_handle_usn), "USN only now"),
+            (stamp(&without_digest, |_| None), "no digest when sent"),
+        ] {
+            assert!(matches!(outcome, UploadStampOutcome::Diverged), "{case}");
+        }
+        let writer = std::fs::OpenOptions::new().write(true).open(&file).unwrap();
+        let outcome = stamp(&expected, |_| None);
+        assert!(
+            matches!(outcome, UploadStampOutcome::Diverged),
+            "being written"
+        );
+        drop(writer);
+        std::fs::write(&file, b"EDITED!").unwrap();
+        filetime::set_file_mtime(&file, sent_time).unwrap();
+        let outcome = stamp(&expected, |_| None);
+        assert!(matches!(outcome, UploadStampOutcome::Diverged), "edited");
+        assert_eq!(time(), unstamped);
+
+        std::fs::write(&file, b"payload").unwrap();
+        filetime::set_file_mtime(&file, sent_time).unwrap();
+        let outcome = stamp(&expected, |_| None);
+        assert!(
+            matches!(outcome, UploadStampOutcome::Unproven { stamped } if stamped == Some(server_time)),
+            "{outcome:?}"
+        );
+        assert_eq!(time(), Some(1_700_000_000_000_000_000));
     }
 
     /// R3-1 + R3-3 Windows regression: a packaged download without a usable

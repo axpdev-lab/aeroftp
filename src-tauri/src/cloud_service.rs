@@ -5141,22 +5141,31 @@ impl CloudService {
 
         #[cfg(windows)]
         {
+            use crate::cloud_filter_packaged::UploadStampOutcome;
             match crate::cloud_filter_packaged::stamp_mtime_and_verify_proof(
                 local_path,
                 &pre_proof,
                 server_time,
             ) {
-                Some((post_proof, stamped)) => {
+                UploadStampOutcome::Verified { proof, stamped } => {
                     self.record_verified_entry(
                         crate::cloud_filter_packaged_policy::VerifiedLocalEntry {
                             relative_path: local_rel.to_string(),
                             is_dir: false,
-                            proof: post_proof,
+                            proof,
                         },
                     );
                     stamped
                 }
-                None => {
+                // The time is on the file, so the baseline must name it, or
+                // the next cycle would download the same content or report a
+                // conflict. Only the certification waits for another scan.
+                UploadStampOutcome::Unproven { stamped } => {
+                    self.note_pending_reconciliation();
+                    self.note_retry_full_scan();
+                    stamped
+                }
+                UploadStampOutcome::Diverged => {
                     self.note_pending_reconciliation();
                     self.note_retry_full_scan();
                     None
@@ -9040,6 +9049,15 @@ pub(crate) mod baseline_tests {
         provider: &mut StampingProvider,
         root: &std::path::Path,
     ) -> (HashMap<String, SyncIndexEntry>, SyncStatus) {
+        upload_then_next_cycle_by(&CloudService::new(), provider, root).await
+    }
+
+    /// As [`upload_then_next_cycle`], leaving `svc` to be read afterwards.
+    async fn upload_then_next_cycle_by(
+        svc: &CloudService,
+        provider: &mut StampingProvider,
+        root: &std::path::Path,
+    ) -> (HashMap<String, SyncIndexEntry>, SyncStatus) {
         let file = root.join("f.txt");
         let mut local = fi(std::fs::metadata(&file).unwrap().len(), 1_700_000_000);
         local.path = file.to_string_lossy().into_owned();
@@ -9057,7 +9075,6 @@ pub(crate) mod baseline_tests {
         );
         config.local_folder = root.to_path_buf();
         config.remote_folder = "/remote".to_string();
-        let svc = CloudService::new();
         svc.process_comparison_with_provider(provider, &config, &uploaded, UpdatePolicy::default())
             .await
             .expect("the upload succeeds");
@@ -13017,6 +13034,28 @@ pub(crate) mod baseline_tests {
         };
         let (_, next) = upload_then_next_cycle(&mut provider, root.path()).await;
         assert_eq!(next, SyncStatus::Identical);
+    }
+
+    /// A file another program holds open for writing gets no Explorer proof,
+    /// but the server's time still reaches the file and the baseline: the next
+    /// cycle neither downloads it again nor reports a conflict.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn an_upload_held_open_by_a_writer_is_in_sync_without_a_proof() {
+        let root = tempfile::tempdir().expect("local root");
+        let file = root.path().join("f.txt");
+        std::fs::write(&file, b"payload").unwrap();
+        stamp(&file, 1_700_000_000);
+        let writer = std::fs::File::options().write(true).open(&file).unwrap();
+        let mut provider = StampingProvider::default();
+        let svc = CloudService::new();
+        let (_, next) = upload_then_next_cycle_by(&svc, &mut provider, root.path()).await;
+        drop(writer);
+        assert_eq!(provider.sent.len(), 1);
+        assert_eq!(next, SyncStatus::Identical);
+        assert!(svc.take_cycle_verified_entries().is_empty());
+        assert!(svc.take_pending_reconciliation());
+        assert!(svc.take_needs_retry_full_scan());
     }
 
     /// m1 (verification of the fourth round): a save made while the remote
