@@ -433,6 +433,8 @@ export interface AIChatProps {
     onFileMutation?: (target: 'remote' | 'local' | 'both') => void;
     /** GUI controller request to open/close the AI Settings modal. */
     aiSettingsOpenRequest?: boolean;
+    /** The app or the account is locked: the turn in progress ends. */
+    appLocked?: boolean;
     /** Currently open file name in the code editor */
     editorFileName?: string;
     /** Currently open file path in the code editor */

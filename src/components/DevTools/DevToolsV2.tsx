@@ -66,6 +66,8 @@ interface DevToolsV2Props {
     editingLocked?: boolean;
     /** Live synchronous lock check paired with `editingLocked`. */
     isEditingLocked?: () => boolean;
+    /** The app or the account is locked: AeroAgent ends the turn in progress. */
+    appLocked?: boolean;
 }
 
 export const DevToolsV2: React.FC<DevToolsV2Props> = ({
@@ -96,6 +98,7 @@ export const DevToolsV2: React.FC<DevToolsV2Props> = ({
     onDirtyChange,
     editingLocked = false,
     isEditingLocked,
+    appLocked,
 }) => {
     const t = useTranslation();
     const containerRef = useRef<HTMLDivElement>(null);
@@ -830,7 +833,7 @@ export const DevToolsV2: React.FC<DevToolsV2Props> = ({
                                 <span className={`text-xs ${theme.text}`}>{t('devtools.agent')}</span>
                             </div>
                             <div className="flex-1 overflow-hidden">
-                                <AIChat className="h-full" remotePath={remotePath} localPath={localPath} appTheme={appTheme} providerType={providerType} isConnected={isConnected} selectedFiles={selectedFiles} serverHost={serverHost} serverPort={serverPort} serverUser={serverUser} activeFilePanel={activeFilePanel} isCloudConnection={isCloudConnection} onFileMutation={onFileMutation} editorFileName={editorFile?.name} editorFilePath={editorFile?.path} editorFileIsRemote={!!editorFile?.isRemote} aiSettingsOpenRequest={aiSettingsOpenRequest} />
+                                <AIChat className="h-full" remotePath={remotePath} localPath={localPath} appTheme={appTheme} providerType={providerType} isConnected={isConnected} selectedFiles={selectedFiles} serverHost={serverHost} serverPort={serverPort} serverUser={serverUser} activeFilePanel={activeFilePanel} isCloudConnection={isCloudConnection} onFileMutation={onFileMutation} editorFileName={editorFile?.name} editorFilePath={editorFile?.path} editorFileIsRemote={!!editorFile?.isRemote} aiSettingsOpenRequest={aiSettingsOpenRequest} appLocked={appLocked} />
                             </div>
                         </div>
 

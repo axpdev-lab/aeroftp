@@ -25332,6 +25332,7 @@ const App: React.FC = () => {
           onClose={() => setDevToolsOpen(false)}
           onClearFile={() => setDevToolsPreviewFile(null)}
           onDirtyChange={(dirty) => { devToolsDirtyRef.current = dirty; }}
+          appLocked={isAppLocked || !vaultBootComplete || accountLockState !== 'ready'}
           editingLocked={quitPending}
           isEditingLocked={() => quitPendingRef.current}
           editorTheme={getMonacoTheme(theme, isDark)}

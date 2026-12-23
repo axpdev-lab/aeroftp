@@ -21,6 +21,8 @@ interface ToolApprovalProps {
     allowSessionApproval?: boolean;
     allTools?: AITool[];
     sessionId?: string;
+    /** Reads the connection the turn works on, for the preview of a remote edit. */
+    expectedGuiTarget?: () => Promise<number | undefined>;
 }
 
 const dangerIcons: Record<DangerLevel, typeof Shield> = {
@@ -49,7 +51,7 @@ function getMainArg(_toolName: string, args: Record<string, unknown>): string {
     return '';
 }
 
-export const ToolApproval: React.FC<ToolApprovalProps> = ({ toolCall, onApprove, onReject, allowSessionApproval, allTools, sessionId }) => {
+export const ToolApproval: React.FC<ToolApprovalProps> = ({ toolCall, onApprove, onReject, allowSessionApproval, allTools, sessionId, expectedGuiTarget }) => {
     const [expanded, setExpanded] = useState(false);
     const [menuOpen, setMenuOpen] = useState(false);
     const [diffData, setDiffData] = useState<{ original: string; modified: string } | null>(null);
@@ -111,7 +113,7 @@ export const ToolApproval: React.FC<ToolApprovalProps> = ({ toolCall, onApprove,
         if (!isEditTool || toolCall.status !== 'pending') return;
         setDiffLoading(true);
         setDiffError(null);
-        invoke('execute_ai_tool', {
+        void Promise.resolve(expectedGuiTarget?.()).then(target => invoke('execute_ai_tool', {
             toolName: 'preview_edit',
             args: {
                 path: toolCall.args.path,
@@ -121,7 +123,8 @@ export const ToolApproval: React.FC<ToolApprovalProps> = ({ toolCall, onApprove,
                 remote: toolCall.toolName === 'remote_edit',
             },
             sessionId,
-        })
+            expectedGuiTarget: target,
+        }))
         .then((result: unknown) => {
             const r = result as Record<string, unknown>;
             if (r.success) {
@@ -132,7 +135,7 @@ export const ToolApproval: React.FC<ToolApprovalProps> = ({ toolCall, onApprove,
         })
         .catch((err: unknown) => setDiffError(String(err)))
         .finally(() => setDiffLoading(false));
-    }, [isEditTool, sessionId, toolCall.args.find, toolCall.args.path, toolCall.args.replace, toolCall.args.replace_all, toolCall.id, toolCall.status, toolCall.toolName, t]);
+    }, [expectedGuiTarget, isEditTool, sessionId, toolCall.args.find, toolCall.args.path, toolCall.args.replace, toolCall.args.replace_all, toolCall.id, toolCall.status, toolCall.toolName, t]);
 
     const label = getToolLabel(toolCall.toolName, t);
     const mainArg = getMainArg(toolCall.toolName, toolCall.args);
