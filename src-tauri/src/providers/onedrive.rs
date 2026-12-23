@@ -3737,6 +3737,30 @@ const COPY_MONITOR_STALL: std::time::Duration = if cfg!(test) {
     std::time::Duration::from_secs(600)
 };
 
+/// Wait as long as Graph `asked` before the monitor is read again, never less
+/// than the usual pace. A wait that does not fit in what is left of
+/// [`COPY_MONITOR_STALL`], `waited` of it gone, ends the copy's wait at once:
+/// the monitor is not read before the time Graph named.
+async fn wait_out_throttle(
+    asked: std::time::Duration,
+    waited: std::time::Duration,
+    observer: &dyn super::ServerCopyObserver,
+) -> Result<(), ProviderError> {
+    let delay = asked.max(COPY_MONITOR_POLL);
+    if waited + delay > COPY_MONITOR_STALL {
+        return Err(ProviderError::Other(
+            "Stopped waiting for the copy: the server does not let its progress be read again in time, and may still complete it".to_string(),
+        ));
+    }
+    tokio::select! {
+        () = super::copy_stop::stop_asked(observer) => {
+            observer.server_job_continues();
+            Err(ProviderError::Cancelled)
+        }
+        () = tokio::time::sleep(delay) => Ok(()),
+    }
+}
+
 /// The domains Graph serves copy monitors from: the tenant's SharePoint, the
 /// consumer OneDrive hosts and Graph itself, national clouds included.
 const COPY_MONITOR_DOMAINS: &[&str] = &[
@@ -3879,25 +3903,9 @@ async fn wait_for_copy_monitor(
             MonitorRead::Answer(answer) => answer,
             // Not a failed read: it is repeated when Graph says so, for as
             // long as a job that does not move is waited for.
-            MonitorRead::Throttled(delay) => {
-                let waited = unchanged_since.elapsed();
-                if waited >= COPY_MONITOR_STALL {
-                    return Err(ProviderError::Other(format!(
-                        "Stopped waiting for the copy: the server has not let its progress be read for {} minutes, and may still complete it",
-                        COPY_MONITOR_STALL.as_secs() / 60
-                    )));
-                }
-                // Never sooner than the usual pace, never past the bound.
-                let delay = delay
-                    .max(COPY_MONITOR_POLL)
-                    .min(COPY_MONITOR_STALL.saturating_sub(waited));
-                tokio::select! {
-                    () = super::copy_stop::stop_asked(observer) => {
-                        observer.server_job_continues();
-                        return Err(ProviderError::Cancelled);
-                    }
-                    () = tokio::time::sleep(delay) => continue,
-                }
+            MonitorRead::Throttled(asked) => {
+                wait_out_throttle(asked, unchanged_since.elapsed(), observer).await?;
+                continue;
             }
         };
         match answer.as_ref().and_then(|a| a["status"].as_str()) {
@@ -4776,67 +4784,63 @@ mod tests {
         );
     }
 
-    /// CodeRabbit on #1752: a throttled monitor is read again after the wait
-    /// Graph asks for, not at the usual pace, and never without a pause; a
-    /// throttle does not hold the copy past its bound, however long the wait
-    /// it asks for, and a Stop ends the wait at once.
+    /// CodeRabbit on #1752: a throttled monitor is not read again before the
+    /// wait Graph asks for, and never without a pause. A wait that does not
+    /// fit in the bound ends the copy's wait, with no further read.
     #[tokio::test]
     async fn a_throttled_monitor_is_read_again_when_graph_says_so() {
         use std::sync::atomic::Ordering;
         let done = (200, r#"{"status":"completed"}"#);
-        let (mut p, reads, _) = copy_double(vec![(429, ""), done]).await;
-        let started = std::time::Instant::now();
+        let (mut p, reads, _) = copy_double(vec![(429, "0"), done]).await;
         p.server_side_copy("/a.txt", "/b.txt")
             .await
             .expect("completed after the throttle");
-        // One second was asked for: the wait ends at the bound before it.
-        assert!(
-            started.elapsed() >= COPY_MONITOR_STALL,
-            "{:?}",
-            started.elapsed()
-        );
         assert_eq!(reads.load(Ordering::SeqCst), 2);
 
-        let (mut p, reads, _) = copy_double(vec![(429, "0")]).await;
-        p.server_side_copy("/a.txt", "/b.txt").await.unwrap_err();
+        // One second asked for, more than the whole bound; then no wait asked
+        // for, again and again.
         let paced = COPY_MONITOR_STALL.as_millis() / COPY_MONITOR_POLL.as_millis() + 1;
-        let reads = reads.load(Ordering::SeqCst);
-        assert!(reads as u128 <= paced, "{reads} reads without a pause");
+        for (answers, most_reads) in [(vec![(429, ""), done], 1), (vec![(429, "0")], paced)] {
+            let (mut p, reads, _) = copy_double(answers).await;
+            let error = p
+                .server_side_copy("/a.txt", "/b.txt")
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("Stopped waiting for the copy"), "{error}");
+            assert!(error.contains("may still complete it"), "{error}");
+            let reads = reads.load(Ordering::SeqCst);
+            assert!(reads as u128 <= most_reads, "{reads} of {most_reads} reads");
+        }
+    }
 
-        let (mut p, _, _) = copy_double(vec![(429, "")]).await;
-        let started = std::time::Instant::now();
-        let error = p
-            .server_side_copy("/a.txt", "/b.txt")
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(
-            started.elapsed() < std::time::Duration::from_secs(1),
-            "{:?}",
-            started.elapsed()
-        );
-        assert!(error.contains("Stopped waiting for the copy"), "{error}");
-        assert!(error.contains("may still complete it"), "{error}");
+    /// The wait itself: as long as asked when it fits, and a Stop ends it.
+    #[tokio::test]
+    async fn the_wait_of_a_throttled_monitor_is_the_one_asked_for() {
+        use crate::providers::copy_stop::fixture;
+        use std::sync::atomic::Ordering;
+        use std::time::{Duration, Instant};
+        let (_, seen) = fixture::serve(|_, _| fixture::reply(200, "")).await;
+        let asked = COPY_MONITOR_STALL - COPY_MONITOR_POLL;
+        for (asked, least) in [(asked, asked), (Duration::ZERO, COPY_MONITOR_POLL)] {
+            let started = Instant::now();
+            wait_out_throttle(asked, Duration::ZERO, seen.as_ref())
+                .await
+                .expect("it fits");
+            assert!(started.elapsed() >= least, "{:?}", started.elapsed());
+        }
+        let late = wait_out_throttle(asked, COPY_MONITOR_POLL * 2, seen.as_ref()).await;
+        assert!(matches!(late, Err(ProviderError::Other(_))), "{late:?}");
 
-        let (_, seen) = crate::providers::copy_stop::fixture::serve(|_, _| {
-            crate::providers::copy_stop::fixture::reply(200, "")
-        })
-        .await;
-        let (mut p, reads, _) = copy_double(vec![(429, ""), done]).await;
-        let press = async {
-            while reads.load(Ordering::SeqCst) == 0 {
-                tokio::task::yield_now().await;
-            }
-            seen.press_stop();
-        };
-        let copy = p.server_side_copy_observed("/a.txt", "/b.txt", seen.as_ref());
-        let (outcome, ()) = tokio::join!(copy, press);
+        assert_eq!(seen.continues.load(Ordering::SeqCst), 0);
+        let stop = async { seen.press_stop() };
+        let wait = wait_out_throttle(asked, Duration::ZERO, seen.as_ref());
+        let ((), outcome) = tokio::join!(stop, wait);
         assert!(
             matches!(outcome, Err(ProviderError::Cancelled)),
             "{outcome:?}"
         );
         assert_eq!(seen.continues.load(Ordering::SeqCst), 1);
-        assert_eq!(reads.load(Ordering::SeqCst), 1);
     }
 
     /// Quick F8: a job that keeps answering the same non-final state ends
