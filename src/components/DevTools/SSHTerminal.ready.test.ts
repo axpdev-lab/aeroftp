@@ -542,7 +542,7 @@ it.each([
     expect(written()).toEqual([['pty_write', { sessionId: 'pty-4', data }]]);
 }));
 
-it('sends a command for an SSH tab nowhere while a program has the whole screen, and says so', async () => {
+it.each([false, true])('sends a command once to the SSH tab in view while a program has the whole screen, often tmux (write fails: %s)', async (fails) => {
     vi.useFakeTimers();
     const failed = vi.fn();
     try {
@@ -550,15 +550,30 @@ it('sends a command for an SSH tab nowhere while a program has the whole screen,
         await openSshShell();
         await listenAndSettle();
         backend.screens[0].active.type = 'alternate';
+        backend.failWrite = fails;
         await runCommand({ command: 'uname' });
         await settle();
-        expect(written()).toEqual([]);
+        expect(written()).toEqual([['ssh_shell_write', { sessionId: 'ssh-shell-7', data: 'uname\n' }]]);
         expect(backend.spawns).toBe(0);
         // Not over the program's screen: the panel says it.
         expect(backend.notices).toEqual([]);
-        expect(failed.mock.calls.map(([event]) => event.detail)).toEqual([{ shown: false, unconfirmed: false }]);
+        expect(failed.mock.calls.map(([event]) => event.detail)).toEqual(fails ? [{ shown: false, unconfirmed: true }] : []);
     } finally {
         window.removeEventListener('terminal-command-not-sent', failed);
+        vi.useRealTimers();
+    }
+});
+
+it('joins no command to a text nobody has submitted in an SSH tab, and says so', async () => {
+    vi.useFakeTimers();
+    try {
+        await openSshShell();
+        await listenAndSettle();
+        await runCommand({ command: 'uname 1', insertOnly: true });
+        await runCommand({ command: 'uname 2' });
+        expect(written().map(([, args]) => (args as { data: string }).data)).toEqual(['uname 1']);
+        expect(backend.notices).toEqual(['\x1b[33mdevtools.terminalPanel.commandNotSent\x1b[0m']);
+    } finally {
         vi.useRealTimers();
     }
 });

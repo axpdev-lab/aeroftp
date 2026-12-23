@@ -1225,20 +1225,23 @@ export const SSHTerminal: React.FC<SSHTerminalProps> = ({
             }
 
             const request = { command, insertOnly };
-            // Not at a prompt that is free. A text nobody has submitted would
-            // run together with the command, and a program that has the whole
-            // screen, such as an editor, would take it as keys. One that has
-            // not, such as a Python prompt, cannot be told from a shell.
-            const isBusy = (id: string) => staged.current.has(id)
-                || !!pendingCommands.current.get(id)?.some(waiting => waiting.insertOnly)
+            // A text nobody has submitted would run together with the command.
+            const isStaged = (id: string) => staged.current.has(id)
+                || !!pendingCommands.current.get(id)?.some(waiting => waiting.insertOnly);
+            // A program that has the whole screen, such as an editor, would
+            // take the command as keys. One that has not, such as a Python
+            // prompt, cannot be told from a shell.
+            const isBusy = (id: string) => isStaged(id)
                 || (connectedTabs.current.has(id) && xtermInstances.current.get(id)?.buffer.active.type === 'alternate');
             const inView = tabs.find(t => t.id === activeTabId);
             // The tab in view is where the user means the command to go. While
             // it opens the command waits for it; an SSH tab that is closed gets
             // no command, and neither does this machine in its place. `local`:
             // the command names a file of this machine, so not an SSH tab.
+            // The whole screen is no reason to refuse here: it is often tmux,
+            // at a prompt, and no other tab is on that server.
             if (inView?.type === 'ssh' && !local) {
-                if (isBusy(inView.id)) reportFailure(inView.id);
+                if (isStaged(inView.id)) reportFailure(inView.id);
                 else if (inView.isConnecting || settling.current.has(inView.id)) queueCommand(inView.id, request);
                 else if (connectedTabs.current.has(inView.id)) void sendCommand(inView, ptySessionIds.current.get(inView.id), request);
                 else reportFailure(inView.id);
