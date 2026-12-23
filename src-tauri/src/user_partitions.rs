@@ -14711,27 +14711,36 @@ pub async fn user_partitions_copy_user(
 pub async fn user_partitions_unlock_user(
     app: AppHandle,
     user_id: i64,
-    mut passphrase: Option<String>,
+    passphrase: Option<String>,
 ) -> Result<UserUnlockStatus, String> {
     init_or_migrate(&app)?;
     let store = CredentialStore::from_cache().ok_or_else(|| "STORE_NOT_READY".to_string())?;
-    let mut root_key = store.derive_user_partition_wrapping_key();
     let conn = open_or_init(&app)?;
-    let result = unlock_user(&conn, &root_key, user_id, passphrase.as_deref());
+    let state = tauri::Manager::try_state::<crate::provider_commands::ProviderState>(&app);
+    unlock_user_and_renew(&store, &conn, user_id, passphrase, state.as_deref())
+}
+
+/// [`user_partitions_unlock_user`] on an open database: the unlock, and the
+/// live connection given back to the account.
+pub(crate) fn unlock_user_and_renew(
+    store: &CredentialStore,
+    conn: &Connection,
+    user_id: i64,
+    mut passphrase: Option<String>,
+    state: Option<&crate::provider_commands::ProviderState>,
+) -> Result<UserUnlockStatus, String> {
+    let mut root_key = store.derive_user_partition_wrapping_key();
+    let result = unlock_user(conn, &root_key, user_id, passphrase.as_deref());
     if let Some(passphrase) = passphrase.as_mut() {
         passphrase.zeroize();
     }
     // MUV-2 lazy: migrate the just-unlocked passphrase user's legacy secrets.
     if result.is_ok() {
-        let _ = migrate_credentials_for_user(&conn, &store, &root_key, user_id);
+        let _ = migrate_credentials_for_user(conn, store, &root_key, user_id);
     }
     root_key.zeroize();
-    if result.is_ok() {
-        if let Some(state) =
-            tauri::Manager::try_state::<crate::provider_commands::ProviderState>(&app)
-        {
-            state.renew_gui_owner_after_unlock();
-        }
+    if let (Ok(_), Some(state)) = (&result, state) {
+        state.renew_gui_owner_after_unlock();
     }
     result
 }

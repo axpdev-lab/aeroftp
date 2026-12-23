@@ -825,15 +825,16 @@ impl ProviderState {
         let account = provider
             .sync_namespace_identity()
             .or_else(|| provider.account_email());
-        // With the GUI target epoch too: an overlay armed, applied, cleared
-        // or rearmed and a namespace change all advance it without a new
-        // connection, and each is another target (K7).
+        // With the overlay epoch too: an overlay armed, applied, cleared or
+        // rearmed and a namespace change all advance it without a new
+        // connection, and each is another target (K7). An unlock does not: the
+        // same account is back on the same target, and its history still holds.
         let this_connection = || {
             format!(
                 "target-v1:connection:{}:{}:{}",
                 self.gui_process_nonce,
                 self.connection_generation.load(Ordering::SeqCst),
-                self.gui_target_epoch.load(Ordering::SeqCst)
+                self.gui_overlay_epoch()
             )
         };
         let overlay = if self.active_crypt_overlay.load(Ordering::SeqCst) {
@@ -940,10 +941,12 @@ impl ProviderState {
     }
 
     /// Caller keeps the read pin throughout capture/verification. The epoch
-    /// then guards every subsequent command, including a change A -> B -> A.
+    /// then guards every subsequent command, including a change A -> B -> A. An
+    /// unlock by the same account keeps the binding, so what was interrupted
+    /// before the lock can still be resumed.
     async fn gui_owner_binding(&self, is_provider: bool) -> Result<String, String> {
         self.validate_gui_owner()?;
-        let epoch = self.gui_target_epoch.load(Ordering::SeqCst);
+        let epoch = self.gui_overlay_epoch();
         if !is_provider {
             return Ok(self
                 .legacy_owner_binding
@@ -1000,9 +1003,10 @@ impl ProviderState {
     }
 
     /// The target epoch without the steps of a renewal, which leaves the
-    /// overlay as it is: what a page that armed one compares, so an unlock
-    /// meanwhile does not make it drop the answer. A renewal takes both of its
-    /// steps under this lock.
+    /// target and its overlay as they are: what a page that armed an overlay
+    /// compares, so an unlock meanwhile does not make it drop the answer, and
+    /// what identifies a target that has no lasting identity of its own. A
+    /// renewal takes both of its steps under this lock.
     fn gui_overlay_epoch(&self) -> u64 {
         let _renewal = self
             .gui_owner_context
@@ -36251,15 +36255,26 @@ mod owner_after_unlock_tests {
             .block_on(async { state.pin_gui_target(Some(epoch)).await.is_ok() })
     }
 
-    /// What `user_partitions_unlock_user` does around the unlock.
+    /// The body of the `user_partitions_unlock_user` command; whether the
+    /// connection was renewed.
     fn unlock_account(
         state: &ProviderState,
         conn: &rusqlite::Connection,
         user: i64,
         password: Option<&str>,
     ) -> bool {
-        partitions::unlock_user(conn, &root(), user, password).unwrap();
-        state.renew_gui_owner_after_unlock()
+        let store = CredentialStore::from_cache().unwrap();
+        let renewals = || state.gui_owner_renewals.load(Ordering::SeqCst);
+        let before = renewals();
+        partitions::unlock_user_and_renew(
+            &store,
+            conn,
+            user,
+            password.map(str::to_string),
+            Some(state),
+        )
+        .unwrap();
+        renewals() != before
     }
 
     #[test]
@@ -36313,6 +36328,55 @@ mod owner_after_unlock_tests {
         // A lock, a clear or another connection still moves both.
         state.advance_gui_target();
         assert_eq!(state.gui_overlay_epoch(), overlay + 1);
+    }
+
+    /// Greptile on #1774: a connection with no lasting identity (loopback,
+    /// bridge) is told apart by an epoch. An unlock moved it, so a two-way sync
+    /// lost its history and a Resume of before the lock was refused.
+    #[test]
+    fn an_unlock_keeps_the_sync_history_and_the_resume_of_its_connection() {
+        if !in_isolated_child(
+            "provider_commands::owner_after_unlock_tests::\
+             an_unlock_keeps_the_sync_history_and_the_resume_of_its_connection",
+        ) {
+            return;
+        }
+        let _session = partitions::test_lock();
+        let (_conn, _) = open_first_account();
+        let state = connected();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let read = || {
+            runtime.block_on(async {
+                (
+                    state.gui_target_identity(true).await.unwrap(),
+                    state.gui_owner_binding(true).await.unwrap(),
+                    state.gui_owner_binding(false).await.unwrap(),
+                )
+            })
+        };
+        *state.provider.blocking_lock() = Some(Box::new(
+            crate::providers::edit_replace_tests::EditFake::new(true, false),
+        ));
+        let before = read();
+        assert!(before.0.starts_with("target-v1:connection:"), "{before:?}");
+        assert!(before.1.starts_with("epoch-v1:"), "{before:?}");
+        assert!(before.2.starts_with("epoch-v1:"), "{before:?}");
+        let target = epoch(&state);
+
+        CredentialStore::lock();
+        CredentialStore::unlock_with_master(MASTER, None).unwrap();
+        assert!(state.renew_gui_owner_after_unlock());
+        assert_ne!(epoch(&state), target);
+        assert_eq!(read(), before);
+
+        // An overlay change or another namespace is still another target.
+        state.advance_gui_target();
+        let changed = read();
+        assert_ne!(changed.0, before.0);
+        assert_ne!(changed.1, before.1);
+        assert_ne!(changed.2, before.2);
     }
 
     /// The lock screen does not wait for an import, which holds the list for
@@ -36374,6 +36438,67 @@ mod owner_after_unlock_tests {
             });
         assert!(accepts(&state, epoch(&state)));
         assert!(!accepts(&state, before), "prepared before the lock");
+    }
+
+    /// The unlock of a vault that needs no password, only the 2FA code. The
+    /// passphrase is in `vault.key` (the mode of an install without a
+    /// keyring), so the real keyring is never read; the command is the same.
+    #[test]
+    fn the_auto_keyring_unlock_with_2fa_renews_the_connection() {
+        if !in_isolated_child(
+            "provider_commands::owner_after_unlock_tests::\
+             the_auto_keyring_unlock_with_2fa_renews_the_connection",
+        ) {
+            return;
+        }
+        use tauri::Manager;
+        const TOTP_SECRET: &str = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP";
+        let _session = partitions::test_lock();
+        CredentialStore::clear_cache();
+        let dir = crate::portable::credential_store_dir().unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("vault.key"), legacy_auto_key()).unwrap();
+        let (path, key) = CredentialStore::verify_auto_keyring().unwrap();
+        CredentialStore::cache_vault(path, key);
+        let store = CredentialStore::from_cache().unwrap();
+        store.store("totp_secret", TOTP_SECRET).unwrap();
+        partitions::init_or_migrate_cli(&store).unwrap();
+
+        let app = tauri::test::mock_app();
+        app.manage(connected());
+        app.manage(crate::master_password::MasterPasswordState::new());
+        app.manage(crate::totp::TotpState::default());
+        let state = app.state::<ProviderState>();
+        let before = epoch(&state);
+        assert!(accepts(&state, before));
+        let unlock = |code: String| {
+            crate::unlock_auto_keyring_credential_store(code, app.state(), app.state(), app.state())
+        };
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(async {
+                crate::lock_credential_store(app.state()).await.unwrap();
+                assert_eq!(
+                    unlock("wrong!".to_string()).await.unwrap_err(),
+                    "2FA_INVALID"
+                );
+                assert_eq!(epoch(&state), before, "a refused code renews nothing");
+                assert!(state.pin_gui_target(Some(before)).await.is_err());
+                let code = crate::providers::totp_helper::generate_totp_code(
+                    &secrecy::SecretString::from(TOTP_SECRET),
+                )
+                .unwrap();
+                unlock(code).await.unwrap();
+            });
+        assert!(accepts(&state, epoch(&state)));
+        assert!(!accepts(&state, before), "prepared before the lock");
+    }
+
+    /// A `vault.key` that carries its own passphrase: magic, version 2, mode
+    /// 0x00, 64 bytes, 2 of padding.
+    fn legacy_auto_key() -> Vec<u8> {
+        [&b"AEROVKEY"[..], &[2, 0x00], &[7; 64], &[0; 2]].concat()
     }
 
     #[test]

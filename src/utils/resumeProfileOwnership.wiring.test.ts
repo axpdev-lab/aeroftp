@@ -102,7 +102,7 @@ it('keeps restored flags and callbacks untouched when the connect did not establ
     const code = (await transformWithOxc(`for (const profileId of ['profile-B']) { ${source} }`, 'resume-dispatch.ts')).code;
     const clearRestoredFlags = vi.fn();
     const fireRetryCallbacks = vi.fn();
-    const ctx = { profile: { id: 'profile-B' }, groupIds: ['restored'], connectSavedProfileForResume: async () => true,
+    const ctx = { unlockCount, unlocks: unlockCount(), ended: false, profile: { id: 'profile-B' }, groupIds: ['restored'], connectSavedProfileForResume: async () => true,
         isLiveOnProfile: () => false, resumeOwnedEntries: vi.fn(), transferQueue: { clearRestoredFlags }, fireRetryCallbacks };
     await new Function(...Object.keys(ctx), `return (async () => { ${code} })();`)(...Object.values(ctx));
     expect(clearRestoredFlags).not.toHaveBeenCalled();
@@ -228,7 +228,7 @@ it('leaves a restored row for a new Resume when the app was unlocked while it wa
 // Bam on #1774: a Resume covers several servers, and the count was taken anew
 // for each, so a group reached after the unlock started without a new click.
 describe('a Resume of several servers', () => {
-    const resumeAll = async (order: (string | null)[], answer: 'cancel' | 'connect', unlock: boolean) => {
+    const resumeAll = async (order: (string | null)[], answer: 'cancel' | 'connect', unlock: boolean, wait: () => boolean = () => true, connect: () => boolean = () => true) => {
         const source = block('  const resumeRestoredTransfers =', '  // Two-level cancel:');
         const code = (await transformWithOxc(source, 'resume-all.ts')).code;
         const live = new Set(['A']);
@@ -237,8 +237,8 @@ describe('a Resume of several servers', () => {
             journalDescriptorsRef: { current: new Map(order.map(id => [`row-${id}`, { remote_path: '/f' }])) }, isConnected: true,
             loadSavedServerProfiles: async () => [{ id: 'A', name: 'A' }, { id: 'B', name: 'B' }], isLiveOnProfile: (id: string) => live.has(id),
             restoredTransferLoginFolder: async () => null, restoredTransferCryptScope: async () => null, restoredTransferRequiresOverlay: async () => false,
-            placeRemote: async (path: string) => path, waitForLiveProfile: async () => true,
-            connectSavedProfileForResume: async (profile: { id: string }) => { live.clear(); live.add(profile.id); return true; },
+            placeRemote: async (path: string) => path, waitForLiveProfile: async () => wait(),
+            connectSavedProfileForResume: async (profile: { id: string }) => { live.clear(); live.add(profile.id); return connect(); },
             setConfirmDialog: (dialog: { onConfirm: () => void; onCancel: () => void } | null) => {
                 if (!dialog) return;
                 // The app is locked and unlocked while the dialog is open.
@@ -256,6 +256,13 @@ describe('a Resume of several servers', () => {
         expect(await resumeAll(['B', 'A'], 'cancel', true)).toEqual({ fired: [], errors: said });
         expect(await resumeAll(['B', null], 'cancel', true)).toEqual({ fired: [], errors: said });
     });
+    // Greptile on #1774: the overlay stayed locked after the unlock, the wait
+    // ran out, and the row stayed where it was without a word.
+    it('says that a row was not started when the wait ran out after an unlock', async () => {
+        expect(await resumeAll(['A'], 'cancel', false, () => { noteUnlock(); return false; })).toEqual({ fired: [], errors: said });
+        expect(await resumeAll(['A'], 'cancel', false, () => false)).toEqual({ fired: [], errors: [] });
+        expect(await resumeAll(['B'], 'connect', false, undefined, () => { noteUnlock(); return false; })).toEqual({ fired: [], errors: said });
+    });
     it('goes on to the next group when nothing was unlocked', async () => {
         expect(await resumeAll(['B', 'A'], 'cancel', false)).toEqual({ fired: ['row-A'], errors: [] });
         expect(await resumeAll(['B', null], 'cancel', false)).toEqual({ fired: ['row-null'], errors: [] });
@@ -266,7 +273,9 @@ describe('a Resume of several servers', () => {
     });
 });
 
-it.each(['before', 'after'] as const)('does not send a restored entry clicked before an unlock that came %s it was handed over', async when => {
+// 'during a sync': Greptile on #1774. The row waited behind a sync run; it is
+// not lost, it fails with its reason and stays there for a Retry.
+it.each(['during a sync, before', 'before', 'after'] as const)('does not send a restored entry clicked before an unlock that came %s it was handed over', async when => {
     const code = (await transformWithOxc(block('  const retryRestoredEntry =', '  // Queues the restorable entries'), 'retry-unlock.ts')).code;
     let sent = 0;
     // The transfer checks what it is given right before it reads its target.
@@ -277,8 +286,10 @@ it.each(['before', 'after'] as const)('does not send a restored entry clicked be
         return true;
     });
     const failTransfer = vi.fn();
+    const syncRunnerPendingRef: { current: Promise<void> | null } = { current: null };
+    if (when === 'during a sync, before') syncRunnerPendingRef.current = Promise.resolve().then(() => { noteUnlock(); syncRunnerPendingRef.current = null; });
     const ctx = { useLatestCallback: (fn: unknown) => fn, unlockCount, unlocksSettled, queuedTargetGuard: () => () => {}, snapshotQueuedTarget: () => ({}), QueuedTargetChangedError: Error,
-        syncCancelPendingRef: { current: null }, syncRunnerPendingRef: { current: null }, stopCountRef: { current: 0 },
+        syncCancelPendingRef: { current: null }, syncRunnerPendingRef, stopCountRef: { current: 0 },
         transferQueue: { getItemNow: () => ({ status: 'pending' }), startTransfer: vi.fn(), failTransfer, completeTransfer: vi.fn() },
         loadSavedServerProfiles: async () => { if (when === 'before') noteUnlock(); return [{ id: 'A', username: 'u' }]; },
         restoredTransferCryptScope, restoredTransferRequiresOverlay, placeRemote: async (path: string) => path, restoredTransferLoginFolder: async () => null, isLiveOnProfile: () => true,
@@ -287,9 +298,10 @@ it.each(['before', 'after'] as const)('does not send a restored entry clicked be
     const retry = new Function(...Object.keys(ctx), `${code}; return retryRestoredEntry;`)(...Object.values(ctx));
     await retry('entry', { direction: 'download', profile_id: 'A', filename: 'f', remote_path: '/public/f', local_path: '/local/f' });
     // Known before the transfer is entered, it asks no overwrite question.
-    expect(downloadFile).toHaveBeenCalledTimes(when === 'before' ? 0 : 1);
+    expect(downloadFile).toHaveBeenCalledTimes(when === 'after' ? 1 : 0);
     expect(sent).toBe(0);
     expect(failTransfer).toHaveBeenCalledWith('entry', expect.stringContaining('toast.remoteTargetChanged'));
+    expect(ctx.notify.errorToastOnly).toHaveBeenCalledOnce();
 });
 
 it('retries an out-of-scope entry with backend profile identity but without requiring crypt', async () => {

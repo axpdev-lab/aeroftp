@@ -13725,11 +13725,14 @@ const App: React.FC = () => {
           const entry = journalDescriptorsRef.current.get(id);
           if (!entry) return;
           const requireOverlay = await restoredTransferRequiresOverlay(profile, entry.remote_path, cryptScope, placeRemote);
-          if (!await waitForLiveProfile(profileId, requireOverlay)) return;
+          const live = await waitForLiveProfile(profileId, requireOverlay);
+          // Said also when the wait ran out: the overlay may have stayed
+          // locked after that unlock.
           if (unlockCount() !== unlocks) {
             ended = true;
             return;
           }
+          if (!live) return;
           transferQueue.clearRestoredFlags([id]);
           logResume(1, profile.name);
           fireRetryCallbacks([id], profileId, requireOverlay);
@@ -13763,7 +13766,10 @@ const App: React.FC = () => {
       unlocks = unlockCount();
 
       const ok = await connectSavedProfileForResume(profile, false);
-      if (!ok || !isLiveOnProfile(profileId)) continue;
+      if (!ok || !isLiveOnProfile(profileId)) {
+        if (unlockCount() !== unlocks) ended = true;
+        continue;
+      }
       await resumeOwnedEntries();
     }
     if (ended) notify.error(t('transfer.restoredQueueTitle'), t('transfer.resumeEndedByUnlock'));
