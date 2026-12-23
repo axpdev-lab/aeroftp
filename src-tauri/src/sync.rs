@@ -5117,7 +5117,19 @@ pub fn save_sync_index_with_intents(index: &SyncIndex, tokens: &[String]) -> Res
 }
 
 /// Why a publication is refused when another run published in between.
-const INDEX_CHANGED: &str = "Sync index changed since this run read it; compare again";
+pub(crate) const INDEX_CHANGED: &str = "Sync index changed since this run read it; compare again";
+
+/// Whether the index stored at `path` is still the one dated `read`.
+fn is_dated(path: &Path, read: DateTime<Utc>) -> Result<bool, String> {
+    Ok(read_sync_index_file(path)?.is_some_and(|now| now.last_sync == read))
+}
+
+/// Whether no other run published the index of the same folders since `index`
+/// was read, as [`save_sync_index_if_unchanged`] asks before it writes.
+pub(crate) fn sync_index_is_as_read(index: &SyncIndex) -> Result<bool, String> {
+    let path = sync_index_dir()?.join(index_filename(&index.local_path, &index.remote_path));
+    is_dated(&path, index.last_sync)
+}
 
 /// [`save_sync_index`], unless another run published the index of the same
 /// folders since `index` was read: then nothing is written, and it returns
@@ -5133,9 +5145,7 @@ pub(crate) fn save_sync_index_if_unchanged(index: &mut SyncIndex) -> Result<bool
     let checked = std::cell::Cell::new(false);
     let unchanged = || {
         // Called again after the write, when the file holds `index` itself.
-        if checked.replace(true)
-            || read_sync_index_file(&path)?.is_some_and(|now| now.last_sync == read)
-        {
+        if checked.replace(true) || is_dated(&path, read)? {
             return Ok(());
         }
         Err(INDEX_CHANGED.to_string())

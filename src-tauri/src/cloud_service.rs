@@ -3198,12 +3198,21 @@ impl CloudService {
                 // Before the transfers: a file that fails in every cycle must
                 // not keep the others from their authority. Unsaved, the
                 // index stays another setup's, and is history again.
-                match crate::sync::save_sync_index_if_unchanged(prior) {
+                // Not so the index AeroSync published for its server: saved
+                // here it would no longer name that server, and a cycle that
+                // stops now would cost AeroSync its history. A clean cycle
+                // takes that one over.
+                let saved = if prior.target_identity.is_some() {
+                    crate::sync::sync_index_is_as_read(prior)
+                } else {
+                    crate::sync::save_sync_index_if_unchanged(prior)
+                };
+                match saved {
                     Ok(true) => {}
-                    Ok(false) => tracing::info!(
-                        "AeroCloud: the sync index changed since this cycle read it; \
-                         a later cycle takes it over"
-                    ),
+                    // This plan would put the older index back at its end.
+                    // Nothing was transferred yet: the next cycle reads the
+                    // newer one.
+                    Ok(false) => return Err(crate::sync::INDEX_CHANGED.to_string()),
                     Err(e) => {
                         tracing::warn!("Failed to save the AeroCloud index of a new setup: {e}");
                         takeover_unsaved = Some(e);
@@ -19124,14 +19133,15 @@ pub(crate) mod baseline_tests {
 
     /// Another run publishes the index of the same folders after this cycle
     /// read it: AeroSync, or a cycle of another process that ends with an error
-    /// or sets a copy aside, and records only that. The takeover does not put
-    /// the older index back over it, and that is no failure.
+    /// or sets a copy aside, and records only that. The cycle stops before its
+    /// transfers and puts the older index back nowhere: neither in the takeover
+    /// nor in its last save. The next one reads the newer index and takes it over.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_takeover_does_not_replace_an_index_published_since_it_was_read() {
         with_scratch_index(async {
             let mut wrong = Vec::new();
-            for publisher in ["page", "failed cycle", "keep both"] {
+            for publisher in ["page", "page twice", "failed cycle", "keep both"] {
                 let local = tempfile::tempdir().unwrap();
                 let mut provider = MemoryProvider::default();
                 let names = ["keep.txt", "note.txt"];
@@ -19139,6 +19149,17 @@ pub(crate) mod baseline_tests {
                 let root = local.path().to_string_lossy().into_owned();
                 let one = setup_config(local.path(), Some("one"));
                 let two = setup_config(local.path(), Some("two"));
+                let mut setup = Some("one");
+                if publisher == "page twice" {
+                    // The index the cycle reads is AeroSync's already.
+                    let page = crate::sync::load_sync_index(&root, GONE_REMOTE)
+                        .unwrap()
+                        .unwrap();
+                    crate::sync::remove_sync_index(&root, GONE_REMOTE);
+                    crate::sync::save_sync_index_from_page(&page, &[], &[], "target", None)
+                        .unwrap();
+                    setup = None;
+                }
                 let mut svc = CloudService::new();
                 let published = root.clone();
                 svc.before_takeover = Some(Arc::new(move || {
@@ -19147,7 +19168,7 @@ pub(crate) mod baseline_tests {
                         .unwrap()
                         .unwrap();
                     match publisher {
-                        "page" => {
+                        "page" | "page twice" => {
                             index.files.get_mut("note.txt").unwrap().size = 99;
                             index.last_sync = Utc::now();
                             crate::sync::save_sync_index_from_page(
@@ -19193,30 +19214,99 @@ pub(crate) mod baseline_tests {
                         }
                     }
                 }));
+                std::fs::write(local.path().join("new.txt"), "new").unwrap();
                 svc.init(two.clone()).await;
-                let plan = svc
-                    .build_sync_plan_with_provider(&mut provider, &two, true)
-                    .await
-                    .unwrap();
+                let stopped = svc.perform_full_sync_with_provider(&mut provider).await;
                 let stored = crate::sync::load_sync_index(&root, GONE_REMOTE)
                     .unwrap()
                     .unwrap();
                 let note = stored.files.get("note.txt");
                 let kept = match publisher {
-                    "page" => note.is_some_and(|note| note.size == 99),
+                    "page" | "page twice" => note.is_some_and(|note| note.size == 99),
                     "failed cycle" => {
                         note.is_some_and(|note| note.modified == Some(UNSETTLED_BASELINE))
                     }
                     _ => note.is_none(),
                 };
-                if !kept || stored.setup_id.as_deref() != Some("one") {
+                if !kept || stored.setup_id.as_deref() != setup {
                     wrong.push(format!("{publisher}: replaced"));
                 }
-                if let Some(e) = plan.takeover_unsaved {
-                    wrong.push(format!("{publisher}: a failure, {e}"));
+                let new = format!("{GONE_REMOTE}/new.txt");
+                if !stopped
+                    .as_ref()
+                    .is_err_and(|e| e == crate::sync::INDEX_CHANGED)
+                    || provider.stored.contains_key(&new)
+                {
+                    wrong.push(format!("{publisher}: not stopped, {stopped:?}"));
+                }
+                full_cycle(&mut provider, two).await;
+                if stored_index(&root)["setup_id"] != "two" || !provider.stored.contains_key(&new) {
+                    wrong.push(format!("{publisher}: the next cycle did not take over"));
                 }
             }
-            assert!(wrong.is_empty(), "{wrong:?}");
+            assert!(wrong.is_empty(), "{wrong:#?}");
+        });
+    }
+
+    /// The index is the one AeroSync published for its server, and a file was
+    /// deleted here since. A new setup of AeroCloud on the same folders stops
+    /// before its transfers: the index is as AeroSync left it, and AeroSync still
+    /// proposes the deletion. The first clean cycle takes the index over.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_interrupted_takeover_leaves_the_history_of_aerosync() {
+        with_scratch_index(async {
+            let local = tempfile::tempdir().unwrap();
+            let mut provider = MemoryProvider::default();
+            let names = ["keep.txt", "off.txt"];
+            synced_in_setup(&mut provider, local.path(), None, &names).await;
+            let root = local.path().to_string_lossy().into_owned();
+            let load = || {
+                crate::sync::load_sync_index_for_target(&root, GONE_REMOTE, None, "target")
+                    .unwrap()
+                    .unwrap()
+            };
+            let page = load();
+            crate::sync::remove_sync_index(&root, GONE_REMOTE);
+            crate::sync::save_sync_index_from_page(&page, &[], &[], "target", None).unwrap();
+            let file = crate::sync::sync_index_dir()
+                .unwrap()
+                .join(crate::sync::index_filename(&root, GONE_REMOTE));
+            let published = std::fs::read(&file).unwrap();
+            std::fs::remove_file(local.path().join("off.txt")).unwrap();
+
+            let two = setup_config(local.path(), Some("two"));
+            let svc = CloudService::new();
+            svc.init(two.clone()).await;
+            let plan = svc
+                .build_sync_plan_with_provider(&mut provider, &two, true)
+                .await
+                .unwrap();
+            assert!(plan.takeover_unsaved.is_none(), "not a failed save");
+            // What AeroSync compares: the copy left on the server.
+            let there = plan
+                .comparisons
+                .iter()
+                .find(|row| row.relative_path == "off.txt")
+                .and_then(|row| row.remote_info.clone())
+                .expect("the premise");
+            let rows = crate::sync::build_comparison_results_with_index(
+                HashMap::new(),
+                [("off.txt".to_string(), there)].into(),
+                &CompareOptions::default(),
+                Some(&load()),
+            );
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].status, SyncStatus::RemoteOnly);
+            assert!(rows[0].previously_synced, "AeroSync restores the file");
+            assert!(
+                std::fs::read(&file).unwrap() == published,
+                "the index changed"
+            );
+
+            let clean = full_cycle(&mut provider, two).await;
+            assert!(clean.errors.is_empty(), "{:?}", clean.errors);
+            assert_eq!(stored_index(&root)["setup_id"], "two");
         });
     }
 
