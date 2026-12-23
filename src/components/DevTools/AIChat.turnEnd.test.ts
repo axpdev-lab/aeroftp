@@ -12,6 +12,7 @@ type Call = { command: string; args?: Record<string, unknown> };
 const backend = vi.hoisted(() => ({
     calls: [] as Call[], epoch: 4, answers: [] as unknown[], settings: '',
     tool: (async () => ({ success: true })) as (args: Record<string, unknown>) => Promise<unknown>,
+    delegate: (async () => undefined) as () => Promise<unknown>,
 }));
 const chat = vi.hoisted(() => ({ said: [] as Array<{ role: string; content: string }> }));
 const conversations = vi.hoisted(() => ({
@@ -34,6 +35,7 @@ vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(async (command: string, a
     if (command === 'validate_tool_args') return { valid: true, errors: [], warnings: [] };
     if (command === 'ai_chat') return backend.answers.shift() ?? { content: 'done', model: 'm' };
     if (command === 'execute_ai_tool') return backend.tool(args ?? {});
+    if (command === 'ai_delegate_local') return backend.delegate();
     return undefined;
 }) }));
 vi.mock('../../i18n', () => {
@@ -73,7 +75,7 @@ let status = '';
 const onStatus = (event: Event) => { status = (event as CustomEvent<string>).detail; };
 let root: Root;
 let host: HTMLDivElement;
-const render = (appLocked: boolean) => act(async () => root.render(h(AIChat, { appLocked })));
+const render = (appLocked: boolean, localPath?: string) => act(async () => root.render(h(AIChat, { appLocked, localPath })));
 async function send(text: string) {
     const input = host.querySelector('textarea')!;
     await act(async () => {
@@ -133,6 +135,27 @@ it('ends the turn at the lock, and does not resume it', async () => {
     expect(sent('ai_chat')).toHaveLength(1);
     expect(notices()).toBe(1);
     expect(status).toBe('idle');
+});
+
+it.each([
+    ['the lock', () => render(true, '/work')],
+    ['a change of account', () => accountChanged(true)],
+])('says nothing of what a worker read when it answers after %s', async (_, interrupt) => {
+    let finish = (_result: unknown) => {};
+    backend.delegate = () => new Promise(resolve => { finish = resolve; });
+    await render(false, '/work');
+    const toggle = [...host.querySelectorAll('button')].find(button => button.textContent?.includes('ai.delegateLocal'))!;
+    await act(async () => toggle.click());
+    await send('read the reports');
+    expect(sent('ai_delegate_local')).toHaveLength(1);
+    await interrupt();
+    expect(sent('ai_cancel_delegation')).toHaveLength(1);
+    await render(false, '/work');
+    await act(async () => finish({ answer: 'SECRET-OF-A', workers: [], inputTokens: 1, outputTokens: 1 }));
+    await settle();
+    expect(chat.said.map(message => message.content).join()).not.toContain('SECRET-OF-A');
+    expect(host.textContent).not.toContain('SECRET-OF-A');
+    expect(notices()).toBe(1);
 });
 
 it('drops an approval still on screen when the account changes', async () => {
