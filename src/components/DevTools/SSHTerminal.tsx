@@ -2,7 +2,7 @@
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
 import React, { useEffect, useLayoutEffect, useRef, useState, useCallback } from 'react';
-import { COMMAND_NOT_SENT, receiveTerminalCommands, type TerminalRequest } from './terminalCommands';
+import { announceCommandFailure, receiveTerminalCommands, type TerminalRequest } from './terminalCommands';
 import { useTranslation } from '../../i18n';
 import { Terminal as XTerm, type IDisposable } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
@@ -521,6 +521,9 @@ export const SSHTerminal: React.FC<SSHTerminalProps> = ({
     // The tabs as last rendered, for a start that was asked for earlier.
     const tabsRef = useRef(tabs);
     useLayoutEffect(() => { tabsRef.current = tabs; }, [tabs]);
+    // The tab in view, for a notice that comes later.
+    const activeTabRef = useRef(activeTabId);
+    useLayoutEffect(() => { activeTabRef.current = activeTabId; }, [activeTabId]);
 
     // Per-tab refs
     const xtermInstances = useRef<Map<string, XTerm>>(new Map());
@@ -533,9 +536,15 @@ export const SSHTerminal: React.FC<SSHTerminalProps> = ({
     // Commands waiting for their tab to open. They run in that tab or, when it
     // does not open, not at all: another tab may be another machine.
     const pendingCommands = useRef<Map<string, TerminalCommand[]>>(new Map());
-    // The local tab created for a command, until it is among `tabs`: the
-    // commands that come meanwhile go there too.
+    // The local tab chosen for a command, until it is in view: the commands
+    // that come meanwhile go there too.
     const commandTab = useRef<string | null>(null);
+    // Tabs whose shell was given anything, by the user or by a command. Only
+    // one without any is surely at its prompt: another may be running an
+    // editor, or hold half a line.
+    const used = useRef<Set<string>>(new Set());
+    // Tabs with a command typed at the prompt that nobody has submitted yet.
+    const staged = useRef<Set<string>>(new Set());
     // Tabs whose shell is open but has not run its waiting commands yet: a new
     // one goes behind them.
     const settling = useRef<Set<string>>(new Set());
@@ -572,26 +581,32 @@ export const SSHTerminal: React.FC<SSHTerminalProps> = ({
         }
     }, []);
 
-    // Tell the user, and whoever announced the command, that it went nowhere.
-    const reportNotSent = useCallback((tabId: string, command: string) => {
-        // On one line, and without escape sequences of its own.
-        // eslint-disable-next-line no-control-regex
-        const shown = command.replace(/[\x00-\x1f\x7f-\x9f]+/g, ' ').trim();
-        xtermInstances.current.get(tabId)?.writeln(`\x1b[33m${t('devtools.terminalPanel.commandNotSent', { command: shown })}\x1b[0m`);
-        window.dispatchEvent(new CustomEvent(COMMAND_NOT_SENT));
+    // Tell the user, and whoever announced the command, that it did not run,
+    // or that nobody knows.
+    const reportFailure = useCallback((tabId: string, unconfirmed = false) => {
+        const xterm = xtermInstances.current.get(tabId);
+        xterm?.writeln(`\x1b[33m${t(`devtools.terminalPanel.${unconfirmed ? 'commandUnconfirmed' : 'commandNotSent'}`)}\x1b[0m`);
+        announceCommandFailure({ shown: !!xterm && tabId === activeTabRef.current, unconfirmed });
     }, [t]);
 
     const sendCommand = useCallback(async (tab: TerminalTab, sessionId: string | undefined, { command, insertOnly }: TerminalCommand) => {
+        // A line break or a control key in a text to review would act before
+        // the review.
+        // eslint-disable-next-line no-control-regex
+        if (!sessionId || (insertOnly && /[\x00-\x1f\x7f-\x9f]/.test(command))) {
+            reportFailure(tab.id);
+            return;
+        }
+        if (insertOnly) staged.current.add(tab.id);
         try {
-            if (!sessionId) throw new Error('no session');
             await invoke(tab.type === 'ssh' ? 'ssh_shell_write' : 'pty_write', {
                 sessionId,
                 data: insertOnly ? command : command + '\n',
             });
         } catch {
-            reportNotSent(tab.id, command);
+            reportFailure(tab.id, true);
         }
-    }, [reportNotSent]);
+    }, [reportFailure]);
 
     const queueCommand = useCallback((tabId: string, command: TerminalCommand) => {
         pendingCommands.current.set(tabId, [...(pendingCommands.current.get(tabId) ?? []), command]);
@@ -602,8 +617,10 @@ export const SSHTerminal: React.FC<SSHTerminalProps> = ({
         const commands = pendingCommands.current.get(tabId) ?? [];
         pendingCommands.current.delete(tabId);
         settling.current.delete(tabId);
-        commands.forEach(({ command }) => reportNotSent(tabId, command));
-    }, [reportNotSent]);
+        used.current.delete(tabId);
+        staged.current.delete(tabId);
+        commands.forEach(() => reportFailure(tabId));
+    }, [reportFailure]);
 
     // Releases xterm-side handlers (onData, etc.) for a tab that's being torn
     // down. Call alongside disposeTabListeners on tab close / unmount.
@@ -790,6 +807,10 @@ export const SSHTerminal: React.FC<SSHTerminalProps> = ({
         terminalDisposables.push(
             xterm.onData(async (data) => {
                 if (connectedTabs.current.has(tabId)) {
+                    used.current.add(tabId);
+                    // Enter or Ctrl+C; a bracketed paste submits nothing.
+                    // eslint-disable-next-line no-control-regex
+                    if (!data.startsWith('\x1b[200~') && /[\r\x03]/.test(data)) staged.current.delete(tabId);
                     try {
                         const sessionId = ptySessionIds.current.get(tabId);
                         const tab = tabs.find(t => t.id === tabId);
@@ -1091,11 +1112,10 @@ export const SSHTerminal: React.FC<SSHTerminalProps> = ({
     // Add local tab
     const addTab = useCallback(() => {
         const id = nextTabId();
-        const num = tabs.length + 1;
-        setTabs(prev => [...prev, { id, label: t('devtools.terminalPanel.tabLabel', { num }), isConnected: false, isConnecting: false, type: 'local' }]);
+        setTabs(prev => [...prev, { id, label: t('devtools.terminalPanel.tabLabel', { num: prev.length + 1 }), isConnected: false, isConnecting: false, type: 'local' }]);
         setActiveTabId(id);
         return id;
-    }, [tabs.length, t]);
+    }, [t]);
 
     // Add SSH shell tab
     const addSshTab = useCallback(() => {
@@ -1148,6 +1168,15 @@ export const SSHTerminal: React.FC<SSHTerminalProps> = ({
         mounted.current = true;
         return () => {
             mounted.current = false;
+            // The commands still waiting end with the panel. Later, as
+            // StrictMode mounts it again at once.
+            queueMicrotask(() => {
+                if (mounted.current) return;
+                const commands = [...pendingCommands.current.values()].flat();
+                pendingCommands.current.clear();
+                settling.current.clear();
+                commands.forEach(() => announceCommandFailure({ shown: false }));
+            });
             xtermInstances.current.forEach((xterm, tabId) => {
                 disposeTabListeners(tabId);
                 disposeXtermHandlers(tabId);
@@ -1158,12 +1187,15 @@ export const SSHTerminal: React.FC<SSHTerminalProps> = ({
                 if (sessionId) closeSession(sessionId);
             });
             openings.current.forEach(closeSession);
+            // Nothing is written to a disposed terminal, by a write that
+            // fails later for one.
+            xtermInstances.current.clear();
         };
     }, [disposeTabListeners, disposeXtermHandlers]);
 
     // Commands for the terminal, those sent before this panel was shown included
     useEffect(() => {
-        if (tabs.some(t => t.id === commandTab.current)) commandTab.current = null;
+        if (activeTabId === commandTab.current) commandTab.current = null;
         const handleTerminalCommand = ({ command, displayOnly, insertOnly, local }: TerminalRequest) => {
 
             // displayOnly: shell_execute already ran the command in Rust backend.
@@ -1183,49 +1215,57 @@ export const SSHTerminal: React.FC<SSHTerminalProps> = ({
                 return;
             }
 
+            const request = { command, insertOnly };
+            // A text nobody has submitted would run together with the command.
+            const isStaged = (id: string) => staged.current.has(id)
+                || !!pendingCommands.current.get(id)?.some(waiting => waiting.insertOnly);
             const inView = tabs.find(t => t.id === activeTabId);
-            // `local`: the command names a file of this machine, so an SSH tab
-            // is not a place for it.
-            const active = local && inView?.type === 'ssh' ? undefined : inView;
             // The tab in view is where the user means the command to go. While
             // it opens the command waits for it; an SSH tab that is closed gets
-            // no command, and neither does this machine in its place.
-            if (active && (active.isConnecting || settling.current.has(active.id))) {
-                queueCommand(active.id, { command, insertOnly });
+            // no command, and neither does this machine in its place. `local`:
+            // the command names a file of this machine, so not an SSH tab.
+            if (inView?.type === 'ssh' && !local) {
+                if (isStaged(inView.id)) reportFailure(inView.id);
+                else if (inView.isConnecting || settling.current.has(inView.id)) queueCommand(inView.id, request);
+                else if (connectedTabs.current.has(inView.id)) void sendCommand(inView, ptySessionIds.current.get(inView.id), request);
+                else reportFailure(inView.id);
                 return;
             }
-            if (active && connectedTabs.current.has(active.id)) {
-                void sendCommand(active, ptySessionIds.current.get(active.id), { command, insertOnly });
-                return;
+            // On this machine a text to review needs a shell that is at its
+            // prompt, and a command one without such a text. Out of view, only
+            // a shell nobody has used is safe to type into.
+            const takes = (id: string) => !isStaged(id) && !(insertOnly && used.current.has(id));
+            const tabId = [
+                inView?.type === 'local' ? inView.id : null,
+                commandTab.current,
+                ...tabs.filter(t => t.type === 'local' && !used.current.has(t.id)).map(t => t.id),
+            ].find(id => id !== null && takes(id)) ?? addTab();
+            // Not among `tabs` yet when it was just created.
+            const tab = tabs.find(t => t.id === tabId);
+            used.current.add(tabId);
+            if (tab && !tab.isConnecting && !settling.current.has(tabId) && connectedTabs.current.has(tabId)) {
+                void sendCommand(tab, ptySessionIds.current.get(tabId), request);
+            } else {
+                const first = !pendingCommands.current.has(tabId);
+                queueCommand(tabId, request);
+                // Nothing else starts a closed tab that is already in view.
+                if (first && tab && tabId === activeTabId && !tab.isConnecting && !settling.current.has(tabId)) void startShell(tabId);
             }
-            if (active?.type === 'ssh') {
-                reportNotSent(active.id, command);
-                return;
+            if (tabId !== activeTabId) {
+                commandTab.current = tabId;
+                setActiveTabId(tabId);
             }
-            // No terminal open in view: use a connected local tab. Never an SSH
-            // tab the user is not looking at: the command would run on that server.
-            const localTab = tabs.find(t => t.type === 'local' && connectedTabs.current.has(t.id));
-            if (localTab) {
-                if (settling.current.has(localTab.id)) queueCommand(localTab.id, { command, insertOnly });
-                else void sendCommand(localTab, ptySessionIds.current.get(localTab.id), { command, insertOnly });
-                setActiveTabId(localTab.id);
-                return;
-            }
-            // None: auto-create a local tab and queue the command
-            commandTab.current ??= addTab();
-            queueCommand(commandTab.current, { command, insertOnly });
         };
 
         return receiveTerminalCommands(handleTerminalCommand);
-    }, [activeTabId, tabs, addTab, sendCommand, queueCommand, reportNotSent]);
+    }, [activeTabId, tabs, addTab, startShell, sendCommand, queueCommand, reportFailure]);
 
     // Auto-start shell when AeroAgent queued a command on a new tab
     useEffect(() => {
-        if (!pendingCommands.current.has(activeTabId)) return;
-        const tab = tabs.find(t => t.id === activeTabId);
-        if (tab && !tab.isConnected && !tab.isConnecting) {
-            startShell();
-        }
+        const waiting = tabs.filter(t => pendingCommands.current.has(t.id) && !t.isConnected && !t.isConnecting);
+        if (waiting.some(t => t.id === activeTabId)) startShell();
+        // Two commands at once took a tab each: a tab starts only in view.
+        else if (waiting.length > 0) setActiveTabId(waiting[0].id);
     }, [activeTabId, tabs, startShell]);
 
     const [emptyBefore, emptyAfter] = t('devtools.terminalPanel.emptyClickPlus').split('{plus}');

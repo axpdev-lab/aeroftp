@@ -12,9 +12,15 @@ use russh::client::{self, Config, Handle, Handler, Msg};
 use russh::keys::{self, known_hosts, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
 use russh::{Channel, ChannelId, ChannelMsg};
 use std::collections::HashMap;
+use std::future::Future;
+use std::io;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, State};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::{TcpStream, ToSocketAddrs};
 use tokio::sync::{oneshot, Mutex, OwnedSemaphorePermit, Semaphore};
 
 /// SSH handler for shell connections (key verification reuses known_hosts)
@@ -179,6 +185,98 @@ async fn open_in_place<T>(
     Ok((opened?, place))
 }
 
+/// The socket of a session that is opening. russh reads and writes it in a
+/// task of its own, which goes on when the opening is dropped: during the key
+/// exchange nothing else ends it, and the server would see the connection stay
+/// for as long as the inactivity limit. So the socket itself fails once the
+/// [`Opening`] it belongs to is gone, and that ends the task.
+struct OpeningStream {
+    socket: TcpStream,
+    opening: OpeningState,
+}
+
+enum OpeningState {
+    Pending(oneshot::Receiver<()>),
+    /// The session opened: a plain socket from here on.
+    Done,
+    Dropped,
+}
+
+/// Held while a session opens. Dropping it closes the connection.
+struct Opening(oneshot::Sender<()>);
+
+impl Opening {
+    /// The session is open, and its handle ends it from now on.
+    fn done(self) {
+        let _ = self.0.send(());
+    }
+}
+
+impl OpeningStream {
+    /// Err once the opening was dropped. Polled with every read and write, so
+    /// that the task waiting for either is woken by it.
+    fn check(&mut self, cx: &mut Context<'_>) -> io::Result<()> {
+        if let OpeningState::Pending(opening) = &mut self.opening {
+            match Pin::new(opening).poll(cx) {
+                Poll::Ready(Ok(())) => self.opening = OpeningState::Done,
+                Poll::Ready(Err(_)) => self.opening = OpeningState::Dropped,
+                Poll::Pending => {}
+            }
+        }
+        match self.opening {
+            OpeningState::Dropped => Err(io::ErrorKind::ConnectionAborted.into()),
+            _ => Ok(()),
+        }
+    }
+}
+
+impl AsyncRead for OpeningStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        self.check(cx)?;
+        Pin::new(&mut self.socket).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for OpeningStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        self.check(cx)?;
+        Pin::new(&mut self.socket).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.check(cx)?;
+        Pin::new(&mut self.socket).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.socket).poll_shutdown(cx)
+    }
+}
+
+/// [`client::connect`], for a session whose opening can be given up on.
+async fn connect<H: Handler<Error = russh::Error> + Send + 'static>(
+    config: Config,
+    addr: impl ToSocketAddrs,
+    handler: H,
+) -> Result<(Handle<H>, Opening), russh::Error> {
+    let socket = TcpStream::connect(addr).await?;
+    let (opening, dropped) = oneshot::channel();
+    let stream = OpeningStream {
+        socket,
+        opening: OpeningState::Pending(dropped),
+    };
+    let handle = client::connect_stream(Arc::new(config), stream, handler).await?;
+    Ok((handle, Opening(opening)))
+}
+
 /// Open an SSH shell session to a remote server.
 ///
 /// `opening_id` is the caller's own: [`ssh_shell_close`] with it ends the
@@ -269,7 +367,7 @@ async fn connect_shell(
     };
 
     let addr = format!("{}:{}", host, port);
-    let mut handle = client::connect(Arc::new(config), &addr, ShellSshHandler::new(host, port))
+    let (mut handle, opening) = connect(config, &addr, ShellSshHandler::new(host, port))
         .await
         .map_err(|e| format!("SSH connect failed: {}", e))?;
 
@@ -332,6 +430,7 @@ async fn connect_shell(
     // A refusal is this command's error, not an event of a session that never
     // came to be.
     let answered = await_shell(&mut channel, SHELL_REPLY_LIMIT).await?;
+    opening.done();
 
     Ok((handle, channel, answered))
 }
@@ -354,6 +453,10 @@ const SHELL_REPLY_LIMIT: Duration = Duration::from_secs(10);
 
 /// How long the reader waits for [`ssh_shell_ready`] before it starts anyway.
 const READY_LIMIT: Duration = Duration::from_secs(5);
+
+/// How long after a refusal that came late the answer to the other request may
+/// take, before the user is told that the shell is in doubt.
+const OTHER_ANSWER_LIMIT: Duration = Duration::from_secs(1);
 
 /// What the server may send before it answers the shell request: it is kept in
 /// memory until the terminal listens. Far above any greeting.
@@ -453,17 +556,37 @@ async fn read_channel(
     mut show: impl FnMut(String),
 ) {
     let _ = tokio::time::timeout(ready_limit, ready).await;
-    if owed.leaves_shell_in_doubt() {
+    let mut told = owed.leaves_shell_in_doubt();
+    if told {
         show(format!("{SHELL_UNCONFIRMED}\r\n"));
     }
+    // When to say it of a refusal that comes only now. The other answer
+    // usually follows at once and settles it.
+    let mut tell_at = None;
     let mut early = early.into_iter();
     loop {
         // What came early was already checked for answers.
         let (msg, refused) = match early.next() {
             Some(msg) => (Some(msg), false),
             None => {
-                let msg = channel.wait().await;
+                let msg = match tell_at {
+                    None => channel.wait().await,
+                    Some(at) => match tokio::time::timeout_at(at, channel.wait()).await {
+                        Ok(msg) => msg,
+                        Err(_) => {
+                            show(format!("{SHELL_UNCONFIRMED}\r\n"));
+                            told = true;
+                            tell_at = None;
+                            continue;
+                        }
+                    },
+                };
                 let refused = msg.as_ref().is_some_and(|m| owed.refuses_shell(m));
+                if !owed.leaves_shell_in_doubt() {
+                    tell_at = None;
+                } else if !told && tell_at.is_none() {
+                    tell_at = Some(tokio::time::Instant::now() + OTHER_ANSWER_LIMIT);
+                }
                 (msg, refused)
             }
         };
@@ -575,13 +698,14 @@ mod tests {
     }
 
     /// Answers the PTY and the shell request as told (`None`: not at all),
-    /// the shell after `delay`, with `flood` more bytes of output before the
-    /// answer. An accepted shell prints a prompt and, with
+    /// the PTY after `pty_delay` and the shell after `delay`, with `flood`
+    /// more bytes of output before the answer. An accepted shell prints a prompt and, with
     /// `ends`, is over at once; otherwise the channel stays open.
     #[derive(Clone, Copy)]
     struct Answers {
         pty: Option<bool>,
         shell: Option<bool>,
+        pty_delay: Duration,
         delay: Duration,
         flood: usize,
         ends: bool,
@@ -592,6 +716,7 @@ mod tests {
             Self {
                 pty,
                 shell,
+                pty_delay: Duration::ZERO,
                 delay: Duration::ZERO,
                 flood: 0,
                 ends: false,
@@ -640,6 +765,7 @@ mod tests {
             _modes: &[(russh::Pty, u32)],
             session: &mut russh::server::Session,
         ) -> Result<(), Self::Error> {
+            tokio::time::sleep(self.pty_delay).await;
             answer(self.pty, channel, session)
         }
 
@@ -667,20 +793,7 @@ mod tests {
     /// A channel with the PTY and the shell requested of such a server, and
     /// the connection that keeps it alive.
     async fn requested(answers: Answers) -> (Handle<AnyHost>, Channel<Msg>) {
-        let host_key =
-            keys::PrivateKey::random(&mut rand_010::rng(), keys::Algorithm::Ed25519).unwrap();
-        let config = Arc::new(russh::server::Config {
-            keys: vec![host_key],
-            ..Default::default()
-        });
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            if let Ok(running) = russh::server::run_stream(config, stream, answers).await {
-                let _ = running.await;
-            }
-        });
+        let address = start_server(answers).await;
         let mut client = client::connect(Arc::new(Config::default()), address, AnyHost)
             .await
             .unwrap();
@@ -695,6 +808,24 @@ mod tests {
             .unwrap();
         channel.request_shell(true).await.unwrap();
         (client, channel)
+    }
+
+    async fn start_server(answers: Answers) -> std::net::SocketAddr {
+        let host_key =
+            keys::PrivateKey::random(&mut rand_010::rng(), keys::Algorithm::Ed25519).unwrap();
+        let config = Arc::new(russh::server::Config {
+            keys: vec![host_key],
+            ..Default::default()
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            if let Ok(running) = russh::server::run_stream(config, stream, answers).await {
+                let _ = running.await;
+            }
+        });
+        address
     }
 
     const PLENTY: Duration = Duration::from_secs(20);
@@ -868,6 +999,66 @@ mod tests {
         }
     }
 
+    /// A server that stalls the key exchange sees the connection end when the
+    /// opening does, closed or late: russh's own task would keep it.
+    #[tokio::test]
+    async fn a_dropped_opening_closes_its_socket() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for closed in [true, false] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let (exchanging, reached) = oneshot::channel();
+            let server = async move {
+                let (mut peer, _) = listener.accept().await.unwrap();
+                peer.write_all(b"SSH-2.0-stalls\r\n").await.unwrap();
+                let mut received = Vec::new();
+                // Its greeting and, after the line, its key exchange.
+                while !received
+                    .iter()
+                    .position(|byte| *byte == b'\n')
+                    .is_some_and(|end| received.len() > end + 1)
+                {
+                    assert!(peer.read_buf(&mut received).await.unwrap() > 0);
+                }
+                let _ = exchanging.send(());
+                while matches!(peer.read_buf(&mut received).await, Ok(1..)) {}
+            };
+            let state = create_ssh_shell_state();
+            let open = async {
+                connect(Config::default(), address, AnyHost)
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            };
+            let limit = if closed { PLENTY * 2 } else { SHORT * 5 };
+            let opening = open_in_place(&state, "tab", limit, open);
+            let close = async {
+                reached.await.unwrap();
+                if closed {
+                    assert!(state.lock().await.openings.remove("tab").is_some());
+                }
+            };
+            let (opened, (), ()) =
+                tokio::time::timeout(PLENTY, async { tokio::join!(opening, close, server) })
+                    .await
+                    .expect("the server must see the connection end");
+            assert!(opened.is_err());
+        }
+    }
+
+    /// A session that opened keeps its connection when the opening is over.
+    #[tokio::test]
+    async fn an_opened_session_outlives_its_opening() {
+        let address = start_server(Answers::new(Some(true), Some(true))).await;
+        let (mut client, opening) = connect(Config::default(), address, AnyHost).await.unwrap();
+        opening.done();
+        tokio::time::sleep(SHORT).await;
+        assert!(matches!(
+            client.authenticate_none("any").await.unwrap(),
+            AuthResult::Success
+        ));
+    }
+
     /// Nothing is shown while nobody listens; then all of it, in order, from
     /// before the answer to the end, even of a shell that ended at once.
     #[tokio::test]
@@ -945,6 +1136,41 @@ mod tests {
                 Some(format!("{SHELL_UNCONFIRMED}\r\n").as_str()),
                 "{pty:?} {shell:?}"
             );
+            drop(reader);
+        }
+    }
+
+    /// The same doubt when the refusal comes after the terminal opened, and
+    /// none when the other answer follows it.
+    #[tokio::test]
+    async fn a_late_refusal_leaves_the_shell_in_doubt_only_without_the_other_answer() {
+        for (shell, expected) in [
+            (None, format!("motd{SHELL_UNCONFIRMED}\r\n")),
+            (Some(true), "motd$ ".to_string()),
+        ] {
+            let (_client, mut channel) = requested(Answers {
+                pty_delay: SHORT * 3,
+                ..Answers::new(Some(false), shell)
+            })
+            .await;
+            let answered = await_shell(&mut channel, SHORT).await.unwrap();
+            assert_eq!(answered.1.left, 2, "both answers are late");
+            let (shown_tx, mut shown) = tokio::sync::mpsc::unbounded_channel();
+            let (ready, on_ready) = oneshot::channel();
+            ready.send(()).unwrap();
+            let reader = crate::util::AbortOnDrop::spawn(read_channel(
+                channel,
+                answered,
+                on_ready,
+                PLENTY,
+                move |text| shown_tx.send(text).unwrap(),
+            ));
+            let mut all = String::new();
+            let quiet = SHORT * 3 + OTHER_ANSWER_LIMIT * 2;
+            while let Ok(Some(text)) = tokio::time::timeout(quiet, shown.recv()).await {
+                all.push_str(&text);
+            }
+            assert_eq!(all, expected, "{shell:?}");
             drop(reader);
         }
     }

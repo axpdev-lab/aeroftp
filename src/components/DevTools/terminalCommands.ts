@@ -11,9 +11,20 @@ export interface TerminalRequest {
     local?: boolean;
 }
 
-/** Sent when a command went nowhere. `detail.command` is set when no terminal
- *  was there to say so itself. */
+/** Sent when a command did not run, or may not have. Neither this nor a notice
+ *  repeats the command: it can hold a password or a token. */
 export const COMMAND_NOT_SENT = 'terminal-command-not-sent';
+
+export interface CommandFailure {
+    /** The terminal in view says it itself. */
+    shown: boolean;
+    /** The write failed, so part of the command may have arrived. */
+    unconfirmed?: boolean;
+}
+
+export function announceCommandFailure(detail: CommandFailure): void {
+    window.dispatchEvent(new CustomEvent<CommandFailure>(COMMAND_NOT_SENT, { detail }));
+}
 
 /** How long a command waits for the Terminal column to open. A column with no
  *  room never opens, and a command must not run by surprise much later. */
@@ -40,7 +51,7 @@ export function sendTerminalCommand(request: TerminalRequest): void {
         request,
         expiry: window.setTimeout(() => {
             waiting = waiting.filter(other => other !== entry);
-            window.dispatchEvent(new CustomEvent(COMMAND_NOT_SENT, { detail: { command: request.command } }));
+            announceCommandFailure({ shown: false });
         }, TERMINAL_OPEN_LIMIT_MS),
     };
     waiting.push(entry);

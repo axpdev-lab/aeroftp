@@ -119,9 +119,13 @@ impl HandleSlot {
         }
     }
 
-    /// The server answered an exec request, whatever it said.
-    fn answered(&self) {
-        *self.silence() = Silence::default();
+    /// The server answered an exec request on `connection`, whatever it said.
+    /// That ends the silence seen until then, but says nothing of a newer
+    /// connection.
+    fn answered(&self, connection: u32) {
+        let mut silence = self.silence();
+        silence.last = silence.last.filter(|last| *last > connection);
+        silence.given_up = silence.given_up.take().filter(|(at, _)| *at > connection);
     }
 
     /// The request on `channel`, opened on `connection`, got no answer within
@@ -787,7 +791,7 @@ impl RusshSessionTransport {
             };
             if !answered && is_answer(&message) {
                 answered = true;
-                self.handle.answered();
+                self.handle.answered(connection);
             }
             match message {
                 Some(ChannelMsg::Data { data }) => {
@@ -1001,7 +1005,7 @@ impl RusshRawStream {
                 };
                 if !self.answered && is_answer(&message) {
                     self.answered = true;
-                    self.session.answered();
+                    self.session.answered(self.connection);
                 }
                 match message {
                     Some(ChannelMsg::Failure) => break refused(channel).await,
@@ -1121,7 +1125,7 @@ impl RawByteStream for RusshRawStream {
             };
             if !self.answered && is_answer(&message) {
                 self.answered = true;
-                self.session.answered();
+                self.session.answered(self.connection);
             }
             match message {
                 Some(ChannelMsg::Data { data }) => {
@@ -3103,6 +3107,24 @@ mod tests {
                 gives_up,
                 "{err}"
             );
+        }
+    }
+
+    /// An answer on an older connection does not clear what was seen on a newer
+    /// one, and an answer on that one or a later one does.
+    #[test]
+    fn an_answer_counts_only_up_to_its_own_connection() {
+        for (answered_on, kept) in [(1, true), (2, false), (3, false)] {
+            let slot = HandleSlot::new(None);
+            slot.connection.store(2, Ordering::SeqCst);
+            {
+                let mut silence = slot.silence();
+                silence.last = Some(2);
+                silence.given_up = Some((2, commands_unanswered(REFUSAL_LIMIT)));
+            }
+            slot.answered(answered_on);
+            assert_eq!(slot.silence().last.is_some(), kept, "{answered_on}");
+            assert_eq!(slot.check_commands().is_err(), kept, "{answered_on}");
         }
     }
 

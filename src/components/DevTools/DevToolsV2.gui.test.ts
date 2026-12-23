@@ -84,7 +84,7 @@ it('takes the inserted message back when the terminal could not insert the comma
     await act(async () => render(true));
     await dropScript('/home/user/deploy.sh');
     expect(host.textContent).toContain('commandInsertedReview');
-    await act(async () => { window.dispatchEvent(new CustomEvent('terminal-command-not-sent')); });
+    await act(async () => { window.dispatchEvent(new CustomEvent('terminal-command-not-sent', { detail: { shown: true } })); });
     expect(host.textContent).not.toContain('commandInsertedReview');
 });
 it('says the command was not sent when there is no room for the terminal', async () => {
@@ -100,4 +100,25 @@ it('says the command was not sent when there is no room for the terminal', async
     } finally {
         vi.useRealTimers();
     }
+});
+it.each([[false, 'commandNotSent'], [true, 'commandUnconfirmed']])('says it when no terminal can (unconfirmed: %s)', async (unconfirmed, notice) => {
+    await act(async () => render(true));
+    await dropScript('/home/user/deploy.sh');
+    await act(async () => { window.dispatchEvent(new CustomEvent('terminal-command-not-sent', { detail: { shown: false, unconfirmed } })); });
+    expect(host.textContent).toContain(notice);
+    expect(host.textContent).not.toContain('deploy.sh');
+});
+it('takes no command from a drag, only the path of a script', async () => {
+    await act(async () => render(true));
+    const button = [...host.querySelectorAll('button')].find(b => b.title === 'devtools.toggleTerminal')!;
+    const drop = async (data: Record<string, string>) => {
+        const event = new Event('drop', { bubbles: true, cancelable: true });
+        Object.defineProperty(event, 'dataTransfer', { value: { getData: (type: string) => data[type] ?? '' } });
+        await act(async () => { button.dispatchEvent(event); });
+    };
+    await drop({ 'application/x-aeroftp-terminal-command': 'uname\n' });
+    await drop({ 'application/x-aeroftp-terminal-command': 'uname\n', 'text/plain': '/home/user/notes.txt' });
+    expect(received).toEqual([]);
+    await drop({ 'application/x-aeroftp-terminal-command': 'uname\n', 'text/plain': '/home/user/deploy.sh' });
+    expect(received).toEqual([{ command: "bash '/home/user/deploy.sh'", insertOnly: true, local: true }]);
 });

@@ -2,14 +2,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
-import { act, createElement as h } from 'react';
+import { act, createElement as h, StrictMode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { SSHTerminal } from './SSHTerminal';
 import { sendTerminalCommand } from './terminalCommands';
 
 const backend = vi.hoisted(() => ({
-    translate: (key: string, params?: Record<string, string>) => params?.command ? `${key} ${params.command}` : key,
+    translate: (key: string, params?: Record<string, string>) => [key, ...Object.values(params ?? {})].join(' '),
     steps: [] as string[],
     registered: [] as Array<() => void>,
     refuse: false,
@@ -18,6 +18,8 @@ const backend = vi.hoisted(() => ({
     spawns: 0,
     failSpawn: false,
     failListen: false,
+    failWrite: false,
+    type: [] as Array<(data: string) => void>,
     openings: [] as string[],
     closed: [] as string[],
     hosts: [] as string[],
@@ -37,9 +39,12 @@ vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(async (command: string, a
     if (command === 'spawn_shell') {
         backend.spawns++;
         if (backend.failSpawn) throw 'no shell';
-        return 'Shell started [session:pty-3]';
+        return `Shell started [session:pty-${backend.spawns + 2}]`;
     }
-    if (command === 'ssh_shell_write' || command === 'pty_write') backend.writes.push([command, args]);
+    if (command === 'ssh_shell_write' || command === 'pty_write') {
+        backend.writes.push([command, args]);
+        if (backend.failWrite) throw 'broken pipe';
+    }
     return undefined;
 }) }));
 vi.mock('@tauri-apps/api/event', () => ({ listen: (event: string) => backend.failListen ? Promise.reject(new Error('no events')) : new Promise(resolve => {
@@ -62,9 +67,9 @@ vi.mock('@xterm/xterm', () => ({ Terminal: class {
     clear() { backend.steps.push('clear'); }
     writeln(line: string) {
         if (line.includes('Error')) backend.steps.push(line);
-        if (line.includes('commandNotSent')) backend.notices.push(line);
+        if (/command(NotSent|Unconfirmed)/.test(line)) backend.notices.push(line);
     }
-    onData() { return { dispose() {} }; }
+    onData(listener: (data: string) => void) { backend.type.push(listener); return { dispose() {} }; }
 } }));
 vi.mock('@xterm/addon-fit', () => ({ FitAddon: class { fit() {} proposeDimensions() { return undefined; } } }));
 vi.mock('@xterm/addon-web-links', () => ({ WebLinksAddon: class {} }));
@@ -82,6 +87,8 @@ beforeEach(() => {
     backend.spawns = 0;
     backend.failSpawn = false;
     backend.failListen = false;
+    backend.failWrite = false;
+    backend.type = [];
     backend.openings = [];
     backend.closed = [];
     backend.hosts = [];
@@ -253,9 +260,9 @@ it.each(['refused', 'closed'])('sends a command for an SSH tab that is %s nowher
         expect(written()).toEqual([]);
         expect(backend.spawns).toBe(0);
         expect(backend.steps.filter(step => step === 'ssh_shell_open')).toHaveLength(1);
-        // On one line, without the escape sequence.
-        expect(backend.notices).toEqual(['\x1b[33mdevtools.terminalPanel.commandNotSent uname [2J-a\x1b[0m']);
-        expect(notSent).toHaveBeenCalledTimes(1);
+        // Without the command: it can hold a secret.
+        expect(backend.notices).toEqual(['\x1b[33mdevtools.terminalPanel.commandNotSent\x1b[0m']);
+        expect(notSent.mock.calls.map(([event]) => event.detail)).toEqual([{ shown: true, unconfirmed: false }]);
     } finally {
         window.removeEventListener('terminal-command-not-sent', notSent);
         vi.useRealTimers();
@@ -326,12 +333,15 @@ it('never sends a command to a connected SSH tab that is not the active one', as
         await runCommand({ command: 'uname' });
         expect(written()).toEqual([['ssh_shell_write', { sessionId: 'ssh-shell-7', data: 'uname\n' }]]);
 
-        // And from another tab that is not connected, to the local one.
+        // And from a local tab that is not started, to that one: the other
+        // local tab, out of view, may be running anything.
         backend.writes = [];
         await click('button:has(svg.lucide-plus)');
         await runCommand({ command: 'uname' });
-        expect(written()).toEqual([['pty_write', { sessionId: 'pty-3', data: 'uname\n' }]]);
-        expect(backend.spawns).toBe(1);
+        await act(async () => backend.registered.splice(0).forEach(register => register()));
+        await settle();
+        expect(written()).toEqual([['pty_write', { sessionId: 'pty-4', data: 'uname\n' }]]);
+        expect(backend.spawns).toBe(2);
     } finally {
         vi.useRealTimers();
     }
@@ -441,12 +451,117 @@ it('gives up a command whose panel never opens, and does not run it later', asyn
         await settle();
         await settle();
         expect(notSent).toHaveBeenCalledTimes(1);
-        expect((notSent.mock.calls[0][0] as CustomEvent).detail).toEqual({ command: 'uname' });
+        expect((notSent.mock.calls[0][0] as CustomEvent).detail).toEqual({ shown: false });
         await act(async () => root.render(h(SSHTerminal, {})));
         await settle();
         expect(backend.spawns).toBe(0);
     } finally {
         window.removeEventListener('terminal-command-not-sent', notSent);
+        vi.useRealTimers();
+    }
+});
+
+/** The panel with one local shell, open and settled, and whoever listens for failures. */
+const withLocalShell = async (run: (failures: () => unknown[]) => Promise<void>) => {
+    vi.useFakeTimers();
+    const failed = vi.fn();
+    window.addEventListener('terminal-command-not-sent', failed);
+    try {
+        await act(async () => root.render(h(SSHTerminal, {})));
+        await click('button:has(svg.lucide-plus)');
+        await click('button[title="devtools.terminalPanel.start"]');
+        await listenAndSettle();
+        await run(() => failed.mock.calls.map(([event]) => event.detail));
+    } finally {
+        window.removeEventListener('terminal-command-not-sent', failed);
+        vi.useRealTimers();
+    }
+};
+const listenAndSettle = async () => {
+    await act(async () => backend.registered.splice(0).forEach(register => register()));
+    await settle();
+};
+const script = { command: 'bash uname.sh', insertOnly: true, local: true };
+
+it('types a local script into the local shell nobody has used', () => withLocalShell(async () => {
+    await runCommand(script);
+    expect(written()).toEqual([['pty_write', { sessionId: 'pty-3', data: 'bash uname.sh' }]]);
+    expect(backend.spawns).toBe(1);
+}));
+
+it.each(['in view', 'out of view'])('types nothing into a local tab %s that may run another program', (where) => withLocalShell(async () => {
+    await act(async () => backend.type[0]('vim\r'));
+    if (where === 'out of view') {
+        await act(async () => root.render(h(SSHTerminal, { sshConnection: { host: 'example.test', port: 22, username: 'user' } })));
+        await click('button:has(svg.lucide-globe)');
+    }
+    await runCommand(script);
+    await listenAndSettle();
+    expect(written()).toEqual([['pty_write', { sessionId: 'pty-4', data: 'bash uname.sh' }]]);
+    expect(backend.spawns).toBe(2);
+}));
+
+it('runs a command apart from a text nobody has submitted, and after it once submitted', () => withLocalShell(async () => {
+    await runCommand(script);
+    // Edited, and a pasted line break: still not submitted.
+    await act(async () => { backend.type[0](' -x'); backend.type[0]('\x1b[200~a\rb\x1b[201~'); });
+    await runCommand({ command: 'uname 1' });
+    await listenAndSettle();
+    expect(written().map(([, args]) => args)).toEqual([
+        { sessionId: 'pty-3', data: 'bash uname.sh' },
+        { sessionId: 'pty-4', data: 'uname 1\n' },
+    ]);
+
+    await act(async () => host.querySelectorAll<HTMLElement>('span.font-mono.whitespace-nowrap')[0].click());
+    await act(async () => backend.type[0]('\r'));
+    await runCommand({ command: 'uname 2' });
+    expect(written()[2]).toEqual(['pty_write', { sessionId: 'pty-3', data: 'uname 2\n' }]);
+}));
+
+it('keeps a script and a command given together in two shells', async () => {
+    vi.useFakeTimers();
+    try {
+        await act(async () => root.render(h(SSHTerminal, {})));
+        await act(async () => { sendTerminalCommand(script); sendTerminalCommand({ command: 'uname' }); });
+        await listenAndSettle();
+        await listenAndSettle();
+        expect(written().map(([, args]) => (args as { data: string }).data).sort()).toEqual(['bash uname.sh', 'uname\n']);
+        expect(new Set(written().map(([, args]) => (args as { sessionId: string }).sessionId)).size).toBe(2);
+    } finally {
+        vi.useRealTimers();
+    }
+});
+
+it('refuses a text to review that would submit itself', () => withLocalShell(async (failures) => {
+    await runCommand({ command: 'uname\n', insertOnly: true, local: true });
+    expect(written()).toEqual([]);
+    expect(failures()).toEqual([{ shown: true, unconfirmed: false }]);
+}));
+
+it('says a failed write may have arrived, and never repeats the command', () => withLocalShell(async (failures) => {
+    backend.failWrite = true;
+    await runCommand({ command: 'uname --token=not-a-real-secret' });
+    expect(backend.notices).toEqual(['\x1b[33mdevtools.terminalPanel.commandUnconfirmed\x1b[0m']);
+    expect(failures()).toEqual([{ shown: true, unconfirmed: true }]);
+}));
+
+it.each(['tab', 'panel'])('reports a waiting command once when its %s is closed', async (closed) => {
+    vi.useFakeTimers();
+    const failed = vi.fn();
+    window.addEventListener('terminal-command-not-sent', failed);
+    try {
+        await act(async () => root.render(h(StrictMode, null, h(SSHTerminal, {}))));
+        await runCommand({ command: 'uname' });
+        await act(async () => backend.registered.splice(0).forEach(register => register()));
+        expect(failed).not.toHaveBeenCalled();
+        if (closed === 'tab') await click('button:has(svg.lucide-x)');
+        else await act(async () => root.render(null));
+        await settle();
+        expect(failed.mock.calls.map(([event]) => event.detail.shown)).toEqual([false]);
+        expect(backend.notices).toEqual([]);
+        expect(written()).toEqual([]);
+    } finally {
+        window.removeEventListener('terminal-command-not-sent', failed);
         vi.useRealTimers();
     }
 });
