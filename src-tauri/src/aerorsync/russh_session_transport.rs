@@ -20,10 +20,11 @@ use russh::keys::{
     self, Algorithm, HashAlg, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate,
 };
 use russh::Preferred;
-use russh::{Channel, ChannelMsg};
+use russh::{Channel, ChannelMsg, ChannelReadHalf, ChannelWriteHalf};
 use secrecy::ExposeSecret;
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
+use std::collections::VecDeque;
 use tokio::sync::{watch, Mutex as AsyncMutex};
 
 use crate::aerorsync::ssh_transport::{parse_probe_protocol, SshHostKeyPolicy, SshTransportConfig};
@@ -130,7 +131,7 @@ impl HandleSlot {
     /// given up on, or every file of a batch would wait out the limit twice.
     async fn unanswered(
         &self,
-        channel: &Channel<Msg>,
+        channel: &ChannelWriteHalf<Msg>,
         connection: u32,
         limit: Duration,
     ) -> AerorsyncError {
@@ -748,12 +749,13 @@ impl RusshSessionTransport {
     /// code, mirroring the libssh2 `exec_once` semantics.
     async fn drain_exec_channel(
         &self,
-        channel: &mut Channel<Msg>,
+        channel: Channel<Msg>,
         connection: u32,
     ) -> Result<RemoteCommandOutput, AerorsyncError> {
         // As in `ssh_exec`: a late `ExitStatus` may follow `Eof`, but a
         // server that never sends `Close` must not hold the caller.
         const EOF_GRACE: Duration = Duration::from_secs(5);
+        let (mut incoming, channel) = channel.split();
         let mut answered = false;
         let reply_by = tokio::time::Instant::now() + self.reply_limit();
         let mut draining = false;
@@ -767,7 +769,7 @@ impl RusshSessionTransport {
                     "RusshSessionTransport cancelled mid drain_exec_channel",
                 ));
             }
-            let wait = unless_cancelled(&self.cancel_flag, "exec", channel.wait());
+            let wait = unless_cancelled(&self.cancel_flag, "exec", incoming.wait());
             let message = if draining {
                 tokio::time::timeout(EOF_GRACE, wait)
                     .await
@@ -779,7 +781,7 @@ impl RusshSessionTransport {
                     Ok(message) => message?,
                     Err(_) => {
                         let limit = self.reply_limit();
-                        return Err(self.handle.unanswered(channel, connection, limit).await);
+                        return Err(self.handle.unanswered(&channel, connection, limit).await);
                     }
                 }
             };
@@ -812,7 +814,7 @@ impl RusshSessionTransport {
                     break;
                 }
                 Some(ChannelMsg::Failure) => {
-                    return Err(refused(channel).await);
+                    return Err(refused(&channel).await);
                 }
                 Some(_) => {
                     // ExitSignal, Success, WindowAdjusted, etc.
@@ -889,11 +891,13 @@ pub struct RusshRawStream {
     /// caller's `read_bytes(max)` allocation. Drained ahead of any new
     /// `wait()` call.
     pending: Vec<u8>,
+    /// What the server sent while a write waited for room, still to be read.
+    early: VecDeque<ChannelMsg>,
     /// True after `ChannelMsg::Eof` / `Close` / `None`. Subsequent
     /// `read_bytes` returns `Ok(vec![])` per [`RawByteStream`] contract.
     eof: bool,
     /// `None` after `shutdown` or after the channel naturally ends.
-    channel: Option<Channel<Msg>>,
+    channel: Option<(ChannelReadHalf, ChannelWriteHalf<Msg>)>,
     /// The session, to remember a request left unanswered.
     session: Arc<HandleSlot>,
     /// Which connection of `session` the channel is on.
@@ -918,8 +922,9 @@ impl RusshRawStream {
             cancel_flag,
             ended,
             pending: Vec::new(),
+            early: VecDeque::new(),
             eof: false,
-            channel: Some(channel),
+            channel: Some(channel.split()),
             session,
             connection,
             answered: false,
@@ -928,6 +933,90 @@ impl RusshRawStream {
         }
     }
 }
+
+/// How a wait for room ended, or what came in the meantime.
+enum Room {
+    Sent(Result<(), russh::Error>),
+    ConnectionEnded,
+    Received(Option<ChannelMsg>),
+    Unanswered,
+}
+
+impl RusshRawStream {
+    /// Send one piece. russh waits for the server to make room, and only that
+    /// wakes it: not a cancel, not the end of the connection, and not the
+    /// server refusing the command or ending it, which means no room will
+    /// come. So all of them are watched here. A command that runs and is slow
+    /// to read has no limit, as in `read_bytes`: hashing a large file sends
+    /// nothing for minutes.
+    async fn write_piece(&mut self, piece: &[u8]) -> Result<(), AerorsyncError> {
+        let Some((incoming, channel)) = self.channel.as_mut() else {
+            return Err(AerorsyncError::transport(
+                "RusshRawStream channel already closed",
+            ));
+        };
+        let error = {
+            let send = channel.data_bytes(piece.to_vec());
+            tokio::pin!(send);
+            loop {
+                let step = async {
+                    tokio::select! {
+                        biased;
+                        sent = &mut send => Room::Sent(sent),
+                        _ = self.ended.changed() => Room::ConnectionEnded,
+                        message = incoming.wait(), if self.early.len() < EARLY_MESSAGES => {
+                            Room::Received(message)
+                        }
+                        _ = tokio::time::sleep_until(self.reply_by), if !self.answered => {
+                            Room::Unanswered
+                        }
+                    }
+                };
+                let message = match unless_cancelled(&self.cancel_flag, "write_bytes", step).await?
+                {
+                    Room::Sent(sent) => {
+                        return sent.map_err(|e| {
+                            AerorsyncError::transport(format!("russh channel.data: {e}"))
+                        });
+                    }
+                    Room::ConnectionEnded => {
+                        return Err(AerorsyncError::transport(
+                            "russh channel.data: the connection ended",
+                        ));
+                    }
+                    Room::Unanswered => {
+                        break self
+                            .session
+                            .unanswered(channel, self.connection, self.reply_limit)
+                            .await;
+                    }
+                    Room::Received(message) => message,
+                };
+                if !self.answered && is_answer(&message) {
+                    self.answered = true;
+                    self.session.answered();
+                }
+                match message {
+                    Some(ChannelMsg::Failure) => break refused(channel).await,
+                    None | Some(ChannelMsg::Close) => {
+                        break AerorsyncError::transport(
+                            "russh channel.data: the command ended before it read its input",
+                        );
+                    }
+                    Some(ChannelMsg::WindowAdjusted { .. }) => {}
+                    Some(message) => self.early.push_back(message),
+                }
+            }
+        };
+        self.eof = true;
+        self.channel = None;
+        Err(error)
+    }
+}
+
+/// How many messages are kept for the reader while a write waits for room. Past
+/// that they stay with russh, whose own queue is bounded.
+const EARLY_MESSAGES: usize = 64;
 
 /// Append raw channel bytes when the existing wire-dump diagnostic is
 /// enabled. Unlike the annotated preamble dumps this preserves exact
@@ -966,8 +1055,8 @@ impl RawByteStream for RusshRawStream {
         if self.eof {
             return Ok(Vec::new());
         }
-        let channel = match self.channel.as_mut() {
-            Some(c) => c,
+        let (incoming, channel) = match self.channel.as_mut() {
+            Some((incoming, channel)) => (incoming, channel),
             None => {
                 self.eof = true;
                 return Ok(Vec::new());
@@ -980,20 +1069,24 @@ impl RawByteStream for RusshRawStream {
                     "RusshRawStream cancelled mid read_bytes",
                 ));
             }
-            let wait = unless_cancelled(&self.cancel_flag, "read_bytes", channel.wait());
-            let message = if self.answered {
-                wait.await?
+            let message = if let Some(early) = self.early.pop_front() {
+                Some(early)
             } else {
-                match tokio::time::timeout_at(self.reply_by, wait).await {
-                    Ok(message) => message?,
-                    Err(_) => {
-                        let error = self
-                            .session
-                            .unanswered(channel, self.connection, self.reply_limit)
-                            .await;
-                        self.eof = true;
-                        self.channel = None;
-                        return Err(error);
+                let wait = unless_cancelled(&self.cancel_flag, "read_bytes", incoming.wait());
+                if self.answered {
+                    wait.await?
+                } else {
+                    match tokio::time::timeout_at(self.reply_by, wait).await {
+                        Ok(message) => message?,
+                        Err(_) => {
+                            let error = self
+                                .session
+                                .unanswered(channel, self.connection, self.reply_limit)
+                                .await;
+                            self.eof = true;
+                            self.channel = None;
+                            return Err(error);
+                        }
                     }
                 }
             };
@@ -1053,32 +1146,11 @@ impl RawByteStream for RusshRawStream {
                 "RusshRawStream cancelled before write_bytes",
             ));
         }
-        let channel = match self.channel.as_mut() {
-            Some(c) => c,
-            None => {
-                return Err(AerorsyncError::transport(
-                    "RusshRawStream channel already closed",
-                ));
-            }
-        };
         // `data_bytes` and not `data`: the latter copies through an 8 KiB
         // buffer and sends one packet per buffer, whatever size the server
         // accepts.
         for piece in bytes.chunks(WRITE_PIECE_BYTES) {
-            // russh waits here for the server to make room, and only the
-            // server's answer wakes it: neither a cancel nor the end of the
-            // connection does.
-            let ended = &mut self.ended;
-            let send = async {
-                tokio::select! {
-                    biased;
-                    sent = channel.data_bytes(piece.to_vec()) => sent.map_err(|e| e.to_string()),
-                    _ = ended.changed() => Err("the connection ended".to_string()),
-                }
-            };
-            unless_cancelled(&self.cancel_flag, "write_bytes", send)
-                .await?
-                .map_err(|e| AerorsyncError::transport(format!("russh channel.data: {e}")))?;
+            self.write_piece(piece).await?;
         }
         wire_dump_raw_append("raw_client_to_server.bin", bytes);
         Ok(())
@@ -1088,6 +1160,7 @@ impl RawByteStream for RusshRawStream {
         self.eof = true;
         if let Some(channel) = self.channel.as_mut() {
             channel
+                .1
                 .eof()
                 .await
                 .map_err(|e| AerorsyncError::transport(format!("russh channel.eof: {e}")))?;
@@ -1141,7 +1214,7 @@ impl RemoteShellTransport for RusshSessionTransport {
         })?;
         let connection = self.handle.connection.load(Ordering::SeqCst);
         let open = login.handle.channel_open_session();
-        let mut channel = unless_cancelled(&self.cancel_flag, "channel_open_session", open)
+        let channel = unless_cancelled(&self.cancel_flag, "channel_open_session", open)
             .await?
             .map_err(|e| AerorsyncError::transport(format!("russh channel_open_session: {e}")))?;
         let cmd = request.full_command_line();
@@ -1149,7 +1222,7 @@ impl RemoteShellTransport for RusshSessionTransport {
             .exec(true, cmd.as_str())
             .await
             .map_err(|e| AerorsyncError::transport(format!("russh channel.exec({cmd}): {e}")))?;
-        self.drain_exec_channel(&mut channel, connection).await
+        self.drain_exec_channel(channel, connection).await
     }
 
     async fn open_stream(
@@ -1216,7 +1289,7 @@ impl crate::aerorsync::transport::BidirectionalByteStream for RusshUnusedStream 
 
 /// The server refused the request on `channel`. The channel is given back:
 /// russh sends no close when a `Channel` is dropped.
-async fn refused(channel: &Channel<Msg>) -> AerorsyncError {
+async fn refused(channel: &ChannelWriteHalf<Msg>) -> AerorsyncError {
     let _ = channel.close().await;
     commands_refused()
 }
@@ -2727,6 +2800,8 @@ mod tests {
         recovers: bool,
         /// With `recovers`: refuses the commands that contain this.
         refuses: Option<&'static str>,
+        /// Never makes room for input, as a server does until a command runs.
+        no_room: bool,
         execs: Arc<AtomicU32>,
         closed: Arc<AtomicU32>,
     }
@@ -2788,9 +2863,15 @@ mod tests {
         async fn connect(&self) -> RusshSessionTransport {
             let host_key =
                 russh::keys::PrivateKey::random(&mut rand_010::rng(), Algorithm::Ed25519).unwrap();
+            let defaults = russh::server::Config::default();
             let config = Arc::new(russh::server::Config {
                 keys: vec![host_key],
-                ..Default::default()
+                window_size: if self.no_room {
+                    0
+                } else {
+                    defaults.window_size
+                },
+                ..defaults
             });
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = listener.local_addr().unwrap().port();
@@ -2949,7 +3030,9 @@ mod tests {
             .handle
             .channel_open_session()
             .await
-            .unwrap();
+            .unwrap()
+            .split()
+            .1;
         let limit = Duration::from_millis(300);
         for (connection, gives_up) in [(1, false), (0, false), (1, false), (2, true)] {
             let err = transport
@@ -3095,5 +3178,125 @@ mod tests {
         assert_eq!(watched.handshake_count(), 1, "no reconnect");
         assert_eq!(server.execs.load(Ordering::SeqCst), 3, "one per file");
         server.assert_closed(3).await;
+    }
+
+    /// A server makes room for input once the command runs. One that refuses
+    /// it, leaves it unanswered or ends it makes none, and the write that
+    /// waits for room ends with that, not with the connection.
+    #[tokio::test]
+    async fn a_write_that_waits_for_room_ends_with_the_command() {
+        for (mute, recovers, expected) in [
+            (0, false, COMMANDS_UNAVAILABLE),
+            (u32::MAX, false, "no answer to the exec"),
+            (0, true, "the command ended"),
+        ] {
+            let server = RunsNoCommand {
+                mute,
+                recovers,
+                no_room: true,
+                ..Default::default()
+            };
+            let mut stream = server
+                .connect()
+                .await
+                .open_raw_channel(dummy_config().probe_request)
+                .await
+                .expect("the channel itself opens");
+            let err = tokio::time::timeout(REFUSAL_LIMIT, stream.write_bytes(&[7; 4096]))
+                .await
+                .unwrap_or_else(|_| panic!("the write hangs: {expected}"))
+                .expect_err("nothing takes the bytes");
+            assert!(err.detail.contains(expected), "{err}");
+        }
+    }
+
+    /// Sends a line as the command starts, before it reads anything.
+    struct SpeaksFirst;
+
+    impl russh::server::Handler for SpeaksFirst {
+        type Error = russh::Error;
+
+        async fn auth_none(&mut self, _user: &str) -> Result<russh::server::Auth, Self::Error> {
+            Ok(russh::server::Auth::Accept)
+        }
+
+        async fn channel_open_session(
+            &mut self,
+            _channel: Channel<russh::server::Msg>,
+            reply: russh::server::ChannelOpenHandle,
+            _session: &mut russh::server::Session,
+        ) -> Result<(), Self::Error> {
+            reply.accept().await;
+            Ok(())
+        }
+
+        async fn exec_request(
+            &mut self,
+            channel: russh::ChannelId,
+            _command: &[u8],
+            session: &mut russh::server::Session,
+        ) -> Result<(), Self::Error> {
+            session.channel_success(channel)?;
+            session.data(channel, b"hello ".to_vec())?;
+            session.data(channel, b"there".to_vec())?;
+            session.eof(channel)
+        }
+
+        async fn data(
+            &mut self,
+            _channel: russh::ChannelId,
+            _data: &[u8],
+            _session: &mut russh::server::Session,
+        ) -> Result<(), Self::Error> {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            Ok(())
+        }
+    }
+
+    /// What arrives while a write waits for room is read afterwards, in order,
+    /// and a write that goes on for longer than the I/O timeout is not ended.
+    #[tokio::test]
+    async fn output_that_arrives_during_a_write_is_kept() {
+        let host_key =
+            russh::keys::PrivateKey::random(&mut rand_010::rng(), Algorithm::Ed25519).unwrap();
+        let config = Arc::new(russh::server::Config {
+            keys: vec![host_key],
+            window_size: 1_000,
+            ..Default::default()
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let session = russh::server::run_stream(config, stream, SpeaksFirst).await;
+            let _ = session.expect("ssh session").await;
+        });
+        let transport = RusshSessionTransport::connect(SshTransportConfig {
+            port,
+            io_timeout_ms: 300,
+            ..dummy_config()
+        })
+        .await
+        .expect("login");
+        let mut stream = transport
+            .open_raw_channel(dummy_config().probe_request)
+            .await
+            .unwrap();
+        let output = tokio::time::timeout(REFUSAL_LIMIT, async {
+            let started = std::time::Instant::now();
+            stream.write_bytes(&[7; 100_000]).await.unwrap();
+            assert!(started.elapsed() > Duration::from_millis(300));
+            let mut output = Vec::new();
+            loop {
+                let bytes = stream.read_bytes(4).await.unwrap();
+                if bytes.is_empty() {
+                    return output;
+                }
+                output.extend_from_slice(&bytes);
+            }
+        })
+        .await
+        .expect("neither may hang");
+        assert_eq!(output, b"hello there");
     }
 }

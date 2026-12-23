@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
+import { sendTerminalCommand } from './components/DevTools/terminalCommands';
 import { useRemoteSearchRequest } from './hooks/useRemoteSearchRequest';
 import { swiftServerOrPresetDefault } from './components/swiftAuthUrl';
 import { ConnectScope, type ProfileConnector, type RegisterProfileConnector } from './gui/connectScope';
@@ -19348,9 +19349,7 @@ const App: React.FC = () => {
       if (route.kind === 'terminal') {
         setDevToolsOpen(true);
         window.dispatchEvent(new CustomEvent('devtools-panel-ensure', { detail: 'terminal' }));
-        window.dispatchEvent(new CustomEvent('terminal-execute', {
-          detail: { command: route.command, insertOnly: true, local: true },
-        }));
+        sendTerminalCommand({ command: route.command, insertOnly: true, local: true });
         notify.success(t('contextMenu.openInTerminal') || 'Open in Terminal', route.command);
         return;
       }

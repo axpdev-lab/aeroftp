@@ -361,13 +361,21 @@ const EARLY_OUTPUT_LIMIT: usize = 1024 * 1024;
 
 const SHELL_REFUSED: &str = "The server refused to open a shell";
 
+/// Shown when the server refused one request and left the other unanswered.
+const SHELL_UNCONFIRMED: &str =
+    "The server refused a request and did not confirm the shell: it may not allow one";
+
 /// The answers the server still owes to the PTY and the shell request.
 ///
 /// Both requests want a reply and SSH answers a channel's requests in order
 /// (RFC 4254 section 5.4), so the first is the PTY's and the second the
 /// shell's. A shell can run without a PTY; without a shell nothing will ever
 /// arrive, and an SFTP-only server may keep the channel open in silence.
-struct OwedAnswers(u8);
+struct OwedAnswers {
+    left: u8,
+    /// Whether one of the answers given is a refusal.
+    refused: bool,
+}
 
 impl OwedAnswers {
     /// Whether `msg` is the server refusing the shell.
@@ -375,9 +383,19 @@ impl OwedAnswers {
         if !matches!(msg, ChannelMsg::Success | ChannelMsg::Failure) {
             return false;
         }
-        let is_shell_answer = self.0 == 1;
-        self.0 = self.0.saturating_sub(1);
-        is_shell_answer && matches!(msg, ChannelMsg::Failure)
+        let is_shell_answer = self.left == 1;
+        self.left = self.left.saturating_sub(1);
+        let refusal = matches!(msg, ChannelMsg::Failure);
+        self.refused |= refusal;
+        is_shell_answer && refusal
+    }
+
+    /// Whether the only answer in time was a refusal. A server that skips an
+    /// answer, against the RFC, makes "no PTY, and nothing about the shell"
+    /// and "nothing about the PTY, and no shell" the same bytes: the shell may
+    /// work, so it is kept, and the user is told that it may not.
+    fn leaves_shell_in_doubt(&self) -> bool {
+        self.left > 0 && self.refused
     }
 }
 
@@ -391,9 +409,12 @@ async fn await_shell(
 ) -> Result<(Vec<ChannelMsg>, OwedAnswers), String> {
     let mut early = Vec::new();
     let mut early_size = 0;
-    let mut owed = OwedAnswers(2);
+    let mut owed = OwedAnswers {
+        left: 2,
+        refused: false,
+    };
     let deadline = tokio::time::Instant::now() + limit;
-    while owed.0 > 0 {
+    while owed.left > 0 {
         let Ok(msg) = tokio::time::timeout_at(deadline, channel.wait()).await else {
             break;
         };
@@ -432,6 +453,9 @@ async fn read_channel(
     mut show: impl FnMut(String),
 ) {
     let _ = tokio::time::timeout(ready_limit, ready).await;
+    if owed.leaves_shell_in_doubt() {
+        show(format!("{SHELL_UNCONFIRMED}\r\n"));
+    }
     let mut early = early.into_iter();
     loop {
         // What came early was already checked for answers.
@@ -696,7 +720,8 @@ mod tests {
         ] {
             let (_client, mut channel) = requested(Answers::new(pty, shell)).await;
             let (_, owed) = await_shell(&mut channel, limit).await.unwrap();
-            assert_eq!(owed.0, still_owed, "{pty:?} {shell:?}");
+            assert_eq!(owed.left, still_owed, "{pty:?} {shell:?}");
+            assert!(!owed.leaves_shell_in_doubt(), "{pty:?} {shell:?}");
         }
     }
 
@@ -895,5 +920,32 @@ mod tests {
         .await
         .expect("the refusal ends the reader");
         assert_eq!(all, format!("motd{SHELL_REFUSED}\r\n"));
+    }
+
+    /// A server that skips one answer and refuses the other: which one it
+    /// refused cannot be known, so the terminal stays open and says so first.
+    #[tokio::test]
+    async fn a_refusal_with_the_other_answer_missing_is_reported() {
+        for (pty, shell) in [(None, Some(false)), (Some(false), None)] {
+            let (_client, mut channel) = requested(Answers::new(pty, shell)).await;
+            let answered = await_shell(&mut channel, SHORT).await.unwrap();
+            let (shown_tx, mut shown) = tokio::sync::mpsc::unbounded_channel();
+            let (ready, on_ready) = oneshot::channel();
+            ready.send(()).unwrap();
+            let reader = crate::util::AbortOnDrop::spawn(read_channel(
+                channel,
+                answered,
+                on_ready,
+                PLENTY,
+                move |text| shown_tx.send(text).unwrap(),
+            ));
+            let first = tokio::time::timeout(PLENTY, shown.recv()).await.unwrap();
+            assert_eq!(
+                first.as_deref(),
+                Some(format!("{SHELL_UNCONFIRMED}\r\n").as_str()),
+                "{pty:?} {shell:?}"
+            );
+            drop(reader);
+        }
     }
 }

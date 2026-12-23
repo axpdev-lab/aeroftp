@@ -6,6 +6,7 @@ import { act, createElement as h } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { SSHTerminal } from './SSHTerminal';
+import { sendTerminalCommand } from './terminalCommands';
 
 const backend = vi.hoisted(() => ({
     translate: (key: string, params?: Record<string, string>) => params?.command ? `${key} ${params.command}` : key,
@@ -183,7 +184,7 @@ it('starts an SSH tab only on the server it was opened for', async () => {
 });
 
 const runCommand = async (detail: { command: string; insertOnly?: boolean; local?: boolean }) => {
-    await act(async () => { window.dispatchEvent(new CustomEvent('terminal-execute', { detail })); });
+    await act(async () => sendTerminalCommand(detail));
 };
 const settle = () => act(async () => { await vi.advanceTimersByTimeAsync(2000); });
 const written = () => backend.writes.filter(([, args]) => (args as { data: string }).data.includes('uname'));
@@ -387,6 +388,44 @@ it('runs commands in the order they were given while the shell gets ready', asyn
         expect(written().map(([, args]) => (args as { data: string }).data)).toEqual(['uname 1\n', 'uname 2\n', 'uname 3\n', 'uname 4\n']);
         expect(backend.spawns).toBe(1);
     } finally {
+        vi.useRealTimers();
+    }
+});
+
+it('runs a command sent before the panel was shown, once', async () => {
+    vi.useFakeTimers();
+    const notSent = vi.fn();
+    window.addEventListener('terminal-command-not-sent', notSent);
+    try {
+        await runCommand({ command: 'uname' });
+        await act(async () => root.render(h(SSHTerminal, {})));
+        await act(async () => backend.registered.splice(0).forEach(register => register()));
+        await settle();
+        await settle();
+        expect(backend.spawns).toBe(1);
+        expect(written()).toEqual([['pty_write', { sessionId: 'pty-3', data: 'uname\n' }]]);
+        expect(notSent).not.toHaveBeenCalled();
+    } finally {
+        window.removeEventListener('terminal-command-not-sent', notSent);
+        vi.useRealTimers();
+    }
+});
+
+it('gives up a command whose panel never opens, and does not run it later', async () => {
+    vi.useFakeTimers();
+    const notSent = vi.fn();
+    window.addEventListener('terminal-command-not-sent', notSent);
+    try {
+        await runCommand({ command: 'uname' });
+        await settle();
+        await settle();
+        expect(notSent).toHaveBeenCalledTimes(1);
+        expect((notSent.mock.calls[0][0] as CustomEvent).detail).toEqual({ command: 'uname' });
+        await act(async () => root.render(h(SSHTerminal, {})));
+        await settle();
+        expect(backend.spawns).toBe(0);
+    } finally {
+        window.removeEventListener('terminal-command-not-sent', notSent);
         vi.useRealTimers();
     }
 });

@@ -9,6 +9,7 @@ import { CodeEditor } from './CodeEditor';
 import { SSHTerminal, SshConnectionInfo } from './SSHTerminal';
 import { readTextFile } from '@tauri-apps/plugin-fs';
 import { AIChat } from './AIChat';
+import { COMMAND_NOT_SENT, sendTerminalCommand } from './terminalCommands';
 import { useTranslation } from '../../i18n';
 import { CyberShieldIcon } from '../icons/CyberShieldIcon';
 import { CyberToolsPanel } from '../CyberToolsPanel';
@@ -207,6 +208,15 @@ export const DevToolsV2: React.FC<DevToolsV2Props> = ({
         return !!(path && buildScriptRunCommand(path));
     }, [buildScriptRunCommand, getPathFromDataTransfer]);
 
+    const showDropInfo = useCallback((message: string | null, forMs = 0) => {
+        if (dropInfoTimeoutRef.current) window.clearTimeout(dropInfoTimeoutRef.current);
+        setDropInfoToast(message);
+        dropInfoTimeoutRef.current = message === null ? null : window.setTimeout(() => {
+            setDropInfoToast(null);
+            dropInfoTimeoutRef.current = null;
+        }, forMs);
+    }, []);
+
     const handleTerminalDrop = useCallback((e: React.DragEvent<HTMLElement>) => {
         e.preventDefault();
         setTerminalDropActive(false);
@@ -219,24 +229,21 @@ export const DevToolsV2: React.FC<DevToolsV2Props> = ({
         setPanels(prev => ({ ...prev, terminal: true }));
         // Before the command goes out: the terminal takes the message back when
         // it cannot insert it.
-        setDropInfoToast(t('devtools.terminalPanel.commandInsertedReview'));
-        window.dispatchEvent(new CustomEvent('terminal-execute', {
-            detail: { command, insertOnly: true },
-        }));
-        if (dropInfoTimeoutRef.current) {
-            window.clearTimeout(dropInfoTimeoutRef.current);
-        }
-        dropInfoTimeoutRef.current = window.setTimeout(() => {
-            setDropInfoToast(null);
-            dropInfoTimeoutRef.current = null;
-        }, 2200);
-    }, [buildScriptRunCommand, getPathFromDataTransfer, t]);
+        showDropInfo(t('devtools.terminalPanel.commandInsertedReview'), 2200);
+        // Every script that can be dropped here is a file of this machine.
+        sendTerminalCommand({ command, insertOnly: true, local: true });
+    }, [buildScriptRunCommand, getPathFromDataTransfer, showDropInfo, t]);
 
     useEffect(() => {
-        const takeBack = () => setDropInfoToast(null);
-        window.addEventListener('terminal-command-not-sent', takeBack);
-        return () => window.removeEventListener('terminal-command-not-sent', takeBack);
-    }, []);
+        const takeBack = (e: Event) => {
+            // The terminal says it itself, unless it never opened.
+            const unseen = (e as CustomEvent<{ command?: string } | null>).detail?.command;
+            if (unseen) showDropInfo(t('devtools.terminalPanel.commandNotSent', { command: unseen }), 6000);
+            else showDropInfo(null);
+        };
+        window.addEventListener(COMMAND_NOT_SENT, takeBack);
+        return () => window.removeEventListener(COMMAND_NOT_SENT, takeBack);
+    }, [showDropInfo, t]);
 
     useEffect(() => {
         return () => {
@@ -386,7 +393,7 @@ export const DevToolsV2: React.FC<DevToolsV2Props> = ({
         };
         window.addEventListener('devtools-panel-toggle', handleMenuToggle);
 
-        // Listen for ensure-visible panel events (from terminal-execute)
+        // Listen for ensure-visible panel events (sent together with a terminal command)
         const handlePanelEnsure = (e: Event) => {
             const panel = (e as CustomEvent).detail as string;
             if (panel === 'editor' || panel === 'terminal' || panel === 'agent') {

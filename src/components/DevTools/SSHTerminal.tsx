@@ -2,6 +2,7 @@
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
 import React, { useEffect, useLayoutEffect, useRef, useState, useCallback } from 'react';
+import { COMMAND_NOT_SENT, receiveTerminalCommands, type TerminalRequest } from './terminalCommands';
 import { useTranslation } from '../../i18n';
 import { Terminal as XTerm, type IDisposable } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
@@ -574,7 +575,7 @@ export const SSHTerminal: React.FC<SSHTerminalProps> = ({
         // eslint-disable-next-line no-control-regex
         const shown = command.replace(/[\x00-\x1f\x7f-\x9f]+/g, ' ').trim();
         xtermInstances.current.get(tabId)?.writeln(`\x1b[33m${t('devtools.terminalPanel.commandNotSent', { command: shown })}\x1b[0m`);
-        window.dispatchEvent(new CustomEvent('terminal-command-not-sent'));
+        window.dispatchEvent(new CustomEvent(COMMAND_NOT_SENT));
     }, [t]);
 
     const sendCommand = useCallback(async (tab: TerminalTab, sessionId: string | undefined, { command, insertOnly }: TerminalCommand) => {
@@ -1157,11 +1158,9 @@ export const SSHTerminal: React.FC<SSHTerminalProps> = ({
         };
     }, [disposeTabListeners, disposeXtermHandlers]);
 
-    // Listen for terminal-execute events from AeroAgent
+    // Commands for the terminal, those sent before this panel was shown included
     useEffect(() => {
-        const handleTerminalExecute = (e: Event) => {
-            const { command, displayOnly, insertOnly, local } = (e as CustomEvent).detail;
-            if (!command) return;
+        const handleTerminalCommand = ({ command, displayOnly, insertOnly, local }: TerminalRequest) => {
 
             // displayOnly: shell_execute already ran the command in Rust backend.
             // Only display a visual note in the terminal: do NOT write to PTY (H34 audit fix).
@@ -1212,8 +1211,7 @@ export const SSHTerminal: React.FC<SSHTerminalProps> = ({
             queueCommand(addTab(), { command, insertOnly });
         };
 
-        window.addEventListener('terminal-execute', handleTerminalExecute);
-        return () => window.removeEventListener('terminal-execute', handleTerminalExecute);
+        return receiveTerminalCommands(handleTerminalCommand);
     }, [activeTabId, tabs, addTab, sendCommand, queueCommand, reportNotSent]);
 
     // Auto-start shell when AeroAgent queued a command on a new tab

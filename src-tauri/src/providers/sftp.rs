@@ -582,7 +582,7 @@ async fn close_sftp_file(file: russh_sftp::client::fs::File, ended: &Cancellatio
 /// for the 8 still in flight, about 2 MiB with OpenSSH's writes of just under
 /// 256 KiB: only a link that cannot move that in five minutes (about 7 KB/s)
 /// trips it, whatever `--buffer-size` is.
-const SFTP_WRITE_ACK_BOUND: std::time::Duration = std::time::Duration::from_secs(300);
+pub(super) const SFTP_WRITE_ACK_BOUND: std::time::Duration = std::time::Duration::from_secs(300);
 
 /// How long an upload's size check keeps asking a server that answers before
 /// it reports a verification failure.

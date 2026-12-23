@@ -22,6 +22,7 @@ use tokio::sync::{mpsc, oneshot, Mutex as TokioMutex, Semaphore};
 
 use super::codec::{self, Control, Reply};
 use super::listing::{self, Entry};
+use crate::providers::sftp::SFTP_WRITE_ACK_BOUND;
 use crate::providers::shell_quote::{shell_quote, shell_quote_bytes};
 use crate::providers::types::is_session_closed_error_message;
 use crate::providers::ProviderError;
@@ -99,6 +100,9 @@ pub struct ScpSession<H: Handler> {
     probe: Probe,
     /// The longest wait for the next bytes from the server.
     io_timeout: Duration,
+    /// The longest wait for the server to take more bytes, or to confirm the
+    /// ones it took: SFTP's, as a slow disk holds up either protocol the same.
+    write_limit: Duration,
     /// Transfer rates in bytes per second, 0 for no limit.
     upload_limit_bps: Arc<AtomicU64>,
     download_limit_bps: Arc<AtomicU64>,
@@ -242,6 +246,30 @@ fn command_error(what: &str, path: &str, out: &Output) -> ProviderError {
     }
 }
 
+/// Send all of `bytes`. A command that stopped reading must not hold the
+/// transfer, so `limit` bounds each wait for the server to make room. It starts
+/// again whenever the server does: a slow transfer that moves never runs out.
+async fn send_all<W: AsyncWrite + Unpin>(
+    stdin: &mut W,
+    mut bytes: &[u8],
+    limit: Duration,
+    path: &str,
+) -> Result<(), ProviderError> {
+    while !bytes.is_empty() {
+        let n = tokio::time::timeout(limit, stdin.write(bytes))
+            .await
+            .map_err(|_| ProviderError::Timeout)?
+            .map_err(|e| ProviderError::TransferFailed(format!("{path}: {e}")))?;
+        if n == 0 {
+            return Err(ProviderError::TransferFailed(format!(
+                "{path}: the server takes no more input"
+            )));
+        }
+        bytes = &bytes[n..];
+    }
+    Ok(())
+}
+
 /// The error an SCP `\1` or `\2` message stands for.
 fn refusal(message: &str, path: &str) -> ProviderError {
     if message.contains("Permission denied") {
@@ -278,6 +306,7 @@ where
             channels: Arc::new(Semaphore::new(CHANNELS_PER_CONNECTION)),
             probe: Probe::default(),
             io_timeout,
+            write_limit: SFTP_WRITE_ACK_BOUND,
             upload_limit_bps: Arc::new(AtomicU64::new(0)),
             download_limit_bps: Arc::new(AtomicU64::new(0)),
         };
@@ -392,7 +421,7 @@ where
             return Ok(());
         };
         let exec = self.exec_in(place, b":").await?;
-        let out = self.collect(exec).await?;
+        let out = self.collect(exec, self.io_timeout).await?;
         if out.status != 0 {
             return Err(ProviderError::ConnectionLost(format!(
                 "exit status {}",
@@ -409,15 +438,20 @@ where
         let mut full = b"LC_ALL=C; export LC_ALL; ".to_vec();
         full.extend_from_slice(command);
         let exec = self.exec(&full).await?;
-        self.collect(exec).await
+        self.collect(exec, self.io_timeout).await
     }
 
-    /// What a started command prints, and its exit status.
-    async fn collect(&self, mut exec: ExecSession) -> Result<Output, ProviderError> {
+    /// What a started command prints, and its exit status, waiting at most
+    /// `limit` for each next part of it.
+    async fn collect(
+        &self,
+        mut exec: ExecSession,
+        limit: Duration,
+    ) -> Result<Output, ProviderError> {
         let mut out = Output::default();
         let mut stderr_open = true;
         loop {
-            let next = tokio::time::timeout(self.io_timeout, async {
+            let next = tokio::time::timeout(limit, async {
                 tokio::select! {
                     chunk = exec.stdout_rx.recv() => (true, chunk),
                     chunk = exec.stderr_rx.recv(), if stderr_open => (false, chunk),
@@ -449,7 +483,7 @@ where
                 out.stderr.extend_from_slice(&chunk);
             }
         }
-        out.status = tokio::time::timeout(self.io_timeout, &mut exec.exit_rx)
+        out.status = tokio::time::timeout(limit, &mut exec.exit_rx)
             .await
             .map_err(|_| ProviderError::Timeout)?
             .unwrap_or(crate::ssh_exec::EXIT_ABNORMAL);
@@ -645,16 +679,12 @@ where
         // The sink speaks first: one status byte once it is ready.
         reply_ok(incoming.reply().await?, path)?;
         if let Some(mtime) = mtime {
-            exec.stdin
-                .write_all(&codec::times_line(mtime, mtime))
-                .await
-                .map_err(io)?;
+            let line = codec::times_line(mtime, mtime);
+            send_all(&mut exec.stdin, line.as_ref(), self.write_limit, path).await?;
             reply_ok(incoming.reply().await?, path)?;
         }
-        exec.stdin
-            .write_all(&codec::file_line(mode, size, name)?)
-            .await
-            .map_err(io)?;
+        let line = codec::file_line(mode, size, name)?;
+        send_all(&mut exec.stdin, line.as_ref(), self.write_limit, path).await?;
         reply_ok(incoming.reply().await?, path)?;
         let mut buf = vec![0u8; UPLOAD_CHUNK];
         let mut sent = 0u64;
@@ -675,7 +705,7 @@ where
                     n as u64,
                 )
                 .await;
-            exec.stdin.write_all(&buf[..n]).await.map_err(io)?;
+            send_all(&mut exec.stdin, &buf[..n], self.write_limit, path).await?;
             sent += n as u64;
             progress(sent, size);
             crate::throttle_transfer(
@@ -685,7 +715,9 @@ where
             )
             .await;
         }
-        exec.stdin.write_all(&[0]).await.map_err(io)?;
+        send_all(&mut exec.stdin, &[0], self.write_limit, path).await?;
+        // The sink answers once it has written all that was still on its way.
+        incoming.io_timeout = self.write_limit;
         reply_ok(incoming.reply().await?, path)?;
         exec.stdin.shutdown().await.map_err(io)?;
         let status = incoming.exit_status(&mut exec.exit_rx).await?;
@@ -717,7 +749,7 @@ where
             io_timeout: self.io_timeout,
         };
         let io = |e: std::io::Error| ProviderError::TransferFailed(format!("{path}: {e}"));
-        exec.stdin.write_all(&[0]).await.map_err(io)?;
+        send_all(&mut exec.stdin, &[0], self.write_limit, path).await?;
         let mut mtime = None;
         let size = loop {
             let first = incoming.byte().await?;
@@ -743,14 +775,14 @@ where
                     return Err(ProviderError::InvalidPath(format!("{path} is a directory")));
                 }
             }
-            exec.stdin.write_all(&[0]).await.map_err(io)?;
+            send_all(&mut exec.stdin, &[0], self.write_limit, path).await?;
         };
-        exec.stdin.write_all(&[0]).await.map_err(io)?;
+        send_all(&mut exec.stdin, &[0], self.write_limit, path).await?;
         incoming
             .copy_to(size, sink, progress, &self.download_limit_bps)
             .await?;
         reply_ok(incoming.reply().await?, path)?;
-        exec.stdin.write_all(&[0]).await.map_err(io)?;
+        send_all(&mut exec.stdin, &[0], self.write_limit, path).await?;
         sink.flush().await.map_err(io)?;
         exec.stdin.shutdown().await.map_err(io)?;
         let status = incoming.exit_status(&mut exec.exit_rx).await?;
@@ -779,6 +811,7 @@ where
             channels: self.channels.clone(),
             probe: self.probe.clone(),
             io_timeout: self.io_timeout,
+            write_limit: self.write_limit,
             upload_limit_bps: Arc::clone(&self.upload_limit_bps),
             download_limit_bps: Arc::clone(&self.download_limit_bps),
         }
@@ -1000,16 +1033,35 @@ where
                     "{path}: the source ended after {sent} of {len} bytes"
                 )));
             }
-            // A `cat` that has already exited (the file was missing) closes
-            // its stdin: its own message, below, says why.
             crate::transfer_dag::governor::global()
                 .charge(
                     crate::transfer_dag::governor::TransferDirection::Upload,
                     n as u64,
                 )
                 .await;
-            if exec.stdin.write_all(&buf[..n]).await.is_err() {
-                break;
+            // A `cat` that has already exited (the file was missing), or that
+            // the server refused to run, makes no more room for its input. It
+            // prints nothing, so the end of its output tells; its own message,
+            // below, says why.
+            let taken = {
+                let send = send_all(&mut exec.stdin, &buf[..n], self.write_limit, path);
+                tokio::pin!(send);
+                loop {
+                    tokio::select! {
+                        biased;
+                        sent = &mut send => break sent,
+                        chunk = exec.stdout_rx.recv() => if chunk.is_none() {
+                            break Err(ProviderError::TransferFailed(format!(
+                                "{path}: the command ended"
+                            )));
+                        },
+                    }
+                }
+            };
+            match taken {
+                Ok(()) => {}
+                Err(ProviderError::Timeout) => return Err(ProviderError::Timeout),
+                Err(_) => break,
             }
             sent += n as u64;
             progress(sent, len);
@@ -1021,7 +1073,8 @@ where
             .await;
         }
         let _ = exec.stdin.shutdown().await;
-        let out = self.collect(exec).await?;
+        // `cat` ends once it has written all that was still on its way.
+        let out = self.collect(exec, self.write_limit).await?;
         if out.status != 0 {
             return Err(command_error("append", path, &out));
         }
@@ -1206,13 +1259,23 @@ mod tests {
         }
     }
 
-    /// The search of `/d` on such a server, at most `limit` paths.
-    async fn search(server: Finds, limit: usize) -> Result<Vec<Vec<u8>>, ProviderError> {
+    /// A session with `server`, which first makes `window_size` bytes of room
+    /// for a command's input.
+    async fn session_with<S>(
+        server: S,
+        window_size: u32,
+        io_timeout: Duration,
+        write_limit: Duration,
+    ) -> ScpSession<AnyHost>
+    where
+        S: russh::server::Handler<Error = russh::Error> + Send + 'static,
+    {
         let host_key =
             russh::keys::PrivateKey::random(&mut rand_010::rng(), russh::keys::Algorithm::Ed25519)
                 .unwrap();
         let config = Arc::new(russh::server::Config {
             keys: vec![host_key],
+            window_size,
             ..Default::default()
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1228,14 +1291,26 @@ mod tests {
                 .await
                 .unwrap();
         client.authenticate_none("any").await.unwrap();
-        let session = ScpSession {
+        ScpSession {
             handle: Arc::new(TokioMutex::new(client)),
             channels: Arc::new(Semaphore::new(CHANNELS_PER_CONNECTION)),
             probe: Probe::default(),
-            io_timeout: Duration::from_secs(20),
+            io_timeout,
+            write_limit,
             upload_limit_bps: Arc::new(AtomicU64::new(0)),
             download_limit_bps: Arc::new(AtomicU64::new(0)),
-        };
+        }
+    }
+
+    /// The search of `/d` on such a server, at most `limit` paths.
+    async fn search(server: Finds, limit: usize) -> Result<Vec<Vec<u8>>, ProviderError> {
+        let session = session_with(
+            server,
+            2_097_152,
+            Duration::from_secs(20),
+            Duration::from_secs(20),
+        )
+        .await;
         session.find_paths("/d", &mut |_| true, limit).await
     }
 
@@ -1304,5 +1379,173 @@ mod tests {
         assert_eq!((total, free), (1_000_000 * 1024, 150_000 * 1024));
         assert_eq!(used, total - free, "the reserve is not free to this user");
         assert!(parse_df(b"Filesystem 1024-blocks Used\n").is_none());
+    }
+
+    /// Refuses the command, or runs it and reads none of its input.
+    #[derive(Clone, Copy)]
+    struct ReadsNothing {
+        refuses: bool,
+    }
+
+    impl russh::server::Handler for ReadsNothing {
+        type Error = russh::Error;
+
+        async fn auth_none(&mut self, _user: &str) -> Result<russh::server::Auth, Self::Error> {
+            Ok(russh::server::Auth::Accept)
+        }
+
+        async fn channel_open_session(
+            &mut self,
+            _channel: russh::Channel<russh::server::Msg>,
+            reply: russh::server::ChannelOpenHandle,
+            _session: &mut russh::server::Session,
+        ) -> Result<(), Self::Error> {
+            reply.accept().await;
+            Ok(())
+        }
+
+        async fn exec_request(
+            &mut self,
+            channel: russh::ChannelId,
+            _command: &[u8],
+            session: &mut russh::server::Session,
+        ) -> Result<(), Self::Error> {
+            if self.refuses {
+                return session.channel_failure(channel);
+            }
+            session.channel_success(channel)?;
+            // The sink's "ready".
+            session.data(channel, vec![0])
+        }
+    }
+
+    /// No transfer outlasts the write limit on a server that stops making room
+    /// for its input.
+    #[tokio::test]
+    async fn a_transfer_the_server_makes_no_room_for_ends_at_the_write_limit() {
+        let session = session_with(
+            ReadsNothing { refuses: false },
+            0,
+            Duration::from_secs(60),
+            Duration::from_millis(300),
+        )
+        .await;
+        let bytes = [7u8; 100];
+        for transfer in ["upload", "append", "download"] {
+            let result = tokio::time::timeout(Duration::from_secs(20), async {
+                match transfer {
+                    "upload" => {
+                        let mut src = &bytes[..];
+                        session
+                            .upload("/d/f", &mut src, 100, 0o644, None, &mut |_, _| {})
+                            .await
+                    }
+                    "append" => {
+                        let mut src = &bytes[..];
+                        session.append("/d/f", &mut src, 100, &mut |_, _| {}).await
+                    }
+                    _ => session
+                        .download("/d/f", &mut Vec::new(), &mut |_, _| {})
+                        .await
+                        .map(drop),
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{transfer} hangs"));
+            assert!(
+                matches!(result, Err(ProviderError::Timeout)),
+                "{transfer}: {result:?}"
+            );
+        }
+    }
+
+    /// A refused append is reported at once, not after the write limit.
+    #[tokio::test]
+    async fn a_refused_append_does_not_wait_for_room() {
+        let session = session_with(
+            ReadsNothing { refuses: true },
+            0,
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+        )
+        .await;
+        let bytes = [7u8; 100];
+        let mut src = &bytes[..];
+        let error = tokio::time::timeout(
+            Duration::from_secs(20),
+            session.append("/d/f", &mut src, 100, &mut |_, _| {}),
+        )
+        .await
+        .expect("the refusal ends the write")
+        .unwrap_err();
+        assert!(matches!(error, ProviderError::ServerError(_)), "{error}");
+    }
+
+    /// Reads its input as a slow disk takes it, and ends with it.
+    struct ReadsSlowly;
+
+    const SLOW_READ: Duration = Duration::from_millis(150);
+
+    impl russh::server::Handler for ReadsSlowly {
+        type Error = russh::Error;
+
+        async fn auth_none(&mut self, _user: &str) -> Result<russh::server::Auth, Self::Error> {
+            Ok(russh::server::Auth::Accept)
+        }
+
+        async fn channel_open_session(
+            &mut self,
+            _channel: russh::Channel<russh::server::Msg>,
+            reply: russh::server::ChannelOpenHandle,
+            _session: &mut russh::server::Session,
+        ) -> Result<(), Self::Error> {
+            reply.accept().await;
+            Ok(())
+        }
+
+        async fn exec_request(
+            &mut self,
+            channel: russh::ChannelId,
+            _command: &[u8],
+            session: &mut russh::server::Session,
+        ) -> Result<(), Self::Error> {
+            session.channel_success(channel)
+        }
+
+        async fn data(
+            &mut self,
+            _channel: russh::ChannelId,
+            _data: &[u8],
+            _session: &mut russh::server::Session,
+        ) -> Result<(), Self::Error> {
+            tokio::time::sleep(SLOW_READ).await;
+            Ok(())
+        }
+
+        async fn channel_eof(
+            &mut self,
+            channel: russh::ChannelId,
+            session: &mut russh::server::Session,
+        ) -> Result<(), Self::Error> {
+            session.exit_status_request(channel, 0)?;
+            session.eof(channel)?;
+            session.close(channel)
+        }
+    }
+
+    /// The write limit counts from the last progress, not from the start, and
+    /// the shorter I/O timeout does not apply to a server busy writing.
+    #[tokio::test]
+    async fn a_slow_upload_that_moves_never_times_out() {
+        let write_limit = SLOW_READ * 10;
+        let session = session_with(ReadsSlowly, 1_000, SLOW_READ / 3, write_limit).await;
+        let bytes = [7u8; 16_000];
+        let mut src = &bytes[..];
+        let started = Instant::now();
+        session
+            .append("/d/f", &mut src, 16_000, &mut |_, _| {})
+            .await
+            .expect("slow, but moving");
+        assert!(started.elapsed() > write_limit, "{:?}", started.elapsed());
     }
 }
