@@ -1632,6 +1632,36 @@ mod tests {
         assert!(store.stale_nonterminal().unwrap().is_empty());
     }
 
+    /// A session started when a source dated before 1970 was recorded without
+    /// a time is not adopted, since that time tells no version, but it still
+    /// reaches the cleanup that aborts it on the server.
+    #[test]
+    fn a_session_recorded_without_a_time_is_cleaned_up() {
+        let temp = TempDir::new().unwrap();
+        let store = TransferCheckpointStore::with_ttl(temp.path(), Duration::from_secs(1)).unwrap();
+        let mut undated = source();
+        undated.modified_unix_nanos = None;
+        let mut record = store
+            .open_or_create(undated.clone(), destination(), layout())
+            .unwrap()
+            .checkpoint;
+        store.begin(&mut record, "session-1".into()).unwrap();
+        record.updated_unix_secs = now_secs().saturating_sub(2);
+        store.persist(&record).unwrap();
+
+        let mut dated = undated;
+        dated.modified_unix_nanos = Some(-100_000_000_000);
+        let reopened = store
+            .open_or_create(dated, destination(), layout())
+            .unwrap();
+        assert!(!reopened.resumed);
+        assert!(store
+            .stale_nonterminal()
+            .unwrap()
+            .iter()
+            .any(|stale| stale.upload_id.as_deref() == Some("session-1")));
+    }
+
     #[test]
     fn a_finish_that_was_started_is_not_resumed() {
         let temp = TempDir::new().unwrap();
