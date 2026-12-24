@@ -1861,6 +1861,9 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
             : toolCall.args;
 
         try {
+            // Read before it runs: another tool of the same step can move the
+            // turn to another connection, and the plan was not made for that.
+            const reviewedFor = toolCall.toolName === 'generate_transfer_plan' ? await turnTargetsRef.current.held(options.turnScope) : undefined;
             const result = await executeToolByName(toolCall.toolName, executionArgs, options);
             if (!toolOutputBelongsToActiveTurn(options.turnScope, activeTurnRef.current)) {
                 return 'Error: execution cancelled';
@@ -1936,9 +1939,8 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
                 timestamp: new Date(),
                 toolResultData,
             };
-            const reviewedFor = transferPlanData ? await turnTargetsRef.current.held(options.turnScope) : undefined;
             if (!publishToolMessage(resultMessage)) return 'Error: execution cancelled';
-            if (reviewedFor) reviewedPlans.set(resultMessage.id, reviewedFor);
+            if (reviewedFor && transferPlanData) reviewedPlans.set(resultMessage.id, reviewedFor);
 
             // Refresh file panels after mutation tools
             const mutationTarget = getMutationTargetForTool(toolCall.toolName, executionArgs);
@@ -2409,6 +2411,9 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
         activeDelegationIdRef.current = requestId;
         cancelRequestedDelegationIdRef.current = null;
         setDelegationView({ requestId, root: localPath, remoteProfiles, status: 'running', events: [], workers: [] });
+        // What it asks and what it answers stay in the chat, as a message does.
+        turnTargetsRef.current.start(requestId);
+        void accountHistory.of(messages, turnTargetsRef.current.accountOf(requestId));
         setMessages(previous => [...previous, {
             id: crypto.randomUUID(), role: 'user', content: goal, timestamp: new Date(),
         }]);
@@ -2515,6 +2520,8 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
         // the one running and refuse the ones not started.
         chatRequestsRef.current.setTurn(turnScope);
         turnTargetsRef.current.start(turnScope);
+        // Before anything can fail or be stopped: the message stays in the chat.
+        const ownHistory = accountHistory.of(messages, turnTargetsRef.current.accountOf(turnScope));
         toolExposureRef.current = new ToolExposure(turnScope, toolRegistryRef.current);
         multiStepContextRef.current = null;
         setPendingToolCalls([]);
@@ -2572,8 +2579,7 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
             const shownPanel = activeFilePanel === 'remote' && owner === undefined ? undefined : activeFilePanel;
             const editorShown = !editorFileIsRemote || (owner !== undefined && editorFileOwner === owner);
 
-            // Once, as a fallback model sends the same chat again.
-            const ownMessages = accountHistory.of(messages, await turnTargetsRef.current.accountOf(turnScope));
+            const ownMessages = await ownHistory;
 
             const attemptSend = async (activeModel: SelectedModel, fallbackFrom?: string): Promise<void> => {
                 const provider = settings.providers.find(p => p.id === activeModel.providerId);

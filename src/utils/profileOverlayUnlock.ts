@@ -77,6 +77,8 @@ export interface OverlayActivationOwnership {
   isCurrent: () => boolean;
   /** The GUI target the applied overlay is, once it was applied. */
   guiTarget?: number;
+  /** Told the GUI target left by taking this overlay off again. */
+  takenOff?: (guiTarget: number) => void;
 }
 
 /** Stop before an obsolete activation can dispatch work or publish frontend state. */

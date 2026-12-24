@@ -7191,12 +7191,14 @@ const App: React.FC = () => {
       if (ownership) {
         // Backend checks both identities under its provider lock. An old
         // cancellation cannot unwrap a newer activation or another connection.
-        await invoke('provider_clear_crypt_overlay', {
+        const left = await invoke<number | null>('provider_clear_crypt_overlay', {
           expectedGeneration: ownership.generation,
           activationId: ownership.activationId,
         }).catch((cleanupError) => {
           notify.error(t('common.error'), String(cleanupError));
+          return null;
         });
+        if (typeof left === 'number') ownership.takenOff?.(left);
       }
       throw error;
     }
@@ -7403,10 +7405,13 @@ const App: React.FC = () => {
   // list through it immediately without waiting for async state to settle.
   // `heldGeneration`: the connection the caller checked and works on. Without
   // it an attempt with `isCurrent` holds the one open when it starts.
+  // `takenOff`: told the target an attempt left that applied the overlay and
+  // then failed. It is the same connection, and the caller goes on with it.
   const maybeAutoUnlockProfileOverlay = useLatestCallback(async (
     savedServerId?: string,
     isCurrent?: () => boolean,
     heldGeneration?: number,
+    takenOff?: (guiTarget: number) => void,
   ): Promise<{ vaultId: string; prefix: 'rclone_crypt_provider' | 'aerocrypt_provider'; generation?: number; guiTarget?: number; openingLogId?: string | null } | null> => {
     if (!savedServerId || (isCurrent && !isCurrent())) return null;
     let ownership: OverlayActivationOwnership | undefined;
@@ -7420,7 +7425,7 @@ const App: React.FC = () => {
       }
     };
     try {
-      ownership = isCurrent ? { isCurrent, generation: heldGeneration ?? await invoke<number>('provider_connection_generation'), activationId: makeConnectToken() } : undefined;
+      ownership = isCurrent ? { isCurrent, generation: heldGeneration ?? await invoke<number>('provider_connection_generation'), activationId: makeConnectToken(), takenOff } : undefined;
       assertOverlayActivationCurrent(ownership);
       const profiles = await loadSavedServerProfiles();
       assertOverlayActivationCurrent(ownership);
@@ -11930,7 +11935,7 @@ const App: React.FC = () => {
             } : s)));
           }
         } else {
-          const back = await maybeAutoUnlockProfileOverlay(activeSession?.savedServerId, current, generation);
+          const back = await maybeAutoUnlockProfileOverlay(activeSession?.savedServerId, current, generation, takenOff);
           navigationOverlayLogId = back?.openingLogId ?? null;
           left = back?.guiTarget ?? navTarget;
           if (back) { setOverlayDecrypting(false); settleNavigationOverlayLog('success'); }
@@ -11945,6 +11950,13 @@ const App: React.FC = () => {
       let reactivatedOverlayGeneration: number | undefined;
       let navTarget = guiTarget;
       let navGeneration: number | undefined;
+      // An overlay that was applied and could not be placed is off again, on
+      // the target that left: the turn is still on its connection.
+      const takenOff = (left: number) => {
+        if (guiTarget === undefined) return;
+        navTarget = left;
+        targetMoved?.(left);
+      };
       // Taking the overlay off or putting it back moves the target, not the
       // connection: across that step the connection is held by its generation,
       // which is the turn's because the target read after it still is.
@@ -11968,7 +11980,7 @@ const App: React.FC = () => {
           if (!activeSession?.savedServerId) {
             throw new Error('Re-open the crypt overlay to enter its encrypted scope.');
           }
-          const reactivated = await maybeAutoUnlockProfileOverlay(activeSession.savedServerId, () => navId === remoteNavCounter.current, navGeneration);
+          const reactivated = await maybeAutoUnlockProfileOverlay(activeSession.savedServerId, () => navId === remoteNavCounter.current, navGeneration, takenOff);
           navigationOverlayLogId = reactivated?.openingLogId ?? null;
           if (navId !== remoteNavCounter.current) {
             settleNavigationOverlayLog('error');
@@ -21437,7 +21449,8 @@ const App: React.FC = () => {
       if (!showDualLocalPanel && !remoteSide) throw new GuiError('blocked', 'needs a connected server or the second local panel');
       // Two local folders are nobody's connection. A remote side is the
       // turn's only while the same target is open and its account holds.
-      if (target !== undefined && remoteSide && !await turnHoldsConnection(target, true)) throw new GuiError('connection_changed', TURN_CONNECTION_GONE);
+      // A turn that has none, as after an unlock, compares no remote side.
+      if (remoteSide && (target === undefined || !await turnHoldsConnection(target, true))) throw new GuiError('connection_changed', TURN_CONNECTION_GONE);
       openAeroSync('compare', [], AEROSYNC_DEFAULT_BACKUP_DIR, true, remoteSide ? target : undefined);
     },
     aeroSyncClose: () => setAeroSync(null),

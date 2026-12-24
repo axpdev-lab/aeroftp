@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { transformWithOxc } from 'vite';
 import app from '../App.tsx?raw';
 import { assertOverlayActivationCurrent, profileOverlayApplyParams } from './profileOverlayUnlock';
@@ -27,7 +27,8 @@ function signal<T>() {
   return { promise, resolve };
 }
 
-async function activation(hold?: string, setup?: 'generation-error' | 'missing-uuid' | 'uuid-error', heldGeneration?: number) {
+async function activation(hold?: string, setup?: 'generation-error' | 'missing-uuid' | 'uuid-error' | 'cd-error', heldGeneration?: number) {
+  const takenOff = vi.fn();
   let current = true;
   const reached = signal<void>();
   const released = signal<void>();
@@ -63,10 +64,12 @@ async function activation(hold?: string, setup?: 'generation-error' | 'missing-u
           installedId = args.params.activationId ?? 'legacy';
           return stage('apply', { scope: '/Crypt', warning: 'synthetic notice', markerRestored: false });
         case 'provider_clear_crypt_overlay':
-          if (args.expectedGeneration === 42 && args.activationId === installedId) { installedId = null; return true; }
-          return false;
+          if (args.expectedGeneration === 42 && args.activationId === installedId) { installedId = null; return 7; }
+          return null;
         case 'provider_crypt_cwd_in_view': return stage('view', false);
-        case 'provider_change_dir': return stage('cd', undefined);
+        case 'provider_change_dir':
+          if (setup === 'cd-error') throw 'Failed to change directory: 404';
+          return stage('cd', undefined);
         default: throw new Error(`Unexpected command: ${command}`);
       }
     },
@@ -81,13 +84,13 @@ async function activation(hold?: string, setup?: 'generation-error' | 'missing-u
     notify: { warning: () => effects.push('notice'), error: () => effects.push('error') },
     logger: { debug: () => effects.push('debug') },
     t: (key: string) => key, overlayWarningTitleKey: () => 'notice',
-    isCurrent: () => current,
+    isCurrent: () => current, takenOff,
     // Outside React, a function from useLatestCallback is the function itself.
     useLatestCallback: <F,>(fn: F) => fn,
   };
   const { code } = await transformWithOxc(source, 'overlay-ownership.ts');
-  const run: Promise<unknown> = new Function(...Object.keys(context), `return (async () => { ${code}\n return maybeAutoUnlockProfileOverlay('old_profile', isCurrent, ${heldGeneration}); })();`)(...Object.values(context));
-  return { logRef: context.overlayLogIdRef, run, calls, effects, reached, released, leave: () => { current = false; }, installed: () => installedId, replace: () => { installedId = 'newer'; } };
+  const run: Promise<unknown> = new Function(...Object.keys(context), `return (async () => { ${code}\n return maybeAutoUnlockProfileOverlay('old_profile', isCurrent, ${heldGeneration}, takenOff); })();`)(...Object.values(context));
+  return { takenOff, logRef: context.overlayLogIdRef, run, calls, effects, reached, released, leave: () => { current = false; }, installed: () => installedId, replace: () => { installedId = 'newer'; } };
 }
 
 describe('overlay activation owns every asynchronous boundary', () => {
@@ -115,6 +118,13 @@ describe('overlay activation owns every asynchronous boundary', () => {
     } else expect(cleanup).toEqual([]);
   });
 
+  it('tells its caller the target it left when the overlay was applied and could not be placed', async () => {
+    const op = await activation(undefined, 'cd-error');
+    await expect(op.run).resolves.toBeNull();
+    expect(op.installed()).toBeNull();
+    expect(op.takenOff).toHaveBeenCalledExactlyOnceWith(7);
+  });
+
   it('does not discard a newer activation on the same connection', async () => {
     const op = await activation('apply');
     await op.reached.promise;
@@ -123,6 +133,7 @@ describe('overlay activation owns every asynchronous boundary', () => {
     op.released.resolve();
     await expect(op.run).resolves.toBeNull();
     expect(op.installed()).toBe('newer');
+    expect(op.takenOff).not.toHaveBeenCalled();
   });
 
   it('carries the captured connection generation through every owned mutation', async () => {

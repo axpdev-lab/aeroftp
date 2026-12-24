@@ -9,7 +9,9 @@ use crate::provider_commands::owner_after_unlock_tests::{
 };
 use crate::user_partitions as partitions;
 use serde_json::json;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 fn block_on<T>(work: impl Future<Output = T>) -> T {
@@ -487,7 +489,10 @@ fn a_compare_goes_to_the_page_with_the_target_of_the_turn() {
     assert_eq!(block_on(gui_run_target(&state, &compare, turn)), Ok(turn));
     state.advance_gui_target();
     assert_eq!(block_on(gui_run_target(&state, &compare, turn)), Ok(turn));
-    assert!(block_on(gui_run_target(&state, &compare, None)).is_err());
+    // Without one the page runs it on two local folders and refuses a remote
+    // side ("a Compare of the turn", guiRunTarget.wiring.test.ts).
+    assert_eq!(block_on(gui_run_target(&state, &compare, None)), Ok(None));
+    assert!(block_on(ensure_turn_target(&state, "gui_run", &compare, None)).is_ok());
 }
 
 /// What the text of a message and the answers of `gui_run` go by.
@@ -593,6 +598,76 @@ fn a_turn_does_not_read_the_saved_servers_of_another_account() {
     // What reads no profile needs no account, but keeps the one it names.
     assert!(ensure_turn_account("local_read", &json!({}), None).is_ok());
     assert!(ensure_turn_account("local_read", &json!({}), Some(&turn)).is_err());
+}
+
+/// A tool opens its saved servers one after the other, each read from the
+/// account in use then. With another one selected in between, the next opening
+/// reached the server that account keeps under the same id, and wrote there.
+#[test]
+fn a_tool_opens_no_saved_server_of_an_account_selected_while_it_runs() {
+    if !in_isolated_child(
+        "ai_tool_owner::tests::a_tool_opens_no_saved_server_of_an_account_selected_while_it_runs",
+    ) {
+        return;
+    }
+    let _session = partitions::test_lock();
+    let (mut conn, first) = open_first_account();
+    let second = second_account(&mut conn, first);
+
+    // It counts who reaches it and hangs up: no opening gets further.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let reached = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&reached);
+    std::thread::spawn(move || {
+        for socket in listener.incoming() {
+            count.fetch_add(1, Ordering::SeqCst);
+            drop(socket);
+        }
+    });
+    let store = CredentialStore::from_cache().unwrap();
+    for user in [first, second] {
+        let profile = json!({
+            "id": "server", "name": format!("Of {user}"), "protocol": "ftp",
+            "host": "127.0.0.1", "port": port, "username": "u"
+        });
+        partitions::cli_replace_server_profiles_for_user(&store, user, &[profile]).unwrap();
+    }
+
+    let turn = ProviderState::new().gui_connection_owner().account.unwrap();
+    let seen = RefCell::new(None);
+    let answer: Result<(), String> = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(run_for_turn_account(
+            "cross_profile_transfer",
+            &json!({}),
+            Some(&turn),
+            async {
+                let server = crate::ai_tools::load_saved_servers()?.remove(0);
+                let _ = crate::ai_tools::create_temp_provider(&server).await;
+                let before = reached.load(Ordering::SeqCst);
+                select_as_another_program(&conn, second);
+                let opened = crate::ai_tools::create_temp_provider(&server).await.err();
+                let after = reached.load(Ordering::SeqCst);
+                let listed = crate::ai_tools::load_saved_servers().err();
+                *seen.borrow_mut() = Some((before, after, opened, listed));
+                Ok(())
+            },
+        ));
+    let (before, after, opened, listed) = seen.into_inner().expect("setup: the tool did not run");
+    assert!(before > 0, "setup: the first opening reached no server");
+    assert_eq!(after, before, "it opened the server of the second account");
+    let opened = opened.expect("the second opening was not refused");
+    assert!(opened.contains(CONNECTION_CHANGED_MARKER), "{opened}");
+    let listed = listed.expect("it listed the servers of the second account");
+    assert!(listed.contains(CONNECTION_CHANGED_MARKER), "{listed}");
+    assert!(answer.is_err());
+
+    // Outside a turn the account in use is the one asked for.
+    let of_second = crate::ai_tools::load_saved_servers().unwrap();
+    assert_eq!(of_second[0].name, format!("Of {second}"));
 }
 
 /// A tool keeps its target to the end, `gui_run` never holds it, and Stop

@@ -209,6 +209,8 @@ struct Pending {
     settings_delta: Option<crate::gui_settings::SettingsDelta>,
     settings_committed: bool,
     cancelled: bool,
+    /// What a wait for the connection is over with ([`waited_connection`]).
+    wait_connected: Option<bool>,
 }
 static PENDING: LazyLock<Mutex<HashMap<String, Pending>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -657,6 +659,26 @@ fn connection_refusal(reply: &Reply) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether a request waits for the window to be connected, or to be not.
+fn waited_connection(name: &str, args: &Value) -> Option<bool> {
+    match (name, args.get("condition").and_then(Value::as_str)) {
+        ("wait", Some("connected")) => Some(true),
+        ("wait", Some("disconnected")) => Some(false),
+        _ => None,
+    }
+}
+
+/// The page ends a wait on what it read, and what the answer says of the
+/// connection is read here a moment later: with a change in between, the wait
+/// is not over, and the answer must not say that it is.
+fn agree_with_wait(reply: &mut Reply, waited: Option<bool>) {
+    if reply.ok && waited.is_some_and(|connected| connected != reply.snapshot.connected) {
+        reply.ok = false;
+        reply.error = Some("stale_state".into());
+        reply.detail = Some("the connection changed before the answer: wait again".into());
+    }
+}
+
 fn check_window(label: &str) -> Result<(), String> {
     if label == "main" {
         Ok(())
@@ -762,6 +784,7 @@ pub(crate) async fn request_intent(
     } else {
         None
     };
+    let wait_connected = waited_connection(name, &args);
     let (sender, receiver) = oneshot::channel();
     {
         let mut map = pending();
@@ -778,6 +801,7 @@ pub(crate) async fn request_intent(
                 sender,
                 settings_delta,
                 settings_committed: false,
+                wait_connected,
                 cancelled: false,
             },
         );
@@ -936,6 +960,9 @@ pub async fn gui_intent_result(
         .gui_connection_owner();
     reply.snapshot = reply.snapshot.for_account(&connection);
     let mut map = pending();
+    if let Some(entry) = map.get(&id) {
+        agree_with_wait(&mut reply, entry.wait_connected);
+    }
     if map.get(&id).is_some_and(|entry| entry.cancelled) && reply.ok {
         return Err("gui_cancelled".into());
     }
@@ -1048,6 +1075,32 @@ mod tests {
         );
         assert!(connection_refusal(&reply("action_failed")).is_ok());
         assert!(connection_refusal(&parse_reply(locked_reply(), false).unwrap()).is_ok());
+    }
+    /// The page read the connection, and it changed before the answer was put
+    /// together: `ok` for one state, and a snapshot of the other.
+    #[test]
+    fn a_wait_is_not_over_with_a_snapshot_that_says_the_opposite() {
+        let wait = |condition: &str, holds: bool| {
+            let connection = open(Some("1:1"), Some("1:1"), holds);
+            let mut reply = Reply {
+                ok: true,
+                error: None,
+                detail: None,
+                gui_target: None,
+                snapshot: window_left_by_the_first_account().for_account(&connection),
+            };
+            let waited = waited_connection("wait", &json!({ "condition": condition }));
+            agree_with_wait(&mut reply, waited);
+            (reply.ok, reply.error, reply.snapshot.connected)
+        };
+        let stale = Some("stale_state".to_string());
+        assert_eq!(wait("connected", true), (true, None, true));
+        assert_eq!(wait("connected", false), (false, stale.clone(), false));
+        assert_eq!(wait("disconnected", false), (true, None, false));
+        assert_eq!(wait("disconnected", true), (false, stale, true));
+        // The others are not about the connection.
+        assert_eq!(wait("idle", false), (true, None, false));
+        assert_eq!(waited_connection("connect", &json!({})), None);
     }
     /// After a disconnect the two sides are local, and their Compare is read.
     #[test]
@@ -1326,6 +1379,7 @@ mod tests {
             sender,
             settings_delta: None,
             settings_committed: false,
+            wait_connected: None,
             cancelled: false,
         };
         assert!(check_pending(&entry, original).is_ok());
@@ -1358,6 +1412,7 @@ mod tests {
             sender,
             settings_delta: None,
             settings_committed: false,
+            wait_connected: None,
             cancelled: false,
         };
         assert!(check_settings_commit(&entry).is_err());

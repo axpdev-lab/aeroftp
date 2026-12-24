@@ -2027,6 +2027,8 @@ pub(crate) fn load_saved_servers() -> Result<Vec<SavedServerInfo>, String> {
             }
         };
 
+    crate::ai_tool_owner::ensure_profiles_of_turn()?;
+
     let servers: Vec<SavedServerInfo> = profiles.iter().filter_map(saved_server_info).collect();
 
     Ok(servers)
@@ -2201,6 +2203,10 @@ pub(crate) async fn create_temp_provider_expecting(
                 .map_err(|e| format!("Failed to parse server profiles: {}", e))?
         }
     };
+    // Every tool of AeroAgent that opens a saved profile opens it here, some
+    // of them more than once: another account may have a profile of this id.
+    // What is read below is read for `user_id`, whatever is selected by then.
+    crate::ai_tool_owner::ensure_profiles_of_turn()?;
 
     // Find the matching server by ID and extract password
     let profile = profiles

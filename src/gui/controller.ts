@@ -349,12 +349,17 @@ export class GuiController {
                     // Another account's connection is not one the caller is
                     // told of: the answer it gets back says not connected.
                     const ask = ['connected', 'disconnected'].includes(args.condition as string) && !!this.handlers().connection;
-                    const open = ask && this.state().connected ? await this.openConnection(deadline) : undefined;
+                    const before = this.state();
+                    const open = ask && before.connected ? await this.openConnection(deadline) : undefined;
                     this.guard(epoch, deadline);
                     const s = this.state();
+                    // Whose it is was asked of the connection there was: with
+                    // another one on screen by now, ask again.
+                    const asked = !ask || (before.connected === s.connected && before.active_session_id === s.active_session_id &&
+                        before.panels.remote?.owner === s.panels.remote?.owner);
                     if (s.locked && args.condition !== 'unlocked') throw new GuiError('locked');
                     const connected = s.connected && (!ask || open?.holds === true);
-                    const reached = ask && s.connected && !open ? false : args.condition === 'connected' ? connected : args.condition === 'disconnected' ? !connected :
+                    const reached = !asked || (ask && s.connected && !open) ? false : args.condition === 'connected' ? connected : args.condition === 'disconnected' ? !connected :
                         args.condition === 'unlocked' ? !s.locked : !s.locked && !s.blocked &&
                             Object.values(s.panels).every(p => !p?.loading) && s.queue.active === 0 && s.queue.pending === 0;
                     if (reached) { succeeded = true; return { ok: true, error: null, snapshot: s }; }

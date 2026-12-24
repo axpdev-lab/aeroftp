@@ -84,13 +84,13 @@ const missing = (server: ReturnType<typeof backend>, gone: string) => async (com
 
 describe('a Compare of the turn', () => {
     /** The production handler, on these panels. */
-    const compare = async (more: Record<string, unknown>, open: object = {}, connectionOwner: string | undefined = '1:1') => {
+    const compare = async (more: Record<string, unknown>, open: object = {}, connectionOwner: string | undefined = '1:1', ...turn: [target?: number]) => {
         const server = backend();
         Object.assign(server.open, open);
         const openAeroSync = vi.fn();
         const run = await handler<(target?: number) => Promise<void>>('aeroSyncCompare', { showDualLocalPanel: true, isConnected: false, showRemotePanel: false,
             openAeroSync, turnHoldsConnection: await load('turnHoldsConnection', scope(server, { connectionOwner })), ...more });
-        const error = await run(4).then(() => undefined, (refused: GuiError) => refused.code);
+        const error = await run(turn.length ? turn[0] : 4).then(() => undefined, (refused: GuiError) => refused.code);
         return error ?? openAeroSync.mock.calls.map(call => call[4]);
     };
     it('of two local folders runs after the turn closed its connection', async () => {
@@ -101,6 +101,11 @@ describe('a Compare of the turn', () => {
         expect(await compare(remote)).toEqual([4]);
         expect(await compare(remote, { epoch: 5 })).toBe('connection_changed');
         expect(await compare(remote, { holds: false })).toBe('connection_changed');
+    });
+    it('of a turn with no connection runs on two local folders and on no server', async () => {
+        const remote = { isConnected: true, showRemotePanel: true };
+        expect(await compare({}, {}, '1:1', undefined)).toEqual([undefined]);
+        expect(await compare(remote, {}, '1:1', undefined)).toBe('connection_changed');
     });
     it('does not run on a panel that still shows the connection of another account', async () => {
         const remote = { isConnected: true, showRemotePanel: true };
@@ -205,7 +210,7 @@ describe('a gui_run of AeroAgent on a connection that is no longer the one of it
                 ...leaving, sessions: [{ id: 's', savedServerId: 'p' }], activeSessionId: 's', invoke: missing(server, '/gone'), maybeAutoUnlockProfileOverlay: unlock }));
             const moved = vi.fn();
             expect(await navigate('/gone', undefined, false, 4, moved)).toBeNull();
-            expect(unlock).toHaveBeenCalledExactlyOnceWith('p', expect.any(Function), 1);
+            expect(unlock).toHaveBeenCalledExactlyOnceWith('p', expect.any(Function), 1, expect.any(Function));
             expect(server.done).toEqual(['provider_clear_crypt_overlay', 'provider_change_dir']);
             expect(moved).toHaveBeenCalledExactlyOnceWith(7);
             expect(server.open.epoch).toBe(7);
@@ -232,6 +237,18 @@ describe('a gui_run of AeroAgent on a connection that is no longer the one of it
             const moved = vi.fn();
             expect(await navigate('/gone', undefined, false, 4, moved)).toBeNull();
             expect(moved).toHaveBeenCalledExactlyOnceWith(5);
+            expect(server.done).toEqual(['provider_clear_crypt_overlay', 'provider_change_dir']);
+        });
+
+        it('follows the target of an overlay that came back and could not be placed', async () => {
+            const server = backend();
+            const unlock = async (_id: string, _current: () => boolean, _generation?: number, takenOff?: (left: number) => void) => { server.open.epoch += 2; takenOff?.(server.open.epoch); return null; };
+            const navigate = await load<Navigate>('changeRemoteDirectory', scope(server, { ...leaving, sessions: [{ id: 's', savedServerId: 'p' }], activeSessionId: 's',
+                invoke: missing(server, '/gone'), maybeAutoUnlockProfileOverlay: unlock }));
+            const moved = vi.fn();
+            expect(await navigate('/gone', undefined, false, 4, moved)).toBeNull();
+            expect(moved).toHaveBeenLastCalledWith(7);
+            expect(server.open.epoch).toBe(7);
             expect(server.done).toEqual(['provider_clear_crypt_overlay', 'provider_change_dir']);
         });
 
@@ -269,7 +286,7 @@ describe('a gui_run of AeroAgent on a connection that is no longer the one of it
             const navigate = await load<Navigate>('changeRemoteDirectory', scope(server, { ...entering, maybeAutoUnlockProfileOverlay: unlock }));
             const moved = vi.fn();
             expect(await navigate('/enc', undefined, false, 4, moved)).toBe('/enc');
-            expect(unlock).toHaveBeenCalledExactlyOnceWith('p', expect.any(Function), 1);
+            expect(unlock).toHaveBeenCalledExactlyOnceWith('p', expect.any(Function), 1, expect.any(Function));
             expect(moved).toHaveBeenCalledExactlyOnceWith(6);
         });
 
@@ -305,6 +322,19 @@ describe('a gui_run of AeroAgent on a connection that is no longer the one of it
             for (const set of [page.setAeroCryptVaultId, page.setRcloneCryptVaultId, page.setCryptOverlayOwner]) expect(set).toHaveBeenLastCalledWith(null);
             const [plain] = page.setSessions.mock.lastCall![0]([{ id: 's', savedServerId: 'p', cryptOverlay: { vaultId: 'v' }, cryptOverlayKind: 'aerocrypt' }]);
             expect(plain.cryptOverlay).toBeUndefined();
+        });
+
+        it('stays on its connection when the overlay was applied and could not be placed', async () => {
+            const server = backend();
+            const unlock = async (_id: string, _current: () => boolean, _generation?: number, takenOff?: (left: number) => void) => { server.open.epoch += 2; takenOff?.(server.open.epoch); return null; };
+            const names = scope(server, { ...entering, connectionOwner: '1:1', isConnected: true, GuiError, TURN_CONNECTION_GONE: 'gone', maybeAutoUnlockProfileOverlay: unlock });
+            const moved = vi.fn();
+            const navigate = await load<Navigate>('changeRemoteDirectory', names);
+            const turnHoldsConnection = await load('turnHoldsConnection', names);
+            const run = await handler<(...args: unknown[]) => Promise<unknown>>('navigate', { ...names, changeRemoteDirectory: navigate, turnHoldsConnection, turnFailure: await load('turnFailure', { ...names, turnHoldsConnection }) });
+            expect(await run('remote', '/enc', 4, moved).then(() => 'done', (error: GuiError) => error.code)).toBe('action_failed');
+            expect(moved).toHaveBeenCalledExactlyOnceWith(6);
+            expect(server.done).toEqual([]);
         });
 
         it('opens nothing on a connection that came in during it', async () => {

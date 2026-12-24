@@ -12,6 +12,13 @@ use crate::provider_commands::{ProviderState, CONNECTION_CHANGED_MARKER};
 use serde_json::Value;
 use std::future::Future;
 
+tokio::task_local! {
+    /// The account of the turn whose tool is running, for what the tool reads
+    /// after its start. A task the tool spawns does not have it: none of them
+    /// reads a saved profile.
+    static TURN_ACCOUNT: String;
+}
+
 /// When a tool works on the connection open in the window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ConnectionUse {
@@ -176,9 +183,30 @@ pub(crate) fn ensure_turn_account(
     Ok(())
 }
 
+/// The saved profiles just read are those of the account of the turn whose
+/// tool is running. Asked after the read and before anything is opened with
+/// them: the selection only moves forward, so with the account still in use
+/// now, it was in use at the read. Outside a tool of a turn there is nothing
+/// to compare.
+pub(crate) fn ensure_profiles_of_turn() -> Result<(), String> {
+    let Ok(expected) = TURN_ACCOUNT.try_with(String::clone) else {
+        return Ok(());
+    };
+    let now =
+        crate::credential_store::off_async_worker(crate::user_partitions::gui_account_snapshot)?;
+    if now.selection_key() != expected {
+        return Err(format!(
+            "{CONNECTION_CHANGED_MARKER}: the account changed while the tool was running; the saved server was not opened"
+        ));
+    }
+    Ok(())
+}
+
 /// Run `tool` under the account its turn started on. Asked again when it ends:
 /// the selection only moves forward, so what a tool answered between two equal
 /// readings was read for that account, and anything else is not given back.
+/// What it did cannot be taken back, so every saved server it opens asks too
+/// ([`ensure_profiles_of_turn`]).
 pub(crate) async fn run_for_turn_account<T>(
     tool_name: &str,
     args: &Value,
@@ -186,7 +214,10 @@ pub(crate) async fn run_for_turn_account<T>(
     tool: impl Future<Output = Result<T, String>>,
 ) -> Result<T, String> {
     ensure_turn_account(tool_name, args, expected)?;
-    let result = tool.await;
+    let result = match expected {
+        Some(account) => TURN_ACCOUNT.scope(account.to_string(), tool).await,
+        None => tool.await,
+    };
     ensure_turn_account(tool_name, args, expected)?;
     result
 }
@@ -253,17 +284,17 @@ pub(crate) async fn gui_run_target(
         return Ok(expected_gui_target);
     }
     // Which two sides it compares is known to the page alone. With a remote
-    // one it holds the connection to this target and its owner; two local
-    // folders need none, also after the turn closed its connection.
-    let compare = arg("intent") == Some("aerosync_compare");
-    if !compare && !gui_run_uses_open_connection(args) {
+    // one it holds the connection to this target and its owner, and refuses
+    // when there is none; two local folders need none, also after the turn
+    // closed its connection.
+    if arg("intent") == Some("aerosync_compare") {
+        return Ok(expected_gui_target);
+    }
+    if !gui_run_uses_open_connection(args) {
         return Ok(None);
     }
     if expected_gui_target.is_none() {
         return Err(no_target());
-    }
-    if compare {
-        return Ok(expected_gui_target);
     }
     // Checked, not kept: see `connection_use`.
     drop(state.pin_gui_target(expected_gui_target).await?);

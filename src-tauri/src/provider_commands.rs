@@ -4365,7 +4365,7 @@ pub async fn crypt_generate_keyfile(path: String) -> Result<(), String> {
 /// instead, which keeps the cache. Idempotent.
 ///
 /// Answers the GUI target it left, for a page that goes on with it; `None`
-/// from a scoped cleanup, which nothing goes on from.
+/// from a scoped cleanup that found another activation and took nothing off.
 #[tauri::command]
 pub async fn provider_clear_crypt_overlay(
     state: State<'_, ProviderState>,
@@ -4376,8 +4376,7 @@ pub async fn provider_clear_crypt_overlay(
 ) -> Result<Option<u64>, String> {
     match (expected_generation, activation_id) {
         (Some(generation), Some(id)) => {
-            discard_crypt_activation_inner(&state, generation, &id).await?;
-            Ok(None)
+            discard_crypt_activation_inner(&state, generation, &id).await
         }
         (None, None) => {
             clear_crypt_overlay_inner(&state, full.unwrap_or(false), expected_gui_target)
@@ -4393,11 +4392,12 @@ pub async fn provider_clear_crypt_overlay(
 
 /// Discard only an owned activation, without cancelling another listing.
 /// The capability stays armed so raw writes cannot corrupt the encrypted scope.
+/// Answers the target it left, `None` when the activation is not that one.
 async fn discard_crypt_activation_inner(
     state: &ProviderState,
     expected_generation: u64,
     activation_id: &str,
-) -> Result<bool, String> {
+) -> Result<Option<u64>, String> {
     discard_crypt_activation_with_wait(
         state,
         expected_generation,
@@ -4412,7 +4412,7 @@ async fn discard_crypt_activation_with_wait(
     expected_generation: u64,
     activation_id: &str,
     wait: Duration,
-) -> Result<bool, String> {
+) -> Result<Option<u64>, String> {
     let _overlay_change = state.transfer_owner_write(wait).await?;
     let mut guard = state.provider.lock().await;
     let owner_matches = state
@@ -4422,13 +4422,14 @@ async fn discard_crypt_activation_with_wait(
         .as_deref()
         == Some(activation_id);
     if state.connection_generation.load(Ordering::SeqCst) != expected_generation || !owner_matches {
-        return Ok(false);
+        return Ok(None);
     }
     state.advance_gui_target();
-    let removed = crate::crypt_overlay_provider::clear_overlay_in_place(&mut guard);
+    let _ = crate::crypt_overlay_provider::clear_overlay_in_place(&mut guard);
     state.overlay_wrapped.store(false, Ordering::SeqCst);
     state.clear_overlay_key_cache();
-    Ok(removed)
+    // Read under the gate, as the clear does.
+    Ok(Some(state.gui_target_epoch.load(Ordering::SeqCst)))
 }
 
 /// What a clear did: whether there was an overlay, and the target it left.
@@ -34076,6 +34077,7 @@ mod overlay_activation_discard_tests {
             discard_crypt_activation_with_wait(&state, 0, "owned", Duration::from_millis(10))
                 .await
                 .unwrap()
+                .is_some()
         );
     }
 
@@ -34084,7 +34086,8 @@ mod overlay_activation_discard_tests {
         let state = installed("old").await;
         assert!(discard_crypt_activation_inner(&state, 0, "old")
             .await
-            .unwrap());
+            .unwrap()
+            .is_some());
         assert!(!crate::crypt_overlay_provider::is_crypt_overlay_provider(
             state.provider.lock().await.as_mut().unwrap().as_mut()
         ));
@@ -34099,8 +34102,30 @@ mod overlay_activation_discard_tests {
         let captured = state.connection_generation.load(Ordering::SeqCst);
         assert!(discard_crypt_activation_inner(&state, captured, "old")
             .await
-            .unwrap());
+            .unwrap()
+            .is_some());
         assert_eq!(state.connection_generation.load(Ordering::SeqCst), captured);
+    }
+
+    /// A page whose overlay was applied and then could not be placed is still
+    /// on its connection, on the target this cleanup left; one that took
+    /// nothing off has no target to give.
+    #[tokio::test]
+    async fn a_discard_answers_the_target_it_left() {
+        let state = installed("old").await;
+        let before = state.gui_target_epoch.load(Ordering::SeqCst);
+        assert_eq!(
+            discard_crypt_activation_inner(&state, 0, "other")
+                .await
+                .unwrap(),
+            None
+        );
+        let left = discard_crypt_activation_inner(&state, 0, "old")
+            .await
+            .unwrap()
+            .expect("the cleanup says which target it left");
+        assert_ne!(left, before);
+        assert_eq!(left, state.gui_target_epoch.load(Ordering::SeqCst));
     }
 
     #[tokio::test]
@@ -34109,7 +34134,8 @@ mod overlay_activation_discard_tests {
         let captured = state.connection_generation.load(Ordering::SeqCst);
         assert!(discard_crypt_activation_inner(&state, captured, "old")
             .await
-            .unwrap());
+            .unwrap()
+            .is_some());
         provider_arm_crypt_capability_inner(&state, Some(captured))
             .await
             .expect("same-connection retry must retain its captured generation");
@@ -34119,9 +34145,10 @@ mod overlay_activation_discard_tests {
     #[tokio::test]
     async fn stale_connection_discard_keeps_replacement_wrapper_and_cache() {
         let state = installed("old").await;
-        assert!(!discard_crypt_activation_inner(&state, 1, "old")
+        assert!(discard_crypt_activation_inner(&state, 1, "old")
             .await
-            .unwrap());
+            .unwrap()
+            .is_none());
         assert!(state.overlay_wrapped.load(Ordering::SeqCst));
         assert!(state.cached_overlay_for_rearm().is_some());
     }
@@ -34129,9 +34156,10 @@ mod overlay_activation_discard_tests {
     #[tokio::test]
     async fn old_identity_cannot_remove_a_newer_activation_on_the_same_connection() {
         let state = installed("new").await;
-        assert!(!discard_crypt_activation_inner(&state, 0, "old")
+        assert!(discard_crypt_activation_inner(&state, 0, "old")
             .await
-            .unwrap());
+            .unwrap()
+            .is_none());
         assert!(state.overlay_wrapped.load(Ordering::SeqCst));
         assert!(state.cached_overlay_for_rearm().is_some());
     }
@@ -34147,7 +34175,7 @@ mod overlay_activation_discard_tests {
         tokio::task::yield_now().await;
         state.set_overlay_activation_id(Some("new".to_string()));
         drop(guard);
-        assert!(!pending.await.unwrap().unwrap());
+        assert!(pending.await.unwrap().unwrap().is_none());
         assert!(state.overlay_wrapped.load(Ordering::SeqCst));
     }
 }

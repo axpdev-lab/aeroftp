@@ -61,13 +61,27 @@ export const reviewedPlans = new Map<string, HeldTurn>();
  */
 export function createAccountHistory() {
     let last: string | undefined;
+    // Something was said before any account could be read.
+    let unknown = false;
+    let before: Promise<unknown> = Promise.resolve();
     const withheld = new Set<string>();
+    const classify = <T extends { id: string }>(messages: readonly T[], account: string | undefined): T[] => {
+        if ((last !== undefined || unknown) && (account === undefined || account !== last)) for (const { id } of messages) withheld.add(id);
+        if (account !== undefined) last = account;
+        else unknown = true;
+        return messages.filter(({ id }) => !withheld.has(id));
+    };
     return {
-        /** Called once for each message sent, with the chat before it. */
-        of<T extends { id: string }>(messages: readonly T[], account: string | undefined): T[] {
-            if (last !== undefined && account !== last) for (const { id } of messages) withheld.add(id);
-            if (account !== undefined) last = account;
-            return messages.filter(({ id }) => !withheld.has(id));
+        /**
+         * Called once for each message, when it is sent and with the chat
+         * before it: one that then fails, or is stopped, stays on screen and
+         * was said under its account all the same. The messages are taken in
+         * the order they were sent, however late their account is read.
+         */
+        of<T extends { id: string }>(messages: readonly T[], account: Promise<string | undefined>): Promise<T[]> {
+            const own = before.then(() => account).catch(() => undefined).then(read => classify(messages, read));
+            before = own;
+            return own;
         },
     };
 }

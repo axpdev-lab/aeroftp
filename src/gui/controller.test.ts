@@ -493,6 +493,19 @@ describe('a connection of another account', () => {
         expect(await waits('disconnected', 300)).toMatchObject({ ok: false, error: 'gui_timeout' });
     });
 
+    it('is not what is on screen after the user opened one while it was asked', async () => {
+        source.panels.remote!.owner = '1:1';
+        let answers = 0;
+        // Asked of the one before: the user connects while the answer is on its way.
+        handlers.connection = vi.fn(async () => {
+            if (answers++) return { target: 5, holds: true };
+            source.panels.remote!.owner = '2:2';
+            return { target: 4, holds: false };
+        });
+        expect(await waits('disconnected', 300)).toMatchObject({ ok: false, error: 'gui_timeout' });
+        expect(answers).toBeGreaterThan(1);
+    });
+
     it('decides nothing while whose it is cannot be read', async () => {
         handlers.connection = vi.fn(async () => { throw new Error('STORE_NOT_READY'); });
         for (const condition of ['connected', 'disconnected']) expect(await waits(condition, 300)).toMatchObject({ ok: false, error: 'gui_timeout' });

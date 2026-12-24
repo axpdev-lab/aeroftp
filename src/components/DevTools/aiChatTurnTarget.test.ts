@@ -207,23 +207,51 @@ describe('a plan reviewed in a turn', () => {
 });
 
 describe('what of the chat goes to the model again', () => {
-    const ids = (messages: { id: string }[]) => messages.map(message => message.id).join('');
     const chat = (text: string) => [...text].map(id => ({ id }));
-
-    it('is what was said under the account in use since it is', () => {
+    const start = () => {
         const history = createAccountHistory();
-        expect(ids(history.of(chat('ab'), '1:1'))).toBe('ab');
-        expect(ids(history.of(chat('abc'), '1:1'))).toBe('abc');
-        expect(ids(history.of(chat('abcd'), '2:2'))).toBe('');
-        expect(ids(history.of(chat('abcdef'), '2:2'))).toBe('ef');
+        return async (text: string, account: string | undefined | Promise<string | undefined>) =>
+            (await history.of(chat(text), Promise.resolve(account))).map(message => message.id).join('');
+    };
+
+    it('is what was said under the account in use since it is', async () => {
+        const sent = start();
+        expect(await sent('ab', '1:1')).toBe('ab');
+        expect(await sent('abc', '1:1')).toBe('abc');
+        expect(await sent('abcd', '2:2')).toBe('');
+        expect(await sent('abcdef', '2:2')).toBe('ef');
         // Back to the first one: it does not hear the second.
-        expect(ids(history.of(chat('abcdefg'), '1:3'))).toBe('');
+        expect(await sent('abcdefg', '1:3')).toBe('');
     });
 
-    it('is nothing while the account cannot be read', () => {
+    it('is nothing while the account cannot be read', async () => {
+        const sent = start();
+        await sent('a', '1:1');
+        expect(await sent('ab', undefined)).toBe('');
+        expect(await sent('abc', '1:1')).toBe('c');
+    });
+
+    it('is nothing of what was said before any account could be read', async () => {
+        const sent = start();
+        await sent('', undefined);
+        expect(await sent('a', '2:2')).toBe('');
+        expect(await sent('ab', '2:2')).toBe('b');
+    });
+
+    it('goes by the order the messages were sent in, however late an account is read', async () => {
+        const sent = start();
+        let read = (_: string) => {};
+        const first = sent('', new Promise<string>(resolve => { read = resolve; }));
+        const second = sent('a', '2:2');
+        read('1:1');
+        expect(await first).toBe('');
+        expect(await second).toBe('');
+        expect(await sent('ab', '2:2')).toBe('b');
+    });
+
+    it('goes on after an account whose read failed', async () => {
         const history = createAccountHistory();
-        history.of(chat('a'), '1:1');
-        expect(ids(history.of(chat('ab'), undefined))).toBe('');
-        expect(ids(history.of(chat('abc'), '1:1'))).toBe('c');
+        expect(await history.of(chat(''), Promise.reject(new Error('STORE_NOT_READY')))).toEqual([]);
+        expect(await history.of(chat('a'), Promise.resolve('1:1'))).toEqual([]);
     });
 });

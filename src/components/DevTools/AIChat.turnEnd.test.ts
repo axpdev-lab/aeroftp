@@ -6,11 +6,12 @@ import { act, createElement as h, Fragment, useLayoutEffect } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AIChat } from './AIChat';
+import { accountHistory, createAccountHistory } from './aiChatTurnTarget';
 import { getDefaultAISettings } from '../../types/ai';
 
 type Call = { command: string; args?: Record<string, unknown> };
 const backend = vi.hoisted(() => ({
-    calls: [] as Call[], epoch: 4, owner: '1:1', account: '1:1', holds: true, ownerRead: true, answers: [] as unknown[], settings: '', approval: { approvalRequired: false } as Record<string, unknown>,
+    calls: [] as Call[], epoch: 4, owner: '1:1', account: '1:1', holds: true, ownerRead: true, answers: [] as unknown[], settings: '', settingsRead: undefined as Promise<void> | undefined, approval: { approvalRequired: false } as Record<string, unknown>,
     grant: (): Promise<unknown> => new Promise(() => {}),
     tool: (async () => ({ success: true })) as (args: Record<string, unknown>) => Promise<unknown>,
     delegate: (async () => undefined) as () => Promise<unknown>,
@@ -30,6 +31,7 @@ const conversations = vi.hoisted(() => ({
 }));
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(async (command: string, args?: Record<string, unknown>) => {
     backend.calls.push({ command, args });
+    if (command === 'get_credential' && args?.account === 'config_ai_settings') await backend.settingsRead;
     if (command === 'get_credential') return args?.account === 'config_ai_settings' ? backend.settings : 'FIXTURE-KEY';
     if (command === 'list_plugins') return [];
     if (command === 'provider_gui_owner') {
@@ -106,7 +108,7 @@ beforeEach(async () => {
         isEnabled: true, isDefault: true, createdAt: new Date(0), updatedAt: new Date(0) }];
     settings.models = [{ id: 'm', providerId: provider, name: 'fixture-model', displayName: 'Fixture', isEnabled: true, isDefault: true,
         maxTokens: 4096, supportsStreaming: false, supportsTools: true, supportsVision: false }];
-    Object.assign(backend, { calls: [], epoch: 4, owner: '1:1', account: '1:1', holds: true, ownerRead: true, answers: [], approval: { approvalRequired: false }, grant: () => new Promise(() => {}), settings: JSON.stringify(settings), tool: async () => ({ success: true }) });
+    Object.assign(backend, { calls: [], epoch: 4, owner: '1:1', account: '1:1', holds: true, ownerRead: true, answers: [], approval: { approvalRequired: false }, grant: () => new Promise(() => {}), settings: JSON.stringify(settings), settingsRead: undefined, tool: async () => ({ success: true }) });
     chat.said = [];
     window.addEventListener('ai-status-changed', onStatus);
     host = document.createElement('div');
@@ -191,6 +193,27 @@ describe('a transfer plan', () => {
         expect(tools().map(call => [call.args?.toolName, call.args?.expectedGuiTarget, call.args?.expectedAccount])).toEqual([['remote_list', 4, '1:1']]);
     });
 
+    it('keeps the server it was made on when another tool of its step moves the turn', async () => {
+        let moved = () => {};
+        const other = new Promise<void>(resolve => { moved = resolve; });
+        backend.answers = [asksFor('tool_search', { query: 'generate_transfer_plan' }), asksFor('tool_search', { query: 'gui_run' }), { content: '', model: 'm', tool_calls: [
+            { id: 'plan', name: 'generate_transfer_plan', arguments: {} }, { id: 'gui', name: 'gui_run', arguments: { intent: 'connect', profile_id: 'p' } }] }];
+        backend.tool = async args => {
+            if (args.toolName === 'gui_run') { setTimeout(moved, 5); return { ok: true, gui_target: 9 }; }
+            if (args.toolName !== 'generate_transfer_plan') return { success: true };
+            await other;
+            return plan;
+        };
+        // The mode in which neither waits for the user, so they run together.
+        await act(async () => { window.dispatchEvent(new CustomEvent('agent-mode-changed', { detail: 'expert' })); });
+        await send('plan and connect');
+        await settle();
+        expect(tools().map(call => call.args?.toolName), 'setup: the two run in one step').toEqual(expect.arrayContaining(['generate_transfer_plan', 'gui_run']));
+        await showChat(chat.said);
+        await runPlan();
+        expect(tools().map(call => [call.args?.toolName, call.args?.expectedGuiTarget])).toEqual([['remote_list', 4]]);
+    });
+
     it('of a chat opened again names no connection, so it reaches none', async () => {
         await showChat([{ id: 'saved', role: 'assistant', content: 'plan', timestamp: new Date(0), toolResultData: { kind: 'transfer_plan', plan } }]);
         await runPlan();
@@ -218,6 +241,74 @@ it('does not send the next account what the chat said under the one before', asy
     expect(JSON.stringify(sent('ai_chat'))).toContain('SAID-UNDER-B');
     expect(JSON.stringify(sent('ai_chat'))).not.toContain('SAID-UNDER-A');
     conversations.messages = [said('first', 'first')];
+});
+
+describe('a message that never reached the model', () => {
+    // As in a window just opened.
+    beforeEach(() => { Object.assign(accountHistory, createAccountHistory()); conversations.messages = []; });
+    afterEach(() => { conversations.messages = [{ id: 'first', role: 'user', content: 'first', timestamp: new Date(0) }]; });
+    /** The next message, with what the chat holds by now on screen. */
+    const goOn = async (text: string) => {
+        conversations.messages = chat.said as unknown as typeof conversations.messages;
+        await render(false, '/work');
+        backend.calls = [];
+        await send(text);
+        return JSON.stringify(sent('ai_chat'));
+    };
+    const fails = async (text: string) => {
+        const { settings } = backend;
+        backend.settings = '';
+        const seen = await goOn(text);
+        expect(seen, 'setup: it reached the model').toBe('[]');
+        expect(JSON.stringify(chat.said), 'setup: it is not in the chat').toContain(text);
+        backend.settings = settings;
+    };
+
+    it('is of the account it was sent under, also when it is the first one', async () => {
+        await fails('SAID-UNDER-A');
+        backend.account = '2:2';
+        const seen = await goOn('two');
+        expect(seen).toContain('two');
+        expect(seen).not.toContain('SAID-UNDER-A');
+    });
+
+    it('is not sent when the account before it is in use again', async () => {
+        await goOn('one');
+        backend.account = '2:2';
+        await fails('SAID-UNDER-B');
+        backend.account = '1:1';
+        const seen = await goOn('three');
+        expect(seen).toContain('three');
+        expect(seen).not.toContain('SAID-UNDER-B');
+    });
+
+    it('takes nothing from the chat of its account when it is stopped before the settings are read', async () => {
+        await goOn('SAID-BEFORE');
+        let read = () => {};
+        backend.settingsRead = new Promise<void>(resolve => { read = resolve; });
+        expect(await goOn('stopped')).toBe('[]');
+        const stop = [...host.querySelectorAll('button')].find(button => button.title === 'ai.stopGeneration');
+        await act(async () => stop!.click());
+        await act(async () => read());
+        await settle();
+        backend.settingsRead = undefined;
+        expect(await goOn('three')).toContain('SAID-BEFORE');
+    });
+
+    it('is of its account too when it went to the local workers', async () => {
+        backend.delegate = async () => ({ answer: 'READ-UNDER-A', workers: [], inputTokens: 1, outputTokens: 1 });
+        await render(false, '/work');
+        const toggle = () => act(async () => [...host.querySelectorAll('button')].find(button => button.textContent?.includes('ai.delegateLocal'))!.click());
+        await toggle();
+        await goOn('ASKED-UNDER-A');
+        expect(sent('ai_delegate_local')).toHaveLength(1);
+        expect(JSON.stringify(chat.said), 'setup: the answer is not in the chat').toContain('READ-UNDER-A');
+        await toggle();
+        backend.account = '2:2';
+        const seen = await goOn('two');
+        expect(seen).toContain('two');
+        expect(seen).not.toContain('UNDER-A');
+    });
 });
 
 it('ends the turn at the lock, and does not resume it', async () => {
