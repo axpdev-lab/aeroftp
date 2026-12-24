@@ -2,7 +2,8 @@ name: Add swap (whole-lib builds)
 description: >-
   Give an ubuntu-latest runner extra swap before it compiles the whole aeroftp
   lib in test or instrumented profile. Best effort: a runner where the swap
-  cannot be added keeps going with what it has, with a warning.
+  cannot be added keeps going with what it has, with a warning. It also turns
+  off debug info for the aeroftp crate alone, which shortens the test build.
 
 # Why (measured 2026-11-17 on ubuntu-26.04: 4 vCPU, 16 GB RAM, 3 GB swap):
 # linking the lib test binary, and the llvm-cov instrumented build, exhaust the
@@ -41,3 +42,22 @@ runs:
         else
           echo "::warning::could not add $SWAP_SIZE of swap; the whole-lib build runs with the runner's own swap"
         fi
+
+    # Debug info off for the aeroftp crate, the only one these jobs always
+    # compile. Measured on 2026-12-23 (4 CPUs, no incremental, one run each):
+    # the crate's test build went from 874 to 616 s, a gain partly inflated by
+    # other tests running during the first one, and its peak memory from 18.26
+    # to 17.43 GiB. That is still more than the runner's 16 GB, so the swap
+    # above stays necessary. The setting goes in cargo's own home, before any
+    # cargo command: a CARGO* variable, or the repository's .cargo/config.toml,
+    # would change rust-cache's key, while this file is not part of it. The
+    # dependencies keep the profile they were cached with, and the test profile
+    # inherits the override from dev. Cost: no line numbers for our own code in
+    # a backtrace; a panic still prints its file and line.
+    - name: No debug info for the aeroftp crate
+      shell: bash
+      run: |
+        cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+        mkdir -p "$cargo_home"
+        printf '\n[profile.dev.package.aeroftp]\ndebug = false\n' >> "$cargo_home/config.toml"
+        cat "$cargo_home/config.toml"

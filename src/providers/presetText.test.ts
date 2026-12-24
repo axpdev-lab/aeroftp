@@ -134,3 +134,20 @@ describe('a preset endpoint the user must type is not hidden under Advanced', ()
         }
     });
 });
+
+describe('the Neon secret can be shown again', () => {
+    const secretHelp = PROVIDERS.find(({ id }) => id === 'neon-s3')
+        ?.fields?.find(({ key }) => key === 'password')?.helpText ?? '';
+
+    it('names both ways to reveal it, the Console and the CLI', () => {
+        expect(secretHelp).toContain('Neon Console → Connect → Storage tab → Reveal credential');
+        expect(secretHelp).toContain('neon credentials reveal <token_id>');
+    });
+
+    it('does not say that it is shown once', () => {
+        // Checked here too: an empty text would pass the match below.
+        expect(secretHelp).toBeTruthy();
+        // The whole word, so "shown only once" and "once at creation" fail too.
+        expect(secretHelp).not.toMatch(/\bonce\b/i);
+    });
+});

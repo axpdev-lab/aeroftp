@@ -708,7 +708,8 @@
             "queuedOverlayChanged": "Nespustené: šifrovaný overlay, pod ktorým bol tento prenos zaradený do frontu, je zamknutý alebo už túto priečinok nepokrýva. Odomknite ho na tom serveri a skúste to znova.",
             "pasteFromAnotherServer": "Nevložené: tieto súbory boli vystrihnuté alebo skopírované na serveri, účte alebo šifrovanej vrstve, ktoré teraz nie sú aktívne. Vráťte sa na jeho kartu a vložte ich znova.",
             "resumeConnectConfirm_one": "Pripojiť sa k \"{name}\" a obnoviť {count} prenos?",
-            "resumeConnectConfirm_many": "Pripojiť sa k \"{name}\" a obnoviť prenosy ({count})?"
+            "resumeConnectConfirm_many": "Pripojiť sa k \"{name}\" a obnoviť prenosy ({count})?",
+            "resumeEndedByUnlock": "Aplikácia bola počas obnovovania prenosov odomknutá alebo bol prepnutý účet. Zostávajúce prenosy neboli spustené. Obnovte ich znova."
         },
         "settings": {
             "title": "Nastavenia",
@@ -813,6 +814,8 @@
             "lockScreenPattern": "Pozadie zamykacej obrazovky",
             "saved": "Uložené",
             "saving": "Ukladanie...",
+            "oauthAddProvider": "Pridať poskytovateľa",
+            "oauthKeysShared": "Kľúče vašej vlastnej vývojárskej aplikácie pre každého poskytovateľa. Jeden pár kľúčov slúži všetkým profilom daného poskytovateľa; Google Drive a Google Photos zdieľajú rovnaký pár.",
             "oauthNote": "Overovacie údaje OAuth2 sú uložené lokálne vo vašom šifrovanom trezore a nikdy nie sú odosielané na servery AeroFTP.",
             "appBackgroundPattern": "Vzor pozadia aplikácie",
             "appBackgroundPatternDesc": "Vyberte jemný vzor pre hlavné pozadie aplikácie",
@@ -928,7 +931,6 @@
             "nFilesAtATime": "Počet súborov naraz: {n}",
             "retryCountOnError": "Počet pokusov pri chybe",
             "cloudProviderSettings": "Nastavenia poskytovateľa cloudu",
-            "cloudProviderDesc": "Nakonfigurujte poskytovateľov cloudového úložiska. AeroCloud premení akýkoľvek podporovaný server na váš osobný cloud (FTP, FTPS, SFTP, WebDAV a natívni cloudoví poskytovatelia); poskytovatelia OAuth2 vyžadujú prihlasovacie údaje API.",
             "hideSecrets": "Skryť tajné údaje",
             "showSecrets": "Zobraziť tajné údaje",
             "aerocloudName": "AeroCloud",
@@ -1184,6 +1186,7 @@
             "resumeRecords": "Záznamy obnovenia",
             "resumeRecordsDesc": "Prerušené viacdielne prenosy si uchovávajú malý záznam, aby sa dali obnoviť. Úložisko má strop, takže po zaplnení sa najstarší obnoviteľný prenos zahodí. Uvoľnite miesto vymazaním servera, ktorý už nepoužívate.",
             "resumeRecordsEmpty": "Nie sú uložené žiadne prerušené prenosy.",
+            "resumeUnknownS3": "Server S3, ktorý nepoužíva žiadny uložený profil tohto účtu",
             "resumeColumnDestination": "Cieľ",
             "resumeColumnRecords": "Záznamy",
             "resumeForget": "Zabudnúť tento cieľ",
@@ -1348,6 +1351,8 @@
                 "stopShell": "Zastaviť shell",
                 "closed": "Terminál zatvorený.",
                 "commandInsertedReview": "Príkaz vložený do Terminalu. Stlačte Enter pre spustenie.",
+                "commandNotSent": "Príkaz nebol odoslaný do terminálu.",
+                "commandUnconfirmed": "Príkaz sa do terminálu mohol dostať len čiastočne alebo vôbec. Skôr než ho odošlete znova, skontrolujte terminál.",
                 "decreaseFont": "Zmenšiť písmo (Ctrl+-)",
                 "emptyClickPlus": "Kliknutím na {plus} otvoríte terminál",
                 "emptySshHint": "alebo {ssh} pre vzdialený shell na {host}",
@@ -2288,7 +2293,8 @@
             "discoverMegacmdWebdav": "Lokálny WebDAV most k MEGA cez oficiálne MEGAcmd CLI. Anonymný, beží na 127.0.0.1.",
             "discoverOpenDriveWebdav": "Cloudové úložisko OpenDrive cez WebDAV",
             "discoverS3Drive": "Cloud kompatibilný s S3 postavený na Storj (12 GB zadarmo). Kvóta úložiska nie je dostupná cez štandardné S3 API.",
-            "discoverYandexDiskWebdav": "Cloudové úložisko Yandex Disk cez WebDAV (5 GB zadarmo)"
+            "discoverYandexDiskWebdav": "Cloudové úložisko Yandex Disk cez WebDAV (5 GB zadarmo)",
+            "sponsorProgram": "{provider} podporuje AeroFTP prostredníctvom programu {program}."
         },
         "shortcuts": {
             "title": "Klávesové skratky",

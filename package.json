@@ -82,6 +82,6 @@
   "overrides": {
     "picomatch": ">=2.3.2",
     "dompurify": "$dompurify",
-    "postcss-selector-parser": "7.1.6"
+    "postcss-selector-parser": "7.1.8"
   }
 }

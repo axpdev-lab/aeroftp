@@ -647,6 +647,19 @@ pub struct FileLuProvider {
     api_origin_override: Option<String>,
 }
 
+#[cfg(test)]
+thread_local! {
+    static API_ORIGIN_OVERRIDE_FOR_TEST: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_api_origin_override_for_test(origin: Option<String>) {
+    API_ORIGIN_OVERRIDE_FOR_TEST.with(|override_origin| {
+        override_origin.replace(origin);
+    });
+}
+
 impl FileLuProvider {
     /// Build the provider and its HTTP client, with the limits of [`crate::providers::http_limits`].
     /// Nothing is sent until the first request.
@@ -679,8 +692,13 @@ impl FileLuProvider {
     /// `API_BASE` or `API_V2_BASE`, pointed at a local server in tests.
     fn api_base(&self, base: &'static str) -> String {
         #[cfg(test)]
-        if let Some(origin) = &self.api_origin_override {
-            return base.replacen("https://filelu.com", origin, 1);
+        if let Some(origin) = API_ORIGIN_OVERRIDE_FOR_TEST.with(|override_origin| {
+            override_origin
+                .borrow()
+                .clone()
+                .or_else(|| self.api_origin_override.clone())
+        }) {
+            return base.replacen("https://filelu.com", &origin, 1);
         }
         base.to_string()
     }
@@ -2274,6 +2292,10 @@ impl StorageProvider for FileLuProvider {
             .flatten()
     }
 
+    fn durable_account_identity(&self) -> Option<String> {
+        self.account_email()
+    }
+
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
         self
     }
@@ -2287,6 +2309,13 @@ impl StorageProvider for FileLuProvider {
     }
 
     async fn connect(&mut self) -> Result<(), ProviderError> {
+        self.connected = false;
+        self.authenticated_account = None;
+        self.resume_account = uuid::Uuid::new_v4().to_string();
+        self.current_path = "/".to_string();
+        self.current_fld_id = 0;
+        self.path_cache.clear();
+        self.trashed_codes.clear();
         filelu_log("Connecting via API key…");
         let url = self.api_url("account/info");
         let resp = self.get_with_retry(&url).await?;
@@ -3645,6 +3674,87 @@ mod tests {
         );
         provider.connected = false;
         assert!(provider.account_email().is_none());
+    }
+
+    #[test]
+    fn durable_account_identity_uses_the_authenticated_login_only_when_connected() {
+        let mut provider = FileLuProvider::new(FileLuConfig {
+            api_key: secrecy::SecretString::from("test-key".to_string()),
+            initial_path: None,
+        });
+        provider.authenticated_account = Some("actual@example.test".into());
+        assert!(provider.durable_account_identity().is_none());
+        provider.connected = true;
+        let first = provider.durable_account_identity();
+        assert_eq!(first.as_deref(), Some("actual@example.test"));
+        provider.authenticated_account = Some("other@example.test".into());
+        assert_ne!(provider.durable_account_identity(), first);
+        provider.connected = false;
+        assert!(provider.durable_account_identity().is_none());
+    }
+
+    #[tokio::test]
+    async fn filelu_reconnect_never_keeps_the_previous_account() {
+        use axum::response::IntoResponse;
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        let calls = Arc::new(AtomicUsize::new(0));
+        let observed = calls.clone();
+        let app = axum::Router::new().route(
+            "/api/account/info",
+            axum::routing::get(move || {
+                let observed = observed.clone();
+                async move {
+                    let call = observed.fetch_add(1, Ordering::SeqCst) + 1;
+                    if call == 2 {
+                        return (
+                            axum::http::StatusCode::UNAUTHORIZED,
+                            axum::Json(serde_json::json!({"status": 401})),
+                        )
+                            .into_response();
+                    }
+                    let email = if call == 1 {
+                        "a@example.test"
+                    } else {
+                        "b@example.test"
+                    };
+                    axum::Json(serde_json::json!({
+                        "status": 200,
+                        "result": {"email": email}
+                    }))
+                    .into_response()
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut provider = FileLuProvider::new(FileLuConfig {
+            api_key: secrecy::SecretString::from("test-key".to_string()),
+            initial_path: None,
+        });
+        provider.api_origin_override = Some(origin);
+
+        provider.connect().await.unwrap();
+        assert_eq!(
+            provider.durable_account_identity().as_deref(),
+            Some("a@example.test")
+        );
+        assert!(provider.connect().await.is_err());
+        assert!(!provider.is_connected());
+        assert!(provider.account_email().is_none());
+        assert!(provider.durable_account_identity().is_none());
+        assert_ne!(provider.resume_account, "a@example.test");
+
+        provider.connect().await.unwrap();
+        assert_eq!(
+            provider.durable_account_identity().as_deref(),
+            Some("b@example.test")
+        );
+        assert_eq!(provider.resume_account, "b@example.test");
+        server.abort();
     }
 
     #[test]
@@ -6610,10 +6720,7 @@ mod tests {
                     .with_max_level(tracing::Level::INFO)
                     .with_writer(capture.clone())
                     .finish();
-                let _guard = tracing::subscriber::set_default(subscriber);
-                // Another test thread can cache this callsite's interest while no
-                // subscriber of its own wants it: read it again for this one.
-                tracing::callsite::rebuild_interest_cache();
+                let _guard = crate::log_capture::set_default(subscriber);
                 let outcome = provider.list("/").await;
                 let logged = String::from_utf8_lossy(&capture.0.lock().unwrap()).to_string();
                 let shown = format!("{outcome:?}");

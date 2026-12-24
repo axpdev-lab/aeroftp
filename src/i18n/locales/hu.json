@@ -708,7 +708,8 @@
             "queuedOverlayChanged": "Nem indult el: a titkosított overlay, amely alatt ezt az átvitelt sorba állították, zárolva van, vagy már nem fedi le ezt a mappát. Oldja fel azon a szerveren, majd próbálja újra.",
             "pasteFromAnotherServer": "Nincs beillesztve: ezeket a fájlokat egy most nem aktív szerveren, fiókban vagy titkosított rétegen vágták ki vagy másolták. Váltson vissza a lapjára, majd illessze be újra.",
             "resumeConnectConfirm_one": "Csatlakozás a következőhöz: \"{name}\", és {count} átvitel folytatása?",
-            "resumeConnectConfirm_many": "Csatlakozás a következőhöz: \"{name}\", és {count} átvitel folytatása?"
+            "resumeConnectConfirm_many": "Csatlakozás a következőhöz: \"{name}\", és {count} átvitel folytatása?",
+            "resumeEndedByUnlock": "Az alkalmazás zárolását feloldották, vagy fiókot váltottak az átvitelek folytatása közben. A fennmaradók nem indultak el. Folytassa őket újra."
         },
         "settings": {
             "title": "Beállítások",
@@ -813,6 +814,8 @@
             "lockScreenPattern": "Zár képernyő háttér",
             "saved": "Mentve",
             "saving": "Mentés...",
+            "oauthAddProvider": "Szolgáltató hozzáadása",
+            "oauthKeysShared": "A saját fejlesztői alkalmazásának kulcsai az egyes szolgáltatókhoz. Egy kulcspár az adott szolgáltató összes profiljához érvényes; a Google Drive és a Google Photos ugyanazt a párt használja.",
             "oauthNote": "Az OAuth2 hitelesítő adatok helyben, a titkosított tárolóban vannak tárolva, és soha nem kerülnek az AeroFTP szervereire.",
             "appBackgroundPattern": "Alkalmazás háttérmintája",
             "appBackgroundPatternDesc": "Válasszon finom mintát az alkalmazás hátteréhez",
@@ -928,7 +931,6 @@
             "nFilesAtATime": "{n} fájl egyszerre",
             "retryCountOnError": "Újrapróbálkozások száma hiba esetén",
             "cloudProviderSettings": "Felhőszolgáltató beállítások",
-            "cloudProviderDesc": "Konfigurálja a felhőtárhely-szolgáltatókat. Az AeroCloud bármilyen támogatott kiszolgálót személyes felhővé alakít (FTP, FTPS, SFTP, WebDAV és a natív felhőszolgáltatók); az OAuth2-szolgáltatók API-hitelesítő adatokat igényelnek.",
             "hideSecrets": "Titkok elrejtése",
             "showSecrets": "Titkok megjelenítése",
             "aerocloudName": "AeroCloud",
@@ -1184,6 +1186,7 @@
             "resumeRecords": "Folytatási rekordok",
             "resumeRecordsDesc": "A megszakadt többrészes átvitelek kis rekordot őriznek meg, hogy folytathatók legyenek. A tárolónak felső korlátja van, ezért betelés után a legrégebbi folytatható átvitel eldobásra kerül. Szabadítson fel helyet egy már nem használt kiszolgáló törlésével.",
             "resumeRecordsEmpty": "Nincsenek tárolt megszakadt átvitelek.",
+            "resumeUnknownS3": "S3-kiszolgáló, amelyet ennek a fióknak egyetlen mentett profilja sem használ",
             "resumeColumnDestination": "Cél",
             "resumeColumnRecords": "Rekordok",
             "resumeForget": "Cél elfelejtése",
@@ -1348,6 +1351,8 @@
                 "stopShell": "Shell leállítása",
                 "closed": "Terminál bezárva.",
                 "commandInsertedReview": "Parancs beillesztve a Terminálba. Nyomjon Enter-t a futtatáshoz.",
+                "commandNotSent": "A parancs nem lett elküldve a terminálnak.",
+                "commandUnconfirmed": "Lehet, hogy a parancs csak részben vagy egyáltalán nem jutott el a terminálhoz. Ellenőrizze a terminált, mielőtt újra elküldi.",
                 "decreaseFont": "Betűméret csökkentése (Ctrl+-)",
                 "emptyClickPlus": "Kattintson a {plus} gombra egy terminál megnyitásához",
                 "emptySshHint": "vagy {ssh} távoli héjhoz itt: {host}",
@@ -2288,7 +2293,8 @@
             "discoverMegacmdWebdav": "Helyi WebDAV-híd a MEGA-hoz a hivatalos MEGAcmd CLI-n keresztül. Névtelen, a 127.0.0.1 címen fut.",
             "discoverOpenDriveWebdav": "OpenDrive felhőtárhely WebDAV-on keresztül",
             "discoverS3Drive": "Storjra épülő S3-kompatibilis felhő (12 GB ingyenes). A tárhelykvótát a szabványos S3 API nem teszi elérhetővé.",
-            "discoverYandexDiskWebdav": "Yandex Disk felhőtárhely WebDAV-on keresztül (5 GB ingyenes)"
+            "discoverYandexDiskWebdav": "Yandex Disk felhőtárhely WebDAV-on keresztül (5 GB ingyenes)",
+            "sponsorProgram": "A(z) {provider} a(z) {program} keretében támogatja az AeroFTP-t."
         },
         "shortcuts": {
             "title": "Billentyűparancsok",

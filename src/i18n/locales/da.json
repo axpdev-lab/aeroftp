@@ -708,7 +708,8 @@
             "queuedOverlayChanged": "Ikke startet: det krypterede overlay, som denne overførsel blev sat i kø under, er låst eller dækker ikke længere denne mappe. Lås det op på den server, og prøv igen.",
             "pasteFromAnotherServer": "Ikke indsat: disse filer blev klippet eller kopieret på en server, konto eller krypteret overlejring, som ikke er aktiv nu. Skift tilbage til dens fane, og indsæt igen.",
             "resumeConnectConfirm_one": "Forbind til \"{name}\" og genoptag {count} overførsel?",
-            "resumeConnectConfirm_many": "Forbind til \"{name}\" og genoptag {count} overførsler?"
+            "resumeConnectConfirm_many": "Forbind til \"{name}\" og genoptag {count} overførsler?",
+            "resumeEndedByUnlock": "Appen blev låst op, eller der blev skiftet konto, mens overførslerne blev genoptaget. De resterende blev ikke startet. Genoptag dem igen."
         },
         "settings": {
             "title": "Indstillinger",
@@ -813,6 +814,8 @@
             "lockScreenPattern": "Låseskærmsbaggrund",
             "saved": "Gemt",
             "saving": "Gemmer...",
+            "oauthAddProvider": "Tilføj en udbyder",
+            "oauthKeysShared": "Nøglerne til din egen udviklerapp for hver udbyder. Ét nøglepar gælder for alle profiler hos den udbyder; Google Drive og Google Photos deler det samme par.",
             "oauthNote": "OAuth2-legitimationsoplysninger gemmes lokalt i din krypterede boks og sendes aldrig til AeroFTP-servere.",
             "appBackgroundPattern": "App-baggrundsmønster",
             "appBackgroundPatternDesc": "Vælg et diskret mønster til appens hovedbaggrund",
@@ -928,7 +931,6 @@
             "nFilesAtATime": "{n} filer ad gangen",
             "retryCountOnError": "Antal forsøg ved fejl",
             "cloudProviderSettings": "Cloudleverandørindstillinger",
-            "cloudProviderDesc": "Konfigurér cloud storage-udbydere. AeroCloud forvandler enhver understøttet server til din personlige sky (FTP, FTPS, SFTP, WebDAV og de native cloud-udbydere); OAuth2-udbydere kræver API-legitimationsoplysninger.",
             "hideSecrets": "Skjul hemmeligheder",
             "showSecrets": "Vis hemmeligheder",
             "aerocloudName": "AeroCloud",
@@ -1184,6 +1186,7 @@
             "resumeRecords": "Genoptagelsesposter",
             "resumeRecordsDesc": "Afbrudte multipart-overførsler gemmer en lille post, så de kan genoptages. Lageret har en øvre grænse, så den ældste overførsel, der kan genoptages, kasseres når det fyldes. Frigør plads ved at slette en server, du ikke længere bruger.",
             "resumeRecordsEmpty": "Der er ingen gemte afbrudte overførsler.",
+            "resumeUnknownS3": "S3-server, som ingen gemt profil på denne konto bruger",
             "resumeColumnDestination": "Destination",
             "resumeColumnRecords": "Poster",
             "resumeForget": "Glem denne destination",
@@ -1348,6 +1351,8 @@
                 "stopShell": "Stop shell",
                 "closed": "Terminal lukket.",
                 "commandInsertedReview": "Kommando indsat i Terminal. Tryk Enter for at køre.",
+                "commandNotSent": "Kommandoen blev ikke sendt til terminalen.",
+                "commandUnconfirmed": "Kommandoen er måske kun nået delvist frem til terminalen eller slet ikke. Tjek terminalen, før du sender den igen.",
                 "decreaseFont": "Formindsk skriftstørrelse (Ctrl+-)",
                 "emptyClickPlus": "Klik på {plus} for at åbne en terminal",
                 "emptySshHint": "eller {ssh} for fjern-shell til {host}",
@@ -2288,7 +2293,8 @@
             "discoverMegacmdWebdav": "Lokal WebDAV-bro til MEGA via den officielle MEGAcmd CLI. Anonym, kører på 127.0.0.1.",
             "discoverOpenDriveWebdav": "OpenDrive cloudlager via WebDAV",
             "discoverS3Drive": "S3-kompatibel cloud bygget på Storj (12 GB gratis). Lagerkvoten eksponeres ikke af standard-S3 API'et.",
-            "discoverYandexDiskWebdav": "Yandex Disk cloudlager via WebDAV (5 GB gratis)"
+            "discoverYandexDiskWebdav": "Yandex Disk cloudlager via WebDAV (5 GB gratis)",
+            "sponsorProgram": "{provider} støtter AeroFTP gennem {program}."
         },
         "shortcuts": {
             "title": "Tastaturgenveje",

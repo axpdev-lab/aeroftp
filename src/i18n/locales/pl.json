@@ -708,7 +708,8 @@
             "queuedOverlayChanged": "Nie rozpoczęto: zaszyfrowany overlay, pod którym ten transfer został umieszczony w kolejce, jest zablokowany lub nie obejmuje już tego folderu. Odblokuj go na tym serwerze, a następnie spróbuj ponownie.",
             "pasteFromAnotherServer": "Nie wklejono: te pliki zostały wycięte lub skopiowane na serwerze, koncie lub zaszyfrowanej nakładce, które nie są teraz aktywne. Wróć do jego karty i wklej ponownie.",
             "resumeConnectConfirm_one": "Połącz z „{name}\" i wznów {count} transfer?",
-            "resumeConnectConfirm_many": "Połącz z „{name}\" i wznów transfery ({count})?"
+            "resumeConnectConfirm_many": "Połącz z „{name}\" i wznów transfery ({count})?",
+            "resumeEndedByUnlock": "Aplikacja została odblokowana lub przełączono konto podczas wznawiania transferów. Pozostałe nie zostały uruchomione. Wznów je ponownie."
         },
         "settings": {
             "title": "Ustawienia",
@@ -813,6 +814,8 @@
             "lockScreenPattern": "Tło ekranu blokady",
             "saved": "Zapisano",
             "saving": "Zapisywanie...",
+            "oauthAddProvider": "Dodaj dostawcę",
+            "oauthKeysShared": "Klucze Twojej własnej aplikacji deweloperskiej dla każdego dostawcy. Jedna para kluczy służy wszystkim profilom tego dostawcy; Google Drive i Google Photos korzystają z tej samej pary.",
             "oauthNote": "Dane uwierzytelniające OAuth2 są przechowywane lokalnie w zaszyfrowanym magazynie i nigdy nie są wysyłane na serwery AeroFTP.",
             "appBackgroundPattern": "Wzór tła aplikacji",
             "appBackgroundPatternDesc": "Wybierz subtelny wzór dla głównego tła aplikacji",
@@ -928,7 +931,6 @@
             "nFilesAtATime": "Liczba plików naraz: {n}",
             "retryCountOnError": "Liczba ponownych prób przy błędzie",
             "cloudProviderSettings": "Ustawienia dostawcy chmury",
-            "cloudProviderDesc": "Skonfiguruj dostawców pamięci masowej w chmurze. AeroCloud zamienia dowolny obsługiwany serwer w Twoją osobistą chmurę (FTP, FTPS, SFTP, WebDAV oraz natywni dostawcy chmury); dostawcy OAuth2 wymagają poświadczeń API.",
             "hideSecrets": "Ukryj sekrety",
             "showSecrets": "Pokaż sekrety",
             "aerocloudName": "AeroCloud",
@@ -1184,6 +1186,7 @@
             "resumeRecords": "Rekordy wznawiania",
             "resumeRecordsDesc": "Przerwane transfery wieloczęściowe zachowują mały rekord, aby można je było wznowić. Magazyn ma limit, więc po jego zapełnieniu najstarszy wznawialny transfer jest usuwany. Zwolnij miejsce, kasując serwer, którego już nie używasz.",
             "resumeRecordsEmpty": "Brak zapisanych przerwanych transferów.",
+            "resumeUnknownS3": "Serwer S3, którego nie używa żaden zapisany profil tego konta",
             "resumeColumnDestination": "Cel",
             "resumeColumnRecords": "Rekordy",
             "resumeForget": "Zapomnij ten cel",
@@ -1348,6 +1351,8 @@
                 "stopShell": "Zatrzymaj powłokę",
                 "closed": "Terminal zamknięty.",
                 "commandInsertedReview": "Polecenie wstawione do Terminalu. Naciśnij Enter, aby uruchomić.",
+                "commandNotSent": "Polecenie nie zostało wysłane do terminala.",
+                "commandUnconfirmed": "Polecenie mogło dotrzeć do terminala tylko częściowo albo wcale. Sprawdź terminal, zanim wyślesz je ponownie.",
                 "decreaseFont": "Zmniejsz rozmiar czcionki (Ctrl+-)",
                 "emptyClickPlus": "Kliknij {plus}, aby otworzyć terminal",
                 "emptySshHint": "lub {ssh}, aby otworzyć zdalną powłokę na {host}",
@@ -2288,7 +2293,8 @@
             "discoverMegacmdWebdav": "Lokalny most WebDAV do MEGA przez oficjalne CLI MEGAcmd. Anonimowy, działa na 127.0.0.1.",
             "discoverOpenDriveWebdav": "Pamięć w chmurze OpenDrive przez WebDAV",
             "discoverS3Drive": "Chmura zgodna z S3 zbudowana na Storj (12 GB za darmo). Limit miejsca nie jest udostępniany przez standardowe API S3.",
-            "discoverYandexDiskWebdav": "Pamięć w chmurze Yandex Disk przez WebDAV (5 GB za darmo)"
+            "discoverYandexDiskWebdav": "Pamięć w chmurze Yandex Disk przez WebDAV (5 GB za darmo)",
+            "sponsorProgram": "{provider} wspiera AeroFTP w ramach programu {program}."
         },
         "shortcuts": {
             "title": "Skróty klawiszowe",

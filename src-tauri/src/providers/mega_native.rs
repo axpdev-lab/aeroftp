@@ -3223,7 +3223,7 @@ mod tests {
             .with_ansi(false)
             .with_writer(move || sink.clone())
             .finish();
-        (tracing::subscriber::set_default(subscriber), buffer)
+        (crate::log_capture::set_default(subscriber), buffer)
     }
 
     /// A MEGA API double. Request `n` gets `replies[n]`, the last reply

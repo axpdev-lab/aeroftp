@@ -708,7 +708,8 @@
             "queuedOverlayChanged": "Nepornit: overlay-ul criptat sub care a fost pus în coadă acest transfer este blocat sau nu mai acoperă acest folder. Deblochează-l pe acel server, apoi încearcă din nou.",
             "pasteFromAnotherServer": "Nu a fost lipit: aceste fișiere au fost decupate sau copiate pe un server, cont sau strat criptat care nu este activ acum. Reveniți la fila lui, apoi lipiți din nou.",
             "resumeConnectConfirm_one": "Conectează-te la \"{name}\" și reia {count} transfer?",
-            "resumeConnectConfirm_many": "Conectează-te la \"{name}\" și reia transferurile ({count})?"
+            "resumeConnectConfirm_many": "Conectează-te la \"{name}\" și reia transferurile ({count})?",
+            "resumeEndedByUnlock": "Aplicația a fost deblocată sau contul a fost schimbat în timp ce transferurile erau reluate. Cele rămase nu au fost pornite. Reluați-le din nou."
         },
         "settings": {
             "title": "Setări",
@@ -813,6 +814,8 @@
             "lockScreenPattern": "Fundal ecran de blocare",
             "saved": "Salvat",
             "saving": "Se salvează...",
+            "oauthAddProvider": "Adăugați un furnizor",
+            "oauthKeysShared": "Cheile propriei aplicații de dezvoltator pentru fiecare furnizor. O pereche de chei este valabilă pentru toate profilurile furnizorului respectiv; Google Drive și Google Photos folosesc aceeași pereche.",
             "oauthNote": "Credențialele OAuth2 sunt stocate local în seiful criptat și nu sunt trimise niciodată la serverele AeroFTP.",
             "appBackgroundPattern": "Model fundal aplicație",
             "appBackgroundPatternDesc": "Alegeți un model subtil pentru fundalul principal al aplicației",
@@ -928,7 +931,6 @@
             "nFilesAtATime": "Fișiere simultan: {n}",
             "retryCountOnError": "Număr de reîncercări la eroare",
             "cloudProviderSettings": "Setări furnizor Cloud",
-            "cloudProviderDesc": "Configurați furnizorii de stocare în cloud. AeroCloud transformă orice server acceptat în cloudul dvs. personal (FTP, FTPS, SFTP, WebDAV și furnizorii cloud nativi); furnizorii OAuth2 necesită credențiale API.",
             "hideSecrets": "Ascundeți secrete",
             "showSecrets": "Arătați secrete",
             "aerocloudName": "AeroCloud",
@@ -1184,6 +1186,7 @@
             "resumeRecords": "Înregistrări de reluare",
             "resumeRecordsDesc": "Transferurile multipart întrerupte păstrează o mică înregistrare pentru a putea fi reluate. Stocarea are o limită, așa că la umplere cel mai vechi transfer care poate fi reluat este eliminat. Eliberați spațiu ștergând un server pe care nu îl mai folosiți.",
             "resumeRecordsEmpty": "Nu există transferuri întrerupte stocate.",
+            "resumeUnknownS3": "Server S3 pe care nu îl folosește niciun profil salvat al acestui cont",
             "resumeColumnDestination": "Destinație",
             "resumeColumnRecords": "Înregistrări",
             "resumeForget": "Uitați această destinație",
@@ -1348,6 +1351,8 @@
                 "stopShell": "Oprire shell",
                 "closed": "Terminalul s-a închis.",
                 "commandInsertedReview": "Comandă inserată în Terminal. Apăsați Enter pentru a executa.",
+                "commandNotSent": "Comanda nu a fost trimisă în terminal.",
+                "commandUnconfirmed": "Este posibil ca o parte din comandă să fi ajuns în terminal sau să nu fi ajuns deloc. Verificați terminalul înainte de a o trimite din nou.",
                 "decreaseFont": "Micșorați fontul (Ctrl+-)",
                 "emptyClickPlus": "Faceți clic pe {plus} pentru a deschide un terminal",
                 "emptySshHint": "sau {ssh} pentru un shell la distanță pe {host}",
@@ -2288,7 +2293,8 @@
             "discoverMegacmdWebdav": "Punte WebDAV locală către MEGA prin CLI-ul oficial MEGAcmd. Anonimă, rulează pe 127.0.0.1.",
             "discoverOpenDriveWebdav": "Stocare în cloud OpenDrive prin WebDAV",
             "discoverS3Drive": "Cloud compatibil S3 construit pe Storj (12 GB gratuit). Cota de stocare nu este expusă de API-ul S3 standard.",
-            "discoverYandexDiskWebdav": "Stocare în cloud Yandex Disk prin WebDAV (5 GB gratuit)"
+            "discoverYandexDiskWebdav": "Stocare în cloud Yandex Disk prin WebDAV (5 GB gratuit)",
+            "sponsorProgram": "{provider} sprijină AeroFTP prin programul {program}."
         },
         "shortcuts": {
             "title": "Scurtături tastatură",

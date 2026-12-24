@@ -708,7 +708,8 @@
             "queuedOverlayChanged": "Pole alustatud: krüptitud overlay, mille all see ülekanne järjekorda pandi, on lukus või ei kata enam seda kausta. Avage see lukust sellel serveril ja proovige uuesti.",
             "pasteFromAnotherServer": "Pole kleebitud: need failid lõigati või kopeeriti serveris, kontol või krüpteeritud kihil, mis pole praegu aktiivne. Minge tagasi selle vahekaardile ja kleepige uuesti.",
             "resumeConnectConfirm_one": "Ühenda teenusega \"{name}\" ja jätka {count} ülekannet?",
-            "resumeConnectConfirm_many": "Ühenda teenusega \"{name}\" ja jätka {count} ülekannet?"
+            "resumeConnectConfirm_many": "Ühenda teenusega \"{name}\" ja jätka {count} ülekannet?",
+            "resumeEndedByUnlock": "Rakendus avati lukust või kontot vahetati edastuste jätkamise ajal. Ülejäänuid ei alustatud. Jätkake neid uuesti."
         },
         "settings": {
             "title": "Seaded",
@@ -813,6 +814,8 @@
             "lockScreenPattern": "Lukustuskuva taust",
             "saved": "Salvestatud",
             "saving": "Salvestamine...",
+            "oauthAddProvider": "Lisa pakkuja",
+            "oauthKeysShared": "Teie enda arendajarakenduse võtmed iga pakkuja jaoks. Üks võtmepaar kehtib kõigile selle pakkuja profiilidele; Google Drive ja Google Photos kasutavad sama paari.",
             "oauthNote": "OAuth2 mandaadid salvestatakse kohalikult teie krüpteeritud hoidlas ega saadeta kunagi AeroFTP serveritesse.",
             "appBackgroundPattern": "Rakenduse taustamuster",
             "appBackgroundPatternDesc": "Valige peen muster rakenduse põhitaustaks",
@@ -928,7 +931,6 @@
             "nFilesAtATime": "{n} faili korraga",
             "retryCountOnError": "Korduskatsete arv vea korral",
             "cloudProviderSettings": "Pilvepakkuja seaded",
-            "cloudProviderDesc": "Seadistage pilvesalvestuse pakkujad. AeroCloud muudab mis tahes toetatud serveri teie isiklikuks pilveks (FTP, FTPS, SFTP, WebDAV ja natiivsed pilvepakkujad); OAuth2 pakkujad vajavad API mandaate.",
             "hideSecrets": "Peida saladused",
             "showSecrets": "Kuva saladused",
             "aerocloudName": "AeroCloud",
@@ -1184,6 +1186,7 @@
             "resumeRecords": "Jätkamiskirjed",
             "resumeRecordsDesc": "Katkenud mitmeosalised ülekanded hoiavad väikest kirjet, et neid saaks jätkata. Hoidlal on ülempiir, seega täitumisel visatakse kõrvale vanim jätkatav ülekanne. Vabastage ruumi, kustutades serveri, mida te enam ei kasuta.",
             "resumeRecordsEmpty": "Katkenud ülekandeid ei ole salvestatud.",
+            "resumeUnknownS3": "S3-server, mida ükski selle konto salvestatud profiil ei kasuta",
             "resumeColumnDestination": "Sihtkoht",
             "resumeColumnRecords": "Kirjed",
             "resumeForget": "Unusta see sihtkoht",
@@ -1348,6 +1351,8 @@
                 "stopShell": "Peata shell",
                 "closed": "Terminal suletud.",
                 "commandInsertedReview": "Käsk sisestatud Terminali. Käivitamiseks vajutage Enter.",
+                "commandNotSent": "Käsku ei saadetud terminali.",
+                "commandUnconfirmed": "Käsk võis terminali jõuda ainult osaliselt või üldse mitte. Enne uuesti saatmist kontrollige terminali.",
                 "decreaseFont": "Vähenda fondi suurust (Ctrl+-)",
                 "emptyClickPlus": "Terminali avamiseks klõpsa {plus}",
                 "emptySshHint": "või {ssh} kaugkesta jaoks hostis {host}",
@@ -2288,7 +2293,8 @@
             "discoverMegacmdWebdav": "Kohalik WebDAV sild MEGA-sse ametliku MEGAcmd CLI kaudu. Anonüümne, töötab aadressil 127.0.0.1.",
             "discoverOpenDriveWebdav": "OpenDrive pilvesalvestus WebDAV kaudu",
             "discoverS3Drive": "Storjile ehitatud S3-ühilduv pilv (12 GB tasuta). Standardne S3 API salvestuskvooti ei avalda.",
-            "discoverYandexDiskWebdav": "Yandex Disk pilvesalvestus WebDAV kaudu (5 GB tasuta)"
+            "discoverYandexDiskWebdav": "Yandex Disk pilvesalvestus WebDAV kaudu (5 GB tasuta)",
+            "sponsorProgram": "{provider} toetab AeroFTP-d programmi {program} kaudu."
         },
         "shortcuts": {
             "title": "Kiirklahvid",

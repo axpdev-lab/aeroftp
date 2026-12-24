@@ -13,6 +13,7 @@ pub mod builder;
 pub mod capabilities;
 pub mod checkpoint;
 pub mod commands;
+pub mod endpoint_names;
 pub mod engine_stats;
 pub mod error;
 pub mod executor;
@@ -42,9 +43,10 @@ pub use builder::{
 };
 pub use capabilities::{Capability, TransferCapabilities};
 pub use checkpoint::{
-    held_file_id, local_file_id, open_file_id, CheckpointDestinationIdentity, CheckpointLayout,
-    CheckpointOpen, CheckpointPartReceipt, CheckpointSourceIdentity, CheckpointStatus,
-    MultipartCheckpoint, ObservedSource, TransferCheckpointStore, CHECKPOINT_SCHEMA_VERSION,
+    held_file_id, local_file_id, modified_unix_nanos, open_file_id, CheckpointDestinationIdentity,
+    CheckpointLayout, CheckpointOpen, CheckpointPartReceipt, CheckpointSourceIdentity,
+    CheckpointStatus, MultipartCheckpoint, ObservedSource, TransferCheckpointStore,
+    CHECKPOINT_SCHEMA_VERSION,
 };
 pub use error::{FailureScope, RetryDirective, TransferError, TransferErrorKind};
 pub use executor::{

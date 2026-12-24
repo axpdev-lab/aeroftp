@@ -223,6 +223,7 @@ pub struct ImmichProvider {
     /// Reverse album cache: album ID -> album name
     album_id_to_name: HashMap<String, String>,
     account_email: Option<String>,
+    account_id: Option<String>,
     server_version: Option<String>,
 }
 
@@ -261,6 +262,7 @@ impl ImmichProvider {
             album_cache: HashMap::new(),
             album_id_to_name: HashMap::new(),
             account_email: None,
+            account_id: None,
             server_version: None,
         }
     }
@@ -640,6 +642,13 @@ impl ImmichProvider {
     }
 }
 
+impl ImmichProvider {
+    fn apply_user(&mut self, user: &ImmichUser) {
+        self.account_id = user.id.clone();
+        self.account_email = user.email.clone();
+    }
+}
+
 #[async_trait]
 impl StorageProvider for ImmichProvider {
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
@@ -658,7 +667,19 @@ impl StorageProvider for ImmichProvider {
         self.account_email.clone()
     }
 
+    fn sync_namespace_identity(&self) -> Option<String> {
+        let account_id = self
+            .account_id
+            .as_deref()
+            .filter(|account_id| !account_id.trim().is_empty())?;
+        self.connected
+            .then(|| serde_json::json!(["immich", account_id]).to_string())
+    }
+
     async fn connect(&mut self) -> Result<(), ProviderError> {
+        self.connected = false;
+        self.account_id = None;
+        self.account_email = None;
         // 1. Ping
         let ping_url = self.api_url("/server/ping");
         let ping_resp = self
@@ -697,11 +718,12 @@ impl StorageProvider for ImmichProvider {
         }
 
         // 3. Current user info (GET /api/users/me)
+        let mut current_user = None;
         let me_url = self.api_url("/users/me");
         if let Ok(resp) = self.client.get(&me_url).send().await {
             if resp.status().is_success() {
                 if let Ok(user) = resp.json::<ImmichUser>().await {
-                    self.account_email = user.email.clone();
+                    current_user = Some(user);
                 }
             }
         }
@@ -715,6 +737,9 @@ impl StorageProvider for ImmichProvider {
                 .insert(album.id.clone(), album.album_name.clone());
         }
 
+        if let Some(user) = current_user {
+            self.apply_user(&user);
+        }
         self.connected = true;
         self.current_path = "/".to_string();
 
@@ -732,6 +757,7 @@ impl StorageProvider for ImmichProvider {
         self.album_cache.clear();
         self.album_id_to_name.clear();
         self.account_email = None;
+        self.account_id = None;
         self.server_version = None;
         info!("Disconnected from Immich");
         Ok(())
@@ -1558,6 +1584,123 @@ impl StorageProvider for ImmichProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn connect_account_for_test(provider: &mut ImmichProvider, account_id: &str) {
+        provider.connected = true;
+        let user: ImmichUser = serde_json::from_value(serde_json::json!({
+            "id": account_id,
+            "email": "shared@example.test"
+        }))
+        .unwrap();
+        provider.apply_user(&user);
+    }
+
+    #[tokio::test]
+    async fn immich_identity_uses_user_id_not_email() {
+        let mut provider = ImmichProvider::new(ImmichConfig::new("https://immich.test", "key"));
+        assert!(provider.sync_namespace_identity().is_none());
+
+        connect_account_for_test(&mut provider, "user-a");
+        let stable = serde_json::json!(["immich", "user-a"]).to_string();
+        assert_eq!(
+            provider.sync_namespace_identity().as_deref(),
+            Some(stable.as_str())
+        );
+        assert!(!stable.contains("shared@example.test"));
+
+        connect_account_for_test(&mut provider, "user-a");
+        assert_eq!(
+            provider.sync_namespace_identity().as_deref(),
+            Some(stable.as_str())
+        );
+        provider.account_email = Some("renamed@example.test".to_string());
+        assert_eq!(
+            provider.sync_namespace_identity().as_deref(),
+            Some(stable.as_str())
+        );
+
+        connect_account_for_test(&mut provider, "user-b");
+        assert_ne!(
+            provider.sync_namespace_identity().as_deref(),
+            Some(stable.as_str())
+        );
+
+        let user: ImmichUser = serde_json::from_value(serde_json::json!({
+            "email": "fallback@example.test"
+        }))
+        .unwrap();
+        provider.apply_user(&user);
+        assert!(provider.sync_namespace_identity().is_none());
+
+        provider.disconnect().await.unwrap();
+        assert!(provider.account_id.is_none());
+        assert!(provider.account_email.is_none());
+        assert!(provider.sync_namespace_identity().is_none());
+    }
+
+    #[tokio::test]
+    async fn immich_failed_reconnect_clears_identity_and_retry_uses_new_account() {
+        use axum::response::IntoResponse;
+        use std::sync::{Arc, Mutex};
+        let stage = Arc::new(Mutex::new(1usize));
+        let current = stage.clone();
+        let app = axum::Router::new().fallback(axum::routing::get(move |uri: axum::http::Uri| {
+            let current = current.clone();
+            async move {
+                let stage = *current.lock().unwrap();
+                match (uri.path(), stage) {
+                    ("/api/server/ping", _) => {
+                        (axum::http::StatusCode::OK, r#"{"res":"pong"}"#).into_response()
+                    }
+                    ("/api/server/version", _) => (
+                        axum::http::StatusCode::OK,
+                        r#"{"major":3,"minor":2,"patch":2}"#,
+                    )
+                        .into_response(),
+                    ("/api/users/me", 1) => (
+                        axum::http::StatusCode::OK,
+                        r#"{"id":"user-a","email":"shared@example.test"}"#,
+                    )
+                        .into_response(),
+                    ("/api/users/me", _) => (
+                        axum::http::StatusCode::OK,
+                        r#"{"id":"user-b","email":"shared@example.test"}"#,
+                    )
+                        .into_response(),
+                    ("/api/albums", 1 | 3) => (axum::http::StatusCode::OK, "[]").into_response(),
+                    ("/api/albums", _) => {
+                        (axum::http::StatusCode::UNAUTHORIZED, "expired").into_response()
+                    }
+                    _ => (axum::http::StatusCode::NOT_FOUND, "unexpected").into_response(),
+                }
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut provider = ImmichProvider::new(ImmichConfig::new(&origin, "key"));
+
+        provider.connect().await.unwrap();
+        assert!(provider.sync_namespace_identity().is_some());
+        *stage.lock().unwrap() = 2;
+        assert!(provider.connect().await.is_err());
+        assert!(!provider.is_connected());
+        assert!(provider.account_email().is_none());
+        assert!(provider.sync_namespace_identity().is_none());
+        assert!(provider.endpoint_identity().account.is_empty());
+
+        *stage.lock().unwrap() = 3;
+        provider.connect().await.unwrap();
+        server.abort();
+        assert_eq!(
+            provider.sync_namespace_identity().as_deref(),
+            Some(serde_json::json!(["immich", "user-b"]).to_string().as_str())
+        );
+        assert_eq!(
+            provider.account_email().as_deref(),
+            Some("shared@example.test")
+        );
+    }
 
     /// An Immich 3.x server, in the two respects this file gets wrong.
     ///

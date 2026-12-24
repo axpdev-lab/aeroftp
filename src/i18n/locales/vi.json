@@ -708,7 +708,8 @@
             "queuedOverlayChanged": "Chưa bắt đầu: overlay được mã hóa mà lượt truyền này được xếp hàng đợi bên dưới đang bị khóa hoặc không còn bao phủ thư mục này. Hãy mở khóa nó trên máy chủ đó, rồi thử lại.",
             "pasteFromAnotherServer": "Chưa dán: các tệp này đã được cắt hoặc sao chép trên máy chủ, tài khoản hoặc lớp phủ mã hóa hiện không hoạt động. Hãy quay lại tab của nó, rồi dán lại.",
             "resumeConnectConfirm_one": "Kết nối tới \"{name}\" và tiếp tục {count} lần truyền?",
-            "resumeConnectConfirm_many": "Kết nối tới \"{name}\" và tiếp tục {count} lần truyền?"
+            "resumeConnectConfirm_many": "Kết nối tới \"{name}\" và tiếp tục {count} lần truyền?",
+            "resumeEndedByUnlock": "Ứng dụng đã được mở khóa hoặc tài khoản đã được chuyển trong khi các quá trình truyền đang được tiếp tục. Các quá trình còn lại chưa được bắt đầu. Hãy tiếp tục lại."
         },
         "settings": {
             "title": "Cài đặt",
@@ -813,6 +814,8 @@
             "lockScreenPattern": "Hình nền màn hình khóa",
             "saved": "Đã lưu",
             "saving": "Đang lưu...",
+            "oauthAddProvider": "Thêm nhà cung cấp",
+            "oauthKeysShared": "Khóa của ứng dụng nhà phát triển riêng của bạn cho từng nhà cung cấp. Một cặp khóa dùng cho mọi hồ sơ của nhà cung cấp đó; Google Drive và Google Photos dùng chung một cặp.",
             "oauthNote": "Thông tin xác thực OAuth2 được lưu trữ cục bộ trong kho mã hóa của bạn và không bao giờ được gửi đến máy chủ AeroFTP.",
             "appBackgroundPattern": "Hình nền ứng dụng",
             "appBackgroundPatternDesc": "Chọn một hoa văn tinh tế cho nền ứng dụng chính",
@@ -928,7 +931,6 @@
             "nFilesAtATime": "{n} tệp cùng một lúc",
             "retryCountOnError": "Số lần thử lại khi lỗi",
             "cloudProviderSettings": "Cài đặt nhà cung cấp đám mây",
-            "cloudProviderDesc": "Cấu hình các nhà cung cấp lưu trữ đám mây. AeroCloud biến bất kỳ máy chủ được hỗ trợ nào thành đám mây cá nhân của bạn (FTP, FTPS, SFTP, WebDAV và các nhà cung cấp đám mây gốc); các nhà cung cấp OAuth2 cần thông tin xác thực API.",
             "hideSecrets": "Ẩn bí mật",
             "showSecrets": "Hiển thị bí mật",
             "aerocloudName": "AeroCloud",
@@ -1184,6 +1186,7 @@
             "resumeRecords": "Bản ghi tiếp tục",
             "resumeRecordsDesc": "Các lần truyền nhiều phần bị gián đoạn giữ một bản ghi nhỏ để có thể tiếp tục. Kho lưu trữ có giới hạn trên, nên khi đầy thì lần truyền có thể tiếp tục cũ nhất sẽ bị loại bỏ. Hãy giải phóng chỗ bằng cách xóa một máy chủ bạn không còn dùng.",
             "resumeRecordsEmpty": "Không có lần truyền bị gián đoạn nào được lưu.",
+            "resumeUnknownS3": "Máy chủ S3 mà không hồ sơ đã lưu nào của tài khoản này sử dụng",
             "resumeColumnDestination": "Đích",
             "resumeColumnRecords": "Bản ghi",
             "resumeForget": "Quên đích này",
@@ -1348,6 +1351,8 @@
                 "stopShell": "Dừng terminal",
                 "closed": "Đã đóng terminal.",
                 "commandInsertedReview": "Đã chèn lệnh vào Terminal. Nhấn Enter để chạy.",
+                "commandNotSent": "Lệnh chưa được gửi đến terminal.",
+                "commandUnconfirmed": "Lệnh có thể chỉ đến terminal một phần hoặc không đến được. Hãy kiểm tra terminal trước khi gửi lại.",
                 "decreaseFont": "Giảm cỡ chữ (Ctrl+-)",
                 "emptyClickPlus": "Nhấp {plus} để mở thiết bị đầu cuối",
                 "emptySshHint": "hoặc {ssh} để mở shell từ xa tới {host}",
@@ -2288,7 +2293,8 @@
             "discoverMegacmdWebdav": "Cầu nối WebDAV cục bộ tới MEGA qua MEGAcmd CLI chính thức. Ẩn danh, chạy trên 127.0.0.1.",
             "discoverOpenDriveWebdav": "Lưu trữ đám mây OpenDrive qua WebDAV",
             "discoverS3Drive": "Đám mây tương thích S3 xây dựng trên Storj (12 GB miễn phí). API S3 tiêu chuẩn không cung cấp hạn mức lưu trữ.",
-            "discoverYandexDiskWebdav": "Lưu trữ đám mây Yandex Disk qua WebDAV (5 GB miễn phí)"
+            "discoverYandexDiskWebdav": "Lưu trữ đám mây Yandex Disk qua WebDAV (5 GB miễn phí)",
+            "sponsorProgram": "{provider} hỗ trợ AeroFTP thông qua {program}."
         },
         "shortcuts": {
             "title": "Phím tắt",

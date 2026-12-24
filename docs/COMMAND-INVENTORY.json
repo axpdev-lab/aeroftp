@@ -574,7 +574,7 @@
     "mcp_tools_aliases": 38,
     "mcp_tools_primary": 40,
     "mcp_tools_total": 78,
-    "tauri_commands": 835
+    "tauri_commands": 837
   },
   "mcp": {
     "count": 78,
@@ -1180,6 +1180,7 @@
       "provider_chmod",
       "provider_connection_generation",
       "provider_gui_target_epoch",
+      "provider_gui_overlay_epoch",
       "provider_gui_target_binding",
       "provider_gui_verify_resume_owner",
       "provider_checksum",
@@ -1272,6 +1273,7 @@
       "pty_resize",
       "pty_close",
       "ssh_shell_open",
+      "ssh_shell_ready",
       "ssh_shell_resize",
       "ssh_shell_close",
       "sftp_accept_host_key",
@@ -1332,7 +1334,7 @@
       "checkpoint_endpoints",
       "checkpoint_forget_endpoint"
     ],
-    "name_unmatched_count": 357,
+    "name_unmatched_count": 359,
     "note": "Name-based structural diff, not a semantic one. `name_matched` are Tauri commands whose token set matches a CLI/MCP/agent command (a LOWER bound on real coverage, since differently-named equivalents are missed). `name_unmatched` is the remainder: an UPPER bound for manual triage, dominated by GUI, OS-integration and internal commands with no command-line meaning, plus real capabilities named differently. Neither figure is a capability-gap count; curating genuine gaps stays manual (tracker #9)."
   },
   "schema_version": 1,
@@ -1841,6 +1843,7 @@
       "provider_chmod",
       "provider_connection_generation",
       "provider_gui_target_epoch",
+      "provider_gui_overlay_epoch",
       "provider_gui_target_binding",
       "provider_gui_verify_resume_owner",
       "provider_server_copy",
@@ -2063,6 +2066,7 @@
       "pty_resize",
       "pty_close",
       "ssh_shell_open",
+      "ssh_shell_ready",
       "ssh_shell_write",
       "ssh_shell_resize",
       "ssh_shell_close",
@@ -2174,6 +2178,6 @@
       "checkpoint_endpoints",
       "checkpoint_forget_endpoint"
     ],
-    "count": 835
+    "count": 837
   }
 }

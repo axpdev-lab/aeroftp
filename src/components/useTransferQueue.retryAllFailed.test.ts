@@ -3,6 +3,7 @@
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
 import { act, createElement, useEffect, useLayoutEffect } from 'react';
+import { noteUnlock, unlockCount, unlocksSettled } from '../utils/unlockCount';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { useTransferQueue } from './TransferQueue';
@@ -36,7 +37,7 @@ describe('useTransferQueue retryAllFailed (#139)', () => {
         let id = '';
         await act(async () => { id = queue.addItem('file.txt', '/file.txt', 100, 'upload'); queue.failTransfer(id, 'Timeout'); });
         const beforeRetry = queue;
-        const context = { useLatestCallback: (fn: unknown) => fn, syncCancelPendingRef: { current: null },
+        const context = { useLatestCallback: (fn: unknown) => fn, unlockCount, unlocksSettled, syncCancelPendingRef: { current: null },
             syncRunnerPendingRef: { current: null }, stopCountRef: { current: 0 }, queuedTargetProblem: () => null,
             transferQueue: beforeRetry, t: (key: string) => key };
         const bind = new Function(...Object.keys(context), `${code};return boundToQueuedServer;`)(...Object.values(context));
@@ -66,7 +67,7 @@ describe('useTransferQueue retryAllFailed (#139)', () => {
         let endRun!: () => void;
         const syncRun = new Promise<void>(resolve => { endRun = resolve; });
         const stopCountRef = { current: 0 };
-        const context = { useLatestCallback: (fn: unknown) => fn, syncCancelPendingRef: { current: null },
+        const context = { useLatestCallback: (fn: unknown) => fn, unlockCount, unlocksSettled, syncCancelPendingRef: { current: null },
             syncRunnerPendingRef: { current: syncRun as Promise<void> | null }, stopCountRef, queuedTargetProblem: () => null,
             transferQueue: queue, t: (key: string) => key };
         const bind = new Function(...Object.keys(context), `${code};return boundToQueuedServer;`)(...Object.values(context));
@@ -85,6 +86,63 @@ describe('useTransferQueue retryAllFailed (#139)', () => {
         expect(row?.cancelled).toBeTruthy();
     });
 
+    // #1774 CodeRabbit: the unlock renews the target the executor reads, so a
+    // Start clicked before the lock wrote without a click made after it.
+    it.each([true, false])('sends a staged row that waited for a sync run only if nothing was unlocked meanwhile (unlocked %s)', async unlocked => {
+        const { transformWithOxc } = await import('vite'); const { default: app } = await import('../App.tsx?raw');
+        const start = app.indexOf('  const boundToQueuedServer =');
+        const end = app.indexOf('\n  /** Whether two connections', start);
+        const { code } = await transformWithOxc(app.slice(start, end), 'unlocked-while-waiting.ts');
+        let queue!: ReturnType<typeof useTransferQueue>;
+        const Probe = () => { queue = useTransferQueue(); return null; };
+        await act(async () => { root!.render(createElement(Probe)); });
+        let id = '';
+        await act(async () => { id = queue.addItem('file.txt', '/file.txt', 100, 'upload', { staged: true }); });
+        let endRun!: () => void;
+        const context = { useLatestCallback: (fn: unknown) => fn, unlockCount, unlocksSettled, syncCancelPendingRef: { current: null },
+            syncRunnerPendingRef: { current: new Promise<void>(resolve => { endRun = resolve; }) as Promise<void> | null }, stopCountRef: { current: 0 }, queuedTargetProblem: () => null,
+            transferQueue: queue, t: (key: string) => key };
+        const bind = new Function(...Object.keys(context), `${code};return boundToQueuedServer;`)(...Object.values(context));
+        const executor = vi.fn();
+        await act(async () => {
+            queue.startStaged(id);
+            const waiting = bind({}, id, executor)();
+            if (unlocked) noteUnlock();
+            context.syncRunnerPendingRef.current = null;
+            endRun();
+            await waiting;
+        });
+        expect(executor).toHaveBeenCalledTimes(unlocked ? 0 : 1);
+        expect(queue.getItemNow(id)).toMatchObject(unlocked ? { status: 'error', error: 'toast.remoteTargetChanged' } : { status: 'pending' });
+        // The click after the unlock runs.
+        await act(async () => { queue.retryItem(id); await bind({}, id, executor)(); });
+        expect(executor).toHaveBeenCalledTimes(unlocked ? 1 : 2);
+    });
+
+    it.each([['single', true], ['single', false], ['all', true], ['all', false]] as const)('%s Retry waiting for a sync run (unlocked meanwhile: %s)', async (mode, unlocked) => {
+        const { transformWithOxc } = await import('vite'); const { default: app } = await import('../App.tsx?raw');
+        const from = app.indexOf(mode === 'single' ? 'onRetryItem={async (id: string) => {' : '  const retryAllFailedItems = async () => {');
+        const to = mode === 'single' ? app.indexOf('\n          onStartItem=', from) : app.indexOf('\n  };', from) + 5;
+        const source = mode === 'single' ? `const retry = ${app.slice(from, to).trim().slice('onRetryItem={'.length, -1)};` : `${app.slice(from, to)}; const retry = retryAllFailedItems;`;
+        const { code } = await transformWithOxc(source, 'retry-unlocked-while-waiting.ts');
+        let endRun!: () => void;
+        const callback = vi.fn();
+        const transferQueue = { getItemNow: () => ({ status: 'error' }), retryItem: vi.fn(), retryAllFailed: vi.fn(() => ['a']) };
+        const context = { unlockCount, unlocksSettled, syncCancelPendingRef: { current: null }, stopCountRef: { current: 0 }, batchCancelledRef: { current: false },
+            syncRunnerPendingRef: { current: new Promise<void>(resolve => { endRun = resolve; }) as Promise<void> | null },
+            transferQueue, retryCallbacksRef: { current: new Map([['a', callback]]) }, notify: { error: vi.fn() }, t: (key: string) => key };
+        const retry = new Function(...Object.keys(context), `${code};return retry;`)(...Object.values(context));
+        const waiting = retry('a');
+        if (unlocked) noteUnlock();
+        context.syncRunnerPendingRef.current = null;
+        endRun();
+        await waiting;
+        expect(context.notify.error.mock.calls).toEqual(unlocked ? [['toast.remoteTargetChanged']] : []);
+        // Left as it was: still failed, with its own message, for a new Retry.
+        expect(transferQueue.retryItem.mock.calls.length + transferQueue.retryAllFailed.mock.calls.length).toBe(unlocked ? 0 : 1);
+        if (mode === 'all') expect(callback).toHaveBeenCalledTimes(unlocked ? 0 : 1);
+    });
+
     // Resume All of a restored row while a sync run holds the session, then
     // Stop: the restored retry settles its row as cancelled too.
     it('cancels a restored row whose resume was stopped while a sync run held it', async () => {
@@ -101,7 +159,7 @@ describe('useTransferQueue retryAllFailed (#139)', () => {
         const syncRun = new Promise<void>(resolve => { endRun = resolve; });
         const stopCountRef = { current: 0 };
         const downloadFile = vi.fn();
-        const context = { useLatestCallback: (fn: unknown) => fn, syncCancelPendingRef: { current: null },
+        const context = { useLatestCallback: (fn: unknown) => fn, unlockCount, unlocksSettled, syncCancelPendingRef: { current: null },
             syncRunnerPendingRef: { current: syncRun as Promise<void> | null }, stopCountRef,
             transferQueue: queue, t: (key: string) => key, downloadFile, uploadFile: vi.fn() };
         const retry = new Function(...Object.keys(context), `${code};return retryRestoredEntry;`)(...Object.values(context));
