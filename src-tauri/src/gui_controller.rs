@@ -1466,6 +1466,7 @@ mod tests {
                 sender,
                 settings_delta: None,
                 settings_committed: false,
+                wait_connected: None,
                 cancelled: false,
             },
         );
