@@ -18,7 +18,13 @@ use zeroize::Zeroizing;
 /// Fields that change on every connection. A profile that differs only here
 /// is not a change worth a decision, and the local copy (the more recent one
 /// on this machine) is kept.
-const VOLATILE_FIELDS: &[&str] = &["lastConnected", "lastQuota"];
+const VOLATILE_FIELDS: &[&str] = &[
+    "lastConnected",
+    "lastQuota",
+    "lastQuotaStatus",
+    "lastBucketEncryption",
+    "lastConnectionError",
+];
 
 /// Fields whose values are shown in the preview. Everything else is listed by
 /// name only: icons are large data URLs, and `options` can carry anything a
@@ -847,6 +853,9 @@ mod tests {
         let mut connected = inputs(true);
         connected.local[0]["lastConnected"] = json!("2026-09-29T10:00:00Z");
         connected.local[1]["lastQuota"] = json!({"used": 10, "total": 100});
+        connected.local[1]["lastQuotaStatus"] = json!({"state": "reported"});
+        connected.local[1]["lastBucketEncryption"] = json!({"state": "on"});
+        connected.local[0]["lastConnectionError"] = json!({"message": "timeout"});
         assert!(
             validate(&connected, &keep, &reviewed).is_ok(),
             "a background connect invalidated the reviewed decisions"
