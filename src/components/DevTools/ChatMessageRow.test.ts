@@ -32,6 +32,22 @@ const show = (message: Partial<Message>, isStreamingRow = false) => act(async ()
     getProviderIcon: () => null, isTransferPlanResultData: () => false, TransferPlanReview: () => null,
 } as unknown as ComponentProps<typeof ChatMessageRow>)));
 
+describe('a long message', () => {
+    const long = 'word '.repeat(200);
+    const modelInfo = { modelName: 'm', providerName: 'p', providerType: 'custom' } as Message['modelInfo'];
+
+    it('is open when it is an answer of the model', async () => {
+        await show({ content: long, modelInfo });
+        expect(host.textContent).not.toContain('ai.showMore');
+        expect(host.innerHTML).not.toContain('max-h-[200px]');
+    });
+
+    it('is folded when it is what a tool returned', async () => {
+        await show({ content: long, toolName: 'local_read' });
+        expect(host.textContent).toContain('ai.showMore');
+    });
+});
+
 describe('the thinking of a reply', () => {
     it('is over when it took less than half a second', async () => {
         await show({ thinking: 'hm', thinkingDuration: 0 }, true);
