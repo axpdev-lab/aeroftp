@@ -3486,6 +3486,26 @@ impl S3Provider {
         }
     }
 
+    /// [`SourceValidation::of_copied`], refused when the HEAD of the source
+    /// named nothing to compare: its delete could not tell the object that
+    /// was copied from one written since, so a rename copies nothing of it.
+    fn rename_source_validation(
+        &self,
+        key: &str,
+        headers: &reqwest::header::HeaderMap,
+    ) -> Result<SourceValidation, ProviderError> {
+        let validation = SourceValidation::of_copied(key, headers);
+        if validation == SourceValidation::CopiedUntagged(ObjectFacts::default()) {
+            return Err(ProviderError::Other(format!(
+                "the server names no usable ETag, size or date for {}, so nothing could show \
+                 whether it changes before its delete: it was left where it is. Copy it, check \
+                 the copy, then delete the original",
+                listed_key_text(key, &self.sent_secrets())
+            )));
+        }
+        Ok(validation)
+    }
+
     /// Copy after the caller has prepared the source. Rename also classifies
     /// virtual folders after preparation, without starting a second wait.
     /// `record_validation` binds the marker ETag only for rename/move flows,
@@ -3508,8 +3528,11 @@ impl S3Provider {
         // write-back on the Filen Desktop preset. HEAD transfers headers only.
         let (source_meta, headers) = self.stat_with_headers(from).await?;
         stop_before_write(observer)?;
-        let copied = record_validation
-            .then(|| SourceValidation::of_copied(from.trim_start_matches('/'), &headers));
+        let copied = if record_validation {
+            Some(self.rename_source_validation(from.trim_start_matches('/'), &headers)?)
+        } else {
+            None
+        };
         self.copy_with_source_meta(from, to, copied, source_meta, observer)
             .await
     }
@@ -5008,7 +5031,7 @@ impl S3Provider {
             None
         } else {
             let (_, headers) = self.stat_with_headers(from_key).await?;
-            Some(SourceValidation::of_copied(from_key, &headers))
+            Some(self.rename_source_validation(from_key, &headers)?)
         };
         let bind_copy = |provider: &mut Self| {
             if let Some(copied) = before.clone() {
@@ -21373,13 +21396,15 @@ mod tests {
         /// Dated until this key exists: the check before the delete reads an
         /// answer that names less than the one before the copy did.
         DatedUntil(&'static str),
+        /// HEAD names neither a date nor a size.
+        Silent,
     }
 
     impl Untagged {
         fn names_no_date(self, objects: &std::collections::BTreeMap<String, Vec<u8>>) -> bool {
             match self {
                 Self::Dated => false,
-                Self::Undated => true,
+                Self::Undated | Self::Silent => true,
                 Self::DatedUntil(key) => objects.contains_key(key),
             }
         }
@@ -21720,6 +21745,14 @@ mod tests {
                             }))
                             .unwrap();
                     };
+                    if method == Method::HEAD && untagged == Some(Untagged::Silent) {
+                        // A stream, or axum would name its length.
+                        let empty = futures_util::stream::empty::<Result<axum::body::Bytes, std::io::Error>>();
+                        return reply(200)
+                            .header("ETag", etag(&data))
+                            .body(axum::body::Body::from_stream(empty))
+                            .unwrap();
+                    }
                     let mut builder = reply(200)
                         .header("Content-Length", data.len())
                         .header("ETag", etag(&data));
@@ -22933,6 +22966,45 @@ mod tests {
                     message.contains("the answer no longer names its size or its date"),
                     "{case}: {message}"
                 );
+            }
+        }
+    }
+
+    /// A server whose HEAD names neither a strong ETag, nor a size, nor a
+    /// date: nothing could tell the source that was copied from a later one,
+    /// so a rename leaves it where it is, copies nothing and names it. A
+    /// plain copy deletes nothing, and still works.
+    #[tokio::test]
+    async fn a_rename_of_a_source_that_cannot_be_checked_again_is_refused() {
+        for (from, to, source, copy) in UNTAGGED_RENAMES {
+            for tigris in [false, true] {
+                let case = format!("{from}, tigris {tigris}");
+                let (endpoint, objects, _refused, server) =
+                    spawn_no_copy_s3_with(Some(copying_untagged(Untagged::Silent, "", "", b"")))
+                        .await;
+                let mut provider =
+                    no_copy_provider(&endpoint, &objects, &[(source, b"v1v1")]).await;
+                provider.force_tigris = tigris;
+                let renamed = provider.rename(from, to).await;
+                let copied = provider
+                    .server_copy(&format!("/{source}"), "/plain.txt")
+                    .await;
+                server.abort();
+                let store = objects.lock().unwrap().clone();
+                assert_eq!(
+                    store.get(source).map(Vec::as_slice),
+                    Some(b"v1v1".as_slice()),
+                    "{case}: a source nothing can confirm is kept"
+                );
+                assert!(!store.contains_key(copy), "{case}: {store:?}");
+                let message = renamed.unwrap_err().to_string();
+                assert!(
+                    message.contains("names no usable ETag, size or date")
+                        && message.contains(source),
+                    "{case}: {message}"
+                );
+                assert!(copied.is_ok(), "{case}: {copied:?}");
+                assert_eq!(store["plain.txt"], b"v1v1", "{case}");
             }
         }
     }
