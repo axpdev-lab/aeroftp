@@ -3,6 +3,30 @@
 
 use super::*;
 
+/// The folder `Stage::open` gives when nobody else uses it.
+fn open(parent: &Path) -> Stage {
+    Stage::open(parent)
+        .unwrap()
+        .expect("setup: nobody uses the folder")
+}
+
+/// Another process with the folder of `parent` open: a lock taken through a
+/// handle of its own is refused to this one all the same.
+fn in_use_elsewhere(parent: &Path) -> File {
+    let lock = File::create(parent.join(NAME).join(LOCK)).unwrap();
+    lock.try_lock().expect("setup: the other process locks it");
+    lock
+}
+
+fn names_in(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
 fn age(path: &Path, days: u64) {
     let time = SystemTime::now() - Duration::from_secs(days * 24 * 60 * 60);
     filetime::set_file_mtime(path, filetime::FileTime::from_system_time(time)).unwrap();
@@ -100,7 +124,7 @@ fn a_finished_download_replaces_only_what_was_there_before() {
 fn the_folder_keeps_a_part_and_drops_a_finished_file() {
     let dir = tempfile::tempdir().unwrap();
     let to = dir.path().join("big.bin");
-    let stage = Stage::open(dir.path()).unwrap();
+    let stage = open(dir.path());
     let staged = stage.path_for(&to);
     let part = staged.with_file_name("big.bin.aerotmp");
     std::fs::write(&staged, "finished, never placed").unwrap();
@@ -109,7 +133,7 @@ fn the_folder_keeps_a_part_and_drops_a_finished_file() {
     drop(stage);
     assert!(staged.exists(), "setup: closed with files in it");
 
-    let stage = Stage::open(dir.path()).unwrap();
+    let stage = open(dir.path());
     assert_eq!(stage.path_for(&to), staged, "the resume looks here");
     assert!(!staged.exists(), "the finished file is dropped");
     assert_eq!(std::fs::read(&part).unwrap(), b"half", "the part is kept");
@@ -131,6 +155,180 @@ fn a_link_at_the_folders_name_is_refused() {
     assert!(other.exists(), "nothing behind the link is touched");
 }
 
+/// While another process downloads into the folder, nothing in it is touched:
+/// not by a download that asks for it, which gets none, and not by a sweep.
+/// Once that process is gone, whatever way it ended, the folder is free.
+#[test]
+fn a_folder_in_use_by_another_process_is_left_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let stage = dir.path().join(NAME);
+    std::fs::create_dir(&stage).unwrap();
+    let other = in_use_elsewhere(dir.path());
+    let files = [LOCK, "done.txt", "old.bin.aerotmp"];
+    for name in &files[1..] {
+        std::fs::write(stage.join(name), "theirs").unwrap();
+        age(&stage.join(name), 30);
+    }
+
+    assert!(Stage::open(dir.path()).unwrap().is_none(), "given away");
+    assert_eq!(names_in(&stage), files, "after a download asked for it");
+    sweep(&stage);
+    assert_eq!(names_in(&stage), files, "after a sweep");
+
+    drop(other);
+    drop(open(dir.path()));
+    assert_eq!(names_in(&stage), [LOCK, "old.bin.aerotmp"], "free again");
+    sweep(&stage);
+    assert!(!stage.exists(), "nothing of it is left");
+}
+
+/// The folder a download holds is refused to every other one until it ends.
+#[test]
+fn a_folder_is_given_to_one_download_at_a_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = open(dir.path());
+    let part = first.path_for(Path::new("big.bin.aerotmp"));
+    std::fs::write(&part, "half").unwrap();
+    assert!(Stage::open(dir.path()).unwrap().is_none(), "while it runs");
+    drop(first);
+    assert!(part.exists(), "setup: closed with a part in it");
+    let second = open(dir.path());
+    assert!(part.exists(), "kept for the resume");
+    drop(second);
+}
+
+/// A folder of that name without AeroCloud's lock file is the user's, or
+/// another program's: no download uses it and nothing in it is removed. An
+/// empty one is what a crash right after its creation leaves, and is used.
+#[test]
+fn a_folder_without_the_lock_file_is_not_aeroclouds() {
+    let dir = tempfile::tempdir().unwrap();
+    let stage = dir.path().join(NAME);
+    std::fs::create_dir(&stage).unwrap();
+    let theirs = ["old.bin.aerotmp", "report.txt"];
+    for name in theirs {
+        std::fs::write(stage.join(name), "the user's").unwrap();
+        age(&stage.join(name), 30);
+    }
+    let refused = Stage::open(dir.path()).err().expect("opened");
+    assert_eq!(refused.kind(), ErrorKind::AlreadyExists);
+    assert_eq!(names_in(&stage), theirs, "after a download asked for it");
+    sweep(&stage);
+    assert_eq!(names_in(&stage), theirs, "after a sweep");
+
+    for name in theirs {
+        std::fs::remove_file(stage.join(name)).unwrap();
+    }
+    sweep(&stage);
+    assert!(stage.exists(), "an empty one may be about to be used");
+    drop(open(dir.path()));
+    assert!(!stage.exists());
+}
+
+/// A volume of this test thread that is `flag`, until this is dropped.
+struct VolumeIs(&'static std::thread::LocalKey<std::cell::Cell<bool>>);
+
+impl VolumeIs {
+    fn new(flag: &'static std::thread::LocalKey<std::cell::Cell<bool>>) -> Self {
+        flag.set(true);
+        Self(flag)
+    }
+}
+
+impl Drop for VolumeIs {
+    fn drop(&mut self) {
+        self.0.set(false);
+    }
+}
+
+/// Where the volume has no lock to ask without waiting, the folder is used all
+/// the same, and nothing found in it is removed: it may be in use.
+#[test]
+fn without_locks_the_folder_is_used_and_nothing_is_removed() {
+    let _no_lock = VolumeIs::new(&NO_LOCK_HERE);
+    used_and_nothing_removed();
+}
+
+/// The same where the volume locks a file and does not identify it: the lock
+/// may be on one that is gone. The folder is not "in use" for that, or it would
+/// be at every cycle; another process that holds the lock is still seen.
+#[test]
+fn without_file_ids_the_folder_is_used_and_nothing_is_removed() {
+    let _no_id = VolumeIs::new(&NO_FILE_ID_HERE);
+    used_and_nothing_removed();
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join(NAME)).unwrap();
+    let _other = in_use_elsewhere(dir.path());
+    assert!(Stage::open(dir.path()).unwrap().is_none(), "given away");
+}
+
+/// A lock file its last user removed, or that another made anew, is not the one
+/// the path names: its lock is no longer the folder's.
+#[test]
+fn a_lock_file_made_anew_is_another_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(LOCK);
+    let first = open_lock(&path, true).unwrap();
+    assert_eq!(still_names(&path, &first).unwrap(), Some(true), "its own");
+    std::fs::rename(&path, dir.path().join("moved")).unwrap();
+    assert_eq!(still_names(&path, &first).unwrap(), Some(false), "gone");
+    let _second = open_lock(&path, true).unwrap();
+    assert_eq!(still_names(&path, &first).unwrap(), Some(false), "anew");
+}
+
+fn used_and_nothing_removed() {
+    let dir = tempfile::tempdir().unwrap();
+    let stage = dir.path().join(NAME);
+    std::fs::create_dir(&stage).unwrap();
+    let files = [LOCK, "done.txt", "old.bin.aerotmp"];
+    for name in files {
+        std::fs::write(stage.join(name), "").unwrap();
+        age(&stage.join(name), 30);
+    }
+    sweep(&stage);
+    assert_eq!(names_in(&stage), files, "after a sweep");
+    let held = Stage::open(dir.path())
+        .unwrap()
+        .expect("the folder reads as in use");
+    assert_eq!(names_in(&stage), files, "after a download asked for it");
+    assert_eq!(held.path_for(Path::new("a/new.txt")), stage.join("new.txt"));
+}
+
+/// Each interrupted download expires on its own, its part together with the
+/// record that resumes it: a recent one keeps no other, and the newer of the
+/// two files gives the age.
+#[test]
+fn each_interrupted_download_expires_on_its_own() {
+    let dir = tempfile::tempdir().unwrap();
+    let stage = dir.path().join(NAME);
+    std::fs::create_dir(&stage).unwrap();
+    for (name, days) in [
+        (LOCK, 30),
+        ("old.bin.aerotmp", 8),
+        ("old.bin.aerosrctmp", 9),
+        ("recent.bin.aerotmp", 1),
+        ("recent.bin.aerosrctmp", 1),
+        // Started long ago, and still growing yesterday.
+        ("slow.bin.aerotmp", 1),
+        ("slow.bin.aerosrctmp", 20),
+    ] {
+        std::fs::write(stage.join(name), "half").unwrap();
+        age(&stage.join(name), days);
+    }
+    sweep(&stage);
+    assert_eq!(
+        names_in(&stage),
+        [
+            LOCK,
+            "recent.bin.aerosrctmp",
+            "recent.bin.aerotmp",
+            "slow.bin.aerosrctmp",
+            "slow.bin.aerotmp",
+        ]
+    );
+}
+
 /// The sweep of a cycle removes finished files, and the parts once none is
 /// recent.
 #[test]
@@ -139,6 +337,7 @@ fn a_sweep_removes_what_nobody_comes_back_for() {
         let dir = tempfile::tempdir().unwrap();
         let stage = dir.path().join(NAME);
         std::fs::create_dir(&stage).unwrap();
+        std::fs::write(stage.join(LOCK), "").unwrap();
         std::fs::write(stage.join("done.txt"), "finished").unwrap();
         for part in ["big.bin.aerotmp", "big.bin.aerosrctmp"] {
             std::fs::write(stage.join(part), "half").unwrap();

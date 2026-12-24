@@ -780,6 +780,39 @@ async fn a_bulk_download_keeps_what_was_saved_here_while_it_ran() {
     );
 }
 
+/// Another AeroFTP downloads into the folder: the whole group waits for the
+/// next cycle, and nothing here or of that one is touched.
+#[tokio::test]
+async fn a_bulk_download_into_a_folder_in_use_waits() {
+    let local = tempfile::tempdir().unwrap();
+    let mut provider = BulkMemory::new(true);
+    let rows = [("docs/a.txt", Some("old")), ("docs/b.txt", None)]
+        .map(|(rel, here)| changed_on_the_server(&provider, local.path(), rel, here));
+    let stage = local.path().join("docs").join(download_stage::NAME);
+    std::fs::create_dir_all(&stage).unwrap();
+    let lock = std::fs::File::create(stage.join("aerocloud.aerolock")).unwrap();
+    lock.try_lock().expect("setup: the other AeroFTP has it");
+    std::fs::write(stage.join("a.txt"), "theirs").unwrap();
+
+    let (svc, outcomes) = cycle(&mut provider, &config(local.path()), &rows).await;
+    for (row, outcome) in rows.iter().zip(&outcomes) {
+        let name = &row.relative_path;
+        assert_eq!(outcome.as_ref().unwrap(), &SyncAction::Skip, "{name}");
+        assert_eq!(
+            svc.withheld_updates.lock().unwrap()[name].0,
+            CloudService::STAGE_BUSY
+        );
+    }
+    let remote = provider.remote();
+    assert!(remote.bulk_downloads.is_empty() && remote.singles.is_empty());
+    assert_eq!(
+        std::fs::read(local.path().join("docs/a.txt")).unwrap(),
+        b"old"
+    );
+    assert!(!local.path().join("docs/b.txt").exists());
+    assert_eq!(std::fs::read(stage.join("a.txt")).unwrap(), b"theirs");
+}
+
 /// A file the bulk hands back is downloaded alone, unless it was edited here
 /// while the bulk ran.
 #[tokio::test]

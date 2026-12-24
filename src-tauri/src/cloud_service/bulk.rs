@@ -463,7 +463,14 @@ impl CloudService {
         };
         // One folder for the group: its files share their parent (`group_key`).
         let stage = match Self::open_stage(Path::new(&first.local_path)) {
-            Ok(stage) => stage,
+            Ok(Some(stage)) => stage,
+            Ok(None) => {
+                for (index, _) in current {
+                    self.withhold_update(&comparisons[index], Self::STAGE_BUSY);
+                    ahead.settled.insert(index, Ok(SyncAction::Skip));
+                }
+                return;
+            }
             Err(error) => {
                 for (index, _) in current {
                     ahead.settled.insert(index, Err(error.clone()));

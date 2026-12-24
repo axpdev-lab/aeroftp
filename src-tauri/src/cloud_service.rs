@@ -419,8 +419,8 @@ pub struct FileConflict {
 type KeepBothFenceTokenMap = Arc<std::sync::Mutex<HashMap<String, Vec<(String, String)>>>>;
 
 /// Whether the user stopped AeroCloud (Stop, Pause or Disable), or turned off
-/// the folder pair, after a cycle began. `None` for a run nothing in the app
-/// can stop, as the CLI's.
+/// the folder pair, after a cycle began. The app, its commands and the CLI all
+/// give one; `None` is a run that nothing can stop.
 pub type StopSignal = Arc<dyn Fn() -> bool + Send + Sync>;
 
 /// Cloud Sync Service state
@@ -437,11 +437,13 @@ pub struct CloudService {
     uploads_ended: Arc<std::sync::Mutex<HashMap<String, DateTime<Utc>>>>,
     /// Runtime protections must not become successful transfers in the baseline.
     withheld_updates: Arc<std::sync::Mutex<HashMap<String, (String, bool)>>>,
-    /// Files kept because they were saved during their first download, with a
-    /// size neither side has. With no history the next cycle would let the
-    /// newer time win, and replace them: they get `UNSETTLED_BASELINE`, read
-    /// as a conflict that no time settles and that grants no deletion.
-    kept_without_history: Arc<std::sync::Mutex<HashMap<String, u64>>>,
+    /// Files kept because they were saved after the scan, or during their
+    /// download, by path: the key of their baseline, and a size neither side
+    /// has. The next cycle would replace them, by the newer time with no
+    /// history, and by a baseline of the same size and time otherwise: they get
+    /// `UNSETTLED_BASELINE`, read as a conflict that no time settles and that
+    /// grants no deletion.
+    kept_from_download: Arc<std::sync::Mutex<HashMap<String, (Option<String>, u64)>>>,
     /// Folders of [`download_stage`] the last local scan found, for the cycle
     /// that follows it to sweep.
     left_stages: Arc<std::sync::Mutex<Vec<PathBuf>>>,
@@ -629,7 +631,7 @@ impl CloudService {
             uploads_ended: Arc::default(),
             stop: None,
             withheld_updates: Arc::default(),
-            kept_without_history: Arc::default(),
+            kept_from_download: Arc::default(),
             left_stages: Arc::default(),
             cloud_receipts: Arc::default(),
             connection_identity: None,
@@ -772,14 +774,20 @@ impl CloudService {
         if row.local_info.is_some() {
             let as_scanned = Self::local_file_is_as_scanned(path, row)
                 .map_err(|e| format!("Download failed: {e}"))?;
-            return Ok(as_scanned
-                || self.withhold_update(row, "Changed after the scan; kept for the next cycle"));
+            if as_scanned {
+                return Ok(true);
+            }
+            self.keep_from_download(row, path);
+            return Ok(self.withhold_update(row, "Changed after the scan; kept for the next cycle"));
         }
         match std::fs::symlink_metadata(path) {
-            Ok(_) => Ok(self.withhold_update(
-                row,
-                "A file is already at this path; kept for the next cycle",
-            )),
+            Ok(_) => {
+                self.keep_from_download(row, path);
+                Ok(self.withhold_update(
+                    row,
+                    "A file is already at this path; kept for the next cycle",
+                ))
+            }
             Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::InvalidFilename) => {
                 Ok(true)
             }
@@ -787,13 +795,16 @@ impl CloudService {
         }
     }
 
+    const STAGE_BUSY: &'static str =
+        "Another AeroFTP is downloading into this folder; kept for the next cycle";
+
     fn unchecked_destination(e: std::io::Error) -> String {
         format!("Download failed: cannot check the local path: {e}")
     }
 
     /// The folder the download of `local_path` goes through, in a folder that
-    /// exists.
-    fn open_stage(local_path: &Path) -> Result<download_stage::Stage, String> {
+    /// exists. `None` while another process is using it.
+    fn open_stage(local_path: &Path) -> Result<Option<download_stage::Stage>, String> {
         let parent = local_path.parent().unwrap_or(local_path);
         download_stage::Stage::open(parent)
             .map_err(|e| format!("Download failed: cannot prepare the download: {e}"))
@@ -824,37 +835,52 @@ impl CloudService {
         if placed.map_err(|e| format!("Download failed: {e}"))? {
             return Ok(true);
         }
+        self.keep_from_download(row, local_path);
         if config.update_only && config.sync_direction != CompareDirection::Bidirectional {
             return Ok(self.withhold_review_update(
                 row,
                 "Destination changed during the download; kept for review in AeroSync",
             ));
         }
-        if row.baseline_key.is_none() {
-            let sizes = [
-                std::fs::metadata(local_path).ok().map(|meta| meta.len()),
-                row.remote_info.as_ref().map(|remote| remote.size),
-            ];
-            let neither = (0..).find(|size| !sizes.contains(&Some(*size)));
-            if let (Some(size), Ok(mut kept)) = (neither, self.kept_without_history.lock()) {
-                kept.insert(row.relative_path.clone(), size);
-            }
-        }
         Ok(self.withhold_update(row, "Changed during the download; kept for the next cycle"))
     }
 
-    /// Give the files of `kept_without_history` their entry in `files`.
-    fn add_kept_without_history(&self, files: &mut HashMap<String, SyncIndexEntry>) {
-        let Ok(kept) = self.kept_without_history.lock() else {
+    /// Note that the file at `path` was kept from the download of `row`
+    /// (`kept_from_download`). One gone meanwhile is no file to keep: its
+    /// baseline stays, and says it was deleted.
+    fn keep_from_download(&self, row: &FileComparison, path: &Path) {
+        let Ok(here) = std::fs::symlink_metadata(path) else {
             return;
         };
-        for (path, size) in kept.iter() {
-            files.entry(path.clone()).or_insert(SyncIndexEntry {
-                size: *size,
-                modified: Some(UNSETTLED_BASELINE),
-                is_dir: false,
-                uploaded_at: None,
-            });
+        let sizes = [
+            Some(here.len()),
+            row.remote_info.as_ref().map(|remote| remote.size),
+        ];
+        let neither = (0..).find(|size| !sizes.contains(&Some(*size)));
+        if let (Some(size), Ok(mut kept)) = (neither, self.kept_from_download.lock()) {
+            kept.insert(row.relative_path.clone(), (row.baseline_key.clone(), size));
+        }
+    }
+
+    /// Give the files of `kept_from_download` their entry in `files`, in place
+    /// of the one they had.
+    fn mark_kept_from_download(&self, files: &mut HashMap<String, SyncIndexEntry>) {
+        let Ok(kept) = self.kept_from_download.lock() else {
+            return;
+        };
+        for (path, (baseline_key, size)) in kept.iter() {
+            if let Some(key) = baseline_key {
+                files.remove(key);
+            }
+            files.insert(
+                path.clone(),
+                SyncIndexEntry {
+                    size: *size,
+                    modified: Some(UNSETTLED_BASELINE),
+                    is_dir: false,
+                    uploaded_at: None,
+                },
+            );
         }
     }
 
@@ -929,7 +955,7 @@ impl CloudService {
         if let Ok(mut withheld) = self.withheld_updates.lock() {
             withheld.clear();
         }
-        if let Ok(mut kept) = self.kept_without_history.lock() {
+        if let Ok(mut kept) = self.kept_from_download.lock() {
             kept.clear();
         }
         if let Ok(mut revoked) = self.revoked_receipts.lock() {
@@ -1875,7 +1901,7 @@ impl CloudService {
     /// 3-file folder".
     ///
     /// Half of the entries `with_authority`: the others
-    /// ([`SyncIndex::history_only_keys`]) can cause no delete, and counted they
+    /// ([`Self::count_with_authority`]) can cause no delete, and counted they
     /// would let every file that can be deleted go. The floor stays on the whole
     /// baseline, the size of the folder.
     ///
@@ -1904,12 +1930,17 @@ impl CloudService {
         prior_count >= MASS_DELETE_FLOOR && pending_deletes * 2 > with_authority
     }
 
-    /// The entries of the baseline that can cause a delete.
+    /// The entries of the baseline that can cause a delete: files, whose last
+    /// transfer settled, of this setup.
     fn count_with_authority(index: &SyncIndex) -> usize {
         index
             .files
-            .keys()
-            .filter(|key| !index.history_only_keys.contains(*key))
+            .iter()
+            .filter(|(key, entry)| {
+                !entry.is_dir
+                    && entry.modified != Some(UNSETTLED_BASELINE)
+                    && !index.history_only_keys.contains(*key)
+            })
             .count()
     }
 
@@ -2384,7 +2415,7 @@ impl CloudService {
             && keepboth_restored.is_empty()
             && !has_landed_recovery
             && self
-                .kept_without_history
+                .kept_from_download
                 .lock()
                 .map_or(true, |kept| kept.is_empty())
         {
@@ -2468,7 +2499,7 @@ impl CloudService {
                 },
             );
         }
-        self.add_kept_without_history(&mut idx.files);
+        self.mark_kept_from_download(&mut idx.files);
         // Snapshot the root-independent state (prior verified entries + newly
         // recorded UNSETTLED_BASELINE upload sentinels) BEFORE adding any
         // root-dependent KeepBoth/recovery baselines so a late root swap at
@@ -3061,7 +3092,7 @@ impl CloudService {
                 index_files.insert(c.relative_path.clone(), entry);
             }
         }
-        self.add_kept_without_history(&mut index_files);
+        self.mark_kept_from_download(&mut index_files);
         index_files
     }
 
@@ -4930,7 +4961,10 @@ impl CloudService {
                         return Ok(SyncAction::Skip);
                     }
                     let before = before.map_err(Self::unchecked_destination)?;
-                    let stage = Self::open_stage(&local_path)?;
+                    let Some(stage) = Self::open_stage(&local_path)? else {
+                        self.withhold_update(comparison, Self::STAGE_BUSY);
+                        return Ok(SyncAction::Skip);
+                    };
                     let staged = stage.path_for(&local_path);
                     // A part an interrupted download left beside the file.
                     let _ = crate::providers::atomic_write::hand_over_resumable_part(
@@ -5010,7 +5044,8 @@ impl CloudService {
                     // baseline from ever being recorded for a file that landed
                     // in another root (7Abf0v, 7Abf1G).
                     let root_before_dl = LocalRootIdentity::read(&config.local_folder);
-                    let stage = Self::open_stage(&local_path);
+                    let stage = Self::open_stage(&local_path)
+                        .and_then(|stage| stage.ok_or_else(|| Self::STAGE_BUSY.to_string()));
                     let staging_path = stage
                         .as_ref()
                         .map(|stage| stage.path_for(&local_path))
@@ -18625,6 +18660,52 @@ pub(crate) mod baseline_tests {
         });
     }
 
+    /// The gate counts only what can be deleted: folders, which AeroCloud never
+    /// deletes, and files whose last transfer never settled make a folder
+    /// larger, not a mass deletion smaller.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn folders_and_unsettled_files_do_not_hide_a_mass_deletion() {
+        with_scratch_index(async {
+            for unsettled in [false, true] {
+                let case = if unsettled { "unsettled" } else { "folders" };
+                let local = tempfile::tempdir().unwrap();
+                let mut provider = MemoryProvider::default();
+                let own: Vec<String> = (0..10).map(|i| format!("own{i}.txt")).collect();
+                let names: Vec<&str> = own.iter().map(String::as_str).collect();
+                synced_in_setup(&mut provider, local.path(), Some("one"), &names).await;
+
+                // Neither is on any side now: what is left is only history.
+                let root = local.path().to_string_lossy().into_owned();
+                let mut index = crate::sync::load_sync_index(&root, GONE_REMOTE)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(index.files.len(), 10, "setup, {case}");
+                for i in 0..30 {
+                    let entry = SyncIndexEntry {
+                        size: 0,
+                        modified: unsettled.then_some(UNSETTLED_BASELINE),
+                        is_dir: !unsettled,
+                        uploaded_at: None,
+                    };
+                    index.files.insert(format!("other{i:02}"), entry);
+                }
+                crate::sync::save_sync_index(&index).unwrap();
+                for name in &own[..8] {
+                    std::fs::remove_file(local.path().join(name)).unwrap();
+                }
+
+                let config = setup_config(local.path(), Some("one"));
+                let cycle = full_cycle(&mut provider, config).await;
+                assert_eq!(cycle.deleted, 0, "{case}");
+                for name in &names {
+                    let there = format!("{GONE_REMOTE}/{name}");
+                    assert!(provider.stored.contains_key(&there), "{case}: {there}");
+                }
+            }
+        });
+    }
+
     /// AeroCloud stopped after the scan read a deletion, while an earlier file
     /// uploads or while the local copy is archived: the copy on the other side
     /// stays, and so does its baseline entry, so the next cycle of the same
@@ -19626,19 +19707,15 @@ pub(crate) mod baseline_tests {
                     plan.index.as_ref(),
                     plan.update_policy,
                 );
-                assert_eq!(
-                    baseline.get(name).map(|entry| entry.size),
-                    before.map(|entry| entry.size),
-                    "{name}: nothing learned"
-                );
-                if name == "note.txt" {
-                    // Changed on both sides: the next cycle asks, and neither
-                    // version is touched.
-                    let next = full_cycle(&mut provider, config).await;
-                    assert_eq!(next.conflicts, 1, "{:?}", next.errors);
-                    assert_eq!(std::fs::read(&here).unwrap(), b"written after the scan");
-                    assert_eq!(provider.stored[&there].0, b"changed on the server");
-                }
+                assert_eq!(before.is_some(), name == "note.txt", "setup: {name}");
+                let entry = &baseline[name];
+                assert_eq!(entry.modified, Some(UNSETTLED_BASELINE), "{name}");
+                // Two versions, the server's the newer: the next cycle asks, and
+                // neither is touched.
+                let next = full_cycle(&mut provider, config).await;
+                assert_eq!(next.conflicts, 1, "{name}: {:?}", next.errors);
+                assert_eq!(std::fs::read(&here).unwrap(), b"written after the scan");
+                assert_eq!(provider.stored[&there].0, b"changed on the server");
             }
         });
     }
@@ -19678,7 +19755,8 @@ pub(crate) mod baseline_tests {
                 ("new.txt", ConflictStrategy::KeepBoth),
                 ("note.txt", ConflictStrategy::AskUser),
                 ("new.txt", ConflictStrategy::AskUser),
-                // No time settles a file kept in its first download.
+                // No time settles a file kept in its download.
+                ("note.txt", ConflictStrategy::PreferNewer),
                 ("new.txt", ConflictStrategy::PreferNewer),
             ] {
                 let case = format!("{name}, {strategy:?}");
@@ -19771,8 +19849,124 @@ pub(crate) mod baseline_tests {
         });
     }
 
+    /// A file saved here with the size its baseline has, and a time the
+    /// comparison cannot tell from it, looks as if it never changed: kept from
+    /// its download, it is not replaced by the next cycle either, whatever
+    /// moment it was saved at.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_kept_file_that_looks_like_its_baseline_is_not_replaced_later() {
+        const MINE: &str = "my notes";
+        with_scratch_index(async {
+            for during in [true, false] {
+                let local = tempfile::tempdir().unwrap();
+                let mut provider = MemoryProvider::default();
+                let names = ["keep.txt", "note.txt"];
+                synced_in_setup(&mut provider, local.path(), Some("one"), &names).await;
+                let here = local.path().join("note.txt");
+                let there = format!("{GONE_REMOTE}/note.txt");
+                let old = std::fs::metadata(&here).unwrap();
+                assert_eq!(old.len(), MINE.len() as u64, "setup: the same size");
+                let later = Utc::now() + chrono::Duration::hours(1);
+                provider.put_at(&there, b"changed on the server", later);
+                // During the download the very same time, as a program that puts
+                // it back leaves it; after the scan, one within the tolerance.
+                let after = std::time::Duration::from_millis(if during { 0 } else { 900 });
+                let time = filetime::FileTime::from_system_time(old.modified().unwrap() + after);
+                let file = here.clone();
+                let save: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                    std::fs::write(&file, MINE).unwrap();
+                    filetime::set_file_mtime(&file, time).unwrap();
+                });
+
+                let config = setup_config(local.path(), Some("one"));
+                let mut svc = CloudService::new();
+                if during {
+                    provider.on_before_download = Some(save);
+                } else {
+                    svc.after_local_archive = Some(save);
+                }
+                svc.init(config.clone()).await;
+                let first = svc
+                    .perform_full_sync_with_provider(&mut provider)
+                    .await
+                    .unwrap();
+                provider.on_before_download = None;
+                let case = format!("during the download: {during}");
+                assert_eq!(first.downloaded, 0, "{case}: {:?}", first.errors);
+                assert_eq!(std::fs::read_to_string(&here).unwrap(), MINE, "{case}");
+
+                let next = full_cycle(&mut provider, config).await;
+                assert_eq!(
+                    std::fs::read_to_string(&here).unwrap(),
+                    MINE,
+                    "{case}: replaced by the next cycle"
+                );
+                assert_eq!(next.conflicts, 1, "{case}: {:?}", next.errors);
+            }
+        });
+    }
+
+    /// Another AeroFTP downloads into the folder: the files wait for the next
+    /// cycle, their old content here, and that one's are left alone.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_download_into_a_folder_in_use_waits_for_the_next_cycle() {
+        with_scratch_index(async {
+            for strategy in [ConflictStrategy::AskUser, ConflictStrategy::KeepBoth] {
+                let case = format!("{strategy:?}");
+                let keep_both = strategy == ConflictStrategy::KeepBoth;
+                let local = tempfile::tempdir().unwrap();
+                let mut provider = MemoryProvider::default();
+                let names = ["keep.txt", "note.txt"];
+                synced_in_setup(&mut provider, local.path(), Some("one"), &names).await;
+                let here = local.path().join("note.txt");
+                let there = format!("{GONE_REMOTE}/note.txt");
+                let later = Utc::now() + chrono::Duration::hours(1);
+                provider.put_at(&there, b"changed on the server", later);
+                let mine = if keep_both { "edited here" } else { "note.txt" };
+                if keep_both {
+                    std::fs::write(&here, mine).unwrap();
+                }
+                let stage = local.path().join(download_stage::NAME);
+                std::fs::create_dir(&stage).unwrap();
+                let lock = std::fs::File::create(stage.join("aerocloud.aerolock")).unwrap();
+                lock.try_lock().expect("setup: the other AeroFTP has it");
+                std::fs::write(stage.join("theirs.txt"), "finished").unwrap();
+                let config = CloudConfig {
+                    conflict_strategy: strategy,
+                    ..setup_config(local.path(), Some("one"))
+                };
+
+                let first = full_cycle(&mut provider, config.clone()).await;
+                assert_eq!(first.downloaded, 0, "{case}");
+                assert_eq!(std::fs::read_to_string(&here).unwrap(), mine, "{case}");
+                assert!(stage.join("theirs.txt").exists(), "{case}: theirs");
+                let said = first
+                    .skipped_details
+                    .iter()
+                    .map(|row| row.reason.clone())
+                    .chain(first.errors.iter().cloned())
+                    .any(|text| text.contains(CloudService::STAGE_BUSY));
+                assert!(said, "{case}: {first:?}");
+
+                drop(lock);
+                let next = full_cycle(&mut provider, config).await;
+                assert!(next.errors.is_empty(), "{case}: {:?}", next.errors);
+                assert_eq!(
+                    std::fs::read_to_string(&here).unwrap(),
+                    "changed on the server",
+                    "{case}: free again"
+                );
+                let copies = files_under(local.path());
+                let kept = copies.values().any(|content| content == mine);
+                assert_eq!(kept, keep_both, "{case}: {copies:?}");
+            }
+        });
+    }
+
     /// In one-way Update a destination edited during its download is kept, and
-    /// marked for the user to review.
+    /// marked for the user to review: the next cycle does not replace it.
     #[cfg(target_os = "linux")]
     #[test]
     fn an_update_destination_saved_during_its_download_is_kept_for_review() {
@@ -19791,15 +19985,18 @@ pub(crate) mod baseline_tests {
             let later = Utc::now() + chrono::Duration::hours(1);
             provider.put_at(&there, b"changed on the server", later);
             let here = local.path().join("note.txt");
+            // A new file that carries the size and the time of the old one.
+            let old = std::fs::metadata(&here).unwrap();
+            let time = filetime::FileTime::from_last_modification_time(&old);
             let file = here.clone();
             provider.on_before_download = Some(Arc::new(move || {
-                std::fs::write(&file, "saved during the download").unwrap();
+                std::fs::write(&file, "mine").unwrap();
+                filetime::set_file_mtime(&file, time).unwrap();
             }));
-            let next = full_cycle(&mut provider, config).await;
-            assert_eq!(
-                std::fs::read_to_string(&here).unwrap(),
-                "saved during the download"
-            );
+            assert_eq!(old.len(), 4, "setup: the same size");
+            let next = full_cycle(&mut provider, config.clone()).await;
+            provider.on_before_download = None;
+            assert_eq!(std::fs::read_to_string(&here).unwrap(), "mine");
             let row = next
                 .skipped_details
                 .iter()
@@ -19809,6 +20006,13 @@ pub(crate) mod baseline_tests {
             assert!(
                 row.reason.contains("changed during the download"),
                 "{row:?}"
+            );
+            let after = full_cycle(&mut provider, config).await;
+            assert_eq!(after.downloaded, 0, "{after:?}");
+            assert_eq!(
+                std::fs::read_to_string(&here).unwrap(),
+                "mine",
+                "replaced by the next cycle"
             );
         });
     }
@@ -19933,6 +20137,7 @@ pub(crate) mod baseline_tests {
             ];
             for stage in &stages {
                 std::fs::create_dir(stage).unwrap();
+                std::fs::write(stage.join("aerocloud.aerolock"), "").unwrap();
                 std::fs::write(stage.join("done.txt"), "finished, never placed").unwrap();
             }
             let part = stages[1].join("big.bin.aerotmp");
