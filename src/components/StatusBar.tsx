@@ -3,12 +3,13 @@
 
 import * as React from 'react';
 import { useState, useEffect, useRef } from 'react';
-import { Globe, HardDrive, Wifi, WifiOff, Code, FolderSync, Cloud, ArrowUpDown, ScrollText, Download, Bug, FolderOpen, Bot, AlertTriangle, ShieldCheck, Loader2, Calculator, X, Info } from 'lucide-react';
+import { Globe, HardDrive, Wifi, WifiOff, Code, FolderSync, Cloud, ArrowUpDown, ScrollText, Download, Bug, FolderOpen, Bot, Loader2, Calculator, X, Info } from 'lucide-react';
 import { useTranslation, useI18n } from '../i18n';
 import { AVAILABLE_LANGUAGES } from '../i18n/types';
 import { AeroShareStatusButton } from './AeroShareStatusButton';
 import { useStatusBarFit } from './useStatusBarFit';
 import { formatBytes } from '../utils/formatters';
+import type { ConnectionSecurity } from '../utils/connectionSecurity';
 import { quotaChipLabel } from '../utils/quotaChipLabel';
 import {
     getStorageTone,
@@ -61,8 +62,8 @@ interface StatusBarProps {
     aeroAgentOpen?: boolean;
     debugMode?: boolean;
     storageQuota?: StorageQuota | null;
-    connectionSecurity?: 'secure' | 'warning' | 'insecure';
-    secureProtocol?: string;
+    /** How the live connection is protected; absent, the bar claims nothing. */
+    security?: ConnectionSecurity;
     swapPanels?: boolean;
     onToggleAeroFile?: () => void;
     onToggleAeroAgent?: () => void;
@@ -124,8 +125,7 @@ export const StatusBar: React.FC<StatusBarProps> = ({
     onReopenTransferToast,
     onToggleActivityLog,
     onShowUpdateToast,
-    connectionSecurity,
-    secureProtocol,
+    security,
     swapPanels = false,
     onScanUsed,
     onCancelUsedScan,
@@ -195,28 +195,24 @@ export const StatusBar: React.FC<StatusBarProps> = ({
                 )}
 
                 {/* Connection Security Badges */}
-                {isConnected && connectionSecurity === 'insecure' && (
-                    <div className="flex items-center shrink-0 px-1.5 py-0.5 rounded bg-red-100 dark:bg-red-900/40 text-red-600 dark:text-red-400 cursor-default"
-                        title={t('statusBar.insecureConnectionUnencrypted')}
+                {isConnected && (security?.level === 'insecure' || security?.level === 'warning') && (
+                    <div className={`flex items-center shrink-0 px-1.5 py-0.5 rounded cursor-default ${security.level === 'insecure'
+                        ? 'bg-red-100 dark:bg-red-900/40 text-red-600 dark:text-red-400'
+                        : 'bg-amber-100 dark:bg-amber-900/40 text-amber-700 dark:text-amber-400'}`}
+                        role="img"
+                        aria-label={t(security.titleKey)}
+                        title={t(security.titleKey)}
                     >
-                        <AlertTriangle size={13} />
+                        <security.icon size={13} />
                     </div>
                 )}
 
-                {isConnected && connectionSecurity === 'warning' && (
-                    <div className="flex items-center shrink-0 px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-900/40 text-amber-700 dark:text-amber-400 cursor-default"
-                        title={t('statusBar.insecureConnectionTitle')}
-                    >
-                        <AlertTriangle size={13} />
-                    </div>
-                )}
-
-                {isConnected && connectionSecurity === 'secure' && secureProtocol && (
+                {isConnected && security?.level === 'secure' && (
                     <div className="flex items-center gap-1 shrink-0 px-2 py-0.5 rounded bg-green-100 dark:bg-green-900/40 text-green-700 dark:text-green-400 cursor-default"
-                        title={t('statusBar.secureConnectionTitle', { protocol: secureProtocol })}
+                        title={t(security.titleKey, { protocol: security.protocol })}
                     >
-                        <ShieldCheck size={12} />
-                        <span className="font-medium text-[11px]">{secureProtocol}</span>
+                        <security.icon size={12} />
+                        <span className="font-medium text-[11px]">{security.protocol}</span>
                     </div>
                 )}
 

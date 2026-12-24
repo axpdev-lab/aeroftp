@@ -19,6 +19,7 @@ import { useGuiController } from './hooks/useGuiController';
 import { GuiControllerBanner } from './components/GuiControllerBanner';
 import { GuiError } from './gui/controller';
 import { TID, type GuiPanelId } from './utils/testIds';
+import { connectionSecurity } from './utils/connectionSecurity';
 import { connectTlsMode, loadedCertificateCheck, loadedOption, loadedOptionOn, RELAXATION_LABEL_KEYS, webdavConnectBasePath } from './utils/profileSecurity';
 import { isTargetChangedRefusal } from './utils/targetChanged';
 import { keystoreImportModalResult, keystoreImportSummary } from './utils/keystoreImportSummary';
@@ -25444,39 +25445,7 @@ const App: React.FC = () => {
                 protocol={getActiveProviderProtocol()}
               />
             ) : undefined}
-            connectionSecurity={isConnected ? (() => {
-              const protocol = liveConnectionParams.protocol;
-              const opts = liveConnectionParams.options;
-              const verifyCert = loadedCertificateCheck(opts);
-              if (protocol === 'ftp') {
-                const tlsMode = opts?.tlsMode ?? 'explicit';
-                if (tlsMode === 'none') return 'insecure' as const;
-                if (tlsMode === 'explicit_if_available') return 'warning' as const;
-                // explicit or implicit: TLS is enforced
-                return verifyCert ? 'secure' as const : 'warning' as const;
-              }
-              if (protocol === 'ftps') {
-                return verifyCert ? 'secure' as const : 'warning' as const;
-              }
-              // A3-03: WebDAV over HTTP is insecure: credentials sent in plaintext
-              if (protocol === 'webdav') {
-                const server = liveConnectionParams.server || '';
-                if (server.startsWith('http://')) return 'insecure' as const;
-              }
-              return 'secure' as const;
-            })() : undefined}
-            secureProtocol={isConnected ? (() => {
-              const protocol = liveConnectionParams.protocol;
-              if (protocol === 'ftp') {
-                const tlsMode = liveConnectionParams.options?.tlsMode ?? 'explicit';
-                if (tlsMode === 'none') return undefined;
-                return 'TLS';
-              }
-              if (protocol === 'ftps') return 'TLS';
-              if (isSshProtocol(protocol)) return 'SSH';
-              if (protocol === 'filen' || protocol === 'mega') return 'E2EE';
-              return 'HTTPS';
-            })() : undefined}
+            security={isConnected ? connectionSecurity(liveConnectionParams) : undefined}
             serverInfo={isConnected ? (() => {
               // Protocol of the live connection
               const activeSession = sessions.find(s => s.id === activeSessionId);

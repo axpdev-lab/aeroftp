@@ -1,6 +1,6 @@
 import { TID } from '../../utils/testIds';
 import * as React from 'react';
-import { Edit2, Trash2, Copy, Loader2, Star, Heart, Clock, ShieldCheck, Lock, Check, X, ArrowUpRight, ArrowDownLeft, AlertTriangle, Users, RefreshCw, Wifi, Smartphone } from 'lucide-react';
+import { Edit2, Trash2, Copy, Loader2, Star, Heart, Clock, Lock, Check, X, ArrowUpRight, ArrowDownLeft, AlertTriangle, Users, RefreshCw, Wifi, Smartphone } from 'lucide-react';
 import { ServerProfile, ProviderType, getProtocolClass, isSshProtocol, getE2EBits, profileHasQuota, resolveEffectiveQuota, effectiveManualCap, getServerCryptOverlay } from '../../types';
 import { bucketEncryptionBadge } from '../../utils/bucketEncryptionBadge';
 import { isOcsBadgeProvider } from '../../utils/serverBadgeSort';
@@ -17,6 +17,7 @@ import { useCardLayout } from '../../hooks/useCardLayout';
 import { useFavoriteMarker } from '../../hooks/useFavoriteMarker';
 import { useIntroHubIconSize } from '../../hooks/useIntroHubIconSize';
 import { formatBytes } from '../../utils/formatters';
+import { connectionSecurity } from '../../utils/connectionSecurity';
 import {
     DEFAULT_THRESHOLDS,
     getStorageTone,
@@ -225,9 +226,7 @@ export function ServerBadges({ server, cryptDetailed = false, peerState }: { ser
     // SFTP or SCP: an SSH connection, badged like one.
     const isSsh = isSshProtocol(proto);
     const isPlainFtp = displayProto === 'ftp' && !isSsh;
-    const hasTlsConnection = isFtps || proto === 'ftps' || isSsh;
-    const certUnverified = (isFtps || proto === 'ftps') && server.options?.verifyCert === false;
-    const certVerified = hasTlsConnection && !certUnverified;
+    const security = isFtps || isSsh ? connectionSecurity(server) : undefined;
     const gitHubBadge = proto === 'github' ? getGitHubConnectionBadge(server.options) : null;
     const megaBadge = proto === 'mega' ? getMegaConnectionBadge(server.options) : null;
     const protonBadge = proto === 'proton' ? getProtonConnectionBadge(server.options) : null;
@@ -366,16 +365,16 @@ export function ServerBadges({ server, cryptDetailed = false, peerState }: { ser
                     {bucketEncBadge.label}
                 </span>
             )}
-            {certVerified && (
+            {security?.level === 'secure' && (
                 <span className="text-[10px] px-1 py-0.5 rounded bg-green-100 dark:bg-green-900/40 text-green-600 dark:text-green-400"
-                      title={t('statusBar.secureConnectionTitle', { protocol: isSsh ? 'SSH' : 'TLS' })}>
-                    <ShieldCheck size={10} />
+                      title={t(security.titleKey, { protocol: security.protocol })}>
+                    <security.icon size={10} />
                 </span>
             )}
-            {certUnverified && (
-                <span className="text-[10px] px-1 py-0.5 rounded bg-gray-100 dark:bg-gray-700 text-gray-400 dark:text-gray-500"
-                      title={t('statusBar.insecureConnectionTitle')}>
-                    <ShieldCheck size={10} />
+            {security?.level === 'warning' && (
+                <span className="text-[10px] px-1 py-0.5 rounded bg-amber-100 dark:bg-amber-900/40 text-amber-700 dark:text-amber-400"
+                      role="img" aria-label={t(security.titleKey)} title={t(security.titleKey)}>
+                    <security.icon size={10} />
                 </span>
             )}
             {gitHubBadge && (
