@@ -846,9 +846,9 @@ impl StreamState {
                         return Err("Content block stopped without start".into());
                     }
                     if let Some(input) = self.partial_json.remove(&index) {
+                        // A call without arguments streams one empty delta.
                         self.blocks.get_mut(&index).ok_or("Missing tool block")?["input"] =
-                            serde_json::from_str(&input)
-                                .map_err(|_| "Invalid streamed tool JSON")?;
+                            tool_arguments(&input).ok_or("Invalid streamed tool JSON")?;
                     }
                 }
                 "message_delta" => {

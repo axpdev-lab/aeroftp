@@ -827,7 +827,7 @@ export function formatProviderError(
         hint = t('ai.errorTimeout');
     } else if (errLower.includes('tool use') || errLower.includes('tool_use') || errLower.includes('function calling') || errLower.includes('tools are not supported') || errLower.includes('does not support tools') || errLower.includes('does not support function')) {
         hint = t('ai.errorToolUse');
-    } else if (errLower.includes('tool') && (errLower.includes('not supported') || errLower.includes('not available') || errLower.includes('invalid'))) {
+    } else if (errLower.includes('tool') && (errLower.includes('not supported') || errLower.includes('not available'))) {
         hint = t('ai.errorToolUse');
     } else if (errLower.includes('unauthorized') || errLower.includes('auth')) {
         hint = t('ai.errorAuth');

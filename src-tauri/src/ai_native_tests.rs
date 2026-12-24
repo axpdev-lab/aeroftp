@@ -391,6 +391,31 @@ fn anthropic_stream_retains_signature_redacted_block_and_tool_input() {
 }
 
 #[test]
+fn anthropic_stream_accepts_a_tool_call_without_arguments() {
+    let req = request("anthropic", "claude-opus-5-5");
+    let ingest = |partial: &str| {
+        let mut state = StreamState::default();
+        for event in [
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"c","name":"server_list_saved","input":{}}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":partial}}),
+            json!({"type":"content_block_stop","index":0}),
+            json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":3}}),
+            json!({"type":"message_stop"}),
+        ] {
+            state.ingest(&event, true)?;
+        }
+        Ok::<_, String>(state)
+    };
+    for empty in ["", " "] {
+        let parsed = ingest(empty).unwrap().finish(&req).unwrap();
+        assert_eq!(parsed.tool_calls.unwrap()[0].arguments, json!({}));
+        assert_eq!(parsed.native_turn.unwrap().payload[0]["input"], json!({}));
+    }
+    // Arguments cut in the middle are still an error, never an empty call.
+    assert!(ingest("{\"path\":").is_err());
+}
+
+#[test]
 fn incomplete_responses_never_publish_executable_tools_or_native_state() {
     let req = request("kimi", "kimi-k3");
     let value = json!({"choices":[{"message":{"role":"assistant","content":"partial","tool_calls":[{"id":"c","function":{"name":"inspect","arguments":"{}"}}]},"finish_reason":"length"}]});

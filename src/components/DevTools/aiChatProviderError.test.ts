@@ -1,0 +1,25 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
+
+import { describe, expect, it } from 'vitest';
+import { formatProviderError } from './aiChatUtils';
+
+const hint = (error: string) => formatProviderError(error, key => key).split('\n\n')[1];
+
+describe('the hint of a provider error', () => {
+    it.each([
+        'Invalid streamed tool JSON',
+        'Invalid tool arguments JSON',
+        'HTTP 400: tools.0.name: invalid characters',
+    ])('does not blame the model for a tool call that is not valid: %s', error => {
+        expect(hint(error)).toBe('ai.errorDefault');
+    });
+
+    it.each([
+        'This model does not support tools',
+        'tools are not supported by this model',
+        'tool use is not available for this model',
+    ])('says that the model has no tools: %s', error => {
+        expect(hint(error)).toBe('ai.errorToolUse');
+    });
+});
