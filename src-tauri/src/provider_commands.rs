@@ -88,6 +88,19 @@ struct CachedCryptOverlay {
     generation: u64,
 }
 
+/// Where the overlay of this connection is, while it is closed and its keys
+/// are gone (a hard lock, a tab that came back without it, a profile with no
+/// stored password). It holds no secret: only what the raw-write guard needs
+/// to refuse the writes in that folder and let the others through.
+struct ClosedOverlay {
+    /// The folder as the page places it; empty is the whole remote.
+    scope: String,
+    /// See [`CachedCryptOverlay::provider_roots`].
+    provider_roots: Vec<String>,
+    /// Connection generation it belongs to: another connection forgets it.
+    generation: u64,
+}
+
 /// A compare whose target changed while it scanned (or whose target cannot be
 /// read): refused under the scan-completeness contract, so the page fails
 /// closed (no rows, no executable plan) instead of falling back to a flat
@@ -197,6 +210,8 @@ pub struct ProviderState {
     /// view-only lock. `std::sync::Mutex`: the critical sections are tiny and
     /// never await. Wiped (keys zeroized) on connect/disconnect and hard lock.
     cached_overlay: std::sync::Mutex<Option<CachedCryptOverlay>>,
+    /// The folder of an overlay closed without its keys (see [`ClosedOverlay`]).
+    closed_overlay: std::sync::Mutex<Option<ClosedOverlay>>,
     /// Identity of the owned activation currently installed; guarded by provider lock.
     overlay_activation_id: std::sync::Mutex<Option<String>>,
     /// Bumped on every connection change (connect swap, disconnect, hard lock)
@@ -301,6 +316,7 @@ impl ProviderState {
             quota_cancel: ListingCancelState::new(),
             folder_size_cancel: ListingCancelState::new(),
             cached_overlay: std::sync::Mutex::new(None),
+            closed_overlay: std::sync::Mutex::new(None),
             overlay_activation_id: std::sync::Mutex::new(None),
             connection_generation: Arc::new(AtomicU64::new(0)),
             gui_target_epoch: AtomicU64::new(0),
@@ -888,12 +904,17 @@ impl ProviderState {
             // while the session lists the raw ciphertext names: that tree is
             // not the plaintext one the naming identifies, and a baseline of
             // the plaintext tree must not serve it.
-            if !self.overlay_wrapped.load(Ordering::SeqCst) {
+            // One closed without its keys leaves the raw tree of the server,
+            // the one a connection with no overlay has: its history holds.
+            if self.overlay_closed_without_keys() {
+                serde_json::Value::Null
+            } else if !self.overlay_wrapped.load(Ordering::SeqCst) {
                 return Ok(this_connection());
-            }
-            match self.cached_overlay_naming() {
-                Some(naming) => naming,
-                None => return Ok(this_connection()),
+            } else {
+                match self.cached_overlay_naming() {
+                    Some(naming) => naming,
+                    None => return Ok(this_connection()),
+                }
             }
         } else {
             serde_json::Value::Null
@@ -1048,6 +1069,7 @@ impl ProviderState {
             .ok_or_else(|| ProviderError::TargetChanged.to_string())?;
         let material = if self.active_crypt_overlay.load(Ordering::SeqCst)
             && !self.overlay_wrapped.load(Ordering::SeqCst)
+            && !self.overlay_closed_without_keys()
         {
             None
         } else {
@@ -1295,16 +1317,11 @@ impl ProviderState {
     /// any write that reaches `provider` directly hits the RAW backend and would
     /// inject plaintext content or a cleartext name into the encrypted store,
     /// silently corrupting it. Every command that mutates the remote through the
-    /// raw `ProviderState::provider` (uploads, mkdir, delete, rename, server-copy,
-    /// and the AeroAgent `gui_tools` paths) calls this first and refuses in exactly
-    /// that window. When the overlay is wrapped the write goes through the crypt
-    /// decorator transparently, and when the session is not crypt-capable at all
-    /// this is a no-op.
-    pub fn guard_no_raw_crypt_write(&self, op: &str) -> Result<(), String> {
-        self.guard_no_raw_crypt_write_outside(op, &[])
-    }
-
-    /// Mixed-mode variant of [`Self::guard_no_raw_crypt_write`] (issue #390).
+    /// raw `ProviderState::provider` (uploads, mkdir, rename, server-copy, and the
+    /// AeroAgent tools) calls this first with the paths it writes and refuses in
+    /// exactly that window. When the overlay is wrapped the write goes through the
+    /// crypt decorator transparently, and when the session is not crypt-capable at
+    /// all this is a no-op.
     ///
     /// The refusal exists only to protect the encrypted store, so an edit whose
     /// every endpoint is provably OUTSIDE the overlay anchor touches plaintext
@@ -1313,9 +1330,9 @@ impl ProviderState {
     /// out-of-anchor targets (`encode_plain_target`, EF-01).
     ///
     /// Proving "outside" needs the anchor, which survives a scope-out unwrap in
-    /// the connection-scoped key cache. Anything not provable stays refused:
-    /// no cached anchor (the arm-before-unlock window, or a hard lock that
-    /// invalidated the cache), a whole-remote anchor, a relative path (it
+    /// the connection-scoped key cache, and a lock that wipes the keys in
+    /// [`ClosedOverlay`]. Anything not provable stays refused: no anchor
+    /// known, a whole-remote anchor, a relative path (it
     /// resolves against the raw provider's cwd, which may sit inside), or the
     /// remote root itself. `paths` empty keeps the original fail-closed answer.
     pub fn guard_no_raw_crypt_write_outside(&self, op: &str, paths: &[&str]) -> Result<(), String> {
@@ -1325,13 +1342,17 @@ impl ProviderState {
             return Ok(());
         }
         if !paths.is_empty() {
-            if let Some((scope, roots)) = self.cached_overlay_scope() {
-                if paths
-                    .iter()
-                    .all(|p| Self::path_is_outside_crypt_scope_in_every_spelling(&scope, &roots, p))
-                {
-                    return Ok(());
-                }
+            let anchors: Vec<_> = [self.cached_overlay_scope(), self.closed_overlay_scope()]
+                .into_iter()
+                .flatten()
+                .collect();
+            let outside = |path: &str| {
+                anchors.iter().all(|(scope, roots)| {
+                    Self::path_is_outside_crypt_scope_in_every_spelling(scope, roots, path)
+                })
+            };
+            if !anchors.is_empty() && paths.iter().all(|path| outside(path)) {
+                return Ok(());
             }
         }
         Err(format!(
@@ -1456,6 +1477,51 @@ impl ProviderState {
         self.overlay_wrapped.store(false, Ordering::SeqCst);
     }
 
+    /// Remember the folder of an overlay that is closed on the live connection,
+    /// and refuse the raw writes in it from here on. The caller holds the
+    /// provider lock, so the folder is of the connection `provider_roots` were
+    /// read from. A folder that is not a placed one (`~/docs`) is unknown here:
+    /// the whole remote is refused.
+    fn hold_closed_overlay(&self, scope: &str, provider_roots: Vec<String>) {
+        let scope = if scope.starts_with('/') { scope } else { "" };
+        *self
+            .closed_overlay
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(ClosedOverlay {
+            scope: scope.to_string(),
+            provider_roots,
+            generation: self.connection_generation.load(Ordering::SeqCst),
+        });
+        self.active_crypt_overlay.store(true, Ordering::SeqCst);
+    }
+
+    fn forget_closed_overlay(&self) {
+        *self
+            .closed_overlay
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// Folder and provider roots of the overlay closed without its keys on
+    /// the live connection.
+    fn closed_overlay_scope(&self) -> Option<(String, Vec<String>)> {
+        let live = self.connection_generation.load(Ordering::SeqCst);
+        self.closed_overlay
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .filter(|closed| closed.generation == live)
+            .map(|closed| (closed.scope.clone(), closed.provider_roots.clone()))
+    }
+
+    /// The overlay is closed and nothing here can open it again: the session
+    /// shows the server's own tree.
+    fn overlay_closed_without_keys(&self) -> bool {
+        !self.overlay_wrapped.load(Ordering::SeqCst)
+            && self.cached_overlay_scope().is_none()
+            && self.closed_overlay_scope().is_some()
+    }
+
     /// Store (a clone of) the unlocked overlay keys for the current connection so
     /// a later view-only lock can re-arm without re-deriving. Stamped with the
     /// live generation; a re-arm only proceeds when the generation still matches.
@@ -1465,6 +1531,8 @@ impl ProviderState {
         scope: String,
         kind: String,
     ) {
+        // Open: the keys say where it is from here on.
+        self.forget_closed_overlay();
         let generation = self.connection_generation.load(Ordering::SeqCst);
         if let Ok(mut slot) = self.cached_overlay.lock() {
             *slot = Some(CachedCryptOverlay {
@@ -1544,6 +1612,7 @@ impl ProviderState {
     /// Retire only the overlay activation; the transport is still the same.
     fn clear_overlay_key_cache(&self) {
         self.set_overlay_activation_id(None);
+        self.forget_closed_overlay();
         if let Ok(mut slot) = self.cached_overlay.lock() {
             *slot = None;
         }
@@ -3934,13 +4003,66 @@ where
 /// If the unlock succeeds, `provider_apply_crypt_overlay` marks the session
 /// wrapped. If it fails, the raw-write guard remains active and refuses direct
 /// writes into the still-raw encrypted store until disconnect or retry.
+/// `locked_scope` is the folder of the overlay: with it, the writes outside
+/// that folder go on while it is closed; without it, every raw write is refused.
 /// Answers the GUI target it left, for a page whose attempt then goes no further.
 #[tauri::command]
 pub async fn provider_arm_crypt_capability(
     state: State<'_, ProviderState>,
     expected_generation: Option<u64>,
+    locked_scope: Option<String>,
 ) -> Result<u64, String> {
+    if let Some(scope) = locked_scope.as_deref() {
+        return close_overlay_folder(&state, scope, expected_generation).await;
+    }
     provider_arm_crypt_capability_inner(&state, expected_generation).await
+}
+
+/// Body of [`provider_arm_crypt_capability`] with a folder. On a connection
+/// with no overlay on it, only that folder closes: what the session reads does
+/// not change, so nothing waits for a transfer and the GUI target stays.
+async fn close_overlay_folder(
+    state: &ProviderState,
+    scope: &str,
+    expected_generation: Option<u64>,
+) -> Result<u64, String> {
+    let applied = close_overlay_at(state, scope, Duration::from_secs(30), || {
+        ensure_overlay_connection_generation(state, expected_generation)
+    })
+    .await?;
+    if applied {
+        return provider_arm_crypt_capability_inner(state, expected_generation).await;
+    }
+    Ok(state.gui_target_epoch.load(Ordering::SeqCst))
+}
+
+/// Refuse the raw writes in `scope` from here on, before what comes after
+/// (taking the overlay off, wiping its keys), which waits for the transfers and
+/// may give up. `still_ours` is asked under the provider lock, which a
+/// connection change holds, so the folder is never held for another connection.
+/// Answers whether an overlay is on the provider: its writes are encrypted, and
+/// go on until it is taken off.
+async fn close_overlay_at(
+    state: &ProviderState,
+    scope: &str,
+    wait: Duration,
+    still_ours: impl FnOnce() -> Result<(), String>,
+) -> Result<bool, String> {
+    let mut guard = tokio::time::timeout(wait, state.provider.lock())
+        .await
+        .map_err(|_| {
+            "The connection is busy; the overlay was not changed. Try again".to_string()
+        })?;
+    still_ours()?;
+    let roots = crate::crypt_overlay_provider::provider_roots_of(&mut guard);
+    state.hold_closed_overlay(scope, roots);
+    let applied = guard.as_mut().is_some_and(|provider| {
+        crate::crypt_overlay_provider::is_crypt_overlay_provider(provider.as_mut())
+    });
+    if !applied {
+        state.overlay_wrapped.store(false, Ordering::SeqCst);
+    }
+    Ok(applied)
 }
 
 async fn provider_arm_crypt_capability_inner(
@@ -4280,6 +4402,9 @@ async fn provider_apply_crypt_overlay_inner(
                 // secrets) so a support session can tell a wrong password from a
                 // config gap from a missing profile id.
                 warn!("crypt overlay unlock failed (kind={}): {}", binding.kind, e);
+                // The attempt takes off the overlay there was before it reads
+                // anything: the provider is the raw one now.
+                state.overlay_wrapped.store(false, Ordering::SeqCst);
                 // The target moved, and an overlay there was is off: what is
                 // open now is what this attempt left, for its own cleanup.
                 state.set_overlay_activation_id(params.activation_id);
@@ -4431,6 +4556,10 @@ pub async fn crypt_generate_keyfile(path: String) -> Result<(), String> {
 /// lock that wants an instant re-arm uses [`provider_lock_crypt_overlay`]
 /// instead, which keeps the cache. Idempotent.
 ///
+/// `locked_scope`: the overlay is closed, not removed. The raw writes in that
+/// folder stay refused and the others go on, in this one step: with `full` the
+/// keys are wiped as before and only the folder is remembered.
+///
 /// Answers the GUI target it left, for a page that goes on with it; `None`
 /// from a scoped cleanup that found another activation and took nothing off.
 #[tauri::command]
@@ -4440,16 +4569,20 @@ pub async fn provider_clear_crypt_overlay(
     expected_generation: Option<u64>,
     activation_id: Option<String>,
     expected_gui_target: Option<u64>,
+    locked_scope: Option<String>,
 ) -> Result<Option<u64>, String> {
     match (expected_generation, activation_id) {
         (Some(generation), Some(id)) => {
             discard_crypt_activation_inner(&state, generation, &id).await
         }
-        (None, None) => {
-            clear_crypt_overlay_inner(&state, full.unwrap_or(false), expected_gui_target)
-                .await
-                .map(|cleared| Some(cleared.gui_target))
-        }
+        (None, None) => clear_crypt_overlay_inner(
+            &state,
+            full.unwrap_or(false),
+            expected_gui_target,
+            locked_scope.as_deref(),
+        )
+        .await
+        .map(|cleared| Some(cleared.gui_target)),
         _ => Err(
             "Scoped overlay cleanup requires both connection generation and activation identity"
                 .to_string(),
@@ -4494,7 +4627,12 @@ async fn discard_crypt_activation_with_wait(
     state.advance_gui_target();
     state.overlay_wrapped.store(false, Ordering::SeqCst);
     if crate::crypt_overlay_provider::clear_overlay_in_place(&mut guard) {
+        // Its folder is known also without the keys.
+        let folder = state.cached_overlay_scope();
         state.clear_overlay_key_cache();
+        if let Some((scope, roots)) = folder {
+            state.hold_closed_overlay(&scope, roots);
+        }
     } else {
         // An attempt that failed to unlock: the cached keys are not its own.
         state.set_overlay_activation_id(None);
@@ -4517,8 +4655,21 @@ async fn clear_crypt_overlay_inner(
     state: &ProviderState,
     full: bool,
     expected_gui_target: Option<u64>,
+    locked_scope: Option<&str>,
 ) -> Result<OverlayCleared, String> {
-    clear_crypt_overlay_with_wait(state, full, expected_gui_target, Duration::from_secs(30)).await
+    let wait = Duration::from_secs(30);
+    let started = std::time::Instant::now();
+    state.ensure_gui_target(expected_gui_target)?;
+    if let Some(scope) = locked_scope {
+        state.cancel_storage_reads();
+        close_overlay_at(state, scope, wait, || {
+            state.ensure_gui_target(expected_gui_target)
+        })
+        .await?;
+    }
+    // One wait for the two steps.
+    let left = wait.saturating_sub(started.elapsed());
+    clear_crypt_overlay_with_wait(state, full, expected_gui_target, left, locked_scope).await
 }
 
 /// A busy timeout is an error, not `removed: false` (no overlay was present).
@@ -4527,6 +4678,7 @@ async fn clear_crypt_overlay_with_wait(
     full: bool,
     expected_gui_target: Option<u64>,
     wait: Duration,
+    locked_scope: Option<&str>,
 ) -> Result<OverlayCleared, String> {
     state.ensure_gui_target(expected_gui_target)?;
     state.cancel_storage_reads();
@@ -4534,13 +4686,20 @@ async fn clear_crypt_overlay_with_wait(
     state.ensure_gui_target(expected_gui_target)?;
     let mut guard = state.provider.lock().await;
     state.advance_gui_target();
+    // Before the overlay is off: a write checked from here on is a raw one.
+    state.overlay_wrapped.store(false, Ordering::SeqCst);
     let removed = crate::crypt_overlay_provider::clear_overlay_in_place(&mut guard);
     state.set_overlay_activation_id(None);
     if full {
         state.invalidate_overlay_key_cache();
+    }
+    if let Some(scope) = locked_scope {
+        // Again after the keys went, on the generation they left.
+        let roots = crate::crypt_overlay_provider::provider_roots_of(&mut guard);
+        state.hold_closed_overlay(scope, roots);
+    } else if full {
         state.active_crypt_overlay.store(false, Ordering::SeqCst);
     }
-    state.overlay_wrapped.store(false, Ordering::SeqCst);
     Ok(OverlayCleared {
         removed,
         gui_target: state.gui_target_epoch.load(Ordering::SeqCst),
@@ -4621,6 +4780,7 @@ async fn provider_rearm_cached_crypt_overlay_inner(
     let wrapped = crate::crypt_overlay_provider::CryptOverlayProvider::new(raw, keys, &scope);
     *guard = Some(Box::new(wrapped));
     state.set_overlay_activation_id(None);
+    state.forget_closed_overlay();
     state.active_crypt_overlay.store(true, Ordering::SeqCst);
     state.overlay_wrapped.store(true, Ordering::SeqCst);
     drop(guard);
@@ -9532,7 +9692,7 @@ async fn upload_file_for_ipc<R: tauri::Runtime>(
     // itself resumes efficiently for key-auth SFTP). Crypt overlay providers
     // report supports_resume_upload_append()=false, so a crypt-bound upload
     // writes no record and always re-encrypts whole (fail-safe), and
-    // guard_no_raw_crypt_write above already blocks an unwrapped crypt store.
+    // The raw-write guard above already blocks an unwrapped crypt store.
     // The ticket of a whole upload is held across the DAG upload below and
     // completed after its success; the GitHub branch plans nothing.
     let resume_ticket = if !is_plain_github_provider(provider.as_mut()) {
@@ -10385,7 +10545,7 @@ pub async fn provider_gui_overlay_epoch(state: State<'_, ProviderState>) -> Resu
 /// answered when the dialog opened: a tab switch or reconnect since then makes
 /// the path belong to another server, so the change is refused.
 ///
-/// No `guard_no_raw_crypt_write`: that guard keeps plaintext content and names
+/// No `guard_no_raw_crypt_write_outside`: that guard keeps plaintext content and names
 /// out of an encrypted store, and a mode change writes neither. With the
 /// overlay wrapped the decorator maps the path; unwrapped, the panel lists the
 /// raw names and the path is one of them.
@@ -11746,6 +11906,7 @@ pub async fn provider_import_link(
     dest: String,
 ) -> Result<(), String> {
     let mut provider_guard = state.provider.lock().await;
+    state.guard_no_raw_crypt_write_outside("Import link", &[&dest])?;
     let provider = provider_guard
         .as_mut()
         .ok_or_else(|| "Not connected to any provider".to_string())?;
@@ -13592,6 +13753,8 @@ pub async fn zoho_create_native_document(
         .downcast_mut::<crate::providers::zoho_workdrive::ZohoWorkdriveProvider>()
         .ok_or_else(|| "Failed to access Zoho WorkDrive provider".to_string())?;
 
+    let document = format!("{}/{name}", folder_path.trim_end_matches('/'));
+    state.guard_no_raw_crypt_write_outside("Create document", &[&document])?;
     zoho.create_native_document(&name, &doc_type, &folder_path)
         .await
         .map_err(|e| format!("Failed to create native document: {}", e))
@@ -14916,6 +15079,7 @@ pub async fn filelu_remote_url_upload(
         .as_any_mut()
         .downcast_mut::<crate::providers::filelu::FileLuProvider>()
         .ok_or_else(|| "FileLu downcast failed".to_string())?;
+    state.guard_no_raw_crypt_write_outside("Upload", &[&dest_path])?;
     fl.remote_url_upload(&remote_url, &dest_path)
         .await
         .map_err(|e| e.to_string())
@@ -15779,6 +15943,7 @@ pub async fn gitlab_batch_upload(
             .map_err(|e| format!("Failed to read {}: {}", local_path, e))?;
         let content_b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &data);
         let clean_path = remote_path.trim_start_matches('/');
+        state.guard_no_raw_crypt_write_outside("Upload", &[&format!("/{clean_path}")])?;
         // Check if file exists to determine create vs update
         let action = if gitlab.exists(clean_path).await.unwrap_or(false) {
             "update"
@@ -16900,7 +17065,9 @@ pub async fn github_batch_upload(
         let data = tokio::fs::read(local_path)
             .await
             .map_err(|e| format!("Failed to read {}: {}", local_path, e))?;
-        additions.push((remote_path.trim_start_matches('/').to_string(), data));
+        let clean_path = remote_path.trim_start_matches('/');
+        state.guard_no_raw_crypt_write_outside("Upload", &[&format!("/{clean_path}")])?;
+        additions.push((clean_path.to_string(), data));
     }
 
     let oid = github
@@ -19820,7 +19987,7 @@ mod tests {
             .unwrap();
         assert_eq!(state.connection_generation.load(Ordering::SeqCst), 0);
         assert!(state.pin_gui_target(Some(0)).await.is_err());
-        clear_crypt_overlay_with_wait(&state, false, None, Duration::from_secs(1))
+        clear_crypt_overlay_with_wait(&state, false, None, Duration::from_secs(1), None)
             .await
             .unwrap();
         assert_eq!(state.connection_generation.load(Ordering::SeqCst), 0);
@@ -23512,20 +23679,24 @@ mod tests {
         let state = ProviderState::new();
 
         // Not crypt-capable at all: a raw write is fine (no overlay to corrupt).
-        assert!(state.guard_no_raw_crypt_write("Upload").is_ok());
+        assert!(state
+            .guard_no_raw_crypt_write_outside("Upload", &[])
+            .is_ok());
 
         // Crypt-capable AND wrapped: the live provider IS the crypt decorator, so
         // the write is mapped/encrypted transparently. Allowed.
         state.active_crypt_overlay.store(true, Ordering::SeqCst);
         state.overlay_wrapped.store(true, Ordering::SeqCst);
-        assert!(state.guard_no_raw_crypt_write("Upload").is_ok());
+        assert!(state
+            .guard_no_raw_crypt_write_outside("Upload", &[])
+            .is_ok());
 
         // Crypt-capable but UNWRAPPED (badge locked / stepped outside the
         // encrypted scope): a direct write hits the raw backend and would inject
         // plaintext into the encrypted store. Must fail closed.
         state.overlay_wrapped.store(false, Ordering::SeqCst);
         let err = state
-            .guard_no_raw_crypt_write("Upload")
+            .guard_no_raw_crypt_write_outside("Upload", &[])
             .expect_err("unwrapped crypt-capable session must refuse a raw write");
         assert!(
             err.contains("crypt overlay"),
@@ -23534,7 +23705,9 @@ mod tests {
 
         // Clearing capability re-opens the raw path (e.g. after disconnect).
         state.active_crypt_overlay.store(false, Ordering::SeqCst);
-        assert!(state.guard_no_raw_crypt_write("Upload").is_ok());
+        assert!(state
+            .guard_no_raw_crypt_write_outside("Upload", &[])
+            .is_ok());
     }
 
     #[test]
@@ -23723,7 +23896,9 @@ mod tests {
             .is_err());
 
         // The no-path form is unchanged: still fail-closed.
-        assert!(state.guard_no_raw_crypt_write("Upload").is_err());
+        assert!(state
+            .guard_no_raw_crypt_write_outside("Upload", &[])
+            .is_err());
 
         // A hard lock invalidates the cache, so nothing is provable again.
         state.invalidate_overlay_key_cache();
@@ -23736,11 +23911,13 @@ mod tests {
     fn arm_crypt_capability_fails_closed_until_wrapped() {
         let state = ProviderState::new();
 
-        assert!(state.guard_no_raw_crypt_write("Upload").is_ok());
+        assert!(state
+            .guard_no_raw_crypt_write_outside("Upload", &[])
+            .is_ok());
 
         state.arm_crypt_capability();
         let err = state
-            .guard_no_raw_crypt_write("Upload")
+            .guard_no_raw_crypt_write_outside("Upload", &[])
             .expect_err("armed crypt-capable session must refuse raw writes until wrapped");
         assert!(
             err.contains("crypt overlay"),
@@ -23748,7 +23925,9 @@ mod tests {
         );
 
         state.overlay_wrapped.store(true, Ordering::SeqCst);
-        assert!(state.guard_no_raw_crypt_write("Upload").is_ok());
+        assert!(state
+            .guard_no_raw_crypt_write_outside("Upload", &[])
+            .is_ok());
     }
 
     #[test]
@@ -25932,7 +26111,7 @@ mod tests {
                     provider_lock_crypt_overlay(app.state()).await.unwrap();
                 }
                 _ => {
-                    clear_crypt_overlay_with_wait(&state, true, None, Duration::from_secs(1))
+                    clear_crypt_overlay_with_wait(&state, true, None, Duration::from_secs(1), None)
                         .await
                         .unwrap();
                 }
@@ -29276,7 +29455,7 @@ mod tests {
         let state = stall_state(StallProvider::default());
         let removed = assert_teardown_cancels_storage_reads(
             &state,
-            clear_crypt_overlay_inner(&state, true, None),
+            clear_crypt_overlay_inner(&state, true, None, None),
         )
         .await;
         assert!(!removed.unwrap().removed, "no overlay was applied");
@@ -34147,7 +34326,7 @@ mod overlay_activation_generation_tests {
             serde_json::to_value(&rearm).unwrap()["guiOverlayEpoch"],
             serde_json::json!(rearm.gui_overlay_epoch)
         );
-        clear_crypt_overlay_with_wait(&state, true, None, Duration::from_secs(5))
+        clear_crypt_overlay_with_wait(&state, true, None, Duration::from_secs(5), None)
             .await
             .unwrap();
         assert_ne!(rearm.gui_overlay_epoch, state.gui_overlay_epoch());
@@ -34211,6 +34390,406 @@ mod overlay_activation_generation_tests {
             .await
             .unwrap();
         assert!(state.active_crypt_overlay.load(Ordering::SeqCst));
+    }
+}
+
+/// The folder of an overlay that is closed and whose keys are gone.
+#[cfg(test)]
+mod closed_overlay_folder_tests {
+    use super::*;
+    use crate::crypt_overlay_provider::tests::{NextcloudStandIn, NC_ROOT};
+
+    const IN: &str = "/Docs/Vault";
+
+    /// A session on the files root of a server that reads `/Docs` in two
+    /// spellings, with nothing on it.
+    async fn session() -> (NextcloudStandIn, ProviderState) {
+        let server =
+            NextcloudStandIn::start(&[("Docs", true), ("Docs/Vault", true), ("Plain", true)]).await;
+        let url = format!("{}{NC_ROOT}", server.origin);
+        let state = ProviderState::new();
+        *state.provider.lock().await = Some(Box::new(server.provider_at(&url, None).await));
+        (server, state)
+    }
+
+    async fn unlock(state: &ProviderState) {
+        let params: ApplyCryptOverlayParams = serde_json::from_value(serde_json::json!({
+            "kind": "rclone-crypt", "password": "synthetic-test-only", "remoteScope": IN
+        }))
+        .unwrap();
+        provider_apply_crypt_overlay_inner(state, params)
+            .await
+            .expect("setup: the overlay did not open");
+        assert!(
+            state.cached_overlay_for_rearm().is_some(),
+            "setup: the overlay left no keys to wipe"
+        );
+    }
+
+    fn writes(state: &ProviderState, path: &str) -> bool {
+        state
+            .guard_no_raw_crypt_write_outside("Upload", &[path])
+            .is_ok()
+    }
+
+    /// Refused in the folder and above it, in the spellings of the server;
+    /// every other folder is written as before.
+    fn assert_closed(state: &ProviderState, how: &str) {
+        let full = NC_ROOT.trim_end_matches('/');
+        for path in [
+            IN.to_string(),
+            format!("{IN}/x.txt"),
+            format!("{full}{IN}/x.txt"),
+            "/docs/VAULT/x.txt".into(),
+        ] {
+            assert!(!writes(state, &path), "{how}: written inside: {path}");
+        }
+        for path in ["/Docs".to_string(), format!("{full}/Docs"), "/".into()] {
+            assert!(
+                !writes(state, &path),
+                "{how}: a folder above was written: {path}"
+            );
+        }
+        for path in [
+            "/Plain/x.txt".to_string(),
+            "/Docs/x.txt".into(),
+            format!("{full}/Plain/x.txt"),
+        ] {
+            assert!(writes(state, &path), "{how}: refused outside: {path}");
+        }
+        assert!(
+            !writes(state, "x.txt"),
+            "{how}: a relative path was written"
+        );
+        assert!(
+            state
+                .guard_no_raw_crypt_write_outside("Rename", &["/Plain/x.txt", "/Docs/Vault/x.txt"])
+                .is_err(),
+            "{how}: a file was moved inside"
+        );
+    }
+
+    /// The lock of the menu: the keys go, the folder stays closed, the rest of
+    /// the server is written.
+    #[tokio::test]
+    async fn a_lock_that_wipes_the_keys_refuses_the_writes_in_its_folder_only() {
+        let (_server, state) = session().await;
+        unlock(&state).await;
+        let cleared = clear_crypt_overlay_inner(&state, true, None, Some(IN))
+            .await
+            .unwrap();
+        assert!(cleared.removed);
+        assert_eq!(
+            cleared.gui_target,
+            state.gui_target_epoch.load(Ordering::SeqCst)
+        );
+        assert!(
+            state.cached_overlay_for_rearm().is_none(),
+            "the keys stayed"
+        );
+        assert_closed(&state, "lock");
+    }
+
+    /// Without a folder the overlay is removed, as before: nothing is refused.
+    #[tokio::test]
+    async fn a_clear_with_no_folder_leaves_nothing_closed() {
+        let (_server, state) = session().await;
+        unlock(&state).await;
+        clear_crypt_overlay_inner(&state, true, None, Some(IN))
+            .await
+            .unwrap();
+        clear_crypt_overlay_inner(&state, true, None, None)
+            .await
+            .unwrap();
+        assert!(writes(&state, "/Docs/Vault/x.txt"));
+        assert!(state.closed_overlay_scope().is_none());
+    }
+
+    /// A connection of a profile whose overlay nobody can open here: its
+    /// folder closes at once, also with a transfer running, and the page keeps
+    /// its target.
+    #[tokio::test]
+    async fn a_connection_never_unlocked_closes_its_folder_without_waiting_for_a_transfer() {
+        let (_server, state) = session().await;
+        let transfer = state.transfer_owner_gate.read().await;
+        let target = state.gui_target_epoch.load(Ordering::SeqCst);
+        let left = tokio::time::timeout(
+            Duration::from_secs(5),
+            close_overlay_folder(&state, IN, Some(0)),
+        )
+        .await
+        .expect("closing the folder waited for the transfer")
+        .unwrap();
+        assert_eq!(left, target);
+        assert_eq!(state.gui_target_epoch.load(Ordering::SeqCst), target);
+        drop(transfer);
+        assert_closed(&state, "connect");
+    }
+
+    /// A folder the page could not place, or the whole account, is everywhere.
+    #[tokio::test]
+    async fn a_folder_that_is_not_placed_closes_the_whole_server() {
+        for scope in ["", "/", "~/Vault", "Vault"] {
+            let (_server, state) = session().await;
+            close_overlay_folder(&state, scope, None).await.unwrap();
+            assert!(!writes(&state, "/Plain/x.txt"), "written with {scope:?}");
+        }
+    }
+
+    /// The folder is of its connection: a request made for the one before
+    /// closes nothing, and another connection does not know it.
+    #[tokio::test]
+    async fn another_connection_forgets_the_closed_folder() {
+        let (_server, state) = session().await;
+        close_overlay_folder(&state, IN, Some(0)).await.unwrap();
+        assert!(state.closed_overlay_scope().is_some(), "setup: not closed");
+        state.connection_generation.fetch_add(1, Ordering::SeqCst);
+        assert!(state.closed_overlay_scope().is_none());
+
+        let (_server, state) = session().await;
+        close_overlay_folder(&state, IN, Some(0)).await.unwrap();
+        {
+            let mut slot = state.provider.lock().await;
+            state.clear_slot(&mut slot).await;
+        }
+        assert!(writes(&state, "/Docs/Vault/x.txt"));
+
+        let (_server, state) = session().await;
+        let error = close_overlay_folder(&state, IN, Some(9)).await.unwrap_err();
+        assert!(error.starts_with(CONNECTION_CHANGED_MARKER), "{error}");
+        assert!(writes(&state, "/Docs/Vault/x.txt"));
+        let error = clear_crypt_overlay_inner(&state, true, Some(99), Some(IN))
+            .await
+            .unwrap_err();
+        assert!(error.contains(CONNECTION_CHANGED_MARKER), "{error}");
+        assert!(writes(&state, "/Docs/Vault/x.txt"));
+    }
+
+    /// The unlock opens the folder again, and from there the keys say where it
+    /// is: a view-only lock closes it, a re-arm opens it.
+    #[tokio::test]
+    async fn an_unlock_opens_the_closed_folder_again() {
+        let (_server, state) = session().await;
+        close_overlay_folder(&state, IN, None).await.unwrap();
+        assert_closed(&state, "before the unlock");
+        unlock(&state).await;
+        assert!(
+            writes(&state, "/Docs/Vault/x.txt"),
+            "still refused once open"
+        );
+        assert!(state.closed_overlay_scope().is_none());
+        // Left for a folder outside: set aside with its keys, in one step.
+        clear_crypt_overlay_inner(&state, false, None, Some(IN))
+            .await
+            .unwrap();
+        assert!(state.cached_overlay_for_rearm().is_some());
+        assert_closed(&state, "set aside");
+        provider_rearm_cached_crypt_overlay_inner(&state)
+            .await
+            .unwrap();
+        assert!(
+            writes(&state, "/Docs/Vault/x.txt"),
+            "still refused once back"
+        );
+        assert!(state.closed_overlay_scope().is_none());
+    }
+
+    /// A lock that gives up on a running transfer leaves the overlay on: the
+    /// writes are still encrypted, so none is refused and none is raw.
+    #[tokio::test]
+    async fn a_lock_that_gives_up_leaves_the_overlay_on() {
+        let (_server, state) = session().await;
+        unlock(&state).await;
+        let transfer = state.transfer_owner_gate.read().await;
+        assert!(
+            close_overlay_at(&state, IN, Duration::from_secs(5), || Ok(()))
+                .await
+                .unwrap(),
+            "an applied overlay was read as off"
+        );
+        let error =
+            clear_crypt_overlay_with_wait(&state, true, None, Duration::from_millis(10), Some(IN))
+                .await
+                .unwrap_err();
+        assert!(error.contains("not changed"), "{error}");
+        drop(transfer);
+        assert!(crate::crypt_overlay_provider::is_crypt_overlay_provider(
+            state.provider.lock().await.as_mut().unwrap().as_mut()
+        ));
+        assert!(writes(&state, "/Docs/Vault/x.txt"));
+    }
+
+    /// Closed without its keys, the session reads the tree of the server that a
+    /// connection with no overlay reads: the same target, with its history.
+    #[tokio::test]
+    async fn a_folder_closed_without_its_keys_keeps_the_identity_of_the_server() {
+        let (github, _) =
+            crate::providers::github::GitHubProvider::on_main_and_on_its_working_branch_for_test();
+        let state = ProviderState::new();
+        install_connected_provider(&state, Box::new(github), Some("gh".into()), None)
+            .await
+            .unwrap();
+        let plain = state.gui_target_identity(true).await.unwrap();
+        assert!(!plain.starts_with("target-v1:connection:"), "{plain}");
+        close_overlay_folder(&state, IN, None).await.unwrap();
+        assert_eq!(state.gui_target_identity(true).await.unwrap(), plain);
+    }
+
+    /// A command that was not on the list of the guarded ones, run for real.
+    #[tokio::test]
+    async fn an_import_from_a_link_does_not_write_in_the_closed_folder() {
+        use tauri::Manager;
+        let (_server, state) = session().await;
+        close_overlay_folder(&state, IN, None).await.unwrap();
+        let app = tauri::test::mock_app();
+        app.manage(state);
+        let import = |dest: &str| provider_import_link(app.state(), "link".into(), dest.into());
+        let error = import("/Docs/Vault/x.txt").await.unwrap_err();
+        assert!(error.contains("crypt overlay"), "{error}");
+        let error = import("/Plain/x.txt").await.unwrap_err();
+        assert!(error.contains("does not support"), "{error}");
+    }
+
+    /// The commands that put content or names on the live connection, each
+    /// with what it writes with: the guard is asked before.
+    #[test]
+    fn every_road_that_writes_on_the_live_connection_asks_the_guard_first() {
+        let (commands, _) = include_str!("provider_commands.rs")
+            .split_once("mod closed_overlay_folder_tests")
+            .unwrap();
+        let lib = include_str!("lib.rs");
+        let agent = include_str!("ai_core/tauri_impl.rs");
+        let tools = include_str!("ai_core/gui_tools.rs");
+        let ask = ".guard_no_raw_crypt_write_outside(";
+        let agent_ask = "Self::guard_raw_write(app, ";
+        let tools_ask = "guard_no_raw_crypt_write(&state, ";
+        for (source, road, guard, write) in [
+            (
+                commands,
+                "async fn upload_file_for_ipc<",
+                ask,
+                "state.provider.lock()",
+            ),
+            (commands, "async fn mkdir_for_ipc(", ask, ".mkdir("),
+            (
+                commands,
+                "pub async fn provider_upload_folder(",
+                ask,
+                "provider_upload_folder_inner(",
+            ),
+            (
+                commands,
+                "pub async fn provider_upload_files_batch(",
+                ask,
+                "state.provider.clone()",
+            ),
+            (commands, "pub async fn provider_rename(", ask, ".rename("),
+            (
+                commands,
+                "async fn run_server_copy(",
+                ask,
+                "execute_copy_dag(",
+            ),
+            (
+                commands,
+                "pub async fn provider_import_link(",
+                ask,
+                ".import_link(",
+            ),
+            (
+                commands,
+                "pub async fn zoho_create_native_document(",
+                ask,
+                ".create_native_document(",
+            ),
+            (
+                commands,
+                "pub async fn filelu_remote_url_upload(",
+                ask,
+                ".remote_url_upload(",
+            ),
+            (
+                commands,
+                "pub async fn gitlab_batch_upload(",
+                ask,
+                "actions.push(",
+            ),
+            (
+                commands,
+                "pub async fn github_batch_upload(",
+                ask,
+                "additions.push(",
+            ),
+            (
+                include_str!("provider_bulk_commands.rs"),
+                "async fn sync_transfer_bulk(",
+                ask,
+                "bulk_support(state)",
+            ),
+            (
+                include_str!("vault_remote.rs"),
+                "pub async fn vault_v2_upload_remote(",
+                ask,
+                ".upload(",
+            ),
+            (lib, "async fn upload_file_for_ipc<", ask, ".upload("),
+            (
+                lib,
+                "async fn write_remote_file_from_editor(",
+                ask,
+                ".upload(",
+            ),
+            (lib, "async fn sync_ec_upload_remote_file(", ask, ".upload("),
+            (lib, "async fn restore_sync_snapshot_cmd(", ask, ".upload("),
+            (
+                lib,
+                "async fn sync_backup_archive_remote_for_ipc(",
+                ask,
+                "archive_remote(",
+            ),
+            (
+                agent,
+                "    async fn upload_from_bytes(",
+                agent_ask,
+                "upload_provider_bytes(",
+            ),
+            (agent, "    async fn upload(", agent_ask, ".upload("),
+            (
+                agent,
+                "    async fn upload_bulk(",
+                agent_ask,
+                "provider_upload_bulk(",
+            ),
+            (agent, "    async fn mkdir(", agent_ask, ".mkdir("),
+            (agent, "    async fn rename(", agent_ask, ".rename("),
+            (agent, "    async fn replace(", agent_ask, ".replace("),
+            (
+                tools,
+                "        \"upload_files\" => {",
+                tools_ask,
+                "upload_one_file(",
+            ),
+            (
+                tools,
+                "        \"remote_edit\" => {",
+                tools_ask,
+                "publish_remote_edit(",
+            ),
+        ] {
+            let start = source
+                .find(road)
+                .unwrap_or_else(|| panic!("setup: no {road}"));
+            let indent = " ".repeat(road.len() - road.trim_start().len());
+            let body = &source[start + road.len()..];
+            let body = &body[..body.find(&format!("\n{indent}}}\n")).unwrap()];
+            let write = body
+                .find(write)
+                .unwrap_or_else(|| panic!("setup: {road} has no {write}"));
+            assert!(
+                body[..write].contains(guard),
+                "{road} writes without asking"
+            );
+        }
     }
 }
 
@@ -34287,6 +34866,10 @@ mod overlay_activation_discard_tests {
         assert!(!state.overlay_wrapped.load(Ordering::SeqCst));
         assert!(state.active_crypt_overlay.load(Ordering::SeqCst));
         assert!(state.cached_overlay_for_rearm().is_none());
+        // Its folder is still known, without the keys: refused there only.
+        let upload = |path: &str| state.guard_no_raw_crypt_write_outside("Upload", &[path]);
+        assert!(upload("/Crypt/x.txt").is_err());
+        assert!(upload("/Other/x.txt").is_ok());
     }
 
     #[tokio::test]
@@ -34339,6 +34922,10 @@ mod overlay_activation_discard_tests {
             .expect_err("setup: the overlay was unlocked");
         let failed = state.gui_target_epoch.load(Ordering::SeqCst);
         assert_ne!(failed, before, "setup: the attempt never got to the target");
+        // It took the overlay off before it failed: a write now is a raw one.
+        assert!(state
+            .guard_no_raw_crypt_write_outside("Upload", &["/Crypt/x.txt"])
+            .is_err());
         let left = discard_crypt_activation_inner(&state, 0, "new")
             .await
             .unwrap()
@@ -35568,7 +36155,7 @@ mod restored_transfer_owner_tests {
             .unwrap();
         let other = state.clone();
         let mut lock =
-            tokio::spawn(async move { clear_crypt_overlay_inner(&other, false, None).await });
+            tokio::spawn(async move { clear_crypt_overlay_inner(&other, false, None, None).await });
         assert!(tokio::time::timeout(Duration::from_millis(30), &mut lock)
             .await
             .is_err());
@@ -35643,15 +36230,16 @@ mod restored_transfer_owner_tests {
             .pin_transfer_owner(Some(0), Some("A"), true, Some("/Crypt"), "/Crypt/file")
             .await
             .unwrap();
-        let error = clear_crypt_overlay_with_wait(&state, true, None, Duration::from_millis(10))
-            .await
-            .unwrap_err();
+        let error =
+            clear_crypt_overlay_with_wait(&state, true, None, Duration::from_millis(10), None)
+                .await
+                .unwrap_err();
         assert!(error.contains("not changed"));
         assert!(state.overlay_wrapped.load(Ordering::SeqCst));
         assert_eq!(state.connection_generation.load(Ordering::SeqCst), 0);
         drop(pin);
         assert!(
-            clear_crypt_overlay_with_wait(&state, true, None, Duration::from_millis(10))
+            clear_crypt_overlay_with_wait(&state, true, None, Duration::from_millis(10), None)
                 .await
                 .is_ok()
         );
@@ -37784,7 +38372,7 @@ mod connect_install_cancel_tests {
             provider_disconnect_inner(&state, Some(generation), Some(turn), |_| async {})
                 .await
                 .expect_err("an older generation hid the refusal"),
-            clear_crypt_overlay_inner(&state, false, Some(turn))
+            clear_crypt_overlay_inner(&state, false, Some(turn), None)
                 .await
                 .unwrap_err(),
         ] {
@@ -38045,7 +38633,7 @@ mod connect_install_cancel_tests {
     async fn an_overlay_clear_answers_the_target_it_left() {
         let state = ProviderState::new();
         let turn = state.gui_target_epoch.load(Ordering::SeqCst);
-        let left = clear_crypt_overlay_inner(&state, false, Some(turn))
+        let left = clear_crypt_overlay_inner(&state, false, Some(turn), None)
             .await
             .unwrap()
             .gui_target;

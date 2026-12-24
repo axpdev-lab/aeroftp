@@ -1236,12 +1236,7 @@ impl CryptOverlayProvider {
     /// out. The raw-write guard reads a path in every spelling with these
     /// while the overlay is set aside.
     pub fn provider_roots(&self) -> Vec<String> {
-        let mut roots = vec![norm_anchor(&self.inner.canonical_path("/"))];
-        roots.extend(self.inner.root_aliases().iter().map(|r| norm_anchor(r)));
-        roots.retain(|r| !r.is_empty());
-        roots.sort();
-        roots.dedup();
-        roots
+        raw_provider_roots(self.inner.as_ref())
     }
 
     /// Borrow the unlocked overlay keys. Used only by the connection-scoped key
@@ -4722,6 +4717,28 @@ pub async fn apply_overlay_in_place(
         has_current_marker: outcome.has_current_marker,
         gui_target: None,
     })
+}
+
+/// [`CryptOverlayProvider::provider_roots`] for the raw provider itself.
+fn raw_provider_roots(provider: &dyn StorageProvider) -> Vec<String> {
+    let mut roots = vec![norm_anchor(&provider.canonical_path("/"))];
+    roots.extend(provider.root_aliases().iter().map(|r| norm_anchor(r)));
+    roots.retain(|r| !r.is_empty());
+    roots.sort();
+    roots.dedup();
+    roots
+}
+
+/// The roots of the provider in a live slot, with an overlay on it or not:
+/// none when the slot is empty.
+pub(crate) fn provider_roots_of(slot: &mut Option<Box<dyn StorageProvider>>) -> Vec<String> {
+    let Some(provider) = slot.as_mut() else {
+        return Vec::new();
+    };
+    if let Some(overlay) = provider.as_any_mut().downcast_mut::<CryptOverlayProvider>() {
+        return overlay.provider_roots();
+    }
+    raw_provider_roots(&**provider)
 }
 
 /// Revert a live provider slot to its raw inner when it currently holds a

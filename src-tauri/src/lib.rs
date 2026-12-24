@@ -5763,6 +5763,7 @@ async fn upload_file_for_ipc<R: tauri::Runtime>(
         .pin_gui_target(params.expected_gui_target)
         .await
         .map_err(crate::sync::IpcError::from_native_pin)?;
+    provider_state.guard_no_raw_crypt_write_outside("Upload", &[&params.remote_path])?;
     // Check if already cancelled (batch stop): bail immediately
     if state.cancel_flag.load(Ordering::Relaxed) {
         return Err(crate::sync::IpcError::Cancelled);
@@ -26819,7 +26820,11 @@ async fn restore_sync_snapshot_cmd(
         Some(state.ftp_manager.lock().await)
     };
     let mut provider_lock = if is_provider {
-        Some(provider_state.provider.lock().await)
+        let live = provider_state.provider.lock().await;
+        // The whole restore, before any file: one refused on its way up would
+        // be taken from the remote instead, encrypted, over the local copy.
+        provider_state.guard_no_raw_crypt_write_outside("Restore snapshot", &[&remote_root])?;
+        Some(live)
     } else {
         None
     };

@@ -634,21 +634,23 @@ const onOverlay = (kind: Kind, folder: string) => ({ cryptOverlay: { kind, vault
 
 describe('a tab switch and the overlay the tab had', () => {
     /** The tab is reconnected (nothing armed, nothing wrapped) and the switch puts its overlay back. */
-    async function comeBack(tab: Partial<Tab>, opts: { bound?: { kind: Kind; anchor: string } | null; unlocks?: boolean; overtaken?: boolean; armFails?: boolean } = {}) {
+    async function comeBack(tab: Partial<Tab>, opts: { bound?: { kind: Kind; anchor: string } | null; unlocks?: boolean; overtaken?: boolean; clearFails?: boolean } = {}) {
         const target: Tab = { id: 'tab', savedServerId: 'p', status: 'connecting', remotePath: '/B/docs', ...tab };
         const page = { tabs: [target], aeroCrypt: null as string | null, rclone: null as string | null, locked: null as object | null, decrypting: false };
-        const backend = { capable: false, wrapped: null as string | null, applied: [] as string[] };
+        const backend = { closed: null as string | null, wrapped: null as string | null, applied: [] as string[], refuses: (path: string) => backend.closed !== null && isWithinCryptScope(backend.closed, path) };
         const phase = { current: 4 };
-        const invoke = vi.fn(async (command: string, args?: { full?: boolean }) => {
-            if (command === 'provider_clear_crypt_overlay') { backend.wrapped = null; if (args?.full) backend.capable = false; }
-            if (command === 'provider_arm_crypt_capability') { if (opts.armFails) throw new Error('busy'); backend.capable = true; }
+        const invoke = vi.fn(async (command: string, args?: { full?: boolean; lockedScope?: string }) => {
+            if (command === 'provider_clear_crypt_overlay') {
+                if (opts.clearFails) throw new Error('busy');
+                backend.wrapped = null; backend.closed = args?.lockedScope ?? null;
+            }
             return { files: [], current_path: target.remotePath };
         });
         const bound = opts.bound === undefined ? { kind: 'aerocrypt' as Kind, anchor: '/A' } : opts.bound;
         const maybeAutoUnlockProfileOverlay = vi.fn(async (_profile: string, isCurrent?: () => boolean) => {
             if (opts.overtaken) phase.current++;
             if (opts.unlocks === false || (isCurrent && !isCurrent())) return null;
-            backend.applied.push(bound!.anchor); backend.wrapped = bound!.anchor; backend.capable = true;
+            backend.applied.push(bound!.anchor); backend.wrapped = bound!.anchor;
             return { vaultId: 'v' };
         });
         const failed = await execute(`${MARKS}\n${part('  const showTabOverlayLocked = (', '  // Puts back the overlay a tab had')}\nlet response;\n${part('      const targetOverlay = targetSession.cryptOverlay;', '      // Another invoke replaced the backend after this switch')}`, {
@@ -672,14 +674,14 @@ describe('a tab switch and the overlay the tab had', () => {
         expect(page).toMatchObject({ aeroCrypt: null, rclone: null, decrypting: false, locked: { savedServerId: 'p', kind, adHocScope: '/B' } });
         expect(tab).toMatchObject({ cryptOverlay: null, cryptOverlayKind: kind, cryptOverlayScope: '/B' });
         // The folder on screen is the encrypted one: nothing is written in it.
-        expect(backend).toMatchObject({ capable: true, wrapped: null });
+        expect(backend).toMatchObject({ closed: '/B', wrapped: null });
     });
 
     it('leaves the overlay of a tab with no saved profile locked too', async () => {
         const { page, backend, tab } = await comeBack({ ...onOverlay('aerocrypt', '/B'), savedServerId: undefined });
         expect(page.locked).toEqual({ savedServerId: undefined, kind: 'aerocrypt', adHocScope: '/B' });
         expect(tab).toMatchObject({ cryptOverlay: null, cryptOverlayKind: 'aerocrypt' });
-        expect(backend).toMatchObject({ applied: [], capable: true });
+        expect(backend).toMatchObject({ applied: [], closed: '/B' });
     });
 
     it('opens the one of the profile when it is the one of the tab', async () => {
@@ -692,11 +694,11 @@ describe('a tab switch and the overlay the tab had', () => {
     it('keeps the profile banner when its overlay did not unlock', async () => {
         const { page, backend } = await comeBack({ ...onOverlay('aerocrypt', '/A'), remotePath: '/A/docs' }, { unlocks: false });
         expect(page.locked).toEqual({ savedServerId: 'p', kind: 'aerocrypt', reason: undefined });
-        expect(backend).toMatchObject({ capable: true, wrapped: null });
+        expect(backend).toMatchObject({ closed: '/A', wrapped: null });
     });
 
-    it('does not end connected when the backend cannot refuse the writes', async () => {
-        const { failed } = await comeBack(onOverlay('aerocrypt', '/B'), { armFails: true });
+    it.each([['its overlay did not come back', onOverlay('aerocrypt', '/B')], ['it was left locked', { ...onOverlay('aerocrypt', '/B'), cryptOverlay: null }]])('does not end connected in its folder when the backend cannot refuse the writes (%s)', async (_, overlay) => {
+        const { failed } = await comeBack(overlay, { clearFails: true });
         expect(String(failed)).toContain('busy');
     });
 
@@ -708,9 +710,19 @@ describe('a tab switch and the overlay the tab had', () => {
         expect(invoke).not.toHaveBeenCalled();
     });
 
-    it.each([['/B/docs', true], ['/plain', false]])('a tab left locked refuses the writes again in its folder only (%s)', async (remotePath, capable) => {
-        const { backend } = await comeBack({ ...onOverlay('aerocrypt', '/B'), cryptOverlay: null, remotePath });
-        expect(backend).toMatchObject({ applied: [], capable });
+    it.each([
+        ['left locked, in its folder', null, '/B/docs', true], ['left locked, outside its folder', null, '/plain', true], ['with its overlay open, outside its folder', onOverlay('aerocrypt', '/B').cryptOverlay, '/plain', false],
+    ] as const)('a tab %s refuses the writes in its folder only, in one step', async (_, cryptOverlay, remotePath, full) => {
+        const { backend, invoke, failed } = await comeBack({ ...onOverlay('aerocrypt', '/B'), cryptOverlay, remotePath });
+        expect(failed).toBeNull();
+        expect(backend.applied).toEqual([]);
+        expect(['/B/docs/x', '/plain/x', '/Bx/x'].map(backend.refuses)).toEqual([true, false, false]);
+        expect(invoke.mock.calls.filter(([command]) => command.includes('crypt'))).toEqual([['provider_clear_crypt_overlay', { full, lockedScope: '/B' }]]);
+    });
+
+    it('a tab with no overlay closes nothing', async () => {
+        const { invoke } = await comeBack({ remotePath: '/plain' });
+        expect(invoke.mock.calls.filter(([command]) => command.includes('crypt'))).toEqual([['provider_clear_crypt_overlay', { full: true, lockedScope: undefined }]]);
     });
 });
 

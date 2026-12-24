@@ -267,6 +267,14 @@ impl TauriRemoteBackend {
             .provider
             .clone()
     }
+
+    /// While the overlay of the live connection is closed, its folder takes no
+    /// raw write from a tool either. Asked under the provider lock, which
+    /// closing the overlay holds.
+    fn guard_raw_write(app: &AppHandle, op: &str, paths: &[&str]) -> Result<(), String> {
+        app.state::<crate::provider_commands::ProviderState>()
+            .guard_no_raw_crypt_write_outside(op, paths)
+    }
 }
 
 async fn legacy_ftp_list(
@@ -536,6 +544,7 @@ impl RemoteBackend for TauriRemoteBackend {
         match self {
             TauriRemoteBackend::Active { app } => {
                 if let Some(ref mut p) = *Self::active_provider(app).lock().await {
+                    Self::guard_raw_write(app, "Upload", &[path])?;
                     return upload_provider_bytes(p, data, path).await;
                 }
                 let app_state = app.state::<AppState>();
@@ -581,6 +590,7 @@ impl RemoteBackend for TauriRemoteBackend {
         match self {
             TauriRemoteBackend::Active { app } => {
                 if let Some(ref mut p) = *Self::active_provider(app).lock().await {
+                    Self::guard_raw_write(app, "Upload", &[remote])?;
                     return p
                         .upload(local, remote, None)
                         .await
@@ -611,6 +621,13 @@ impl RemoteBackend for TauriRemoteBackend {
                 let provider = Self::active_provider(app);
                 let mut guard = provider.lock().await;
                 let p = guard.as_mut()?;
+                let targets: Vec<&str> = items.iter().map(|i| i.remote_path.as_str()).collect();
+                // No items is the question whether there is a native bulk.
+                if !targets.is_empty() {
+                    if let Err(refused) = Self::guard_raw_write(app, "Upload", &targets) {
+                        return Some(Err(refused));
+                    }
+                }
                 super::remote_backend::provider_upload_bulk(p.as_mut(), items).await
             }
             TauriRemoteBackend::Temp { provider } => {
@@ -670,6 +687,7 @@ impl RemoteBackend for TauriRemoteBackend {
         match self {
             TauriRemoteBackend::Active { app } => {
                 if let Some(ref mut p) = *Self::active_provider(app).lock().await {
+                    Self::guard_raw_write(app, "Create directory", &[path])?;
                     return p.mkdir(path).await.map_err(|e| e.to_string());
                 }
                 let app_state = app.state::<AppState>();
@@ -689,6 +707,7 @@ impl RemoteBackend for TauriRemoteBackend {
         match self {
             TauriRemoteBackend::Active { app } => {
                 if let Some(ref mut p) = *Self::active_provider(app).lock().await {
+                    Self::guard_raw_write(app, "Rename", &[from, to])?;
                     return p.rename(from, to).await.map_err(|e| e.to_string());
                 }
                 let app_state = app.state::<AppState>();
@@ -708,6 +727,7 @@ impl RemoteBackend for TauriRemoteBackend {
         match self {
             TauriRemoteBackend::Active { app } => {
                 if let Some(ref mut p) = *Self::active_provider(app).lock().await {
+                    Self::guard_raw_write(app, "Replace", &[from, to])?;
                     return p.replace(from, to).await.map_err(|e| e.to_string());
                 }
                 // No StorageProvider active: this branch is a plain FTP
