@@ -1361,6 +1361,7 @@
                 "commandInsertedReview": "Komandoa Terminalean txertatuta. Sakatu Enter exekutatzeko.",
                 "commandNotSent": "Komandoa ez da terminalera bidali.",
                 "commandUnconfirmed": "Baliteke komandoa zati batean bakarrik iritsi izana terminalera, edo batere ez. Egiaztatu terminala berriro bidali aurretik.",
+                "lineNotEmpty": "Komandoa ez da terminalera bidali. Terminalean badago bidali ez duzun testu bat. Sakatu Ctrl+C ezabatzeko, eta saiatu berriro. Enter sakatuz gero, testu hori exekutatuko litzateke.",
                 "decreaseFont": "Txikitu letra-tamaina (Ctrl+-)",
                 "emptyClickPlus": "Egin klik {plus} botoian terminal bat irekitzeko",
                 "emptySshHint": "edo {ssh} {host} ostalariko urruneko shellerako",

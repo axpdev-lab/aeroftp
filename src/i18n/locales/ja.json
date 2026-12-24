@@ -1361,6 +1361,7 @@
                 "commandInsertedReview": "コマンドを Terminal に挿入しました。Enter を押して実行します。",
                 "commandNotSent": "コマンドはターミナルに送信されませんでした。",
                 "commandUnconfirmed": "コマンドは一部しかターミナルに届いていないか、まったく届いていない可能性があります。再送信する前にターミナルを確認してください。",
+                "lineNotEmpty": "コマンドはターミナルに送信されませんでした。ターミナルには、まだ実行していない入力が残っています。Ctrl+C を押して消去してから、もう一度お試しください。Enter を押すと、その入力が実行されます。",
                 "decreaseFont": "フォントサイズを小さく (Ctrl+-)",
                 "emptyClickPlus": "{plus} をクリックしてターミナルを開く",
                 "emptySshHint": "または {ssh} で {host} へのリモートシェル",

@@ -1361,6 +1361,7 @@
                 "commandInsertedReview": "Comandă inserată în Terminal. Apăsați Enter pentru a executa.",
                 "commandNotSent": "Comanda nu a fost trimisă în terminal.",
                 "commandUnconfirmed": "Este posibil ca o parte din comandă să fi ajuns în terminal sau să nu fi ajuns deloc. Verificați terminalul înainte de a o trimite din nou.",
+                "lineNotEmpty": "Comanda nu a fost trimisă în terminal. În terminal există deja un text pe care nu l-ați trimis. Apăsați Ctrl+C pentru a-l șterge, apoi încercați din nou. Apăsarea tastei Enter ar executa acel text.",
                 "decreaseFont": "Micșorați fontul (Ctrl+-)",
                 "emptyClickPlus": "Faceți clic pe {plus} pentru a deschide un terminal",
                 "emptySshHint": "sau {ssh} pentru un shell la distanță pe {host}",

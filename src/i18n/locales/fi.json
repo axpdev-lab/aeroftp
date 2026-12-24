@@ -1361,6 +1361,7 @@
                 "commandInsertedReview": "Komento lisätty Terminaliin. Suorita painamalla Enter.",
                 "commandNotSent": "Komentoa ei lähetetty terminaaliin.",
                 "commandUnconfirmed": "Komento on voinut päästä terminaaliin vain osittain tai ei lainkaan. Tarkista terminaali ennen kuin lähetät sen uudelleen.",
+                "lineNotEmpty": "Komentoa ei lähetetty terminaaliin. Terminaalissa on jo tekstiä, jota et ole lähettänyt. Tyhjennä se painamalla Ctrl+C ja yritä uudelleen. Enterin painaminen suorittaisi tekstin.",
                 "decreaseFont": "Pienennä fonttikokoa (Ctrl+-)",
                 "emptyClickPlus": "Avaa pääte napsauttamalla {plus}",
                 "emptySshHint": "tai {ssh} etäkuoreen kohteessa {host}",

@@ -1361,6 +1361,7 @@
                 "commandInsertedReview": "Ukaz vstavljen v Terminal. Pritisnite Enter za zagon.",
                 "commandNotSent": "Ukaz ni bil poslan v terminal.",
                 "commandUnconfirmed": "Ukaz je morda prispel v terminal le delno ali pa sploh ne. Preden ga pošljete znova, preverite terminal.",
+                "lineNotEmpty": "Ukaz ni bil poslan v terminal. V terminalu je že besedilo, ki ga niste poslali. Pritisnite Ctrl+C, da ga počistite, nato poskusite znova. S pritiskom na Enter bi se to besedilo izvedlo.",
                 "decreaseFont": "Pomanjšaj pisavo (Ctrl+-)",
                 "emptyClickPlus": "Kliknite {plus} za odpiranje terminala",
                 "emptySshHint": "ali {ssh} za oddaljeno lupino na {host}",

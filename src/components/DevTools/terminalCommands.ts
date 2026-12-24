@@ -20,6 +20,8 @@ export interface CommandFailure {
     shown: boolean;
     /** The write failed, so part of the command may have arrived. */
     unconfirmed?: boolean;
+    /** The prompt holds text the user has not submitted. */
+    lineNotEmpty?: boolean;
 }
 
 export function announceCommandFailure(detail: CommandFailure): void {

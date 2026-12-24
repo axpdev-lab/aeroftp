@@ -3,6 +3,7 @@
 
 import React, { useEffect, useLayoutEffect, useRef, useState, useCallback } from 'react';
 import { announceCommandFailure, receiveTerminalCommands, type TerminalRequest } from './terminalCommands';
+import { TERMINAL_REPLIES, UnsentLine } from './unsentLine';
 import { useTranslation } from '../../i18n';
 import { Terminal as XTerm, type IDisposable } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
@@ -404,11 +405,6 @@ interface TerminalTab {
     connection?: SshConnectionInfo;
 }
 
-// What xterm sends on its own, through the same event as the keys: cursor
-// position, device attributes and status, mode and focus reports, colors.
-// eslint-disable-next-line no-control-regex
-const TERMINAL_REPLIES = /^(?:\x1b\[(?:[?>]?[\d;]*(?:[Rcn]|\$y)|[IO])|\x1b\]\d[^\x07\x1b]*(?:\x07|\x1b\\)|\x1bP[^\x1b]*\x1b\\)+$/;
-
 let tabIdCounter = 0;
 function nextTabId(): string {
     return `term-${++tabIdCounter}`;
@@ -550,6 +546,8 @@ export const SSHTerminal: React.FC<SSHTerminalProps> = ({
     const used = useRef<Set<string>>(new Set());
     // Tabs with a command typed at the prompt that nobody has submitted yet.
     const staged = useRef<Set<string>>(new Set());
+    // What is at the prompt of each tab, typed by hand included.
+    const promptLines = useRef<Map<string, UnsentLine>>(new Map());
     // Tabs whose shell is open but has not run its waiting commands yet: a new
     // one goes behind them.
     const settling = useRef<Set<string>>(new Set());
@@ -596,6 +594,10 @@ export const SSHTerminal: React.FC<SSHTerminalProps> = ({
         announceCommandFailure({ shown: !!xterm && tabId === activeTabRef.current, unconfirmed });
     }, [t]);
 
+    // Not in the terminal: a notice there would hide the line, which the shell
+    // still holds, and the next thing typed would join it unseen.
+    const refuseOverLine = useCallback(() => announceCommandFailure({ shown: false, lineNotEmpty: true }), []);
+
     const sendCommand = useCallback(async (tab: TerminalTab, sessionId: string | undefined, { command, insertOnly }: TerminalCommand) => {
         // A line break or a control key in a text to review would act before
         // the review.
@@ -604,7 +606,15 @@ export const SSHTerminal: React.FC<SSHTerminalProps> = ({
             reportFailure(tab.id);
             return;
         }
-        if (insertOnly) staged.current.add(tab.id);
+        const line = promptLines.current.get(tab.id);
+        if (line && !line.isEmpty()) {
+            refuseOverLine();
+            return;
+        }
+        if (insertOnly) {
+            staged.current.add(tab.id);
+            line?.input(command);
+        }
         try {
             await invoke(tab.type === 'ssh' ? 'ssh_shell_write' : 'pty_write', {
                 sessionId,
@@ -613,7 +623,7 @@ export const SSHTerminal: React.FC<SSHTerminalProps> = ({
         } catch {
             reportFailure(tab.id, true);
         }
-    }, [reportFailure]);
+    }, [reportFailure, refuseOverLine]);
 
     const queueCommand = useCallback((tabId: string, command: TerminalCommand) => {
         pendingCommands.current.set(tabId, [...(pendingCommands.current.get(tabId) ?? []), command]);
@@ -626,6 +636,7 @@ export const SSHTerminal: React.FC<SSHTerminalProps> = ({
         settling.current.delete(tabId);
         used.current.delete(tabId);
         staged.current.delete(tabId);
+        promptLines.current.get(tabId)?.reset();
         commands.forEach(() => reportFailure(tabId));
     }, [reportFailure]);
 
@@ -769,6 +780,7 @@ export const SSHTerminal: React.FC<SSHTerminalProps> = ({
             xterm.refresh(0, xterm.rows - 1);
         }, 50);
         xtermInstances.current.set(tabId, xterm);
+        promptLines.current.set(tabId, new UnsentLine(xterm));
         fitAddons.current.set(tabId, fitAddon);
         const terminalDisposables: IDisposable[] = [];
         xtermDisposables.current.set(tabId, terminalDisposables);
@@ -815,6 +827,7 @@ export const SSHTerminal: React.FC<SSHTerminalProps> = ({
             xterm.onData(async (data) => {
                 if (connectedTabs.current.has(tabId)) {
                     if (!TERMINAL_REPLIES.test(data)) used.current.add(tabId);
+                    promptLines.current.get(tabId)?.input(data);
                     // Enter or Ctrl+C; a bracketed paste submits nothing.
                     // eslint-disable-next-line no-control-regex
                     if (!data.startsWith('\x1b[200~') && /[\r\x03]/.test(data)) staged.current.delete(tabId);
@@ -1038,7 +1051,8 @@ export const SSHTerminal: React.FC<SSHTerminalProps> = ({
                         const isWindows = navigator.platform.startsWith('Win');
                         // Windows: cls for cmd.exe/PowerShell; Linux: clear for bash/zsh
                         const clearCommand = isWindows ? 'cls\r\n' : 'clear\n';
-                        if (sessionId) {
+                        // Not onto a line the user has already begun.
+                        if (sessionId && promptLines.current.get(tabId)?.isEmpty()) {
                             await invoke('pty_write', { data: clearCommand, sessionId });
                         }
                     } catch { /* ignore */ }
@@ -1153,6 +1167,7 @@ export const SSHTerminal: React.FC<SSHTerminalProps> = ({
         xtermInstances.current.delete(tabId);
         fitAddons.current.delete(tabId);
         dropCommands(tabId);
+        promptLines.current.delete(tabId);
 
         setTabs(prev => {
             const remaining = prev.filter(t => t.id !== tabId);
@@ -1235,7 +1250,7 @@ export const SSHTerminal: React.FC<SSHTerminalProps> = ({
             // The whole screen is no reason to refuse here: it is often tmux,
             // at a prompt, and no other tab is on that server.
             if (inView?.type === 'ssh' && !local) {
-                if (isStaged(inView.id)) reportFailure(inView.id);
+                if (isStaged(inView.id)) refuseOverLine();
                 else if (inView.isConnecting || settling.current.has(inView.id)) queueCommand(inView.id, request);
                 else if (connectedTabs.current.has(inView.id)) void sendCommand(inView, ptySessionIds.current.get(inView.id), request);
                 else reportFailure(inView.id);
@@ -1269,7 +1284,7 @@ export const SSHTerminal: React.FC<SSHTerminalProps> = ({
         };
 
         return receiveTerminalCommands(handleTerminalCommand);
-    }, [activeTabId, tabs, addTab, startShell, sendCommand, queueCommand, reportFailure]);
+    }, [activeTabId, tabs, addTab, startShell, sendCommand, queueCommand, reportFailure, refuseOverLine]);
 
     // Auto-start shell when AeroAgent queued a command on a new tab
     useEffect(() => {

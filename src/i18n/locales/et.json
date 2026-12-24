@@ -1361,6 +1361,7 @@
                 "commandInsertedReview": "Käsk sisestatud Terminali. Käivitamiseks vajutage Enter.",
                 "commandNotSent": "Käsku ei saadetud terminali.",
                 "commandUnconfirmed": "Käsk võis terminali jõuda ainult osaliselt või üldse mitte. Enne uuesti saatmist kontrollige terminali.",
+                "lineNotEmpty": "Käsku ei saadetud terminali. Terminalis on juba tekst, mida te pole käivitanud. Selle kustutamiseks vajutage Ctrl+C ja proovige uuesti. Sisestusklahvi vajutamine käivitaks selle teksti.",
                 "decreaseFont": "Vähenda fondi suurust (Ctrl+-)",
                 "emptyClickPlus": "Terminali avamiseks klõpsa {plus}",
                 "emptySshHint": "või {ssh} kaugkesta jaoks hostis {host}",

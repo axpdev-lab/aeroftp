@@ -1361,6 +1361,7 @@
                 "commandInsertedReview": "Ordre inserida al Terminal. Premi Enter per executar.",
                 "commandNotSent": "L'ordre no s'ha enviat al terminal.",
                 "commandUnconfirmed": "És possible que l'ordre hagi arribat al terminal només en part, o gens. Comprova el terminal abans de tornar-la a enviar.",
+                "lineNotEmpty": "L'ordre no s'ha enviat al terminal. Al terminal ja hi ha un text que no has enviat. Prem Ctrl+C per esborrar-lo i torna-ho a provar. Si prems Retorn, aquest text s'executarà.",
                 "decreaseFont": "Redueix la mida de la lletra (Ctrl+-)",
                 "emptyClickPlus": "Faci clic a {plus} per obrir un terminal",
                 "emptySshHint": "o {ssh} per a un intèrpret remot a {host}",

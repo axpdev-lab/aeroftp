@@ -1361,6 +1361,7 @@
                 "commandInsertedReview": "Naipasok ang utos sa Terminal. Pindutin ang Enter upang patakbuhin.",
                 "commandNotSent": "Hindi naipadala ang utos sa terminal.",
                 "commandUnconfirmed": "Maaaring bahagi lang ng utos ang nakarating sa terminal, o hindi ito nakarating. Tingnan ang terminal bago ito ipadala muli.",
+                "lineNotEmpty": "Hindi naipadala ang utos sa terminal. May teksto na sa terminal na hindi mo pa naisusumite. Pindutin ang Ctrl+C para burahin ito, saka subukan muli. Kapag pinindot ang Enter, tatakbo ang tekstong iyon.",
                 "decreaseFont": "Paliitin ang laki ng font (Ctrl+-)",
                 "emptyClickPlus": "I-click ang {plus} para magbukas ng terminal",
                 "emptySshHint": "o {ssh} para sa malayuang shell sa {host}",

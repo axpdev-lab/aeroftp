@@ -108,6 +108,15 @@ it.each([[false, 'commandNotSent'], [true, 'commandUnconfirmed']])('says it when
     expect(host.textContent).toContain(notice);
     expect(host.textContent).not.toContain('deploy.sh');
 });
+it('says that the prompt holds text, and how to clear it', async () => {
+    await act(async () => render(true));
+    await act(async () => { window.dispatchEvent(new CustomEvent('terminal-command-not-sent', { detail: { shown: false, lineNotEmpty: true } })); });
+    const notice = host.querySelector('[role="status"]')!;
+    expect(notice.textContent).toContain('lineNotEmpty');
+    // Dark text on a light ground without the dark theme: it was pale on pale.
+    expect(notice.className).toMatch(/(^| )text-amber-900( |$)/);
+    expect(notice.className).toMatch(/(^| )bg-amber-50( |$)/);
+});
 it('takes no command from a drag, only the path of a script', async () => {
     await act(async () => render(true));
     const button = [...host.querySelectorAll('button')].find(b => b.title === 'devtools.toggleTerminal')!;

@@ -1361,6 +1361,7 @@
                 "commandInsertedReview": "Kommando satt inn i Terminal. Trykk Enter for å kjøre.",
                 "commandNotSent": "Kommandoen ble ikke sendt til terminalen.",
                 "commandUnconfirmed": "Kommandoen kan ha nådd terminalen bare delvis, eller ikke i det hele tatt. Sjekk terminalen før du sender den på nytt.",
+                "lineNotEmpty": "Kommandoen ble ikke sendt til terminalen. Terminalen inneholder allerede tekst du ikke har sendt. Trykk på Ctrl+C for å tømme den, og prøv igjen. Hvis du trykker på Enter, kjøres teksten.",
                 "decreaseFont": "Reduser skriftstørrelse (Ctrl+-)",
                 "emptyClickPlus": "Klikk på {plus} for å åpne en terminal",
                 "emptySshHint": "eller {ssh} for eksternt skall til {host}",

@@ -1361,6 +1361,7 @@
                 "commandInsertedReview": "Komanda ievietota Terminal. Nospiediet Enter, lai palaistu.",
                 "commandNotSent": "Komanda netika nosūtīta uz termināli.",
                 "commandUnconfirmed": "Iespējams, komanda termināli sasniedza tikai daļēji vai nesasniedza nemaz. Pirms sūtāt to vēlreiz, pārbaudiet termināli.",
+                "lineNotEmpty": "Komanda netika nosūtīta uz termināli. Terminālī jau ir teksts, ko neesat iesniedzis. Nospiediet Ctrl+C, lai to notīrītu, un mēģiniet vēlreiz. Nospiežot Enter, šis teksts tiktu izpildīts.",
                 "decreaseFont": "Samazināt fonta lielumu (Ctrl+-)",
                 "emptyClickPlus": "Noklikšķiniet uz {plus}, lai atvērtu termināli",
                 "emptySshHint": "vai {ssh} attālai čaulai uz {host}",

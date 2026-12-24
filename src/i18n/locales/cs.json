@@ -1361,6 +1361,7 @@
                 "commandInsertedReview": "Příkaz vložen do Terminalu. Stiskněte Enter pro spuštění.",
                 "commandNotSent": "Příkaz nebyl do terminálu odeslán.",
                 "commandUnconfirmed": "Příkaz se do terminálu mohl dostat jen zčásti, nebo vůbec. Než ho odešlete znovu, zkontrolujte terminál.",
+                "lineNotEmpty": "Příkaz nebyl do terminálu odeslán. V terminálu už je text, který jste neodeslali. Stisknutím Ctrl+C ho smažte a zkuste to znovu. Stisknutím klávesy Enter by se tento text spustil.",
                 "decreaseFont": "Zmenšit písmo (Ctrl+-)",
                 "emptyClickPlus": "Kliknutím na {plus} otevřete terminál",
                 "emptySshHint": "nebo {ssh} pro vzdálený shell na {host}",

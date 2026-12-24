@@ -1361,6 +1361,7 @@
                 "commandInsertedReview": "Skipun sett inn í útstöðina. Ýttu á Enter til að keyra.",
                 "commandNotSent": "Skipunin var ekki send í útstöðina.",
                 "commandUnconfirmed": "Verið getur að skipunin hafi aðeins borist útstöðinni að hluta eða alls ekki. Athugaðu útstöðina áður en þú sendir hana aftur.",
+                "lineNotEmpty": "Skipunin var ekki send í útstöðina. Í útstöðinni er þegar texti sem þú hefur ekki sent. Ýttu á Ctrl+C til að hreinsa hann og reyndu svo aftur. Ef þú ýtir á Enter verður textinn keyrður.",
                 "decreaseFont": "Minnka leturstærð (Ctrl+-)",
                 "emptyClickPlus": "Smelltu á {plus} til að opna útstöð",
                 "emptySshHint": "eða {ssh} fyrir fjarskel á {host}",

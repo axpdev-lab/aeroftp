@@ -1882,6 +1882,7 @@
                 "commandInsertedReview": "Comando inserito nel terminale. Premi Invio per eseguirlo.",
                 "commandNotSent": "Il comando non è stato inviato al terminale.",
                 "commandUnconfirmed": "Il comando potrebbe essere arrivato al terminale solo in parte, o per niente. Controlla il terminale prima di inviarlo di nuovo.",
+                "lineNotEmpty": "Il comando non è stato inviato al terminale. Nel terminale c'è già un testo che non hai inviato. Premi Ctrl+C per cancellarlo, poi riprova. Premendo Invio quel testo verrebbe eseguito.",
                 "remoteServer": "server remoto",
                 "restart": "Riavvia shell",
                 "start": "Avvia",

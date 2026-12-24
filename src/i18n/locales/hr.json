@@ -1361,6 +1361,7 @@
                 "commandInsertedReview": "Naredba umetnuta u Terminal. Pritisnite Enter za pokretanje.",
                 "commandNotSent": "Naredba nije poslana u terminal.",
                 "commandUnconfirmed": "Naredba je možda stigla u terminal samo djelomično ili uopće nije. Provjerite terminal prije nego što je ponovno pošaljete.",
+                "lineNotEmpty": "Naredba nije poslana u terminal. U terminalu već postoji tekst koji niste poslali. Pritisnite Ctrl+C da biste ga izbrisali, a zatim pokušajte ponovno. Pritiskom na Enter taj bi se tekst izvršio.",
                 "decreaseFont": "Smanji veličinu fonta (Ctrl+-)",
                 "emptyClickPlus": "Kliknite {plus} za otvaranje terminala",
                 "emptySshHint": "ili {ssh} za udaljenu ljusku na {host}",

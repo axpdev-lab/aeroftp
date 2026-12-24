@@ -116,7 +116,7 @@ export const DevToolsV2: React.FC<DevToolsV2Props> = ({
     const [editorFile, setEditorFile] = useState<PreviewFile | null>(previewFile);
     const [editorDropActive, setEditorDropActive] = useState(false);
     const [terminalDropActive, setTerminalDropActive] = useState(false);
-    const [dropInfoToast, setDropInfoToast] = useState<string | null>(null);
+    const [dropInfoToast, setDropInfoToast] = useState<{ message: string; refused: boolean } | null>(null);
     const dropInfoTimeoutRef = useRef<number | null>(null);
     // The editor's file while it is dragged. Kept here, as the drag itself can
     // only be believed about a path, and not about a Windows one.
@@ -218,9 +218,9 @@ export const DevToolsV2: React.FC<DevToolsV2Props> = ({
         return !!(path && buildScriptRunCommand(path));
     }, [buildScriptRunCommand, getPathFromDataTransfer]);
 
-    const showDropInfo = useCallback((message: string | null, forMs = 0) => {
+    const showDropInfo = useCallback((message: string | null, forMs = 0, refused = false) => {
         if (dropInfoTimeoutRef.current) window.clearTimeout(dropInfoTimeoutRef.current);
-        setDropInfoToast(message);
+        setDropInfoToast(message === null ? null : { message, refused });
         dropInfoTimeoutRef.current = message === null ? null : window.setTimeout(() => {
             setDropInfoToast(null);
             dropInfoTimeoutRef.current = null;
@@ -248,9 +248,10 @@ export const DevToolsV2: React.FC<DevToolsV2Props> = ({
 
     useEffect(() => {
         const takeBack = (e: Event) => {
-            const { shown, unconfirmed } = (e as CustomEvent<CommandFailure>).detail;
+            const { shown, unconfirmed, lineNotEmpty } = (e as CustomEvent<CommandFailure>).detail;
             if (shown) showDropInfo(null);
-            else showDropInfo(t(`devtools.terminalPanel.${unconfirmed ? 'commandUnconfirmed' : 'commandNotSent'}`), 6000);
+            else if (lineNotEmpty) showDropInfo(t('devtools.terminalPanel.lineNotEmpty'), 10000, true);
+            else showDropInfo(t(`devtools.terminalPanel.${unconfirmed ? 'commandUnconfirmed' : 'commandNotSent'}`), 6000, true);
         };
         window.addEventListener(COMMAND_NOT_SENT, takeBack);
         return () => window.removeEventListener(COMMAND_NOT_SENT, takeBack);
@@ -725,10 +726,16 @@ export const DevToolsV2: React.FC<DevToolsV2Props> = ({
             </div>
 
             {/* Resizable Column Content Area */}
-            <div className="flex-1 flex overflow-hidden">
+            <div className="relative flex-1 flex overflow-hidden">
+                {/* Under the bar of the terminal, and at the top, away from its prompt. */}
                 {dropInfoToast && (
-                    <div className="absolute right-4 top-12 z-40 rounded-md border border-emerald-400/40 bg-emerald-500/15 px-3 py-1.5 text-xs text-emerald-100 shadow-lg">
-                        {dropInfoToast}
+                    <div
+                        role="status"
+                        className={`absolute right-4 top-16 z-40 max-w-md rounded-md border px-3 py-1.5 text-xs shadow-lg ${dropInfoToast.refused
+                            ? 'border-amber-300 bg-amber-50 text-amber-900 dark:border-amber-700 dark:bg-amber-950 dark:text-amber-100'
+                            : 'border-emerald-300 bg-emerald-50 text-emerald-900 dark:border-emerald-700 dark:bg-emerald-950 dark:text-emerald-100'}`}
+                    >
+                        {dropInfoToast.message}
                     </div>
                 )}
                 {visiblePanels.length === 0 ? (

@@ -1361,6 +1361,7 @@
                 "commandInsertedReview": "Comando inserido no Terminal. Pressione Enter para executar.",
                 "commandNotSent": "O comando não foi enviado ao terminal.",
                 "commandUnconfirmed": "O comando pode ter chegado ao terminal apenas em parte, ou nem ter chegado. Verifique o terminal antes de o enviar novamente.",
+                "lineNotEmpty": "O comando não foi enviado ao terminal. O terminal já contém texto que não foi submetido. Prima Ctrl+C para o limpar e tente novamente. Premir Enter executaria esse texto.",
                 "decreaseFont": "Diminuir tamanho da fonte (Ctrl+-)",
                 "emptyClickPlus": "Clique em {plus} para abrir um terminal",
                 "emptySshHint": "ou {ssh} para um shell remoto em {host}",

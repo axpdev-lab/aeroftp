@@ -1361,6 +1361,7 @@
                 "commandInsertedReview": "Opdracht ingevoegd in Terminal. Druk op Enter om uit te voeren.",
                 "commandNotSent": "De opdracht is niet naar de terminal verzonden.",
                 "commandUnconfirmed": "De opdracht is mogelijk maar gedeeltelijk of helemaal niet in de terminal aangekomen. Controleer de terminal voordat u deze opnieuw verzendt.",
+                "lineNotEmpty": "De opdracht is niet naar de terminal verzonden. In de terminal staat al tekst die u niet hebt ingevoerd met Enter. Druk op Ctrl+C om die te wissen en probeer het opnieuw. Als u op Enter drukt, wordt die tekst uitgevoerd.",
                 "decreaseFont": "Lettergrootte verkleinen (Ctrl+-)",
                 "emptyClickPlus": "Klik op {plus} om een terminal te openen",
                 "emptySshHint": "of {ssh} voor een externe shell naar {host}",

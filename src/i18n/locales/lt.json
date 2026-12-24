@@ -1361,6 +1361,7 @@
                 "commandInsertedReview": "Komanda įterpta į terminalą. Paspauskite Enter, kad paleistumėte.",
                 "commandNotSent": "Komanda į terminalą neišsiųsta.",
                 "commandUnconfirmed": "Komanda galėjo pasiekti terminalą tik iš dalies arba visai nepasiekti. Prieš siųsdami ją dar kartą, patikrinkite terminalą.",
+                "lineNotEmpty": "Komanda į terminalą neišsiųsta. Terminale jau yra tekstas, kurio nepateikėte. Paspauskite Ctrl+C, kad jį išvalytumėte, ir bandykite dar kartą. Paspaudus Enter, tas tekstas būtų įvykdytas.",
                 "decreaseFont": "Sumažinti šrifto dydį (Ctrl+-)",
                 "emptyClickPlus": "Spustelėkite {plus}, kad atidarytumėte terminalą",
                 "emptySshHint": "arba {ssh} nuotoliniam apvalkalui į {host}",

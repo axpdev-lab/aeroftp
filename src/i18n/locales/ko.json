@@ -1361,6 +1361,7 @@
                 "commandInsertedReview": "Terminal에 명령이 삽입되었습니다. 실행하려면 Enter를 누르세요.",
                 "commandNotSent": "명령이 터미널로 전송되지 않았습니다.",
                 "commandUnconfirmed": "명령이 터미널에 일부만 전달되었거나 전혀 전달되지 않았을 수 있습니다. 다시 보내기 전에 터미널을 확인하세요.",
+                "lineNotEmpty": "명령이 터미널로 전송되지 않았습니다. 터미널에 아직 실행하지 않은 텍스트가 있습니다. Ctrl+C를 눌러 지운 다음 다시 시도하세요. Enter를 누르면 그 텍스트가 실행됩니다.",
                 "decreaseFont": "글꼴 크기 줄이기 (Ctrl+-)",
                 "emptyClickPlus": "{plus}을(를) 클릭하여 터미널 열기",
                 "emptySshHint": "또는 {ssh}(으)로 {host}에 원격 셸 연결",

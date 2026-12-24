@@ -1361,6 +1361,7 @@
                 "commandInsertedReview": "Parancs beillesztve a Terminálba. Nyomjon Enter-t a futtatáshoz.",
                 "commandNotSent": "A parancs nem lett elküldve a terminálnak.",
                 "commandUnconfirmed": "Lehet, hogy a parancs csak részben vagy egyáltalán nem jutott el a terminálhoz. Ellenőrizze a terminált, mielőtt újra elküldi.",
+                "lineNotEmpty": "A parancs nem lett elküldve a terminálnak. A terminálban már van olyan szöveg, amelyet nem küldött el. Törléséhez nyomja meg a Ctrl+C billentyűkombinációt, majd próbálja újra. Az Enter lenyomása futtatná ezt a szöveget.",
                 "decreaseFont": "Betűméret csökkentése (Ctrl+-)",
                 "emptyClickPlus": "Kattintson a {plus} gombra egy terminál megnyitásához",
                 "emptySshHint": "vagy {ssh} távoli héjhoz itt: {host}",

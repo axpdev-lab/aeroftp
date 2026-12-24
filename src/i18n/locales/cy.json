@@ -1361,6 +1361,7 @@
                 "commandInsertedReview": "Gorchymyn wedi'i fewnosod yn y derfynell. Pwyswch Enter i redeg.",
                 "commandNotSent": "Ni anfonwyd y gorchymyn i'r derfynell.",
                 "commandUnconfirmed": "Efallai mai dim ond rhan o'r gorchymyn a gyrhaeddodd y derfynell, neu ddim o gwbl. Gwiriwch y derfynell cyn ei anfon eto.",
+                "lineNotEmpty": "Ni anfonwyd y gorchymyn i'r derfynell. Mae testun yn y derfynell yn barod nad ydych wedi'i gyflwyno. Pwyswch Ctrl+C i'w glirio, yna rhowch gynnig arall arni. Byddai pwyso Enter yn rhedeg y testun hwnnw.",
                 "decreaseFont": "Lleihau maint y ffont (Ctrl+-)",
                 "emptyClickPlus": "Cliciwch {plus} i agor terfynell",
                 "emptySshHint": "neu {ssh} am gragen bell i {host}",
