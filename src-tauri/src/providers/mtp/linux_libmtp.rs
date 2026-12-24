@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex, Once};
 use async_trait::async_trait;
 
 use crate::providers::mtp::backend::{
-    MtpBackend, MtpDeviceInfo, MtpObject, MtpObjectId, MtpProgress, MtpStorage,
+    MtpBackend, MtpDestination, MtpDeviceInfo, MtpObject, MtpObjectId, MtpProgress, MtpStorage,
 };
 use crate::providers::types::ProviderError;
 
@@ -1400,7 +1400,7 @@ impl MtpBackend for LinuxLibmtpBackend {
     async fn get_object(
         &mut self,
         id: &MtpObjectId,
-        dest: &Path,
+        dest: Arc<MtpDestination>,
         on_progress: Option<MtpProgress>,
     ) -> Result<(), ProviderError> {
         let handle = parse_handle(&id.handle)?;
@@ -1409,11 +1409,12 @@ impl MtpBackend for LinuxLibmtpBackend {
                 "cannot download a storage root".into(),
             ));
         }
-        let dest_c = CString::new(dest.to_string_lossy().as_bytes()).map_err(|_| {
+        let dest_c = CString::new(dest.path().to_string_lossy().as_bytes()).map_err(|_| {
             ProviderError::InvalidPath("destination path contains interior NUL".into())
         })?;
         let inner = self.inner.clone();
         tokio::task::spawn_blocking(move || {
+            let _dest = dest;
             let guard = inner
                 .lock()
                 .map_err(|_| ProviderError::TransferFailed("MTP session lock poisoned".into()))?;

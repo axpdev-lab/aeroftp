@@ -2371,6 +2371,66 @@ async fn claimed(
     })
 }
 
+/// Create the temporary of a download that starts now and claim it, off the
+/// async runtime, without the record an earlier download may have left next to
+/// it: that must not vouch for the bytes this one writes.
+///
+/// A download dropped meanwhile does not stop this work, and has no writer yet
+/// that would remove the file: [`NewTemp`] owns it from the moment it exists.
+/// Where locks are not used, a file left there would refuse every later
+/// download of the same name.
+async fn claimed_new(
+    temp: &Path,
+    record: &Path,
+    create: fn(&Path) -> std::io::Result<temp_claim::Claimed>,
+) -> std::io::Result<ClaimedWriter> {
+    let (temp, record) = (temp.to_path_buf(), record.to_path_buf());
+    tokio::task::spawn_blocking(move || {
+        let new = NewTemp {
+            claim: Some(create(&temp)?),
+            temp,
+        };
+        #[cfg(test)]
+        inplace_open::delay::wait(&new.temp);
+        if let Err(e) = std::fs::remove_file(&record) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                tracing::debug!("could not remove {}: {e}", record.display());
+            }
+        }
+        Ok(new)
+    })
+    .await
+    .map_err(std::io::Error::other)?
+    .map(NewTemp::into_writer)
+}
+
+/// A temporary just created, before the writer that takes it over: dropped, it
+/// removes the file, still claimed.
+struct NewTemp {
+    /// Always present: taken only by [`Self::into_writer`].
+    claim: Option<temp_claim::Claimed>,
+    temp: PathBuf,
+}
+
+impl NewTemp {
+    fn into_writer(mut self) -> ClaimedWriter {
+        let claim = self.claim.take().expect("a new temporary keeps its claim");
+        let (file, locked) = claim.into_parts();
+        ClaimedWriter {
+            file: Some(fs::File::from_std(file)),
+            locked,
+        }
+    }
+}
+
+impl Drop for NewTemp {
+    fn drop(&mut self) {
+        if self.claim.is_some() {
+            let _ = std::fs::remove_file(&self.temp);
+        }
+    }
+}
+
 /// The file a download writer writes through, and its claim on it (see
 /// [`temp_claim::Claimed`], whose rules this keeps for a tokio file).
 ///
@@ -2556,7 +2616,7 @@ mod inplace_open {
             Held(gate)
         }
 
-        pub(super) fn wait(path: &Path) {
+        pub(in super::super) fn wait(path: &Path) {
             let gate = HELD
                 .lock()
                 .unwrap()
@@ -2599,12 +2659,8 @@ impl AtomicFile {
         let file = if inplace {
             ClaimedWriter::unclaimed(inplace_open::open(&temp_path).await?)
         } else {
-            let temp = temp_path.clone();
-            let file = claimed(move || temp_claim::create(&temp)).await?;
-            // This writer keeps no part to resume: a record left by an
-            // earlier one must not vouch for the bytes it writes.
-            remove_part_record(&part_record_path_for(&final_path)).await;
-            file
+            let record = part_record_path_for(&final_path);
+            claimed_new(&temp_path, &record, temp_claim::create).await?
         };
 
         Ok(Self {
@@ -2924,10 +2980,7 @@ impl ResumableFile {
             let file = if inplace {
                 ClaimedWriter::unclaimed(inplace_open::open(&temp_path).await?)
             } else {
-                let temp = temp_path.clone();
-                let file = claimed(move || temp_claim::create(&temp)).await?;
-                remove_part_record(&record_path).await;
-                file
+                claimed_new(&temp_path, &record_path, temp_claim::create).await?
             };
             (file, 0, None, None)
         };
@@ -2979,10 +3032,8 @@ impl ResumableFile {
             // otherwise make create_new fail with AlreadyExists, wedging every
             // retry until the user removes it by hand: the claim replaces a
             // stale one, and refuses one another writer still holds.
-            let temp = temp_path.clone();
-            let file = claimed(move || temp_claim::create_fresh(&temp)).await?;
-            remove_part_record(&part_record_path_for(&final_path_buf)).await;
-            file
+            let record = part_record_path_for(&final_path_buf);
+            claimed_new(&temp_path, &record, temp_claim::create_fresh).await?
         };
 
         Ok(Self {
@@ -3296,6 +3347,51 @@ mod tests {
             0,
             "the open landed before the settle returned"
         );
+    }
+
+    /// A download dropped while its temporary is being created: the work that
+    /// creates it goes on, and removes it, so the name is free for the next
+    /// download, also where locks tell no stale file from a live one.
+    #[tokio::test]
+    async fn a_writer_dropped_while_its_temp_is_created_leaves_none() {
+        for resumable in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let target = dir.path().join("file.bin");
+            std::fs::write(&target, b"the user's file").unwrap();
+            let path = target.to_string_lossy().into_owned();
+            let temp = AtomicFile::temp_path_for(&target);
+            let held = inplace_open::delay::hold(&temp);
+            let new = || async {
+                if resumable {
+                    ResumableFile::fresh_at(target.clone(), false)
+                        .await
+                        .map(drop)
+                } else {
+                    AtomicFile::new_in(&path, false).await.map(drop)
+                }
+            };
+            {
+                let mut creating = Box::pin(new());
+                while !temp.exists() {
+                    tokio::select! {
+                        _ = &mut creating => panic!("setup: the held creation returned"),
+                        () = tokio::time::sleep(std::time::Duration::from_millis(5)) => {}
+                    }
+                }
+            }
+            assert!(temp.exists(), "setup: dropped once the file existed");
+            drop(held);
+            let gone = async {
+                while temp.exists() {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(10), gone)
+                .await
+                .unwrap_or_else(|_| panic!("the temporary stays, resumable: {resumable}"));
+            assert_eq!(std::fs::read(&target).unwrap(), b"the user's file");
+            new().await.expect("the next download is refused");
+        }
     }
 
     #[tokio::test]
