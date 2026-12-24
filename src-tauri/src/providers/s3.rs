@@ -11755,10 +11755,13 @@ impl S3Provider {
         Ok(Ok(parse_batch_delete_errors(&body)
             .into_iter()
             .map(|(key, reason)| {
-                (
-                    s3_server_text(&key, body.len(), &sent),
-                    s3_server_text(&reason, body.len(), &sent),
-                )
+                // An answer that names no key stays without one: the text
+                // shown for an empty field would pass for a name.
+                let shown = match key.is_empty() {
+                    true => key,
+                    false => s3_server_text(&key, body.len(), &sent),
+                };
+                (shown, s3_server_text(&reason, body.len(), &sent))
             })
             .collect()))
     }
@@ -12473,6 +12476,14 @@ fn batch_delete_result(
 ) -> Result<(), ProviderError> {
     if failures.is_empty() {
         return Ok(());
+    }
+    // An entry without a key is an answer that names no object: a foreign or
+    // cut body, which does not say what was deleted.
+    if let Some((_, why)) = failures.iter().find(|(key, _)| key.is_empty()) {
+        return Err(ProviderError::TransferFailed(format!(
+            "S3 batch delete: the server did not say which of {requested} object(s) it deleted \
+             ({why}): refresh the folder to see what is left"
+        )));
     }
     let sample = failures
         .iter()
@@ -16600,6 +16611,35 @@ mod tests {
             .await
             .unwrap();
         server.abort();
+    }
+
+    /// A 2xx to a batch delete that is not a `DeleteResult` (the page of a
+    /// proxy, an empty or a cut body) deletes nothing for sure: a delete, a
+    /// purge of the trash and the folder rename that deletes its sources all
+    /// say so, and name no object as failed.
+    #[tokio::test]
+    async fn a_batch_delete_answered_without_a_result_is_not_done() {
+        let bodies: [fn(&str) -> ScriptedAnswer; 3] = [
+            |_| (200, vec![], ""),
+            |_| (200, vec![], "<html><body>ok</body></html>"),
+            |_| (200, vec![], "<DeleteResult>"),
+        ];
+        let objects = [("a.txt".to_string(), None), ("b.txt".to_string(), None)];
+        for answer in bodies {
+            let body = answer("").2;
+            let (provider, log) = scripted_s3(answer).await;
+            let deleted = provider.batch_delete_objects(&objects).await;
+            let moved = provider.batch_delete_confirmed_sources(&objects).await;
+            for error in [deleted.err(), moved.err()] {
+                let error = error.unwrap_or_else(|| panic!("{body:?} was taken for done"));
+                let error = error.to_string();
+                assert!(
+                    error.contains("did not say which of 2 object(s)"),
+                    "{body:?}: {error}"
+                );
+            }
+            assert_eq!(log.lock().unwrap().len(), 2, "one batch each");
+        }
     }
 
     /// A batch delete answered 200 with per-key errors, after five refreshes
