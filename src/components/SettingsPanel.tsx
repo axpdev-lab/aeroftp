@@ -97,6 +97,9 @@ interface SettingsPanelProps {
     onOpenCloudPanel?: () => void;
     onActivityLog?: ActivityLogCallback;
     initialTab?: TabId;
+    /** Changes with every request to open on a tab, a provider or a file, so a
+     *  repeated one is followed while the panel is already open. */
+    openRequest?: number;
     /** Sub-tab to land on when initialTab is 'ui'. The panel stays mounted for
      *  the life of the app, so its sub-tab remembers the last visit; a caller
      *  that wants a specific pane has to say so. */
@@ -368,13 +371,13 @@ const CheckUpdateButton: React.FC<CheckUpdateButtonProps> = ({ onActivityLog }) 
     );
 };
 
-export const SettingsPanel: React.FC<SettingsPanelProps> = ({ isOpen, isAppLocked = false, onClose, onOpenCloudPanel, onActivityLog, initialTab, initialAppearanceSubTab, initialOAuthProvider, initialKeystoreImportPath, onServersChanged, theme: appThemeProp = 'auto', setTheme: setAppTheme }) => {
+export const SettingsPanel: React.FC<SettingsPanelProps> = ({ isOpen, isAppLocked = false, onClose, onOpenCloudPanel, onActivityLog, initialTab, openRequest, initialAppearanceSubTab, initialOAuthProvider, initialKeystoreImportPath, onServersChanged, theme: appThemeProp = 'auto', setTheme: setAppTheme }) => {
     const { effectiveTheme: previewTheme, mode: appearanceMode } = useAppearance();
     const [activeTab, setActiveTab] = useState<TabId>((initialTab as string) === 'servers' ? 'backup' : initialTab || 'general');
     const [appearanceSubTab, setAppearanceSubTab] = useState<AppearanceSubTabId>('interface');
     const { iconTheme, setIconTheme } = useIconTheme();
 
-    // Reset to initialTab when panel opens with a specific tab
+    // Go to initialTab when the panel opens on it, and at each new request while it is open
     useEffect(() => {
         if (isOpen && initialTab) {
             setActiveTab((initialTab as string) === 'servers' ? 'backup' : initialTab);
@@ -382,7 +385,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ isOpen, isAppLocke
                 setAppearanceSubTab(initialAppearanceSubTab);
             }
         }
-    }, [isOpen, initialTab, initialAppearanceSubTab]);
+    }, [isOpen, initialTab, initialAppearanceSubTab, openRequest]);
     const [settings, setSettings] = useState<AppSettings>(defaultSettings);
     const settingsBase = useRef<AppSettings>(defaultSettings);
     const settingsDraft = useRef<AppSettings>(defaultSettings);
@@ -636,18 +639,18 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ isOpen, isAppLocke
             keystoreDeepLinkRef.current = null;
             return;
         }
-        if (
-            initialKeystoreImportPath &&
-            keystoreDeepLinkRef.current !== initialKeystoreImportPath
-        ) {
-            keystoreDeepLinkRef.current = initialKeystoreImportPath;
+        if (initialKeystoreImportPath) {
             setActiveTab('backup');
             // Reveal the inline keystore panel: a double-clicked .aeroftp-keystore
             // arrives for import, so the #270 reveal-inline gate must be open.
             setKeystoreAction('import');
-            void loadKeystoreFromPath(initialKeystoreImportPath);
+            // The same file asked for again keeps what was typed for it.
+            if (keystoreDeepLinkRef.current !== initialKeystoreImportPath) {
+                keystoreDeepLinkRef.current = initialKeystoreImportPath;
+                void loadKeystoreFromPath(initialKeystoreImportPath);
+            }
         }
-    }, [isOpen, initialKeystoreImportPath, loadKeystoreFromPath]);
+    }, [isOpen, initialKeystoreImportPath, openRequest, loadKeystoreFromPath]);
 
     // i18n hook
     const { language, setLanguage, t, availableLanguages } = useI18n();
@@ -1917,7 +1920,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ isOpen, isAppLocke
                             {activeTab === 'aerocloud' && <SettingsAeroCloudTab onClose={onClose} onOpenCloudPanel={onOpenCloudPanel} />}
 
                             {/* Not under the lock screen: the keys leave the page while the vault is locked. */}
-                            {activeTab === 'cloudproviders' && !isAppLocked && <SettingsOAuthApps key={initialOAuthProvider} openFor={initialOAuthProvider} usedProtocols={servers.map(server => server.protocol ?? '')} apps={oauthSettings} onChange={updateOAuthSetting} />}
+                            {activeTab === 'cloudproviders' && !isAppLocked && <SettingsOAuthApps key={`${initialOAuthProvider}:${openRequest}`} openFor={initialOAuthProvider} usedProtocols={servers.map(server => server.protocol ?? '')} apps={oauthSettings} onChange={updateOAuthSetting} />}
 
                             {activeTab === 'ui' && (
                                 <div className="space-y-4">

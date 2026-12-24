@@ -14704,13 +14704,42 @@ fn unlock_with_master_and_totp(password: &str, asking: Asking) -> Result<(), Str
     }
 }
 
-fn unlock_auto_keyring_with_totp(asking: Asking) -> Result<(), String> {
-    use ftp_client_gui_lib::credential_store::{CredentialError, CredentialStore};
+/// How the vault is opened: as every command does, which also moves a key
+/// still kept on disk to the system keyring, or changing nothing.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Opening {
+    Ordinary,
+    ToRead,
+}
+
+impl Opening {
+    fn init(self) -> Result<String, ftp_client_gui_lib::credential_store::CredentialError> {
+        use ftp_client_gui_lib::credential_store::CredentialStore;
+        match self {
+            Opening::Ordinary => CredentialStore::init(),
+            Opening::ToRead => CredentialStore::init_to_read(),
+        }
+    }
+
+    fn unlock_with_totp(
+        self,
+        code: Option<&str>,
+    ) -> Result<(), ftp_client_gui_lib::credential_store::CredentialError> {
+        use ftp_client_gui_lib::credential_store::CredentialStore;
+        match self {
+            Opening::Ordinary => CredentialStore::unlock_auto_keyring_with_totp(code),
+            Opening::ToRead => CredentialStore::unlock_to_read_with_totp(code),
+        }
+    }
+}
+
+fn unlock_auto_keyring_with_totp(asking: Asking, opening: Opening) -> Result<(), String> {
+    use ftp_client_gui_lib::credential_store::CredentialError;
 
     let totp_env = std::env::var("AEROFTP_TOTP_CODE").ok();
     let env_code = totp_env.as_deref().map(str::trim).filter(|c| !c.is_empty());
 
-    match CredentialStore::unlock_auto_keyring_with_totp(env_code) {
+    match opening.unlock_with_totp(env_code) {
         Err(CredentialError::TotpRequired) if asking.at_terminal() => {
             eprint!("Two-factor code: ");
             let _ = io::stderr().flush();
@@ -14719,7 +14748,8 @@ fn unlock_auto_keyring_with_totp(asking: Asking) -> Result<(), String> {
                 .read_line(&mut line)
                 .map_err(|e| format!("Failed to read 2FA code: {}", e))?;
             let mut code = line.trim().to_string();
-            let result = CredentialStore::unlock_auto_keyring_with_totp(Some(code.as_str()))
+            let result = opening
+                .unlock_with_totp(Some(code.as_str()))
                 .map_err(|e| format!("Failed to unlock vault: {}", e));
             code.zeroize();
             result
@@ -14757,8 +14787,9 @@ fn open_vault_without_asking(
 }
 
 /// [`open_vault_without_asking`] for a command that only reads: a computer
-/// with no vault is left without one, and the accounts database is not
-/// created, upgraded or migrated.
+/// with no vault is left without one, the vault, its key file and the system
+/// keyring stay as they are, and the accounts database is not created,
+/// upgraded or migrated.
 fn open_vault_to_read(
     cli: &Cli,
 ) -> Result<ftp_client_gui_lib::credential_store::CredentialStore, String> {
@@ -14767,7 +14798,7 @@ fn open_vault_to_read(
         return Err("there is no vault on this computer".to_string());
     }
     vault_once(CredentialStore::from_cache, || {
-        unlock_vault(cli, Asking::Never)
+        unlock_vault(cli, Asking::Never, Opening::ToRead)
     })
 }
 
@@ -14777,7 +14808,9 @@ fn open_vault_asking(
 ) -> Result<ftp_client_gui_lib::credential_store::CredentialStore, String> {
     use ftp_client_gui_lib::credential_store::CredentialStore;
 
-    let store = vault_once(CredentialStore::from_cache, || unlock_vault(cli, asking))?;
+    let store = vault_once(CredentialStore::from_cache, || {
+        unlock_vault(cli, asking, Opening::Ordinary)
+    })?;
 
     // MU-3: run partition migration eagerly so `cli.user` can be resolved
     // by the per-command unlock helper. Resolve+unlock is intentionally
@@ -14790,11 +14823,9 @@ fn open_vault_asking(
 /// Opens the vault: `init` (auto mode unlocks by itself), else the master
 /// password and the second factor when the vault asks for them, prompting
 /// for either only when `asking` allows it.
-fn unlock_vault(cli: &Cli, asking: Asking) -> Result<(), String> {
-    use ftp_client_gui_lib::credential_store::CredentialStore;
-
+fn unlock_vault(cli: &Cli, asking: Asking, opening: Opening) -> Result<(), String> {
     // Try to init vault (auto mode unlocks automatically)
-    match CredentialStore::init() {
+    match opening.init() {
         Ok(status) if status == "MASTER_PASSWORD_REQUIRED" => {
             // Need master password
             // WARNING: --master-password flag is visible in /proc/*/cmdline and `ps` output.
@@ -14827,7 +14858,7 @@ fn unlock_vault(cli: &Cli, asking: Asking) -> Result<(), String> {
             }
         }
         Ok(status) if status == "2FA_REQUIRED" => {
-            unlock_auto_keyring_with_totp(asking)?;
+            unlock_auto_keyring_with_totp(asking, opening)?;
         }
         Ok(_) => {} // Auto mode - already open
         Err(e) => return Err(format!("Failed to open vault: {}", e)),
@@ -93602,6 +93633,55 @@ mod tests {
                 .unwrap();
             assert_eq!(version, "4");
         });
+    }
+
+    /// A vault whose key is still on disk: listing opens it from there. The
+    /// key file and the vault stay as they are, no file appears, and the key
+    /// is not moved to the system keyring.
+    #[test]
+    fn checkpoints_list_leaves_an_on_disk_vault_key_where_it_is() {
+        in_checkpoint_list_child(
+            "checkpoints_list_leaves_an_on_disk_vault_key_where_it_is",
+            || {
+                use ftp_client_gui_lib::credential_store::CredentialStore;
+                use ftp_client_gui_lib::user_partitions as up;
+                let cli = checkpoint_list_cli();
+                // vault.key in the old format: magic, version, mode 0, the
+                // passphrase, two bytes of padding.
+                let folder = up::cli_db_path().unwrap().parent().unwrap().to_path_buf();
+                std::fs::create_dir_all(&folder).unwrap();
+                let key = [&b"AEROVKEY\x02\x00"[..], &[29u8; 64], &[0, 0]].concat();
+                std::fs::write(folder.join("vault.key"), &key).unwrap();
+                // Creates vault.db for that key; the keyring is not used.
+                CredentialStore::unlock_auto_keyring_with_totp(None).unwrap();
+                let store = CredentialStore::from_cache().unwrap();
+                store
+                    .store(
+                        "config_server_profiles",
+                        r#"[{"id":"srv-old","name":"Old vault"}]"#,
+                    )
+                    .unwrap();
+                drop(store);
+                CredentialStore::lock();
+                assert!(CredentialStore::from_cache().is_none());
+
+                let files = || -> std::collections::BTreeMap<_, _> {
+                    std::fs::read_dir(&folder)
+                        .unwrap()
+                        .map(|entry| {
+                            let path = entry.unwrap().path();
+                            let bytes = std::fs::read(&path).ok();
+                            (path, bytes)
+                        })
+                        .collect()
+                };
+                let before = files();
+                let listed = profiles_to_name_checkpoints(&cli).unwrap();
+                assert_eq!(listed[0]["name"], "Old vault");
+                assert!(before == files(), "listing changed the vault folder");
+                assert!(std::fs::read(folder.join("vault.key")).unwrap() == key);
+            },
+        );
     }
 
     /// T4 / F2: a CLI connect of a profile whose stored answer is "present"

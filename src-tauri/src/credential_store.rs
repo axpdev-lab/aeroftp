@@ -1130,6 +1130,27 @@ impl PassphraseSlots for OsKeyring {
     }
 }
 
+/// A keyring that is read and never changed, for an opening that leaves
+/// everything as it finds it.
+struct ReadOnlySlots<'a>(&'a dyn PassphraseSlots);
+
+impl PassphraseSlots for ReadOnlySlots<'_> {
+    fn read(&self, account: &str) -> SlotContent {
+        self.0.read(account)
+    }
+
+    fn write(&self, _account: &str, _encoded: &str) -> Result<(), String> {
+        Err("the keyring is only read here".to_string())
+    }
+
+    fn delete(&self, _account: &str) {}
+
+    /// Refused: the lock is only taken to change an account.
+    fn lock(&self) -> Result<ClaimLock, String> {
+        Err("the keyring is only read here".to_string())
+    }
+}
+
 /// A named account is this install's default account plus a random suffix, so
 /// it stays grouped with the others in the keyring and passes this check when
 /// read back from vault.key.
@@ -1547,39 +1568,72 @@ impl CredentialStore {
                 };
 
                 let passphrase = Zeroizing::new(*passphrase);
-                let mut vault_key = crate::crypto::derive_from_passphrase(&passphrase[..]);
+                let vault_key = crate::crypto::derive_from_passphrase(&passphrase[..]);
                 let vault_path = Self::vault_path()?;
 
                 // If vault.db doesn't exist yet (shouldn't happen but be safe), create it
                 Self::create_empty_vault_if_absent(&vault_path, &vault_key, Some(&key_bytes))?;
 
-                if Self::totp_secret_with_key(&vault_path, &vault_key)?
-                    .as_deref()
-                    .is_some_and(|secret| !secret.is_empty())
-                {
-                    vault_key.zeroize();
-                    return Ok(Self::INIT_TOTP_REQUIRED.to_string());
-                }
-
-                Self::open_and_cache(vault_path, vault_key)?;
-                Ok("OK".to_string())
+                Self::open_unless_second_factor(vault_path, vault_key)
             }
             VaultKeyMode::AutoKeyring { .. } => {
-                let (vault_path, mut vault_key) = Self::verify_auto_keyring()?;
-
-                if Self::totp_secret_with_key(&vault_path, &vault_key)?
-                    .as_deref()
-                    .is_some_and(|secret| !secret.is_empty())
-                {
-                    vault_key.zeroize();
-                    return Ok(Self::INIT_TOTP_REQUIRED.to_string());
-                }
-
-                Self::open_and_cache(vault_path, vault_key)?;
-                Ok("OK".to_string())
+                let (vault_path, vault_key) = Self::verify_auto_keyring()?;
+                Self::open_unless_second_factor(vault_path, vault_key)
             }
             VaultKeyMode::Master { .. } => Ok("MASTER_PASSWORD_REQUIRED".to_string()),
         }
+    }
+
+    /// Open the vault with a key that is already verified, unless it asks for
+    /// a second factor first.
+    fn open_unless_second_factor(
+        vault_path: PathBuf,
+        mut vault_key: [u8; 32],
+    ) -> Result<String, CredentialError> {
+        if Self::totp_secret_with_key(&vault_path, &vault_key)?
+            .as_deref()
+            .is_some_and(|secret| !secret.is_empty())
+        {
+            vault_key.zeroize();
+            return Ok(Self::INIT_TOTP_REQUIRED.to_string());
+        }
+        Self::open_and_cache(vault_path, vault_key)?;
+        Ok("OK".to_string())
+    }
+
+    /// [`Self::init`] for a command that only reads. It returns the same
+    /// statuses and leaves vault.key, vault.db and the keyring as they are: no
+    /// vault is created, and a key still in vault.key is used from there and
+    /// moved to the keyring by the next ordinary opening.
+    pub fn init_to_read() -> Result<String, CredentialError> {
+        if let VaultKeyMode::Master { .. } = VaultKeyFile::read()?.mode {
+            return Ok("MASTER_PASSWORD_REQUIRED".to_string());
+        }
+        let (vault_path, vault_key) = Self::verify_auto_to_read()?;
+        Self::open_unless_second_factor(vault_path, vault_key)
+    }
+
+    /// [`Self::verify_auto_keyring`], changing nothing.
+    fn verify_auto_to_read() -> Result<(PathBuf, [u8; 32]), CredentialError> {
+        Self::verify_auto_to_read_in(
+            &OsKeyring,
+            keyring_account(),
+            native_account_for_migration(),
+            &config_dir()?,
+        )
+    }
+
+    fn verify_auto_to_read_in(
+        slots: &dyn PassphraseSlots,
+        default_account: &str,
+        native_account: Option<&str>,
+        dir: &Path,
+    ) -> Result<(PathBuf, [u8; 32]), CredentialError> {
+        let (vault_key, _) =
+            Self::auto_vault_key_in(&ReadOnlySlots(slots), default_account, native_account, dir)?;
+        let vault_path = dir.join(VAULT_FILENAME);
+        Self::verify_vault_key(&vault_path, &vault_key)?;
+        Ok((vault_path, vault_key))
     }
 
     /// Verify the keyring-backed vault and return key material without caching it.
@@ -1601,6 +1655,23 @@ impl CredentialStore {
         native_account: Option<&str>,
         dir: &Path,
     ) -> Result<(PathBuf, [u8; 32]), CredentialError> {
+        let (vault_key, key_bytes) =
+            Self::auto_vault_key_in(slots, default_account, native_account, dir)?;
+        let vault_path = dir.join(VAULT_FILENAME);
+        Self::create_empty_vault_if_absent(&vault_path, &vault_key, key_bytes.as_deref())?;
+
+        Self::verify_vault_key(&vault_path, &vault_key)?;
+        Ok((vault_path, vault_key))
+    }
+
+    /// The key a vault without a master password opens with, and the bytes of
+    /// the vault.key it came from (`None`: none was readable).
+    fn auto_vault_key_in(
+        slots: &dyn PassphraseSlots,
+        default_account: &str,
+        native_account: Option<&str>,
+        dir: &Path,
+    ) -> Result<([u8; 32], Option<Vec<u8>>), CredentialError> {
         let key_file = VaultKeyFile::read_in(dir).ok();
         let key_bytes = key_file.as_ref().map(VaultKeyFile::to_bytes);
         // The passphrase this vault.key opens with. A master-password file
@@ -1622,15 +1693,23 @@ impl CredentialStore {
         };
         let vault_key = crate::crypto::derive_from_passphrase(&passphrase);
         passphrase.zeroize();
-        let vault_path = dir.join(VAULT_FILENAME);
-        Self::create_empty_vault_if_absent(&vault_path, &vault_key, key_bytes.as_deref())?;
-
-        Self::verify_vault_key(&vault_path, &vault_key)?;
-        Ok((vault_path, vault_key))
+        Ok((vault_key, key_bytes))
     }
 
     pub fn unlock_auto_keyring_with_totp(totp_code: Option<&str>) -> Result<(), CredentialError> {
-        let (vault_path, mut vault_key) = Self::verify_auto_keyring()?;
+        Self::unlock_auto_with_totp(Self::verify_auto_keyring()?, totp_code)
+    }
+
+    /// [`Self::unlock_auto_keyring_with_totp`] after [`Self::init_to_read`]. A
+    /// code that is given is still recorded as used, so it opens only once.
+    pub fn unlock_to_read_with_totp(totp_code: Option<&str>) -> Result<(), CredentialError> {
+        Self::unlock_auto_with_totp(Self::verify_auto_to_read()?, totp_code)
+    }
+
+    fn unlock_auto_with_totp(
+        (vault_path, mut vault_key): (PathBuf, [u8; 32]),
+        totp_code: Option<&str>,
+    ) -> Result<(), CredentialError> {
         if let Some(secret) = Self::totp_secret_with_key(&vault_path, &vault_key)?
             .as_deref()
             .filter(|s| !s.is_empty())
@@ -4751,6 +4830,100 @@ mod vault_lock_tests {
             CredentialStore::verify_auto_keyring_in(&keyring, ACCOUNT, None, dir.path()).unwrap();
         assert_eq!(path, vault_path);
         assert_eq!(vault_key, crate::crypto::derive_from_passphrase(&on_disk));
+    }
+
+    /// Every file of `dir` with its bytes.
+    fn files_of(dir: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                let name = entry.file_name().into_string().unwrap();
+                (name, std::fs::read(entry.path()).unwrap())
+            })
+            .collect()
+    }
+
+    /// An opening that only reads uses the key still in vault.key from there:
+    /// no file changes or appears, and the keyring stays empty. The ordinary
+    /// migration then still finds the key and moves it.
+    #[test]
+    fn opening_to_read_leaves_an_on_disk_key_where_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let passphrase = [27u8; PASSPHRASE_LEN];
+        let expected = crate::crypto::derive_from_passphrase(&passphrase);
+        write_legacy_key(dir.path(), &passphrase);
+        let keyring = FakeKeyring::default();
+
+        // No vault.db: refused, not created.
+        let before = files_of(dir.path());
+        assert!(
+            CredentialStore::verify_auto_to_read_in(&keyring, ACCOUNT, None, dir.path()).is_err()
+        );
+        assert_eq!(files_of(dir.path()), before);
+
+        CredentialStore::write_test_vault(&dir.path().join(VAULT_FILENAME), &expected);
+        let before = files_of(dir.path());
+        let (path, vault_key) =
+            CredentialStore::verify_auto_to_read_in(&keyring, ACCOUNT, None, dir.path()).unwrap();
+        assert_eq!(path, dir.path().join(VAULT_FILENAME));
+        assert_eq!(vault_key, expected);
+        assert_eq!(files_of(dir.path()), before);
+        assert_eq!(keyring.writes.get(), 0);
+
+        let key_file = VaultKeyFile::read_in(dir.path()).unwrap();
+        assert!(matches!(
+            CredentialStore::migrate_legacy_key_in(
+                &keyring,
+                ACCOUNT,
+                dir.path(),
+                &key_file,
+                &passphrase
+            )
+            .unwrap(),
+            LegacyKeyMigration::Migrated(_)
+        ));
+        assert_eq!(keyring.writes.get(), 1);
+        let migrated = files_of(dir.path());
+        assert_ne!(migrated, before);
+        let (_, vault_key) =
+            CredentialStore::verify_auto_to_read_in(&keyring, ACCOUNT, None, dir.path()).unwrap();
+        assert_eq!(vault_key, expected);
+        assert_eq!(files_of(dir.path()), migrated);
+        assert_eq!(keyring.writes.get(), 1);
+    }
+
+    /// A sandboxed install that still finds its key in the native account
+    /// reads it there and does not copy it into its own account yet.
+    #[test]
+    fn opening_to_read_does_not_adopt_the_native_account() {
+        const NATIVE: &str = "vault-test-native";
+        let dir = tempfile::tempdir().unwrap();
+        let passphrase = [28u8; PASSPHRASE_LEN];
+        let expected = crate::crypto::derive_from_passphrase(&passphrase);
+        VaultKeyFile {
+            mode: VaultKeyMode::AutoKeyring {
+                slot: KeyringSlot::Default,
+            },
+        }
+        .write(&VaultWriteGuard::acquire(dir.path()).unwrap())
+        .unwrap();
+        CredentialStore::write_test_vault(&dir.path().join(VAULT_FILENAME), &expected);
+        let keyring = FakeKeyring::default();
+        keyring
+            .entries
+            .borrow_mut()
+            .insert(NATIVE.to_string(), BASE64.encode(passphrase));
+
+        let (_, vault_key) =
+            CredentialStore::verify_auto_to_read_in(&keyring, ACCOUNT, Some(NATIVE), dir.path())
+                .unwrap();
+        assert_eq!(vault_key, expected);
+        assert_eq!(keyring.holds(ACCOUNT), None);
+
+        CredentialStore::verify_auto_keyring_in(&keyring, ACCOUNT, Some(NATIVE), dir.path())
+            .unwrap();
+        assert!(keyring.holds(ACCOUNT).is_some());
     }
 
     #[test]

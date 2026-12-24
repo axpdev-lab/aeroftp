@@ -89,10 +89,8 @@ describe('the chip lands on the language list, not merely on Appearance', () => 
     it('App asks for the Appearance tab AND the Interface sub-tab', () => {
         const start = APP.indexOf('onOpenLanguageSettings={()');
         expect(start).toBeGreaterThan(-1);
-        // The handler body, up to the closing of its arrow function.
-        const handler = APP.slice(start, APP.indexOf('}}', start));
-        expect(handler).toContain("setSettingsInitialTab('ui')");
-        expect(handler).toContain("setSettingsInitialAppearanceSubTab('interface')");
+        const handler = APP.slice(start, APP.indexOf('\n', start));
+        expect(handler).toContain("openSettingsOn({ tab: 'ui', appearanceSubTab: 'interface' })");
     });
 
     it('App passes the sub-tab down and clears it on close', () => {
@@ -111,6 +109,6 @@ describe('the chip lands on the language list, not merely on Appearance', () => 
     it('re-applies the sub-tab when the request changes, not only on the first open', () => {
         // Omitting it from the dependency list makes the second visit from the
         // chip a no-op if the user has since wandered to another sub-tab.
-        expect(SETTINGS_PANEL).toContain('}, [isOpen, initialTab, initialAppearanceSubTab]);');
+        expect(SETTINGS_PANEL).toContain('}, [isOpen, initialTab, initialAppearanceSubTab, openRequest]);');
     });
 });
