@@ -22098,7 +22098,8 @@ mod tests {
         source
             .metadata
             .insert("md5".into(), A.trim_matches('"').into());
-        let cases: [(&str, &[(&str, &str)], bool); 9] = [
+        type Fields<'a> = &'a [(&'a str, &'a str)];
+        let cases: [(&str, Fields, bool); 9] = [
             (
                 "same ETag, old date",
                 &[("etag", A), ("last-modified", OLD), ("date", NOW)],

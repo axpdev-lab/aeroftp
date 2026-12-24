@@ -9561,6 +9561,14 @@ mod http_timeout_class_tests {
         ("multi_thread.rs", "try_http_concurrent_range_download"),
         // A reason string for "did the object change", not an error.
         ("multi_thread.rs", "http_range_source_moved"),
+        // The answer to a copy that the server already took (a 2xx): a body
+        // that cannot be read, a timeout included, leaves the copy
+        // unconfirmed. Its destination is read, and a copy not seen there is
+        // `applied_unconfirmed`: a plain `Timeout` would be sent again. An
+        // upload completed in parts stands on the 2xx itself, and any other
+        // status is the error.
+        ("s3.rs", "copy_object_single_detailed"),
+        ("s3.rs", "complete_multipart_upload_answered"),
     ];
 
     /// The body of the arm that starts at `start` (just past its `=>`): a
