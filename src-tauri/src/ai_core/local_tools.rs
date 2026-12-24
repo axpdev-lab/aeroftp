@@ -582,6 +582,20 @@ pub(crate) fn get_str(args: &Value, key: &str) -> Result<String, ToolError> {
         })
 }
 
+/// The `glob` of a tool, matched against the name of each file: `*.rs`,
+/// `*.{ts,tsx}`, `[ab]?.txt`. A pattern that cannot be read is refused: a tool
+/// that ignored it would answer for every file as if it had filtered them.
+fn file_name_filter(glob: Option<&str>) -> Result<Option<globset::GlobMatcher>, ToolError> {
+    glob.map(|glob| {
+        globset::GlobBuilder::new(glob)
+            .case_insensitive(true)
+            .build()
+            .map(|built| built.compile_matcher())
+            .map_err(|error| ToolError::Exec(format!("Invalid glob '{glob}': {}", error.kind())))
+    })
+    .transpose()
+}
+
 pub(crate) fn get_str_opt(args: &Value, key: &str) -> Option<String> {
     args.get(key)
         .and_then(|v| v.as_str())
@@ -1620,15 +1634,7 @@ pub async fn local_grep(_ctx: &dyn ToolCtx, args: &Value) -> Result<Value, ToolE
         return Err(ToolError::Exec(format!("Not a directory: {}", path)));
     }
 
-    let glob_re = if let Some(ref g) = glob_filter {
-        let glob_pattern = g.replace('.', "\\.").replace('*', ".*").replace('?', ".");
-        regex::RegexBuilder::new(&format!("^{}$", glob_pattern))
-            .case_insensitive(true)
-            .build()
-            .ok()
-    } else {
-        None
-    };
+    let name_filter = file_name_filter(glob_filter.as_deref())?;
 
     let path_for_grep = path.clone();
     let pattern_for_result = pattern.clone();
@@ -1674,9 +1680,9 @@ pub async fn local_grep(_ctx: &dyn ToolCtx, args: &Value) -> Result<Value, ToolE
                 continue;
             }
 
-            if let Some(ref gre) = glob_re {
+            if let Some(ref filter) = name_filter {
                 if let Some(name) = entry_path.file_name().and_then(|n| n.to_str()) {
-                    if !gre.is_match(name) {
+                    if !filter.is_match(name) {
                         continue;
                     }
                 }
@@ -2016,15 +2022,7 @@ pub async fn local_tree(ctx: &dyn ToolCtx, args: &Value) -> Result<Value, ToolEr
         )));
     }
 
-    let glob_re = if let Some(ref g) = glob_filter {
-        let glob_pattern = g.replace('.', "\\.").replace('*', ".*").replace('?', ".");
-        regex::RegexBuilder::new(&format!("^{}$", glob_pattern))
-            .case_insensitive(true)
-            .build()
-            .ok()
-    } else {
-        None
-    };
+    let name_filter = file_name_filter(glob_filter.as_deref())?;
 
     const MAX_ENTRIES: usize = 1000;
     let mut tree_lines: Vec<String> = Vec::new();
@@ -2045,7 +2043,7 @@ pub async fn local_tree(ctx: &dyn ToolCtx, args: &Value) -> Result<Value, ToolEr
         depth: usize,
         max_depth: usize,
         show_hidden: bool,
-        glob_re: &Option<regex::Regex>,
+        name_filter: &Option<globset::GlobMatcher>,
         lines: &mut Vec<String>,
         file_count: &mut u32,
         dir_count: &mut u32,
@@ -2122,7 +2120,7 @@ pub async fn local_tree(ctx: &dyn ToolCtx, args: &Value) -> Result<Value, ToolEr
                     depth + 1,
                     max_depth,
                     show_hidden,
-                    glob_re,
+                    name_filter,
                     lines,
                     file_count,
                     dir_count,
@@ -2131,8 +2129,8 @@ pub async fn local_tree(ctx: &dyn ToolCtx, args: &Value) -> Result<Value, ToolEr
                     max_entries,
                 );
             } else if meta.is_file() {
-                if let Some(ref gre) = glob_re {
-                    if !gre.is_match(&name) {
+                if let Some(ref filter) = name_filter {
+                    if !filter.is_match(&name) {
                         continue;
                     }
                 }
@@ -2157,7 +2155,7 @@ pub async fn local_tree(ctx: &dyn ToolCtx, args: &Value) -> Result<Value, ToolEr
         0,
         max_depth,
         show_hidden,
-        &glob_re,
+        &name_filter,
         &mut tree_lines,
         &mut file_count,
         &mut dir_count,

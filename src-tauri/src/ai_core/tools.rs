@@ -3257,6 +3257,46 @@ mod tests {
         }
     }
 
+    /// `*.{ts,tsx}` was turned into a regex that does not compile, and the
+    /// filter was then dropped without a word: every file was searched.
+    #[tokio::test]
+    async fn a_glob_filter_is_honoured_or_refused_never_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["one.ts", "two.TSX", "three.rs", "four.tsx.bak"] {
+            std::fs::write(dir.path().join(name), "needle\n").unwrap();
+        }
+        let ctx = mock_ctx(Surfaces::GUI);
+        let run = |tool: &'static str, glob: &'static str| {
+            let args =
+                json!({"path": dir.path().to_string_lossy(), "pattern": "needle", "glob": glob});
+            let ctx = &ctx;
+            async move {
+                dispatch_tool(ctx, tool, &args)
+                    .await
+                    .map(|out| out.to_string())
+            }
+        };
+        let kept = |out: &str| {
+            ["one.ts", "two.TSX", "three.rs", "four.tsx.bak"]
+                .into_iter()
+                .filter(|name| out.contains(name))
+                .collect::<Vec<_>>()
+        };
+        for tool in ["local_grep", "local_tree"] {
+            let all = run(tool, "*").await.unwrap();
+            assert_eq!(kept(&all).len(), 4, "setup, {tool}: {all}");
+            let braces = run(tool, "*.{ts,tsx}").await.unwrap();
+            assert_eq!(kept(&braces), ["one.ts", "two.TSX"], "{tool}: {braces}");
+            let plain = run(tool, "*.rs").await.unwrap();
+            assert_eq!(kept(&plain), ["three.rs"], "{tool}: {plain}");
+            let error = run(tool, "*.{ts,tsx").await.unwrap_err().to_string();
+            assert!(
+                error.contains("Invalid glob '*.{ts,tsx'"),
+                "{tool}: {error}"
+            );
+        }
+    }
+
     /// A scratch tree for the read-error tests: `a.txt`, a directory the
     /// current user cannot read at all (`locked/`, mode 000) and one it can
     /// list but not enter (`sealed/`, mode 0400, where every stat fails), each
