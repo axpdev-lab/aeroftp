@@ -29564,6 +29564,17 @@ async fn background_sync_worker(app: Option<AppHandle>) {
         let busy = has_work && guard.is_none();
         if busy {
             info!("Batch sync skipped: a sync is already in progress");
+            // Only this turn is the startup: its scan waits in the ledger for
+            // the sync that is running to end.
+            if startup {
+                let mut ledger = ledger();
+                for (cfg, _) in &jobs {
+                    ledger.request_full_scan(
+                        &pair_key(cfg),
+                        "its startup scan came due during another sync",
+                    );
+                }
+            }
         }
         // Whether this turn ran its work; one that could not (another sync,
         // a locked vault) waits before looking again.
@@ -32901,6 +32912,96 @@ mod background_sync_quit_guard_tests {
         });
     }
 
+    /// Start the worker and wait for the first file it sends to `ftp`. A worker
+    /// that ends without one fails at once; the time limit is only for one that
+    /// waits for good, and says what it was waiting on.
+    async fn start_worker_and_wait_for_an_upload(
+        ftp: &cloud_service::baseline_tests::ScriptedFtp,
+        case: &str,
+    ) {
+        let (ended, worker_ended) = tokio::sync::oneshot::channel::<()>();
+        admit_background_sync_worker(|| {
+            tokio::spawn(async move {
+                background_sync_worker(None).await;
+                let _ = ended.send(());
+            })
+        })
+        .await
+        .unwrap();
+        let why = tokio::select! {
+            biased;
+            () = ftp.control.uploaded.notified() => return,
+            _ = worker_ended => "the worker ended",
+            () = tokio::time::sleep(Duration::from_secs(120)) => "the worker is waiting",
+        };
+        panic!(
+            "{case}: no upload, {why} (running {}, syncing {}, vault open {}, pairs {}, commands {:?})",
+            BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst),
+            SYNC_IN_PROGRESS.load(Ordering::SeqCst),
+            credential_store::CredentialStore::from_cache().is_some(),
+            enabled_cloud_configs().len(),
+            ftp.log.lock().unwrap(),
+        );
+    }
+
+    /// A worker that starts while another sync runs does its startup scan when
+    /// that one ends, and not at the next scheduled one.
+    #[test]
+    fn the_startup_scan_waits_for_a_running_sync() {
+        use cloud_service::baseline_tests::{
+            aerocloud_config, open_test_vault, scripted_ftp_server, seed_ftp_profile,
+            with_isolated_index,
+        };
+
+        with_isolated_index(async {
+            let _serial = TEST_SERIALIZE.lock().await;
+            let last_sync = LAST_SYNC_EPOCH.load(Ordering::SeqCst);
+            as_at_startup().await;
+            let ftp = scripted_ftp_server("/").await;
+            let (_vault_dir, store, _vault) = open_test_vault();
+            seed_ftp_profile(&store, "srv_busy", ftp.port, None);
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("note.txt"), b"note").unwrap();
+            let mut config = aerocloud_config(dir.path(), "/busy", "srv_busy");
+            config.sync_on_startup = true;
+            config.sync_on_change = false;
+            config.watcher_cooldown_secs = 0;
+            cloud_config::with_cloud_config_mut(|c| {
+                *c = config.clone();
+                Ok(())
+            })
+            .unwrap();
+            let key = cloud_scan_schedule::pair_key(&enabled_cloud_configs()[0]);
+            let kept = || {
+                let now = tokio::time::Instant::now().into_std();
+                cloud_scan_schedule::ledger().pending_full_scan_due(&key, now)
+            };
+            assert!(!kept(), "setup: nothing is asked for yet");
+
+            let other_sync = CloudSyncGuard::acquire().expect("setup: no sync runs");
+            let release = async {
+                // The worker looks for work once, up to its wait, with no pause
+                // in between: a few turns of this thread are enough.
+                for _ in 0..10 {
+                    tokio::task::yield_now().await;
+                }
+                assert!(BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst), "setup");
+                assert!(kept(), "the startup scan is kept for later");
+                assert!(ftp.log.lock().unwrap().is_empty(), "one sync at a time");
+                drop(other_sync);
+            };
+            tokio::join!(
+                start_worker_and_wait_for_an_upload(&ftp, "busy at the start"),
+                release
+            );
+
+            let state = stop_background_sync_worker(Duration::from_secs(60)).await;
+            assert_eq!(state.0, StopWorkerState::Stopped);
+            as_at_startup().await;
+            LAST_SYNC_EPOCH.store(last_sync, Ordering::SeqCst);
+        });
+    }
+
     /// AeroCloud stopped while the first of two pairs uploads: the second does
     /// not start, and its scan waits for the next start. Stop, Pause and
     /// Disable all stop the worker through `stop_background_sync_worker`, and
@@ -32955,12 +33056,7 @@ mod background_sync_quit_guard_tests {
                 .unwrap();
                 let second = pair_key(&enabled_cloud_configs()[1]);
 
-                admit_background_sync_worker(|| tokio::spawn(background_sync_worker(None)))
-                    .await
-                    .unwrap();
-                tokio::time::timeout(Duration::from_secs(10), ftp.control.uploaded.notified())
-                    .await
-                    .expect("the first pair uploads");
+                start_worker_and_wait_for_an_upload(&ftp, after_the_stop).await;
                 if after_the_stop == "pair off" {
                     // No stop at all: the worker finds the second pair off.
                     cloud_pairs::with_cloud_pairs_mut(|list| {
@@ -32974,7 +33070,7 @@ mod background_sync_quit_guard_tests {
                     }
                 }
                 let (state, _) = tokio::join!(
-                    stop_background_sync_worker(Duration::from_secs(10)),
+                    stop_background_sync_worker(Duration::from_secs(60)),
                     async {
                         while !background_sync_cancel_token().is_cancelled() {
                             tokio::task::yield_now().await;

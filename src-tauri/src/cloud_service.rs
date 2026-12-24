@@ -13430,7 +13430,7 @@ pub(crate) mod baseline_tests {
 
     pub(crate) struct ScriptedFtp {
         pub(crate) port: u16,
-        log: Arc<std::sync::Mutex<Vec<String>>>,
+        pub(crate) log: Arc<std::sync::Mutex<Vec<String>>>,
         pub(crate) control: Arc<ScriptedFtpControl>,
     }
 
