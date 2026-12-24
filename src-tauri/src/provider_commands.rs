@@ -35168,6 +35168,40 @@ mod closed_overlay_folder_tests {
         assert_eq!(*commits.lock().unwrap(), vec![TYPED; 4]);
     }
 
+    /// GitLab has no command of its own for one file or one folder: the typed
+    /// message was dropped there, overlay or not.
+    #[tokio::test]
+    async fn a_single_write_on_gitlab_has_the_message_typed() {
+        use tauri::Manager;
+        for overlay in [false, true] {
+            let (address, commits, asked) = git_server().await;
+            let gitlab = crate::providers::gitlab::GitLabProvider::connected_for_test(address);
+            let app = if overlay {
+                opened(gitlab).await
+            } else {
+                let state = ProviderState::new();
+                *state.provider.lock().await = Some(Box::new(gitlab));
+                let app = tauri::test::mock_app();
+                app.manage(state);
+                app
+            };
+            write_once_each(&app, None, true).await;
+            assert_eq!(commits.lock().unwrap().len(), 5, "setup: one commit each");
+            if overlay {
+                for sent in asked.lock().unwrap().iter() {
+                    assert!(!sent.contains("secret"), "a plaintext name left: {sent}");
+                }
+            }
+            commits.lock().unwrap().clear();
+            write_once_each(&app, Some(TYPED), true).await;
+            assert_eq!(
+                *commits.lock().unwrap(),
+                vec![TYPED; 5],
+                "overlay: {overlay}"
+            );
+        }
+    }
+
     /// The commands that write on the provider under the overlay, run with the
     /// overlay open: in its folder they are refused before they do anything,
     /// outside they go on, to an error that is not the refusal.

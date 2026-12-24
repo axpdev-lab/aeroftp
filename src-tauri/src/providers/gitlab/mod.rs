@@ -614,6 +614,23 @@ impl GitLabProvider {
         }
     }
 
+    /// A session on the project `group/project` of the API at `api_origin`,
+    /// as `connect` leaves it, without the network.
+    #[cfg(test)]
+    pub(crate) fn connected_for_test(api_origin: String) -> Self {
+        let mut provider = Self::new(GitLabConfig {
+            token: "synthetic".into(),
+            api_base: format!("{api_origin}/api/v4"),
+            project_path: "group/project".into(),
+            branch: "main".into(),
+            initial_path: None,
+            accept_invalid_certs: false,
+        })
+        .unwrap();
+        provider.connected = true;
+        provider
+    }
+
     /// Build a commit with batch actions (public for Tauri commands).
     pub async fn commit_actions_pub(
         &mut self,
@@ -980,7 +997,7 @@ impl StorageProvider for GitLabProvider {
             .unwrap_or_else(|| resolved.clone());
 
         self.commit_actions(
-            &format!("Upload {} via AeroFTP", file_name),
+            &super::commit_message::or_else(|| format!("Upload {} via AeroFTP", file_name)),
             vec![serde_json::json!({
                 "action": action,
                 "file_path": resolved,
@@ -1001,7 +1018,9 @@ impl StorageProvider for GitLabProvider {
         let gitkeep_path = format!("{}/.gitkeep", resolved);
 
         self.commit_actions(
-            &format!("Create directory {} via AeroFTP", resolved),
+            &super::commit_message::or_else(|| {
+                format!("Create directory {} via AeroFTP", resolved)
+            }),
             vec![serde_json::json!({
                 "action": "create",
                 "file_path": gitkeep_path,
@@ -1020,7 +1039,7 @@ impl StorageProvider for GitLabProvider {
         let resolved = self.resolve_path(path);
 
         self.commit_actions(
-            &format!("Delete {} via AeroFTP", resolved),
+            &super::commit_message::or_else(|| format!("Delete {} via AeroFTP", resolved)),
             vec![serde_json::json!({
                 "action": "delete",
                 "file_path": resolved,
@@ -1090,7 +1109,9 @@ impl StorageProvider for GitLabProvider {
         }
 
         self.commit_actions(
-            &format!("Delete directory {} via AeroFTP", resolved),
+            &super::commit_message::or_else(|| {
+                format!("Delete directory {} via AeroFTP", resolved)
+            }),
             delete_actions,
         )
         .await?;
