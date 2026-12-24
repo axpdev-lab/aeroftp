@@ -608,6 +608,16 @@ pub(crate) async fn run_sync_bulk(
                 {
                     SyncBulkResult::TargetChanged
                 }
+                TransferOutcome::Failed(_)
+                    if !upload
+                        && crate::providers::seen_local::was_refused(std::path::Path::new(
+                            &items[index].local_path,
+                        )) =>
+                {
+                    SyncBulkResult::Failed {
+                        message: crate::providers::seen_local::CHANGED.to_string(),
+                    }
+                }
                 TransferOutcome::Failed(failure) => SyncBulkResult::Failed {
                     message: failure.message,
                 },

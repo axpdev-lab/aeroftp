@@ -1193,10 +1193,12 @@ impl StorageProvider for MegaCmdProvider {
             (Ok(out), Some(staging)) if into_folder.is_some() => {
                 publish_without_replacing(&staging.0, Path::new(l)).map(|()| out)
             }
-            (Ok(out), Some(staging)) => tokio::fs::rename(&staging.0, l)
-                .await
-                .map(|()| out)
-                .map_err(ProviderError::IoError),
+            (Ok(out), Some(staging)) => match super::seen_local::may_publish(Path::new(l)) {
+                Ok(()) => tokio::fs::rename(&staging.0, l).await,
+                Err(kept) => Err(kept),
+            }
+            .map(|()| out)
+            .map_err(ProviderError::IoError),
             (Ok(out), None) => match &beside_before {
                 Some(before) => diverted_beside(Path::new(l), before).map_or(Ok(out), Err),
                 None => Ok(out),

@@ -818,7 +818,13 @@ impl MegaCmdProvider {
             outcomes[index] = match finished.get(name) {
                 Some(&"COMPLETED") => match tokio::fs::symlink_metadata(&staged).await {
                     Ok(meta) if meta.is_file() && Some(meta.len()) == size => {
-                        match tokio::fs::rename(&staged, &item.local_path).await {
+                        let local_path = std::path::Path::new(&item.local_path);
+                        let published = match crate::providers::seen_local::may_publish(local_path)
+                        {
+                            Ok(()) => tokio::fs::rename(&staged, local_path).await,
+                            Err(kept) => Err(kept),
+                        };
+                        match published {
                             Ok(()) => {
                                 if let Some(cb) = &progress {
                                     cb(index, meta.len(), meta.len());

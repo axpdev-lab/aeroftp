@@ -1122,7 +1122,11 @@ where
             );
         }
         between().await;
-        if let Err(e) = fs::rename(&temp_path, local_path).await {
+        let published = match crate::aerorsync::publish_gate::ask(local_path) {
+            Ok(()) => fs::rename(&temp_path, local_path).await,
+            Err(kept) => Err(kept),
+        };
+        if let Err(e) = published {
             let _ = fs::remove_file(&temp_path).await;
             return Err(TransferError::Hard {
                 detail: format!(

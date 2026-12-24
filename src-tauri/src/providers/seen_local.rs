@@ -11,8 +11,9 @@
 //! The register is one for the process, not a task-local: the last step of a
 //! download can run in another task or on the blocking pool.
 //!
-//! Two gaps stay open: an in-place download, which writes on the file itself, and
-//! the instant between [`may_publish`] and the rename.
+//! Two gaps stay open: a download that writes on the file itself (in place, or by
+//! the `rsync` program of the system) asks only before it starts, and nothing is
+//! asked in the instant between [`may_publish`] and the rename.
 
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
@@ -177,6 +178,8 @@ impl Drop for Expectation {
 
 /// The download that fills `path` may replace `seen` and nothing else.
 pub fn expect(path: &Path, seen: SeenLocal) -> Expectation {
+    #[cfg(feature = "aerorsync")]
+    crate::aerorsync::publish_gate::set(may_publish);
     let path = key(path);
     let owner = NEXT_OWNER.fetch_add(1, Ordering::Relaxed);
     register().insert(
@@ -242,6 +245,12 @@ pub fn may_publish(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// [`may_publish`], then the rename of the finished file at `written`.
+pub fn publish(written: &Path, path: &Path) -> std::io::Result<()> {
+    may_publish(path)?;
+    std::fs::rename(written, path)
+}
+
 /// The download to `path` has ended: what is there is its own file, which a
 /// repair may replace. For the writers that never ask [`may_publish`].
 pub fn landed(path: &Path) {
@@ -268,6 +277,149 @@ pub(crate) fn ensure_not_refused(path: &str) -> Result<(), super::ProviderError>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every rename that ends a download asks first. A new one that does not is
+    /// a place where a saved file is lost again.
+    #[test]
+    fn every_rename_of_a_download_asks_first() {
+        const ASKS: [&str; 6] = [
+            "may_publish(",
+            "seen_local::publish(",
+            "before_publish(",
+            "check_content(",
+            "publish_gate::ask(",
+            "publish_without_replacing(",
+        ];
+        /// File, text of the line, and why it replaces no compared file.
+        const NOT_A_DOWNLOAD: [(&str, &str, &str); 8] = [
+            (
+                "providers/directory.rs",
+                "rename(&src, &dest)",
+                "the remote side of a folder",
+            ),
+            (
+                "providers/directory.rs",
+                "staged.persist(&dest)",
+                "the remote side of a folder",
+            ),
+            (
+                "providers/oauth2.rs",
+                "rename(original, &path)",
+                "a token file",
+            ),
+            (
+                "providers/mega.rs",
+                "rename(&temp.0, local_path)",
+                "a version the user picked",
+            ),
+            (
+                "providers/mega_df.rs",
+                "rename(&temp.0, local_path)",
+                "a version the user picked",
+            ),
+            (
+                "providers/atomic_write.rs",
+                "rename(&other, &temp)",
+                "the act of a test",
+            ),
+            (
+                "aerorsync/tree_driver.rs",
+                "dir.rename(&temp, dir, name)",
+                "a whole folder, no comparison precedes it",
+            ),
+            (
+                "providers/upload_cursor.rs",
+                "rename(aside, source)",
+                "a test server",
+            ),
+        ];
+        fn rust_files(dir: &Path, found: &mut Vec<PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    rust_files(&path, found);
+                } else if path.extension().is_some_and(|ext| ext == "rs") {
+                    found.push(path);
+                }
+            }
+        }
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = vec![
+            root.join("delta_sync_rsync.rs"),
+            root.join("crypt_overlay_provider.rs"),
+            root.join("compress_overlay_provider.rs"),
+        ];
+        rust_files(&root.join("providers"), &mut files);
+        rust_files(&root.join("aerorsync"), &mut files);
+        let (mut asked, mut missing) = (0, Vec::new());
+        for file in files {
+            let name = file.strip_prefix(&root).unwrap().to_string_lossy();
+            let name = name.replace('\\', "/");
+            if name.ends_with("tests.rs") {
+                continue;
+            }
+            let source = std::fs::read_to_string(&file).unwrap();
+            let lines: Vec<&str> = source.lines().collect();
+            let end = lines
+                .windows(2)
+                .position(|pair| pair[0] == "#[cfg(test)]" && pair[1].contains("mod tests"))
+                .unwrap_or(lines.len());
+            for (at, line) in lines[..end].iter().enumerate() {
+                let renames = line.contains("fs::rename(")
+                    || line.contains(".persist(")
+                    || line.contains("dir.rename(");
+                if !renames
+                    || NOT_A_DOWNLOAD
+                        .iter()
+                        .any(|(of, text, _)| *of == name && line.contains(text))
+                {
+                    continue;
+                }
+                let before = lines[at.saturating_sub(24)..=at].join("\n");
+                if ASKS.iter().any(|ask| before.contains(ask)) {
+                    asked += 1;
+                } else {
+                    missing.push(format!("{name}:{}: {}", at + 1, line.trim()));
+                }
+            }
+        }
+        assert!(asked >= 12, "setup: only {asked} renames were found");
+        assert!(missing.is_empty(), "no question before: {missing:#?}");
+    }
+
+    /// The writers of the delta downloads ask through the gate, and a refusal
+    /// leaves the saved file and no temporary beside it.
+    #[cfg(feature = "aerorsync")]
+    #[tokio::test]
+    async fn the_delta_writers_keep_a_saved_file() {
+        use crate::aerorsync::streaming_writer::{write_atomic_chunked, StreamingAtomicWriter};
+        use tokio::io::AsyncWriteExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.txt");
+        std::fs::write(&path, b"saved by the user").unwrap();
+        let held = expect(&path, file(3, DAY_MS));
+        for streaming in [true, false] {
+            let error = if streaming {
+                let mut writer = StreamingAtomicWriter::new(&path).await.unwrap();
+                writer.write_all(b"new").await.unwrap();
+                let ended = writer.finalize(None, None, None, None, false).await;
+                ended.expect_err("the saved file was replaced")
+            } else {
+                write_atomic_chunked(&path, b"new", 1024, None, None, None)
+                    .await
+                    .expect_err("the saved file was replaced")
+            };
+            assert!(format!("{error:?}").contains(CHANGED), "{error:?}");
+            assert_eq!(std::fs::read(&path).unwrap(), b"saved by the user");
+            let left = std::fs::read_dir(dir.path()).unwrap().count();
+            assert_eq!(left, 1, "a temporary was left (streaming: {streaming})");
+        }
+        drop(held);
+        write_atomic_chunked(&path, b"new", 1024, None, None, None)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new", "nothing was stated");
+    }
 
     const DAY_MS: i64 = 1_780_000_000_000;
 

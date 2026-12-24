@@ -1416,7 +1416,12 @@ async fn write_plaintext_atomic(output_path: &str, plaintext: &[u8]) -> Result<(
         let _ = tokio::fs::remove_file(&tmp).await;
         return Err(ProviderError::IoError(e));
     }
-    if let Err(e) = tokio::fs::rename(&tmp, output_path).await {
+    let published =
+        match crate::providers::seen_local::may_publish(std::path::Path::new(output_path)) {
+            Ok(()) => tokio::fs::rename(&tmp, output_path).await,
+            Err(kept) => Err(kept),
+        };
+    if let Err(e) = published {
         let _ = tokio::fs::remove_file(&tmp).await;
         return Err(ProviderError::IoError(e));
     }
