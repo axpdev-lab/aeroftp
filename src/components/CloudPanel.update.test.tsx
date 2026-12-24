@@ -1012,6 +1012,63 @@ describe('AeroCloud Update settings and cycle reporting', () => {
         expect(managePairsDisabled).toBe(true);
     });
 
+    // A refused Disable leaves AeroCloud on, and the app starts its worker again:
+    // the status that sends must not take the reason away.
+    it.each(['idle', 'paused'])('says why Disable was refused and keeps the setup it did not end (%s)', async (type) => {
+        (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
+        let refuse = true;
+        mocks.invoke.mockImplementation(async (command: string) => {
+            if (command === 'get_cloud_config') return ENABLED;
+            if (command === 'disable_aerocloud') { if (refuse) throw 'pairs file busy'; return null; }
+            if (command === 'get_cloud_status') return { type };
+            if (command === 'get_cloud_pairs_config') return { pairs: [] };
+            return [];
+        });
+        host = document.createElement('div'); document.body.append(host); root = createRoot(host);
+        await render();
+        const settle = () => React.act(async () => { await Promise.resolve(); await Promise.resolve(); });
+        const said = () => [...host.querySelectorAll('[role="alert"]')].map(e => e.textContent).filter(text => text?.includes('pairs file busy'));
+        await confirmDisable();
+        await settle();
+        expect(said()).toEqual(['cloud.disable: pairs file busy']);
+        for (const payload of [{ type: 'syncing' }, { type }]) await React.act(async () => mocks.listeners.get('cloud_status_change')!({ payload }));
+        expect(said()).toHaveLength(1);
+        expect(host.querySelector('[data-testid="setup-complete"]')).toBeNull();
+        expect(host.textContent).toContain('/remote');
+        expect(panelButton(type === 'paused' ? 'cloud.resume' : 'cloud.pause')!.disabled).toBe(false);
+        // Asked again and granted, it says nothing any more.
+        refuse = false;
+        await confirmDisable();
+        await settle();
+        expect(host.querySelector('[data-testid="setup-complete"]')).toBeTruthy();
+        expect(said()).toEqual([]);
+    });
+
+    it('drops the reason of a refused Disable with the setup it was about', async () => {
+        (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
+        let disk = ENABLED;
+        mocks.invoke.mockImplementation(async (command: string) => {
+            if (command === 'get_cloud_config') return disk;
+            if (command === 'disable_aerocloud') throw 'pairs file busy';
+            if (command === 'get_cloud_status') return { type: 'idle' };
+            if (command === 'get_cloud_pairs_config') return { pairs: [] };
+            return [];
+        });
+        host = document.createElement('div'); document.body.append(host); root = createRoot(host);
+        const settle = () => React.act(async () => { await Promise.resolve(); await Promise.resolve(); });
+        await render();
+        await confirmDisable();
+        await settle();
+        const reopen = async () => { await render(false); await render(); await settle(); };
+        await reopen();
+        expect(host.textContent).toContain('pairs file busy');
+        // Another setup, made elsewhere: the panel takes it when it opens.
+        disk = { ...ENABLED, local_folder: '/elsewhere', remote_folder: '/other' };
+        await reopen();
+        expect(host.textContent).toContain('/other');
+        expect(host.textContent).not.toContain('pairs file busy');
+    });
+
     it.each(['while it runs', 'after it completed'])('drops a refresh that began before Disable and lands %s', async (when) => {
         (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
         let releaseDisable!: () => void;

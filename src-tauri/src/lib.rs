@@ -28550,13 +28550,40 @@ fn end_setup() -> Result<(), String> {
         .inspect_err(|_| cloud_pairs::restore_setups(&renewed))
 }
 
+/// What a refused Disable answers. AeroCloud stays on, so the worker that
+/// Disable stopped starts again: `stopped` is the epoch of that stop, `None`
+/// when no worker was running. `restart` gives up when that epoch has moved (a
+/// Pause or another stop came since) or the app is quitting. The error is
+/// always the one of Disable.
+async fn refused_disable<Restart, RestartFut>(
+    refused: String,
+    stopped: Option<u64>,
+    restart: Restart,
+) -> String
+where
+    Restart: FnOnce(u64) -> RestartFut,
+    RestartFut: std::future::Future<Output = Result<String, SyncRestartError>>,
+{
+    if let Some(epoch) = stopped {
+        if let Err(e) = restart(epoch).await {
+            warn!(
+                "Background sync not restarted after a refused Disable: {}",
+                e.into_string()
+            );
+        }
+    }
+    refused
+}
+
 /// Fully disable AeroCloud: stop the worker and reset the configuration to
-/// defaults. Re-enabling requires going through the setup wizard again.
+/// defaults. Re-enabling requires going through the setup wizard again. When it
+/// is refused, AeroCloud goes on as it was ([`refused_disable`]).
 #[tauri::command]
 async fn disable_aerocloud(app: AppHandle) -> Result<(), String> {
     #[cfg(windows)]
     let previous = cloud_config::load_cloud_config();
-    let _ = stop_background_sync(app.clone()).await;
+    let (_, stopped) = stop_background_sync_noting_epoch(app.clone()).await;
+    let restart = |epoch| do_start_background_sync_for_epoch_typed(app.clone(), Some(epoch));
 
     // Deregister the Cloud Filter roots this install registered (tracker
     // #237): a root outlives its process, and Disable must not leave an
@@ -28572,14 +28599,14 @@ async fn disable_aerocloud(app: AppHandle) -> Result<(), String> {
         if !cloud_filter_policy::disable_may_reset_after_heal(&heal) {
             let e = heal.unwrap_err();
             warn!("Cloud Filter heal on Disable failed: {}", e);
-            return Err(format!(
-                "Cloud Filter cleanup failed, AeroCloud not disabled: {}",
-                e
-            ));
+            let refused = format!("Cloud Filter cleanup failed, AeroCloud not disabled: {}", e);
+            return Err(refused_disable(refused, stopped, restart).await);
         }
     }
 
-    end_setup()?;
+    if let Err(refused) = end_setup() {
+        return Err(refused_disable(refused, stopped, restart).await);
+    }
     tray_badge::set_tray_cloud_actions_enabled(&app, false);
 
     let _ = app.emit(
@@ -30222,38 +30249,55 @@ enum StopWorkerState {
 /// and `disable_aerocloud`. Marks `drain_origin = UserStop` so a later Quit
 /// cannot claim restart ownership (7AWzX9), and waits for any active drain
 /// instead of returning `NotRunning` (7AWzX_).
-async fn stop_background_sync_worker_state(timeout: std::time::Duration) -> StopWorkerState {
-    let should_wait = {
+///
+/// Also returns the epoch of this stop when the worker was running before it,
+/// for a caller that may have to start it again ([`refused_disable`]).
+async fn stop_background_sync_worker(
+    timeout: std::time::Duration,
+) -> (StopWorkerState, Option<u64>) {
+    let (should_wait, stopped) = {
         let mut guard = BACKGROUND_SYNC_HANDLE.lock().await;
-        note_background_sync_stop();
+        let epoch = note_background_sync_stop();
         let was_running = BACKGROUND_SYNC_RUNNING.swap(false, Ordering::SeqCst);
         let has_worker = guard.is_busy();
-        if !was_running && !has_worker {
-            false
-        } else {
+        if was_running || has_worker {
             guard.drain_origin = Some(DrainOrigin::UserStop);
             cancel_background_sync_waits();
-            true
         }
+        (was_running || has_worker, was_running.then_some(epoch))
     };
-    if !should_wait {
-        return StopWorkerState::NotRunning;
-    }
-    if await_background_sync_stop(timeout).await {
+    let state = if !should_wait {
+        StopWorkerState::NotRunning
+    } else if await_background_sync_stop(timeout).await {
         StopWorkerState::Stopped
     } else {
         StopWorkerState::StillDraining
-    }
+    };
+    (state, stopped)
+}
+
+#[cfg(test)]
+async fn stop_background_sync_worker_state(timeout: std::time::Duration) -> StopWorkerState {
+    stop_background_sync_worker(timeout).await.0
 }
 
 #[tauri::command]
 async fn stop_background_sync(app: AppHandle) -> Result<String, String> {
+    stop_background_sync_noting_epoch(app).await.0
+}
+
+/// [`stop_background_sync`], with the epoch that
+/// [`stop_background_sync_worker`] returns.
+async fn stop_background_sync_noting_epoch(
+    app: AppHandle,
+) -> (Result<String, String>, Option<u64>) {
     // Await the worker with a bounded grace window. Only emit `idle` when the
     // worker actually exited; if it is still running past the timeout, keep
     // the handle tracked so the quit guard still refuses exit until it drains.
-    let worker_state = stop_background_sync_worker_state(std::time::Duration::from_secs(5)).await;
+    let (worker_state, stopped) =
+        stop_background_sync_worker(std::time::Duration::from_secs(5)).await;
     if worker_state == StopWorkerState::NotRunning {
-        return Ok("Background sync not running".to_string());
+        return (Ok("Background sync not running".to_string()), stopped);
     }
 
     // Stop badge server and clear sync roots
@@ -30261,7 +30305,10 @@ async fn stop_background_sync(app: AppHandle) -> Result<String, String> {
     sync_badge::clear_all_states().await;
 
     if worker_state == StopWorkerState::StillDraining {
-        return Err("Background sync worker is still finishing an active transfer".to_string());
+        return (
+            Err("Background sync worker is still finishing an active transfer".to_string()),
+            stopped,
+        );
     }
 
     // Reset tray badge to default (no badge)
@@ -30278,7 +30325,7 @@ async fn stop_background_sync(app: AppHandle) -> Result<String, String> {
 
     info!("Background sync stopped");
 
-    Ok("Background sync stopped".to_string())
+    (Ok("Background sync stopped".to_string()), stopped)
 }
 
 #[cfg(test)]
@@ -30311,6 +30358,71 @@ mod background_sync_quit_guard_tests {
         );
         assert!(!BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst));
         assert!(!BACKGROUND_SYNC_HANDLE.lock().await.is_busy());
+    }
+
+    /// A refused Disable leaves AeroCloud on, and its worker as it was: started
+    /// again when it was running, and left alone when it was not, when a Pause or
+    /// another stop came since, and when the app is quitting. A worker that is
+    /// still finishing a transfer is not replaced. The error is the one of
+    /// Disable each time.
+    #[tokio::test]
+    async fn a_refused_disable_leaves_the_worker_as_it_was() {
+        let _serial = TEST_SERIALIZE.lock().await;
+        let short = std::time::Duration::from_millis(30);
+        let long = std::time::Duration::from_secs(2);
+        let mut wrong = Vec::new();
+        for (case, runs, expected) in [
+            ("nothing", true, true),
+            ("not running", false, false),
+            ("a Pause", true, false),
+            ("a Quit", true, false),
+            ("still draining", true, false),
+        ] {
+            let release = std::sync::Arc::new(tokio::sync::Notify::new());
+            if runs {
+                let (stop, release) = (reset_background_sync_cancel_token(), release.clone());
+                let drains = case == "still draining";
+                BACKGROUND_SYNC_RUNNING.store(true, Ordering::SeqCst);
+                BACKGROUND_SYNC_HANDLE.lock().await.handle = Some(tokio::spawn(async move {
+                    stop.cancelled().await;
+                    if drains {
+                        release.notified().await;
+                    }
+                }));
+            }
+            // Only the worker that drains outlasts the stop.
+            let timeout = if case == "still draining" {
+                short
+            } else {
+                long
+            };
+            let (_, stopped) = stop_background_sync_worker(timeout).await;
+            if case == "a Pause" {
+                stop_background_sync_worker_state(long).await;
+            }
+            let exiting = AtomicBool::new(case == "a Quit");
+            let answer = refused_disable("refused".to_string(), stopped, |epoch| async move {
+                admit_background_sync_worker_for_epoch_with_exiting_typed(
+                    &exiting,
+                    Some(epoch),
+                    || {
+                        let stop = background_sync_cancel_token();
+                        tokio::spawn(async move { stop.cancelled().await })
+                    },
+                )
+                .await
+                .map(|_| String::new())
+            })
+            .await;
+            assert_eq!(answer, "refused", "{case}");
+            if BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst) != expected {
+                wrong.push(case);
+            }
+            release.notify_one();
+            let state = stop_background_sync_worker_state(long).await;
+            assert_ne!(state, StopWorkerState::StillDraining, "{case}");
+        }
+        assert!(wrong.is_empty(), "worker not as it was after: {wrong:?}");
     }
 
     /// CodeRabbit #1685 (7AKkGg + 7ALiVQ): when a background sync worker runs
