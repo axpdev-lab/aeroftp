@@ -727,7 +727,11 @@ fn a_failed_update_source_probe_disables_deletes_and_completes_the_pass() {
         let mut config = pair(&root);
         config.update_only = true;
         config.sync_direction = CompareDirection::LocalToRemote;
-        crate::cloud_config::save_cloud_config(&config).unwrap();
+        crate::cloud_config::with_cloud_config_mut(|stored| {
+            *stored = config.clone();
+            Ok(())
+        })
+        .unwrap();
         let prepared = work(prep(&config, &empty_index(&config), &["new"]));
         let mut remote = MemRemote::new();
         let source = root.clone();
