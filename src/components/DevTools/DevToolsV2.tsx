@@ -9,6 +9,7 @@ import { CodeEditor } from './CodeEditor';
 import { SSHTerminal, SshConnectionInfo } from './SSHTerminal';
 import { readTextFile } from '@tauri-apps/plugin-fs';
 import { AIChat } from './AIChat';
+import { COMMAND_NOT_SENT, sendTerminalCommand, type CommandFailure } from './terminalCommands';
 import { useTranslation } from '../../i18n';
 import { CyberShieldIcon } from '../icons/CyberShieldIcon';
 import { CyberToolsPanel } from '../CyberToolsPanel';
@@ -111,6 +112,9 @@ export const DevToolsV2: React.FC<DevToolsV2Props> = ({
     const [terminalDropActive, setTerminalDropActive] = useState(false);
     const [dropInfoToast, setDropInfoToast] = useState<string | null>(null);
     const dropInfoTimeoutRef = useRef<number | null>(null);
+    // The editor's file while it is dragged. Kept here, as the drag itself can
+    // only be believed about a path, and not about a Windows one.
+    const editorDragPath = useRef<string | null>(null);
 
     const getPathFromDataTransfer = useCallback((dt: DataTransfer): string | null => {
         const single = dt.getData('application/x-aeroftp-local-path');
@@ -199,39 +203,52 @@ export const DevToolsV2: React.FC<DevToolsV2Props> = ({
             return;
         }
         e.dataTransfer.effectAllowed = 'copy';
-        e.dataTransfer.setData('application/x-aeroftp-terminal-command', command);
         e.dataTransfer.setData('text/plain', editorFile.path);
+        editorDragPath.current = editorFile.path;
     }, [buildScriptRunCommand, editorFile]);
 
     const canDropInTerminal = useCallback((dt: DataTransfer): boolean => {
-        const cmd = dt.getData('application/x-aeroftp-terminal-command');
-        if (cmd) return true;
-        const path = getPathFromDataTransfer(dt);
+        const path = editorDragPath.current ?? getPathFromDataTransfer(dt);
         return !!(path && buildScriptRunCommand(path));
     }, [buildScriptRunCommand, getPathFromDataTransfer]);
+
+    const showDropInfo = useCallback((message: string | null, forMs = 0) => {
+        if (dropInfoTimeoutRef.current) window.clearTimeout(dropInfoTimeoutRef.current);
+        setDropInfoToast(message);
+        dropInfoTimeoutRef.current = message === null ? null : window.setTimeout(() => {
+            setDropInfoToast(null);
+            dropInfoTimeoutRef.current = null;
+        }, forMs);
+    }, []);
 
     const handleTerminalDrop = useCallback((e: React.DragEvent<HTMLElement>) => {
         e.preventDefault();
         setTerminalDropActive(false);
 
-        const explicitCommand = e.dataTransfer.getData('application/x-aeroftp-terminal-command');
-        const fallbackPath = getPathFromDataTransfer(e.dataTransfer);
-        const command = explicitCommand || (fallbackPath ? buildScriptRunCommand(fallbackPath) : null);
+        // A drag gives a path and never a command: the command is built here,
+        // from the path of a script and nothing else.
+        const path = editorDragPath.current ?? getPathFromDataTransfer(e.dataTransfer);
+        editorDragPath.current = null;
+        const command = path ? buildScriptRunCommand(path) : null;
         if (!command) return;
 
         setPanels(prev => ({ ...prev, terminal: true }));
-        window.dispatchEvent(new CustomEvent('terminal-execute', {
-            detail: { command, insertOnly: true },
-        }));
-        setDropInfoToast(t('devtools.terminalPanel.commandInsertedReview'));
-        if (dropInfoTimeoutRef.current) {
-            window.clearTimeout(dropInfoTimeoutRef.current);
-        }
-        dropInfoTimeoutRef.current = window.setTimeout(() => {
-            setDropInfoToast(null);
-            dropInfoTimeoutRef.current = null;
-        }, 2200);
-    }, [buildScriptRunCommand, getPathFromDataTransfer]);
+        // Before the command goes out: the terminal takes the message back when
+        // it cannot insert it.
+        showDropInfo(t('devtools.terminalPanel.commandInsertedReview'), 2200);
+        // Every script that can be dropped here is a file of this machine.
+        sendTerminalCommand({ command, insertOnly: true, local: true });
+    }, [buildScriptRunCommand, getPathFromDataTransfer, showDropInfo, t]);
+
+    useEffect(() => {
+        const takeBack = (e: Event) => {
+            const { shown, unconfirmed } = (e as CustomEvent<CommandFailure>).detail;
+            if (shown) showDropInfo(null);
+            else showDropInfo(t(`devtools.terminalPanel.${unconfirmed ? 'commandUnconfirmed' : 'commandNotSent'}`), 6000);
+        };
+        window.addEventListener(COMMAND_NOT_SENT, takeBack);
+        return () => window.removeEventListener(COMMAND_NOT_SENT, takeBack);
+    }, [showDropInfo, t]);
 
     useEffect(() => {
         return () => {
@@ -381,7 +398,7 @@ export const DevToolsV2: React.FC<DevToolsV2Props> = ({
         };
         window.addEventListener('devtools-panel-toggle', handleMenuToggle);
 
-        // Listen for ensure-visible panel events (from terminal-execute)
+        // Listen for ensure-visible panel events (sent together with a terminal command)
         const handlePanelEnsure = (e: Event) => {
             const panel = (e as CustomEvent).detail as string;
             if (panel === 'editor' || panel === 'terminal' || panel === 'agent') {
@@ -738,6 +755,7 @@ export const DevToolsV2: React.FC<DevToolsV2Props> = ({
                                     className={`px-2 py-1 ${theme.panelHeader} border-b flex items-center gap-2`}
                                     draggable={!!editorFile && !editorFile.isRemote && !!buildScriptRunCommand(editorFile.path)}
                                     onDragStart={handleEditorDragStart}
+                                    onDragEnd={() => { editorDragPath.current = null; }}
                                     title={editorFile && !editorFile.isRemote && buildScriptRunCommand(editorFile.path)
                                         ? t('devtools.editorPanel.dragToTerminalRun')
                                         : undefined}

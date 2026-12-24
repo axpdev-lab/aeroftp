@@ -7923,6 +7923,65 @@ mod tests {
         );
     }
 
+    /// The agent tools reach the provider without asking for its capability
+    /// flags, so a service with no versions has to refuse the calls itself.
+    /// Without that, Neon answers a list with one `null` version, which reads
+    /// as a history.
+    #[tokio::test]
+    async fn versions_and_trash_tools_say_when_the_service_has_no_versions() {
+        use crate::providers::s3::S3Provider;
+        use crate::providers::S3Config;
+
+        for (service, endpoint) in [
+            ("MEGA S4", "https://s3.eu-central-1.megas4.com"),
+            ("Filebase", "https://s3.filebase.io"),
+            ("Fastly", "https://us-east.object.fastlystorage.app"),
+            ("Neon", "https://br-x.storage.c-1.us-east-1.aws.neon.tech"),
+        ] {
+            let provider = S3Provider::new(S3Config {
+                endpoint: Some(endpoint.to_string()),
+                region: "us-east-1".to_string(),
+                access_key_id: "key".to_string(),
+                secret_access_key: secrecy::SecretString::from("secret".to_string()),
+                session_token: None,
+                role_arn: None,
+                role_external_id: None,
+                role_session_name: None,
+                role_duration_seconds: None,
+                role_mfa_serial: None,
+                role_mfa_token_code: None,
+                bucket: "test-bucket".to_string(),
+                prefix: None,
+                path_style: true,
+                storage_class: None,
+                sse_mode: None,
+                sse_kms_key_id: None,
+                verify_cert: true,
+                allow_cleartext_endpoint: false,
+                skip_dir_markers: false,
+                filen_desktop_bridge: false,
+            })
+            .unwrap();
+            let ctx = TestCtx {
+                backend: Arc::new(crate::ai_core::tauri_impl::TauriRemoteBackend::Temp {
+                    provider: tokio::sync::Mutex::new(Box::new(provider)),
+                }),
+                sink: NoopSink,
+                creds: NoopCreds::default(),
+                cancel: None,
+            };
+            let versions = remote_versions(&ctx, &json!({"server": "s", "path": "/a.txt"})).await;
+            let trash = remote_trash(&ctx, &json!({"server": "s"})).await;
+            for result in [versions, trash] {
+                let error = result.unwrap_err().to_string();
+                assert!(
+                    error.contains(service) && error.contains("versioning"),
+                    "{endpoint}: {error}"
+                );
+            }
+        }
+    }
+
     #[tokio::test]
     async fn trash_empty_defaults_to_dry_run() {
         let backend = Arc::new(FakeBackend::sample());

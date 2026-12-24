@@ -96,11 +96,11 @@ function settingsSaveFixture(launchOnStartup: boolean, autostartAtOpen: boolean 
         saveState: 'idle', settings,
         settingsBase: { current: { ...settings } }, settingsDraft: { current: { ...settings } },
         autostartAtOpen: { current: autostartAtOpen }, autostartEditRevision: { current: 0 }, autostartOsWriteCount: { current: 0 }, autostartTouched: { current: touched }, portableMode,
-        panelOpen: { current: true }, ConnectScope, bindSettingsScope: async (scope: ConnectScope) => scope,
+        panelOpen: { current: true }, panelOpening: { current: 1 }, ConnectScope, bindSettingsScope: async (scope: ConnectScope) => scope,
         mergeAppSettingsDraft, normalizeGuiPresentation, updateAppSettings: vi.fn(async () => ({ ...settings })),
         clampAppFontSize: (v: unknown) => v, normalizeAppFontFamily: (v: unknown) => v, clampIntroHubIconSize: (v: unknown) => v,
         SETTINGS_VAULT_KEY: 'settings', SETTINGS_KEY: 'settings', OAUTH_SETTINGS_KEY: 'oauth',
-        oauthEdits: { current: {} },
+        oauthEdits: { current: {} }, oauthWrites: { current: Promise.resolve() },
         oauthSettings: Object.fromEntries(['googledrive', 'dropbox', 'onedrive', 'box', 'pcloud', 'fourshared', 'zohoworkdrive', 'yandexdisk'].map(p => [p, {}])),
         localStorage: { removeItem: vi.fn() }, enableAutostart: vi.fn(), disableAutostart: vi.fn(), isAutostartEnabled: vi.fn(),
         setSettings: vi.fn(), setHasChanges: vi.fn(), setSaveState: vi.fn(), onClose: vi.fn(), setTimeout: vi.fn(),
@@ -208,10 +208,11 @@ describe('saved profile write rejection in production handlers', () => {
             settingsDraft: { current: { fontSize: 14, fontFamily: 'system', introHubIconSize: 32 } },
             autostartAtOpen: { current: null }, autostartEditRevision: { current: 0 }, autostartOsWriteCount: { current: 0 }, autostartTouched: { current: false },
             portableMode: null,
-            panelOpen: { current: true }, ConnectScope, bindSettingsScope: async (scope: ConnectScope) => scope,
+            panelOpen: { current: true }, panelOpening: { current: 1 }, ConnectScope, bindSettingsScope: async (scope: ConnectScope) => scope,
             mergeAppSettingsDraft, normalizeGuiPresentation, updateAppSettings: vi.fn(async mutate => mutate({ fontSize: 12 })),
             clampAppFontSize: (v: unknown) => v, normalizeAppFontFamily: (v: unknown) => v, clampIntroHubIconSize: (v: unknown) => v,
             secureStoreAndClean: vi.fn(), SETTINGS_VAULT_KEY: 'settings', SETTINGS_KEY: 'settings', OAUTH_SETTINGS_KEY: 'oauth',
+            oauthEdits: { current: {} }, oauthWrites: { current: Promise.resolve() },
             oauthSettings: Object.fromEntries(['googledrive', 'dropbox', 'onedrive', 'box', 'pcloud', 'fourshared', 'zohoworkdrive', 'yandexdisk'].map(p => [p, {}])),
             localStorage: { removeItem: vi.fn() }, enableAutostart: vi.fn(), disableAutostart: vi.fn(),
             setSettings: vi.fn(), setHasChanges: vi.fn(), setSaveState: vi.fn(), onClose: vi.fn(), setTimeout: vi.fn(),
@@ -767,8 +768,10 @@ describe('saved profile write rejection in production handlers', () => {
     it('failed import persistence retains import input and reports the failure', async () => {
         const f = fixture();
         const start = settingsSource.indexOf('                                                                        try {', settingsSource.indexOf('// The restore stored the list in the active account'));
-        const end = settingsSource.indexOf("setKeystoreImportPassword('');", start) + "setKeystoreImportPassword('');".length;
+        const end = settingsSource.indexOf('} catch', settingsSource.indexOf('// Reset import state', start));
+        expect(settingsSource.slice(start, end)).toContain("setKeystoreImportPassword('');");
         Object.assign(f.context, {
+            importedLoad: 1, keystoreLoadRef: { current: 1 },
             result: { profilesAfterDecisions: f.servers }, setKeystoreMessage: vi.fn(), onServersChanged: vi.fn(),
             setKeystoreMetadata: vi.fn(), setKeystoreImportFilePath: vi.fn(), setKeystoreImportPassword: vi.fn(), setKeystoreImportResult: vi.fn(),
             reloadRestoredServerProfilesWithAccount: vi.fn(async () => { throw new Error('the partition could not be read'); }), setServersAccountId: vi.fn(),

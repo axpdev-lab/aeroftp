@@ -148,12 +148,23 @@ export const copyUser = (
 let accountChanges = 0;
 export const accountChangeGeneration = (): number => accountChanges;
 
-const changingAccount = async <T>(run: () => Promise<T>): Promise<T> => {
+const accountListeners = new Set<() => void>();
+/** Calls `listener` each time {@link accountChangeGeneration} moves, for a view of one account's data. */
+export const subscribeAccountChanges = (listener: () => void): (() => void) => {
+    accountListeners.add(listener);
+    return () => { accountListeners.delete(listener); };
+};
+const countAccountChange = () => {
     accountChanges += 1;
+    accountListeners.forEach(listener => listener());
+};
+
+const changingAccount = async <T>(run: () => Promise<T>): Promise<T> => {
+    countAccountChange();
     try {
         return await run();
     } finally {
-        accountChanges += 1;
+        countAccountChange();
     }
 };
 

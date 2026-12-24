@@ -101,9 +101,18 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev \
             librsvg2-dev libssl-dev pkg-config libzstd-dev libacl1 libacl1-dev
+      # One job at a time: with more, clippy checks the lib and the lib test
+      # together, and the two peak at 16.69 GiB on a 16 GB runner. One after the
+      # other they peak at 11.73 GiB, for about 6 minutes more (2026-12-23, 4
+      # CPUs, one run each; two jobs gained nothing). The first command names one
+      # small test, so that the dependencies, which `-j 1` would slow down on an
+      # empty cache, and the lib alone are checked with every CPU. The second one
+      # finds them done: cargo's build plan leaves it only our own targets.
       - name: cargo clippy (lib + tests, -D warnings)
         working-directory: src-tauri
-        run: cargo clippy --lib --tests --features proton-native -- -D warnings
+        run: |
+          cargo clippy --test http_limits_override --features proton-native -- -D warnings
+          cargo clippy -j 1 --lib --tests --features proton-native -- -D warnings
       # `proton_native` is a substring filter: a rename would make this step
       # compile the crate, run nothing and exit 0. 40 is what it runs today
       # (the two live tests are #[ignore] and need a person at a browser);

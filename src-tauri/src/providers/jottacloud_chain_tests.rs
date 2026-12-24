@@ -1779,7 +1779,7 @@ fn the_persisted_refresh_log_line_redacts_the_stored_endpoint() {
         .finish();
     let mut connection = chains.bound(profile);
     connection.set_credential_user(Some(chains.first));
-    tracing::subscriber::with_default(subscriber, || {
+    crate::log_capture::with_default(subscriber, || {
         // The exchange's own outcome does not matter: the log line this
         // pins is written before the request is sent.
         let _ = chains

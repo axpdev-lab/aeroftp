@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
+import { sendTerminalCommand } from './components/DevTools/terminalCommands';
 import { useRemoteSearchRequest } from './hooks/useRemoteSearchRequest';
 import { swiftServerOrPresetDefault } from './components/swiftAuthUrl';
 import { ConnectScope, type ProfileConnector, type RegisterProfileConnector } from './gui/connectScope';
@@ -43,7 +44,7 @@ import { getVersion } from '@tauri-apps/api/app';
 import {
   FileListResponse, ConnectionParams, DownloadParams, UploadParams,
   LocalFile, TransferEvent, TransferProgress, RemoteFile, FtpSession, ServerProfile,
-  ProviderType, isOAuthProvider, isFourSharedProvider, isNativeApiProtocol, isNonFtpProvider, usesProviderApi, isFtpProtocol, isSshProtocol, providerSupportsCryptOverlay, connectionSupportsStorageQuota, s3PresetReportsUsage, s3PresetOffersObjectTags, s3PresetOffersTrash, supportsNativeShareLink, sharesFoldersByLink,
+  ProviderType, isOAuthProvider, isFourSharedProvider, isNativeApiProtocol, isNonFtpProvider, usesProviderApi, isFtpProtocol, isSshProtocol, providerSupportsCryptOverlay, connectionSupportsStorageQuota, s3PresetReportsUsage, s3PresetOffersObjectTags, supportsNativeShareLink, sharesFoldersByLink,
   resolveEffectiveQuota, effectiveManualCap,
   AeroVaultOverlaySession,
   DeltaEligibilityProbeResult,
@@ -869,6 +870,7 @@ const App: React.FC = () => {
     return 'checking';
   });
   const [showMigrationWizard, setShowMigrationWizard] = useState(false);
+  const [settingsInitialOAuthProvider, setSettingsInitialOAuthProvider] = useState<string | undefined>(undefined);
   const [settingsInitialTab, setSettingsInitialTab] = useState<'general' | 'connection' | 'filehandling' | 'transfers' | 'cloudproviders' | 'ui' | 'security' | 'privacy' | undefined>(undefined);
   // Sub-tab for the Appearance pane. The Settings panel stays mounted, so its
   // sub-tab remembers the last visit: the status bar language chip has to name
@@ -877,6 +879,32 @@ const App: React.FC = () => {
   // Path of a .aeroftp-keystore opened via OS file association: routes the
   // Settings panel to the Backup tab with the file preloaded (issue #214 pt.4a).
   const [settingsInitialKeystorePath, setSettingsInitialKeystorePath] = useState<string | undefined>(undefined);
+  // Counts the requests below: a panel that is already open follows a repeated
+  // request too, when the user has moved to another tab since the first one.
+  const [settingsRequest, setSettingsRequest] = useState(0);
+  // The one way to open Settings on something: a tab, a provider, a file.
+  const openSettingsOn = useCallback((target: {
+    tab?: typeof settingsInitialTab;
+    appearanceSubTab?: typeof settingsInitialAppearanceSubTab;
+    oauthProvider?: string;
+    keystorePath?: string;
+  }) => {
+    setSettingsInitialTab(target.tab);
+    setSettingsInitialAppearanceSubTab(target.appearanceSubTab);
+    setSettingsInitialOAuthProvider(target.oauthProvider);
+    setSettingsInitialKeystorePath(target.keystorePath);
+    setSettingsRequest(count => count + 1);
+    setShowSettingsPanel(true);
+  }, []);
+  // The one way to close Settings: what an opening asked for (a tab, a
+  // provider, a file) must not come back at the next ordinary one.
+  const closeSettings = useCallback(() => {
+    setShowSettingsPanel(false);
+    setSettingsInitialTab(undefined);
+    setSettingsInitialAppearanceSubTab(undefined);
+    setSettingsInitialOAuthProvider(undefined);
+    setSettingsInitialKeystorePath(undefined);
+  }, []);
 
   const localFilesInitStarted = useRef(false);  // Guard against re-running init effect
 
@@ -3316,13 +3344,15 @@ const App: React.FC = () => {
   // Action of the "app keys missing" toast (notifyOAuthKeysUnavailable): open
   // Settings on the tab where the user's own OAuth app keys are entered.
   useEffect(() => {
-    const openOAuthSettings = () => {
-      setSettingsInitialTab('cloudproviders');
-      setShowSettingsPanel(true);
+    const openOAuthSettings = (event: Event) => {
+      openSettingsOn({
+        tab: 'cloudproviders',
+        oauthProvider: (event as CustomEvent<{ provider?: string } | null>).detail?.provider,
+      });
     };
     window.addEventListener(OPEN_OAUTH_SETTINGS_EVENT, openOAuthSettings);
     return () => window.removeEventListener(OPEN_OAUTH_SETTINGS_EVENT, openOAuthSettings);
-  }, []);
+  }, [openSettingsOn]);
 
   // Preview: handled by usePreview hook
   // Called on a click, long after the render that declares these.
@@ -3901,7 +3931,7 @@ const App: React.FC = () => {
       else if (showCyberTools) setShowCyberTools(false);
       else if (showShortcutsDialog) setShowShortcutsDialog(false);
       else if (showAboutDialog) setShowAboutDialog(false);
-      else if (showSettingsPanel) setShowSettingsPanel(false);
+      else if (showSettingsPanel) closeSettings();
       // The input and confirm dialogs answer ESC themselves (useGuardedClose),
       // the confirm through its onCancel: several confirmations are awaited as
       // promises (trash choices, overwrite prompts) and settle only there.
@@ -4765,15 +4795,19 @@ const App: React.FC = () => {
     })();
   };
 
-  // Check provider capabilities when connected
+  // Check provider capabilities when connected. Not while the active tab is
+  // still connecting: the backend then holds the tab being left, and its
+  // answer would show here. switchSession reads them when it ends.
   useEffect(() => {
     if (isConnected) {
+      if (sessions.find(s => s.id === activeSessionId)?.status === 'connecting') return;
       void refreshProviderCaps();
       setLockedFiles(new Map());
     } else {
       providerCapsVersionRef.current++;
       setProviderCaps({ versions: false, versionDelete: false, versionRestore: false, thumbnails: false, permissions: false, locking: false });
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- a tab's status is read when the connection changes, not watched
   }, [isConnected, liveConnectionParams.protocol]);
 
   // Keep-Alive: Send periodic pings to prevent connection timeout
@@ -19440,9 +19474,7 @@ const App: React.FC = () => {
       if (route.kind === 'terminal') {
         setDevToolsOpen(true);
         window.dispatchEvent(new CustomEvent('devtools-panel-ensure', { detail: 'terminal' }));
-        window.dispatchEvent(new CustomEvent('terminal-execute', {
-          detail: { command: route.command, insertOnly: true },
-        }));
+        sendTerminalCommand({ command: route.command, insertOnly: true, local: true });
         notify.success(t('contextMenu.openInTerminal') || 'Open in Terminal', route.command);
         return;
       }
@@ -21134,8 +21166,7 @@ const App: React.FC = () => {
           break;
         case 'keystore':
           // SettingsPanel selects the Backup tab itself from the preloaded path.
-          setSettingsInitialKeystorePath(request.path);
-          setShowSettingsPanel(true);
+          openSettingsOn({ keystorePath: request.path });
           break;
         case 'profiles':
           importAeroFtpProfileFile(request.path);
@@ -21294,20 +21325,16 @@ const App: React.FC = () => {
     ...createSettingsHandlers({
       openGeneral: () => {
         setAiSettingsOpenRequest(false);
-        setSettingsInitialTab('general');
-        setSettingsInitialAppearanceSubTab(undefined);
-        setShowSettingsPanel(true);
+        openSettingsOn({ tab: 'general' });
       },
       openAi: () => {
-        setShowSettingsPanel(false);
+        closeSettings();
         setDevToolsOpen(true);
         window.dispatchEvent(new CustomEvent('devtools-panel-solo', { detail: 'agent' }));
         setAiSettingsOpenRequest(true);
       },
       closeAll: () => {
-        setShowSettingsPanel(false);
-        setSettingsInitialTab(undefined);
-        setSettingsInitialAppearanceSubTab(undefined);
+        closeSettings();
         setAiSettingsOpenRequest(false);
       },
       onAiProjection: setAiPublicSettings,
@@ -22517,10 +22544,13 @@ const App: React.FC = () => {
         <ShortcutsDialog isOpen={showShortcutsDialog} onClose={() => setShowShortcutsDialog(false)} />
         <SettingsPanel
           isOpen={showSettingsPanel}
-          onClose={() => { setShowSettingsPanel(false); setSettingsInitialTab(undefined); setSettingsInitialAppearanceSubTab(undefined); setSettingsInitialKeystorePath(undefined); }}
+          isAppLocked={isAppLocked || accountLockState === 'needed'}
+          onClose={closeSettings}
           onOpenCloudPanel={() => setShowCloudPanel(true)}
           onActivityLog={{ logRaw: humanLog.logRaw }}
           initialTab={settingsInitialTab}
+          openRequest={settingsRequest}
+          initialOAuthProvider={settingsInitialOAuthProvider}
           initialAppearanceSubTab={settingsInitialAppearanceSubTab}
           initialKeystoreImportPath={settingsInitialKeystorePath}
           onServersChanged={() => setServersRefreshKey(k => k + 1)}
@@ -24282,7 +24312,7 @@ const App: React.FC = () => {
                         s3: () => setShowS3Trash(true),
                       };
                       let handler: (() => void) | undefined = trashMap[proto || ''];
-                      if (proto === 's3' && !s3PresetOffersTrash(activeProviderId)) {
+                      if (proto === 's3' && !providerCaps.versions) {
                         handler = undefined;
                       }
                       // Azure rides on the s3 protocol key: its own trash view wins
@@ -25399,11 +25429,7 @@ const App: React.FC = () => {
 
         {showStatusBar && (
           <StatusBar
-            onOpenLanguageSettings={() => {
-              setSettingsInitialTab('ui');
-              setSettingsInitialAppearanceSubTab('interface');
-              setShowSettingsPanel(true);
-            }}
+            onOpenLanguageSettings={() => openSettingsOn({ tab: 'ui', appearanceSubTab: 'interface' })}
             isConnected={isConnected}
             gitHubStatus={isConnected && (getActiveProviderProtocol() === 'github' || getActiveProviderProtocol() === 'gitlab') && gitHubRepoInfo && gitHubRepoInfo.writeModeKind !== 'unknown' ? (
               <GitHubWriteModeIndicator

@@ -937,6 +937,13 @@ mod provider_commands;
 // break (visibility only widens).
 pub mod copy_fallback;
 pub mod local_download_target;
+/// How a test captures `tracing` output without losing a line to a parallel test.
+#[cfg(test)]
+#[path = "../tests/support/log_capture.rs"]
+pub(crate) mod log_capture;
+/// Class-level pin: every test that captures logs does it through `log_capture`.
+#[cfg(test)]
+mod log_capture_audit;
 /// Class-level pin: every consumer of a provider time uses the single parser.
 #[cfg(test)]
 mod mtime_parse_audit;
@@ -992,6 +999,7 @@ pub mod transfer_router;
 pub mod transfer_settings;
 pub mod transfer_speed;
 mod tray_badge;
+pub mod upload_resume;
 mod vault_remote;
 mod windows_acl;
 pub mod winscp_import;
@@ -1064,7 +1072,8 @@ use ftp::{FtpManager, RemoteFile};
 use host_key_check::{sftp_accept_host_key, sftp_check_host_key, sftp_remove_host_key};
 use pty::{create_pty_state, pty_close, pty_resize, pty_write, spawn_shell};
 use ssh_shell::{
-    create_ssh_shell_state, ssh_shell_close, ssh_shell_open, ssh_shell_resize, ssh_shell_write,
+    create_ssh_shell_state, ssh_shell_close, ssh_shell_open, ssh_shell_ready, ssh_shell_resize,
+    ssh_shell_write,
 };
 
 struct AeroVaultOverlaySessionRuntime {
@@ -4119,48 +4128,30 @@ async fn copy_to_clipboard(text: String) -> Result<(), String> {
 }
 
 /// The body of `copy_to_clipboard`, kept synchronous and run on the blocking pool.
+///
+/// One write, finished when the command answers: a second one from a thread of
+/// its own could put a copied secret back after the user had replaced it.
 fn copy_to_clipboard_blocking(text: String) -> Result<(), String> {
-    let mut clipboard =
-        arboard::Clipboard::new().map_err(|e| format!("Clipboard init failed: {}", e))?;
-    #[cfg(target_os = "linux")]
-    {
-        // On Linux/X11, spawn the clipboard operation in a separate thread.
-        // Using .wait() blocks until a clipboard manager reads the content,
-        // which can hang indefinitely if no manager is active.
-        // We spawn a detached thread to handle this without blocking the UI.
-        use arboard::SetExtLinux;
-        let text_clone = text.clone();
-        std::thread::spawn(move || {
-            if let Ok(mut cb) = arboard::Clipboard::new() {
-                let _ = cb.set().wait().text(text_clone);
-            }
-        });
-        // Also set without wait as immediate fallback
-        clipboard
-            .set_text(text)
-            .map_err(|e| format!("Clipboard write failed: {}", e))?;
+    // Kept for the life of the app: on X11 the text is served by the process
+    // that copied it and is lost with its last `Clipboard`.
+    static CLIPBOARD: std::sync::Mutex<Option<arboard::Clipboard>> = std::sync::Mutex::new(None);
+    let mut kept = CLIPBOARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let clipboard = match kept.as_mut() {
+        Some(clipboard) => clipboard,
+        None => kept.insert(
+            arboard::Clipboard::new().map_err(|e| format!("Clipboard init failed: {}", e))?,
+        ),
+    };
+    let written = clipboard
+        .set_text(text)
+        .map_err(|e| format!("Clipboard write failed: {}", e));
+    if written.is_err() {
+        // The next copy starts from a new connection.
+        *kept = None;
     }
-    #[cfg(target_os = "windows")]
-    {
-        // On Windows, spawn clipboard write in a separate thread to avoid
-        // potential UI freeze when Credential Manager or Windows Hello is active
-        let text_clone = text.clone();
-        std::thread::spawn(move || {
-            if let Ok(mut cb) = arboard::Clipboard::new() {
-                let _ = cb.set_text(text_clone);
-            }
-        });
-        clipboard
-            .set_text(text)
-            .map_err(|e| format!("Clipboard write failed: {}", e))?;
-    }
-    #[cfg(target_os = "macos")]
-    {
-        clipboard
-            .set_text(text)
-            .map_err(|e| format!("Clipboard write failed: {}", e))?;
-    }
-    Ok(())
+    written
 }
 
 #[tauri::command]
@@ -39006,6 +38997,7 @@ pub fn run() {
             pty_resize,
             pty_close,
             ssh_shell_open,
+            ssh_shell_ready,
             ssh_shell_write,
             ssh_shell_resize,
             ssh_shell_close,
