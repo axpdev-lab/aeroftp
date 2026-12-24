@@ -2687,6 +2687,7 @@
             "updateSuccess": "Posodobitev uspešno zaključena"
         },
         "update": {
+            "cliInUse": "Posodobitev se ni začela, ker se aeroftp-cli še izvaja. Zaprite terminal ali odjemalca UI, ki ga uporablja, ali končajte aeroftp-cli.exe v upravitelju opravil in poskusite znova.",
             "downloadNow": "Prenesi zdaj",
             "starting": "Začenjanje...",
             "downloadComplete": "Prenos končan!",

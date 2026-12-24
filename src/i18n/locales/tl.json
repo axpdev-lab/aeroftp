@@ -2687,6 +2687,7 @@
             "updateSuccess": "Matagumpay na nakumpleto ang update"
         },
         "update": {
+            "cliInUse": "Hindi nagsimula ang update dahil tumatakbo pa ang aeroftp-cli. Isara ang terminal o AI client na gumagamit nito, o tapusin ang aeroftp-cli.exe sa Task Manager, pagkatapos ay subukan muli.",
             "downloadNow": "I-download Ngayon",
             "starting": "Nagsisimula...",
             "downloadComplete": "Kumpleto na ang download!",

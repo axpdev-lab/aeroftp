@@ -2687,6 +2687,7 @@
             "updateSuccess": "Actualizare finalizată cu succes"
         },
         "update": {
+            "cliInUse": "Actualizarea nu a pornit deoarece aeroftp-cli încă rulează. Închideți terminalul sau clientul AI care îl folosește sau opriți aeroftp-cli.exe din Managerul de activități, apoi încercați din nou.",
             "downloadNow": "Descărcați acum",
             "starting": "Se pornește...",
             "downloadComplete": "Descărcare completă!",

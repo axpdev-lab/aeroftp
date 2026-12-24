@@ -2687,6 +2687,7 @@
             "updateSuccess": "Diweddariad wedi'i gwblhau'n llwyddiannus"
         },
         "update": {
+            "cliInUse": "Ni ddechreuodd y diweddariad gan fod aeroftp-cli yn dal i redeg. Caewch y derfynell neu'r cleient AI sy'n ei ddefnyddio, neu gorffennwch aeroftp-cli.exe yn y Rheolwr Tasgau, yna rhowch gynnig arall arni.",
             "downloadNow": "Lawrlwytho Nawr",
             "starting": "Yn cychwyn...",
             "downloadComplete": "Lawrlwytho wedi'i gwblhau!",

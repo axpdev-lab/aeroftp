@@ -2687,6 +2687,7 @@
             "updateSuccess": "Uppdatering slutförd"
         },
         "update": {
+            "cliInUse": "Uppdateringen startade inte eftersom aeroftp-cli fortfarande körs. Stäng terminalen eller AI-klienten som använder det, eller avsluta aeroftp-cli.exe i Aktivitetshanteraren, och försök igen.",
             "downloadNow": "Ladda ner nu",
             "starting": "Startar...",
             "downloadComplete": "Nedladdning klar!",

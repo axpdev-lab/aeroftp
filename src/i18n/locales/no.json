@@ -2687,6 +2687,7 @@
             "updateSuccess": "Oppdatering fullført"
         },
         "update": {
+            "cliInUse": "Oppdateringen startet ikke fordi aeroftp-cli fortsatt kjører. Lukk terminalen eller KI-klienten som bruker det, eller avslutt aeroftp-cli.exe i Oppgavebehandling, og prøv igjen.",
             "downloadNow": "Last ned nå",
             "starting": "Starter...",
             "downloadComplete": "Nedlasting fullført!",

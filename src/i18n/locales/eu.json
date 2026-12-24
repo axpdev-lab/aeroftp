@@ -2687,6 +2687,7 @@
             "updateSuccess": "Eguneraketa ondo osatu da"
         },
         "update": {
+            "cliInUse": "Eguneraketa ez da hasi, aeroftp-cli oraindik exekutatzen ari delako. Itxi hura erabiltzen duen terminala edo AA bezeroa, edo amaitu aeroftp-cli.exe Ataza-kudeatzailean, eta saiatu berriro.",
             "downloadNow": "Deskargatu orain",
             "starting": "Abiarazten...",
             "downloadComplete": "Deskarga osatuta!",

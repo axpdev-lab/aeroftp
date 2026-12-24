@@ -2687,6 +2687,7 @@
             "updateSuccess": "Aktualizace byla úspěšně dokončena"
         },
         "update": {
+            "cliInUse": "Aktualizace se nespustila, protože aeroftp-cli stále běží. Zavřete terminál nebo klienta AI, který ho používá, nebo ukončete aeroftp-cli.exe ve Správci úloh a zkuste to znovu.",
             "downloadNow": "Stáhnout nyní",
             "starting": "Spouštění...",
             "downloadComplete": "Stahování dokončeno!",

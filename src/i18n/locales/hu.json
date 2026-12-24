@@ -2687,6 +2687,7 @@
             "updateSuccess": "A frissítés sikeresen befejeződött"
         },
         "update": {
+            "cliInUse": "A frissítés nem indult el, mert az aeroftp-cli még fut. Zárja be az azt használó terminált vagy MI-klienst, vagy állítsa le az aeroftp-cli.exe folyamatot a Feladatkezelőben, majd próbálja újra.",
             "downloadNow": "Letöltés most",
             "starting": "Indítás...",
             "downloadComplete": "Letöltés kész!",

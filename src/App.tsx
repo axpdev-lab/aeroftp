@@ -308,6 +308,7 @@ import type { HeldConnectAttempt } from './utils/connectCancel';
 import { shouldPersistUsedScan } from './utils/usedScanPersist';
 import { usedScanBoundKey } from './utils/usedScanBound';
 import type { UpdateVerificationInfo } from './utils/updateVerification';
+import { updateInstallFailure } from './utils/updateInstallError';
 import { UpdateVerificationPanel } from './components/UpdateVerificationPanel';
 import { safePickerStartDir } from './utils/safePickerDir';
 import { loginRelativeForm, normalizeOverlayAnchor } from './utils/overlayScope';
@@ -21899,18 +21900,15 @@ const App: React.FC = () => {
                   ) : ['msi', 'exe', 'portable'].includes(updateAvailable.install_format) ? (
                     <button
                       onClick={async () => {
-                        setUpdateDownload(prev => prev ? { ...prev, installing: true } : null);
+                        setUpdateDownload(prev => prev ? { ...prev, installing: true, error: undefined } : null);
                         try {
                           await invoke('install_windows_update', {
                             downloadedPath: updateDownload.completedPath,
                             verificationMode: updateDownload.verification?.mode ?? 'VerificationUnavailable',
                           });
                         } catch (e) {
-                          // A refused portable update discards its downloaded ZIP, so
-                          // Install & Restart would only find a missing file: drop the
-                          // path and leave Retry, which downloads it again.
-                          const discarded = updateAvailable.install_format === 'portable';
-                          setUpdateDownload(prev => prev ? { ...prev, installing: false, error: String(e), ...(discarded ? { completedPath: undefined } : {}) } : null);
+                          const failure = updateInstallFailure(e, updateAvailable.install_format, t);
+                          setUpdateDownload(prev => prev ? { ...prev, installing: false, error: failure.message, ...(failure.keepsDownload ? {} : { completedPath: undefined }) } : null);
                         }
                       }}
                       className="bg-green-500 text-white px-3 py-2 rounded-lg font-medium text-sm hover:bg-green-400 transition-colors shadow-sm w-full flex items-center justify-center gap-1.5"

@@ -2687,6 +2687,7 @@
             "updateSuccess": "Atjaunināšana veiksmīgi pabeigta"
         },
         "update": {
+            "cliInUse": "Atjaunināšana netika sākta, jo aeroftp-cli joprojām darbojas. Aizveriet termināli vai MI klientu, kas to izmanto, vai pārtrauciet aeroftp-cli.exe uzdevumu pārvaldniekā un mēģiniet vēlreiz.",
             "downloadNow": "Lejupielādēt tagad",
             "starting": "Sāk...",
             "downloadComplete": "Lejupielāde pabeigta!",

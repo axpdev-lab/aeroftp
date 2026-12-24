@@ -2687,6 +2687,7 @@
             "updateSuccess": "Uppfærsla tókst"
         },
         "update": {
+            "cliInUse": "Uppfærslan fór ekki af stað því aeroftp-cli er enn í gangi. Lokaðu skjáhermunni eða gervigreindarbiðlaranum sem notar það, eða stöðvaðu aeroftp-cli.exe í Verkefnastjórnun, og reyndu aftur.",
             "downloadNow": "Sækja núna",
             "starting": "Ræsir...",
             "downloadComplete": "Niðurhali lokið",

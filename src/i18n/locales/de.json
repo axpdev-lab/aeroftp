@@ -2687,6 +2687,7 @@
             "updateSuccess": "Update erfolgreich abgeschlossen"
         },
         "update": {
+            "cliInUse": "Das Update wurde nicht gestartet, weil aeroftp-cli noch läuft. Schließen Sie das Terminal oder den KI-Client, der es verwendet, oder beenden Sie aeroftp-cli.exe im Task-Manager, und versuchen Sie es erneut.",
             "downloadNow": "Jetzt herunterladen",
             "starting": "Starte...",
             "downloadComplete": "Download abgeschlossen!",

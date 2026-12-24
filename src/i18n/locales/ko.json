@@ -2687,6 +2687,7 @@
             "updateSuccess": "업데이트가 성공적으로 완료되었습니다"
         },
         "update": {
+            "cliInUse": "aeroftp-cli가 아직 실행 중이어서 업데이트가 시작되지 않았습니다. 이를 사용하는 터미널이나 AI 클라이언트를 닫거나 작업 관리자에서 aeroftp-cli.exe를 종료한 다음 다시 시도하세요.",
             "downloadNow": "지금 다운로드",
             "starting": "시작 중...",
             "downloadComplete": "다운로드 완료!",

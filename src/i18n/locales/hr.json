@@ -2687,6 +2687,7 @@
             "updateSuccess": "Ažuriranje uspješno dovršeno"
         },
         "update": {
+            "cliInUse": "Ažuriranje nije pokrenuto jer aeroftp-cli još radi. Zatvorite terminal ili AI klijent koji ga koristi ili završite aeroftp-cli.exe u Upravitelju zadataka, a zatim pokušajte ponovno.",
             "downloadNow": "Preuzmi sada",
             "starting": "Pokretanje...",
             "downloadComplete": "Preuzimanje završeno!",

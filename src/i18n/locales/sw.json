@@ -2687,6 +2687,7 @@
             "updateSuccess": "Sasisho limekamilika kwa mafanikio"
         },
         "update": {
+            "cliInUse": "Sasisho halikuanza kwa sababu aeroftp-cli bado inaendeshwa. Funga terminali au programu ya AI inayoitumia, au simamisha aeroftp-cli.exe katika Kidhibiti cha Kazi, kisha ujaribu tena.",
             "downloadNow": "Pakua Sasa",
             "starting": "Inaanza...",
             "downloadComplete": "Upakuaji umekamilika!",

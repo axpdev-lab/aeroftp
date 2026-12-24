@@ -2687,6 +2687,7 @@
             "updateSuccess": "Actualización completada con éxito"
         },
         "update": {
+            "cliInUse": "La actualización no se inició porque aeroftp-cli sigue en ejecución. Cierra el terminal o el cliente de IA que lo usa, o finaliza aeroftp-cli.exe en el Administrador de tareas, y vuelve a intentarlo.",
             "downloadNow": "Descargar ahora",
             "starting": "Iniciando...",
             "downloadComplete": "¡Descarga completada!",

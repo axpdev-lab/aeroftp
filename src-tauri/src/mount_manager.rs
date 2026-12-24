@@ -2021,6 +2021,17 @@ async fn stop_mount_outcome(id: &str) -> StopOutcome {
     StopOutcome::Stopped
 }
 
+/// The PIDs of the mounts this app started and still owns.
+#[cfg(windows)]
+pub async fn active_pids() -> Vec<u32> {
+    ACTIVE
+        .lock()
+        .await
+        .values()
+        .map(|mount| mount.pid)
+        .collect()
+}
+
 /// Snapshot of every known config + its current runtime state.
 pub async fn list_with_status() -> Vec<(MountConfig, MountStatus)> {
     list_with_status_for(load_registry()).await

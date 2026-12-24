@@ -2687,6 +2687,7 @@
             "updateSuccess": "Pembaruan berhasil diselesaikan"
         },
         "update": {
+            "cliInUse": "Pembaruan tidak dimulai karena aeroftp-cli masih berjalan. Tutup terminal atau klien AI yang menggunakannya, atau akhiri aeroftp-cli.exe di Pengelola Tugas, lalu coba lagi.",
             "downloadNow": "Unduh Sekarang",
             "starting": "Memulai...",
             "downloadComplete": "Pengunduhan Selesai",

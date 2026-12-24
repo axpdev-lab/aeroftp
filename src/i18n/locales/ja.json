@@ -2662,6 +2662,7 @@
             "updateSuccess": "更新が正常に完了しました"
         },
         "update": {
+            "cliInUse": "aeroftp-cli がまだ実行中のため、アップデートは開始されませんでした。使用しているターミナルまたは AI クライアントを閉じるか、タスク マネージャーで aeroftp-cli.exe を終了してから、もう一度お試しください。",
             "downloadNow": "今すぐダウンロード",
             "starting": "開始中...",
             "downloadComplete": "ダウンロード完了！",

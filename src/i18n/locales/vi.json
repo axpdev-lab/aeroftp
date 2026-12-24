@@ -2687,6 +2687,7 @@
             "updateSuccess": "Cập nhật thành công"
         },
         "update": {
+            "cliInUse": "Bản cập nhật chưa bắt đầu vì aeroftp-cli vẫn đang chạy. Hãy đóng terminal hoặc ứng dụng AI đang dùng nó, hoặc kết thúc aeroftp-cli.exe trong Trình quản lý Tác vụ, rồi thử lại.",
             "downloadNow": "Tải ngay",
             "starting": "Đang bắt đầu...",
             "downloadComplete": "Tải xuống hoàn tất!",

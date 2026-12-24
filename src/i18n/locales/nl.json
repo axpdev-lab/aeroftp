@@ -2687,6 +2687,7 @@
             "updateSuccess": "Update succesvol voltooid"
         },
         "update": {
+            "cliInUse": "De update is niet gestart omdat aeroftp-cli nog actief is. Sluit de terminal of AI-client die het gebruikt, of beëindig aeroftp-cli.exe in Taakbeheer, en probeer het opnieuw.",
             "downloadNow": "Nu downloaden",
             "starting": "Starten...",
             "downloadComplete": "Download voltooid!",

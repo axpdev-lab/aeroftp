@@ -2687,6 +2687,7 @@
             "updateSuccess": "Värskendus edukalt lõpule viidud"
         },
         "update": {
+            "cliInUse": "Uuendus ei alanud, sest aeroftp-cli töötab endiselt. Sulgege terminal või tehisintellekti klient, mis seda kasutab, või lõpetage aeroftp-cli.exe tegumihalduris ja proovige uuesti.",
             "downloadNow": "Laadi kohe alla",
             "starting": "Käivitamine...",
             "downloadComplete": "Allalaadimine lõpetatud!",

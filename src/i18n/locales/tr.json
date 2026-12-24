@@ -2687,6 +2687,7 @@
             "updateSuccess": "Güncelleme başarıyla tamamlandı"
         },
         "update": {
+            "cliInUse": "aeroftp-cli hâlâ çalıştığı için güncelleme başlamadı. Onu kullanan terminali veya yapay zekâ istemcisini kapatın ya da Görev Yöneticisi'nde aeroftp-cli.exe işlemini sonlandırın, ardından tekrar deneyin.",
             "downloadNow": "Şimdi İndir",
             "starting": "Başlatılıyor...",
             "downloadComplete": "İndirme tamamlandı!",

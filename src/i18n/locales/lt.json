@@ -2687,6 +2687,7 @@
             "updateSuccess": "Atnaujinimas sėkmingai baigtas"
         },
         "update": {
+            "cliInUse": "Naujinimas neprasidėjo, nes aeroftp-cli vis dar veikia. Uždarykite jį naudojantį terminalą arba DI klientą arba užbaikite aeroftp-cli.exe užduočių tvarkytuvėje ir bandykite dar kartą.",
             "downloadNow": "Atsisiųsti dabar",
             "starting": "Paleidžiama...",
             "downloadComplete": "Atsisiuntimas baigtas!",

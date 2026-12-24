@@ -2687,6 +2687,7 @@
             "updateSuccess": "Kemas kini berjaya diselesaikan"
         },
         "update": {
+            "cliInUse": "Kemas kini tidak bermula kerana aeroftp-cli masih berjalan. Tutup terminal atau klien AI yang menggunakannya, atau tamatkan aeroftp-cli.exe dalam Pengurus Tugas, kemudian cuba lagi.",
             "downloadNow": "Muat Turun Sekarang",
             "starting": "Memulakan...",
             "downloadComplete": "Muat turun selesai!",

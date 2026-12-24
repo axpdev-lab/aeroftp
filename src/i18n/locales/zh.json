@@ -2687,6 +2687,7 @@
             "updateSuccess": "更新成功完成"
         },
         "update": {
+            "cliInUse": "由于 aeroftp-cli 仍在运行，更新未开始。请关闭正在使用它的终端或 AI 客户端，或在任务管理器中结束 aeroftp-cli.exe，然后重试。",
             "downloadNow": "立即下载",
             "starting": "正在启动...",
             "downloadComplete": "下载完成！",

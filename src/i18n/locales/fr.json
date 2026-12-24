@@ -2687,6 +2687,7 @@
             "updateSuccess": "Mise à jour terminée avec succès"
         },
         "update": {
+            "cliInUse": "La mise à jour n'a pas démarré, car aeroftp-cli est toujours en cours d'exécution. Fermez le terminal ou le client IA qui l'utilise, ou arrêtez aeroftp-cli.exe dans le Gestionnaire des tâches, puis réessayez.",
             "downloadNow": "Télécharger maintenant",
             "starting": "Démarrage...",
             "downloadComplete": "Téléchargement terminé !",

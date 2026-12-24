@@ -4969,6 +4969,7 @@
             "updateSuccess": "Update completed successfully"
         },
         "update": {
+            "cliInUse": "The update did not start because aeroftp-cli is still running. Close the terminal or AI client that uses it, or end aeroftp-cli.exe in Task Manager, then try again.",
             "downloadComplete": "Download complete!",
             "downloadNow": "Download Now",
             "installAuth": "Authenticating privileges...",

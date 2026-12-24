@@ -2687,6 +2687,7 @@
             "updateSuccess": "Päivitys onnistui"
         },
         "update": {
+            "cliInUse": "Päivitys ei käynnistynyt, koska aeroftp-cli on yhä käynnissä. Sulje sitä käyttävä pääte tai tekoälyasiakas tai lopeta aeroftp-cli.exe Tehtävienhallinnassa ja yritä uudelleen.",
             "downloadNow": "Lataa nyt",
             "starting": "Aloitetaan...",
             "downloadComplete": "Lataus valmis!",

@@ -1133,6 +1133,8 @@ pub mod user_partitions;
 pub use user_crypto::SecretKey;
 #[cfg(any(windows, test))]
 mod portable_docs;
+#[cfg(any(windows, test))]
+mod update_cli_in_use;
 #[cfg(windows)]
 pub mod windows_update_helper;
 // `pub` transitively so integration tests can construct `RsyncStats`
@@ -5183,6 +5185,10 @@ async fn install_rpm_update(
 ///     the running exe to `*.old`, swaps in the new exe, copies the
 ///     marker/README/LICENSE, relaunches with `--post-update-cleanup`.
 ///
+/// None starts while somebody else runs `aeroftp-cli.exe` from the app folder:
+/// the answer is then `UPDATE_CLI_IN_USE` (see `update_cli_in_use`). Drives
+/// this app mounted are stopped first, as on quit.
+///
 /// All three paths use a transient `.cmd` helper in `%TEMP%` spawned
 /// detached (`CREATE_NO_WINDOW | DETACHED_PROCESS`); the helper waits
 /// 2s for AeroFTP to exit, runs the install, relaunches, and self-deletes.
@@ -5216,6 +5222,20 @@ async fn install_windows_update(
             "zip" => "portable",
             other => return Err(format!("Unknown Windows update format: .{other}")),
         };
+
+        // Before any installer, for all three formats: none can replace a CLI
+        // that is running.
+        if let Some(exe_dir) = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(std::path::Path::to_path_buf))
+        {
+            update_cli_in_use::make_way_for_the_update(
+                &mount_manager::active_pids().await,
+                || update_cli_in_use::cli_holders(exe_dir.clone()),
+                mount_manager::stop_all,
+            )
+            .await?;
+        }
 
         info!("Installing Windows update: format={format}, path={downloaded_path}");
 
