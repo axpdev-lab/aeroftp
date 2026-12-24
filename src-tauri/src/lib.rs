@@ -2854,7 +2854,7 @@ fn exit_app(app: &tauri::AppHandle) {
                     &EXIT_ACTIVE,
                     std::time::Duration::from_secs(2),
                     move |stop_epoch| {
-                        restart_background_sync_after_refused_quit(app_for_recover, stop_epoch);
+                        restart_background_sync_after_refusal(app_for_recover, stop_epoch);
                     },
                     run_exit_teardown,
                     move |prepared_state| {
@@ -22141,15 +22141,15 @@ fn set_close_to_tray(enabled: bool) {
 /// cut off mid-write.
 /// `exit_app` blocks on the async runtime, so it must not run inside an async
 /// command: dispatch it onto the main thread, like the menu handler does.
-/// After a refused Quit the running flag stays false while the draining
-/// worker exits (7AOzF9); restart background sync through the normal
-/// admission path once the retained worker has finished, so later file
+/// After a refused Quit or a refused Disable the running flag stays false while
+/// the draining worker exits (7AOzF9); restart background sync through the
+/// normal admission path once the retained worker has finished, so later file
 /// changes keep syncing instead of stopping silently (Greptile 7AOb2t).
 ///
 /// The wait has no polling deadline: recovery stays pending until the worker
 /// actually finishes, and is abandoned only when a later stop or pause
 /// (epoch move) or a manual start intervenes (CodeRabbit on #1685).
-/// Wait for the draining worker after a refused quit and run `restart` once it
+/// Wait for the draining worker after the refusal and run `restart` once it
 /// exits, unless a newer stop/pause (epoch move) or manual start intervened.
 /// Has no polling deadline (7AUFnE).
 const APPLICATION_QUITTING_ERR: &str = "Application is quitting";
@@ -22179,7 +22179,9 @@ impl From<String> for SyncRestartError {
     }
 }
 
-async fn recover_background_sync_after_refused_quit<F, Fut, E>(
+async fn recover_background_sync_after_refusal<F, Fut, E>(
+    exiting: &std::sync::atomic::AtomicBool,
+    active: &std::sync::Mutex<Option<ExitOutcomeRx>>,
     stop_epoch: u64,
     mut restart: F,
 ) -> bool
@@ -22191,23 +22193,71 @@ where
     if !wait_for_draining_worker(stop_epoch).await {
         return false;
     }
-    restart_after_refused_exit_on(&EXITING, &EXIT_ACTIVE, true, stop_epoch, move |_ep| {
-        restart()
-    })
-    .await
+    restart_after_refused_exit_on(exiting, active, true, stop_epoch, move |_ep| restart()).await
 }
 
-fn restart_background_sync_after_refused_quit(app: tauri::AppHandle, stop_epoch: u64) {
+/// The stop epoch whose restart a pending recovery still owes. A Disable that
+/// comes meanwhile moves the epoch, which cancels that recovery: when it is
+/// refused too, it takes the restart over ([`stop_background_sync_worker`]).
+static BACKGROUND_SYNC_RESTART_OWED: std::sync::Mutex<Option<u64>> = std::sync::Mutex::new(None);
+
+fn restart_owed() -> std::sync::MutexGuard<'static, Option<u64>> {
+    BACKGROUND_SYNC_RESTART_OWED
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Owes the restart of its epoch until it is dropped. A newer one is left alone
+/// both ways.
+struct OwedRestart(u64);
+
+impl OwedRestart {
+    fn new(stop_epoch: u64) -> Self {
+        let mut owed = restart_owed();
+        *owed = (*owed).max(Some(stop_epoch));
+        Self(stop_epoch)
+    }
+}
+
+impl Drop for OwedRestart {
+    fn drop(&mut self) {
+        let mut owed = restart_owed();
+        if *owed == Some(self.0) {
+            *owed = None;
+        }
+    }
+}
+
+/// Run [`recover_background_sync_after_refusal`] in its own task. The restart is
+/// owed from this call on, not from when the task first runs.
+fn spawn_background_sync_recovery<F, Fut, E>(
+    exiting: &'static std::sync::atomic::AtomicBool,
+    active: &'static std::sync::Mutex<Option<ExitOutcomeRx>>,
+    stop_epoch: u64,
+    restart: F,
+) -> tokio::task::JoinHandle<bool>
+where
+    F: FnMut() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = Result<(), E>> + Send + 'static,
+    E: Into<SyncRestartError> + Send + 'static,
+{
+    let owed = OwedRestart::new(stop_epoch);
     tokio::spawn(async move {
-        let _ = recover_background_sync_after_refused_quit(stop_epoch, move || {
-            let app_c = app.clone();
-            async move {
-                do_start_background_sync_for_epoch_typed(app_c, Some(stop_epoch))
-                    .await
-                    .map(|_| ())
-            }
-        })
-        .await;
+        let _owed = owed;
+        recover_background_sync_after_refusal(exiting, active, stop_epoch, restart).await
+    })
+}
+
+/// Start background sync again after a refused Quit or a refused Disable that
+/// had stopped it at `stop_epoch`.
+fn restart_background_sync_after_refusal(app: tauri::AppHandle, stop_epoch: u64) {
+    spawn_background_sync_recovery(&EXITING, &EXIT_ACTIVE, stop_epoch, move || {
+        let app = app.clone();
+        async move {
+            do_start_background_sync_for_epoch_typed(app, Some(stop_epoch))
+                .await
+                .map(|_| ())
+        }
     });
 }
 
@@ -22373,11 +22423,11 @@ where
     restart_after_refused_exit_on(&EXITING, &EXIT_ACTIVE, stopped_worker, stop_epoch, restart).await
 }
 
-/// Restart a quit-stopped background sync worker only when no newer Stop/Pause
-/// superseded `stop_epoch` AND no Quit retry currently owns `exiting`. If a
-/// retry claims `exiting` before OR during admission, wait for that retry's
-/// outcome on `active` before deciding whether to restore sync (7AaEWb,
-/// Greptile 7AavKD, CodeRabbit 7Aa1Qb).
+/// Restart the background sync worker that a refused Quit or Disable stopped,
+/// only when no newer Stop/Pause superseded `stop_epoch` AND no Quit retry
+/// currently owns `exiting`. If a retry claims `exiting` before OR during
+/// admission, wait for that retry's outcome on `active` before deciding whether
+/// to restore sync (7AaEWb, Greptile 7AavKD, CodeRabbit 7Aa1Qb).
 async fn restart_after_refused_exit_on<F, Fut, E>(
     exiting: &std::sync::atomic::AtomicBool,
     active: &std::sync::Mutex<Option<ExitOutcomeRx>>,
@@ -22431,7 +22481,7 @@ where
                 continue;
             }
             Err(SyncRestartError::Other(e)) => {
-                warn!("failed to restart background sync after quit abort: {e}");
+                warn!("failed to restart background sync after a refused Quit or Disable: {e}");
                 return false;
             }
         }
@@ -22500,7 +22550,7 @@ async fn prepare_quit_app(app: tauri::AppHandle) -> Result<(), String> {
                     stop_epoch,
                     should_recover: true,
                 } => {
-                    restart_background_sync_after_refused_quit(app, stop_epoch);
+                    restart_background_sync_after_refusal(app, stop_epoch);
                 }
                 QuitRefusal::PageLost {
                     stopped_worker: true,
@@ -22649,7 +22699,7 @@ async fn quit_app(app: tauri::AppHandle) -> Result<(), String> {
                     should_recover: true,
                 } = refusal
                 {
-                    restart_background_sync_after_refused_quit(app, stop_epoch);
+                    restart_background_sync_after_refusal(app, stop_epoch);
                 }
                 return Err(refusal.message());
             }
@@ -28550,40 +28600,22 @@ fn end_setup() -> Result<(), String> {
         .inspect_err(|_| cloud_pairs::restore_setups(&renewed))
 }
 
-/// What a refused Disable answers. AeroCloud stays on, so the worker that
-/// Disable stopped starts again: `stopped` is the epoch of that stop, `None`
-/// when no worker was running. `restart` gives up when that epoch has moved (a
-/// Pause or another stop came since) or the app is quitting. The error is
-/// always the one of Disable.
-async fn refused_disable<Restart, RestartFut>(
-    refused: String,
-    stopped: Option<u64>,
-    restart: Restart,
-) -> String
-where
-    Restart: FnOnce(u64) -> RestartFut,
-    RestartFut: std::future::Future<Output = Result<String, SyncRestartError>>,
-{
-    if let Some(epoch) = stopped {
-        if let Err(e) = restart(epoch).await {
-            warn!(
-                "Background sync not restarted after a refused Disable: {}",
-                e.into_string()
-            );
-        }
-    }
-    refused
-}
-
 /// Fully disable AeroCloud: stop the worker and reset the configuration to
 /// defaults. Re-enabling requires going through the setup wizard again. When it
-/// is refused, AeroCloud goes on as it was ([`refused_disable`]).
+/// is refused, AeroCloud goes on as it was: the worker this stopped starts again
+/// as soon as it can ([`restart_background_sync_after_refusal`]), without
+/// holding back the answer.
 #[tauri::command]
 async fn disable_aerocloud(app: AppHandle) -> Result<(), String> {
     #[cfg(windows)]
     let previous = cloud_config::load_cloud_config();
     let (_, stopped) = stop_background_sync_noting_epoch(app.clone()).await;
-    let restart = |epoch| do_start_background_sync_for_epoch_typed(app.clone(), Some(epoch));
+    let refused = |reason: String| {
+        if let Some(epoch) = stopped {
+            restart_background_sync_after_refusal(app.clone(), epoch);
+        }
+        reason
+    };
 
     // Deregister the Cloud Filter roots this install registered (tracker
     // #237): a root outlives its process, and Disable must not leave an
@@ -28599,14 +28631,14 @@ async fn disable_aerocloud(app: AppHandle) -> Result<(), String> {
         if !cloud_filter_policy::disable_may_reset_after_heal(&heal) {
             let e = heal.unwrap_err();
             warn!("Cloud Filter heal on Disable failed: {}", e);
-            let refused = format!("Cloud Filter cleanup failed, AeroCloud not disabled: {}", e);
-            return Err(refused_disable(refused, stopped, restart).await);
+            return Err(refused(format!(
+                "Cloud Filter cleanup failed, AeroCloud not disabled: {}",
+                e
+            )));
         }
     }
 
-    if let Err(refused) = end_setup() {
-        return Err(refused_disable(refused, stopped, restart).await);
-    }
+    end_setup().map_err(refused)?;
     tray_badge::set_tray_cloud_actions_enabled(&app, false);
 
     let _ = app.emit(
@@ -29003,9 +29035,10 @@ static BACKGROUND_SYNC_HANDLE: std::sync::LazyLock<tokio::sync::Mutex<Background
 static BACKGROUND_SYNC_DRAIN_NOTIFY: std::sync::LazyLock<tokio::sync::Notify> =
     std::sync::LazyLock::new(tokio::sync::Notify::new);
 /// Incremented every time a quit preparation, stop or pause begins tearing the
-/// worker down. A refused-quit recovery task captures the epoch when it is
-/// scheduled and abandons recovery if the epoch moves, so it can never admit
-/// a replacement worker after a later stop or pause (CodeRabbit on #1685).
+/// worker down. The recovery task of a refused Quit or Disable captures the
+/// epoch when it is scheduled and abandons recovery if the epoch moves, so it
+/// can never admit a replacement worker after a later stop or pause (CodeRabbit
+/// on #1685).
 static BACKGROUND_SYNC_STOP_EPOCH: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
@@ -30026,7 +30059,7 @@ async fn do_start_background_sync_for_epoch_typed(
 
     // Spawn the background worker and retain the JoinHandle so
     // stop_background_sync can await a clean exit. The admission decision,
-    // epoch check (for refused-quit recovery), cancel-token reset, and flag
+    // epoch check (for a recovery after a refusal), cancel-token reset, and flag
     // write happen inside the same locked section.
     let admitted_epoch = admit_background_sync_worker_for_epoch_with_exiting_typed(
         &EXITING,
@@ -30250,13 +30283,16 @@ enum StopWorkerState {
 /// cannot claim restart ownership (7AWzX9), and waits for any active drain
 /// instead of returning `NotRunning` (7AWzX_).
 ///
-/// Also returns the epoch of this stop when the worker was running before it,
-/// for a caller that may have to start it again ([`refused_disable`]).
+/// Also returns the epoch of this stop when the worker was running before it, or
+/// when a recovery this stop cancels still owed its restart: for a caller that
+/// may have to start it again (`disable_aerocloud`).
 async fn stop_background_sync_worker(
     timeout: std::time::Duration,
 ) -> (StopWorkerState, Option<u64>) {
     let (should_wait, stopped) = {
         let mut guard = BACKGROUND_SYNC_HANDLE.lock().await;
+        // Read before the epoch moves: the recovery gives up when it sees that.
+        let owed = *restart_owed();
         let epoch = note_background_sync_stop();
         let was_running = BACKGROUND_SYNC_RUNNING.swap(false, Ordering::SeqCst);
         let has_worker = guard.is_busy();
@@ -30264,7 +30300,10 @@ async fn stop_background_sync_worker(
             guard.drain_origin = Some(DrainOrigin::UserStop);
             cancel_background_sync_waits();
         }
-        (was_running || has_worker, was_running.then_some(epoch))
+        (
+            was_running || has_worker,
+            (was_running || owed == Some(epoch - 1)).then_some(epoch),
+        )
     };
     let state = if !should_wait {
         StopWorkerState::NotRunning
@@ -30360,69 +30399,170 @@ mod background_sync_quit_guard_tests {
         assert!(!BACKGROUND_SYNC_HANDLE.lock().await.is_busy());
     }
 
-    /// A refused Disable leaves AeroCloud on, and its worker as it was: started
-    /// again when it was running, and left alone when it was not, when a Pause or
-    /// another stop came since, and when the app is quitting. A worker that is
-    /// still finishing a transfer is not replaced. The error is the one of
-    /// Disable each time.
-    #[tokio::test]
-    async fn a_refused_disable_leaves_the_worker_as_it_was() {
-        let _serial = TEST_SERIALIZE.lock().await;
-        let short = std::time::Duration::from_millis(30);
-        let long = std::time::Duration::from_secs(2);
-        let mut wrong = Vec::new();
-        for (case, runs, expected) in [
-            ("nothing", true, true),
-            ("not running", false, false),
-            ("a Pause", true, false),
-            ("a Quit", true, false),
-            ("still draining", true, false),
-        ] {
-            let release = std::sync::Arc::new(tokio::sync::Notify::new());
-            if runs {
-                let (stop, release) = (reset_background_sync_cancel_token(), release.clone());
-                let drains = case == "still draining";
-                BACKGROUND_SYNC_RUNNING.store(true, Ordering::SeqCst);
-                BACKGROUND_SYNC_HANDLE.lock().await.handle = Some(tokio::spawn(async move {
-                    stop.cancelled().await;
-                    if drains {
-                        release.notified().await;
-                    }
-                }));
-            }
-            // Only the worker that drains outlasts the stop.
-            let timeout = if case == "still draining" {
-                short
-            } else {
-                long
-            };
-            let (_, stopped) = stop_background_sync_worker(timeout).await;
-            if case == "a Pause" {
-                stop_background_sync_worker_state(long).await;
-            }
-            let exiting = AtomicBool::new(case == "a Quit");
-            let answer = refused_disable("refused".to_string(), stopped, |epoch| async move {
-                admit_background_sync_worker_for_epoch_with_exiting_typed(
-                    &exiting,
-                    Some(epoch),
-                    || {
-                        let stop = background_sync_cancel_token();
-                        tokio::spawn(async move { stop.cancelled().await })
-                    },
-                )
-                .await
-                .map(|_| String::new())
+    /// The state the app starts from: no stop yet, no worker, no restart owed.
+    async fn as_at_startup() {
+        BACKGROUND_SYNC_RUNNING.store(false, Ordering::SeqCst);
+        BACKGROUND_SYNC_STOP_EPOCH.store(0, Ordering::SeqCst);
+        *BACKGROUND_SYNC_HANDLE.lock().await = BackgroundSyncSlot::default();
+        *restart_owed() = None;
+    }
+
+    /// Run a worker whose last transfer ends when the returned handle is notified.
+    async fn worker_with_a_transfer() -> std::sync::Arc<tokio::sync::Notify> {
+        let transfer = std::sync::Arc::new(tokio::sync::Notify::new());
+        let (stop, ended) = (reset_background_sync_cancel_token(), transfer.clone());
+        BACKGROUND_SYNC_RUNNING.store(true, Ordering::SeqCst);
+        BACKGROUND_SYNC_HANDLE.lock().await.handle = Some(tokio::spawn(async move {
+            stop.cancelled().await;
+            ended.notified().await;
+        }));
+        transfer
+    }
+
+    fn recover_with_an_idle_worker(
+        exiting: &'static AtomicBool,
+        active: &'static std::sync::Mutex<Option<ExitOutcomeRx>>,
+        epoch: u64,
+    ) -> tokio::task::JoinHandle<bool> {
+        spawn_background_sync_recovery(exiting, active, epoch, move || async move {
+            admit_background_sync_worker_for_epoch_with_exiting_typed(exiting, Some(epoch), || {
+                let stop = background_sync_cancel_token();
+                tokio::spawn(async move { stop.cancelled().await })
             })
-            .await;
-            assert_eq!(answer, "refused", "{case}");
-            if BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst) != expected {
-                wrong.push(case);
-            }
-            release.notify_one();
-            let state = stop_background_sync_worker_state(long).await;
-            assert_ne!(state, StopWorkerState::StillDraining, "{case}");
-        }
-        assert!(wrong.is_empty(), "worker not as it was after: {wrong:?}");
+            .await
+            .map(|_| ())
+        })
+    }
+
+    /// The part of a refused Disable that touches the worker, with a stop that
+    /// does not wait for a transfer. `None` when it owes no restart.
+    async fn refused_disable() -> Option<tokio::task::JoinHandle<bool>> {
+        refused_disable_on(&EXITING, &EXIT_ACTIVE).await
+    }
+
+    async fn refused_disable_on(
+        exiting: &'static AtomicBool,
+        active: &'static std::sync::Mutex<Option<ExitOutcomeRx>>,
+    ) -> Option<tokio::task::JoinHandle<bool>> {
+        let (_, stopped) = stop_background_sync_worker(std::time::Duration::from_millis(30)).await;
+        stopped.map(|epoch| recover_with_an_idle_worker(exiting, active, epoch))
+    }
+
+    /// Whether a recovery restarted the worker, once it has ended.
+    async fn restarted(recovery: Option<tokio::task::JoinHandle<bool>>) -> bool {
+        let Some(recovery) = recovery else {
+            return false;
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(10), recovery)
+            .await
+            .expect("the recovery must end")
+            .expect("the recovery must not panic")
+    }
+
+    async fn stop_what_runs() {
+        stop_background_sync_worker_state(std::time::Duration::from_secs(10)).await;
+        as_at_startup().await;
+    }
+
+    #[tokio::test]
+    async fn a_refused_disable_restarts_the_worker_once_its_transfer_ends() {
+        let _serial = TEST_SERIALIZE.lock().await;
+        as_at_startup().await;
+        let transfer = worker_with_a_transfer().await;
+        let recovery = refused_disable().await;
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        assert!(
+            !BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst),
+            "a worker that still transfers must not be replaced"
+        );
+        transfer.notify_one();
+        assert!(restarted(recovery).await, "sync stayed stopped");
+        assert!(BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst));
+        stop_what_runs().await;
+    }
+
+    /// The quit has flags of its own: tests of other modules read the real ones.
+    #[tokio::test]
+    async fn a_refused_disable_restarts_the_worker_after_a_quit_that_fails() {
+        static QUITTING: AtomicBool = AtomicBool::new(true);
+        static QUIT: std::sync::Mutex<Option<ExitOutcomeRx>> = std::sync::Mutex::new(None);
+        let _serial = TEST_SERIALIZE.lock().await;
+        as_at_startup().await;
+        worker_with_a_transfer().await.notify_one();
+        let (outcome, active) = tokio::sync::watch::channel(None);
+        *QUIT.lock().unwrap() = Some(active);
+        let recovery = refused_disable_on(&QUITTING, &QUIT).await;
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        assert!(
+            !BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst),
+            "no worker may start while the app is quitting"
+        );
+        QUITTING.store(false, Ordering::SeqCst);
+        *QUIT.lock().unwrap() = None;
+        let _ = outcome.send(Some(Err("mount busy".to_string())));
+        assert!(restarted(recovery).await, "sync stayed stopped");
+        stop_what_runs().await;
+    }
+
+    /// The first recovery is between two looks at the worker when the second
+    /// Disable comes, so it ends after that one owes the restart: it must not
+    /// drop it, or the third Disable finds none to take over.
+    #[tokio::test]
+    async fn a_disable_refused_again_during_the_transfer_still_restarts_the_worker() {
+        let _serial = TEST_SERIALIZE.lock().await;
+        as_at_startup().await;
+        let transfer = worker_with_a_transfer().await;
+        let first = refused_disable().await;
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        let second = refused_disable().await;
+        assert!(!restarted(first).await, "the newer Disable takes over");
+        let third = refused_disable().await;
+        assert!(!restarted(second).await, "the newer Disable takes over");
+        transfer.notify_one();
+        assert!(restarted(third).await, "sync stayed stopped");
+        assert_eq!(*restart_owed(), None, "nothing is owed any more");
+        stop_what_runs().await;
+    }
+
+    #[tokio::test]
+    async fn a_disable_refused_after_a_refused_quit_still_restarts_the_worker() {
+        let _serial = TEST_SERIALIZE.lock().await;
+        as_at_startup().await;
+        let transfer = worker_with_a_transfer().await;
+        let refusal = prepare_quit_for_cloud_sync(std::time::Duration::from_millis(30)).await;
+        let Err(QuitRefusal::WorkerDraining { stop_epoch, .. }) = refusal else {
+            panic!("a worker that still transfers must refuse Quit: {refusal:?}");
+        };
+        let quit = recover_with_an_idle_worker(&EXITING, &EXIT_ACTIVE, stop_epoch);
+        let disable = refused_disable().await;
+        assert!(!restarted(Some(quit)).await, "the Disable takes over");
+        transfer.notify_one();
+        assert!(restarted(disable).await, "sync stayed stopped");
+        stop_what_runs().await;
+    }
+
+    #[tokio::test]
+    async fn a_pause_cancels_the_restart_a_refused_disable_owes() {
+        let _serial = TEST_SERIALIZE.lock().await;
+        as_at_startup().await;
+        let transfer = worker_with_a_transfer().await;
+        let before = refused_disable().await;
+        stop_background_sync_worker_state(std::time::Duration::from_millis(30)).await;
+        let after = refused_disable().await;
+        transfer.notify_one();
+        assert!(!restarted(before).await, "restarted after a Pause");
+        assert!(!restarted(after).await, "restarted what a Pause stopped");
+        assert!(!BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst));
+        stop_what_runs().await;
+    }
+
+    #[tokio::test]
+    async fn a_refused_disable_does_not_start_a_worker_that_never_ran() {
+        let _serial = TEST_SERIALIZE.lock().await;
+        as_at_startup().await;
+        assert!(!restarted(refused_disable().await).await);
+        assert!(!BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst));
+        stop_what_runs().await;
     }
 
     /// CodeRabbit #1685 (7AKkGg + 7ALiVQ): when a background sync worker runs
@@ -30669,7 +30809,9 @@ mod background_sync_quit_guard_tests {
 
         let restarts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let restarts_clone = restarts.clone();
-        let recovery = tokio::spawn(recover_background_sync_after_refused_quit(
+        let recovery = tokio::spawn(recover_background_sync_after_refusal(
+            &EXITING,
+            &EXIT_ACTIVE,
             stop_epoch,
             move || {
                 let r = restarts_clone.clone();
@@ -30763,7 +30905,9 @@ mod background_sync_quit_guard_tests {
 
         let restarts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let restarts_clone = restarts.clone();
-        let mut recovery = tokio::spawn(recover_background_sync_after_refused_quit(
+        let mut recovery = tokio::spawn(recover_background_sync_after_refusal(
+            &EXITING,
+            &EXIT_ACTIVE,
             stop_epoch,
             move || {
                 let r = restarts_clone.clone();
