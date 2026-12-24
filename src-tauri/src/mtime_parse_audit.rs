@@ -69,8 +69,8 @@ const ALLOWED: &[(&str, usize, &str)] = &[
     ),
     (
         "providers/s3.rs",
-        2,
-        "producer: `x-amz-meta-mtime` / `Last-Modified` to `modified`",
+        3,
+        "producer: `x-amz-meta-mtime` / `Last-Modified` to `modified` (two), and the `Date` of an answer, the clock of the server: not a file time",
     ),
     ("providers/sts.rs", 2, "STS credential expiry"),
     (

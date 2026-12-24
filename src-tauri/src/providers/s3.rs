@@ -1492,18 +1492,14 @@ impl ObjectFacts {
             |name: reqwest::header::HeaderName| headers.get(name).and_then(|v| v.to_str().ok());
         Self {
             size: text(reqwest::header::CONTENT_LENGTH).and_then(|v| v.trim().parse().ok()),
-            modified: text(reqwest::header::LAST_MODIFIED)
-                .and_then(|v| DateTime::parse_from_rfc2822(v.trim()).ok())
-                .map(|at| at.timestamp()),
+            modified: text(reqwest::header::LAST_MODIFIED).and_then(crate::parse_remote_mtime),
         }
     }
 
     fn of_listing(size: &str, modified: &str) -> Self {
         Self {
             size: size.trim().parse().ok(),
-            modified: DateTime::parse_from_rfc3339(modified.trim())
-                .ok()
-                .map(|at| at.timestamp()),
+            modified: crate::parse_remote_mtime(modified),
         }
     }
 
@@ -21000,6 +20996,19 @@ mod tests {
     enum Untagged {
         Dated,
         Undated,
+        /// Dated until this key exists: the check before the delete reads an
+        /// answer that names less than the one before the copy did.
+        DatedUntil(&'static str),
+    }
+
+    impl Untagged {
+        fn names_no_date(self, objects: &std::collections::BTreeMap<String, Vec<u8>>) -> bool {
+            match self {
+                Self::Dated => false,
+                Self::Undated => true,
+                Self::DatedUntil(key) => objects.contains_key(key),
+            }
+        }
     }
 
     /// A 200 to CopyObject: whether the copy was made, and the body.
@@ -21228,6 +21237,7 @@ mod tests {
                         let delimiter = query.get("delimiter").cloned().filter(|d| !d.is_empty());
                         let mut contents = String::new();
                         let mut folders = std::collections::BTreeSet::new();
+                        let undated = untagged.is_some_and(|u| u.names_no_date(&objects));
                         for (name, data) in objects.iter().filter(|(name, _)| name.starts_with(&prefix)) {
                             let rest = &name[prefix.len()..];
                             if let Some(delimiter) = &delimiter {
@@ -21236,8 +21246,8 @@ mod tests {
                                     continue;
                                 }
                             }
-                            let modified = match (untagged, rewritten(name, data)) {
-                                (Some(Untagged::Undated), _) => "",
+                            let modified = match (undated, rewritten(name, data)) {
+                                (true, _) => "",
                                 (_, true) => "<LastModified>2026-12-20T11:00:00.000Z</LastModified>",
                                 _ => "<LastModified>2026-12-20T10:00:00Z</LastModified>",
                             };
@@ -21339,7 +21349,7 @@ mod tests {
                     let mut builder = reply(200)
                         .header("Content-Length", data.len())
                         .header("ETag", etag(&data));
-                    if untagged != Some(Untagged::Undated) {
+                    if !untagged.is_some_and(|u| u.names_no_date(&objects)) {
                         let hour = if rewritten(&key, &data) { 11 } else { 10 };
                         builder = builder
                             .header("Last-Modified", format!("Sun, 20 Dec 2026 {hour}:00:00 GMT"));
@@ -22328,6 +22338,40 @@ mod tests {
                         "{case}: {message}"
                     );
                 }
+            }
+        }
+    }
+
+    /// The source had a date before its copy and the answer before its delete
+    /// names none, on a server without strong ETags: the size alone no longer
+    /// says it is the object that was copied, so it is kept and the error says
+    /// its state is unknown, not that it changed.
+    #[tokio::test]
+    async fn a_rename_without_a_strong_etag_keeps_a_source_that_lost_its_date() {
+        for (from, to, source, copy) in UNTAGGED_RENAMES {
+            for tigris in [false, true] {
+                let case = format!("{from}, tigris {tigris}");
+                let (endpoint, objects, _refused, server) = spawn_no_copy_s3_with(Some(
+                    copying_untagged(Untagged::DatedUntil(copy), "", "", b""),
+                ))
+                .await;
+                let mut provider =
+                    no_copy_provider(&endpoint, &objects, &[(source, b"v1v1")]).await;
+                provider.force_tigris = tigris;
+                let renamed = provider.rename(from, to).await;
+                server.abort();
+                let store = objects.lock().unwrap().clone();
+                assert_eq!(store[copy], b"v1v1", "{case}");
+                assert_eq!(
+                    store.get(source).map(Vec::as_slice),
+                    Some(b"v1v1".as_slice()),
+                    "{case}: a source nothing confirms is kept"
+                );
+                let message = renamed.unwrap_err().to_string();
+                assert!(
+                    message.contains("the answer no longer names its size or its date"),
+                    "{case}: {message}"
+                );
             }
         }
     }
