@@ -227,6 +227,24 @@ struct ApiError {
     max_concurrent_uploads: Option<u64>,
 }
 
+impl ApiError {
+    /// The machine code, where the official SDK reads it: `code`, then
+    /// `error_code`, then an `error` that is itself a code
+    /// (`folder_locked`, `version_conflict`, `quota`). Empty when none is.
+    fn machine_code(&self) -> &str {
+        let machine_error = self.error.as_deref().filter(|e| {
+            e.starts_with(|c: char| c.is_ascii_lowercase())
+                && e.chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+        });
+        self.code
+            .as_deref()
+            .or(self.error_code.as_deref())
+            .or(machine_error)
+            .unwrap_or("")
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct Envelope {
     #[serde(default)]
@@ -706,14 +724,8 @@ fn share_expiry_refusal(returned: Option<f64>, asked_at: i64, until: i64) -> Opt
     None
 }
 
-/// Whether a presigned download URL may be fetched: https, and in a test
-/// build also http on a loopback host (the local test double).
-fn fetchable_grant(url: &reqwest::Url) -> bool {
-    grant_scheme_allowed(url, cfg!(test))
-}
-
-/// The rule of [`fetchable_grant`], with the loopback http of the tests as
-/// a parameter so that the release rule is tested too.
+/// Whether a presigned download URL may be fetched: https, and http on a
+/// loopback host only for a provider pointed at the local test double.
 fn grant_scheme_allowed(url: &reqwest::Url, loopback_http: bool) -> bool {
     match url.scheme() {
         "https" => url.host_str().is_some(),
@@ -757,6 +769,9 @@ pub struct DosyaProvider {
     retry: HttpRetryConfig,
     slot_wait: Duration,
     slot_max_wait: Duration,
+    /// Accept a download grant over plain http on a loopback host. Always
+    /// `false` in the app; the test double sets it.
+    loopback_grants: bool,
 }
 
 impl DosyaProvider {
@@ -790,6 +805,7 @@ impl DosyaProvider {
             retry: HttpRetryConfig::default(),
             slot_wait: UPLOAD_SLOT_WAIT,
             slot_max_wait: UPLOAD_SLOT_MAX_WAIT,
+            loopback_grants: false,
         }
     }
 
@@ -809,6 +825,7 @@ impl DosyaProvider {
             retry: self.retry.clone(),
             slot_wait: self.slot_wait,
             slot_max_wait: self.slot_max_wait,
+            loopback_grants: self.loopback_grants,
         }
     }
 
@@ -942,20 +959,7 @@ impl DosyaProvider {
             .map(scrub)
             .filter(|m| !m.trim().is_empty())
             .unwrap_or_else(|| scrub(body));
-        // The machine code, where the official SDK reads it: `code`, then
-        // `error_code`, then an `error` that is itself a code
-        // (`folder_locked`, `version_conflict`, `quota`).
-        let machine_error = parsed.error.as_deref().filter(|e| {
-            e.starts_with(|c: char| c.is_ascii_lowercase())
-                && e.chars()
-                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
-        });
-        let code = parsed
-            .code
-            .as_deref()
-            .or(parsed.error_code.as_deref())
-            .or(machine_error)
-            .unwrap_or("");
+        let code = parsed.machine_code();
         let lower = detail.to_ascii_lowercase();
         match (status, code) {
             (_, "concurrent_upload_limit") => ProviderError::ServerError(format!(
@@ -1919,7 +1923,7 @@ impl DosyaProvider {
                     "{what}: Dosya redirected the download to an address that does not parse"
                 ))
             })?;
-        if !fetchable_grant(&url) {
+        if !grant_scheme_allowed(&url, self.loopback_grants) {
             return Err(ProviderError::ServerError(format!(
                 "{what}: Dosya redirected the download to a non-https address, which was not fetched"
             )));
@@ -2021,9 +2025,7 @@ impl DosyaProvider {
             }
             let text = super::error_body_excerpt(resp, 16 * 1024).await;
             let busy = serde_json::from_str::<ApiError>(&text)
-                .ok()
-                .and_then(|e| e.error_code)
-                .is_some_and(|c| c == "concurrent_upload_limit");
+                .is_ok_and(|e| e.machine_code() == "concurrent_upload_limit");
             if busy && started.elapsed() + self.slot_wait <= self.slot_max_wait {
                 dosya_log("every upload slot is taken, waiting for one");
                 tokio::time::sleep(self.slot_wait).await;
@@ -2669,7 +2671,12 @@ impl StorageProvider for DosyaProvider {
         if let Some(initial) = self.config.initial_path.clone() {
             // As given: a name of spaces is a folder too.
             if !initial.is_empty() && initial != "/" {
-                self.cd(&initial).await?;
+                if let Err(e) = self.cd(&initial).await {
+                    // Refused as a whole: a session left open here would
+                    // answer from the root of the workspace.
+                    self.connected = false;
+                    return Err(e);
+                }
             }
         }
         Ok(())
@@ -3822,6 +3829,8 @@ mod tests {
         throttle: u32,
         /// Answers 503 before the next one passes.
         unavailable: u32,
+        /// Folders in the trash only because the one above them is.
+        trashed_inside: Vec<String>,
         /// Passes a folder purge answers 202 `complete:false`.
         purge_passes: u32,
         /// The storage origin saw an `Authorization` header.
@@ -3838,6 +3847,8 @@ mod tests {
         unauthenticated: u32,
         /// A broken server: answers part 2 before part 1 is stored.
         links: Vec<(String, String, bool)>,
+        /// The body of each request for a new share link.
+        share_requests: Vec<serde_json::Value>,
         /// `complete` calls answered 429 `Retry-After: 0` before one passes.
         throttle_complete: u32,
         /// The single PUT never answers.
@@ -3892,9 +3903,10 @@ mod tests {
             self.next += 1;
             format!("{prefix}_{}", self.next)
         }
-        fn folder_json(f: &Folder) -> serde_json::Value {
+        fn folder_json(&self, f: &Folder) -> serde_json::Value {
             serde_json::json!({ "id": f.id, "name": f.name, "parent_id": f.parent,
-                "created_at": 1_700_000_000, "is_trash_root": f.deleted })
+                "created_at": 1_700_000_000,
+                "is_trash_root": f.deleted && !self.trashed_inside.contains(&f.id) })
         }
         fn file_json(f: &File) -> serde_json::Value {
             serde_json::json!({ "id": f.id, "name": f.name, "size_bytes": f.data.len(),
@@ -4013,7 +4025,7 @@ mod tests {
         reply(
             200,
             serde_json::json!({ "ok": true,
-            "storage": { "used": 1024, "total": 5_368_709_120u64, "free": 5_368_708_096u64 } }),
+            "storage": { "used": 1024, "total": 5_368_709_120u64, "free": 4_000_000_000u64 } }),
         )
     }
 
@@ -4027,7 +4039,7 @@ mod tests {
             .folders
             .iter()
             .filter(|f| !f.deleted)
-            .map(Fs::folder_json)
+            .map(|f| fs.folder_json(f))
             .collect();
         reply(200, serde_json::json!({ "ok": true, "folders": rows }))
     }
@@ -4050,7 +4062,7 @@ mod tests {
                 f.deleted == trash && (trash && folder.is_none() || anywhere || f.parent == folder)
             })
             .filter(|f| matches(&f.name))
-            .map(Fs::folder_json)
+            .map(|f| fs.folder_json(f))
             .collect();
         let files: Vec<_> = fs
             .files
@@ -4137,12 +4149,13 @@ mod tests {
         }
         if fs.busy_inits > 0 {
             fs.busy_inits -= 1;
-            return reply(
-                400,
-                serde_json::json!({ "ok": false,
+            let mut busy = serde_json::json!({ "ok": false,
                 "error": "You have 5 uploads in progress. Wait for them to finish before starting more.",
-                "error_code": "concurrent_upload_limit", "max_concurrent_uploads": 5 }),
-            );
+                "max_concurrent_uploads": 5 });
+            // The code comes under either name.
+            let name = ["code", "error_code"][fs.busy_inits as usize % 2];
+            busy[name] = "concurrent_upload_limit".into();
+            return reply(400, busy);
         }
         let size = b["file_size"].as_u64().unwrap_or(0);
         if size == 0 {
@@ -4339,9 +4352,9 @@ mod tests {
         let mut fs = s.lock().unwrap();
         fs.storage_hits += 1;
         if h.contains_key("authorization") {
-            fs.storage_saw_auth = true;
             // R2 refuses a request that carries both a signature and a key.
-            return (AxStatus::BAD_REQUEST, "both a signature and Authorization").into_response();
+            // Answered here, so that a test fails on the key it sent.
+            fs.storage_saw_auth = true;
         }
         if h.contains_key(WORKSPACE_HINT) {
             fs.storage_saw_hint = true;
@@ -4739,6 +4752,7 @@ mod tests {
             return reply(200, serde_json::json!({ "ok": true, "links": links }));
         }
         let b: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        fs.share_requests.push(b.clone());
         let link = fs.id("sl");
         fs.links.push((link.clone(), id, false));
         let expires_at = fs
@@ -4788,7 +4802,7 @@ mod tests {
             .folders
             .iter()
             .filter(|f| !f.deleted && f.name.to_lowercase().contains(&term))
-            .map(Fs::folder_json)
+            .map(|f| fs.folder_json(f))
             .collect();
         reply(
             200,
@@ -4894,6 +4908,7 @@ mod tests {
         provider.retry.max_delay_ms = 50;
         provider.slot_wait = Duration::from_millis(20);
         provider.slot_max_wait = Duration::from_secs(5);
+        provider.loopback_grants = true;
         (state, provider)
     }
 
@@ -5019,6 +5034,22 @@ mod tests {
             provider.connect().await,
             Err(ProviderError::InvalidConfig(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn a_connect_whose_first_folder_is_missing_leaves_no_session() {
+        let (state, mut provider) = double().await;
+        add_folder(&state, "docs", None);
+        provider.config.initial_path = Some("/gone".into());
+        let refused = provider.connect().await;
+        assert!(
+            matches!(refused, Err(ProviderError::NotFound(_))),
+            "{refused:?}"
+        );
+        assert!(!provider.is_connected(), "a refused connect stays open");
+        provider.config.initial_path = Some("/docs".into());
+        provider.connect().await.unwrap();
+        assert_eq!(provider.pwd().await.unwrap(), "/docs");
     }
 
     #[tokio::test]
@@ -5240,7 +5271,7 @@ mod tests {
             .iter()
             .filter(|l| *l == "POST /api/upload/init")
             .count();
-        assert!(inits <= 7, "bounded: {inits}");
+        assert!((2..=7).contains(&inits), "waited and bounded: {inits}");
     }
 
     #[tokio::test]
@@ -5497,15 +5528,26 @@ mod tests {
         add_file(&state, "b.txt", None, b"b");
         provider.delete("/a.txt").await.unwrap();
         provider.delete("/b.txt").await.unwrap();
+        // A folder trashed with the one above it is not listed on its own.
+        let outer = add_folder(&state, "outer", None);
+        let inner = add_folder(&state, "inner", Some(&outer));
+        {
+            let mut fs = state.lock().unwrap();
+            fs.folders.iter_mut().for_each(|f| f.deleted = true);
+            fs.trashed_inside.push(inner);
+        }
         let trash = provider.list_trash().await.unwrap();
-        assert_eq!(trash.len(), 2);
+        let listed: Vec<_> = trash
+            .iter()
+            .map(|e| (e.name.as_str(), e.metadata["kind"].as_str()))
+            .collect();
         assert_eq!(
-            trash[0].metadata.get("kind").map(String::as_str),
-            Some("file")
+            listed,
+            [("outer", "folder"), ("a.txt", "file"), ("b.txt", "file")]
         );
         provider.restore_from_trash(&id, false).await.unwrap();
         assert!(provider.exists("/a.txt").await.unwrap());
-        assert_eq!(provider.empty_trash().await.unwrap(), 1);
+        assert_eq!(provider.empty_trash().await.unwrap(), 2);
         assert_eq!(state.lock().unwrap().files.len(), 1);
         assert!(log_of(&state).contains(&format!("PUT /api/files/{id}")));
     }
@@ -5703,24 +5745,19 @@ mod tests {
         state.lock().unwrap().unavailable = 1;
         provider.list("/").await.unwrap();
         provider.stat("/a.txt").await.unwrap();
-        let before = log_of(&state).len();
-        state.lock().unwrap().unavailable = 1;
-        let body = serde_json::json!({ "name": "b.txt" });
-        let id = state.lock().unwrap().files[0].id.clone();
-        let resp = provider
-            .send(
-                Method::PUT,
-                &format!("/files/{id}/rename"),
-                Some(&body),
-                true,
-                false,
-            )
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        state.lock().unwrap().on_request = Some(Arc::new(|line, fs| {
+            if line.ends_with("/rename") {
+                fs.unavailable = 1;
+            }
+        }));
+        let refused = provider.rename("/a.txt", "/b.txt").await;
+        assert!(refused.is_err(), "{refused:?}");
         assert_eq!(
-            log_of(&state).len(),
-            before + 1,
+            log_of(&state)
+                .iter()
+                .filter(|l| l.ends_with("/rename"))
+                .count(),
+            1,
             "a write is not sent twice after a 5xx"
         );
     }
@@ -5797,13 +5834,14 @@ mod tests {
         let info = provider.storage_info().await.unwrap();
         assert_eq!(info.used, 1024);
         assert_eq!(info.total, 5_368_709_120);
-        assert_eq!(info.free, 5_368_708_096);
+        assert_eq!(info.free, 4_000_000_000, "as stated, not total minus used");
     }
 
     #[tokio::test]
     async fn a_share_link_carries_its_expiry_and_password_and_can_be_listed_and_revoked() {
         let (state, mut provider) = connected().await;
         add_file(&state, "a.txt", None, b"a");
+        add_file(&state, "b.txt", None, b"b");
         let made = provider
             .create_share_link(
                 "/a.txt",
@@ -5827,6 +5865,25 @@ mod tests {
             )
             .await;
         assert!(matches!(short, Err(ProviderError::InvalidConfig(_))));
+        {
+            let fs = state.lock().unwrap();
+            assert_eq!(fs.share_requests.len(), 1, "a short password is not sent");
+            assert_eq!(fs.share_requests[0]["password"], "secret-pass");
+            assert!(fs.share_requests[0]["expires_at"].is_i64());
+        }
+        // A live link of another file is not this file's to remove.
+        provider
+            .create_share_link("/b.txt", ShareLinkOptions::default())
+            .await
+            .unwrap();
+        let other = provider.list_share_links("/b.txt").await.unwrap();
+        assert!(matches!(
+            provider
+                .remove_share_link_by_id("/a.txt", &other[0].id)
+                .await,
+            Err(ProviderError::NotFound(_))
+        ));
+        assert_eq!(provider.list_share_links("/b.txt").await.unwrap().len(), 1);
         let links = provider.list_share_links("/a.txt").await.unwrap();
         assert_eq!(links.len(), 1);
         provider
@@ -6101,18 +6158,23 @@ mod tests {
         state.lock().unwrap().stall_puts = true;
         let local = temp_with(b"hello");
         let path = local.path().to_str().unwrap().to_string();
-        let cancelled = tokio::time::timeout(
-            Duration::from_millis(500),
-            provider.upload(&path, "/hello.txt", None),
-        )
-        .await;
-        assert!(cancelled.is_err(), "the upload was still in flight");
-        assert!(
-            log_of(&state)
+        let sending = async {
+            while !log_of(&state)
                 .iter()
-                .any(|l| l.starts_with("PUT /api/upload/upl_")),
-            "the session was open when the upload was dropped"
-        );
+                .any(|l| l.starts_with("PUT /api/upload/upl_"))
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        // The upload is dropped as soon as its session is open and in use.
+        tokio::select! {
+            ended = provider.upload(&path, "/hello.txt", None) => {
+                panic!("the upload was not in flight: {ended:?}")
+            }
+            sent = tokio::time::timeout(Duration::from_secs(20), sending) => {
+                sent.expect("the upload never sent its bytes")
+            }
+        }
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while !log_of(&state)
             .iter()
@@ -6292,6 +6354,11 @@ mod tests {
         let a = add_folder(&state, "a", None);
         let old_docs = add_folder(&state, "docs", Some(&a));
         provider.list("/a/docs").await.unwrap();
+        assert_eq!(
+            provider.paths.get("/a").as_deref(),
+            Some(a.as_str()),
+            "/a must be cached before it moves"
+        );
         moved_away(&state, &a, "b");
         let new_a = add_folder(&state, "a", None);
         let new_docs = add_folder(&state, "docs", Some(&new_a));
@@ -6311,6 +6378,11 @@ mod tests {
         let a = add_folder(&state, "a", None);
         let old = add_file(&state, "t.txt", Some(&a), b"old");
         provider.list("/a").await.unwrap();
+        assert_eq!(
+            provider.paths.get("/a").as_deref(),
+            Some(a.as_str()),
+            "/a must be cached before it moves"
+        );
         moved_away(&state, &a, "b");
         let new_a = add_folder(&state, "a", None);
         let current = add_file(&state, "t.txt", Some(&new_a), b"current");
@@ -6344,6 +6416,11 @@ mod tests {
         let old_x = add_file(&state, "x.txt", Some(&a), b"old");
         let old_d = add_folder(&state, "d", Some(&a));
         provider.list("/a").await.unwrap();
+        assert_eq!(
+            provider.paths.get("/a").as_deref(),
+            Some(a.as_str()),
+            "/a must be cached before it moves"
+        );
         moved_away(&state, &a, "b");
         let new_a = add_folder(&state, "a", None);
         let new_x = add_file(&state, "x.txt", Some(&new_a), b"new");
@@ -6376,6 +6453,11 @@ mod tests {
         let old_src = add_file(&state, "in.txt", Some(&a), b"old source");
         let old_u = add_file(&state, "u.txt", Some(&a), b"old upload target");
         provider.list("/a").await.unwrap();
+        assert_eq!(
+            provider.paths.get("/a").as_deref(),
+            Some(a.as_str()),
+            "/a must be cached before it moves"
+        );
         moved_away(&state, &a, "b");
         let new_a = add_folder(&state, "a", None);
         add_file(&state, "in.txt", Some(&new_a), b"new source");
@@ -6433,12 +6515,19 @@ mod tests {
         }
         let worker_cache = provider.clone_worker().paths.clone();
         let stale = old_b.clone();
+        let late = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let landed = Arc::clone(&late);
         state.lock().unwrap().on_request = Some(Arc::new(move |line, _fs| {
             if line.contains("deleted=1") {
                 worker_cache.insert("/a/b".into(), stale.clone());
+                landed.store(true, std::sync::atomic::Ordering::SeqCst);
             }
         }));
         assert!(provider.delete_permanent("/a/b/x.txt").await.unwrap());
+        assert!(
+            late.load(std::sync::atomic::Ordering::SeqCst),
+            "the late answer never came"
+        );
         let fs = state.lock().unwrap();
         assert!(
             fs.files.iter().any(|f| f.id == old_x),
@@ -6704,6 +6793,26 @@ mod tests {
         assert!(grant_scheme_allowed(&url("https://r2.example/x"), false));
     }
 
+    /// The same rule through a download, with the provider as the app builds
+    /// it: the grant is refused before the storage hears anything.
+    #[tokio::test]
+    async fn a_download_granted_over_plain_http_is_never_fetched() {
+        let (state, mut provider) = connected().await;
+        add_file(&state, "a.txt", None, b"a");
+        provider.loopback_grants = DosyaProvider::new(DosyaConfig {
+            api_key: SecretString::from("dos_test".to_string()),
+            workspace_id: None,
+            initial_path: None,
+        })
+        .loopback_grants;
+        let refused = provider.download_to_bytes("/a.txt").await;
+        assert!(
+            matches!(refused, Err(ProviderError::ServerError(ref m)) if m.contains("non-https address")),
+            "{refused:?}"
+        );
+        assert_eq!(state.lock().unwrap().storage_hits, 0);
+    }
+
     /// D9: a quota refusal is read from the machine code, not from words.
     #[test]
     fn a_quota_refusal_is_read_from_its_code_not_from_words() {
@@ -6815,13 +6924,14 @@ mod tests {
             let old = add_file(&state, "dst.txt", None, b"old");
             let seen = Arc::new(Seen::default());
             let (stop, trash) = (Arc::clone(&seen), format!("DELETE /api/files/{old}"));
-            let pressed = std::sync::atomic::AtomicBool::new(false);
+            let pressed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let press = Arc::clone(&pressed);
             state.lock().unwrap().on_request = Some(Arc::new(move |line, fs| {
                 let hit = match step {
                     "trash" => line.starts_with(&trash),
                     _ => line.ends_with("/rename"),
                 };
-                if hit && !pressed.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                if hit && !press.swap(true, std::sync::atomic::Ordering::SeqCst) {
                     stop.press_stop();
                     fs.throttle = 1;
                 }
@@ -6829,6 +6939,10 @@ mod tests {
             stoppable(seen.as_ref(), provider.server_copy("/src.txt", "/dst.txt"))
                 .await
                 .unwrap_or_else(|e| panic!("{step}: {e}"));
+            assert!(
+                pressed.load(std::sync::atomic::Ordering::SeqCst),
+                "{step}: Stop was never pressed"
+            );
             let fs = state.lock().unwrap();
             let live: Vec<_> = fs.files.iter().filter(|f| !f.deleted).collect();
             assert_eq!(live.len(), 2, "{step}");
@@ -6855,7 +6969,7 @@ mod tests {
             .await
             .unwrap_err()
             .to_string();
-        assert!(said.contains(&old), "{said}");
+        assert!(said.contains(&format!("(id {old})")), "{said}");
         assert!(said.contains("/dst.txt.aeroftp-copy-"), "{said}");
     }
 
@@ -6882,7 +6996,7 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(said.contains("could not be read"), "{said}");
-        assert!(said.contains(&old), "{said}");
+        assert!(said.contains(&format!("(id {old})")), "{said}");
         assert!(
             said.contains("'/dst.txt' or at '/dst.txt.aeroftp-copy-"),
             "{said}"
