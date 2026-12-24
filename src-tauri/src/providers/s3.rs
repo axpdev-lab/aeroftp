@@ -5159,12 +5159,12 @@ impl S3Provider {
                 .list_keys_with_prefix_up_to(&to_prefix, Some(1))
                 .await?
                 .is_empty();
-            let occupant_is_file = !occupant_is_dir
-                && self
+            let occupant_is_file = !occupant_is_dir && {
+                let first = self
                     .list_keys_with_prefix_up_to(to_trimmed, Some(1))
-                    .await?
-                    .iter()
-                    .any(|listed| listed == to_trimmed);
+                    .await?;
+                self.object_exists(to_trimmed, &first).await?
+            };
             if occupant_is_dir || occupant_is_file {
                 super::refuse_replace_across_types(to, !keys.is_empty(), occupant_is_dir)?;
             }
@@ -8727,12 +8727,8 @@ impl S3Provider {
     }
 
     async fn key_or_folder_exists(&self, key: &str) -> Result<bool, ProviderError> {
-        if self
-            .list_keys_with_prefix_up_to(key, Some(1))
-            .await?
-            .iter()
-            .any(|listed| listed == key)
-        {
+        let first = self.list_keys_with_prefix_up_to(key, Some(1)).await?;
+        if first.iter().any(|listed| listed == key) {
             return Ok(true);
         }
         let prefix = format!("{key}/");
@@ -8740,7 +8736,33 @@ impl S3Provider {
             .list_keys_with_prefix_up_to(&prefix, Some(1))
             .await?
             .is_empty()
-            || self.is_dosya_folder(&prefix).await?)
+            || self.is_dosya_folder(&prefix).await?
+            || self.object_exists(key, &first).await?)
+    }
+
+    /// Whether the object `key` exists, given the `first` key a listing with
+    /// `key` as its prefix names. In byte order, as S3 lists, that is `key`
+    /// itself when it exists. A server that lists in another order can name
+    /// `key.bak` first: the object is then asked for by name, and an answer
+    /// that is neither yes nor no is settled by the whole listing. An error
+    /// there is an error, never a free name.
+    async fn object_exists(&self, key: &str, first: &[String]) -> Result<bool, ProviderError> {
+        if first.is_empty() || first.iter().any(|listed| listed == key) {
+            return Ok(!first.is_empty());
+        }
+        let status = self
+            .s3_request(Method::HEAD, key, None, None)
+            .await
+            .map(|response| response.status());
+        match status {
+            Ok(StatusCode::OK) => Ok(true),
+            Ok(StatusCode::NOT_FOUND) => Ok(false),
+            _ => Ok(self
+                .list_keys_with_prefix(key)
+                .await?
+                .iter()
+                .any(|listed| listed == key)),
+        }
     }
 
     /// The keys under `prefix`: every page, or with `first` only the first
@@ -25721,6 +25743,72 @@ mod tests {
             matches!(outcome, Err(ProviderError::AlreadyExists(_))),
             "{outcome:?}"
         );
+    }
+
+    /// The answers of a server that lists `dst.txt.bak` before `dst.txt`:
+    /// `head` is what it answers to a HEAD of `dst.txt`, `listing` what it
+    /// answers to a listing of every key with that prefix.
+    fn lists_out_of_order(line: &str, head: u16, listing: u16) -> ScriptedAnswer {
+        let xml = match line {
+            "HEAD dst.txt" => return (head, vec![("etag", "\"d\"")], ""),
+            _ if line.starts_with("HEAD ") => return (200, vec![("etag", "\"s\"")], ""),
+            _ if !line.starts_with("GET ") => return (200, vec![], "<CopyObjectResult/>"),
+            _ if line.contains("prefix=src%2F") => "<Contents><Key>src/a.txt</Key></Contents>",
+            _ if line.contains("prefix=dst.txt&") || line.ends_with("prefix=dst.txt") => {
+                if line.contains("max-keys=1&") || line.ends_with("max-keys=1") {
+                    "<Contents><Key>dst.txt.bak</Key></Contents>"
+                } else if listing != 200 {
+                    return (listing, vec![], "<Error><Code>AccessDenied</Code></Error>");
+                } else {
+                    "<Contents><Key>dst.txt.bak</Key></Contents><Contents><Key>dst.txt</Key></Contents>"
+                }
+            }
+            _ => "",
+        };
+        (200, vec![], xml)
+    }
+
+    /// A server that does not list in byte order can name `dst.txt.bak` first
+    /// for the prefix `dst.txt`. The file `dst.txt` is seen all the same: a
+    /// rename onto it is refused, and so is a folder put in its place. When
+    /// neither the HEAD nor the listing can tell, nothing is copied either.
+    #[tokio::test]
+    async fn a_destination_a_server_lists_later_is_not_taken_for_free() {
+        type Answer = fn(&str) -> ScriptedAnswer;
+        let cases: [(&str, Answer, bool); 4] = [
+            ("HEAD finds it", |l| lists_out_of_order(l, 200, 403), true),
+            ("HEAD is refused", |l| lists_out_of_order(l, 403, 200), true),
+            ("HEAD is unknown", |l| lists_out_of_order(l, 405, 200), true),
+            (
+                "nothing can tell",
+                |l| lists_out_of_order(l, 403, 403),
+                false,
+            ),
+        ];
+        for (case, answer, seen) in cases {
+            for (from, replace) in [("/src.txt", false), ("/src", true)] {
+                let (mut provider, log) = scripted_s3(answer).await;
+                let outcome = if replace {
+                    provider.replace(from, "/dst.txt").await
+                } else {
+                    provider.rename(from, "/dst.txt").await
+                };
+                let lines: Vec<String> =
+                    log.lock().unwrap().iter().map(|r| r.line.clone()).collect();
+                assert!(
+                    lines
+                        .iter()
+                        .all(|l| l.starts_with("GET ") || l.starts_with("HEAD ")),
+                    "{case}, {from}: nothing is written or deleted: {lines:?}"
+                );
+                assert_eq!(
+                    matches!(outcome, Err(ProviderError::AlreadyExists(_))),
+                    seen,
+                    "{case}, {from}: {outcome:?}"
+                );
+                assert!(outcome.is_err(), "{case}, {from}");
+            }
+        }
     }
 
     /// A folder copied halfway leaves copies under the destination, so the
