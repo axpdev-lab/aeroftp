@@ -667,6 +667,24 @@ mod tests {
         delay: Duration,
         flood: usize,
         ends: bool,
+        accepts: Accepts,
+    }
+
+    /// Who may log in; with a credential, only the user `u`.
+    #[derive(Clone, Copy)]
+    enum Accepts {
+        Anyone,
+        Password(&'static str),
+        /// The public half of an Ed25519 key.
+        Key([u8; 32]),
+    }
+
+    fn allow(yes: bool) -> russh::server::Auth {
+        if yes {
+            russh::server::Auth::Accept
+        } else {
+            russh::server::Auth::reject()
+        }
     }
 
     impl Answers {
@@ -678,6 +696,7 @@ mod tests {
                 delay: Duration::ZERO,
                 flood: 0,
                 ends: false,
+                accepts: Accepts::Anyone,
             }
         }
     }
@@ -698,7 +717,30 @@ mod tests {
         type Error = russh::Error;
 
         async fn auth_none(&mut self, _user: &str) -> Result<russh::server::Auth, Self::Error> {
-            Ok(russh::server::Auth::Accept)
+            Ok(allow(matches!(self.accepts, Accepts::Anyone)))
+        }
+
+        async fn auth_password(
+            &mut self,
+            user: &str,
+            password: &str,
+        ) -> Result<russh::server::Auth, Self::Error> {
+            Ok(allow(
+                user == "u"
+                    && matches!(self.accepts, Accepts::Password(right) if right == password),
+            ))
+        }
+
+        async fn auth_publickey(
+            &mut self,
+            user: &str,
+            key: russh::server::VerifiedPublicKey<'_>,
+        ) -> Result<russh::server::Auth, Self::Error> {
+            let offered = key.public_key.key_data().ed25519().map(|key| key.0);
+            Ok(allow(
+                user == "u"
+                    && matches!(self.accepts, Accepts::Key(right) if Some(right) == offered),
+            ))
         }
 
         async fn channel_open_session(
@@ -780,11 +822,22 @@ mod tests {
         (client, channel)
     }
 
+    fn random_key() -> keys::PrivateKey {
+        keys::PrivateKey::random(&mut rand_010::rng(), keys::Algorithm::Ed25519).unwrap()
+    }
+
     async fn start_server(answers: Answers) -> std::net::SocketAddr {
-        let host_key =
-            keys::PrivateKey::random(&mut rand_010::rng(), keys::Algorithm::Ed25519).unwrap();
+        start_server_with_key(random_key(), answers).await
+    }
+
+    async fn start_server_with_key(
+        host_key: keys::PrivateKey,
+        answers: Answers,
+    ) -> std::net::SocketAddr {
         let config = Arc::new(russh::server::Config {
             keys: vec![host_key],
+            // A refused credential is answered at once.
+            auth_rejection_time: Duration::ZERO,
             ..Default::default()
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1196,6 +1249,129 @@ mod tests {
         }
         // The server answers with the rows, then the columns, it was given.
         assert_eq!(all, "motd$ 40 132");
+    }
+
+    /// The key a server is saved with in known_hosts before the login.
+    #[derive(Clone, Copy)]
+    enum Saved {
+        ItsOwn,
+        Another,
+        None,
+    }
+
+    /// Open a terminal through [`connect_shell`], as the command does, on a
+    /// server that lets `accepts` in. The login reads a known_hosts of its
+    /// own, never the user's.
+    async fn open_terminal(
+        accepts: Accepts,
+        saved: Saved,
+        password: Option<&str>,
+        key: Option<(&std::path::Path, Option<&str>)>,
+    ) -> Result<(), String> {
+        use crate::providers::sftp::TEST_KNOWN_HOSTS;
+        let host_key = random_key();
+        let address = start_server_with_key(
+            host_key.clone(),
+            Answers {
+                accepts,
+                ..Answers::new(Some(true), Some(true))
+            },
+        )
+        .await;
+        let home = tempfile::tempdir().unwrap();
+        let known_hosts = home.path().join("known_hosts");
+        let entry = match saved {
+            Saved::ItsOwn => Some(host_key),
+            Saved::Another => Some(random_key()),
+            Saved::None => None,
+        };
+        if let Some(entry) = entry {
+            keys::known_hosts::learn_known_hosts_path(
+                "127.0.0.1",
+                address.port(),
+                entry.public_key(),
+                &known_hosts,
+            )
+            .unwrap();
+        }
+        TEST_KNOWN_HOSTS.set(Some(known_hosts));
+        let config = login_config(
+            "127.0.0.1".into(),
+            address.port(),
+            "u".into(),
+            password.map(String::from),
+            key.map(|(path, _)| path.to_str().unwrap().to_string()),
+            key.and_then(|(_, phrase)| phrase).map(String::from),
+        );
+        let opened = tokio::time::timeout(PLENTY, connect_shell(&config)).await;
+        TEST_KNOWN_HOSTS.set(None);
+        opened.expect("the login ends").map(|_| ())
+    }
+
+    #[tokio::test]
+    async fn the_terminal_opens_with_the_right_password_only() {
+        let accepts = Accepts::Password("right");
+        let opened = open_terminal(accepts, Saved::ItsOwn, Some("right"), None).await;
+        assert_eq!(opened, Ok(()));
+        let refused = open_terminal(accepts, Saved::ItsOwn, Some("wrong"), None).await;
+        let message = refused.unwrap_err();
+        assert!(
+            message.contains("Authentication rejected by server"),
+            "{message}"
+        );
+    }
+
+    /// A key opens the terminal, in the clear or behind its passphrase;
+    /// another key, a wrong passphrase and a missing one do not.
+    #[tokio::test]
+    async fn the_terminal_opens_with_the_right_key_and_passphrase_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, key: &keys::PrivateKey| {
+            let path = dir.path().join(name);
+            let text = key.to_openssh(keys::ssh_key::LineEnding::LF).unwrap();
+            std::fs::write(&path, text.as_bytes()).unwrap();
+            path
+        };
+        let key = random_key();
+        let accepts = Accepts::Key(key.public_key().key_data().ed25519().unwrap().0);
+        let clear = write("clear", &key);
+        let other = write("other", &random_key());
+        let locked = write(
+            "locked",
+            &key.encrypt(&mut rand_010::rng(), "phrase").unwrap(),
+        );
+        for (path, phrase, refusal) in [
+            (&clear, None, None),
+            (&locked, Some("phrase"), None),
+            (&other, None, Some("Authentication rejected by server")),
+            (&locked, Some("wrong"), Some("Failed to load key")),
+            (&locked, None, Some("Failed to load key")),
+        ] {
+            let case = format!("{}, passphrase {phrase:?}", path.display());
+            let opened = open_terminal(accepts, Saved::ItsOwn, None, Some((path, phrase))).await;
+            match refusal {
+                None => assert_eq!(opened, Ok(()), "{case}"),
+                Some(refusal) => {
+                    let message = opened.expect_err(&case);
+                    assert!(message.contains(refusal), "{case}: {message}");
+                }
+            }
+        }
+    }
+
+    /// The right password does not open a terminal on a server whose key is
+    /// not the one saved, nor on one never seen.
+    #[tokio::test]
+    async fn the_terminal_refuses_a_server_whose_key_changed_or_is_not_saved() {
+        for (saved, refusal) in [
+            (Saved::Another, "presented a different key"),
+            (Saved::None, "has no key saved"),
+        ] {
+            let opened =
+                open_terminal(Accepts::Password("right"), saved, Some("right"), None).await;
+            let message = opened.expect_err(refusal);
+            assert!(message.contains(refusal), "{message}");
+        }
     }
 
     /// The terminal logs in as SFTP does, key path and all, and never trusts

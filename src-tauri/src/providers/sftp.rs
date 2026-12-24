@@ -1090,6 +1090,32 @@ impl SshHandler {
     }
 }
 
+/// Check a server's key against the ones saved in `~/.ssh/known_hosts`.
+fn check_saved_host_key(host: &str, port: u16, key: &PublicKey) -> Result<bool, keys::Error> {
+    #[cfg(test)]
+    if let Some(path) = TEST_KNOWN_HOSTS.with_borrow(Clone::clone) {
+        return known_hosts::check_known_hosts_path(host, port, key, path);
+    }
+    known_hosts::check_known_hosts(host, port, key)
+}
+
+/// Save the key of a server trusted on first use in `~/.ssh/known_hosts`.
+fn save_host_key(host: &str, port: u16, key: &PublicKey) -> Result<(), keys::Error> {
+    #[cfg(test)]
+    if let Some(path) = TEST_KNOWN_HOSTS.with_borrow(Clone::clone) {
+        return known_hosts::learn_known_hosts_path(host, port, key, path);
+    }
+    known_hosts::learn_known_hosts(host, port, key)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The known_hosts file of the test running on this thread, so that
+    /// it neither reads nor writes the user's own.
+    pub(crate) static TEST_KNOWN_HOSTS: std::cell::RefCell<Option<std::path::PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 impl Handler for SshHandler {
     type Error = russh::Error;
 
@@ -1129,7 +1155,7 @@ impl Handler for SshHandler {
             }
         };
         // Use russh's built-in known_hosts verification
-        match known_hosts::check_known_hosts(&self.host, self.port, server_public_key) {
+        match check_saved_host_key(&self.host, self.port, server_public_key) {
             Ok(true) => {
                 tracing::info!("SFTP: Host key verified for {}", self.host);
                 // U-02 slot populate: native rsync path pins against
@@ -1146,9 +1172,7 @@ impl Handler for SshHandler {
                         "SFTP: Auto-accepting host key for {} (--trust-host-key)",
                         self.host
                     );
-                    if let Err(e) =
-                        known_hosts::learn_known_hosts(&self.host, self.port, server_public_key)
-                    {
+                    if let Err(e) = save_host_key(&self.host, self.port, server_public_key) {
                         tracing::warn!("SFTP: Failed to save host key to known_hosts: {}", e);
                     }
                     if let Some(hex) = Self::compute_host_key_fingerprint_hex(server_public_key) {

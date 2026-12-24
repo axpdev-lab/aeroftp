@@ -1412,18 +1412,100 @@ enum SourceValidation {
     /// checked by a fresh HEAD or listing and sent without `If-Match`, which
     /// some S3-compatible servers refuse (see `move_objects`).
     Copied(String),
+    /// The same copy on a server that names no single strong ETag: what it
+    /// named instead stands in for the tag, for the source and its copy.
+    CopiedUntagged(ObjectFacts),
+}
+
+/// What a HEAD or a listing names of an object besides its ETag. A fact the
+/// server leaves out is `None` and is not compared.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct ObjectFacts {
+    size: Option<u64>,
+    /// `Last-Modified` in seconds, which HEAD and a listing write in
+    /// different forms.
+    modified: Option<i64>,
+}
+
+impl ObjectFacts {
+    fn of_head(headers: &reqwest::header::HeaderMap) -> Self {
+        let text =
+            |name: reqwest::header::HeaderName| headers.get(name).and_then(|v| v.to_str().ok());
+        Self {
+            size: text(reqwest::header::CONTENT_LENGTH).and_then(|v| v.trim().parse().ok()),
+            modified: text(reqwest::header::LAST_MODIFIED)
+                .and_then(|v| DateTime::parse_from_rfc2822(v.trim()).ok())
+                .map(|at| at.timestamp()),
+        }
+    }
+
+    fn of_listing(size: &str, modified: &str) -> Self {
+        Self {
+            size: size.trim().parse().ok(),
+            modified: DateTime::parse_from_rfc3339(modified.trim())
+                .ok()
+                .map(|at| at.timestamp()),
+        }
+    }
+
+    /// `now` names every fact this one names, with the same value.
+    fn confirmed_by(&self, now: &Self) -> bool {
+        (self.size.is_none() || self.size == now.size)
+            && (self.modified.is_none() || self.modified == now.modified)
+    }
+
+    /// A fact both name has another value: this is not the same object.
+    fn differs_from(&self, now: &Self) -> bool {
+        matches!((self.size, now.size), (Some(before), Some(now)) if before != now)
+            || matches!((self.modified, now.modified), (Some(before), Some(now)) if before != now)
+    }
+}
+
+/// What a listing names of one key besides the key.
+#[derive(Debug, Clone, Default)]
+struct ListedState {
+    etag: Option<String>,
+    facts: ObjectFacts,
 }
 
 impl SourceValidation {
-    fn etag(&self) -> &str {
+    /// The validation of a source copied by CopyObject, from the HEAD that
+    /// came before the copy. The date of a folder marker is left out: a
+    /// server that keeps folders as directories moves it whenever anything
+    /// inside changes.
+    fn of_copied(key: &str, headers: &reqwest::header::HeaderMap) -> Self {
+        if let Some(etag) = single_etag_quoted(headers) {
+            return Self::Copied(etag);
+        }
+        let mut facts = ObjectFacts::of_head(headers);
+        if key.ends_with('/') {
+            facts.modified = None;
+        }
+        Self::CopiedUntagged(facts)
+    }
+
+    fn etag(&self) -> Option<&str> {
         match self {
-            Self::EmptyMarker(etag) | Self::Transferred(etag) | Self::Copied(etag) => etag,
+            Self::EmptyMarker(etag) | Self::Transferred(etag) | Self::Copied(etag) => Some(etag),
+            Self::CopiedUntagged(_) => None,
+        }
+    }
+
+    /// Whether a listing shows the source as it was before the copy. A `no`
+    /// proves nothing by itself: the key is then read again by HEAD.
+    fn confirmed_by_listing(&self, now: &ListedState) -> bool {
+        match (self, &now.etag) {
+            (Self::CopiedUntagged(before), _) => before.confirmed_by(&now.facts),
+            (tagged, Some(now)) => tagged
+                .etag()
+                .is_some_and(|etag| etag.trim_matches('"') == now.trim_matches('"')),
+            (_, None) => false,
         }
     }
 
     /// A copied object, whose source is read again before its delete.
     fn is_copy(&self) -> bool {
-        matches!(self, Self::Transferred(_) | Self::Copied(_))
+        !matches!(self, Self::EmptyMarker(_))
     }
 
     /// What the destination holds when the source changed after the HEAD.
@@ -1437,7 +1519,7 @@ impl SourceValidation {
                 "after it was copied; it was not deleted, and the destination holds the copy \
                  of the version read before the change"
             }
-            Self::Copied(_) => {
+            Self::Copied(_) | Self::CopiedUntagged(_) => {
                 "after it was copied; it was not deleted, and the copy under the new name holds \
                  the version read before the change, or a mix of both when it was copied in \
                  parts: compare the two before deleting either"
@@ -3146,8 +3228,11 @@ impl S3Provider {
         // session's token: the errors name the key without it.
         let sent = self.sent_secrets();
         let shown = listed_key_text(key, &sent);
-        let condition = [("if-match", validation.etag())];
-        let headers: &[(&str, &str)] = if conditional { &condition } else { &[] };
+        let condition = validation
+            .etag()
+            .filter(|_| conditional)
+            .map(|etag| ("if-match", etag));
+        let headers: &[(&str, &str)] = condition.as_slice();
         let response = self
             .s3_request_ext(Method::DELETE, key, None, None, headers)
             .await
@@ -3163,8 +3248,8 @@ impl S3Provider {
         Ok(response.status())
     }
 
-    /// The delete a rename runs on its source: bound to the validated ETag
-    /// when the copy ran without CopyObject, plain otherwise.
+    /// The delete a rename runs on its source: bound to what the HEAD before
+    /// the copy named of it, plain when nothing was recorded.
     async fn delete_rename_source(&mut self, path: &str) -> Result<(), ProviderError> {
         let key = path.trim_start_matches('/');
         match self.marker_source_validations.remove(key) {
@@ -3189,7 +3274,10 @@ impl S3Provider {
         if !self.rename_source_is_unchanged(key, validation).await? {
             return Ok(());
         }
-        let conditional = !matches!(validation, SourceValidation::Copied(_));
+        let conditional = matches!(
+            validation,
+            SourceValidation::EmptyMarker(_) | SourceValidation::Transferred(_)
+        );
         let mut status = self.delete_if_match(key, validation, conditional).await?;
         if conditional && status == StatusCode::NOT_IMPLEMENTED {
             if !self.rename_source_is_unchanged(key, validation).await? {
@@ -3229,13 +3317,8 @@ impl S3Provider {
         };
         match self.s3_request(Method::HEAD, key, None, None).await {
             Ok(response) if response.status() == StatusCode::OK => {
-                let now = match validation {
-                    SourceValidation::Copied(_) => single_etag_quoted(response.headers()),
-                    _ => single_strong_etag(response.headers()),
-                };
-                match now {
-                    Some(now) if now == validation.etag() => Ok(true),
-                    Some(_) => Err(ProviderError::Other(format!(
+                let changed = || {
+                    ProviderError::Other(format!(
                         "rename source {shown} changed {}",
                         match validation {
                             SourceValidation::EmptyMarker(_) =>
@@ -3243,7 +3326,27 @@ impl S3Provider {
                                  and the destination holds only the marker copy",
                             copied => copied.changed_after(),
                         }
-                    ))),
+                    ))
+                };
+                let now = match validation {
+                    SourceValidation::CopiedUntagged(before) => {
+                        let now = ObjectFacts::of_head(response.headers());
+                        return if before.differs_from(&now) {
+                            Err(changed())
+                        } else if before.confirmed_by(&now) {
+                            Ok(true)
+                        } else {
+                            Err(unverified(
+                                "the answer no longer names its size or its date".into(),
+                            ))
+                        };
+                    }
+                    SourceValidation::Copied(_) => single_etag_quoted(response.headers()),
+                    _ => single_strong_etag(response.headers()),
+                };
+                match now {
+                    Some(now) if Some(now.as_str()) == validation.etag() => Ok(true),
+                    Some(_) => Err(changed()),
                     None => Err(unverified("the answer has no single strong ETag".into())),
                 }
             }
@@ -3276,10 +3379,75 @@ impl S3Provider {
         // surfaces a `NotFound` immediately on ordinary S3 instead of waiting
         // for the PUT to fail downstream. The caller has already waited for
         // write-back on the Filen Desktop preset. HEAD transfers headers only.
-        let source_meta = self.stat(from).await?;
+        let (source_meta, headers) = self.stat_with_headers(from).await?;
         stop_before_write(observer)?;
-        self.copy_with_source_meta(from, to, record_validation, source_meta, observer)
+        let copied = record_validation
+            .then(|| SourceValidation::of_copied(from.trim_start_matches('/'), &headers));
+        self.copy_with_source_meta(from, to, copied, source_meta, observer)
             .await
+    }
+
+    /// Whether the copy of `from` has the size its source had, on a server
+    /// that names no strong ETag: a shorter copy would otherwise become the
+    /// only one. `copied` is the size named for the copy, `None` when the
+    /// server names none.
+    fn check_copy_size(&self, from: &str, copied: Option<u64>) -> Result<(), ProviderError> {
+        let key = from.trim_start_matches('/');
+        let Some(SourceValidation::CopiedUntagged(source)) =
+            self.marker_source_validations.get(key)
+        else {
+            return Ok(());
+        };
+        match (source.size, copied) {
+            (Some(size), Some(copied)) if size != copied => Err(ProviderError::Other(format!(
+                "the copy of {} does not have the size of its source ({copied} bytes, the source \
+                 {size}), so the source was not deleted: check the copy and remove it before \
+                 trying again",
+                listed_key_text(key, &self.sent_secrets())
+            ))),
+            _ => Ok(()),
+        }
+    }
+
+    /// [`Self::check_copy_size`] for a folder rename, before any original is
+    /// deleted: one listing of the destination answers for every key, and a
+    /// copy it does not show with the size expected is read by HEAD.
+    async fn check_untagged_copies(
+        &self,
+        keys: &[String],
+        prefix: &str,
+        to_prefix: &str,
+    ) -> Result<(), ProviderError> {
+        let mut copies = Vec::new();
+        for key in keys {
+            match self.marker_source_validations.get(key) {
+                // An empty marker holds nothing to lose, and some servers
+                // never show the copy of one.
+                Some(SourceValidation::CopiedUntagged(source))
+                    if !key.ends_with('/') || source.size != Some(0) =>
+                {
+                    copies.push((key, key.replacen(prefix, to_prefix, 1), source.size));
+                }
+                _ => {}
+            }
+        }
+        if copies.is_empty() {
+            return Ok(());
+        }
+        let listed: HashMap<String, ListedState> = self
+            .list_tagged_keys_with_prefix(to_prefix)
+            .await?
+            .into_iter()
+            .collect();
+        for (key, copy, size) in copies {
+            let shown = listed.get(&copy).map(|now| now.facts.size);
+            if shown.is_some_and(|now| size.is_none() || now == size) {
+                continue;
+            }
+            let copied = self.verify_copy_target_exists(&copy).await?;
+            self.check_copy_size(key, copied)?;
+        }
+        Ok(())
     }
 
     /// The download behind `download_with_size_hint`. With `pin` (the ETag a
@@ -3991,13 +4159,14 @@ impl S3Provider {
         &mut self,
         from: &str,
         to: &str,
-        record_validation: bool,
+        copied: Option<SourceValidation>,
         source_meta: RemoteEntry,
         observer: &dyn ServerCopyObserver,
     ) -> Result<(), ProviderError> {
         let from_key = from.trim_start_matches('/');
         let to_key = to.trim_start_matches('/');
         let source_size = source_meta.size;
+        let record_validation = copied.is_some();
 
         // A folder marker (a key with a trailing slash, or a directory-typed
         // object) is never copied by transfer: it is written the way `mkdir`
@@ -4026,20 +4195,13 @@ impl S3Provider {
                 .await;
         }
 
-        // A rename binds the delete of its source to the ETag read before the
+        // A rename binds the delete of its source to what was read before the
         // copy (Gral T2): a version another client writes meanwhile is kept.
-        // A source without one strong ETag keeps the unbound delete it always
-        // had, since refusing it would stop every rename on such a server.
-        let copied = record_validation
-            .then(|| source_meta.metadata.get("etag"))
-            .flatten()
-            .map(|etag| format!("\"{etag}\""))
-            .filter(|etag| is_single_strong_etag(etag));
         let record_copy = |provider: &mut Self| {
-            if let Some(etag) = copied.clone() {
+            if let Some(copied) = copied.clone() {
                 provider
                     .marker_source_validations
-                    .insert(from_key.to_string(), SourceValidation::Copied(etag));
+                    .insert(from_key.to_string(), copied);
             }
         };
 
@@ -4419,7 +4581,9 @@ impl S3Provider {
             .await
     }
 
-    async fn verify_copy_target_exists(&self, to: &str) -> Result<(), ProviderError> {
+    /// Wait until the copy can be read. The answer is the size named for it,
+    /// when the server names one.
+    async fn verify_copy_target_exists(&self, to: &str) -> Result<Option<u64>, ProviderError> {
         let to_key = to.trim_start_matches('/');
         let mut last_status: Option<StatusCode> = None;
 
@@ -4429,7 +4593,7 @@ impl S3Provider {
             self.log_rename_check(attempt + 1, to_key, &format!("HEAD answered {status}"));
 
             if status == StatusCode::OK {
-                return Ok(());
+                return Ok(ObjectFacts::of_head(response.headers()).size);
             }
 
             // Some S3-compatible providers may return temporary/inconsistent HEAD results
@@ -4438,15 +4602,15 @@ impl S3Provider {
                 status,
                 StatusCode::NOT_FOUND | StatusCode::FORBIDDEN | StatusCode::METHOD_NOT_ALLOWED
             ) {
-                let listed_keys = self.list_keys_with_prefix(to_key).await?;
+                let listed_keys = self.list_tagged_keys_with_prefix(to_key).await?;
                 self.log_rename_check(
                     attempt + 1,
                     to_key,
                     &format!("as a prefix lists {} keys", listed_keys.len()),
                 );
-                if listed_keys.iter().any(|k| k == to_key) {
+                if let Some((_, copy)) = listed_keys.iter().find(|(key, _)| key == to_key) {
                     self.log_rename_check(attempt + 1, to_key, "found via list");
-                    return Ok(());
+                    return Ok(copy.facts.size);
                 }
             }
 
@@ -4565,20 +4729,19 @@ impl S3Provider {
     ) -> Result<TigrisRename, ProviderError> {
         // Until the header is known to be honored, a gateway may ignore it
         // and copy: the source is then deleted by the caller, so that delete
-        // is bound to the ETag read before this copy, as for CopyObject.
+        // is bound to what this HEAD names of it, as for CopyObject. A source
+        // that cannot be read is not copied: its delete could not be checked.
         let before = if self.tigris_rename_state.load(Ordering::Relaxed) == TIGRIS_RENAME_HONORED {
             None
         } else {
-            match self.s3_request(Method::HEAD, from_key, None, None).await {
-                Ok(resp) if resp.status() == StatusCode::OK => single_strong_etag(resp.headers()),
-                _ => None,
-            }
+            let (_, headers) = self.stat_with_headers(from_key).await?;
+            Some(SourceValidation::of_copied(from_key, &headers))
         };
         let bind_copy = |provider: &mut Self| {
-            if let Some(etag) = before.clone() {
+            if let Some(copied) = before.clone() {
                 provider
                     .marker_source_validations
-                    .insert(from_key.to_string(), SourceValidation::Copied(etag));
+                    .insert(from_key.to_string(), copied);
             }
         };
         if let Err(rename_failure) = self
@@ -4799,8 +4962,9 @@ impl S3Provider {
                 let outcome = self
                     .tigris_rename_object(from_key, to.trim_start_matches('/'))
                     .await?;
-                self.verify_copy_target_exists(to).await?;
+                let copy_size = self.verify_copy_target_exists(to).await?;
                 if outcome == TigrisRename::Copied {
+                    self.check_copy_size(from, copy_size)?;
                     self.delete_rename_source(from).await?;
                 }
                 self.log_renamed_file(&format!("Tigris rename, {outcome:?}"), from, to);
@@ -4808,7 +4972,8 @@ impl S3Provider {
             }
             self.copy_prepared_source(from, to, true, &NoopServerCopyObserver)
                 .await?;
-            self.verify_copy_target_exists(to).await?;
+            let copy_size = self.verify_copy_target_exists(to).await?;
+            self.check_copy_size(from, copy_size)?;
             self.delete_rename_source(from).await?;
             self.log_renamed_file("copy+delete", from, to);
         } else {
@@ -4871,8 +5036,22 @@ impl S3Provider {
             // keys it shows with the ETag read before their copy go in the
             // batch, the others (another ETag, none, or not shown) are read
             // again by HEAD, each right before its own delete, after the
-            // batch. A version written during the copy is kept.
+            // batch. A version written during the copy is kept. On a server
+            // without strong ETags the size and the date take their place,
+            // and the copies are checked first, by their size.
             if !to_delete.is_empty() {
+                self.check_untagged_copies(&to_delete, &prefix, &to_prefix)
+                    .await
+                    .map_err(|e| {
+                        let sent = self.sent_secrets();
+                        ProviderError::Other(format!(
+                            "rename copied {} objects to {}, but a copy could not be confirmed, so \
+                             no original was deleted and the folder now exists under both names: {}",
+                            to_delete.len(),
+                            shown_path(to, &sent),
+                            listed_key_cause_text(&e, &sent)
+                        ))
+                    })?;
                 let mut originals: Vec<(String, Option<String>)> =
                     Vec::with_capacity(to_delete.len());
                 let mut validated: Vec<(String, SourceValidation)> = Vec::new();
@@ -4880,9 +5059,10 @@ impl S3Provider {
                 let mut confirmed: HashMap<String, SourceValidation> = HashMap::new();
                 for key in to_delete.iter() {
                     match self.marker_source_validations.remove(key) {
-                        Some(validation @ SourceValidation::Copied(_)) => {
-                            copied.push((key.clone(), validation))
-                        }
+                        Some(
+                            validation @ (SourceValidation::Copied(_)
+                            | SourceValidation::CopiedUntagged(_)),
+                        ) => copied.push((key.clone(), validation)),
                         Some(validation) => validated.push((key.clone(), validation)),
                         None => originals.push((key.clone(), None)),
                     }
@@ -4894,7 +5074,7 @@ impl S3Provider {
                 self.delete_rename_sources(markers, to_delete.len(), to)
                     .await?;
                 if !copied.is_empty() {
-                    let listed: HashMap<String, Option<String>> = self
+                    let listed: HashMap<String, ListedState> = self
                         .list_tagged_keys_with_prefix(&prefix)
                         .await
                         .map_err(|e| {
@@ -4921,9 +5101,7 @@ impl S3Provider {
                         .collect();
                     for (key, validation) in copied {
                         match listed.get(&key) {
-                            Some(Some(now))
-                                if now.trim_matches('"') == validation.etag().trim_matches('"') =>
-                            {
+                            Some(now) if validation.confirmed_by_listing(now) => {
                                 originals.push((key.clone(), None));
                                 confirmed.insert(key, validation);
                             }
@@ -8121,7 +8299,7 @@ impl S3Provider {
         // The listings above are waits: a Stop during them copies nothing.
         stop_before_write(observer)?;
         match self
-            .copy_with_source_meta(marker, to, false, meta, observer)
+            .copy_with_source_meta(marker, to, None, meta, observer)
             .await
         {
             // A copy refused for a capability reason writes the marker the
@@ -8185,12 +8363,12 @@ impl S3Provider {
             .collect())
     }
 
-    /// Every key under `prefix` with the ETag its listing names, decoded as
+    /// Every key under `prefix` with what its listing names of it, decoded as
     /// [`Self::list_keys_with_prefix`] decodes them, so the keys match.
     async fn list_tagged_keys_with_prefix(
         &self,
         prefix: &str,
-    ) -> Result<Vec<(String, Option<String>)>, ProviderError> {
+    ) -> Result<Vec<(String, ListedState)>, ProviderError> {
         self.list_tagged_keys_for_prefix(prefix, None, self.is_filen_s3_endpoint())
             .await
     }
@@ -8200,10 +8378,10 @@ impl S3Provider {
         prefix: &str,
         first: Option<usize>,
         filen_decode: bool,
-    ) -> Result<Vec<(String, Option<String>)>, ProviderError> {
+    ) -> Result<Vec<(String, ListedState)>, ProviderError> {
         let max_keys = first.map_or_else(|| "1000".to_string(), |n| n.to_string());
         let mut all_keys = Vec::new();
-        let mut etags: Vec<Option<String>> = Vec::new();
+        let mut states: Vec<ListedState> = Vec::new();
         let repair_mojibake = self.is_filelu_s3_endpoint();
         let mut continuation_token: Option<String> = None;
 
@@ -8257,6 +8435,10 @@ impl S3Provider {
             let mut current_key = String::new();
             let mut current_token = String::new();
             let mut current_etag = String::new();
+            let mut inside_size = false;
+            let mut inside_modified = false;
+            let mut current_size = String::new();
+            let mut current_modified = String::new();
             let mut contents_start = 0usize;
 
             loop {
@@ -8278,6 +8460,14 @@ impl S3Provider {
                                 inside_etag = true;
                                 current_etag.clear();
                             }
+                            "Size" => {
+                                inside_size = true;
+                                current_size.clear();
+                            }
+                            "LastModified" => {
+                                inside_modified = true;
+                                current_modified.clear();
+                            }
                             _ => {}
                         }
                     }
@@ -8296,6 +8486,10 @@ impl S3Provider {
                             current_token.push_str(text);
                         } else if inside_etag {
                             current_etag.push_str(text);
+                        } else if inside_size {
+                            current_size.push_str(text);
+                        } else if inside_modified {
+                            current_modified.push_str(text);
                         }
                     }
                     Ok(Event::GeneralRef(ref e)) => {
@@ -8325,16 +8519,26 @@ impl S3Provider {
                                         ),
                                         repair_mojibake,
                                     ));
-                                    etags.push(None);
+                                    states.push(ListedState::default());
                                 }
                             }
                             "ETag" => inside_etag = false,
+                            "Size" => inside_size = false,
+                            "LastModified" => inside_modified = false,
                             "Contents" => {
                                 let etag = current_etag.trim();
-                                if all_keys.len() > contents_start && !etag.is_empty() {
-                                    etags[contents_start] = Some(etag.to_string());
+                                if all_keys.len() > contents_start {
+                                    states[contents_start] = ListedState {
+                                        etag: (!etag.is_empty()).then(|| etag.to_string()),
+                                        facts: ObjectFacts::of_listing(
+                                            &current_size,
+                                            &current_modified,
+                                        ),
+                                    };
                                 }
                                 current_etag.clear();
+                                current_size.clear();
+                                current_modified.clear();
                             }
                             "NextContinuationToken" => {
                                 inside_next_token = false;
@@ -8367,9 +8571,92 @@ impl S3Provider {
         let phantom = |key: &str| key == prefix && key.ends_with('/') && self.is_dosya_endpoint();
         Ok(all_keys
             .into_iter()
-            .zip(etags)
+            .zip(states)
             .filter(|(key, _)| !phantom(key))
             .collect())
+    }
+
+    /// The entry a HEAD describes, with the headers it came from.
+    async fn stat_with_headers(
+        &self,
+        path: &str,
+    ) -> Result<(RemoteEntry, reqwest::header::HeaderMap), ProviderError> {
+        if !self.connected {
+            return Err(ProviderError::NotConnected);
+        }
+
+        let key = path.trim_start_matches('/');
+
+        // Use HEAD request to get object metadata
+        let response = self.s3_request(Method::HEAD, key, None, None).await?;
+
+        match response.status() {
+            StatusCode::OK => {
+                let size = response
+                    .headers()
+                    .get("content-length")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0);
+
+                let modified = Self::object_time(response.headers());
+
+                let content_type = response
+                    .headers()
+                    .get("content-type")
+                    .and_then(|v| v.to_str().ok())
+                    .map(|s| s.to_string());
+
+                let etag = response
+                    .headers()
+                    .get("etag")
+                    .and_then(|v| v.to_str().ok())
+                    .map(|s| s.trim_matches('"').to_string());
+
+                let name = key.rsplit('/').next().unwrap_or(key).to_string();
+                let is_dir = key.ends_with('/') && size == 0;
+
+                let mut metadata = HashMap::new();
+                if let Some(etag) = etag {
+                    let sse_opaque = response_declares_opaque_etag(response.headers());
+                    if let Some(md5) = etag_to_md5(&etag, sse_opaque) {
+                        metadata.insert("md5".to_string(), md5);
+                    }
+                    metadata.insert("etag".to_string(), etag);
+                }
+                // The raw value, for a multipart server-side copy that must
+                // re-emit it verbatim at initiation (`modified` above is the
+                // parsed, millisecond form).
+                if let Some(raw) = response
+                    .headers()
+                    .get(Self::MTIME_METADATA_HEADER)
+                    .and_then(|v| v.to_str().ok())
+                {
+                    metadata.insert(Self::MTIME_METADATA_HEADER.to_string(), raw.to_string());
+                }
+
+                let entry = RemoteEntry {
+                    name,
+                    path: format!("/{}", key),
+                    is_dir,
+                    size,
+                    modified,
+                    permissions: None,
+                    owner: None,
+                    group: None,
+                    is_symlink: false,
+                    link_target: None,
+                    mime_type: content_type,
+                    metadata,
+                };
+                Ok((entry, response.headers().clone()))
+            }
+            StatusCode::NOT_FOUND => Err(ProviderError::NotFound(path.to_string())),
+            status => Err(ProviderError::ServerError(format!(
+                "HEAD failed with status: {}",
+                status
+            ))),
+        }
     }
 }
 
@@ -9191,81 +9478,7 @@ impl StorageProvider for S3Provider {
     }
 
     async fn stat(&mut self, path: &str) -> Result<RemoteEntry, ProviderError> {
-        if !self.connected {
-            return Err(ProviderError::NotConnected);
-        }
-
-        let key = path.trim_start_matches('/');
-
-        // Use HEAD request to get object metadata
-        let response = self.s3_request(Method::HEAD, key, None, None).await?;
-
-        match response.status() {
-            StatusCode::OK => {
-                let size = response
-                    .headers()
-                    .get("content-length")
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(0);
-
-                let modified = Self::object_time(response.headers());
-
-                let content_type = response
-                    .headers()
-                    .get("content-type")
-                    .and_then(|v| v.to_str().ok())
-                    .map(|s| s.to_string());
-
-                let etag = response
-                    .headers()
-                    .get("etag")
-                    .and_then(|v| v.to_str().ok())
-                    .map(|s| s.trim_matches('"').to_string());
-
-                let name = key.rsplit('/').next().unwrap_or(key).to_string();
-                let is_dir = key.ends_with('/') && size == 0;
-
-                let mut metadata = HashMap::new();
-                if let Some(etag) = etag {
-                    let sse_opaque = response_declares_opaque_etag(response.headers());
-                    if let Some(md5) = etag_to_md5(&etag, sse_opaque) {
-                        metadata.insert("md5".to_string(), md5);
-                    }
-                    metadata.insert("etag".to_string(), etag);
-                }
-                // The raw value, for a multipart server-side copy that must
-                // re-emit it verbatim at initiation (`modified` above is the
-                // parsed, millisecond form).
-                if let Some(raw) = response
-                    .headers()
-                    .get(Self::MTIME_METADATA_HEADER)
-                    .and_then(|v| v.to_str().ok())
-                {
-                    metadata.insert(Self::MTIME_METADATA_HEADER.to_string(), raw.to_string());
-                }
-
-                Ok(RemoteEntry {
-                    name,
-                    path: format!("/{}", key),
-                    is_dir,
-                    size,
-                    modified,
-                    permissions: None,
-                    owner: None,
-                    group: None,
-                    is_symlink: false,
-                    link_target: None,
-                    mime_type: content_type,
-                    metadata,
-                })
-            }
-            StatusCode::NOT_FOUND => Err(ProviderError::NotFound(path.to_string())),
-            status => Err(ProviderError::ServerError(format!(
-                "HEAD failed with status: {}",
-                status
-            ))),
-        }
+        Ok(self.stat_with_headers(path).await?.0)
     }
 
     async fn size(&mut self, path: &str) -> Result<u64, ProviderError> {
@@ -9789,7 +10002,7 @@ impl StorageProvider for S3Provider {
                 if observer.should_stop() {
                     return Err(ProviderError::Cancelled);
                 }
-                self.copy_with_source_meta(from, to, false, meta, observer)
+                self.copy_with_source_meta(from, to, None, meta, observer)
                     .await?;
                 let shown = shown_path(from.trim_start_matches('/'), &self.sent_secrets());
                 observer.object_done(&shown, Some(size));
@@ -20446,6 +20659,18 @@ mod tests {
         /// The DELETE of the first key writes the bytes to the second, as
         /// another client would while the rename is still deleting.
         on_delete_write: Option<(&'static str, &'static str, &'static [u8])>,
+        /// The ETags are weak, so no delete can be bound to one.
+        untagged: Option<Untagged>,
+        /// CopyObject answers 200 and stores only the first half.
+        short_copy: bool,
+    }
+
+    /// Whether a server without strong ETags names a `Last-Modified`. When
+    /// it does, `data` written to `source` is an hour newer than the rest.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Untagged {
+        Dated,
+        Undated,
     }
 
     #[derive(Clone, Copy)]
@@ -20474,6 +20699,8 @@ mod tests {
                 refuse_conditional_delete: false,
                 refuse_copy_of: None,
                 on_delete_write: None,
+                untagged: None,
+                short_copy: false,
             }
         }
     }
@@ -20521,10 +20748,19 @@ mod tests {
                         .map(str::to_string);
                     let body = axum::body::to_bytes(req.into_body(), 64 << 20).await.unwrap();
                     let opaque = late.as_ref().as_ref().is_some_and(|l| l.opaque);
+                    let untagged = late.as_ref().as_ref().and_then(|l| l.untagged);
+                    let rewritten = |key: &str, data: &[u8]| {
+                        untagged.is_some()
+                            && late.as_ref().as_ref().is_some_and(|l| {
+                                l.source == key && !l.data.is_empty() && l.data == data
+                            })
+                    };
                     let etag = |data: &[u8]| {
                         use md5::{Digest, Md5};
                         let md5 = hex::encode(Md5::digest(data));
-                        if opaque {
+                        if untagged.is_some() {
+                            format!("W/\"{md5}\"")
+                        } else if opaque {
                             format!("\"{md5}-1\"")
                         } else {
                             format!("\"{md5}\"")
@@ -20560,7 +20796,8 @@ mod tests {
                                 .unwrap();
                         };
                         let tag = etag(&data);
-                        objects.insert(key.clone(), data);
+                        let kept = if late.short_copy { data.len() / 2 } else { data.len() };
+                        objects.insert(key.clone(), data[..kept].to_vec());
                         if late.upload == key {
                             objects.insert(late.source.to_string(), late.data.to_vec());
                         }
@@ -20634,8 +20871,13 @@ mod tests {
                                     continue;
                                 }
                             }
+                            let modified = match (untagged, rewritten(name, data)) {
+                                (Some(Untagged::Undated), _) => "",
+                                (_, true) => "<LastModified>2026-12-20T11:00:00.000Z</LastModified>",
+                                _ => "<LastModified>2026-12-20T10:00:00Z</LastModified>",
+                            };
                             contents.push_str(&format!(
-                                "<Contents><Key>{}</Key><Size>{}</Size><ETag>{}</ETag><LastModified>2026-12-20T10:00:00Z</LastModified></Contents>",
+                                "<Contents><Key>{}</Key><Size>{}</Size><ETag>{}</ETag>{modified}</Contents>",
                                 quick_xml::escape::escape(name),
                                 data.len(),
                                 quick_xml::escape::escape(
@@ -20729,10 +20971,14 @@ mod tests {
                             }))
                             .unwrap();
                     };
-                    let builder = reply(200)
+                    let mut builder = reply(200)
                         .header("Content-Length", data.len())
-                        .header("ETag", etag(&data))
-                        .header("Last-Modified", "Sun, 20 Dec 2026 10:00:00 GMT");
+                        .header("ETag", etag(&data));
+                    if untagged != Some(Untagged::Undated) {
+                        let hour = if rewritten(&key, &data) { 11 } else { 10 };
+                        builder = builder
+                            .header("Last-Modified", format!("Sun, 20 Dec 2026 {hour}:00:00 GMT"));
+                    }
                     if method == Method::HEAD {
                         builder.body(axum::body::Body::empty()).unwrap()
                     } else {
@@ -21340,6 +21586,134 @@ mod tests {
         assert!(message.contains("src/d/one.txt"), "{message}");
         assert!(message.contains("the rename is incomplete"), "{message}");
         assert!(message.contains("changed after it was copied"), "{message}");
+    }
+
+    /// [`copying`] on a server whose ETags are weak.
+    fn copying_untagged(
+        dates: Untagged,
+        upload: &'static str,
+        source: &'static str,
+        data: &'static [u8],
+    ) -> LateWrite {
+        LateWrite {
+            untagged: Some(dates),
+            ..copying(upload, source, data)
+        }
+    }
+
+    /// A rename of a file and of a folder: from, to, the source key and the
+    /// key of its copy.
+    const UNTAGGED_RENAMES: [(&str, &str, &str, &str); 2] = [
+        ("/src.txt", "/dst.txt", "src.txt", "dst.txt"),
+        ("/src/d", "/moved", "src/d/one.txt", "moved/one.txt"),
+    ];
+
+    /// A copy shorter than its source, on a server without strong ETags: the
+    /// source is the only whole one, so it is not deleted, and the error
+    /// says why. By the plain copy and by a Tigris rename the gateway
+    /// answered with a copy.
+    #[tokio::test]
+    async fn a_rename_without_a_strong_etag_keeps_the_source_of_a_short_copy() {
+        for (from, to, source, copy) in UNTAGGED_RENAMES {
+            for tigris in [false, true] {
+                let (endpoint, objects, _refused, server) =
+                    spawn_no_copy_s3_with(Some(LateWrite {
+                        short_copy: true,
+                        ..copying_untagged(Untagged::Dated, "", "", b"")
+                    }))
+                    .await;
+                let mut provider =
+                    no_copy_provider(&endpoint, &objects, &[(source, b"v1v1")]).await;
+                provider.force_tigris = tigris;
+                let renamed = provider.rename(from, to).await;
+                server.abort();
+                let store = objects.lock().unwrap().clone();
+                assert_eq!(store[copy], b"v1", "the double cut the copy: {store:?}");
+                assert_eq!(
+                    store.get(source).map(Vec::as_slice),
+                    Some(b"v1v1".as_slice()),
+                    "{from}, tigris {tigris}: the only whole object is kept"
+                );
+                let message = renamed.unwrap_err().to_string();
+                assert!(
+                    message.contains("does not have the size of its source"),
+                    "{message}"
+                );
+            }
+        }
+    }
+
+    /// Another client writes the source right after its copy, on a server
+    /// without strong ETags: a new size shows it, and so does a new date
+    /// when the size is the same. The later version is kept.
+    #[tokio::test]
+    async fn a_rename_without_a_strong_etag_keeps_a_source_rewritten_during_the_copy() {
+        let writes: [(Untagged, &'static [u8]); 3] = [
+            (Untagged::Dated, b"longer"),
+            (Untagged::Undated, b"longer"),
+            (Untagged::Dated, b"v2v2"),
+        ];
+        for (from, to, source, copy) in UNTAGGED_RENAMES {
+            for (dates, written) in writes {
+                for tigris in [false, true] {
+                    let case = format!("{from}, {dates:?}, {written:?}, tigris {tigris}");
+                    let (endpoint, objects, _refused, server) =
+                        spawn_no_copy_s3_with(Some(copying_untagged(dates, copy, source, written)))
+                            .await;
+                    let mut provider =
+                        no_copy_provider(&endpoint, &objects, &[(source, b"v1v1")]).await;
+                    provider.force_tigris = tigris;
+                    let renamed = provider.rename(from, to).await;
+                    server.abort();
+                    let store = objects.lock().unwrap().clone();
+                    assert_eq!(store[copy], b"v1v1", "{case}");
+                    assert_eq!(
+                        store.get(source).map(Vec::as_slice),
+                        Some(written),
+                        "{case}: the later version is kept"
+                    );
+                    let message = renamed.unwrap_err().to_string();
+                    assert!(
+                        message.contains("changed after it was copied"),
+                        "{case}: {message}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The checks above stop no valid rename, with or without dates. For a
+    /// folder the listings answer for every key: a HEAD of the source after
+    /// its copy would get a 500 here.
+    #[tokio::test]
+    async fn a_rename_without_a_strong_etag_completes_and_checks_a_folder_by_listing() {
+        for dates in [Untagged::Dated, Untagged::Undated] {
+            let (endpoint, objects, _refused, server) = spawn_no_copy_s3_with(Some(LateWrite {
+                head: Some((HeadWhen::Exists("moved/one.txt"), 500)),
+                ..copying_untagged(dates, "", "src/d/one.txt", b"")
+            }))
+            .await;
+            let mut provider = no_copy_provider(
+                &endpoint,
+                &objects,
+                &[
+                    ("src.txt", b"file"),
+                    ("src/d/one.txt", b"one"),
+                    ("src/d/other.txt", b"other"),
+                ],
+            )
+            .await;
+            let file = provider.rename("/src.txt", "/dst.txt").await;
+            let folder = provider.rename("/src/d", "/moved").await;
+            server.abort();
+            assert!(file.is_ok(), "{dates:?}: {file:?}");
+            assert!(folder.is_ok(), "{dates:?}: {folder:?}");
+            let store = objects.lock().unwrap().clone();
+            assert!(!store.keys().any(|k| k.starts_with("src")), "{store:?}");
+            assert_eq!(store["dst.txt"], b"file");
+            assert_eq!(store["moved/one.txt"], b"one");
+            assert_eq!(store["moved/other.txt"], b"other");
+        }
     }
 
     /// Review S3-1: in a folder rename the keys a fresh listing confirmed
