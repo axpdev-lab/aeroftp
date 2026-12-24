@@ -7,6 +7,7 @@
 import { isWindowsLocalPath, normalizeLocalPath } from './localPath';
 
 import type { TransferItem, TransferStatus, TransferType } from '../components/TransferQueue';
+import type { QuickConnectServer } from './quickConnectServer';
 
 /** Journal direction values (serde rename_all = "snake_case"). */
 export type JournalDirection = 'upload' | 'download';
@@ -31,6 +32,8 @@ export interface JournalDescriptorFields {
     filename: string;
     size: number;
     is_folder: boolean;
+    /** The server of a quick connect (`profile_id` null), once it is known. */
+    server?: QuickConnectServer;
 }
 
 /** Full journal entry as accepted by save_transfer_queue_journal_cmd. */
@@ -46,12 +49,16 @@ export interface TransferQueueJournalEntryDto {
     status: JournalStatus;
     attempts: number;
     last_error?: string;
+    server?: QuickConnectServer;
 }
 
-/** Payload of load_transfer_queue_journal_cmd (null when no file). */
-export interface TransferQueueJournalDto {
-    updated_at: string;
+/** Answer of load_transfer_queue_journal_cmd. */
+export interface RestoredQueueDto {
+    /** The account the rows belong to, `null` without accounts. */
+    account: number | null;
     entries: TransferQueueJournalEntryDto[];
+    /** Rows of an older version dropped because nothing says where they go. */
+    refused: number;
 }
 
 /**
@@ -210,6 +217,7 @@ export function buildJournalEntries(
         if (item.error) {
             entry.last_error = item.error;
         }
+        if (desc.server) entry.server = desc.server;
         entries.push(entry);
     }
     return entries;

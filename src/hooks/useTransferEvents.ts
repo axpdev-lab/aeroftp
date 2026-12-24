@@ -184,6 +184,10 @@ export function useTransferEvents(options: UseTransferEventsOptions) {
   // so a child's remote path in file_error can be mapped onto the parent's
   // bound local destination on downloads. Released with the terminal paths.
   const aggregateRemoteRoots = useRef<Map<string, string>>(new Map());
+  // The account each transfer started for, by its event id. A folder adds a row
+  // for each file as the backend reaches it, also after another account came
+  // in: those rows are of the account that started the folder.
+  const transferAccounts = useRef<Map<string, number | null | undefined>>(new Map());
   // transfer_id -> logId of the failure line finalized for that transfer when
   // its invoke rejected before its `start` arrived (invoke-reject-before-start
   // race). Keyed by transfer ID so a same-named other transfer cannot
@@ -365,6 +369,15 @@ export function useTransferEvents(options: UseTransferEventsOptions) {
 
     const isGroupedToastTransfer = (transferId: string): boolean =>
       transferId.includes('folder') || transferId.includes('files');
+
+    /** The account of the transfer `transferId`, or a file of it, belongs to:
+     *  the one in the window when its start was not seen. */
+    const accountOfTransfer = (transferId: string) => {
+      for (const [id, account] of transferAccounts.current) {
+        if (transferId === id || transferId.startsWith(`${id}-`)) return account;
+      }
+      return optRef.current.transferQueue.rowAccount;
+    };
 
     const tryResolveToastBatchId = (transferId: string): string | null => {
       const batchId = activeToastBatchId.current;
@@ -822,8 +835,16 @@ export function useTransferEvents(options: UseTransferEventsOptions) {
           emitToastState();
         }
 
-        const queueItem = transferQueue.items.find((i: { filename: string; status: string; id: string }) =>
+        // A row of the account in the window first: another one can have a row
+        // with the same name, and its own transfers started before.
+        const waiting = transferQueue.items.filter(i =>
           i.filename === data.filename && (i.status === 'pending' || i.status === 'transferring'));
+        const queueItem = waiting.find(i => i.account === transferQueue.rowAccount) ?? waiting[0];
+        transferAccounts.current.set(data.transfer_id, queueItem ? queueItem.account : transferQueue.rowAccount);
+        if (transferAccounts.current.size > 250) {
+          const [oldest] = transferAccounts.current.keys();
+          transferAccounts.current.delete(oldest);
+        }
         // A folder command (`-folder-`) and a file batch (`-files-`) start
         // a row for many files; every other `start` is one file's.
         if (data.transfer_id.includes('-folder-') || data.transfer_id.includes('-files-')) {
@@ -899,11 +920,12 @@ export function useTransferEvents(options: UseTransferEventsOptions) {
         // A file-list batch registered this event id against its row before
         // the backend started (registerFileBatchRows): that row is the one,
         // whatever the timing. Otherwise match a pending row or create one.
+        const account = accountOfTransfer(data.transfer_id);
         const fileQueueId = rowForFileStart(
           transferIdToQueueId.current.get(data.transfer_id),
-          transferQueue.items,
+          transferQueue.items.filter(item => item.account === account),
           { filename: data.filename, path: queuePath, type: fileDirection },
-        ) ?? transferQueue.addItem(data.filename, queuePath, fileSize, fileDirection);
+        ) ?? transferQueue.addItem(data.filename, queuePath, fileSize, fileDirection, { account });
         transferQueue.startTransfer(fileQueueId);
         transferIdToQueueId.current.set(fileKey, fileQueueId);
         transferIdToQueueId.current.set(data.transfer_id, fileQueueId);
@@ -1085,7 +1107,7 @@ export function useTransferEvents(options: UseTransferEventsOptions) {
           transferIdToQueueId.current.delete(trackedQueue.key);
         } else {
           const skipDirection = data.direction === 'upload' ? 'upload' : 'download';
-          const skipQueueId = transferQueue.addItem(data.filename, data.path || '', 0, skipDirection);
+          const skipQueueId = transferQueue.addItem(data.filename, data.path || '', 0, skipDirection, { account: accountOfTransfer(data.transfer_id) });
           completeQueueRow(skipQueueId);
         }
         // Only a single file's skip ends its own mapping and toast.

@@ -717,7 +717,10 @@
             "resumeConnectConfirm_many": "Connecta't a \"{name}\" i reprèn {count} transferències?",
             "badgeServerCopy": "CÒPIA AL SERVIDOR",
             "serverCopyObjectsProgress": "Objectes: {done}/{total}",
-            "resumeEndedByUnlock": "L'aplicació s'ha desbloquejat o s'ha canviat de compte mentre es reprenien les transferències. Les restants no s'han iniciat. Torni a reprendre-les."
+            "resumeEndedByUnlock": "L'aplicació s'ha desbloquejat o s'ha canviat de compte mentre es reprenien les transferències. Les restants no s'han iniciat. Torni a reprendre-les.",
+            "resumeOpenServer": "No iniciat: aquesta transferència es va posar a la cua des d'una connexió ràpida a {server}. Connecti-s'hi amb el mateix inici de sessió i després reprengui-la.",
+            "resumeServerUnknown": "No iniciat: aquesta transferència es va posar a la cua des d'una connexió ràpida i el seu servidor no es va desar. Torni a iniciar-la des dels panells de fitxers.",
+            "restoredRowsRefused": "Transferències deixades per una versió anterior i no restaurades: {count}. No se'n coneix el servidor. No s'ha modificat cap fitxer; torni a iniciar-les des dels panells de fitxers."
         },
         "settings": {
             "title": "Configuració",

@@ -51,6 +51,9 @@ export interface AddItemOptions {
     restored?: boolean;
     /** Folder transfer flag (set at enqueue when known). */
     isFolder?: boolean;
+    /** The account the row belongs to. Without it, the one in the window:
+     *  what a batch adds after its start must carry the one it started for. */
+    account?: number | null;
 }
 
 /** Apply a queue status transition. Kept pure so event-order races can be
@@ -206,6 +209,7 @@ function newQueueRow(entry: AddItemsEntry): TransferItem {
         restored: entry.options?.restored || undefined,
         isFolder: entry.options?.isFolder || undefined,
         isPlannedSync: entry.options?.plannedSync || undefined,
+        account: entry.options?.account,
     };
 }
 

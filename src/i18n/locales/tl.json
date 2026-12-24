@@ -717,7 +717,10 @@
             "resumeConnectConfirm_many": "Kumonekta sa \"{name}\" at ipagpatuloy ang {count} paglilipat?",
             "badgeServerCopy": "KOPYA SA SERVER",
             "serverCopyObjectsProgress": "Mga object: {done}/{total}",
-            "resumeEndedByUnlock": "Na-unlock ang app o pinalitan ang account habang ipinagpapatuloy ang mga transfer. Hindi nasimulan ang mga natitira. Ipagpatuloy muli ang mga ito."
+            "resumeEndedByUnlock": "Na-unlock ang app o pinalitan ang account habang ipinagpapatuloy ang mga transfer. Hindi nasimulan ang mga natitira. Ipagpatuloy muli ang mga ito.",
+            "resumeOpenServer": "Hindi nasimulan: ang paglilipat na ito ay na-queue mula sa isang mabilis na koneksyon sa {server}. Kumonekta roon gamit ang parehong login, pagkatapos ay ipagpatuloy ito.",
+            "resumeServerUnknown": "Hindi nasimulan: ang paglilipat na ito ay na-queue mula sa isang mabilis na koneksyon at hindi na-save ang server nito. Simulan itong muli mula sa mga panel ng file.",
+            "restoredRowsRefused": "Mga transfer na naiwan ng naunang bersyon at hindi naibalik: {count}. Hindi alam ang server ng mga ito. Walang file na binago; simulan muli ang mga ito mula sa mga panel ng file."
         },
         "settings": {
             "title": "Mga Setting",

@@ -717,7 +717,10 @@
             "resumeConnectConfirm_many": "Połącz z „{name}” i wznów transfery ({count})?",
             "badgeServerCopy": "KOPIA NA SERWERZE",
             "serverCopyObjectsProgress": "Obiekty: {done}/{total}",
-            "resumeEndedByUnlock": "Aplikacja została odblokowana lub przełączono konto podczas wznawiania transferów. Pozostałe nie zostały uruchomione. Wznów je ponownie."
+            "resumeEndedByUnlock": "Aplikacja została odblokowana lub przełączono konto podczas wznawiania transferów. Pozostałe nie zostały uruchomione. Wznów je ponownie.",
+            "resumeOpenServer": "Nie rozpoczęto: ten transfer trafił do kolejki z szybkiego połączenia z {server}. Połącz się tam, używając tych samych danych logowania, a następnie go wznów.",
+            "resumeServerUnknown": "Nie rozpoczęto: ten transfer trafił do kolejki z szybkiego połączenia, a jego serwer nie został zapisany. Uruchom go ponownie z paneli plików.",
+            "restoredRowsRefused": "Transfery pozostawione przez wcześniejszą wersję i nieprzywrócone: {count}. Ich serwer nie jest znany. Żaden plik nie został zmieniony; uruchom je ponownie z paneli plików."
         },
         "settings": {
             "title": "Ustawienia",

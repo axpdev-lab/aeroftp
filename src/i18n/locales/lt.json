@@ -717,7 +717,10 @@
             "resumeConnectConfirm_many": "Prisijungti prie „{name}“ ir tęsti perdavimus ({count})?",
             "badgeServerCopy": "KOPIJA SERVERYJE",
             "serverCopyObjectsProgress": "Objektai: {done}/{total}",
-            "resumeEndedByUnlock": "Kol buvo tęsiami perdavimai, programa buvo atrakinta arba buvo perjungta paskyra. Likusieji nepradėti. Tęskite juos dar kartą."
+            "resumeEndedByUnlock": "Kol buvo tęsiami perdavimai, programa buvo atrakinta arba buvo perjungta paskyra. Likusieji nepradėti. Tęskite juos dar kartą.",
+            "resumeOpenServer": "Nepradėta: šis perkėlimas buvo įtrauktas į eilę iš greito prisijungimo prie {server}. Prisijunkite ten tais pačiais prisijungimo duomenimis, tada tęskite.",
+            "resumeServerUnknown": "Nepradėta: šis perkėlimas buvo įtrauktas į eilę iš greito prisijungimo, o jo serveris nebuvo išsaugotas. Pradėkite jį iš naujo iš failų skydelių.",
+            "restoredRowsRefused": "Ankstesnės versijos palikti ir neatkurti perdavimai: {count}. Jų serveris nežinomas. Joks failas nebuvo pakeistas; pradėkite juos iš naujo iš failų skydelių."
         },
         "settings": {
             "title": "Nustatymai",

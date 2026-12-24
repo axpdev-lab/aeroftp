@@ -717,7 +717,10 @@
             "resumeConnectConfirm_many": "Poveži se s „{name}“ i nastavi prijenose ({count})?",
             "badgeServerCopy": "KOPIJA NA POSLUŽITELJU",
             "serverCopyObjectsProgress": "Objekti: {done}/{total}",
-            "resumeEndedByUnlock": "Aplikacija je otključana ili je račun promijenjen dok su se prijenosi nastavljali. Preostali nisu pokrenuti. Ponovno ih nastavite."
+            "resumeEndedByUnlock": "Aplikacija je otključana ili je račun promijenjen dok su se prijenosi nastavljali. Preostali nisu pokrenuti. Ponovno ih nastavite.",
+            "resumeOpenServer": "Nije pokrenuto: ovaj prijenos stavljen je u red iz brzog povezivanja s {server}. Povežite se ondje s istom prijavom, zatim ga nastavite.",
+            "resumeServerUnknown": "Nije pokrenuto: ovaj prijenos stavljen je u red iz brzog povezivanja, a njegov poslužitelj nije spremljen. Pokrenite ga ponovno iz panela datoteka.",
+            "restoredRowsRefused": "Prijenosi preostali iz ranije verzije koji nisu vraćeni: {count}. Njihov poslužitelj nije poznat. Nijedna datoteka nije promijenjena; pokrenite ih ponovno iz panela datoteka."
         },
         "settings": {
             "title": "Postavke",

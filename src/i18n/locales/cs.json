@@ -717,7 +717,10 @@
             "resumeConnectConfirm_many": "Připojit se k \"{name}\" a obnovit přenosy ({count})?",
             "badgeServerCopy": "KOPIE NA SERVERU",
             "serverCopyObjectsProgress": "Objekty: {done}/{total}",
-            "resumeEndedByUnlock": "Během obnovování přenosů byla aplikace odemknuta nebo byl přepnut účet. Zbývající přenosy nebyly spuštěny. Obnovte je znovu."
+            "resumeEndedByUnlock": "Během obnovování přenosů byla aplikace odemknuta nebo byl přepnut účet. Zbývající přenosy nebyly spuštěny. Obnovte je znovu.",
+            "resumeOpenServer": "Nespuštěno: tento přenos byl zařazen do fronty z rychlého připojení k {server}. Připojte se tam se stejným přihlášením a poté jej obnovte.",
+            "resumeServerUnknown": "Nespuštěno: tento přenos byl zařazen do fronty z rychlého připojení a jeho server nebyl uložen. Spusťte jej znovu z panelů souborů.",
+            "restoredRowsRefused": "Přenosy, které zůstaly po dřívější verzi a nebyly obnoveny: {count}. Jejich server není znám. Žádný soubor nebyl změněn; spusťte je znovu z panelů souborů."
         },
         "settings": {
             "title": "Nastavení",

@@ -717,7 +717,10 @@
             "resumeConnectConfirm_many": "\"{name}\" adresine bağlan ve {count} aktarımı sürdür?",
             "badgeServerCopy": "SUNUCU KOPYASI",
             "serverCopyObjectsProgress": "Nesneler: {done}/{total}",
-            "resumeEndedByUnlock": "Aktarımlar devam ettirilirken uygulamanın kilidi açıldı veya hesap değiştirildi. Kalan aktarımlar başlatılmadı. Bunları yeniden devam ettirin."
+            "resumeEndedByUnlock": "Aktarımlar devam ettirilirken uygulamanın kilidi açıldı veya hesap değiştirildi. Kalan aktarımlar başlatılmadı. Bunları yeniden devam ettirin.",
+            "resumeOpenServer": "Başlatılmadı: bu aktarım {server} sunucusuna yapılan hızlı bağlantıdan kuyruğa alınmıştı. Oraya aynı oturum bilgileriyle bağlanın, ardından sürdürün.",
+            "resumeServerUnknown": "Başlatılmadı: bu aktarım hızlı bağlantıdan kuyruğa alınmıştı ve sunucusu kaydedilmedi. Dosya panellerinden yeniden başlatın.",
+            "restoredRowsRefused": "Önceki bir sürümden kalan ve geri yüklenmeyen aktarımlar: {count}. Sunucuları bilinmiyor. Hiçbir dosya değiştirilmedi; bunları dosya panellerinden yeniden başlatın."
         },
         "settings": {
             "title": "Ayarlar",

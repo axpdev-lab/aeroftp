@@ -252,6 +252,7 @@ describe('a Resume of several servers', () => {
             loadSavedServerProfiles: async () => [{ id: 'A', name: 'A' }, { id: 'B', name: 'B' }], isLiveOnProfile: (id: string) => live.has(id),
             restoredTransferLoginFolder: async () => null, restoredTransferCryptScope: async () => null, restoredTransferRequiresOverlay: async () => false,
             placeRemote: async (path: string) => path, waitForLiveProfile: async () => wait(),
+            snapshotQueuedTarget: () => ({}), isQuickConnectServer: async () => true, quickConnectRefusal: () => 'refused',
             connectSavedProfileForResume: async (profile: { id: string }) => { live.clear(); live.add(profile.id); return connect(); },
             setConfirmDialog: (dialog: { onConfirm: () => void; onCancel: () => void } | null) => {
                 if (!dialog) return;

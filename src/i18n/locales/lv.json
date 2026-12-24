@@ -717,7 +717,10 @@
             "resumeConnectConfirm_many": "Izveidot savienojumu ar \"{name}\" un atsākt pārsūtīšanas ({count})?",
             "badgeServerCopy": "KOPIJA SERVERĪ",
             "serverCopyObjectsProgress": "Objekti: {done}/{total}",
-            "resumeEndedByUnlock": "Lietotne tika atbloķēta vai konts tika pārslēgts, kamēr tika atsāktas pārsūtīšanas. Atlikušās netika sāktas. Atsāciet tās vēlreiz."
+            "resumeEndedByUnlock": "Lietotne tika atbloķēta vai konts tika pārslēgts, kamēr tika atsāktas pārsūtīšanas. Atlikušās netika sāktas. Atsāciet tās vēlreiz.",
+            "resumeOpenServer": "Nav sākts: šī pārsūtīšana tika ievietota rindā no ātrā savienojuma ar {server}. Izveidojiet savienojumu ar to, izmantojot to pašu pieteikšanos, un pēc tam turpiniet.",
+            "resumeServerUnknown": "Nav sākts: šī pārsūtīšana tika ievietota rindā no ātrā savienojuma, un tās serveris netika saglabāts. Sāciet to vēlreiz no failu paneļiem.",
+            "restoredRowsRefused": "Iepriekšējās versijas atstātās un neatjaunotās pārsūtīšanas: {count}. To serveris nav zināms. Neviens fails netika mainīts; sāciet tās vēlreiz no failu paneļiem."
         },
         "settings": {
             "title": "Iestatījumi",

@@ -717,7 +717,10 @@
             "resumeConnectConfirm_many": "Ühenda teenusega \"{name}\" ja jätka {count} ülekannet?",
             "badgeServerCopy": "SERVERIKOOPIA",
             "serverCopyObjectsProgress": "Objektid: {done}/{total}",
-            "resumeEndedByUnlock": "Rakendus avati lukust või kontot vahetati edastuste jätkamise ajal. Ülejäänuid ei alustatud. Jätkake neid uuesti."
+            "resumeEndedByUnlock": "Rakendus avati lukust või kontot vahetati edastuste jätkamise ajal. Ülejäänuid ei alustatud. Jätkake neid uuesti.",
+            "resumeOpenServer": "Pole alustatud: see ülekanne pandi järjekorda kiirühendusest serveriga {server}. Ühenduge sinna sama sisselogimisega ja seejärel jätkake seda.",
+            "resumeServerUnknown": "Pole alustatud: see ülekanne pandi järjekorda kiirühendusest ja selle serverit ei salvestatud. Alustage seda uuesti failipaneelidelt.",
+            "restoredRowsRefused": "Varasemast versioonist jäänud ja taastamata edastused: {count}. Nende server pole teada. Ühtegi faili ei muudetud; alustage neid uuesti failipaneelidelt."
         },
         "settings": {
             "title": "Seaded",

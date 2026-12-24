@@ -1,0 +1,275 @@
+// @vitest-environment jsdom
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
+
+import { act, createElement } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { transformWithOxc } from 'vite';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import app from '../App.tsx?raw';
+import { useTransferEvents } from '../hooks/useTransferEvents';
+import { buildJournalEntries, type JournalDescriptorFields } from '../utils/transferQueueJournal';
+import { useTransferQueue } from './TransferQueue';
+
+const listeners = vi.hoisted(() => new Map<string, (event: { payload: unknown }) => void>());
+vi.mock('@tauri-apps/api/event', () => ({
+    listen: (name: string, handler: (event: { payload: unknown }) => void) => {
+        listeners.set(name, handler);
+        return Promise.resolve(() => undefined);
+    },
+}));
+
+type Queue = ReturnType<typeof useTransferQueue>;
+const ANNA = 1;
+const BRUNO = 2;
+
+let root: Root;
+let queue: Queue;
+
+beforeEach(async () => {
+    (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
+    root = createRoot(document.createElement('div'));
+    const Probe = () => { queue = useTransferQueue(); return null; };
+    await act(async () => root.render(createElement(Probe)));
+});
+
+afterEach(async () => { await act(async () => root.unmount()); });
+
+const change = (run: () => void) => act(async () => run());
+const shown = () => queue.visibleItems.map(item => item.filename);
+const status = (id: string) => queue.getItemNow(id)?.status;
+
+/** Anna's queue: a staged row, a failed one, a restored one, a running one and
+ *  a finished one. Then Bruno's account in the window. */
+async function brunoAfterAnna() {
+    const ids = { staged: '', failed: '', restored: '', running: '', done: '' };
+    await change(() => queue.setAccount(ANNA));
+    await change(() => {
+        ids.staged = queue.addItem('staged', '/staged', 1, 'upload', { staged: true });
+        ids.failed = queue.addItem('failed', '/failed', 1, 'upload');
+        queue.failTransfer(ids.failed, 'offline');
+        ids.restored = queue.addItem('restored', '/restored', 1, 'upload', { restored: true });
+        ids.running = queue.addItem('running', '/running', 1, 'upload');
+        queue.startTransfer(ids.running);
+        ids.done = queue.addItem('done', '/done', 1, 'upload');
+        queue.completeTransfer(ids.done);
+    });
+    expect(shown(), 'setup: Anna sees her rows').toHaveLength(5);
+    await change(() => queue.setAccount(undefined));
+    expect(shown(), 'nobody sees them while the account is not known').toEqual([]);
+    await change(() => queue.setAccount(BRUNO));
+    return ids;
+}
+
+describe('the queue of an account', () => {
+    it('shows another account nothing, and its buttons change nothing', async () => {
+        const ids = await brunoAfterAnna();
+        const before = queue.items;
+        expect(shown()).toEqual([]);
+        expect(queue.stagedTransferCount).toBe(0);
+        await change(() => {
+            queue.startAll();
+            expect(queue.retryAllFailed()).toEqual([]);
+            expect(queue.getRestoredPendingIds()).toEqual([]);
+            expect(queue.discardRestored()).toEqual([]);
+            queue.clearRestoredFlags();
+            queue.clearCompleted();
+            queue.clear();
+        });
+        expect(queue.items).toEqual(before);
+        for (const id of Object.values(ids)) expect(queue.isMineNow(id)).toBe(false);
+    });
+
+    it('is whole when its account comes back, with what ended meanwhile', async () => {
+        const ids = await brunoAfterAnna();
+        await change(() => {
+            queue.addItem('of Bruno', '/b', 1, 'upload');
+            queue.completeTransfer(ids.running);
+        });
+        expect(shown()).toEqual(['of Bruno']);
+        await change(() => queue.setAccount(ANNA));
+        expect(shown()).toEqual(['staged', 'failed', 'restored', 'running', 'done']);
+        expect(status(ids.running)).toBe('completed');
+        await change(() => { expect(queue.retryAllFailed()).toEqual([ids.failed]); });
+        expect(status(ids.failed)).toBe('pending');
+    });
+
+    it('keeps what a transfer adds before the next account is known', async () => {
+        await change(() => queue.setAccount(ANNA));
+        await change(() => queue.setAccount(undefined));
+        await change(() => { queue.addItem('next of the batch', '/n', 1, 'upload'); });
+        await change(() => queue.setAccount(BRUNO));
+        expect(shown()).toEqual([]);
+        await change(() => queue.setAccount(ANNA));
+        expect(shown()).toEqual(['next of the batch']);
+    });
+
+    it('takes the rows queued before the first account was known', async () => {
+        await change(() => { queue.addItems([{ filename: 'early', path: '/e', size: 1, type: 'upload' }]); });
+        expect(shown()).toEqual(['early']);
+        await change(() => queue.setAccount(ANNA));
+        expect(shown()).toEqual(['early']);
+        await change(() => queue.setAccount(BRUNO));
+        expect(shown()).toEqual([]);
+    });
+});
+
+describe('a folder still running when another account comes in', () => {
+    const emit = (event_type: string, transfer_id: string, filename: string, path?: string) => act(async () => {
+        listeners.get('transfer_event')!({ payload: { event_type, transfer_id, filename, path, direction: 'download' } });
+    });
+
+    beforeEach(async () => {
+        const quiet = { success: () => null, error: () => null, errorToastOnly: () => null, info: () => null, warning: () => null };
+        const Window = () => {
+            queue = useTransferQueue();
+            useTransferEvents({
+                t: (key: string) => key, activityLog: { updateEntry: vi.fn() }, humanLog: { logStart: () => 'log', logRaw: () => 'log' },
+                transferQueue: queue, notify: quiet, setActiveTransfer: () => undefined, loadRemoteFiles: () => undefined,
+                loadLocalFiles: () => undefined, currentLocalPath: '/home/a', currentRemotePath: '/a',
+            } as unknown as Parameters<typeof useTransferEvents>[0]);
+            return null;
+        };
+        await act(async () => root.render(createElement(Window)));
+        await change(() => queue.setAccount(ANNA));
+    });
+
+    /** Files `from` to `to` of the folder, as the backend reaches them. */
+    const reach = async (transfer: string, from: number, to: number) => {
+        for (let n = from; n <= to; n += 1) await emit('file_start', `${transfer}-${n}`, `f${n}`, `/a/photos/f${n}`);
+    };
+
+    it('keeps every file it reaches for the account that started it, also on a retry', async () => {
+        let folder = '';
+        await change(() => { folder = queue.addItem('photos', '/a/photos', 0, 'download'); });
+        await emit('start', 'dl-folder-1', 'photos', '/a/photos');
+        await reach('dl-folder-1', 1, 3);
+        expect(shown(), 'setup: the folder and its first files').toEqual(['photos', 'f1', 'f2', 'f3']);
+
+        await change(() => queue.setAccount(undefined));
+        await reach('dl-folder-1', 4, 5);
+        await change(() => queue.setAccount(BRUNO));
+        await reach('dl-folder-1', 6, 40);
+        await emit('file_skip', 'dl-folder-1-41', 'f41', '/a/photos/f41');
+        expect(shown()).toEqual([]);
+
+        // Bruno's own folder has the same name and the same files.
+        await change(() => { queue.addItem('photos', '/a/photos', 0, 'download'); });
+        await emit('start', 'dl-folder-2', 'photos', '/a/photos');
+        await reach('dl-folder-2', 1, 2);
+        await reach('dl-folder-1', 42, 43);
+        expect(shown()).toEqual(['photos', 'f1', 'f2']);
+
+        await change(() => queue.setAccount(ANNA));
+        expect(shown()).toEqual(['photos', ...Array.from({ length: 43 }, (_, n) => `f${n + 1}`)]);
+
+        await change(() => { queue.failTransfer(folder, 'offline'); });
+        await change(() => { expect(queue.retryAllFailed()).toEqual([folder]); });
+        await emit('start', 'dl-folder-3', 'photos', '/a/photos');
+        await change(() => queue.setAccount(BRUNO));
+        await reach('dl-folder-3', 90, 91);
+        expect(shown()).toEqual(['photos', 'f1', 'f2']);
+    });
+
+    it('keeps the rows a batch adds late for the account it started for', async () => {
+        const started = await compile(block('  const snapshotQueuedTarget = useLatestCallback(', '  /** A queued transfer'), 'snapshotQueuedTarget()', {
+            useLatestCallback: (run: unknown) => run, liveConnectionParams: {}, liveProfileId: () => null, activeSessionId: null,
+            connectionNumberOf: () => 1, oauthLoginCount: () => 0, oauthLoginKey: () => '', savedAccountStamp: () => '', liveOverlay: () => null,
+            aeroVaultSessionRef: { current: null }, transferQueue: queue,
+        });
+        await change(() => queue.setAccount(BRUNO));
+        await change(() => {
+            queue.addItem('late', '/late', 1, 'upload', { account: started.account });
+            queue.addItems([{ filename: 'later', path: '/later', size: 1, type: 'upload', options: { account: started.account } }]);
+        });
+        expect(shown()).toEqual([]);
+        await change(() => queue.setAccount(ANNA));
+        expect(shown()).toEqual(['late', 'later']);
+        // Every batch passes it: the four places that queue what the user chose.
+        expect(app.match(/transferQueue\.addItem\([^;]*account: queuedTarget\.account \}\)/g)).toHaveLength(4);
+        expect(app.match(/transferQueue\.addItem\(/g), 'the fifth is the journal').toHaveLength(5);
+    });
+});
+
+function block(start: string, end: string) {
+    const a = app.indexOf(start);
+    const b = app.indexOf(end, a);
+    if (a < 0 || b < 0) throw new Error(`Missing block: ${start}`);
+    return app.slice(a, b);
+}
+const compile = async (source: string, result: string, context: Record<string, unknown>) =>
+    new Function(...Object.keys(context), `${(await transformWithOxc(source, 'queue-account.ts')).code}; return ${result};`)(...Object.values(context));
+
+describe('App', () => {
+    it('starts a row for the account that queued it alone', async () => {
+        const ids = await brunoAfterAnna();
+        const callbacks = new Map<string, () => Promise<void>>();
+        const register = await compile(block('  const registerTransferCallback =', '  useEffect(() => {\n    batchOpInFlightRef'), 'registerTransferCallback', {
+            transferQueue: new Proxy({}, { get: (_none, key: keyof Queue) => queue[key] }),
+            retryCallbacksRef: { current: callbacks }, withTransferGeneration: (run: unknown) => run, t: (key: string) => key,
+        });
+        const send = vi.fn();
+        register(ids.staged, send);
+        await act(async () => { await callbacks.get(ids.staged)!(); });
+        expect(send).not.toHaveBeenCalled();
+        expect(queue.getItemNow(ids.staged)).toMatchObject({ status: 'error', error: 'transfer.queuedForAnotherServer' });
+        await change(() => queue.setAccount(ANNA));
+        await act(async () => { await callbacks.get(ids.staged)!(); });
+        expect(send).toHaveBeenCalledOnce();
+    });
+
+    it('restores each account once, and drops an answer that came after another switch', async () => {
+        const answers: ((queue: unknown) => void)[] = [];
+        const restored: string[][] = [];
+        const notify = { error: vi.fn() };
+        const show = await compile(block('  const queueLoadRef =', '  React.useEffect(() => {\n    if (vaultBootComplete && !isAppLocked'), 'showAccountQueue', {
+            React: { useRef: (current: unknown) => ({ current }) }, useLatestCallback: (run: unknown) => run,
+            transferQueue: new Proxy({}, { get: (_none, key: keyof Queue) => queue[key] }),
+            invoke: () => new Promise(resolve => answers.push(resolve)), journalHydratedRef: { current: new Set() },
+            restoreJournalEntries: (entries: string[]) => restored.push(entries), notify, logger: { warn: vi.fn() },
+            t: (key: string, params?: { count: string }) => params ? `${key} ${params.count}` : key,
+        });
+        const load = async (answer: unknown) => act(async () => { const done = show(); answers.pop()!(answer); await done; });
+        await load({ account: ANNA, entries: ['anna'], refused: 2 });
+        expect(queue.account).toBe(ANNA);
+        expect(notify.error.mock.calls).toEqual([['transfer.restoredQueueTitle', 'transfer.restoredRowsRefused 2']]);
+        await load({ account: BRUNO, entries: ['bruno'], refused: 0 });
+        await load({ account: ANNA, entries: ['anna'], refused: 0 });
+        expect(restored).toEqual([['anna'], ['bruno']]);
+
+        await act(async () => {
+            const late = show();
+            const next = show();
+            answers[1]({ account: BRUNO, entries: [], refused: 0 });
+            answers[0]({ account: ANNA, entries: [], refused: 0 });
+            await Promise.all([late, next]);
+        });
+        expect(queue.account).toBe(BRUNO);
+    });
+
+    it('writes each row to the journal of its own account', async () => {
+        const ids = await brunoAfterAnna();
+        await change(() => { queue.addItem('of Bruno', '/b', 1, 'upload', { id: 'bruno' }); });
+        const fields = (filename: string): JournalDescriptorFields => ({ direction: 'upload', local_path: '/l', remote_path: '/r', profile_id: 'p', filename, size: 1, is_folder: false });
+        const invoke = vi.fn(async (_command: string, _args: { account: number; entries?: { id: string }[] }) => undefined);
+        let write!: () => void;
+        const source = block('    journalPersistTimerRef.current = setTimeout(() => {', '    return () => {\n      if (journalPersistTimerRef');
+        await compile(source, 'null', {
+            setTimeout: (run: () => void) => { write = run; }, invoke, buildJournalEntries, queueItemsRef: { current: queue.items },
+            journalPersistTimerRef: { current: null }, journalHydratedRef: { current: new Set([ANNA, BRUNO, 3]) },
+            journalDescriptorsRef: { current: new Map([[ids.staged, fields('staged')], [ids.failed, fields('failed')], ['bruno', fields('of Bruno')]]) },
+        });
+        write();
+        expect(invoke.mock.calls.map(([command, args]) => [command, args.account, args.entries?.map(entry => entry.id)])).toEqual([
+            ['save_transfer_queue_journal_cmd', ANNA, [ids.staged, ids.failed]],
+            ['save_transfer_queue_journal_cmd', BRUNO, ['bruno']],
+            ['clear_transfer_queue_journal_cmd', 3, undefined],
+        ]);
+    });
+
+    it('asks whose queue it is at every account change, and shows only that account', () => {
+        const wiring = block('  }, [vaultBootComplete, isAppLocked, accountLockState, showAccountQueue]);', '  // TQ-7c smart resume');
+        expect(wiring).toContain('?.accountChanged) void showAccountQueue()');
+        expect(app).toContain('items={transferQueue.visibleItems}');
+    });
+});

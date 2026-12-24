@@ -1187,7 +1187,7 @@ it.each(['staged-start', 'retry'] as const)('refuses a saved Mirror delete after
         notify: { error: vi.fn(), info: vi.fn() }, t: (key: string) => key, debugMode: false,
     };
     const retryCallbacksRef = { current: new Map<string, () => unknown>() };
-    const generationContext = { batchGenerationRef: context.batchGenerationRef, transfersInFlightRef: context.transfersInFlightRef, retryCallbacksRef };
+    const generationContext = { batchGenerationRef: context.batchGenerationRef, transfersInFlightRef: context.transfersInFlightRef, retryCallbacksRef , transferQueue: { isMineNow: () => true } };
     const registerTransferCallback = new Function(...Object.keys(generationContext), `${generationCode};return registerTransferCallback;`)(...Object.values(generationContext));
     // The row is queued (staged, or failed once) before the comparison.
     registerTransferCallback('row-1', async () => { remoteFiles.set('/remote/orphan.txt', 'new'); });
@@ -1242,7 +1242,7 @@ async function mirrorLaunchHarness() {
         notify: { error: vi.fn(), info: vi.fn() }, t: (key: string) => key, debugMode: false,
     };
     const retryCallbacksRef = { current: new Map<string, () => unknown>() };
-    const generationContext = { batchGenerationRef: context.batchGenerationRef, transfersInFlightRef: context.transfersInFlightRef, retryCallbacksRef };
+    const generationContext = { batchGenerationRef: context.batchGenerationRef, transfersInFlightRef: context.transfersInFlightRef, retryCallbacksRef , transferQueue: { isMineNow: () => true } };
     const { withTransferGeneration, registerTransferCallback } = new Function(...Object.keys(generationContext),
         `${generationCode};return { withTransferGeneration, registerTransferCallback };`)(...Object.values(generationContext));
     const launchPlan = (planBatchGeneration: number) => {
@@ -1333,7 +1333,8 @@ it('routes every stored transfer callback and every single transfer through the 
     const { default: app } = await import('../App.tsx?raw');
     // The one write to the map is inside registerTransferCallback.
     expect(app.match(/retryCallbacksRef\.current\.set\(/g)).toHaveLength(1);
-    expect(app).toContain('retryCallbacksRef.current.set(id, withTransferGeneration(callback));');
+    expect(app).toContain('retryCallbacksRef.current.set(id, withTransferGeneration(async () => {');
+    expect(app).toContain('      await callback();\n    }));');
     expect(app).toContain('const downloadFile = useLatestCallback(withTransferGeneration(async (');
     expect(app).toContain('const uploadFile = useLatestCallback(withTransferGeneration(async (');
     // The batch dispatcher's real work: its stored callbacks return earlier.

@@ -717,7 +717,10 @@
             "resumeConnectConfirm_many": "Csatlakozás a következőhöz: \"{name}\", és {count} átvitel folytatása?",
             "badgeServerCopy": "SZERVERMÁSOLÁS",
             "serverCopyObjectsProgress": "Objektumok: {done}/{total}",
-            "resumeEndedByUnlock": "Az alkalmazás zárolását feloldották, vagy fiókot váltottak az átvitelek folytatása közben. A fennmaradók nem indultak el. Folytassa őket újra."
+            "resumeEndedByUnlock": "Az alkalmazás zárolását feloldották, vagy fiókot váltottak az átvitelek folytatása közben. A fennmaradók nem indultak el. Folytassa őket újra.",
+            "resumeOpenServer": "Nem indult el: ez az átvitel egy gyors csatlakozásból került a sorba ide: {server}. Csatlakozzon oda ugyanazzal a bejelentkezéssel, majd folytassa.",
+            "resumeServerUnknown": "Nem indult el: ez az átvitel egy gyors csatlakozásból került a sorba, és a szervere nem lett elmentve. Indítsa el újra a fájlpanelekről.",
+            "restoredRowsRefused": "Egy korábbi verzióból megmaradt, vissza nem állított átvitelek: {count}. A szerverük nem ismert. Egyetlen fájl sem módosult; indítsa el őket újra a fájlpanelekről."
         },
         "settings": {
             "title": "Beállítások",

@@ -33,6 +33,9 @@ export interface QueuedTarget {
    *  one): another vault opened on the same connection keeps the server and
    *  its epoch, so only this tells the two vaults apart. */
   aeroVault: string | null;
+  /** The account that started the batch: the rows it adds later are of that
+   *  account too, whichever one is in the window by then. */
+  account?: number | null;
 }
 
 /**

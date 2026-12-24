@@ -148,7 +148,7 @@ describe('useTransferQueue retryAllFailed (#139)', () => {
     it('cancels a restored row whose resume was stopped while a sync run held it', async () => {
         const { transformWithOxc } = await import('vite'); const { default: app } = await import('../App.tsx?raw');
         const start = app.indexOf('  const retryRestoredEntry = useLatestCallback(');
-        const end = app.indexOf('\n\n  // Queues the restorable entries of the journal read at startup.', start);
+        const end = app.indexOf('\n\n  // Queues the restorable entries of an account\'s journal.', start);
         const { code } = await transformWithOxc(app.slice(start, end), 'restored-stopped-while-waiting.ts');
         let queue!: ReturnType<typeof useTransferQueue>;
         const Probe = () => { queue = useTransferQueue(); return null; };

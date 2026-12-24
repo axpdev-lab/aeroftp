@@ -717,7 +717,10 @@
             "resumeConnectConfirm_many": "Poveži se z \"{name}\" in nadaljuj prenose ({count})?",
             "badgeServerCopy": "KOPIJA NA STREŽNIKU",
             "serverCopyObjectsProgress": "Objekti: {done}/{total}",
-            "resumeEndedByUnlock": "Aplikacija je bila med nadaljevanjem prenosov odklenjena ali pa je bil zamenjan račun. Preostali niso bili zagnani. Znova jih nadaljujte."
+            "resumeEndedByUnlock": "Aplikacija je bila med nadaljevanjem prenosov odklenjena ali pa je bil zamenjan račun. Preostali niso bili zagnani. Znova jih nadaljujte.",
+            "resumeOpenServer": "Ni zagnano: ta prenos je bil dodan v čakalno vrsto iz hitre povezave s {server}. Povežite se tja z isto prijavo, nato ga nadaljujte.",
+            "resumeServerUnknown": "Ni zagnano: ta prenos je bil dodan v čakalno vrsto iz hitre povezave in njegov strežnik ni bil shranjen. Znova ga zaženite iz plošč z datotekami.",
+            "restoredRowsRefused": "Prenosi, ki so ostali iz prejšnje različice in niso bili obnovljeni: {count}. Njihov strežnik ni znan. Nobena datoteka ni bila spremenjena; znova jih zaženite iz plošč z datotekami."
         },
         "settings": {
             "title": "Nastavitve",

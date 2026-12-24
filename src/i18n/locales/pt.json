@@ -717,7 +717,10 @@
             "resumeConnectConfirm_many": "Ligar a \"{name}\" e retomar {count} transferências?",
             "badgeServerCopy": "CÓPIA NO SERVIDOR",
             "serverCopyObjectsProgress": "Objetos: {done}/{total}",
-            "resumeEndedByUnlock": "O aplicativo foi desbloqueado ou a conta foi trocada enquanto as transferências eram retomadas. As restantes não foram iniciadas. Retome-as novamente."
+            "resumeEndedByUnlock": "O aplicativo foi desbloqueado ou a conta foi trocada enquanto as transferências eram retomadas. As restantes não foram iniciadas. Retome-as novamente.",
+            "resumeOpenServer": "Não iniciado: esta transferência foi colocada na fila a partir de uma conexão rápida a {server}. Conecte-se lá com o mesmo login e depois retome-a.",
+            "resumeServerUnknown": "Não iniciado: esta transferência foi colocada na fila a partir de uma conexão rápida e o seu servidor não foi salvo. Inicie-a novamente a partir dos painéis de arquivos.",
+            "restoredRowsRefused": "Transferências deixadas por uma versão anterior e não restauradas: {count}. O servidor delas não é conhecido. Nenhum arquivo foi alterado; inicie-as novamente a partir dos painéis de arquivos."
         },
         "settings": {
             "title": "Configurações",

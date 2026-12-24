@@ -284,7 +284,7 @@ import {
   joinRemotePath,
   parentDir,
   type JournalDescriptorFields,
-  type TransferQueueJournalDto,
+  type RestoredQueueDto,
   type TransferQueueJournalEntryDto,
 } from './utils/transferQueueJournal';
 import { copyText } from './utils/clipboard';
@@ -594,6 +594,7 @@ import { useUnifiedPanelController } from './hooks/useUnifiedPanelController';
 import { isFilenDesktopBridge, withFilenBridgeCredentialDefaults } from './utils/filenDesktopBridge';
 import { AEROCLOUD_OPEN_SUPERSEDED, connectionNumberOf, connectionTargetKey, isAeroCloudConnection, isSameConnection, liveSavedServerId, mayReuseForAeroCloud, openAeroCloudFolder, resolveLiveConnectionParams, reusedForAeroCloud, savedProfileIdOf, selectAeroCloudProfile } from './utils/liveConnection';
 import { QueuedTargetChangedError, type QueuedTarget } from './utils/queuedTarget';
+import { quickConnectServer, type QuickConnectServer } from './utils/quickConnectServer';
 import { countedOAuthLogin, oauthLoginCount, oauthLoginKey } from './utils/oauthLogins';
 import { noteSavedAccountStamp, savedAccountStamp } from './utils/savedAccountStamps';
 import { savedPasswordStaysInRust } from './utils/savedCredentialConnect';
@@ -1248,7 +1249,15 @@ const App: React.FC = () => {
   // too, where it really runs: `launchBatch`, `runSingles`, `uploadFile` and
   // `downloadFile`.
   const registerTransferCallback = (id: string, callback: () => unknown) => {
-    retryCallbacksRef.current.set(id, withTransferGeneration(callback));
+    retryCallbacksRef.current.set(id, withTransferGeneration(async () => {
+      // The one place every Start and Retry goes through: a row starts only
+      // for the account that queued it.
+      if (!transferQueue.isMineNow(id)) {
+        transferQueue.failTransfer(id, t('transfer.queuedForAnotherServer'));
+        return;
+      }
+      await callback();
+    }));
   };
   useEffect(() => {
     batchOpInFlightRef.current = scanningState.active;
@@ -2060,12 +2069,18 @@ const App: React.FC = () => {
   // TQ-7b: side map of re-executable descriptors (local/remote/profile).
   // TransferItem has a single `path` and cannot reconstruct a journal entry alone.
   const journalDescriptorsRef = React.useRef<Map<string, JournalDescriptorFields>>(new Map());
-  // Do not persist until the startup restore pass finishes (avoids wiping the journal on first paint).
-  const journalHydratedRef = React.useRef(false);
+  // The accounts whose journal was read: only theirs is written, or a queue
+  // not restored yet would be wiped.
+  const journalHydratedRef = React.useRef(new Set<number | null>());
   const journalPersistTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const recordQueueDescriptor = React.useCallback((id: string, fields: JournalDescriptorFields) => {
+  // A quick connect row also keeps the server of `queuedFor`: after a restart
+  // no profile says where it goes.
+  const recordQueueDescriptor = React.useCallback((id: string, fields: JournalDescriptorFields, queuedFor?: QueuedTarget) => {
     journalDescriptorsRef.current.set(id, fields);
+    if (fields.profile_id !== null || !queuedFor) return;
+    void quickConnectServer(queuedFor).then(server => { if (server) fields.server = server; })
+      .catch(error => logger.warn('[TQ-7b] the server of a queued transfer was not recorded', error));
   }, []);
 
   // TQ-4-routing: dispatcher for staged -> pending transitions.
@@ -2101,24 +2116,29 @@ const App: React.FC = () => {
     prevQueueStatusRef.current = next;
 
     // TQ-7b: debounced journal persist (~450ms)
-    if (!journalHydratedRef.current) return;
+    if (journalHydratedRef.current.size === 0) return;
     if (journalPersistTimerRef.current) {
       clearTimeout(journalPersistTimerRef.current);
     }
     journalPersistTimerRef.current = setTimeout(() => {
       journalPersistTimerRef.current = null;
       const items = queueItemsRef.current;
-      if (items.length === 0) {
-        journalDescriptorsRef.current.clear();
-        void invoke('clear_transfer_queue_journal_cmd').catch(() => undefined);
-        return;
-      }
       const entries = buildJournalEntries(items, journalDescriptorsRef.current, {
         pruneMissing: true,
       });
-      // If nothing is journalable yet (descriptors lagging), skip rather than clear.
-      if (entries.length === 0) return;
-      void invoke('save_transfer_queue_journal_cmd', { entries }).catch(() => undefined);
+      // Each account's rows go to its own journal, also while another one is
+      // in the window: a transfer it left running ends in there.
+      for (const account of journalHydratedRef.current) {
+        const rows = new Set(items.filter(item => item.account === account).map(item => item.id));
+        if (rows.size === 0) {
+          void invoke('clear_transfer_queue_journal_cmd', { account }).catch(() => undefined);
+          continue;
+        }
+        const own = entries.filter(entry => rows.has(entry.id));
+        // If nothing is journalable yet (descriptors lagging), skip rather than clear.
+        if (own.length === 0) continue;
+        void invoke('save_transfer_queue_journal_cmd', { account, entries: own }).catch(() => undefined);
+      }
     }, 450);
 
     return () => {
@@ -13238,6 +13258,12 @@ const App: React.FC = () => {
     return completed;
   }));
 
+  const isQuickConnectServer = async (target: QueuedTarget, server: QuickConnectServer | undefined) =>
+    !!server && (await quickConnectServer(target))?.target === server.target;
+  const quickConnectRefusal = (server: QuickConnectServer | undefined) => server
+    ? t('transfer.resumeOpenServer', { server: server.label })
+    : t('transfer.resumeServerUnknown');
+
   // The retry of an item restored from the journal, which the user starts long
   // after the restore: it runs with the queue and the transfers of now.
   const retryRestoredEntry = useLatestCallback(async (id: string, entry: TransferQueueJournalEntryDto) => {
@@ -13285,8 +13311,14 @@ const App: React.FC = () => {
         }
         ownership = { profileId: entry.profile_id, generation, requireOverlay, cryptScope };
       }
+      const target = snapshotQueuedTarget();
+      // No profile says where a quick connect row goes: only its own server
+      // does. The guard below holds the transfer to the one compared here.
+      if (!entry.profile_id && !(await isQuickConnectServer(target, entry.server))) {
+        throw new QueuedTargetChangedError(quickConnectRefusal(entry.server));
+      }
       checkUnlock();
-      const checkTarget = queuedTargetGuard(snapshotQueuedTarget());
+      const checkTarget = queuedTargetGuard(target);
       const onDispatch = () => { checkTarget(); checkUnlock(); };
       if (direction === 'download') {
         enteredTransfer = true;
@@ -13342,7 +13374,7 @@ const App: React.FC = () => {
     }
   });
 
-  // Queues the restorable entries of the journal read at startup.
+  // Queues the restorable entries of an account's journal.
   const restoreJournalEntries = useLatestCallback((entries: TransferQueueJournalEntryDto[]) => {
     // A journal from before the cancel marker saved a row stopped in another
     // language as failed, with the translated label: read it as a cancel.
@@ -13373,34 +13405,47 @@ const App: React.FC = () => {
         filename: entry.filename,
         size: Number(entry.size) || 0,
         is_folder: !!entry.is_folder,
+        server: entry.server,
       });
       registerTransferCallback(id, () => retryRestoredEntry(id, entry));
     }
   });
 
-  // TQ-7b: restore interrupted queue items from the journal on startup.
-  // Does NOT auto-start or auto-reconnect; items land pending + restored.
-  React.useEffect(() => {
-    let cancelled = false;
-    (async () => {
-      try {
-        const journal = await invoke<TransferQueueJournalDto | null>(
-          'load_transfer_queue_journal_cmd',
-        );
-        if (cancelled) return;
-        restoreJournalEntries(journal?.entries ?? []);
-      } catch (e) {
-        logger.warn('[TQ-7b] failed to load transfer queue journal', e);
-      } finally {
-        if (!cancelled) {
-          journalHydratedRef.current = true;
-        }
+  // TQ-7b: show the queue of the account in the window, and restore what its
+  // journal holds from an earlier session. Does NOT auto-start or
+  // auto-reconnect; items land pending + restored. Nobody's rows show until the
+  // backend says which account this is.
+  const queueLoadRef = React.useRef(0);
+  const showAccountQueue = useLatestCallback(async () => {
+    const load = ++queueLoadRef.current;
+    transferQueue.setAccount(undefined);
+    try {
+      const queue = await invoke<RestoredQueueDto>('load_transfer_queue_journal_cmd');
+      // Before anything else: the backend counts them once.
+      if (queue.refused > 0) {
+        notify.error(t('transfer.restoredQueueTitle'), t('transfer.restoredRowsRefused', { count: String(queue.refused) }));
       }
-    })();
-    return () => {
-      cancelled = true;
+      if (load !== queueLoadRef.current) return;
+      transferQueue.setAccount(queue.account);
+      // Back on an account seen in this session: its rows are still here.
+      if (journalHydratedRef.current.has(queue.account)) return;
+      journalHydratedRef.current.add(queue.account);
+      restoreJournalEntries(queue.entries);
+    } catch (e) {
+      // A locked account answers so: its unlock asks again.
+      logger.warn('[TQ-7b] failed to load transfer queue journal', e);
+    }
+  });
+  React.useEffect(() => {
+    if (vaultBootComplete && !isAppLocked && accountLockState === 'ready') void showAccountQueue();
+  }, [vaultBootComplete, isAppLocked, accountLockState, showAccountQueue]);
+  React.useEffect(() => {
+    const onProfilesChanged = (event: Event) => {
+      if ((event as CustomEvent<{ accountChanged?: boolean }>).detail?.accountChanged) void showAccountQueue();
     };
-  }, [restoreJournalEntries]);
+    window.addEventListener(PROFILES_CHANGED_EVENT, onProfilesChanged);
+    return () => window.removeEventListener(PROFILES_CHANGED_EVENT, onProfilesChanged);
+  }, [showAccountQueue]);
 
   // TQ-7c smart resume: ensure the journal profile is live (auto-connect with
   // confirm when needed), then fire the stored retry callbacks. Never starts a
@@ -13447,6 +13492,7 @@ const App: React.FC = () => {
     accountStamp: savedAccountStamp(liveProfileId(), liveConnectionParams.useSavedCredential === true),
     overlay: liveOverlay(),
     aeroVault: aeroVaultSessionRef.current?.sessionId ?? null,
+    account: transferQueue.rowAccount,
   }));
 
   /** A queued transfer's Start or Retry, bound to the server it was queued
@@ -13895,17 +13941,24 @@ const App: React.FC = () => {
       let unlocks = clicked;
 
       if (!profileId) {
-        // Ad-hoc / quick-connect journal entries: only resume if already live.
-        if (!isConnected) {
-          notify.error(
-            t('transfer.restoredQueueTitle'),
-            t('transfer.resumeNoProfile'),
-          );
-          continue;
+        // Quick connect entries: only those of the server that is open now.
+        const target = snapshotQueuedTarget();
+        const here: string[] = [];
+        const refusals = new Set<string>();
+        for (const id of groupIds) {
+          const server = journalDescriptorsRef.current.get(id)?.server;
+          if (isConnected && await isQuickConnectServer(target, server)) here.push(id);
+          else refusals.add(quickConnectRefusal(server));
         }
-        transferQueue.clearRestoredFlags(groupIds);
-        logResume(groupIds.length);
-        fireRetryCallbacks(groupIds, profileId ?? undefined);
+        if (unlockCount() !== clicked) {
+          ended = true;
+          break;
+        }
+        for (const refusal of refusals) notify.error(t('transfer.restoredQueueTitle'), refusal);
+        if (here.length === 0) continue;
+        transferQueue.clearRestoredFlags(here);
+        logResume(here.length);
+        fireRetryCallbacks(here);
         continue;
       }
 
@@ -16414,7 +16467,7 @@ const App: React.FC = () => {
       filename: entry.display_name,
       size: entry.size,
       is_folder: false,
-    });
+    }, queuedTarget);
 
     // OpenDrive and 4shared make a new upload public unless told otherwise;
     // the single-file path sets it private, and so does the batch.
@@ -16635,7 +16688,7 @@ const App: React.FC = () => {
     });
 
     const enqueue = (list: Entry[], staged: boolean) => list.map(entry => {
-      const id = transferQueue.addItem(entry.display_name, entry.remote_path, entry.size, direction, staged ? { staged: true } : undefined);
+      const id = transferQueue.addItem(entry.display_name, entry.remote_path, entry.size, direction, { staged, account: queuedTarget.account });
       describe(id, entry);
       return id;
     });
@@ -16865,7 +16918,7 @@ const App: React.FC = () => {
         const queueItems = filesToUpload.map(({ path: filePath, file }) => {
           const fileName = filePath.split(/[/\\]/).pop() || filePath;
           const size = file?.size || 0;
-          const id = transferQueue.addItem(fileName, filePath, size, 'upload', stagedUploadMode ? { staged: true } : undefined);
+          const id = transferQueue.addItem(fileName, filePath, size, 'upload', { staged: stagedUploadMode, account: queuedTarget.account });
           const remoteFull = joinRemotePath(frozenUploadRemoteDir, fileName);
           recordQueueDescriptor(id, {
             direction: 'upload',
@@ -16875,7 +16928,7 @@ const App: React.FC = () => {
             filename: fileName,
             size,
             is_folder: !!file?.is_dir,
-          });
+          }, queuedTarget);
           registerTransferCallback(id, boundToQueuedServer(queuedTarget, id, async () => {
             // A Start or Retry is the user's own gesture: its Stop count, not the batch's.
             const onRowDispatch = dispatchGuardForGesture(onQueuedTarget, stopCountRef);
@@ -17238,7 +17291,7 @@ const App: React.FC = () => {
       const frozenDialogRemoteDir = remoteDir;
       const queueItems = files.map(filePath => {
         const fileName = filePath.replace(/^.*[\\\/]/, '');
-        const id = transferQueue.addItem(fileName, filePath, 0, 'upload', stagedDialogMode ? { staged: true } : undefined);
+        const id = transferQueue.addItem(fileName, filePath, 0, 'upload', { staged: stagedDialogMode, account: queuedTarget.account });
         recordQueueDescriptor(id, {
           direction: 'upload',
           local_path: filePath,
@@ -17247,7 +17300,7 @@ const App: React.FC = () => {
           filename: fileName,
           size: 0,
           is_folder: false,
-        });
+        }, queuedTarget);
         registerTransferCallback(id, boundToQueuedServer(queuedTarget, id, async () => {
           // A Start or Retry is the user's own gesture: its Stop count, not the batch's.
           const onRowDispatch = dispatchGuardForGesture(onQueuedTarget, stopCountRef);
@@ -17495,7 +17548,7 @@ const App: React.FC = () => {
         sessions.find(s => s.id === activeSessionId)?.savedServerId ?? null;
       if (stopCountRef.current !== stops) return;
       const queueItems = filesToDownload.map(file => {
-        const id = transferQueue.addItem(file.name, file.path, file.size || 0, 'download', stagedDownloadMode ? { staged: true } : undefined);
+        const id = transferQueue.addItem(file.name, file.path, file.size || 0, 'download', { staged: stagedDownloadMode, account: queuedTarget.account });
         recordQueueDescriptor(id, {
           direction: 'download',
           local_path: remoteDownloadTarget(frozenLocalPath, file.name),
@@ -17504,7 +17557,7 @@ const App: React.FC = () => {
           filename: file.name,
           size: file.size || 0,
           is_folder: !!file.is_dir,
-        });
+        }, queuedTarget);
         registerTransferCallback(id, boundToQueuedServer(queuedTarget, id, async () => {
           // A Start or Retry is the user's own gesture: its Stop count, not the batch's.
           const onRowDispatch = dispatchGuardForGesture(onQueuedTarget, stopCountRef);
@@ -21455,9 +21508,9 @@ const App: React.FC = () => {
         selection: selectedLocalFiles2, entriesCount: localFiles2.length } } : {}),
     },
     queue: {
-      active: transferQueue.items.filter(item => item.status === 'transferring').length,
-      pending: transferQueue.items.filter(item => item.status === 'pending').length,
-      failed: transferQueue.items.filter(item => item.status === 'error').length,
+      active: transferQueue.visibleItems.filter(item => item.status === 'transferring').length,
+      pending: transferQueue.visibleItems.filter(item => item.status === 'pending').length,
+      failed: transferQueue.visibleItems.filter(item => item.status === 'error').length,
     },
     // Safe Settings projection: live general preferences from useSettings
     // (allowlisted keys only) and the public AI blob projection. The locked
@@ -21964,7 +22017,7 @@ const App: React.FC = () => {
         )}
 
         <TransferQueue
-          items={transferQueue.items}
+          items={transferQueue.visibleItems}
           isVisible={transferQueue.isVisible}
           onToggle={transferQueue.toggle}
           onClear={transferQueue.clear}
@@ -22008,22 +22061,22 @@ const App: React.FC = () => {
             // TQ-7c: drop restored pending items + descriptors + callbacks.
             // Journal rewrite follows via the existing persist effect (or
             // clear eagerly when the queue will be empty).
-            const beforeCount = transferQueue.items.length;
+            const beforeCount = transferQueue.visibleItems.length;
             const removed = transferQueue.discardRestored();
             for (const id of removed) {
               journalDescriptorsRef.current.delete(id);
               retryCallbacksRef.current.delete(id);
             }
-            if (removed.length > 0 && removed.length === beforeCount) {
-              void invoke('clear_transfer_queue_journal_cmd').catch(() => undefined);
+            if (removed.length > 0 && removed.length === beforeCount && transferQueue.account !== undefined) {
+              void invoke('clear_transfer_queue_journal_cmd', { account: transferQueue.account }).catch(() => undefined);
             }
           }}
         />
         {contextMenu.state.visible && <ContextMenu x={contextMenu.state.x} y={contextMenu.state.y} items={contextMenu.state.items} onClose={contextMenu.hide} />}
         {settings.showTransferProgress !== false && (
           <TransferToastContainer
-            onToggleQueue={transferQueue.items.length > 0 ? transferQueue.toggle : undefined}
-            queueOpen={transferQueue.isVisible && transferQueue.items.length > 0}
+            onToggleQueue={transferQueue.visibleItems.length > 0 ? transferQueue.toggle : undefined}
+            queueOpen={transferQueue.isVisible && transferQueue.visibleItems.length > 0}
           />
         )}
         <GlobalTooltip />
@@ -25701,7 +25754,7 @@ const App: React.FC = () => {
             cloudSyncing={cloudSyncing}
             cloudStopping={cloudStopping}
             transferQueueActive={transferQueue.hasActiveTransfers}
-            transferQueueCount={transferQueue.items.length}
+            transferQueueCount={transferQueue.visibleItems.length}
             onToggleTransferQueue={transferQueue.toggle}
             transferToastActive={hasActiveTransfer || transferQueue.hasActiveTransfers}
             onReopenTransferToast={toggleTransferToast}
