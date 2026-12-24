@@ -28,8 +28,8 @@ use crate::credential_store;
 use crate::providers::{ProviderError, RemoteEntry, StorageProvider};
 use crate::sync::{
     classify_with_summary, decide_sync_action, local_changed_since, normalize_relative_key,
-    save_sync_index, CompareDirection, CompareOptions, FileComparison, FileInfo, SyncAction,
-    SyncIndex, SyncIndexEntry, SyncStatus, SYNC_INDEX_VERSION,
+    CompareDirection, CompareOptions, FileComparison, FileInfo, SyncAction, SyncIndex,
+    SyncIndexEntry, SyncStatus, SYNC_INDEX_VERSION,
 };
 use crate::sync_ignore::AeroIgnore;
 use chrono::{DateTime, Utc};
@@ -898,29 +898,39 @@ impl CloudService {
                 }
             }
         };
-        let save_res = if !tokens.is_empty() || !conditional_retire_tokens.is_empty() {
-            let commit_root_check = || -> Result<(), String> {
-                if captured_root.is_some()
-                    && super::LocalRootIdentity::read(&config.local_folder) == captured_root
-                {
-                    Ok(())
-                } else {
-                    Err("Local root changed before index commit".to_string())
-                }
-            };
-            crate::sync::save_sync_index_with_intents_checked(
-                &index,
-                &tokens,
-                &conditional_retire_tokens,
-                Some(&commit_root_check),
-            )
-        } else {
-            save_sync_index(&index)
+        #[cfg(test)]
+        if let Some(hook) = &self.before_index_save {
+            hook();
+        }
+        // A pass too large to finish gives back the plan's index, with its date.
+        index.last_sync = Utc::now();
+        let publishes_landings = !tokens.is_empty() || !conditional_retire_tokens.is_empty();
+        let commit_root_check = || -> Result<(), String> {
+            if captured_root.is_some()
+                && super::LocalRootIdentity::read(&config.local_folder) == captured_root
+            {
+                Ok(())
+            } else {
+                Err("Local root changed before index commit".to_string())
+            }
         };
+        let save_res = crate::sync::save_sync_index_read_at(
+            &index,
+            &tokens,
+            &conditional_retire_tokens,
+            prior_index.stored_date,
+            publishes_landings.then_some(&commit_root_check as &dyn Fn() -> Result<(), String>),
+        );
         if let Err(e) = save_res {
+            // Another run published since the plan read the index: its index
+            // and the fences stay, and the next cycle compares.
+            let changed = e == crate::sync::INDEX_CHANGED;
+            if changed {
+                self.add_unsent_to_newer_index(&index);
+            }
             let root_changed = e.contains("Local root changed before index commit");
             let superseded = e.contains("Sync intent was superseded");
-            if !tokens.is_empty() && !root_changed && !superseded {
+            if !tokens.is_empty() && !root_changed && !superseded && !changed {
                 // Only retire newly minted tokens for landed KeepBoth downloads;
                 // never retire fences for `kb_restored` paths whose conflict is
                 // still unresolved (mirroring `cloud_service::save_unsettled_into`).

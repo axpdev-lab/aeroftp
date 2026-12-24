@@ -221,6 +221,11 @@ struct SyncPlan {
     /// [`crate::sync::CompareReport::mirrored`]). Not executed.
     mirrored: Vec<FileComparison>,
     index: Option<SyncIndex>,
+    /// The date of the index stored when this plan was made, its takeover
+    /// included; the save that ends the cycle is refused if another run
+    /// published since. `index` can be None with an index stored (of another
+    /// profile).
+    stored_date: Option<DateTime<Utc>>,
     local_str: String,
     remote_str: String,
     /// Baseline paths gone from both sides, forgotten when the cycle ends
@@ -924,26 +929,34 @@ impl CloudService {
     // --- Task 1/2 helpers: index-aware sync + safety gate + post-sync baseline ---
 
     fn load_index_checked(&self, config: &CloudConfig) -> Result<Option<SyncIndex>, String> {
+        Ok(self.load_index_dated(config)?.0)
+    }
+
+    /// The index this run may read, and the date of the stored one, which may
+    /// be of another profile and not read at all: what tells at the end of the
+    /// run whether another one published since.
+    #[allow(clippy::type_complexity)]
+    fn load_index_dated(
+        &self,
+        config: &CloudConfig,
+    ) -> Result<(Option<SyncIndex>, Option<DateTime<Utc>>), String> {
         let local = config.local_folder.to_string_lossy().to_string();
         let remote = config.remote_folder.clone();
         // A baseline is reused only in the folder it was made in: the saved
         // Jianguoyun `dav` answer moves the folder under the same paths and
         // profile id (`history_serves_dav_folder`).
+        let stored = crate::sync::load_sync_index(&local, &remote)?;
+        let stored_date = stored.as_ref().and_then(|index| index.stored_date);
         let index = crate::sync::bind_index_to_dav_folder(
-            crate::sync::load_sync_index_for_profile(
-                &local,
-                &remote,
-                config.server_profile_id.as_deref(),
-            )?,
+            crate::sync::bind_index_to_profile(stored, config.server_profile_id.as_deref()),
             self.dav_folder.as_ref(),
         );
         // Another setup's index detects changes and decides no deletion.
-        Ok(crate::sync::bind_index_to_setup(
-            index,
-            config.setup_id.as_deref(),
-        ))
+        let index = crate::sync::bind_index_to_setup(index, config.setup_id.as_deref());
+        Ok((index, stored_date))
     }
 
+    #[cfg(test)]
     fn load_index(&self, config: &CloudConfig) -> Option<SyncIndex> {
         self.load_index_checked(config).ok().flatten()
     }
@@ -1822,6 +1835,7 @@ impl CloudService {
                 &plan.remote_str,
                 &plan.comparisons,
                 plan.index.as_ref(),
+                plan.stored_date,
                 config.server_profile_id.as_deref(),
                 Some((config, plan.update_policy.root_identity)),
                 &mut result.errors,
@@ -2066,27 +2080,33 @@ impl CloudService {
                 Err("Local root changed before index commit".to_string())
             }
         };
-        let save_res = if !keepboth_tokens.is_empty() || !conditional_retire_tokens.is_empty() {
-            crate::sync::save_sync_index_with_intents_checked(
-                &idx,
-                &keepboth_tokens,
-                &conditional_retire_tokens,
-                Some(&commit_root_check),
-            )
-        } else {
-            crate::sync::save_sync_index_with_intents(&idx, &keepboth_tokens)
-        };
+        let publishes_landings =
+            !keepboth_tokens.is_empty() || !conditional_retire_tokens.is_empty();
+        let save_res = crate::sync::save_sync_index_read_at(
+            &idx,
+            &keepboth_tokens,
+            &conditional_retire_tokens,
+            plan.stored_date,
+            publishes_landings.then_some(&commit_root_check as &dyn Fn() -> Result<(), String>),
+        );
         if let Err(e) = save_res {
+            // Another run published since this one read the index. Its index
+            // stays, and the next cycle compares with it.
+            let changed = e == crate::sync::INDEX_CHANGED;
+            if changed {
+                self.add_unsent_to_newer_index(&idx);
+            }
             let root_changed = e.contains("Local root changed before index commit");
             let superseded = e.contains("Sync intent was superseded");
             // Saving the index failed after `begin_keepboth_intents` minted new
             // active tokens for already-landed KeepBoth / recovery downloads:
-            // - if the local root swapped or a newer intent superseded this
-            //   run, keep the fences active (and do NOT publish the baseline)
-            //   so the next scan protects the remote file;
+            // - if the local root swapped, a newer intent superseded this
+            //   run or another run published, keep the fences active (and do
+            //   NOT publish the baseline) so the next scan protects the
+            //   remote file;
             // - otherwise retire ONLY those exact tokens (`WHERE pair=?1 AND
             //   token=?2`) so a disk error does not rearm KeepBoth (7AOzFw).
-            if !keepboth_tokens.is_empty() && !root_changed && !superseded {
+            if !keepboth_tokens.is_empty() && !root_changed && !superseded && !changed {
                 if let Err(retire_err) = crate::sync::retire_sync_intent_tokens(
                     &idx.local_path,
                     &idx.remote_path,
@@ -2110,6 +2130,40 @@ impl CloudService {
         }
     }
 
+    /// `idx` was refused because another run published since this one read the
+    /// index. Add to the newer one only the files this run sent and could not
+    /// settle ([`crate::sync::add_unsent_to_stored_index`]).
+    fn add_unsent_to_newer_index(&self, idx: &SyncIndex) {
+        let mut sent: Vec<String> = self
+            .unsettled
+            .lock()
+            .map(|paths| paths.clone())
+            .unwrap_or_default();
+        // The watcher's pass has already reported, and forgotten, the first.
+        if let Ok(landed) = self.landed.lock() {
+            sent.extend(
+                landed
+                    .iter()
+                    .filter(|(_, done)| done.modified == UNSETTLED_BASELINE)
+                    .map(|(path, _)| path.clone()),
+            );
+        }
+        let unsent = sent
+            .into_iter()
+            .filter_map(|path| {
+                let entry = idx.files.get(&path)?;
+                (entry.modified == Some(UNSETTLED_BASELINE)).then(|| (path, entry.clone()))
+            })
+            .collect();
+        if let Err(e) =
+            crate::sync::add_unsent_to_stored_index(idx, unsent, self.dav_folder.as_ref())
+        {
+            tracing::warn!(
+                "Failed to record the unsettled uploads in the newer AeroCloud index: {e}"
+            );
+        }
+    }
+
     /// Record in the prior index, and in nothing else, the sentinel of each
     /// file of this cycle that kept changing while it uploaded. False when there
     /// was nothing to record, and so no save; one that fails is in `errors`.
@@ -2120,6 +2174,7 @@ impl CloudService {
         remote: &str,
         comparisons: &[FileComparison],
         prior_index: Option<&SyncIndex>,
+        stored_date: Option<DateTime<Utc>>,
         profile_id: Option<&str>,
         transfer_context: Option<(&CloudConfig, Option<LocalRootIdentity>)>,
         errors: &mut Vec<String>,
@@ -2452,27 +2507,27 @@ impl CloudService {
         // publishing KeepBoth or recovery baselines so a root swap after the
         // initial writeback check never commits a recovery baseline or retires
         // its fence (7AaEWY, 7Aa1Qz).
-        let save_res = if let Some((config, captured_root)) =
-            transfer_context.filter(|_| !tokens.is_empty() || !conditional_retire_tokens.is_empty())
-        {
-            let commit_root_check = || -> Result<(), String> {
-                if captured_root.is_some()
-                    && LocalRootIdentity::read(&config.local_folder) == captured_root
-                {
-                    Ok(())
-                } else {
-                    Err("Local root changed before index commit".to_string())
-                }
+        let landings = transfer_context
+            .filter(|_| !tokens.is_empty() || !conditional_retire_tokens.is_empty());
+        let commit_root_check = || -> Result<(), String> {
+            let Some((config, captured_root)) = landings else {
+                return Ok(());
             };
-            crate::sync::save_sync_index_with_intents_checked(
-                &idx,
-                &tokens,
-                &conditional_retire_tokens,
-                Some(&commit_root_check),
-            )
-        } else {
-            crate::sync::save_sync_index_with_intents(&idx, &tokens)
+            if captured_root.is_some()
+                && LocalRootIdentity::read(&config.local_folder) == captured_root
+            {
+                Ok(())
+            } else {
+                Err("Local root changed before index commit".to_string())
+            }
         };
+        let save_res = crate::sync::save_sync_index_read_at(
+            &idx,
+            &tokens,
+            &conditional_retire_tokens,
+            stored_date,
+            Some(&commit_root_check),
+        );
         if let Err(e) = save_res {
             let root_changed = e.contains("Local root changed before index commit");
             let superseded = e.contains("Sync intent was superseded");
@@ -2505,14 +2560,26 @@ impl CloudService {
                         }
                     }
                 }
-                if let Err(fallback_err) =
-                    crate::sync::save_sync_index_with_intents(&root_swap_fallback_idx, &[])
-                {
+                if let Err(fallback_err) = crate::sync::save_sync_index_read_at(
+                    &root_swap_fallback_idx,
+                    &[],
+                    &[],
+                    stored_date,
+                    None,
+                ) {
+                    if fallback_err == crate::sync::INDEX_CHANGED {
+                        self.add_unsent_to_newer_index(&root_swap_fallback_idx);
+                    }
                     tracing::warn!(
                         "Failed to persist root-independent unsettled sentinels after root swap/supersession: {}",
                         fallback_err
                     );
                 }
+            } else if e == crate::sync::INDEX_CHANGED {
+                // Another run published since this one read the index: its
+                // index stays, and so do the fences, for the next cycle to
+                // compare.
+                self.add_unsent_to_newer_index(&idx);
             } else {
                 // Retire ONLY tokens where EVERY path covered by that token is
                 // landed (never a token shared with any `keepboth_restored`
@@ -3027,7 +3094,7 @@ impl CloudService {
         )?;
 
         // Load prior sync index (if any) for delete propagation + conflict detection.
-        let mut index = self.load_index(config);
+        let (mut index, stored_date) = self.load_index_dated(config).unwrap_or_default();
         self.remember_unsettled(index.as_ref());
         let prior_count = index.as_ref().map_or(0, |i| i.files.len());
         let local_len = local_files.len();
@@ -3357,6 +3424,9 @@ impl CloudService {
             remote_observations,
             comparisons,
             mirrored,
+            stored_date: index
+                .as_ref()
+                .map_or(stored_date, |index| index.stored_date),
             index,
             local_str,
             remote_str,
@@ -8490,6 +8560,7 @@ pub(crate) mod baseline_tests {
                     "/kb-root",
                     &[],
                     Some(&prior),
+                    stored_date_of(&local_str, "/kb-root"),
                     None,
                     Some((&config, captured)),
                     &mut errors,
@@ -8601,6 +8672,7 @@ pub(crate) mod baseline_tests {
                 "/kb-root",
                 &[],
                 Some(&prior),
+                stored_date_of(&local_str, "/kb-root"),
                 None,
                 Some((&config, captured)),
                 &mut errors,
@@ -9237,6 +9309,7 @@ pub(crate) mod baseline_tests {
                 &plan.remote_str,
                 &plan.comparisons,
                 plan.index.as_ref(),
+                plan.stored_date,
                 None,
                 Some((&config, plan.update_policy.root_identity)),
                 &mut errors,
@@ -9421,6 +9494,7 @@ pub(crate) mod baseline_tests {
                 "/twins",
                 &[nfc_row],
                 Some(&prior1),
+                stored_date_of(&local1, "/twins"),
                 None,
                 None,
                 &mut errors1,
@@ -9475,6 +9549,7 @@ pub(crate) mod baseline_tests {
                 "/alias",
                 &[alias_row],
                 Some(&prior2),
+                stored_date_of(&local2, "/alias"),
                 None,
                 None,
                 &mut errors2,
@@ -9602,6 +9677,7 @@ pub(crate) mod baseline_tests {
                 "/kb-swap",
                 &[kb_row, sibling_row],
                 Some(&prior),
+                stored_date_of(&local_str, "/kb-swap"),
                 None,
                 Some((&config, captured)),
                 &mut errors,
@@ -10022,6 +10098,7 @@ pub(crate) mod baseline_tests {
                 "/mixed-fail",
                 &[nfc_row, nfd_row],
                 Some(&prior2),
+                stored_date_of(&local2, "/mixed-fail"),
                 None,
                 Some((&config2, captured2)),
                 &mut errs2,
@@ -10262,6 +10339,7 @@ pub(crate) mod baseline_tests {
                 local_str: local5.clone(),
                 remote_str: "/kb-aba".into(),
                 index: None,
+                stored_date: None,
                 comparisons: vec![row5.clone()],
                 mirrored: Vec::new(),
                 remote_observations: HashMap::new(),
@@ -10296,6 +10374,7 @@ pub(crate) mod baseline_tests {
 
             // Control: a fresh scan observing the retained fence token succeeds
             // when the landing identity MATCHES root A.
+            plan5.stored_date = reloaded5.stored_date;
             plan5.index = Some(reloaded5);
             svc5.note_landed_as(
                 "f.txt",
@@ -10432,6 +10511,7 @@ pub(crate) mod baseline_tests {
                 "/late-unsettled",
                 &comp6,
                 Some(&prior6),
+                stored_date_of(&local6, "/late-unsettled"),
                 None,
                 Some((&config6, captured6)),
                 &mut errs6,
@@ -10798,6 +10878,7 @@ pub(crate) mod baseline_tests {
                 "/partial-begin-fail",
                 &comp2,
                 Some(&prior2),
+                stored_date_of(&local2, "/partial-begin-fail"),
                 None,
                 Some((&config2, cap2)),
                 &mut errs2,
@@ -10821,6 +10902,7 @@ pub(crate) mod baseline_tests {
                 "/partial-begin-fail",
                 &comp2,
                 Some(&prior2),
+                stored_date_of(&local2, "/partial-begin-fail"),
                 None,
                 Some((&config2, cap2)),
                 &mut errs2_ok,
@@ -10931,6 +11013,7 @@ pub(crate) mod baseline_tests {
                 "/superseded-sib",
                 &comp3,
                 Some(&prior3),
+                stored_date_of(&local3, "/superseded-sib"),
                 None,
                 Some((&config3, cap3)),
                 &mut errs3,
@@ -11560,6 +11643,7 @@ pub(crate) mod baseline_tests {
                 "/unverified",
                 &[],
                 Some(&prior),
+                stored_date_of("/l/unverified", "/unverified"),
                 None,
                 None,
                 &mut Vec::new(),
@@ -19360,6 +19444,13 @@ pub(crate) mod baseline_tests {
         });
     }
 
+    /// The date a run that read the index now would remember.
+    fn stored_date_of(local: &str, remote: &str) -> Option<DateTime<Utc>> {
+        crate::sync::load_sync_index(local, remote)
+            .unwrap()
+            .and_then(|index| index.stored_date)
+    }
+
     /// The index as the file stores it.
     #[cfg(target_os = "linux")]
     fn stored_index(root: &str) -> serde_json::Value {
@@ -19477,6 +19568,7 @@ pub(crate) mod baseline_tests {
                                 GONE_REMOTE,
                                 &[],
                                 Some(&index),
+                                index.stored_date,
                                 None,
                                 None,
                                 &mut errors,
@@ -19531,6 +19623,285 @@ pub(crate) mod baseline_tests {
                 full_cycle(&mut provider, two).await;
                 if stored_index(&root)["setup_id"] != "two" || !provider.stored.contains_key(&new) {
                     wrong.push(format!("{publisher}: the next cycle did not take over"));
+                }
+            }
+            assert!(wrong.is_empty(), "{wrong:#?}");
+        });
+    }
+
+    /// How a run ends, and saves its index.
+    #[cfg(target_os = "linux")]
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum End {
+        Clean,
+        WithErrors,
+        /// With errors, and a newer run took the fence of a file it set aside:
+        /// the save falls back to what does not depend on it.
+        Superseded,
+        Watcher,
+    }
+
+    /// A run that sets aside a copy of `f.txt`, edited on both sides, and sends
+    /// `busy.txt`, which never stops changing. Right before it saves its index,
+    /// `publish` runs. Returns the errors of the run.
+    #[cfg(target_os = "linux")]
+    async fn a_run_that_ends(
+        end: End,
+        provider: &mut MemoryProvider,
+        config: &CloudConfig,
+        publish: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Vec<String> {
+        let folder = config.local_folder.clone();
+        let root = folder.to_string_lossy().into_owned();
+        std::fs::write(folder.join("f.txt"), "edited here").unwrap();
+        provider.put(&format!("{GONE_REMOTE}/f.txt"), b"edited there too");
+        let busy = folder.join("busy.txt");
+        std::fs::write(&busy, "busy").unwrap();
+        let mut paths = vec![folder.join("f.txt"), busy.clone()];
+        if matches!(end, End::WithErrors | End::Superseded) {
+            std::fs::write(folder.join("bad.txt"), "bad").unwrap();
+            paths.push(folder.join("bad.txt"));
+            provider.fail_upload_path = Some(format!("{GONE_REMOTE}/bad.txt"));
+        }
+        provider.on_after_upload = Some(Arc::new(move || {
+            use std::io::Write;
+            let mut file = std::fs::File::options().append(true).open(&busy).unwrap();
+            file.write_all(b"+").unwrap();
+        }));
+        let mut svc = CloudService::new();
+        svc.before_index_save = Some(Arc::new(move || {
+            if end == End::Superseded {
+                crate::sync::begin_sync_intents(&root, GONE_REMOTE, &["f.txt".into()]).unwrap();
+            }
+            if let Some(publish) = &publish {
+                publish();
+            }
+        }));
+        svc.init(config.clone()).await;
+        let result = if end == End::Watcher {
+            let changes = incremental::LocalChanges {
+                paths,
+                renames: Vec::new(),
+            };
+            let hints = incremental::IncrementalHints { compare_size: true };
+            let incremental::IncrementalPrep::Work { plan, .. } =
+                incremental::prepare_incremental(config, &changes, hints).unwrap()
+            else {
+                panic!("the premise: work for the remote");
+            };
+            let run = svc
+                .perform_incremental_sync_with_provider(provider, plan, None)
+                .await
+                .unwrap();
+            let incremental::IncrementalRun::Done(result, _) = run else {
+                panic!("the premise: a pass that ends");
+            };
+            result
+        } else {
+            svc.perform_full_sync_with_provider(provider).await.unwrap()
+        };
+        assert_eq!(result.downloaded, 1, "{end:?}, the premise: {result:?}");
+        assert!(
+            result.errors.iter().any(|e| e.starts_with("busy.txt: ")),
+            "{end:?}, the premise: never settled, {:?}",
+            result.errors
+        );
+        provider.on_after_upload = None;
+        provider.fail_upload_path = None;
+        result.errors
+    }
+
+    #[cfg(target_os = "linux")]
+    fn keep_both_config(local: &std::path::Path) -> CloudConfig {
+        CloudConfig {
+            conflict_strategy: ConflictStrategy::KeepBoth,
+            ..setup_config(local, Some("one"))
+        }
+    }
+
+    /// Two runs of the same folders at once, in two processes, and the one that
+    /// read the older index ends last. However it ends, the index the other
+    /// published stays, with what it withholds. The older run adds to it only
+    /// the file whose upload never settled, and leaves active the fence of the
+    /// one it set aside. When nobody published it saves its own index.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_run_does_not_replace_an_index_published_since_it_was_read() {
+        with_scratch_index(async {
+            let mut wrong = Vec::new();
+            for end in [End::Clean, End::WithErrors, End::Superseded, End::Watcher] {
+                for published in [true, false] {
+                    let case = format!("{end:?}, published {published}");
+                    let local = tempfile::tempdir().unwrap();
+                    let mut provider = MemoryProvider::default();
+                    let names = ["f.txt", "keep.txt", "off.txt"];
+                    synced_in_setup(&mut provider, local.path(), Some("one"), &names).await;
+                    let root = local.path().to_string_lossy().into_owned();
+                    let before = stored_date_of(&root, GONE_REMOTE);
+                    let theirs = Arc::new(std::sync::Mutex::new(serde_json::Value::Null));
+                    let publish: Arc<dyn Fn() + Send + Sync> = {
+                        let (root, theirs) = (root.clone(), theirs.clone());
+                        Arc::new(move || {
+                            let mut index = crate::sync::load_sync_index(&root, GONE_REMOTE)
+                                .unwrap()
+                                .unwrap();
+                            index.setup_id = Some("two".into());
+                            index.withheld_keys = ["off.txt".to_string()].into();
+                            index.last_sync = Utc::now();
+                            crate::sync::save_sync_index(&index).unwrap();
+                            *theirs.lock().unwrap() = stored_index(&root);
+                        })
+                    };
+                    let config = keep_both_config(local.path());
+                    let errors =
+                        a_run_that_ends(end, &mut provider, &config, published.then_some(publish))
+                            .await;
+
+                    let now = crate::sync::load_sync_index(&root, GONE_REMOTE)
+                        .unwrap()
+                        .unwrap();
+                    if now.files.get("busy.txt").and_then(|busy| busy.modified)
+                        != Some(UNSETTLED_BASELINE)
+                    {
+                        wrong.push(format!("{case}: the unsettled upload is lost"));
+                    }
+                    let fenced = now.pending_recovery_keys.contains("f.txt");
+                    if fenced != (published || end == End::Superseded) {
+                        wrong.push(format!("{case}: fence of the copy set aside {fenced}"));
+                    }
+                    if now.stored_date == before {
+                        wrong.push(format!("{case}: the index keeps its older date"));
+                    }
+                    let refused = errors
+                        .iter()
+                        .any(|e| e.contains("Failed to save AeroCloud sync index"));
+                    if refused != (published || end == End::Superseded) {
+                        wrong.push(format!("{case}: reported {errors:?}"));
+                    }
+                    if published {
+                        let mut stored = stored_index(&root);
+                        let mut theirs = theirs.lock().unwrap().clone();
+                        assert!(theirs["withheld_files"].get("off.txt").is_some());
+                        stored["files"].as_object_mut().unwrap().remove("busy.txt");
+                        for index in [&mut stored, &mut theirs] {
+                            index.as_object_mut().unwrap().remove("last_sync");
+                        }
+                        if stored != theirs {
+                            wrong.push(format!("{case}: replaced"));
+                        }
+                    } else if now.setup_id.as_deref() != Some("one") {
+                        wrong.push(format!("{case}: not saved"));
+                    }
+                }
+            }
+            assert!(wrong.is_empty(), "{wrong:#?}");
+        });
+    }
+
+    /// What the older index would cost. The other run saw `back.txt` gone from
+    /// both sides and forgot it; then someone put the file back on the remote,
+    /// as it was. Read against the older index it is a file deleted here, and
+    /// the remote copy goes too. The next run brings it down instead.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_file_put_back_after_another_run_forgot_it_is_not_deleted() {
+        with_scratch_index(async {
+            let mut wrong = Vec::new();
+            for end in [End::Clean, End::WithErrors, End::Superseded, End::Watcher] {
+                let local = tempfile::tempdir().unwrap();
+                let mut provider = MemoryProvider::default();
+                let names = ["back.txt", "f.txt", "keep.txt"];
+                synced_in_setup(&mut provider, local.path(), Some("one"), &names).await;
+                let root = local.path().to_string_lossy().into_owned();
+                let back = local.path().join("back.txt");
+                let publish: Arc<dyn Fn() + Send + Sync> = {
+                    let (root, back) = (root.clone(), back.clone());
+                    Arc::new(move || {
+                        std::fs::remove_file(&back).unwrap();
+                        let mut index = crate::sync::load_sync_index(&root, GONE_REMOTE)
+                            .unwrap()
+                            .unwrap();
+                        index.files.remove("back.txt").unwrap();
+                        index.cloud_receipts.remove("back.txt");
+                        index.last_sync = Utc::now();
+                        crate::sync::save_sync_index(&index).unwrap();
+                    })
+                };
+                let config = keep_both_config(local.path());
+                a_run_that_ends(end, &mut provider, &config, Some(publish)).await;
+                full_cycle(&mut provider, config).await;
+                let there = provider
+                    .stored
+                    .contains_key(&format!("{GONE_REMOTE}/back.txt"));
+                if !there || !back.exists() {
+                    wrong.push(format!("{end:?}: there {there}, here {}", back.exists()));
+                }
+            }
+            assert!(wrong.is_empty(), "{wrong:#?}");
+        });
+    }
+
+    /// The stored index is of another profile on the same folders, so this run
+    /// reads none. It still saves its own when nobody published meanwhile, and
+    /// leaves the other profile's alone when it was published again.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_run_that_reads_no_index_knows_the_date_of_the_stored_one() {
+        with_scratch_index(async {
+            let mut wrong = Vec::new();
+            for with_errors in [false, true] {
+                for published in [false, true] {
+                    let case = format!("with errors {with_errors}, published {published}");
+                    let local = tempfile::tempdir().unwrap();
+                    let mut provider = MemoryProvider::default();
+                    std::fs::write(local.path().join("keep.txt"), "keep.txt").unwrap();
+                    let mut other = setup_config(local.path(), Some("one"));
+                    other.server_profile_id = Some("other".into());
+                    let first = full_cycle(&mut provider, other.clone()).await;
+                    assert!(first.errors.is_empty(), "{:?}", first.errors);
+
+                    let mine = CloudConfig {
+                        server_profile_id: Some("mine".into()),
+                        ..other
+                    };
+                    let root = local.path().to_string_lossy().into_owned();
+                    let mut svc = CloudService::new();
+                    assert!(svc.load_index_checked(&mine).unwrap().is_none());
+                    if with_errors {
+                        svc.unsettled.lock().unwrap().push("busy.txt".into());
+                        std::fs::write(local.path().join("bad.txt"), "bad").unwrap();
+                        provider.fail_upload_path = Some(format!("{GONE_REMOTE}/bad.txt"));
+                    }
+                    let theirs = Arc::new(std::sync::Mutex::new(serde_json::Value::Null));
+                    if published {
+                        let (root, theirs) = (root.clone(), theirs.clone());
+                        svc.before_index_save = Some(Arc::new(move || {
+                            let mut index = crate::sync::load_sync_index(&root, GONE_REMOTE)
+                                .unwrap()
+                                .unwrap();
+                            index.last_sync = Utc::now();
+                            crate::sync::save_sync_index(&index).unwrap();
+                            *theirs.lock().unwrap() = stored_index(&root);
+                        }));
+                    }
+                    svc.init(mine).await;
+                    let result = svc
+                        .perform_full_sync_with_provider(&mut provider)
+                        .await
+                        .unwrap();
+                    let refused = result
+                        .errors
+                        .iter()
+                        .any(|e| e.ends_with(crate::sync::INDEX_CHANGED));
+                    let stored = stored_index(&root);
+                    let kept = if published {
+                        stored == *theirs.lock().unwrap()
+                    } else {
+                        stored["profile_id"] == "mine"
+                    };
+                    if refused != published || !kept {
+                        wrong.push(format!("{case}: kept {kept}, {:?}", result.errors));
+                    }
                 }
             }
             assert!(wrong.is_empty(), "{wrong:#?}");

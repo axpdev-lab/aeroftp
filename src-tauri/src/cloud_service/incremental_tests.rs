@@ -3540,7 +3540,7 @@ fn an_aerocloud_save_after_a_gui_sync_retires_a_path_is_refused() {
                     let mut initial = empty_index(&config);
                     synced(&mut initial, &remote, root.path(), "kept.txt", b"v1");
                     synced(&mut initial, &remote, root.path(), "retired.txt", b"gone");
-                    save_sync_index(&initial).unwrap();
+                    crate::sync::save_sync_index(&initial).unwrap();
 
                     let svc = CloudService::new();
                     svc.init(config.clone()).await;
@@ -3602,7 +3602,7 @@ fn an_aerocloud_save_after_a_gui_sync_retires_a_path_is_refused() {
                         crate::sync::save_sync_index_with_intents(&gui_index, &tokens).unwrap();
 
                         let (_, saved) = execute(&config, plan, &mut remote, None).await;
-                        let refused = save_sync_index(&saved);
+                        let refused = crate::sync::save_sync_index(&saved);
                         assert!(
                             matches!(&refused, Err(msg) if msg.contains("compare again")),
                             "incremental stale save must fail: {refused:?}"

@@ -4151,24 +4151,33 @@ pub fn load_sync_index_for_profile(
     remote_path: &str,
     profile_id: Option<&str>,
 ) -> Result<Option<SyncIndex>, String> {
-    let Some(index) = load_sync_index(local_path, remote_path)? else {
-        return Ok(None);
-    };
+    Ok(bind_index_to_profile(
+        load_sync_index(local_path, remote_path)?,
+        profile_id,
+    ))
+}
+
+/// `index` as the baseline of `profile_id` (see [`load_sync_index_for_profile`]).
+pub(crate) fn bind_index_to_profile(
+    index: Option<SyncIndex>,
+    profile_id: Option<&str>,
+) -> Option<SyncIndex> {
+    let index = index?;
     if history_serves(index.profile_id.as_deref(), profile_id) {
-        return Ok(Some(index));
+        return Some(index);
     }
     tracing::info!(
-        "sync index of {local_path} | {remote_path} belongs to another profile: compared without history"
+        "sync index of {} | {} belongs to another profile: compared without history",
+        index.local_path,
+        index.remote_path
     );
     // No baseline of this profile, but an interrupted intent the recovery
     // loader attached is still pending on the pair (this profile's run that
     // failed before it published): its keys stay, as for another target.
-    let Some(mut kept) = recovery_only_view(index) else {
-        return Ok(None);
-    };
+    let mut kept = recovery_only_view(index)?;
     kept.profile_id = profile_id.map(str::to_string);
     kept.target_identity = None;
-    Ok(Some(kept))
+    Some(kept)
 }
 
 /// What a baseline that serves no one keeps: only the recovery keys of the
@@ -5157,18 +5166,8 @@ pub(crate) fn sync_index_is_as_read(index: &SyncIndex) -> Result<bool, String> {
 /// would put an older baseline over the newer one without having synced
 /// anything.
 pub(crate) fn save_sync_index_if_unchanged(index: &mut SyncIndex) -> Result<bool, String> {
-    let path = sync_index_dir()?.join(index_filename(&index.local_path, &index.remote_path));
-    let read = index.stored_date;
     index.last_sync = Utc::now();
-    let checked = std::cell::Cell::new(false);
-    let unchanged = || {
-        // Called again after the write, when the file holds `index` itself.
-        if checked.replace(true) || is_dated(&path, read)? {
-            return Ok(());
-        }
-        Err(INDEX_CHANGED.to_string())
-    };
-    match save_sync_index_with_intents_checked(index, &[], &[], Some(&unchanged)) {
+    match save_sync_index_read_at(index, &[], &[], index.stored_date, None) {
         Err(e) if e == INDEX_CHANGED => Ok(false),
         saved => {
             saved?;
@@ -5176,6 +5175,79 @@ pub(crate) fn save_sync_index_if_unchanged(index: &mut SyncIndex) -> Result<bool
             Ok(true)
         }
     }
+}
+
+/// [`save_sync_index_with_intents_checked`], refused with [`INDEX_CHANGED`]
+/// unless the stored index is still the one dated `read`, the one the run
+/// started from. `index` has a date of its own, for the other runs to see.
+pub(crate) fn save_sync_index_read_at(
+    index: &SyncIndex,
+    tokens: &[String],
+    conditional_retire_tokens: &[String],
+    read: Option<DateTime<Utc>>,
+    pre_commit_check: Option<&dyn Fn() -> Result<(), String>>,
+) -> Result<(), String> {
+    let path = sync_index_dir()?.join(index_filename(&index.local_path, &index.remote_path));
+    let dated = std::cell::Cell::new(false);
+    let check = || {
+        // Called again after the write, when the file holds `index` itself.
+        if !dated.replace(true) && !is_dated(&path, read)? {
+            return Err(INDEX_CHANGED.to_string());
+        }
+        pre_commit_check.map_or(Ok(()), |check| check())
+    };
+    save_sync_index_with_intents_checked(index, tokens, conditional_retire_tokens, Some(&check))
+}
+
+/// Add to the stored index of `ours`' folders the uploads that never settled
+/// (`unsent`), and change nothing else in it. For a run whose own index was
+/// refused with [`INDEX_CHANGED`]: without them the next run would take the last
+/// send, possibly torn, for the newer copy. An index that does not serve this
+/// profile or `dav` folder is left alone: this run's next one does not read it.
+pub(crate) fn add_unsent_to_stored_index(
+    ours: &SyncIndex,
+    unsent: HashMap<String, SyncIndexEntry>,
+    dav_folder: Option<&DavFolderTarget>,
+) -> Result<(), String> {
+    if unsent.is_empty() {
+        return Ok(());
+    }
+    let path = sync_index_dir()?.join(index_filename(&ours.local_path, &ours.remote_path));
+    let mut conn = intent_connection()?;
+    // The reservation every publisher holds: nobody writes between the read
+    // and the write.
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())?;
+    let mut index = match read_sync_index_file(&path)? {
+        Some(index) => index,
+        None => {
+            let mut index = SyncIndex::new(ours.local_path.clone(), ours.remote_path.clone());
+            index.profile_id = ours.profile_id.clone();
+            index.dav_folder = ours.dav_folder.clone();
+            index
+        }
+    };
+    if !history_serves(index.profile_id.as_deref(), ours.profile_id.as_deref())
+        || !history_serves_dav_folder(index.dav_folder.as_deref(), dav_folder)
+    {
+        return Ok(());
+    }
+    // As in every other save: a key only the migration vouches for is not
+    // written back as a baseline.
+    let unverified = std::mem::take(&mut index.unverified_keys);
+    index.files.retain(|key, _| !unverified.contains(key));
+    index
+        .cloud_receipts
+        .retain(|key, _| !unverified.contains(key));
+    index.withheld_keys.retain(|key| !unverified.contains(key));
+    for (key, entry) in unsent {
+        index.cloud_receipts.remove(&key);
+        index.files.insert(key, entry);
+    }
+    index.last_sync = Utc::now();
+    atomic_write(&path, &index_file_bytes(index)?)?;
+    tx.commit().map_err(|e| e.to_string())
 }
 
 /// Like [`save_sync_index_with_intents`], with optional
