@@ -555,6 +555,9 @@ export const CloudPanel: React.FC<CloudPanelProps> = ({ isOpen, onClose, onOpenS
                 `Synced: ↑${result.uploaded} ↓${result.downloaded} files`
             );
         }
+        // A background sync moved last_sync too; a closed panel reads it when
+        // it opens again.
+        if (isOpen) void loadConfig(true);
     });
 
     useTauriListener<{ provider: string; reason: string; message: string }>('cloud-reauth-required', (event) => {
