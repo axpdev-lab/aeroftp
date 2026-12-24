@@ -71,8 +71,17 @@ export const importedServerProfile = (
 export interface CommitOutcome {
     added: number;
     updated: number;
-    error?: string;
+    /** Why nothing was imported, as the text to show in the user's language. */
+    error?: { key: string; params?: Record<string, string> };
 }
+
+/** The refusals of a write that have a text of their own. The rest is shown as it came. */
+const writeError = (e: unknown): CommitOutcome['error'] => {
+    const reason = e instanceof Error ? e.message : String(e ?? '');
+    if (reason.includes('ACCOUNT_CHANGED')) return { key: 'settings.bridgeImportAccountChanged' };
+    if (reason.includes('PROFILES_CHANGED')) return { key: 'settings.bridgeImportProfilesChanged' };
+    return { key: 'settings.bridgeImportFailed', params: { error: reason } };
+};
 
 /** A plain remote and its Crypt view can share the same account. */
 export const bridgeProfileKey = (s: Pick<ServerProfile, 'host' | 'port' | 'username' | 'protocol' | 'initialPath' | 'aeroCryptOverlay'>): string =>
@@ -123,7 +132,7 @@ export async function appendImportedProfiles(
     // for it, so an unavailable read is a failure here, not a false
     // account-changed refusal.
     if (expectedUserId !== undefined && (userId ?? null) !== expectedUserId) {
-        throw new Error('The active account changed during the import, so the profiles were not saved. Make the account you imported into the active one again and import the same file again.');
+        throw new Error('ACCOUNT_CHANGED: the active account changed during the import; nothing was saved');
     }
     const removing = removeKeys !== undefined && removeKeys.size > 0;
     // Nothing to store (every profile skipped, nothing to replace): the list is
@@ -137,7 +146,7 @@ export async function appendImportedProfiles(
             throw new Error(`Two profiles of this import share the id ${server.id}, so nothing was written.`);
         }
         if (baseIds.has(server.id)) {
-            throw new Error(`Profile ${server.id} was saved by another window during the import, so nothing was written.`);
+            throw new Error(`PROFILES_CHANGED: profile ${server.id} was saved by another window during the import; nothing was saved`);
         }
         seen.add(server.id);
     }
@@ -200,7 +209,7 @@ export async function commitImportedServers(
             return {
                 added: 0,
                 updated: 0,
-                error: 'The active account changed since the scan, so nothing was removed or saved. Make the scanned account the active one again and import the same file again.',
+                error: { key: 'settings.bridgeImportAccountChanged' },
             };
         }
         commitUserId = read.userId ?? null;
@@ -208,7 +217,7 @@ export async function commitImportedServers(
         return {
             added: 0,
             updated: 0,
-            error: 'Import failed. The saved profiles could not be read, so nothing was changed.',
+            error: { key: 'settings.bridgeImportUnreadable' },
         };
     }
 
@@ -223,7 +232,7 @@ export async function commitImportedServers(
         return {
             added: 0,
             updated: 0,
-            error: `Import failed. No changes were made. ${String(e ?? '')}`,
+            error: writeError(e),
         };
     }
 

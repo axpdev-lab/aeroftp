@@ -120,13 +120,14 @@ describe('BridgeSourcePanel confirmImport', () => {
         const { context, onImport, commit } = fixture();
         const scans = context.scans as ReturnType<typeof createScanSettler>;
         await scans.track('scan-1');
+        context.t = (key: string, params?: Record<string, string>) => [key, params?.error].join(' ');
         const { confirmImport } = await panel(context);
-
-        commit.mockResolvedValueOnce({ added: 0, updated: 0, error: 'vault write failed' });
+        commit.mockResolvedValueOnce({ added: 0, updated: 0, error: { key: 'settings.bridgeImportFailed', params: { error: 'vault write failed' } } });
         await confirmImport();
         expect(onImport).not.toHaveBeenCalled();
         expect(scans.isCommitted()).toBe(false);
-        expect(context.setError).toHaveBeenCalledWith('vault write failed');
+        // In the user's language: the panel shows what the key says.
+        expect(context.setError).toHaveBeenCalledWith('settings.bridgeImportFailed vault write failed');
 
         await confirmImport();
         expect(onImport).toHaveBeenCalledTimes(1);
