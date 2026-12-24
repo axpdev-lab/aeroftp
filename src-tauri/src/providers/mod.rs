@@ -78,6 +78,7 @@ pub mod s3;
 pub(crate) mod s3_delta;
 pub mod s3_delta_baseline;
 pub mod s3_delta_plan;
+pub(crate) mod s3_vendor_limits;
 pub mod scp;
 pub mod served_file;
 pub mod server_copy_progress;
@@ -2648,6 +2649,11 @@ pub struct TransferOptimizationHints {
     pub multipart_threshold: u64,
     pub multipart_part_size: u64,
     pub multipart_max_parallel: u8,
+    /// Most parts one multipart upload may carry when the provider allows
+    /// fewer than the 10000 of the S3 specification (Scaleway: 1000). `None`
+    /// means the specification limit. The DAG grows the part size to stay
+    /// within it, as the legacy upload path does.
+    pub multipart_max_parts: Option<u64>,
     pub supports_resume_download: bool,
     pub supports_resume_upload: bool,
     pub supports_range_download: bool,
@@ -2682,6 +2688,7 @@ impl Default for TransferOptimizationHints {
             multipart_threshold: 0,
             multipart_part_size: 0,
             multipart_max_parallel: 1,
+            multipart_max_parts: None,
             supports_resume_download: false,
             supports_resume_upload: false,
             supports_range_download: false,
