@@ -115,6 +115,8 @@ describe('the queue of an account', () => {
 });
 
 describe('a folder still running when another account comes in', () => {
+    /** What the window was told: log lines, cards and refreshes. */
+    const told: string[] = [];
     const emit = (event_type: string, transfer_id: string, filename: string, path?: string) => act(async () => {
         listeners.get('transfer_event')!({ payload: { event_type, transfer_id, filename, path, direction: 'download' } });
     });
@@ -124,12 +126,13 @@ describe('a folder still running when another account comes in', () => {
         const Window = () => {
             queue = useTransferQueue();
             useTransferEvents({
-                t: (key: string) => key, activityLog: { updateEntry: vi.fn() }, humanLog: { logStart: () => 'log', logRaw: () => 'log' },
-                transferQueue: queue, notify: quiet, setActiveTransfer: () => undefined, loadRemoteFiles: () => undefined,
-                loadLocalFiles: () => undefined, currentLocalPath: '/home/a', currentRemotePath: '/a',
+                t: (key: string) => key, activityLog: { updateEntry: () => told.push('log') }, humanLog: { logStart: () => told.push('log'), logRaw: () => told.push('log') },
+                transferQueue: queue, notify: quiet, setActiveTransfer: () => told.push('card'), loadRemoteFiles: () => told.push('refresh'),
+                loadLocalFiles: () => told.push('refresh'), currentLocalPath: '/home/a', currentRemotePath: '/a',
             } as unknown as Parameters<typeof useTransferEvents>[0]);
             return null;
         };
+        told.length = 0;
         await act(async () => root.render(createElement(Window)));
         await change(() => queue.setAccount(ANNA));
     });
@@ -138,6 +141,25 @@ describe('a folder still running when another account comes in', () => {
     const reach = async (transfer: string, from: number, to: number) => {
         for (let n = from; n <= to; n += 1) await emit('file_start', `${transfer}-${n}`, `f${n}`, `/a/photos/f${n}`);
     };
+
+    it('tells the window of the next account nothing, and its row still ends', async () => {
+        let folder = '';
+        await change(() => { folder = queue.addItem('photos', '/a/photos', 0, 'download'); });
+        await emit('start', 'dl-folder-1', 'photos', '/a/photos');
+        await reach('dl-folder-1', 1, 2);
+        expect(told, 'setup: its own account is told').toContain('log');
+
+        await change(() => queue.setAccount(BRUNO));
+        told.length = 0;
+        await reach('dl-folder-1', 3, 4);
+        await emit('file_error', 'dl-folder-1-4', 'f4', '/a/photos/f4');
+        await emit('complete', 'dl-folder-1', 'photos', '/a/photos');
+        expect(told).toEqual([]);
+        expect(status(folder)).toBe('completed');
+
+        await emit('start', 'dl-folder-2', 'photos', '/b/photos');
+        expect(told).toContain('log');
+    });
 
     it('keeps every file it reaches for the account that started it, also on a retry', async () => {
         let folder = '';
@@ -271,5 +293,86 @@ describe('App', () => {
         const wiring = block('  }, [vaultBootComplete, isAppLocked, accountLockState, showAccountQueue]);', '  // TQ-7c smart resume');
         expect(wiring).toContain('?.accountChanged) void showAccountQueue()');
         expect(app).toContain('items={transferQueue.visibleItems}');
+    });
+
+    /** The tab list of App, with its close and its account check, over a backend
+     *  that has one account active. */
+    async function tabs(closes = true) {
+        const backend = { account: ANNA, calls: [] as string[], refusals: 0 };
+        let all: { id: string; account?: number }[] = [];
+        let account: number | undefined;
+        const context: Record<string, unknown> = {
+            useLatestCallback: (run: unknown) => run, useCallback: (run: unknown) => run, useRef: (current: unknown) => ({ current }),
+            React: { useRef: (current: unknown) => ({ current }) },
+            useMemo: (run: () => unknown) => run(),
+            useState: (first: unknown) => Array.isArray(first)
+                ? [all, (next: unknown) => { all = typeof next === 'function' ? next(all) : next as typeof all; }]
+                : [account, (next: number) => { account = next; }],
+            getUnlockStatus: async () => ({ activeUserId: backend.account }),
+            invoke: vi.fn(async (command: string, args?: { expectedGeneration?: number }) => {
+                if (command.endsWith('_generation')) return command.startsWith('provider') ? 7 : 3;
+                backend.calls.push(`${command} ${args?.expectedGeneration ?? ''} tabs:${all.length}`);
+                if (command === 'provider_disconnect' && backend.refusals-- > 0) throw new Error('Transfer still in progress; connection or overlay was not changed');
+            }),
+            backendReplacementSeqRef: { current: 4 }, remoteConnectPhaseVersionRef: { current: 1 }, remoteConnectPhaseRef: { current: 'connect' },
+            providerCapsVersionRef: { current: 0 }, fileClipboardRef: { current: {} }, overlayReloadedVaultRef: { current: 'v' },
+            overlayUnlockInFlightRef: { current: true }, devToolsDirtyRef: { current: true }, INITIAL_SCANNING_STATE: {},
+            supersedeOlderConnects: vi.fn(), takeOverActiveSession: vi.fn(), forgetSiteSession: vi.fn(), closeAeroSyncForTornDownSession: vi.fn(),
+            dispatchTransferToast: vi.fn(), activityLog: { clear: vi.fn() }, logger: { warn: vi.fn() }, aeroVaultOverlaySession: null,
+            confirmDialog: { onCancel: vi.fn() }, deltaEligibilityPrompt: null, gitHubSyncWarning: null, hostKeyDialog: { resolve: vi.fn() }, folderOverwriteDialog: {},
+        };
+        const list = block('  const [tabsAccount, setTabsAccount]', '  const [activeSessionId, setActiveSessionId]');
+        const close = block('  const closeForAccountChange = useLatestCallback', '  // Asks which account is in the window');
+        const follow = block('  const accountAskRef =', '  React.useEffect(() => {\n    if (vaultBootComplete && !isAppLocked && accountLockState === \'ready\') void followAccount');
+        const setters = new Set(close.match(/\bset[A-Z]\w+/g));
+        for (const name of setters) if (!['setAllSessions', 'setTabsAccount'].includes(name)) context[name] = vi.fn();
+        const page = await compile(`${list}\n${closes ? close : 'const closeForAccountChange = async () => undefined;'}\n${follow}`, '{ setSessions, followAccount }', context);
+        const shownTabs = async () => (await compile(list, 'sessions', context) as { id: string }[]).map(tab => tab.id);
+        const open = (id: string, connectedAt: number) => page.setSessions((prev: object[]) => [...prev, { id, connectedAt }]);
+        return { backend, context, page, open, shownTabs, held: () => all.map(tab => tab.id) };
+    }
+
+    it('closes the tabs of an account, then its connection, when another one comes in', async () => {
+        const { backend, context, page, open, held } = await tabs();
+        await page.followAccount();
+        open('of Anna', 4);
+        await page.followAccount();
+        expect(held(), 'a lock and an unlock of the same account keep its tabs').toEqual(['of Anna']);
+        expect(backend.calls).toEqual([]);
+
+        backend.account = BRUNO;
+        backend.refusals = 1;
+        await page.followAccount();
+        expect(held()).toEqual([]);
+        expect(context.setConnectionParams).toHaveBeenCalledWith({ server: '', username: '', password: '' });
+        expect((context.activityLog as { clear: () => void }).clear).toHaveBeenCalledOnce();
+        expect(context.setDevToolsMount).toHaveBeenCalledOnce();
+        // The page went first, and only the connection of then is ended, asked
+        // again when a running transfer held it.
+        expect(backend.calls).toEqual(['provider_disconnect 7 tabs:0', 'provider_disconnect 7 tabs:0', 'disconnect_ftp 3 tabs:0']);
+
+        open('late, of Anna', 4);
+        open('of Bruno', 5);
+        expect(held()).toEqual(['of Bruno']);
+    });
+
+    it('does not reopen a tab of another account that was left open', async () => {
+        const { backend, context, page, open, held } = await tabs(false);
+        await page.followAccount();
+        open('of Anna', 4);
+        backend.account = BRUNO;
+        await page.followAccount();
+        open('of Bruno', 4);
+        expect(held(), 'setup: nothing closed the tab').toEqual(['of Anna', 'of Bruno']);
+        const list = block('  const [tabsAccount, setTabsAccount]', '  const [activeSessionId, setActiveSessionId]');
+        const switchTo = await compile(`${list}\n${block('  const switchSession = async (', '    // Once the switch has started replacing the backend')}\n return true; };`, 'switchSession', {
+            ...context, activeSessionId: null, showRemotePanel: true, ConnectScope: class { assert() { return undefined; } },
+        });
+        expect(await switchTo('of Bruno')).toBe(true);
+        expect(await switchTo('of Anna')).toBe(false);
+    });
+
+    it('mounts the terminals anew for the next account, which ends their sessions', () => {
+        expect(app).toMatch(/<DevToolsV2\s+key=\{devToolsMount\}/);
     });
 });

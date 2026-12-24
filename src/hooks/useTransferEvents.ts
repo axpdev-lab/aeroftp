@@ -99,6 +99,26 @@ interface UseTransferEventsOptions {
   onBatchProgress?: (snap: BatchProgressSnapshot | null) => void;
 }
 
+/** The options of a transfer of an account that is not in the window: its
+ *  queue alone. */
+const quietOptions = (options: UseTransferEventsOptions): UseTransferEventsOptions => {
+  const nothing = () => '';
+  const silent = <T extends object>(target: T): T => new Proxy(target, { get: () => nothing });
+  return {
+    t: options.t,
+    transferQueue: options.transferQueue,
+    maxChannels: options.maxChannels,
+    currentLocalPath: options.currentLocalPath,
+    currentRemotePath: options.currentRemotePath,
+    activityLog: silent(options.activityLog),
+    humanLog: silent(options.humanLog),
+    notify: silent(options.notify),
+    setActiveTransfer: nothing,
+    loadRemoteFiles: nothing,
+    loadLocalFiles: nothing,
+  };
+};
+
 // `<batchId>-<n>`: the id registerFileBatchRows gives a batch's n-th file.
 const isBatchChildId = (key: string, batchId: string): boolean =>
   key.startsWith(`${batchId}-`) && /^\d+$/.test(key.slice(batchId.length + 1));
@@ -239,8 +259,10 @@ export function useTransferEvents(options: UseTransferEventsOptions) {
     // An ordinary transfer's card and active state, held back while a server
     // copy owns the card: its own refs keep running, and the copy's terminal
     // event hands the card back.
+    let quiet = false;
+    const toastOut = (state: TransferToastState | null) => { if (!quiet) dispatchTransferToast(state); };
     const dispatchToast = (state: TransferToastState | null) => {
-      if (!serverCopyCard.current) dispatchTransferToast(state);
+      if (!serverCopyCard.current) toastOut(state);
     };
     const setActiveTransferUnlessCopying = (transfer: TransferProgress | null) => {
       if (!serverCopyCard.current) optRef.current.setActiveTransfer(transfer);
@@ -566,13 +588,36 @@ export function useTransferEvents(options: UseTransferEventsOptions) {
       // batch: the event is unkeyed at the channel level, so correlate on the
       // batch_id the backend now stamps onto it.
       if (snap.batch_id && snap.batch_id !== activeToastBatchId.current) return;
+      if (snap.batch_id && accountOfTransfer(snap.batch_id) !== optRef.current.transferQueue.rowAccount) return;
       // Only meaningful while an aggregate (folder/batch) toast is showing.
       if (!toastSummaryRef.current?.total_files) return;
       toastBatchBytesRef.current = { total: snap.bytes_total, completed: snap.bytes_transferred };
       optRef.current.onBatchProgress?.(snap);
     });
 
+    // A transfer that goes on after another account came in still keeps its
+    // rows up to date, and tells the window nothing: no log line, card, notice
+    // or refresh names a file of the previous account.
     const unlisten = listen<TransferEvent>('transfer_event', (event) => {
+      const live = optRef.current;
+      const { event_type, transfer_id } = event.payload;
+      if (event_type === 'start' || event_type === 'delete_start') {
+        transferAccounts.current.set(transfer_id, live.transferQueue.rowAccount);
+        if (transferAccounts.current.size > 250) {
+          const [oldest] = transferAccounts.current.keys();
+          transferAccounts.current.delete(oldest);
+        }
+      }
+      quiet = accountOfTransfer(transfer_id) !== live.transferQueue.rowAccount;
+      if (quiet) optRef.current = quietOptions(live);
+      try {
+        onTransferEvent(event);
+      } finally {
+        optRef.current = live;
+        quiet = false;
+      }
+    });
+    const onTransferEvent = (event: { payload: TransferEvent }) => {
       const { t, activityLog, humanLog, transferQueue, notify } = optRef.current;
       const setActiveTransfer = setActiveTransferUnlessCopying;
       const data = event.payload;
@@ -634,7 +679,7 @@ export function useTransferEvents(options: UseTransferEventsOptions) {
           serverCopyCard.current = summary;
           serverCopyCards.current.set(summary.transfer_id, summary);
           optRef.current.setActiveTransfer(summary);
-          dispatchTransferToast({ summary });
+          toastOut({ summary });
         };
         if (data.event_type === 'start') {
           // From here the copy's own events write and close its Activity Log
@@ -737,7 +782,7 @@ export function useTransferEvents(options: UseTransferEventsOptions) {
               emitToastState();
             } else {
               optRef.current.setActiveTransfer(null);
-              dispatchTransferToast(null);
+              toastOut(null);
             }
           }
         }
@@ -841,10 +886,6 @@ export function useTransferEvents(options: UseTransferEventsOptions) {
           i.filename === data.filename && (i.status === 'pending' || i.status === 'transferring'));
         const queueItem = waiting.find(i => i.account === transferQueue.rowAccount) ?? waiting[0];
         transferAccounts.current.set(data.transfer_id, queueItem ? queueItem.account : transferQueue.rowAccount);
-        if (transferAccounts.current.size > 250) {
-          const [oldest] = transferAccounts.current.keys();
-          transferAccounts.current.delete(oldest);
-        }
         // A folder command (`-folder-`) and a file batch (`-files-`) start
         // a row for many files; every other `start` is one file's.
         if (data.transfer_id.includes('-folder-') || data.transfer_id.includes('-files-')) {
@@ -1517,7 +1558,7 @@ export function useTransferEvents(options: UseTransferEventsOptions) {
           humanLog.logRaw('activity.delete_error', 'ERROR', { location: loc, filename: data.message || t('errors.unknown') }, 'error');
         }
       }
-    });
+    };
     const disposeUnlisten = guardedUnlisten(unlisten);
     const disposeBatchStarted = guardedUnlisten(unlistenBatchStarted);
     const disposeBatchProgress = guardedUnlisten(unlistenBatchProgress);

@@ -784,6 +784,13 @@ type LaunchConnectOpts = {
 const listedFolder = (response: FileListResponse): string =>
   (response as FileListResponse & { display_current_path?: string }).display_current_path || response.current_path;
 
+/** An open tab and the account that opened it. */
+type OwnedSession = FtpSession & {
+  account: number | null | undefined;
+  /** The backend replacements ended when its connect returned. */
+  connectedAt?: number;
+};
+
 const App: React.FC = () => {
   // Mouse Back button (button code 3) → synthetic Escape, so any open
   // modal / dialog / dropdown closes via its existing Esc handler. See
@@ -1055,8 +1062,28 @@ const App: React.FC = () => {
   // open. Code that runs in a session reads `liveConnectionParams` below.
   const [connectionParams, setConnectionParams] = useState<ConnectionParams>({ server: '', username: '', password: '' });
   // Multi-Session Tabs (Hybrid Cache Architecture)
-  const [sessions, setSessions] = useState<FtpSession[]>([]);
+  // The account the window shows, `undefined` until it is known, and the tabs
+  // with the account that opened each. A tab holds its sign-in, so only its
+  // account sees it and can reopen it: `sessions` are those of the account in
+  // the window, also if another one's were not closed when it changed.
+  const [tabsAccount, setTabsAccount] = useState<number | null | undefined>(undefined);
+  const tabsAccountRef = useRef<number | null | undefined>(undefined);
+  const [allSessions, setAllSessions] = useState<OwnedSession[]>([]);
+  const sessions = useMemo(() => allSessions.filter(tab => tab.account === tabsAccount), [allSessions, tabsAccount]);
+  // `backendReplacementSeqRef` when the account in the window came in: a tab
+  // whose connect ended before is of the previous one, and is not added.
+  const accountSinceRef = useRef(0);
+  const setSessions = useCallback((update: SetStateAction<FtpSession[]>) => {
+    const account = tabsAccountRef.current;
+    const since = accountSinceRef.current;
+    setAllSessions(prev => (typeof update === 'function' ? update(prev) : update)
+      .filter(tab => 'account' in tab || ((tab as Partial<OwnedSession>).connectedAt ?? since) >= since)
+      .map(tab => 'account' in tab ? tab as OwnedSession : { ...tab, account }));
+  }, []);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
+  // Moves on when another account comes in: DevTools is mounted anew, which
+  // ends its terminals with their sessions.
+  const [devToolsMount, setDevToolsMount] = useState(0);
   // The params of the connection on screen: the active session's, else the
   // form (before a connect, during one from the servers screen, and on the
   // AeroCloud tab, which has no session). See resolveLiveConnectionParams.
@@ -10468,6 +10495,7 @@ const App: React.FC = () => {
       // never re-read from the live map, which a concurrent connect of the
       // same profile may have written meanwhile (review on #1712, M12).
       scanCapture,
+      ...(replacedAt && { connectedAt: replacedAt.replacements }),
     };
     // Reset global sync state for the new session, when it becomes the live
     // one: a stale tab leaves the live connection's settings alone.
@@ -13446,6 +13474,191 @@ const App: React.FC = () => {
     window.addEventListener(PROFILES_CHANGED_EVENT, onProfilesChanged);
     return () => window.removeEventListener(PROFILES_CHANGED_EVENT, onProfilesChanged);
   }, [showAccountQueue]);
+
+  /** Another account came in: the window starts as new for it. The page goes
+   *  first, the tabs with their sign-ins included, then the connection: a
+   *  transfer still running can hold the connection for a while, and nothing
+   *  of the previous account may show meanwhile. Transfers already running go
+   *  on, in the queue of their account. */
+  const closeForAccountChange = useLatestCallback(async () => {
+    // Asked before anything is awaited: the connection to end is the one of
+    // now, never one the new account opens meanwhile.
+    const generations = Promise.all([
+      invoke<number>('provider_connection_generation'),
+      invoke<number>('ftp_connection_generation'),
+    ]);
+    const vaults = new Set([aeroVaultOverlaySession, ...allSessions.map(session => session.aeroVaultOverlaySession)]
+      .map(vault => vault?.sessionId).filter((id): id is string => !!id));
+
+    // A connect still in flight is of the previous account: it installs nothing.
+    void supersedeOlderConnects(++remoteConnectPhaseVersionRef.current);
+    remoteConnectPhaseRef.current = false;
+    // Nor does one that ended just now make its tab the live one.
+    accountSinceRef.current = ++backendReplacementSeqRef.current;
+    takeOverActiveSession();
+    providerCapsVersionRef.current++;
+
+    // Who waits on an open question gets the answer of its Cancel.
+    confirmDialog?.onCancel?.();
+    deltaEligibilityPrompt?.onCancel();
+    gitHubSyncWarning?.resolve('cancel');
+    hostKeyDialog.resolve?.(false);
+    folderOverwriteDialog.resolve?.({ action: 'cancel', applyToAll: false });
+    setHostKeyDialog({ visible: false, info: null, host: '', port: 22, resolve: null });
+    setFolderOverwriteDialog(prev => ({ ...prev, isOpen: false, resolve: null }));
+
+    allSessions.forEach(session => forgetSiteSession(session.id));
+    fileClipboardRef.current = null;
+    overlayReloadedVaultRef.current = null;
+    overlayUnlockInFlightRef.current = false;
+    devToolsDirtyRef.current = false;
+    closeAeroSyncForTornDownSession();
+    dispatchTransferToast(null);
+    setAllSessions([]);
+    setConnectionParams({ server: '', username: '', password: '' });
+    setQuickConnectDirs({ remoteDir: '', localDir: '' });
+    setCurrentRemotePath('/');
+    setLockedFiles(new Map());
+    setExportImportServers([]);
+    setGitHubBranches([]);
+    setScanningState(INITIAL_SCANNING_STATE);
+    setActivePanel('local');
+    setShowZohoTrash(false);
+    setShowJottaTrash(false);
+    setShowMegaTrash(false);
+    setShowGDriveTrash(false);
+    setShowBoxTrash(false);
+    setShowDropboxTrash(false);
+    setShowOneDriveTrash(false);
+    setShowFileLuTrash(false);
+    setShowKoofrTrash(false);
+    setShowInternxtTrash(false);
+    setShowOpenDriveTrash(false);
+    setShowYandexTrash(false);
+    setShowPCloudTrash(false);
+    setShowKDriveTrash(false);
+    setShowAzureTrash(false);
+    setShowNextcloudTrash(false);
+    setShowSiteCommand(false);
+    setShowMcpDialog(false);
+    setShowExportImport(false);
+    setShowConnectUrlModal(false);
+    setShowMountManager(false);
+    setShowVaultPanel(false);
+    setShowCryptomatorBrowser(false);
+    setShowCrossProfilePanel(false);
+    setShowGitHubReleaseBrowser(false);
+    setShowGitLabReleaseBrowser(false);
+    setShowGitHubPages(false);
+    setShowGitHubActions(false);
+    setHasGitHubPages(false);
+    setHasActiveGitHubActions(false);
+    setShowFilenNotes(false);
+    setShowCommandPalette(false);
+    setQuickLookOpen(false);
+    setStillConnecting(false);
+    setHasClipboard(false);
+    setShowRemotePanel(false);
+    setDevToolsOpen(false);
+    setPermissionsDialog(null);
+    setConfirmDialog(null);
+    setPendingUnifiedTransferPlan(null);
+    setDeltaEligibilityPrompt(null);
+    setInputDialog(null);
+    setArchivePasswordDialog(null);
+    setKeystoreImportResult(null);
+    setZohoShareLinksDialog(null);
+    setGitHubCommitDialog(null);
+    setBatchRenameDialog(null);
+    setInlineRename(null);
+    setPropertiesDialog(null);
+    setMultiPropertiesDialog(null);
+    setRemoteSyncResult(null);
+    setCanaryResult(null);
+    setShowRcloneCryptUnlock(null);
+    setShowAeroCryptUnlock(null);
+    setRcloneCryptVaultId(null);
+    setAeroCryptVaultId(null);
+    setRcloneCryptImportBanner(null);
+    setBadgeRecoveryKit(null);
+    setBadgeKeyslots(null);
+    setPendingOverlayUnlock(null);
+    setLockedOverlayProfile(null);
+    setCryptOverlayOwner(null);
+    setArchiveBrowserState(null);
+    setCommentsTarget(null);
+    setBoxCollabTarget(null);
+    setObjectTierTarget(null);
+    setBoxTagsTarget(null);
+    setNextcloudTrashOwner(null);
+    setShareLinkDialog(null);
+    setFileLuFolderSettingsDialog(null);
+    setFileLuRemoteUploadDialog(null);
+    setGitHubRepoInfo(null);
+    setGitHubSyncWarning(null);
+    setCompressDialogState(null);
+    setCryptomatorCreateDialog(null);
+    setSyncNavDialog(null);
+    setTwoFactorPrompt(null);
+    setTotpAutoRetry(null);
+    setConnectingProfileId(null);
+    setLastSelectedRemoteIndex(null);
+    setDevToolsPreviewFile(null);
+    setActiveTransfer(null);
+    setActiveBatchSnapshot(null);
+    setExportImportBridgeFile(null);
+    setExportImportAccountId(null);
+    setDevToolsMount(mount => mount + 1);
+    setShowConnectionScreen(true);
+    activityLog.clear();
+
+    try {
+      const [provider, ftp] = await generations;
+      for (;;) {
+        try {
+          await invoke('provider_disconnect', { expectedGeneration: provider });
+          break;
+        } catch (error) {
+          // The backend waited for a running transfer in vain: ask again. Once
+          // another connection is in its place it answers at once.
+          if (!String(error).includes('Transfer still in progress')) throw error;
+        }
+      }
+      await invoke('disconnect_ftp', { expectedGeneration: ftp });
+    } catch (error) {
+      logger.warn('[closeForAccountChange] the connection was not closed', error);
+    }
+    for (const sessionId of vaults) {
+      await invoke('aerovault_overlay_lock', { sessionId }).catch(error => {
+        logger.warn('[closeForAccountChange] the vault was not locked', error);
+      });
+    }
+  });
+
+  // Asks which account is in the window, and closes what another one left
+  // open. A lock and an unlock of the same account change nothing.
+  const accountAskRef = React.useRef(0);
+  const followAccount = useLatestCallback(async () => {
+    const ask = ++accountAskRef.current;
+    const account = await getUnlockStatus().then(status => status.activeUserId ?? null, () => undefined);
+    if (ask !== accountAskRef.current || account === tabsAccountRef.current) return;
+    const first = tabsAccountRef.current === undefined;
+    tabsAccountRef.current = account;
+    setTabsAccount(account);
+    // Opened before the first account was known: they are its own.
+    if (first) setAllSessions(prev => prev.map(tab => tab.account === undefined ? { ...tab, account } : tab));
+    else await closeForAccountChange();
+  });
+  React.useEffect(() => {
+    if (vaultBootComplete && !isAppLocked && accountLockState === 'ready') void followAccount();
+  }, [vaultBootComplete, isAppLocked, accountLockState, followAccount]);
+  React.useEffect(() => {
+    const onProfilesChanged = (event: Event) => {
+      if ((event as CustomEvent<{ accountChanged?: boolean }>).detail?.accountChanged) void followAccount();
+    };
+    window.addEventListener(PROFILES_CHANGED_EVENT, onProfilesChanged);
+    return () => window.removeEventListener(PROFILES_CHANGED_EVENT, onProfilesChanged);
+  }, [followAccount]);
 
   // TQ-7c smart resume: ensure the journal profile is live (auto-connect with
   // confirm when needed), then fire the stored retry callbacks. Never starts a
@@ -25628,6 +25841,7 @@ const App: React.FC = () => {
 
         {/* DevTools V2 - Responsive Column Layout (at bottom, below ActivityLog) */}
         <DevToolsV2
+          key={devToolsMount}
           isOpen={devToolsOpen}
           registerGuiTools={registerGuiTools}
           onGuiToolsState={setGuiToolsState}
