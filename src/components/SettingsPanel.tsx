@@ -391,12 +391,13 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ isOpen, isAppLocke
     const settingsDraft = useRef<AppSettings>(defaultSettings);
     useLayoutEffect(() => { settingsDraft.current = settings; }, [settings]);
     const panelOpen = useRef(isOpen);
-    // Which opening this is: a save closes only the one it was started in.
+    // Which opening, or request while open, this is: a save closes only the one
+    // it was started in.
     const panelOpening = useRef(0);
     useLayoutEffect(() => {
         panelOpen.current = isOpen;
         if (isOpen) panelOpening.current++;
-    }, [isOpen]);
+    }, [isOpen, openRequest]);
     const settingsLoadRevision = useRef(0);
     const [portableMode, setPortableMode] = useState<boolean | null>(null);
     // Install source from portable_info; 'msix' drives the StartupTask commands
@@ -608,8 +609,19 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ isOpen, isAppLocke
     // button (after the OS dialog) and by the file-association deep link
     // so a double-clicked .aeroftp-keystore reaches the same import /
     // key-entry UI. Reading metadata is what renders that screen.
+    const keystoreFileRef = useRef<string | null>(null);
+    useLayoutEffect(() => { keystoreFileRef.current = keystoreImportFilePath; }, [keystoreImportFilePath]);
+    const keystoreLoadRef = useRef(0);
     const loadKeystoreFromPath = useCallback(async (path: string) => {
+        const load = ++keystoreLoadRef.current;
         setKeystoreMessage(null);
+        // Another file, or its password, must not stay ready to import while
+        // this one is read, or if it cannot be read.
+        if (keystoreFileRef.current !== path) {
+            setKeystoreMetadata(null);
+            setKeystoreImportFilePath(null);
+            setKeystoreImportPassword('');
+        }
         try {
             const meta = await invoke<{
                 exportDate: string;
@@ -623,10 +635,11 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ isOpen, isAppLocke
                     configEntries: number;
                 };
             }>('read_keystore_metadata', { filePath: path });
+            if (load !== keystoreLoadRef.current) return;
             setKeystoreMetadata(meta);
             setKeystoreImportFilePath(path);
         } catch (err) {
-            setKeystoreMessage({ type: 'error', text: String(err) });
+            if (load === keystoreLoadRef.current) setKeystoreMessage({ type: 'error', text: String(err) });
         }
     }, []);
 
@@ -644,8 +657,9 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ isOpen, isAppLocke
             // Reveal the inline keystore panel: a double-clicked .aeroftp-keystore
             // arrives for import, so the #270 reveal-inline gate must be open.
             setKeystoreAction('import');
-            // The same file asked for again keeps what was typed for it.
-            if (keystoreDeepLinkRef.current !== initialKeystoreImportPath) {
+            // The same file asked for again keeps what was typed for it, unless
+            // it is no longer the one selected here.
+            if (keystoreDeepLinkRef.current !== initialKeystoreImportPath || keystoreFileRef.current !== initialKeystoreImportPath) {
                 keystoreDeepLinkRef.current = initialKeystoreImportPath;
                 void loadKeystoreFromPath(initialKeystoreImportPath);
             }

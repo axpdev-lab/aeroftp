@@ -1186,7 +1186,7 @@
             "resumeRecords": "Genoptagelsesposter",
             "resumeRecordsDesc": "Afbrudte multipart-overførsler gemmer en lille post, så de kan genoptages. Lageret har en øvre grænse, så den ældste overførsel, der kan genoptages, kasseres når det fyldes. Frigør plads ved at slette en server, du ikke længere bruger.",
             "resumeRecordsEmpty": "Der er ingen gemte afbrudte overførsler.",
-            "resumeUnknownS3": "S3-server, som ingen af dine gemte profiler bruger",
+            "resumeUnknownS3": "S3-server, som ingen gemt profil på denne konto bruger",
             "resumeColumnDestination": "Destination",
             "resumeColumnRecords": "Poster",
             "resumeForget": "Glem denne destination",

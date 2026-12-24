@@ -1186,7 +1186,7 @@
             "resumeRecords": "Zapisi nastavka",
             "resumeRecordsDesc": "Prekinuti višedijelni prijenosi čuvaju mali zapis kako bi se mogli nastaviti. Pohrana ima gornju granicu, pa se pri popunjavanju odbacuje najstariji prijenos koji se može nastaviti. Oslobodite prostor brisanjem poslužitelja koji više ne koristite.",
             "resumeRecordsEmpty": "Nema pohranjenih prekinutih prijenosa.",
-            "resumeUnknownS3": "S3 poslužitelj koji ne koristi nijedan od vaših spremljenih profila",
+            "resumeUnknownS3": "S3 poslužitelj koji ne koristi nijedan spremljeni profil ovog računa",
             "resumeColumnDestination": "Odredište",
             "resumeColumnRecords": "Zapisi",
             "resumeForget": "Zaboravi ovo odredište",

@@ -1186,7 +1186,7 @@
             "resumeRecords": "Registres de represa",
             "resumeRecordsDesc": "Les transferències multipart interrompudes guarden un petit registre per poder reprendre's. El magatzem té un límit, així que la transferència reprenible més antiga es descarta quan s'omple. Faci lloc esborrant un servidor que ja no faci servir.",
             "resumeRecordsEmpty": "No hi ha transferències interrompudes desades.",
-            "resumeUnknownS3": "Servidor S3 que no utilitza cap dels seus perfils desats",
+            "resumeUnknownS3": "Servidor S3 que no utilitza cap perfil desat d'aquest compte",
             "resumeColumnDestination": "Destinació",
             "resumeColumnRecords": "Registres",
             "resumeForget": "Oblida aquesta destinació",

@@ -1186,7 +1186,7 @@
             "resumeRecords": "Jätkamiskirjed",
             "resumeRecordsDesc": "Katkenud mitmeosalised ülekanded hoiavad väikest kirjet, et neid saaks jätkata. Hoidlal on ülempiir, seega täitumisel visatakse kõrvale vanim jätkatav ülekanne. Vabastage ruumi, kustutades serveri, mida te enam ei kasuta.",
             "resumeRecordsEmpty": "Katkenud ülekandeid ei ole salvestatud.",
-            "resumeUnknownS3": "S3-server, mida ükski teie salvestatud profiilidest ei kasuta",
+            "resumeUnknownS3": "S3-server, mida ükski selle konto salvestatud profiil ei kasuta",
             "resumeColumnDestination": "Sihtkoht",
             "resumeColumnRecords": "Kirjed",
             "resumeForget": "Unusta see sihtkoht",

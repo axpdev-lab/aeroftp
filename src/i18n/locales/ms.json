@@ -1186,7 +1186,7 @@
             "resumeRecords": "Rekod sambung semula",
             "resumeRecordsDesc": "Pemindahan multipart yang terputus menyimpan rekod kecil supaya boleh disambung semula. Storan ini mempunyai had atas, jadi pemindahan tersambung semula yang paling lama akan dibuang apabila penuh. Kosongkan ruang dengan memadam pelayan yang anda tidak gunakan lagi.",
             "resumeRecordsEmpty": "Tiada pemindahan terputus yang disimpan.",
-            "resumeUnknownS3": "Pelayan S3 yang tidak digunakan oleh mana-mana profil anda yang disimpan",
+            "resumeUnknownS3": "Pelayan S3 yang tidak digunakan oleh mana-mana profil yang disimpan dalam akaun ini",
             "resumeColumnDestination": "Destinasi",
             "resumeColumnRecords": "Rekod",
             "resumeForget": "Lupakan destinasi ini",

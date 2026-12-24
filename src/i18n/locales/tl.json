@@ -1186,7 +1186,7 @@
             "resumeRecords": "Mga tala ng pagpapatuloy",
             "resumeRecordsDesc": "Ang mga naantalang multipart na paglilipat ay nag-iingat ng maliit na tala upang maipagpatuloy ang mga ito. May itaas na hangganan ang imbakan, kaya kapag napuno ay itinatapon ang pinakamatandang paglilipat na maaaring ipagpatuloy. Magbakante ng espasyo sa pamamagitan ng pagbura ng server na hindi mo na ginagamit.",
             "resumeRecordsEmpty": "Walang nakaimbak na naantalang paglilipat.",
-            "resumeUnknownS3": "S3 server na hindi ginagamit ng alinman sa iyong mga naka-save na profile",
+            "resumeUnknownS3": "S3 server na hindi ginagamit ng alinmang naka-save na profile ng account na ito",
             "resumeColumnDestination": "Patutunguhan",
             "resumeColumnRecords": "Mga tala",
             "resumeForget": "Kalimutan ang patutunguhang ito",

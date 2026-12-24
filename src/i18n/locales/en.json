@@ -4166,7 +4166,7 @@
             "resumeRecords": "Resume records",
             "resumeRecordsDesc": "Interrupted multipart transfers keep a small record so they can resume. The store is capped, so the oldest resumable transfer is dropped once it fills. Clear a server you no longer use to make room instead.",
             "resumeRecordsEmpty": "No interrupted transfers are stored.",
-            "resumeUnknownS3": "S3 server that none of your saved profiles uses",
+            "resumeUnknownS3": "S3 server that no saved profile of this account uses",
             "resumeColumnDestination": "Destination",
             "resumeColumnRecords": "Records",
             "resumeForget": "Forget this destination",

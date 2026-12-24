@@ -1186,7 +1186,7 @@
             "resumeRecords": "Rekordy wznawiania",
             "resumeRecordsDesc": "Przerwane transfery wieloczęściowe zachowują mały rekord, aby można je było wznowić. Magazyn ma limit, więc po jego zapełnieniu najstarszy wznawialny transfer jest usuwany. Zwolnij miejsce, kasując serwer, którego już nie używasz.",
             "resumeRecordsEmpty": "Brak zapisanych przerwanych transferów.",
-            "resumeUnknownS3": "Serwer S3, którego nie używa żaden z Twoich zapisanych profili",
+            "resumeUnknownS3": "Serwer S3, którego nie używa żaden zapisany profil tego konta",
             "resumeColumnDestination": "Cel",
             "resumeColumnRecords": "Rekordy",
             "resumeForget": "Zapomnij ten cel",

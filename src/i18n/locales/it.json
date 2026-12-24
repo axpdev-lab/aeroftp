@@ -1685,7 +1685,7 @@
             "resumeRecords": "Record di ripresa",
             "resumeRecordsDesc": "I trasferimenti multipart interrotti conservano un piccolo record per poter riprendere. L'archivio ha un tetto, quindi quando si riempie viene scartato il trasferimento riprendibile più vecchio. Libera spazio cancellando un server che non usi più.",
             "resumeRecordsEmpty": "Nessun trasferimento interrotto in archivio.",
-            "resumeUnknownS3": "Server S3 non usato da nessuno dei tuoi profili salvati",
+            "resumeUnknownS3": "Server S3 non usato da nessun profilo salvato di questo account",
             "resumeColumnDestination": "Destinazione",
             "resumeColumnRecords": "Record",
             "resumeForget": "Dimentica questa destinazione",

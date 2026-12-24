@@ -1186,7 +1186,7 @@
             "resumeRecords": "Framhaldsfærslur",
             "resumeRecordsDesc": "Rofnir fjölhluta flutningar geyma litla færslu svo hægt sé að halda þeim áfram. Geymslan hefur efri mörk, svo elsti flutningurinn sem hægt er að halda áfram er felldur niður þegar hún fyllist. Hreinsaðu frekar færslur netþjóns sem þú notar ekki lengur til að losa pláss.",
             "resumeRecordsEmpty": "Engir rofnir flutningar eru geymdir.",
-            "resumeUnknownS3": "S3-þjónn sem ekkert af vistuðu sniðunum þínum notar",
+            "resumeUnknownS3": "S3-þjónn sem ekkert vistað snið á þessum reikningi notar",
             "resumeColumnDestination": "Áfangastaður",
             "resumeColumnRecords": "Færslur",
             "resumeForget": "Gleyma þessum áfangastað",

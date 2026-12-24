@@ -1186,7 +1186,7 @@
             "resumeRecords": "Fortsetzungsdaten",
             "resumeRecordsDesc": "Unterbrochene Multipart-Übertragungen behalten einen kleinen Datensatz, um fortsetzen zu können. Der Speicher ist begrenzt, daher wird die älteste fortsetzbare Übertragung verworfen, sobald er voll ist. Schaffen Sie Platz, indem Sie einen nicht mehr genutzten Server löschen.",
             "resumeRecordsEmpty": "Keine unterbrochenen Übertragungen gespeichert.",
-            "resumeUnknownS3": "S3-Server, den keines Ihrer gespeicherten Profile verwendet",
+            "resumeUnknownS3": "S3-Server, den kein gespeichertes Profil dieses Kontos verwendet",
             "resumeColumnDestination": "Ziel",
             "resumeColumnRecords": "Datensätze",
             "resumeForget": "Dieses Ziel vergessen",

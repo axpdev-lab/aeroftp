@@ -1186,7 +1186,7 @@
             "resumeRecords": "Rekodi za kuendeleza",
             "resumeRecordsDesc": "Uhamishaji wa sehemu nyingi uliokatizwa huhifadhi rekodi ndogo ili uweze kuendelezwa. Hifadhi ina kikomo cha juu, kwa hivyo ikijaa uhamishaji wa zamani zaidi unaoweza kuendelezwa hutupwa. Toa nafasi kwa kufuta seva ambayo hutumii tena.",
             "resumeRecordsEmpty": "Hakuna uhamishaji uliokatizwa uliohifadhiwa.",
-            "resumeUnknownS3": "Seva ya S3 ambayo haitumiwi na wasifu wako wowote uliohifadhiwa",
+            "resumeUnknownS3": "Seva ya S3 ambayo haitumiwi na wasifu wowote uliohifadhiwa wa akaunti hii",
             "resumeColumnDestination": "Lengwa",
             "resumeColumnRecords": "Rekodi",
             "resumeForget": "Sahau lengwa hili",

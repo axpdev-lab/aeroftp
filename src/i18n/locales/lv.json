@@ -1186,7 +1186,7 @@
             "resumeRecords": "Atsākšanas ieraksti",
             "resumeRecordsDesc": "Pārtrauktie vairākdaļu pārsūtījumi saglabā nelielu ierakstu, lai tos varētu atsākt. Krātuvei ir augšējā robeža, tāpēc, kad tā piepildās, vecākais atsākamais pārsūtījums tiek atmests. Atbrīvojiet vietu, dzēšot serveri, kuru vairs nelietojat.",
             "resumeRecordsEmpty": "Nav saglabātu pārtrauktu pārsūtījumu.",
-            "resumeUnknownS3": "S3 serveris, ko neizmanto neviens no jūsu saglabātajiem profiliem",
+            "resumeUnknownS3": "S3 serveris, ko neizmanto neviens šī konta saglabātais profils",
             "resumeColumnDestination": "Galamērķis",
             "resumeColumnRecords": "Ieraksti",
             "resumeForget": "Aizmirst šo galamērķi",

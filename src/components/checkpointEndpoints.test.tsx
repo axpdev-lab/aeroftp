@@ -9,6 +9,7 @@ const invoke = vi.hoisted(() => vi.fn());
 vi.mock('@tauri-apps/api/core', () => ({ invoke }));
 vi.mock('../i18n', () => ({ useTranslation: () => (key: string) => key }));
 import { CheckpointEndpoints } from './CheckpointEndpoints';
+import en from '../i18n/locales/en.json';
 
 const HOST = '5b50f5ad'.padEnd(64, 'a');
 const ACCOUNT = 'fb09061f'.padEnd(64, 'b');
@@ -43,6 +44,10 @@ describe('the resume records list', () => {
 
     it('says when no saved profile uses the server, with a short code to tell rows apart', async () => {
         expect(await show({ ...s3, profileNames: [] })).toEqual([['settings.resumeUnknownS3', 'S3 · 5b50f5ad-fb09']]);
+    });
+
+    it('says that only the profiles of this account were searched', () => {
+        expect(en.translations.settings.resumeUnknownS3).toBe('S3 server that no saved profile of this account uses');
     });
 
     it('does not claim that no profile uses it when the profiles could not be read', async () => {

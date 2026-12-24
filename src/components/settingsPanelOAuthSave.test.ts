@@ -16,13 +16,13 @@ const PROVIDERS = ['googledrive', 'dropbox', 'onedrive', 'box', 'pcloud', 'fours
 type Pair = { clientId: string; clientSecret: string };
 type Edits = Record<string, { clientId?: boolean; clientSecret?: boolean }>;
 
+const PANEL = readFileSync(resolve(process.cwd(), 'src/components/SettingsPanel.tsx'), 'utf8');
 const source = (from: string, to: string) => {
-    const src = readFileSync(resolve(process.cwd(), 'src/components/SettingsPanel.tsx'), 'utf8');
-    const start = src.indexOf(from);
+    const start = PANEL.indexOf(from);
     expect(start).toBeGreaterThan(-1);
-    const stop = src.indexOf(to, start);
+    const stop = PANEL.indexOf(to, start);
     expect(stop).toBeGreaterThan(start);
-    return src.slice(start, stop);
+    return PANEL.slice(start, stop);
 };
 const javascript = async (code: string) => (await transformWithOxc(code, 'panel.ts')).code;
 const saveCode = await javascript(source('const handleSave = async () => {', '\n    const updateSetting = '));
@@ -74,6 +74,11 @@ const panel = (stored: Record<string, Pair>) => {
         // The panel saves what it showed when Save was clicked.
         save: () => run('handleSave', saveCode, Object.create(scope, { oauthSettings: { value: scope.oauthSettings } })),
         reopen: () => { scope.panelOpening.current += 1; scope.oauthEdits.current = {}; return run('load', loadCode, scope); },
+        // A request that finds the panel open: the panel's own effect, if it watches requests.
+        askWhileOpen: () => {
+            const [, body, watched] = PANEL.match(/useLayoutEffect\(\(\) => \{\n( {8}panelOpen\.current = isOpen;[\s\S]*?)\n {4}\}, \[([^\]]*)\]\);/)!;
+            if (watched.split(', ').includes('openRequest')) new Function('scope', 'isOpen', `with (scope) { ${body} }`)(scope, true);
+        },
         stored: () => scope.invoke.mock.calls.filter(([command]) => command === 'store_oauth_app').map(([, args]) => args),
     };
 };
@@ -127,6 +132,19 @@ describe('the OAuth keys while Settings is saving', () => {
         const loading = p.reopen();
         p.release();
         await Promise.all([saving, loading]);
+        await vi.advanceTimersByTimeAsync(2000);
+        expect(p.scope.saveState).toBe('idle');
+        expect(p.scope.onClose).not.toHaveBeenCalled();
+    });
+
+    it('leaves the panel on what was asked for just after the save', async () => {
+        const p = panel(KEYS);
+        const saving = p.save();
+        p.release();
+        await saving;
+        await vi.advanceTimersByTimeAsync(300);
+        expect(p.scope.saveState).toBe('saved');
+        p.askWhileOpen();
         await vi.advanceTimersByTimeAsync(2000);
         expect(p.scope.saveState).toBe('idle');
         expect(p.scope.onClose).not.toHaveBeenCalled();

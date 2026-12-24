@@ -1186,7 +1186,7 @@
             "resumeRecords": "Tęsimo įrašai",
             "resumeRecordsDesc": "Nutrūkę kelių dalių perdavimai išsaugo nedidelį įrašą, kad juos būtų galima tęsti. Saugykla turi viršutinę ribą, todėl jai užsipildžius seniausias tęsiamas perdavimas atmetamas. Atlaisvinkite vietos ištrindami serverį, kurio nebenaudojate.",
             "resumeRecordsEmpty": "Nutrūkusių perdavimų nėra išsaugota.",
-            "resumeUnknownS3": "S3 serveris, kurio nenaudoja nė vienas iš jūsų išsaugotų profilių",
+            "resumeUnknownS3": "S3 serveris, kurio nenaudoja nė vienas išsaugotas šios paskyros profilis",
             "resumeColumnDestination": "Paskirtis",
             "resumeColumnRecords": "Įrašai",
             "resumeForget": "Pamiršti šią paskirtį",

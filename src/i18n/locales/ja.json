@@ -1186,7 +1186,7 @@
             "resumeRecords": "再開レコード",
             "resumeRecordsDesc": "中断されたマルチパート転送は、再開できるように小さなレコードを保持します。この保存領域には上限があり、いっぱいになると最も古い再開可能な転送が破棄されます。使わなくなったサーバーを削除して空きを作ってください。",
             "resumeRecordsEmpty": "中断された転送は保存されていません。",
-            "resumeUnknownS3": "あなたの保存済みプロファイルでは使われていない S3 サーバー",
+            "resumeUnknownS3": "このアカウントの保存済みプロファイルでは使われていない S3 サーバー",
             "resumeColumnDestination": "宛先",
             "resumeColumnRecords": "レコード",
             "resumeForget": "この宛先を破棄",

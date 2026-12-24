@@ -16201,7 +16201,14 @@ mod tests {
             assert_eq!(rows.len(), 1);
             rows[0].profile_names.clone()
         };
-        let database = || std::fs::read(cli_db_path().unwrap()).unwrap();
+        // `data_version` counts what other connections commit, in the WAL too.
+        let database = || {
+            let attempts = read_lockout_state(&conn, user).unwrap();
+            let version: i64 = conn
+                .query_row("PRAGMA data_version", [], |row| row.get(0))
+                .unwrap();
+            (version, attempts.fail_count, attempts.unlock_at_epoch_ms)
+        };
 
         let before = database();
         for passphrase in ["carol-pass", "not-the-passphrase"] {
@@ -16211,10 +16218,7 @@ mod tests {
             assert_eq!(listed, None, "{passphrase}");
             assert_eq!(session_user_id(), None, "{passphrase}");
         }
-        assert!(
-            database() == before,
-            "listing changed the accounts database"
-        );
+        assert_eq!(database(), before, "listing changed the accounts database");
 
         unlock_user(&conn, &root, user, Some("carol-pass")).unwrap();
         assert_eq!(names(), Some(vec!["Photos".to_string()]));

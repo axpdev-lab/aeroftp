@@ -1186,7 +1186,7 @@
             "resumeRecords": "Återupptagningsposter",
             "resumeRecordsDesc": "Avbrutna multipart-överföringar sparar en liten post så att de kan återupptas. Lagringen har en övre gräns, så den äldsta överföring som kan återupptas kastas när den fylls. Frigör plats genom att radera en server du inte längre använder.",
             "resumeRecordsEmpty": "Inga avbrutna överföringar är sparade.",
-            "resumeUnknownS3": "S3-server som ingen av dina sparade profiler använder",
+            "resumeUnknownS3": "S3-server som ingen sparad profil på det här kontot använder",
             "resumeColumnDestination": "Mål",
             "resumeColumnRecords": "Poster",
             "resumeForget": "Glöm detta mål",

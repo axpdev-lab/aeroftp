@@ -1186,7 +1186,7 @@
             "resumeRecords": "Enregistrements de reprise",
             "resumeRecordsDesc": "Les transferts multipart interrompus conservent un petit enregistrement pour pouvoir reprendre. Le stockage est plafonné, donc le transfert reprenable le plus ancien est supprimé lorsqu'il est plein. Libérez de la place en effaçant un serveur que vous n'utilisez plus.",
             "resumeRecordsEmpty": "Aucun transfert interrompu n'est stocké.",
-            "resumeUnknownS3": "Serveur S3 qu'aucun de vos profils enregistrés n'utilise",
+            "resumeUnknownS3": "Serveur S3 qu'aucun profil enregistré de ce compte n'utilise",
             "resumeColumnDestination": "Destination",
             "resumeColumnRecords": "Enregistrements",
             "resumeForget": "Oublier cette destination",

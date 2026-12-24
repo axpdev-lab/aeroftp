@@ -6,7 +6,7 @@
         "enHash is the SHA-256 of the flattened current en.json. Change English and run --write in the same commit.",
         "A value listed here fails the gate when a locale still equals it and the current English does not."
     ],
-    "enHash": "e10e16778aefc6536c492cb5668b8c60dff2ff288872c0603f123794864ae21c",
+    "enHash": "787f7110c4bd5203d2716afce96f0ce37973646222502b87da7c469f58f8155d",
     "former": {
         "about.aiCredits": [
             "AI: Claude Opus 4.5 + support models"
@@ -700,6 +700,9 @@
         ],
         "settings.privacyRespect": [
             "AeroFTP respects your privacy. We collect minimal data to improve the application."
+        ],
+        "settings.resumeUnknownS3": [
+            "S3 server that none of your saved profiles uses"
         ],
         "settings.startMinimizedOnAutostartDesc": [
             "Hide the main window on autostart launch. AeroFTP keeps running in the system tray — open it from the tray icon when you need it."

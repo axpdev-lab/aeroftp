@@ -1186,7 +1186,7 @@
             "resumeRecords": "Registros de reanudación",
             "resumeRecordsDesc": "Las transferencias multipart interrumpidas guardan un pequeño registro para poder reanudarse. El almacén tiene un límite, así que la transferencia reanudable más antigua se descarta cuando se llena. Haz sitio borrando un servidor que ya no uses.",
             "resumeRecordsEmpty": "No hay transferencias interrumpidas almacenadas.",
-            "resumeUnknownS3": "Servidor S3 que ninguno de tus perfiles guardados utiliza",
+            "resumeUnknownS3": "Servidor S3 que ningún perfil guardado de esta cuenta utiliza",
             "resumeColumnDestination": "Destino",
             "resumeColumnRecords": "Registros",
             "resumeForget": "Olvidar este destino",

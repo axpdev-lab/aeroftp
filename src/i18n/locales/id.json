@@ -1186,7 +1186,7 @@
             "resumeRecords": "Catatan pelanjutan",
             "resumeRecordsDesc": "Transfer multipart yang terputus menyimpan catatan kecil agar dapat dilanjutkan. Penyimpanan ini memiliki batas atas, sehingga transfer terlama yang dapat dilanjutkan akan dibuang saat penuh. Kosongkan ruang dengan menghapus server yang tidak Anda gunakan lagi.",
             "resumeRecordsEmpty": "Tidak ada transfer terputus yang tersimpan.",
-            "resumeUnknownS3": "Server S3 yang tidak digunakan oleh satu pun profil tersimpan Anda",
+            "resumeUnknownS3": "Server S3 yang tidak digunakan oleh satu pun profil tersimpan di akun ini",
             "resumeColumnDestination": "Tujuan",
             "resumeColumnRecords": "Catatan",
             "resumeForget": "Lupakan tujuan ini",

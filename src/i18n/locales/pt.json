@@ -1186,7 +1186,7 @@
             "resumeRecords": "Registros de retoma",
             "resumeRecordsDesc": "As transferências multipart interrompidas salvam um pequeno registro para poderem retomar. O armazenamento tem um limite, por isso a transferência retomável mais antiga é descartada quando enche. Libere espaço apagando um servidor que já não use.",
             "resumeRecordsEmpty": "Não há transferências interrompidas armazenadas.",
-            "resumeUnknownS3": "Servidor S3 que nenhum dos seus perfis salvos utiliza",
+            "resumeUnknownS3": "Servidor S3 que nenhum perfil salvo desta conta utiliza",
             "resumeColumnDestination": "Destino",
             "resumeColumnRecords": "Registros",
             "resumeForget": "Esquecer este destino",

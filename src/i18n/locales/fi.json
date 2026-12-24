@@ -1186,7 +1186,7 @@
             "resumeRecords": "Jatkamistietueet",
             "resumeRecordsDesc": "Keskeytyneet moniosaiset siirrot säilyttävät pienen tietueen, jotta ne voidaan jatkaa. Varastolla on yläraja, joten sen täyttyessä vanhin jatkettavissa oleva siirto hylätään. Vapauta tilaa poistamalla palvelin, jota et enää käytä.",
             "resumeRecordsEmpty": "Keskeytyneitä siirtoja ei ole tallennettu.",
-            "resumeUnknownS3": "S3-palvelin, jota mikään tallennetuista profiileistasi ei käytä",
+            "resumeUnknownS3": "S3-palvelin, jota mikään tämän tilin tallennettu profiili ei käytä",
             "resumeColumnDestination": "Kohde",
             "resumeColumnRecords": "Tietueet",
             "resumeForget": "Unohda tämä kohde",

@@ -1186,7 +1186,7 @@
             "resumeRecords": "Gjenopptakingsposter",
             "resumeRecordsDesc": "Avbrutte multipart-overføringer beholder en liten post slik at de kan gjenopptas. Lageret har en øvre grense, så den eldste overføringen som kan gjenopptas forkastes når det fylles. Frigjør plass ved å slette en tjener du ikke lenger bruker.",
             "resumeRecordsEmpty": "Ingen avbrutte overføringer er lagret.",
-            "resumeUnknownS3": "S3-server som ingen av dine lagrede profiler bruker",
+            "resumeUnknownS3": "S3-server som ingen lagret profil på denne kontoen bruker",
             "resumeColumnDestination": "Mål",
             "resumeColumnRecords": "Poster",
             "resumeForget": "Glem dette målet",

@@ -1186,7 +1186,7 @@
             "resumeRecords": "Înregistrări de reluare",
             "resumeRecordsDesc": "Transferurile multipart întrerupte păstrează o mică înregistrare pentru a putea fi reluate. Stocarea are o limită, așa că la umplere cel mai vechi transfer care poate fi reluat este eliminat. Eliberați spațiu ștergând un server pe care nu îl mai folosiți.",
             "resumeRecordsEmpty": "Nu există transferuri întrerupte stocate.",
-            "resumeUnknownS3": "Server S3 pe care nu îl folosește niciunul dintre profilurile dvs. salvate",
+            "resumeUnknownS3": "Server S3 pe care nu îl folosește niciun profil salvat al acestui cont",
             "resumeColumnDestination": "Destinație",
             "resumeColumnRecords": "Înregistrări",
             "resumeForget": "Uitați această destinație",

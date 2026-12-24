@@ -1186,7 +1186,7 @@
             "resumeRecords": "Záznamy obnovenia",
             "resumeRecordsDesc": "Prerušené viacdielne prenosy si uchovávajú malý záznam, aby sa dali obnoviť. Úložisko má strop, takže po zaplnení sa najstarší obnoviteľný prenos zahodí. Uvoľnite miesto vymazaním servera, ktorý už nepoužívate.",
             "resumeRecordsEmpty": "Nie sú uložené žiadne prerušené prenosy.",
-            "resumeUnknownS3": "Server S3, ktorý nepoužíva žiadny z vašich uložených profilov",
+            "resumeUnknownS3": "Server S3, ktorý nepoužíva žiadny uložený profil tohto účtu",
             "resumeColumnDestination": "Cieľ",
             "resumeColumnRecords": "Záznamy",
             "resumeForget": "Zabudnúť tento cieľ",

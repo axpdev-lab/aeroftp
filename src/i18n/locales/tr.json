@@ -1186,7 +1186,7 @@
             "resumeRecords": "Sürdürme kayıtları",
             "resumeRecordsDesc": "Kesintiye uğrayan çok parçalı aktarımlar, sürdürülebilmeleri için küçük bir kayıt tutar. Deponun bir üst sınırı vardır, dolduğunda en eski sürdürülebilir aktarım atılır. Artık kullanmadığınız bir sunucuyu silerek yer açın.",
             "resumeRecordsEmpty": "Depoda kesintiye uğramış aktarım yok.",
-            "resumeUnknownS3": "Kayıtlı profillerinizden hiçbirinin kullanmadığı S3 sunucusu",
+            "resumeUnknownS3": "Bu hesabın kayıtlı profillerinden hiçbirinin kullanmadığı S3 sunucusu",
             "resumeColumnDestination": "Hedef",
             "resumeColumnRecords": "Kayıtlar",
             "resumeForget": "Bu hedefi unut",

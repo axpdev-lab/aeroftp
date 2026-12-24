@@ -1186,7 +1186,7 @@
             "resumeRecords": "Folytatási rekordok",
             "resumeRecordsDesc": "A megszakadt többrészes átvitelek kis rekordot őriznek meg, hogy folytathatók legyenek. A tárolónak felső korlátja van, ezért betelés után a legrégebbi folytatható átvitel eldobásra kerül. Szabadítson fel helyet egy már nem használt kiszolgáló törlésével.",
             "resumeRecordsEmpty": "Nincsenek tárolt megszakadt átvitelek.",
-            "resumeUnknownS3": "S3-kiszolgáló, amelyet az Ön egyetlen mentett profilja sem használ",
+            "resumeUnknownS3": "S3-kiszolgáló, amelyet ennek a fióknak egyetlen mentett profilja sem használ",
             "resumeColumnDestination": "Cél",
             "resumeColumnRecords": "Rekordok",
             "resumeForget": "Cél elfelejtése",

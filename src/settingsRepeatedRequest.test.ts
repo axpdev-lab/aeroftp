@@ -3,6 +3,7 @@
 
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { transformWithOxc } from 'vite';
 import { describe, expect, it, vi } from 'vitest';
 
 /**
@@ -46,11 +47,24 @@ const effect = (from: string) => {
     return { body, watched: watched.split(',').map((name) => name.trim()) };
 };
 
+const FOLLOW_FILE = 'useLayoutEffect(() => { keystoreFileRef.current = keystoreImportFilePath; }, [keystoreImportFilePath]);';
+const LOAD_FILE = (await transformWithOxc(
+    `const load = async (path: string) => {${between(PANEL, 'const loadKeystoreFromPath = useCallback(async (path: string) => {', '\n    }, []);')}\n};`,
+    'panel.ts',
+)).code;
+
 /** App's request state and an open panel that follows it. */
 const settings = () => {
     const app: State = { settingsRequest: 0 };
-    const loadKeystoreFromPath = vi.fn();
-    const panel: State = { activeTab: 'general', keystoreDeepLinkRef: { current: null }, loadKeystoreFromPath };
+    // Reads the metadata of a backup file.
+    const invoke = vi.fn(async (_command: string, { filePath }: { filePath: string }): Promise<unknown> => ({ of: filePath }));
+    const panel: State = {
+        activeTab: 'general', invoke, String,
+        keystoreDeepLinkRef: { current: null }, keystoreFileRef: { current: null }, keystoreLoadRef: { current: 0 },
+        keystoreMetadata: null, keystoreImportFilePath: null, keystoreImportPassword: '', keystoreMessage: null,
+    };
+    const load = run(`${LOAD_FILE}\nreturn load;`, panel) as (path: string) => Promise<void>;
+    panel.loadKeystoreFromPath = load;
     const effects = [effect('if (isOpen && initialTab) {'), effect('if (!isOpen) {\n            keystoreDeepLinkRef.current = null;')]
         .map((found) => ({ ...found, seen: [] as unknown[] }));
     const render = () => {
@@ -61,6 +75,7 @@ const settings = () => {
             initialAppearanceSubTab: app.settingsInitialAppearanceSubTab,
             initialKeystoreImportPath: app.settingsInitialKeystorePath,
         });
+        if (PANEL.includes(FOLLOW_FILE)) (panel.keystoreFileRef as { current: unknown }).current = panel.keystoreImportFilePath;
         for (const one of effects) {
             const now = one.watched.map((name) => panel[name]);
             if (one.seen.length > 0 && now.every((value, i) => Object.is(value, one.seen[i]))) continue;
@@ -71,8 +86,15 @@ const settings = () => {
     const opener = between(APP, 'const openSettingsOn = useCallback((target: {', '\n  }, []);');
     return {
         panel,
-        loadKeystoreFromPath,
+        invoke,
         render,
+        read: () => invoke.mock.calls.map(([, { filePath }]) => filePath),
+        /** The import form: its file, the metadata it shows, and the password typed. */
+        form: () => [panel.keystoreImportFilePath, (panel.keystoreMetadata as { of: string } | null)?.of ?? null, panel.keystoreImportPassword],
+        settle: async () => { await new Promise((done) => setTimeout(done)); render(); },
+        /** The file button of the panel, and its Cancel. */
+        pick: (path: string) => load(path).then(render),
+        cancel: () => { Object.assign(panel, { keystoreMetadata: null, keystoreImportFilePath: null, keystoreImportPassword: '' }); render(); },
         ask: (target: State) => {
             app.target = target;
             run(opener.slice(opener.indexOf('}) => {') + '}) => {'.length), app);
@@ -103,14 +125,62 @@ describe('a request to open Settings', () => {
         expect(panel.activeTab).toBe('security');
     });
 
-    it('for the same file goes back to it, and reads it only once', () => {
-        const { panel, ask, loadKeystoreFromPath } = settings();
-        ask({ keystorePath: '/a.aeroftp-keystore' });
+    it('for the same file goes back to it, and keeps what was typed for it', async () => {
+        const { panel, ask, settle, read, form } = settings();
+        ask({ keystorePath: '/a' });
+        await settle();
         expect(panel.activeTab).toBe('backup');
+        panel.keystoreImportPassword = 'typed-for-a';
         panel.activeTab = 'security';
-        ask({ keystorePath: '/a.aeroftp-keystore' });
+        ask({ keystorePath: '/a' });
+        await settle();
         expect(panel.activeTab).toBe('backup');
-        expect(loadKeystoreFromPath).toHaveBeenCalledTimes(1);
+        expect(read()).toEqual(['/a']);
+        expect(form()).toEqual(['/a', '/a', 'typed-for-a']);
+    });
+
+    it('for a file replaced by another one in the panel selects it again', async () => {
+        const { panel, ask, settle, pick, cancel, form } = settings();
+        ask({ keystorePath: '/a' });
+        await settle();
+        cancel();
+        await pick('/b');
+        panel.keystoreImportPassword = 'typed-for-b';
+        ask({ keystorePath: '/a' });
+        await settle();
+        expect(form()).toEqual(['/a', '/a', '']);
+    });
+
+    it('for a file cancelled in the panel selects it again', async () => {
+        const { ask, settle, cancel, form } = settings();
+        ask({ keystorePath: '/a' });
+        await settle();
+        cancel();
+        ask({ keystorePath: '/a' });
+        await settle();
+        expect(form()).toEqual(['/a', '/a', '']);
+    });
+
+    it('for a file that cannot be read leaves no other file ready to import', async () => {
+        const { panel, ask, settle, pick, invoke, form } = settings();
+        await pick('/b');
+        invoke.mockRejectedValueOnce('damaged');
+        ask({ keystorePath: '/a' });
+        await settle();
+        expect(form()).toEqual([null, null, '']);
+        expect(panel.keystoreMessage).toEqual({ type: 'error', text: 'damaged' });
+    });
+
+    it('for a second file is not undone by a slower read of the first', async () => {
+        const { ask, settle, invoke, form } = settings();
+        let finish = (_meta: unknown) => {};
+        invoke.mockReturnValueOnce(new Promise((done) => { finish = done; }));
+        ask({ keystorePath: '/a' });
+        ask({ keystorePath: '/b' });
+        await settle();
+        finish({ of: '/a' });
+        await settle();
+        expect(form()).toEqual(['/b', '/b', '']);
     });
 
     it('brings the provider of the request to the front again', () => {

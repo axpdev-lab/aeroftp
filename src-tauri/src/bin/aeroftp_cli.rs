@@ -14789,7 +14789,9 @@ fn open_vault_without_asking(
 /// [`open_vault_without_asking`] for a command that only reads: a computer
 /// with no vault is left without one, the vault, its key file and the system
 /// keyring stay as they are, and the accounts database is not created,
-/// upgraded or migrated.
+/// upgraded or migrated. One write to the vault remains: a second-factor code
+/// that is given, right or wrong, is recorded as at any other opening, so that
+/// a code opens only once and wrong ones count toward the lockout.
 fn open_vault_to_read(
     cli: &Cli,
 ) -> Result<ftp_client_gui_lib::credential_store::CredentialStore, String> {
@@ -57547,19 +57549,33 @@ fn cmd_checkpoints_list(cli: &Cli, format: OutputFormat) -> i32 {
         "PROVIDER", "PROTOCOL", "HOST", "ACCOUNT", "RECORDS"
     );
     for (id, count, _) in &endpoints {
-        let profile = match &names {
-            Some(names) if is_hashed_s3(id) && names.of(id).is_empty() => {
-                "(none of your saved profiles connects here)".to_string()
-            }
-            Some(names) => names.of(id).join(", "),
-            None => String::new(),
-        };
+        let profile = names
+            .as_ref()
+            .map(|names| checkpoint_profiles(cli, names, id))
+            .unwrap_or_default();
         println!(
             "{:<14} {:<10} {:<28} {:<24} {:>7}  {}",
             id.provider, id.protocol, id.host, id.account, count, profile
         );
     }
     0
+}
+
+/// What the PROFILE column says of a row. Only one account is searched, and it
+/// is named: another one may still use a server that none of its profiles does.
+fn checkpoint_profiles(
+    cli: &Cli,
+    names: &ftp_client_gui_lib::transfer_dag::endpoint_names::S3EndpointNames,
+    id: &ftp_client_gui_lib::transfer_dag::CheckpointDestinationIdentity,
+) -> String {
+    let own = names.of(id);
+    if !own.is_empty() || !ftp_client_gui_lib::transfer_dag::endpoint_names::is_hashed_s3(id) {
+        return own.join(", ");
+    }
+    match cli.user.as_deref() {
+        Some(user) => format!("(no saved profile of account {user:?} connects here)"),
+        None => "(no saved profile of the active account connects here)".to_string(),
+    }
 }
 
 /// The saved profiles `checkpoints list` names its rows by. Listing only
@@ -93549,16 +93565,23 @@ mod tests {
                 .id;
             up::cli_unlock_user(&store, user, Some("carol-pass")).unwrap();
             up::cli_lock_session();
+            // Counts what other connections commit, in the WAL too.
+            let watch = rusqlite::Connection::open(up::cli_db_path().unwrap()).unwrap();
+            let version = || {
+                watch
+                    .query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0))
+                    .unwrap()
+            };
             for passphrase in [Some("carol-pass"), Some("wrong"), None] {
                 cli.user_passphrase = passphrase.map(str::to_string);
-                let before = std::fs::read(up::cli_db_path().unwrap()).unwrap();
+                let before = version();
                 let error = profiles_to_name_checkpoints(&cli).unwrap_err();
                 assert!(error.contains("the account is locked"), "{error}");
                 assert_eq!(
                     up::ensure_credential_user_unlocked(user).unwrap_err(),
                     "USER_LOCKED"
                 );
-                assert!(before == std::fs::read(up::cli_db_path().unwrap()).unwrap());
+                assert_eq!(version(), before, "listing wrote to the accounts database");
             }
         });
     }
@@ -93599,6 +93622,69 @@ mod tests {
                 );
             },
         );
+    }
+
+    /// Two accounts, one of which uses the server: the other one's list says
+    /// whose profiles were searched, and never shows the first one's names.
+    #[test]
+    fn checkpoints_list_names_the_account_it_searched() {
+        in_checkpoint_list_child("checkpoints_list_names_the_account_it_searched", || {
+            use ftp_client_gui_lib::providers as pv;
+            use ftp_client_gui_lib::transfer_dag as dag;
+            use ftp_client_gui_lib::user_partitions as up;
+            let mut cli = checkpoint_list_cli();
+            let store = open_vault(&cli).expect("open CLI test vault");
+            let active = up::cli_get_active_user(&store).unwrap().unwrap();
+            let second = up::cli_create_user(&store, "Second", None, None, None).unwrap();
+            up::cli_set_active_user(&store, active.id).unwrap();
+            let photos = serde_json::json!({"id": "srv_p", "name": "Photos", "protocol": "s3",
+                "username": "KEY-A",
+                "options": {"endpoint": "https://minio.example.com:9000", "bucket": "one"}});
+            up::cli_replace_server_profiles_for_user(&store, second.id, &[photos]).unwrap();
+
+            let config = pv::S3Config::from_provider_config(&pv::ProviderConfig {
+                name: String::new(),
+                provider_type: pv::ProviderType::S3,
+                host: String::new(),
+                port: None,
+                username: Some("KEY-A".into()),
+                password: None,
+                initial_path: None,
+                extra: std::collections::HashMap::from([
+                    ("bucket".into(), "one".into()),
+                    ("endpoint".into(), "https://minio.example.com:9000".into()),
+                ]),
+            })
+            .unwrap();
+            let identity =
+                pv::StorageProvider::endpoint_identity(&pv::S3Provider::new(config).unwrap());
+            let id = dag::CheckpointDestinationIdentity {
+                provider: "S3".into(),
+                protocol: identity.protocol,
+                host: identity.host,
+                account: identity.account,
+                remote_path: "/a".into(),
+            };
+            let shown = |cli: &Cli| {
+                let profiles = profiles_to_name_checkpoints(cli).unwrap();
+                let names = dag::endpoint_names::S3EndpointNames::resolve([&id], &profiles);
+                checkpoint_profiles(cli, &names, &id)
+            };
+            assert_eq!(
+                shown(&cli),
+                "(no saved profile of the active account connects here)"
+            );
+            cli.user = Some(active.name.clone());
+            assert_eq!(
+                shown(&cli),
+                format!(
+                    "(no saved profile of account {:?} connects here)",
+                    active.name
+                )
+            );
+            cli.user = Some("Second".into());
+            assert_eq!(shown(&cli), "Photos");
+        });
     }
 
     /// Listing only reads: a computer without a vault gets none, and an

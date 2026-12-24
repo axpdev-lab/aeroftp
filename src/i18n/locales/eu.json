@@ -1186,7 +1186,7 @@
             "resumeRecords": "Berrekite-erregistroak",
             "resumeRecordsDesc": "Eten diren zati anitzeko transferentziek erregistro txiki bat gordetzen dute berrekin ahal izateko. Biltegiak goi-muga bat du, beraz betetzean berrekin daitekeen transferentziarik zaharrena baztertzen da. Horren ordez, lekua egiteko, garbitu jada erabiltzen ez duzun zerbitzari baten erregistroak.",
             "resumeRecordsEmpty": "Ez dago eten den transferentziarik gordeta.",
-            "resumeUnknownS3": "Zure gordetako profiletako batek ere erabiltzen ez duen S3 zerbitzaria",
+            "resumeUnknownS3": "Kontu honetako gordetako profil batek ere erabiltzen ez duen S3 zerbitzaria",
             "resumeColumnDestination": "Helburua",
             "resumeColumnRecords": "Erregistroak",
             "resumeForget": "Ahaztu helburu hau",
