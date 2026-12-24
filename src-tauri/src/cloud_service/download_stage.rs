@@ -44,7 +44,7 @@ const LOCK: &str = "aerocloud.aerolock";
 const PARTS_KEPT_FOR: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 /// What a download may replace: the file at its destination, or none.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub(super) enum Destination {
     Absent,
     Held(LocalFileState),
@@ -60,6 +60,15 @@ impl Destination {
                 Ok(Self::Absent)
             }
             Err(e) => Err(e),
+        }
+    }
+
+    /// Whether the destination is the same in `now`, a later look at it.
+    fn is_kept_by(&self, now: &Self) -> bool {
+        match (self, now) {
+            (Self::Absent, Self::Absent) => true,
+            (Self::Held(before), Self::Held(now)) => before.is_kept_by(now),
+            _ => false,
         }
     }
 }
@@ -146,7 +155,7 @@ impl Stage {
             false
         } else {
             match file.try_lock() {
-                Ok(()) => match crate::upload_resume::path_names(&path, &file)? {
+                Ok(()) => match crate::upload_resume::path_names_if_known(&path, &file)? {
                     // Locked after its last user removed it, it guards nothing.
                     Some(false) => return Ok(Taken::Gone),
                     Some(true) => true,
@@ -320,7 +329,7 @@ pub(super) fn publish(
     destination: &Path,
     before: &Destination,
 ) -> std::io::Result<bool> {
-    if *before == Destination::Absent {
+    if matches!(before, Destination::Absent) {
         match crate::rename_no_replace(staged, destination) {
             Ok(()) => return Ok(true),
             Err(e) if e.kind() == ErrorKind::AlreadyExists => return Ok(false),
@@ -329,7 +338,7 @@ pub(super) fn publish(
             Err(e) => return Err(e),
         }
     }
-    if Destination::read(destination)? != *before {
+    if !before.is_kept_by(&Destination::read(destination)?) {
         return Ok(false);
     }
     std::fs::rename(staged, destination).map(|()| true)

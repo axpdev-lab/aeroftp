@@ -673,7 +673,7 @@ fn open_record_lock(path: &Path) -> Result<Option<File>, String> {
         .open(path)
         .map_err(|e| format!("cannot open upload-resume record {}: {e}", path.display()))?;
     match file.try_lock() {
-        Ok(()) => match path_names(path, &file) {
+        Ok(()) => match path_names_if_known(path, &file) {
             Ok(Some(false)) => Ok(None),
             Ok(Some(true) | None) => Ok(Some(file)),
             Err(e) => Err(format!(
@@ -778,8 +778,35 @@ pub(crate) fn path_names(path: &Path, file: &File) -> std::io::Result<Option<boo
         }
         Err(e) => return Err(e),
     };
-    let ids = held_file_id(&named).zip(held_file_id(file));
+    let ids = file_number(&named).zip(file_number(file));
     Ok(ids.map(|(named, held)| named == held))
+}
+
+/// [`path_names`], and `None` also where the volume gives a file another number
+/// at every look, as some network disks do: another number there is not another
+/// file. Not for a caller that removes what the path names.
+pub(crate) fn path_names_if_known(path: &Path, file: &File) -> std::io::Result<Option<bool>> {
+    let named = path_names(path, file)?;
+    if named == Some(false) {
+        // Both open together: a number is not given again while it is in use.
+        if let (Ok(one), Ok(two)) = (File::open(path), File::open(path)) {
+            if file_number(&one) != file_number(&two) {
+                return Ok(None);
+            }
+        }
+    }
+    Ok(named)
+}
+
+/// What tells the open file from the others of its volume.
+fn file_number(file: &File) -> Option<(u64, u64)> {
+    #[cfg(test)]
+    if NEW_FILE_ID_HERE.get() {
+        static LOOKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let look = LOOKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return Some((0, look));
+    }
+    held_file_id(file)
 }
 
 #[cfg(test)]
@@ -789,6 +816,9 @@ type VolumeFlag = std::thread::LocalKey<std::cell::Cell<bool>>;
 thread_local! {
     /// The volume of this test thread does not identify its files.
     pub(crate) static NO_FILE_ID_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// It gives a file another number at every look.
+    pub(crate) static NEW_FILE_ID_HERE: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
 }
 
 /// The volume of this test thread is what the flag says, until this is dropped.
@@ -1731,28 +1761,30 @@ mod tests {
     /// is declined while it runs.
     #[tokio::test(start_paused = true)]
     async fn a_record_volume_without_file_ids_still_excludes_a_second_upload() {
-        let _no_id = VolumeIs::new(&NO_FILE_ID_HERE);
-        let local_dir = tempfile::tempdir().unwrap();
-        let store_dir = tempfile::tempdir().unwrap();
-        let local = local_file(local_dir.path(), "big.bin", &content(18 * 1024 * 1024, 3));
-        let store = UploadResumeStore::new(store_dir.path());
-        let (mut provider, _) = MockProvider::new(true);
+        for flag in [&NO_FILE_ID_HERE, &NEW_FILE_ID_HERE] {
+            let _no_id = VolumeIs::new(flag);
+            let local_dir = tempfile::tempdir().unwrap();
+            let store_dir = tempfile::tempdir().unwrap();
+            let local = local_file(local_dir.path(), "big.bin", &content(18 * 1024 * 1024, 3));
+            let store = UploadResumeStore::new(store_dir.path());
+            let (mut provider, _) = MockProvider::new(true);
 
-        let start = tokio::time::Instant::now();
-        let running = plan_upload(&mut provider, Some(&store), &local, "/big.bin", true)
-            .await
-            .expect("taken for another upload");
-        assert!(matches!(running.action, UploadAction::Whole));
-        assert_eq!(start.elapsed(), Duration::ZERO, "it waited");
+            let start = tokio::time::Instant::now();
+            let running = plan_upload(&mut provider, Some(&store), &local, "/big.bin", true)
+                .await
+                .expect("taken for another upload");
+            assert!(matches!(running.action, UploadAction::Whole));
+            assert_eq!(start.elapsed(), Duration::ZERO, "it waited");
 
-        let declined = plan_upload(&mut provider, Some(&store), &local, "/big.bin", true)
-            .await
-            .expect_err("two uploads to one place");
-        assert!(
-            matches!(&declined, ProviderError::TransferFailed(m) if m.contains("another upload")),
-            "{declined:?}"
-        );
-        drop(running);
+            let declined = plan_upload(&mut provider, Some(&store), &local, "/big.bin", true)
+                .await
+                .expect_err("two uploads to one place");
+            assert!(
+                matches!(&declined, ProviderError::TransferFailed(m) if m.contains("another upload")),
+                "{declined:?}"
+            );
+            drop(running);
+        }
     }
 
     /// There a partial is not resumed: the record that vouches for it may be
@@ -1760,7 +1792,8 @@ mod tests {
     #[tokio::test]
     async fn a_record_volume_without_file_ids_never_resumes() {
         let bytes = content(18 * 1024 * 1024, 3);
-        for identified in [false, true] {
+        for volume in [None, Some(&NO_FILE_ID_HERE), Some(&NEW_FILE_ID_HERE)] {
+            let identified = volume.is_none();
             let local_dir = tempfile::tempdir().unwrap();
             let store_dir = tempfile::tempdir().unwrap();
             let local = local_file(local_dir.path(), "big.bin", &bytes);
@@ -1773,7 +1806,7 @@ mod tests {
                 .unwrap()
                 .files
                 .insert("/big.bin".to_string(), partial);
-            let _no_id = (!identified).then(|| VolumeIs::new(&NO_FILE_ID_HERE));
+            let _no_id = volume.map(VolumeIs::new);
             let plan = plan_upload(&mut provider, Some(&store), &local, "/big.bin", true)
                 .await
                 .expect("plan");

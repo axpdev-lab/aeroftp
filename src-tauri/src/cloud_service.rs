@@ -547,34 +547,50 @@ struct Landed {
 }
 
 /// A local file's state as an upload reads it (see
-/// `CloudService::local_file_state`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// `CloudService::local_file_state`). Two of them are compared by
+/// [`Self::is_kept_by`] alone.
+#[derive(Debug, Clone, Copy)]
 struct LocalFileState {
     len: u64,
     modified: Option<DateTime<Utc>>,
-    identity: (u64, i64, i64),
+    /// When it was created, on Windows.
+    created: u64,
+    /// Its change time, on Unix.
+    changed: (i64, i64),
 }
 
 impl LocalFileState {
     fn of(meta: &std::fs::Metadata) -> Self {
         #[cfg(unix)]
-        let identity = {
+        let (created, changed) = {
             use std::os::unix::fs::MetadataExt;
-            (meta.ino(), meta.ctime(), meta.ctime_nsec())
+            (0, (meta.ctime(), meta.ctime_nsec()))
         };
         // A save that renames a new file over the old one changes this time.
         #[cfg(windows)]
-        let identity = {
+        let (created, changed) = {
             use std::os::windows::fs::MetadataExt;
-            (meta.creation_time(), 0, 0)
+            (meta.creation_time(), (0, 0))
         };
         #[cfg(not(any(unix, windows)))]
-        let identity = (0, 0, 0);
+        let (created, changed) = (0, (0, 0));
         Self {
             len: meta.len(),
             modified: meta.modified().ok().map(DateTime::<Utc>::from),
-            identity,
+            created,
+            changed,
         }
+    }
+
+    /// Whether nobody saved the file between this look at its path and `now`,
+    /// a later one. A save moves the change time on, also one that renames a
+    /// new file over the old one. The inode is not compared: FAT, exFAT and
+    /// some network disks make one up, and give the same file another when it
+    /// comes back into memory. Nor is a change time that goes back: exFAT does
+    /// not store it, and reads the modification time in its place.
+    fn is_kept_by(&self, now: &Self) -> bool {
+        (self.len, self.modified, self.created) == (now.len, now.modified, now.created)
+            && now.changed <= self.changed
     }
 }
 
@@ -728,10 +744,10 @@ impl CloudService {
     }
 
     /// The local file as an upload reads it: size and time, and on Unix its
-    /// inode and change time. The change time moves on an in-place save that
-    /// puts the time back, the inode on a save that renames a new file over
-    /// the old one. Neither moves inside the tick of the timestamps
-    /// themselves (on FAT the change time shares the 2 s time field, exFAT
+    /// change time. The change time moves on an in-place save that puts the
+    /// time back, and on one that renames a new file over the old one, except
+    /// on FAT, where it is the modification time. It does not move inside the
+    /// tick of the timestamps themselves (on FAT the 2 s time field, exFAT
     /// keeps 10 ms, Linux moves it at the kernel's timer tick): the quiet
     /// window before each send covers that. Stores through a shared memory
     /// map to pages already dirty move no time at all, and no reading of the
@@ -740,6 +756,11 @@ impl CloudService {
         std::fs::metadata(path)
             .ok()
             .map(|meta| LocalFileState::of(&meta))
+    }
+
+    /// Whether the file at `path` is still the one read as `sent`.
+    fn local_file_is_still(path: &Path, sent: &LocalFileState) -> bool {
+        Self::local_file_state(path).is_some_and(|now| sent.is_kept_by(&now))
     }
 
     /// Whether the file at `path` is still the one the scan listed in `row`.
@@ -4872,9 +4893,9 @@ impl CloudService {
                                 e
                             );
                         }
-                        let Some(sent) = sent.filter(|sent| {
-                            Self::local_file_state(local_path).as_ref() == Some(sent)
-                        }) else {
+                        let Some(sent) =
+                            sent.filter(|sent| Self::local_file_is_still(local_path, sent))
+                        else {
                             if sends < UPLOAD_SENDS_WHILE_EDITED
                                 && !(config.update_only
                                     && config.sync_direction != CompareDirection::Bidirectional)
@@ -11634,7 +11655,7 @@ pub(crate) mod baseline_tests {
 
     /// Nit of the fifth verification: a same-size save that leaves the file's
     /// time where it was (within its tick, or put back) passes a check of
-    /// size and time. The upload reads the file's inode and change time too.
+    /// size and time. The upload reads the file's change time too.
     #[cfg(unix)]
     #[tokio::test]
     async fn an_edit_that_keeps_size_and_time_is_sent_again() {

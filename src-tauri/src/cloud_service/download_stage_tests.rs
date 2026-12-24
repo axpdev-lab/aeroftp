@@ -2,7 +2,7 @@
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
 use super::*;
-use crate::upload_resume::{VolumeIs, NO_FILE_ID_HERE};
+use crate::upload_resume::{VolumeIs, NEW_FILE_ID_HERE, NO_FILE_ID_HERE};
 
 /// The folder `Stage::open` gives when nobody else uses it.
 fn open(parent: &Path) -> Stage {
@@ -73,13 +73,15 @@ fn a_finished_download_replaces_only_what_was_there_before() {
         ("edited", Some("old"), edited, Some("edited here meanwhile")),
         ("deleted", Some("old"), deleted, None),
     ];
-    // Same size and same time: only the file itself tells it from the old one.
+    // Same size and same time: only its change time tells it from the old one.
     #[cfg(unix)]
     cases.push((
         "replaced",
         Some("old"),
         |to| {
             let time = std::fs::metadata(to).unwrap().modified().unwrap();
+            // Past the clock tick of the old one's own change.
+            std::thread::sleep(Duration::from_millis(50));
             let new = to.with_file_name("new");
             std::fs::write(&new, "new").unwrap();
             filetime::set_file_mtime(&new, filetime::FileTime::from_system_time(time)).unwrap();
@@ -116,6 +118,65 @@ fn a_finished_download_replaces_only_what_was_there_before() {
     }
     #[cfg(not(windows))]
     crate::NEITHER_NO_REPLACE_NOR_LINK.with(|flag| flag.set(false));
+}
+
+/// FAT, exFAT and some network disks give a file another number when it comes
+/// back into memory, and exFAT its modification time as its change time: that
+/// is no save, neither for a download that takes its place nor for an upload.
+/// A folder renamed over another shows it on any disk: the same path, another
+/// number, and not one time of the file moves.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_file_with_another_number_is_not_a_saved_one() {
+    use std::os::unix::fs::MetadataExt;
+    for (case, order, same) in [
+        ("the same change time", std::cmp::Ordering::Equal, true),
+        ("an earlier change time", std::cmp::Ordering::Less, true),
+        ("a later change time", std::cmp::Ordering::Greater, false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let docs = dir.path().join("docs");
+        let (to, other) = (docs.join("note.txt"), dir.path().join("other"));
+        let time = filetime::FileTime::from_unix_time(1_700_000_000, 0);
+        let write = |folder: &Path| {
+            let _ = std::fs::remove_dir_all(folder);
+            std::fs::create_dir(folder).unwrap();
+            std::fs::write(folder.join("note.txt"), "old").unwrap();
+            filetime::set_file_mtime(folder.join("note.txt"), time).unwrap();
+        };
+        let changed = |path: &Path| {
+            let meta = std::fs::metadata(path).unwrap();
+            (meta.ctime(), meta.ctime_nsec())
+        };
+        // The two are written in one clock tick, or one tick apart.
+        let as_wanted = (0..200).any(|_| {
+            let (first, second) = match order {
+                std::cmp::Ordering::Less => (&other, &docs),
+                _ => (&docs, &other),
+            };
+            write(first);
+            if order != std::cmp::Ordering::Equal {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            write(second);
+            changed(&other.join("note.txt")).cmp(&changed(&to)) == order
+        });
+        assert!(as_wanted, "setup, {case}");
+
+        let number = std::fs::metadata(&to).unwrap().ino();
+        let before = Destination::read(&to).unwrap();
+        let sent = super::super::CloudService::local_file_state(&to).unwrap();
+        std::fs::rename(&docs, dir.path().join("away")).unwrap();
+        std::fs::rename(&other, &docs).unwrap();
+        assert_ne!(std::fs::metadata(&to).unwrap().ino(), number, "setup");
+
+        let still = super::super::CloudService::local_file_is_still(&to, &sent);
+        assert_eq!(still, same, "{case}: an upload");
+        let staged = dir.path().join("staged");
+        std::fs::write(&staged, "downloaded").unwrap();
+        let placed = publish(&staged, &to, &before).unwrap();
+        assert_eq!(placed, same, "{case}: a download");
+    }
 }
 
 /// Opened again after a crash or an interruption, the folder keeps the part a
@@ -234,18 +295,20 @@ fn without_locks_the_folder_is_used_and_nothing_is_removed() {
     used_and_nothing_removed();
 }
 
-/// The same where the volume locks a file and does not identify it: the lock
-/// may be on one that is gone. The folder is not "in use" for that, or it would
+/// The same where the volume locks a file and does not identify it, or gives it
+/// another number at every look: the lock may be on one that is gone. The folder is not "in use" for that, or it would
 /// be at every cycle; another process that holds the lock is still seen.
 #[test]
 fn without_file_ids_the_folder_is_used_and_nothing_is_removed() {
-    let _no_id = VolumeIs::new(&NO_FILE_ID_HERE);
-    used_and_nothing_removed();
+    for flag in [&NO_FILE_ID_HERE, &NEW_FILE_ID_HERE] {
+        let _no_id = VolumeIs::new(flag);
+        used_and_nothing_removed();
 
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::create_dir(dir.path().join(NAME)).unwrap();
-    let _other = in_use_elsewhere(dir.path());
-    assert!(Stage::open(dir.path()).unwrap().is_none(), "given away");
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(NAME)).unwrap();
+        let _other = in_use_elsewhere(dir.path());
+        assert!(Stage::open(dir.path()).unwrap().is_none(), "given away");
+    }
 }
 
 fn used_and_nothing_removed() {

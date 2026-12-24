@@ -319,7 +319,7 @@ impl CloudService {
             // path sends it again and settles it as it does its own sends.
             let Some(sent) = upload
                 .sent
-                .filter(|sent| Self::local_file_state(&upload.local_path).as_ref() == Some(sent))
+                .filter(|sent| Self::local_file_is_still(&upload.local_path, sent))
             else {
                 if config.update_only
                     && config.sync_direction != crate::sync::CompareDirection::Bidirectional

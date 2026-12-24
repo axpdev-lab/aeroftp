@@ -2412,6 +2412,8 @@ struct NewTemp {
 impl NewTemp {
     /// Whether the name is another download's by now. A volume that does not
     /// say leaves it this one's: a file left there would refuse the next one.
+    /// One that gives a file another number at every look reads as replaced, and
+    /// nothing is removed on the word of it.
     fn is_replaced(&self) -> bool {
         self.claim.as_ref().is_some_and(|claim| {
             let named = crate::upload_resume::path_names(&self.temp, claim.file());
@@ -3416,9 +3418,15 @@ mod tests {
     /// removes its own only, not the newer file and record of the same names.
     #[test]
     fn a_cancelled_creation_leaves_the_temp_of_a_newer_download() {
-        use crate::upload_resume::{VolumeIs, NO_FILE_ID_HERE};
-        for (replaced, identified) in [(false, true), (true, true), (false, false)] {
-            let case = format!("replaced: {replaced}, identified: {identified}");
+        use crate::upload_resume::{VolumeIs, NEW_FILE_ID_HERE, NO_FILE_ID_HERE};
+        // Where the number of a file changes by itself, nothing is removed on
+        // the word of it.
+        for (case, replaced, volume, stays) in [
+            ("its own", false, None, false),
+            ("replaced", true, None, true),
+            ("no file ids", false, Some(&NO_FILE_ID_HERE), false),
+            ("new file ids", false, Some(&NEW_FILE_ID_HERE), true),
+        ] {
             let dir = tempfile::tempdir().unwrap();
             let temp = dir.path().join("file.bin.aerotmp");
             let record = dir.path().join("file.bin.aerosrctmp");
@@ -3431,11 +3439,11 @@ mod tests {
                 std::fs::rename(&temp, dir.path().join("moved")).unwrap();
                 std::fs::write(&temp, "newer").unwrap();
             }
-            let _no_id = (!identified).then(|| VolumeIs::new(&NO_FILE_ID_HERE));
+            let _volume = volume.map(VolumeIs::new);
             cancelled.remove_record(&record);
-            assert_eq!(record.exists(), replaced, "{case}: the record");
+            assert_eq!(record.exists(), stays, "{case}: the record");
             drop(cancelled);
-            assert_eq!(temp.exists(), replaced, "{case}: the temporary");
+            assert_eq!(temp.exists(), stays, "{case}: the temporary");
         }
     }
 
