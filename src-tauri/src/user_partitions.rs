@@ -4914,15 +4914,35 @@ pub fn forget_sign_in_stamps_in_db(db_path: &std::path::Path) -> Result<(), Stri
 
 /// Makes the selection of the partition database at `db_path` a new one, as
 /// [`set_active_user_row`] does: a restored database carries the revision its
-/// backup was made with, which can be one this program already knew.
-pub(crate) fn renew_selection_in_db(db_path: &std::path::Path) -> Result<(), String> {
+/// backup was made with, which can be one this program already knew. The new
+/// one is past that of `replaced`, the database it takes the place of, too,
+/// even with a clock behind both. The caller holds the [`ProfileListLock`] of
+/// `replaced` until it has published, so no switch moves that revision before.
+pub(crate) fn renew_selection_in_db(
+    db_path: &std::path::Path,
+    replaced: &std::path::Path,
+) -> Result<(), String> {
+    let floor = selection_revision_in_db(replaced).map_or(0, |revision| revision.saturating_add(1));
     open_restored_db(db_path)?
         .execute(
-            "UPDATE global_state SET updated_at = MAX(updated_at + 1, ?1) WHERE key = ?2",
-            params![now_ms(), ACTIVE_USER_KEY],
+            "UPDATE global_state SET updated_at = MAX(updated_at + 1, ?1, ?2) WHERE key = ?3",
+            params![floor, now_ms(), ACTIVE_USER_KEY],
         )
         .map_err(|e| format!("Renew the restored selection: {e}"))?;
     Ok(())
+}
+
+/// The revision of the selection in the database at `db_path`, `None` when
+/// there is none to read: a restore must work over a missing or broken one.
+fn selection_revision_in_db(db_path: &std::path::Path) -> Option<i64> {
+    Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
+        .ok()?
+        .query_row(
+            "SELECT updated_at FROM global_state WHERE key = ?1",
+            params![ACTIVE_USER_KEY],
+            |row| row.get(0),
+        )
+        .ok()
 }
 
 /// Read one secret from a user's partition, decrypted with their DEK.
