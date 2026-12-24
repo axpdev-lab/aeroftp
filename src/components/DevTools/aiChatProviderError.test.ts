@@ -11,6 +11,7 @@ describe('the hint of a provider error', () => {
         'Invalid streamed tool JSON',
         'Invalid tool arguments JSON',
         'HTTP 400: tools.0.name: invalid characters',
+        'The reply reached its token limit while it was writing the call to local_write, so the call was not run. Raise Max Response Length in the AI settings, or ask for smaller steps.',
     ])('does not blame the model for a tool call that is not valid: %s', error => {
         expect(hint(error)).toBe('ai.errorDefault');
     });

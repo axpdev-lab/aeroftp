@@ -415,6 +415,41 @@ fn anthropic_stream_accepts_a_tool_call_without_arguments() {
     assert!(ingest("{\"path\":").is_err());
 }
 
+/// A call cut by the token limit ended the turn with "Incomplete Anthropic
+/// message", which says neither what happened nor what to do about it.
+#[test]
+fn a_tool_call_cut_by_the_token_limit_says_so() {
+    let ends_with = |closed: bool, reason: &str| {
+        let mut state = StreamState::default();
+        let mut events = vec![
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"c","name":"local_write","input":{}}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\"/a\",\"content\":\"xx"}}),
+        ];
+        if closed {
+            events.push(json!({"type":"content_block_stop","index":0}));
+        }
+        events.push(json!({"type":"message_delta","delta":{"stop_reason":reason},"usage":{"output_tokens":4096}}));
+        for event in &events {
+            state.ingest(event, true).expect("setup: the call arrives");
+        }
+        let error = state
+            .ingest(&json!({"type":"message_stop"}), true)
+            .unwrap_err();
+        assert!(!state.complete, "a cut call was taken as whole");
+        error
+    };
+    for closed in [true, false] {
+        let error = ends_with(closed, "max_tokens");
+        assert!(
+            error.contains("token limit") && error.contains("local_write"),
+            "closed={closed}: {error}"
+        );
+    }
+    // Any other end is not blamed on the limit.
+    assert_eq!(ends_with(true, "tool_use"), "Invalid streamed tool JSON");
+    assert_eq!(ends_with(false, "tool_use"), "Incomplete Anthropic message");
+}
+
 #[test]
 fn incomplete_responses_never_publish_executable_tools_or_native_state() {
     let req = request("kimi", "kimi-k3");

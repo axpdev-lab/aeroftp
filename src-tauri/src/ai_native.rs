@@ -39,6 +39,10 @@ pub(crate) fn tool_arguments(raw: &str) -> Option<Value> {
     serde_json::from_str(raw).ok()
 }
 
+fn tool_name(block: &Value) -> String {
+    block["name"].as_str().unwrap_or("a tool").to_owned()
+}
+
 fn complete_reason(reason: Option<&str>) -> bool {
     matches!(
         reason,
@@ -676,6 +680,8 @@ pub(crate) struct StreamState {
     blocks: std::collections::BTreeMap<u64, Value>,
     partial_json: std::collections::BTreeMap<u64, String>,
     open_blocks: std::collections::BTreeSet<u64>,
+    /// The tool whose arguments ended before they were whole.
+    cut_tool: Option<String>,
     reason: Option<String>,
     usage: Value,
     pub(crate) complete: bool,
@@ -846,9 +852,13 @@ impl StreamState {
                         return Err("Content block stopped without start".into());
                     }
                     if let Some(input) = self.partial_json.remove(&index) {
+                        let block = self.blocks.get_mut(&index).ok_or("Missing tool block")?;
                         // A call without arguments streams one empty delta.
-                        self.blocks.get_mut(&index).ok_or("Missing tool block")?["input"] =
-                            tool_arguments(&input).ok_or("Invalid streamed tool JSON")?;
+                        match tool_arguments(&input) {
+                            Some(arguments) => block["input"] = arguments,
+                            // Why they are not whole comes later, in the stop reason.
+                            None => self.cut_tool = Some(tool_name(block)),
+                        }
                     }
                 }
                 "message_delta" => {
@@ -863,6 +873,23 @@ impl StreamState {
                     }
                 }
                 "message_stop" => {
+                    let cut_tool = self.cut_tool.clone().or_else(|| {
+                        let open = self.open_blocks.iter();
+                        open.filter_map(|index| self.blocks.get(index))
+                            .find(|block| block["type"] == "tool_use")
+                            .map(tool_name)
+                    });
+                    match cut_tool {
+                        Some(tool) if self.reason.as_deref() == Some("max_tokens") => {
+                            return Err(format!(
+                                "The reply reached its token limit while it was writing the call to {tool}, so the call was not run. Raise Max Response Length in the AI settings, or ask for smaller steps."
+                            ));
+                        }
+                        Some(_) if self.open_blocks.is_empty() => {
+                            return Err("Invalid streamed tool JSON".into());
+                        }
+                        _ => {}
+                    }
                     if !self.open_blocks.is_empty() || self.reason.is_none() {
                         return Err("Incomplete Anthropic message".into());
                     }
