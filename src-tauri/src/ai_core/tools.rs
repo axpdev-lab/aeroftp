@@ -1475,7 +1475,7 @@ pub static TOOL_DEFINITIONS: LazyLock<Vec<ToolDef>> = LazyLock::new(|| {
         entry(|| {
             ToolDef {
             name: "aeroftp_storage_quota",
-            description: "Get storage usage and quota for a remote server. By default returns the provider's reported quota (fast, one API call). For backends with no quota API (raw FTP/FTPS, most S3/WebDAV) set scan:true to recursively sum file sizes and get a real used figure (mirrors CLI `df --scan`); combined with a provider total it yields used/total/used_percent. The scan is bounded (depth 100, 500k entries; scan_truncated:true when a cap is hit) and never runs unless you opt in. Use full:true to scan from the account root, or path to scan a specific subtree (default '/').",
+            description: "Get storage usage and quota for a remote server. By default returns the provider's reported quota (fast, one API call). For backends with no quota API (raw FTP/FTPS, most S3/WebDAV) set scan:true to recursively sum file sizes and get a real used figure (mirrors CLI `df --scan`); combined with a provider total it yields used/total/used_percent. total_bytes, free_bytes and used_percent are null when the service reports no limit: null means unknown or unlimited, never a full disk. The scan is bounded (depth 100, 500k entries; scan_truncated:true when a cap is hit) and never runs unless you opt in. Use full:true to scan from the account root, or path to scan a specific subtree (default '/').",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -1490,10 +1490,11 @@ pub static TOOL_DEFINITIONS: LazyLock<Vec<ToolDef>> = LazyLock::new(|| {
             surfaces: remote_surfaces,
         }
         }),
-        entry(|| ToolDef {
+        entry(|| {
+            ToolDef {
             name: "remote_storage_quota",
             description:
-                "Alias of aeroftp_storage_quota (supports the same scan/full/path arguments).",
+                "Alias of aeroftp_storage_quota (supports the same scan/full/path arguments). A null total_bytes, free_bytes or used_percent means the service reports no limit.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -1506,6 +1507,7 @@ pub static TOOL_DEFINITIONS: LazyLock<Vec<ToolDef>> = LazyLock::new(|| {
             }),
             danger: DangerLevel::ReadOnly,
             surfaces: remote_surfaces,
+        }
         }),
         entry(|| {
             ToolDef {
