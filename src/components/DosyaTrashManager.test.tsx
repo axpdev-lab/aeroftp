@@ -135,6 +135,22 @@ describe('the Dosya trash manager', () => {
         expect(sent('dosya_restore_from_trash')).toEqual([{ id: 'file_2', isFolder: false }]);
     });
 
+    it('says why a delete failed and keeps the list in view', async () => {
+        tauri.invoke.mockImplementation((cmd: string) => (cmd === 'dosya_permanently_delete_trash'
+            ? Promise.reject('refused by the server')
+            : Promise.resolve(cmd === 'dosya_list_trash' ? TRASH : undefined)));
+        await selectSecondRow();
+        click(button('contextMenu.permanentDelete'));
+        await flush();
+        click([...host.querySelectorAll('[role="dialog"] button')].pop()!);
+        await flush();
+        await flush();
+        expect(host.textContent).toContain('refused by the server');
+        expect(rows()).toHaveLength(2);
+        // Read again: another item of the selection may be gone already.
+        expect(sent('dosya_list_trash')).toHaveLength(2);
+    });
+
     it('empties the trash of the items it shows, by id', async () => {
         act(() => root.render(<DosyaTrashManager onClose={() => {}} />));
         await flush();

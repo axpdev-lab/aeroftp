@@ -3021,4 +3021,38 @@ mod tests {
             assert_eq!(dedup_key(&view), case["key"].as_str().unwrap(), "{name}");
         }
     }
+
+    /// The same cases as `storageDedup.test.ts`: two keys of one workspace are
+    /// one drive, wherever the profile keeps the workspace, and a profile that
+    /// names none joins no other.
+    #[test]
+    fn native_dosya_profiles_key_by_their_workspace() {
+        for (options, key) in [
+            (
+                serde_json::json!({ "workspace_id": "WS_1", "bucket": "ws_old" }),
+                "api:dosya:ws_1",
+            ),
+            (
+                serde_json::json!({ "workspace": " ws_1 " }),
+                "api:dosya:ws_1",
+            ),
+            (serde_json::json!({ "bucket": "ws_1" }), "api:dosya:ws_1"),
+            (serde_json::json!({ "bucket": "ws_2" }), "api:dosya:ws_2"),
+            (serde_json::json!({ "bucket": "  " }), "id:p1"),
+            (serde_json::Value::Null, "id:p1"),
+        ] {
+            let mut view = p(
+                "p1",
+                "dosya",
+                Some("dosya"),
+                "api.dosya.dev",
+                443,
+                "api-key",
+                None,
+                None,
+            );
+            view.options = Some(&options);
+            assert_eq!(dedup_key(&view), key, "{options}");
+        }
+    }
 }

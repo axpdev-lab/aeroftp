@@ -1388,3 +1388,20 @@ describe('hosted Nextcloud keys (src/shared/hosted-nextcloud-dedup-cases.json)',
         }
     });
 });
+
+// The same cases as `native_dosya_profiles_key_by_their_workspace` in Rust: two
+// keys of one workspace are one drive, wherever the profile keeps the
+// workspace, and a profile that names none joins no other.
+describe('native Dosya keys', () => {
+    it.each<[Record<string, string> | undefined, string]>([
+        [{ workspace_id: 'WS_1', bucket: 'ws_old' }, 'api:dosya:ws_1'],
+        [{ workspace: ' ws_1 ' }, 'api:dosya:ws_1'],
+        [{ bucket: 'ws_1' }, 'api:dosya:ws_1'],
+        [{ bucket: 'ws_2' }, 'api:dosya:ws_2'],
+        [{ bucket: '  ' }, 'id:p1'],
+        [undefined, 'id:p1'],
+    ])('%j keys as %s', (options, key) => {
+        expect(getStorageDedupKey(make({ id: 'p1', protocol: 'dosya', providerId: 'dosya',
+            host: 'api.dosya.dev', port: 443, username: 'api-key', options }))).toBe(key);
+    });
+});
