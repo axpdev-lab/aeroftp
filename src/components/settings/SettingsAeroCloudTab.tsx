@@ -34,6 +34,9 @@ interface CloudConfig {
   public_url_base: string | null;
   protocol_type: string;
   last_sync: string | null;
+  /** The setup these folders belong to, set by the backend alone. It goes back
+   *  with every save: one from a setup replaced since is refused. */
+  setup_id?: string | null;
 }
 
 interface CloudSyncStatus {

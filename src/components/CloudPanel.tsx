@@ -62,6 +62,9 @@ export interface CloudConfig {
     // 1500) and cooldown between watcher-triggered syncs in seconds (default 30).
     watcher_debounce_ms?: number;
     watcher_cooldown_secs?: number;
+    // The setup these folders belong to, set by the backend alone. It goes
+    // back with every save: one from a setup replaced since is refused.
+    setup_id?: string | null;
 }
 
 type CloudVersioningStrategy =
@@ -585,7 +588,9 @@ export const CloudPanel: React.FC<CloudPanelProps> = ({ isOpen, onClose, onOpenS
             // folder) is not this configuration's: it replaces the panel's,
             // with any draft, instead of lending it a folder.
             // The connection parameters are compared by value: they can name
-            // another endpoint with the same profile and folders. No shown
+            // another endpoint with the same profile and folders. So can the
+            // setup: AeroCloud disabled and set up again elsewhere on the same
+            // ones, whose file refuses a save from the setup shown. No shown
             // configuration is the same account unless it failed to load:
             // then the file read now replaces the error, while one cleared by
             // Disable stays cleared.
@@ -596,6 +601,7 @@ export const CloudPanel: React.FC<CloudPanelProps> = ({ isOpen, onClose, onOpenS
                 && shown.local_folder === cfg.local_folder
                 && shown.protocol_type === cfg.protocol_type
                 && sameJson(shown.connection_params, cfg.connection_params)
+                && (shown.setup_id ?? null) === (cfg.setup_id ?? null)
             ) : !configLoadErrorRef.current;
             if (refresh && sameAccount) {
                 // A sync moves last_sync, and places a `~/...` remote folder

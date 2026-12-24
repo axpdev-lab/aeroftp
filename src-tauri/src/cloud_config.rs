@@ -836,8 +836,8 @@ where
 /// to another target (profile, local folder, protocol or connection
 /// parameters) inherits neither. When the setup itself moved
 /// (AeroCloud enabled or disabled, another profile, local folder, protocol
-/// or connection parameters), the draft belongs to a configuration that was
-/// replaced, and the save is refused.
+/// or connection parameters, or a setup started again on the same ones), the
+/// draft belongs to a configuration that was replaced, and the save is refused.
 pub fn settings_save(
     stored: &CloudConfig,
     read_as: &CloudConfig,
@@ -853,7 +853,7 @@ pub fn settings_save(
             config.connection_params.clone(),
         )
     };
-    if setup(stored) != setup(read_as) {
+    if setup(stored) != setup(read_as) || stored.setup_id != read_as.setup_id {
         return Err(
             "The AeroCloud configuration changed since these settings were opened: open them \
              again to edit it as it is now"
@@ -944,7 +944,8 @@ pub(crate) fn setup_id_after_edit(stored: &CloudConfig, edited: &CloudConfig) ->
 /// another writer (the app, the CLI, a placement) saved meanwhile is never
 /// lost. The settings view and the CLI save through it. An edit that starts a
 /// new setup makes each pair a new one first
-/// ([`crate::cloud_pairs::start_new_setups_at`]); if it cannot, nothing is saved.
+/// ([`crate::cloud_pairs::start_new_setups_at`]); if it cannot, nothing is
+/// saved, and if the config then cannot be saved the pairs get theirs back.
 pub fn save_settings_edit(
     config: CloudConfig,
     read_as: &CloudConfig,
@@ -963,7 +964,7 @@ fn save_settings_edit_at(
     config: CloudConfig,
     read_as: &CloudConfig,
 ) -> Result<CloudConfig, String> {
-    let mut pairs_renewed = false;
+    let mut renewed = None;
     loop {
         let saved = with_cloud_config_mut_at(path, |stored| {
             let saved = settings_save(stored, read_as, config.clone())?;
@@ -972,18 +973,24 @@ fn save_settings_edit_at(
                 &saved.remote_folder,
                 Some(stored.remote_folder.as_str()),
             )?;
-            if saved.setup_id != stored.setup_id && !pairs_renewed {
+            if saved.setup_id != stored.setup_id && renewed.is_none() {
                 return Ok(None);
             }
             *stored = saved.clone();
             Ok(Some(saved))
-        })?;
-        if let Some(saved) = saved {
-            return Ok(saved);
+        });
+        // The pairs are written outside the lock of the config, which admits
+        // no second one.
+        match saved {
+            Ok(Some(saved)) => return Ok(saved),
+            Ok(None) => renewed = Some(crate::cloud_pairs::start_new_setups_at(pairs_path)?),
+            Err(e) => {
+                if let Some(renewed) = &renewed {
+                    crate::cloud_pairs::restore_setups_at(pairs_path, renewed);
+                }
+                return Err(e);
+            }
         }
-        // Outside the lock of the config, which admits no second one.
-        crate::cloud_pairs::start_new_setups_at(pairs_path)?;
-        pairs_renewed = true;
     }
 }
 
@@ -2224,6 +2231,46 @@ mod tests {
             save(&older, &|c| c.server_profile_id = Some("srv_1".into())),
             None
         );
+    }
+
+    /// A view that saves twice edits, the second time, the configuration the
+    /// first save returned, the new setup of a moved folder included. One that
+    /// still holds the read of before that setup is refused.
+    #[test]
+    fn a_save_goes_on_from_the_one_before_and_not_from_an_older_setup() {
+        let data = tempfile::tempdir().unwrap();
+        let config = data.path().join("cloud_config.json");
+        let pairs = data.path().join("cloud_pairs.json");
+        let first = CloudConfig {
+            enabled: true,
+            server_profile: "nas".into(),
+            local_folder: "/l".into(),
+            remote_folder: "/r".into(),
+            ..Default::default()
+        };
+        save_cloud_config_unlocked_at(&first, &config).unwrap();
+        assert!(first.setup_id.is_none(), "saved before setups had an id");
+        let save = |read_as: &CloudConfig, edit: &dyn Fn(&mut CloudConfig)| {
+            let mut draft = read_as.clone();
+            edit(&mut draft);
+            save_settings_edit_at(&config, &pairs, draft, read_as)
+        };
+        let same = save(&first, &|c| c.sync_interval_secs = 60).unwrap();
+        assert!(same.setup_id.is_none());
+        let moved = save(&same, &|c| c.remote_folder = "/other".into()).unwrap();
+        assert!(moved.setup_id.is_some());
+        let again = save(&moved, &|c| c.sync_interval_secs = 90).unwrap();
+        assert_eq!(again.setup_id, moved.setup_id);
+        assert_eq!(again.sync_interval_secs, 90);
+        let off = save(&again, &|c| c.enabled = false).unwrap();
+        let on = save(&off, &|c| c.enabled = true).unwrap();
+        assert_ne!(on.setup_id, off.setup_id);
+        save(&on, &|c| c.sync_interval_secs = 120).unwrap();
+
+        let err = save(&again, &|c| c.sync_interval_secs = 30).unwrap_err();
+        assert!(err.contains("changed since these settings were opened"));
+        let stored = load_cloud_config_strict_at(&config).unwrap();
+        assert_eq!(stored.sync_interval_secs, 120);
     }
 
     /// The order every process follows, checked on the source: no mutation

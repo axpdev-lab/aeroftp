@@ -552,6 +552,11 @@ mod parent_step_save_tests {
                     enabled: false,
                     ..placed.clone()
                 },
+                // Disabled and set up again on the same profile and folders.
+                cloud_config::CloudConfig {
+                    setup_id: Some("again".to_string()),
+                    ..placed.clone()
+                },
             ] {
                 cloud_config::save_cloud_config(&replaced).unwrap();
                 let bytes = std::fs::read(cloud_config::get_config_path()).unwrap();
@@ -668,6 +673,81 @@ mod parent_step_save_tests {
             std::fs::write(cloud_pairs::get_pairs_path(), b"{").unwrap();
             assert!(save_new_setup(&setup("three")).is_err());
             assert!(!cloud_config::load_cloud_config().enabled);
+        });
+        match prev_xdg {
+            Some(value) => std::env::set_var("XDG_CONFIG_HOME", value),
+            None => std::env::remove_var("XDG_CONFIG_HOME"),
+        }
+        if let Err(panic) = outcome {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    /// The pairs are renewed before the config is saved. When that save fails,
+    /// in the wizard, in Disable or in an edit that starts a new setup, the
+    /// config is the one of before, and so is the setup of every pair: their
+    /// deletions still count. The error is the one of the config.
+    #[test]
+    fn a_setup_that_cannot_be_saved_leaves_the_pairs_in_theirs() {
+        let _env = crate::test_env::lock();
+        let data = tempfile::tempdir().unwrap();
+        let prev_xdg = std::env::var_os("XDG_CONFIG_HOME");
+        std::env::set_var("XDG_CONFIG_HOME", data.path());
+        let outcome = std::panic::catch_unwind(|| {
+            let running = cloud_config::CloudConfig {
+                enabled: true,
+                server_profile: "nas".to_string(),
+                local_folder: "/sync".into(),
+                setup_id: Some("one".to_string()),
+                ..Default::default()
+            };
+            let mut first = cloud_pairs::CloudPathPair::from_legacy(&running);
+            first.id = "a".to_string();
+            let older = cloud_pairs::CloudPathPair {
+                id: "b".to_string(),
+                setup_id: None,
+                ..first.clone()
+            };
+            cloud_pairs::save_cloud_pairs_config(&cloud_pairs::CloudPairsConfig {
+                pairs: vec![first, older],
+                ..Default::default()
+            })
+            .unwrap();
+            cloud_config::save_cloud_config(&running).unwrap();
+            let read_as = on_disk();
+            let config = std::fs::read(cloud_config::get_config_path()).unwrap();
+            let pairs = serde_json::to_value(pairs_on_disk()).unwrap();
+            // The save writes there first: it fails, the reads do not.
+            let blocked = cloud_config::get_config_path().with_extension("tmp");
+            std::fs::create_dir(&blocked).unwrap();
+            let edit = || {
+                let mut draft = read_as.clone();
+                draft.local_folder = "/other".into();
+                cloud_config::save_settings_edit(draft, &read_as).map(|_| ())
+            };
+            type Save<'a> = (&'a str, Box<dyn Fn() -> Result<(), String> + 'a>);
+            let saves: [Save; 3] = [
+                ("the wizard", Box::new(|| save_new_setup(&running))),
+                ("Disable", Box::new(end_setup)),
+                ("an edit", Box::new(edit)),
+            ];
+            let mut wrong = Vec::new();
+            for (name, save) in &saves {
+                let err = save().expect_err(name);
+                assert!(!err.contains("pairs"), "{name}: {err}");
+                assert_eq!(
+                    std::fs::read(cloud_config::get_config_path()).unwrap(),
+                    config,
+                    "{name}"
+                );
+                if serde_json::to_value(pairs_on_disk()).unwrap() != pairs {
+                    wrong.push(*name);
+                }
+            }
+            assert!(wrong.is_empty(), "the pairs changed setup: {wrong:?}");
+            std::fs::remove_dir(&blocked).unwrap();
+            edit().unwrap();
+            assert_ne!(serde_json::to_value(pairs_on_disk()).unwrap(), pairs);
         });
         match prev_xdg {
             Some(value) => std::env::set_var("XDG_CONFIG_HOME", value),
@@ -28259,13 +28339,14 @@ async fn walk_cloud_folder_tree(
 
 /// Save the configuration of a new AeroCloud setup. Disable leaves the pair
 /// list: each pair is a new setup too. First and strictly, so that nothing is
-/// turned on while the list still holds the old setups. A config that then
-/// cannot be saved costs those pairs one more takeover, no file.
+/// turned on while the list still holds the old setups. When the config then
+/// cannot be saved, the pairs go on with the setup they had.
 fn save_new_setup(config: &CloudConfig) -> Result<(), String> {
-    cloud_pairs::start_new_setups()?;
+    let renewed = cloud_pairs::start_new_setups()?;
     // Save configuration. The wizard may overwrite even an unreadable file:
     // setting up AeroCloud from scratch is the explicit intent.
     cloud_config::save_cloud_config_unchecked(config)
+        .inspect_err(|_| cloud_pairs::restore_setups(&renewed))
 }
 
 #[tauri::command]
@@ -28446,13 +28527,16 @@ async fn resume_aerocloud(
 /// Save the configuration of no AeroCloud setup, as Disable leaves it. The
 /// pairs stay, and `aerocloud pair sync` runs them without turning AeroCloud on:
 /// their setup ends here too. A list that cannot be written does not keep
-/// AeroCloud on: whatever turns it on again renews them or refuses.
+/// AeroCloud on: whatever turns it on again renews them or refuses. When the
+/// config cannot be saved AeroCloud stays on, and so does the setup of the pairs.
 fn end_setup() -> Result<(), String> {
-    if let Err(e) = cloud_pairs::start_new_setups() {
+    let renewed = cloud_pairs::start_new_setups().unwrap_or_else(|e| {
         warn!("AeroCloud pairs kept their setup on Disable: {e}");
-    }
+        Vec::new()
+    });
     // Explicit reset to defaults: may overwrite even an unreadable file.
     cloud_config::save_cloud_config_unchecked(&CloudConfig::default())
+        .inspect_err(|_| cloud_pairs::restore_setups(&renewed))
 }
 
 /// Fully disable AeroCloud: stop the worker and reset the configuration to

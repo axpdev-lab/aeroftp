@@ -1648,6 +1648,110 @@ describe('every AeroCloud settings save carries the configuration it was edited 
         expect(host.querySelector('[role="alert"]')?.textContent).toContain('common.saveFailed');
     });
 
+    // The backend as far as setups go (`cloud_config::settings_save`): a save
+    // from another setup than the one on file is refused, and one that moves
+    // the folder starts a new setup, which only the reply tells the view.
+    const setupBackend = (first: string | undefined) => {
+        type Cfg = Record<string, unknown> & { setup_id?: string; remote_folder: string };
+        const state = {
+            disk: {
+                enabled: true, cloud_name: 'c', local_folder: '/local', remote_folder: '/r', server_profile: 'nas',
+                sync_interval_secs: 300, sync_on_change: true, sync_on_startup: false, exclude_patterns: [], excluded_folders: [],
+                conflict_strategy: 'ask_user', public_url_base: null, protocol_type: 'sftp', last_sync: null, connection_params: {},
+                ...(first ? { setup_id: first } : {}),
+            } as Cfg | null,
+            saves: [] as string[],
+        };
+        let next = 0;
+        mocks.invoke.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
+            if (command === 'get_cloud_config') return state.disk && { ...state.disk };
+            if (command === 'get_cloud_status') return { type: 'idle' };
+            if (command === 'get_cloud_pairs_config') return { pairs: [] };
+            if (command === 'disable_aerocloud') { state.disk = null; return null; }
+            if (command === 'save_cloud_config_cmd') {
+                const { config, readAs } = args as { config: Cfg; readAs: Cfg };
+                if (!state.disk || readAs.setup_id !== state.disk.setup_id) {
+                    state.saves.push('refused');
+                    throw new Error('The AeroCloud configuration changed since these settings were opened: open them again');
+                }
+                state.saves.push('saved');
+                const moved = config.remote_folder !== state.disk.remote_folder;
+                state.disk = { ...config, ...(moved ? { setup_id: `new-${++next}` } : {}) };
+                return { ...state.disk };
+            }
+            return null;
+        });
+        return state;
+    };
+    const typeRemoteFolder = (value: string) => React.act(async () => {
+        const input = host.querySelector<HTMLInputElement>('input[placeholder="/cloud/"]')!;
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, value);
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+
+    it.each(['one', undefined])('in the settings tab: a save after one that started a new setup goes through (setup %s)', async first => {
+        (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
+        const backend = setupBackend(first);
+        const open = async () => {
+            host = document.createElement('div'); document.body.append(host); root = createRoot(host);
+            await React.act(async () => root!.render(<SettingsAeroCloudTab onClose={vi.fn()} />));
+        };
+        const save = () => React.act(async () => [...host.querySelectorAll('button')].find(b => ['common.save', 'common.saved'].includes(b.textContent?.trim() ?? ''))!.click());
+        await open();
+        await save();
+        await typeRemoteFolder('/other');
+        await save();
+        expect(backend.disk?.setup_id).toBe('new-1');
+        await save();
+        expect(backend.saves).toEqual(['saved', 'saved', 'saved']);
+        // Disabled and set up again on the same folders: the tab opened on it saves.
+        await React.act(async () => root!.unmount());
+        host.remove();
+        backend.disk = { ...backend.disk!, setup_id: 'again' };
+        await open();
+        await save();
+        expect(backend.saves).toEqual(['saved', 'saved', 'saved', 'saved']);
+        expect(host.querySelector('[role="alert"]')).toBeNull();
+    });
+
+    it.each(['one', undefined])('in the panel: a save after one that started a new setup goes through (setup %s)', async first => {
+        (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
+        const backend = setupBackend(first);
+        host = document.createElement('div'); document.body.append(host); root = createRoot(host);
+        await React.act(async () => root!.render(<CloudPanel isOpen onClose={vi.fn()} />));
+        const press = (find: () => HTMLElement) => React.act(async () => { find().click(); await Promise.resolve(); await Promise.resolve(); });
+        const settings = () => press(() => host.querySelector<HTMLButtonElement>('button[title="common.settings"]')!);
+        const save = () => press(() => [...host.querySelectorAll('button')].find(b => b.textContent === 'common.save common.settings')!);
+        const draft = () => host.querySelector('input[placeholder="/cloud/"]');
+        await settings();
+        await typeRemoteFolder('/other');
+        await save();
+        expect(backend.disk?.setup_id).toBe('new-1');
+        await settings();
+        await save();
+        expect(backend.saves).toEqual(['saved', 'saved']);
+        // Disabled here and set up again: the next save is of the new setup.
+        const again = { ...backend.disk!, setup_id: 'again' };
+        await press(() => [...host.querySelectorAll('button')].find(b => b.textContent?.trim() === 'cloud.disable')!);
+        await press(() => [...host.querySelectorAll('[aria-label="cloud.disableConfirm"] button')].find(b => b.textContent?.trim() === 'cloud.disable') as HTMLElement);
+        backend.disk = again;
+        mocks.setupResult = { ...again };
+        await press(() => host.querySelector<HTMLButtonElement>('[data-testid="setup-complete"]')!);
+        await settings();
+        await save();
+        expect(backend.saves).toEqual(['saved', 'saved', 'saved']);
+        // The same done elsewhere while the panel was open: opening the
+        // settings reads the new setup and closes the draft of the old one,
+        // and opened again they save.
+        backend.disk = { ...backend.disk!, setup_id: 'elsewhere' };
+        await settings();
+        expect(draft()).toBeNull();
+        await settings();
+        expect(draft()).not.toBeNull();
+        await save();
+        expect(backend.saves).toEqual(['saved', 'saved', 'saved', 'saved']);
+    });
+
     // Each configuration operation of the tab installs the file it gets back
     // and takes the reply token: one started while another is pending is not
     // run, so the first one's reply is never dropped, and the second runs

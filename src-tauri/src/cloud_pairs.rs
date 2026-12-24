@@ -267,19 +267,57 @@ where
 /// path. The list outlives the setup of the single config, and the sync runs on
 /// it when it is not empty: with the setup it had, a pair would delete on the
 /// word of an index from before AeroCloud was turned off. Never called inside
-/// the mutation of the config, whose lock admits no second one.
-pub(crate) fn start_new_setups_at(path: &Path) -> Result<(), String> {
+/// the mutation of the config, whose lock admits no second one. Returns what
+/// [`restore_setups_at`] needs when the config then cannot be saved.
+pub(crate) fn start_new_setups_at(path: &Path) -> Result<RenewedSetups, String> {
     with_cloud_pairs_mut_at(path, |stored| {
-        for pair in &mut stored.pairs {
-            pair.setup_id = Some(crate::cloud_config::new_setup_id());
-        }
-        Ok(())
+        Ok(stored
+            .pairs
+            .iter_mut()
+            .map(|pair| {
+                let new = crate::cloud_config::new_setup_id();
+                (pair.setup_id.replace(new.clone()), new)
+            })
+            .collect())
     })
 }
 
+/// The setup each pair had, with the one [`start_new_setups_at`] gave it.
+pub(crate) type RenewedSetups = Vec<(Option<String>, String)>;
+
+/// Give the pairs back the setup they had: the config whose setup they were
+/// renewed for was not saved, so theirs goes on. Only where the new one is
+/// still in place: a pair renewed again since is somebody else's. When this
+/// fails too the pairs stay new setups, which costs them one more takeover and
+/// no file, so it is logged and the caller reports its own error.
+pub(crate) fn restore_setups_at(path: &Path, renewed: &RenewedSetups) {
+    if renewed.is_empty() {
+        return;
+    }
+    let restored = with_cloud_pairs_mut_at(path, |stored| {
+        for pair in &mut stored.pairs {
+            let had = renewed
+                .iter()
+                .find(|(_, new)| pair.setup_id.as_ref() == Some(new));
+            if let Some((before, _)) = had {
+                pair.setup_id = before.clone();
+            }
+        }
+        Ok(())
+    });
+    if let Err(e) = restored {
+        tracing::warn!("AeroCloud pairs stay new setups after a save that failed: {e}");
+    }
+}
+
 /// [`start_new_setups_at`] on the real pairs file.
-pub(crate) fn start_new_setups() -> Result<(), String> {
+pub(crate) fn start_new_setups() -> Result<RenewedSetups, String> {
     start_new_setups_at(&get_pairs_path())
+}
+
+/// [`restore_setups_at`] on the real pairs file.
+pub(crate) fn restore_setups(renewed: &RenewedSetups) {
+    restore_setups_at(&get_pairs_path(), renewed)
 }
 
 /// The list a whole-list save writes over `stored`, the file as it is now,
@@ -484,6 +522,48 @@ mod tests {
         let err = with_cloud_pairs_mut_at(&path, |_| Ok(())).unwrap_err();
         assert!(err.contains("parse"), "{err}");
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    }
+
+    /// Pairs renewed for a config that was then not saved get back the setup
+    /// they had, none included. One renewed again since keeps the newer one,
+    /// and a list that cannot be read is left as it is.
+    #[test]
+    fn restored_pairs_get_back_the_setup_they_had() {
+        let data = tempfile::tempdir().unwrap();
+        let path = data.path().join("cloud_pairs.json");
+        let pair = |id: &str, setup: Option<&str>| CloudPathPair {
+            id: id.to_string(),
+            setup_id: setup.map(str::to_string),
+            ..CloudPathPair::from_legacy(&CloudConfig::default())
+        };
+        let pairs = vec![
+            pair("a", Some("one")),
+            pair("b", None),
+            pair("c", Some("one")),
+        ];
+        with_cloud_pairs_mut_at(&path, |stored| {
+            stored.pairs = pairs;
+            Ok(())
+        })
+        .unwrap();
+        let setups = || -> Vec<Option<String>> {
+            let stored = load_cloud_pairs_config_strict_at(&path).unwrap();
+            stored.pairs.into_iter().map(|pair| pair.setup_id).collect()
+        };
+        let renewed = start_new_setups_at(&path).unwrap();
+        with_cloud_pairs_mut_at(&path, |stored| {
+            stored.pairs[2].setup_id = Some("newer".to_string());
+            Ok(())
+        })
+        .unwrap();
+        assert!(setups()[1].is_some(), "the premise: renewed");
+        restore_setups_at(&path, &renewed);
+        let expected = [Some("one"), None, Some("newer")];
+        assert_eq!(setups(), expected.map(|id| id.map(str::to_string)));
+
+        std::fs::write(&path, b"{").unwrap();
+        restore_setups_at(&path, &renewed);
+        assert_eq!(std::fs::read(&path).unwrap(), b"{");
     }
 
     /// A mutation that changes nothing writes nothing: the file keeps its
