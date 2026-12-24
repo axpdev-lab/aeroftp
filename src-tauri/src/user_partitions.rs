@@ -4912,6 +4912,19 @@ pub fn forget_sign_in_stamps_in_db(db_path: &std::path::Path) -> Result<(), Stri
     Ok(())
 }
 
+/// Makes the selection of the partition database at `db_path` a new one, as
+/// [`set_active_user_row`] does: a restored database carries the revision its
+/// backup was made with, which can be one this program already knew.
+pub(crate) fn renew_selection_in_db(db_path: &std::path::Path) -> Result<(), String> {
+    open_restored_db(db_path)?
+        .execute(
+            "UPDATE global_state SET updated_at = MAX(updated_at + 1, ?1) WHERE key = ?2",
+            params![now_ms(), ACTIVE_USER_KEY],
+        )
+        .map_err(|e| format!("Renew the restored selection: {e}"))?;
+    Ok(())
+}
+
 /// Read one secret from a user's partition, decrypted with their DEK.
 ///
 /// Returns `Ok(None)` when no row exists. The decrypted secret is wrapped in

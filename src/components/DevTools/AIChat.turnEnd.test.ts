@@ -412,6 +412,44 @@ it('drops an approval still on screen when the account changes', async () => {
     expect(notices()).toBe(1);
 });
 
+describe('an approval still on screen when another turn starts', () => {
+    const plan = { operations: [{ id: 'op', toolName: 'remote_list', args: { path: '/planned' }, dependsOn: [] }], direction: 'download', destination: '/d', summary: 'plan', warnings: [] };
+    const click = async (label: string) => {
+        const button = [...host.querySelectorAll('button')].find(item => item.textContent?.includes(label));
+        if (!button) throw new Error(`no button ${label}: ${host.textContent}`);
+        await act(async () => button.click());
+        await settle();
+    };
+    beforeEach(async () => {
+        conversations.messages = [{ id: 'planned', role: 'assistant', content: 'plan', timestamp: new Date(0), toolResultData: { kind: 'transfer_plan', plan } }] as unknown as typeof conversations.messages;
+        await render(false, '/work');
+        backend.answers = [asksFor('tool_search', { query: 'remote_edit' }), asksFor('remote_edit', { path: '/a', find: 'x', replace: 'y' })];
+        backend.tool = async () => ({ success: true, original: 'x', modified: 'y' });
+        await send('edit');
+        expect(host.textContent, 'setup: no approval on screen').toContain('ai.toolApproval');
+    });
+    afterEach(() => { conversations.messages = [{ id: 'first', role: 'user', content: 'first', timestamp: new Date(0) }]; });
+    const leftWithoutANotice = () => {
+        expect(host.textContent, 'the approval outlived its turn').not.toContain('ai.toolApproval');
+        expect(sent('ai_cancel_tool_turn'), 'the turn is still open in the backend').toHaveLength(1);
+        expect(notices(), 'no connection changed').toBe(0);
+    };
+
+    it('goes with its turn when the message is for the local workers', async () => {
+        backend.delegate = async () => ({ answer: 'done', workers: [], inputTokens: 1, outputTokens: 1 });
+        await click('ai.delegateLocal');
+        await send('delegate');
+        expect(sent('ai_delegate_local')).toHaveLength(1);
+        leftWithoutANotice();
+    });
+
+    it('goes with its turn when a transfer plan runs', async () => {
+        await click('ai.executeOperations');
+        expect(tools().filter(call => call.args?.toolName === 'remote_list')).toHaveLength(1);
+        leftWithoutANotice();
+    });
+});
+
 it('ends the turn when the backend says the connection changed, without a retry', async () => {
     backend.answers = [asksFor('remote_list', { path: '/a' })];
     backend.tool = async () => { throw new Error('CONNECTION_CHANGED: the connection timeout'); };

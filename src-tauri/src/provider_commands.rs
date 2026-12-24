@@ -1502,8 +1502,26 @@ impl ProviderState {
     /// The user closes the connection: a tool of AeroAgent on it, which can
     /// run for longer than the disconnect waits, ends now as with Stop. A
     /// transfer of the window is waited for as before.
-    pub(crate) fn end_agent_tools(&self) {
-        std::mem::take(&mut *self.agent_tools.lock().unwrap_or_else(|e| e.into_inner())).cancel();
+    ///
+    /// `still_open` says whether the connection to close is the one in the
+    /// window; when it is not, nothing ends and the answer is `false`. It is
+    /// asked under the lock [`Self::agent_tools`] takes: a tool of a later
+    /// connection learns its target once that connection is in, and takes its
+    /// token after, so the token ended here is never that tool's.
+    pub(crate) fn end_agent_tools(&self, still_open: impl FnOnce() -> bool) -> bool {
+        let mut tools = self.agent_tools.lock().unwrap_or_else(|e| e.into_inner());
+        if !still_open() {
+            return false;
+        }
+        std::mem::take(&mut *tools).cancel();
+        true
+    }
+
+    /// The lock [`Self::end_agent_tools`] waits for, so that a test can change
+    /// the connection right before it, and the token of a tool that starts then.
+    #[cfg(test)]
+    pub(crate) fn hold_agent_tools(&self) -> std::sync::MutexGuard<'_, CancellationToken> {
+        self.agent_tools.lock().unwrap()
     }
 
     fn set_overlay_activation_id(&self, id: Option<String>) {
@@ -3822,7 +3840,15 @@ where
     // #958: a stalled storage read holds the provider lock this teardown
     // needs, so cancel it before waiting for anything.
     state.cancel_storage_reads();
-    state.end_agent_tools();
+    let is_the_target = || {
+        expected_gui_target
+            .is_none_or(|expected| state.gui_target_epoch.load(Ordering::SeqCst) == expected)
+    };
+    if !state.end_agent_tools(|| is_the_target() && owns_the_slot()) {
+        // Replaced since the check above: the same two answers.
+        state.ensure_gui_target(expected_gui_target)?;
+        return Ok(());
+    }
     let _connection_change = state.transfer_owner_write(Duration::from_secs(30)).await?;
     // A connect installs under this same guard: checked again now that none
     // can land before the teardown below.
@@ -37569,6 +37595,61 @@ mod connect_install_cancel_tests {
             .await
             .unwrap();
         assert!(a_gone.load(Ordering::SeqCst));
+    }
+
+    /// A connection that takes the place of the one to close between the check
+    /// and the end of the tools keeps its own: the disconnect that names the
+    /// earlier target is refused, the one that names the generation is skipped.
+    #[test]
+    fn a_disconnect_overtaken_before_it_ends_the_tools_leaves_those_of_the_new_connection() {
+        for names_the_target in [true, false] {
+            let state = Arc::new(ProviderState::new());
+            let target = state.gui_target_epoch.load(Ordering::SeqCst);
+            let generation = state.connection_generation.load(Ordering::SeqCst);
+            let (_, storage_read) = state.folder_size_cancel.arm();
+            let tools = state.hold_agent_tools();
+            let disconnect = std::thread::spawn({
+                let state = Arc::clone(&state);
+                move || {
+                    tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .unwrap()
+                        .block_on(provider_disconnect_inner(
+                            &state,
+                            (!names_the_target).then_some(generation),
+                            names_the_target.then_some(target),
+                            |_| async {},
+                        ))
+                }
+            });
+            // The storage reads end after the check and before the tools.
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            while !storage_read.is_cancelled() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the disconnect did not pass its check"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            // Time to reach the lock; one that is later finds the new connection.
+            std::thread::sleep(Duration::from_millis(200));
+            state.connection_generation.fetch_add(1, Ordering::SeqCst);
+            state.advance_gui_target();
+            let of_the_new_connection = tools.clone();
+            drop(tools);
+            let answer = disconnect.join().unwrap();
+            assert!(
+                !of_the_new_connection.is_cancelled(),
+                "a tool of the new connection was ended (names the target: {names_the_target})"
+            );
+            if names_the_target {
+                let error = answer.unwrap_err();
+                assert!(error.contains(CONNECTION_CHANGED_MARKER), "{error}");
+            } else {
+                answer.unwrap();
+            }
+        }
     }
 
     /// The same when the connection is replaced while the disconnect waits for

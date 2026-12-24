@@ -3946,6 +3946,9 @@ fn prepare_partition_restore(
         let rekey = rekey_imported_user_partitions(store, &db_path, transport, password)?;
         // A restored row is the backup's, never a sign-in made here.
         crate::user_partitions::forget_sign_in_stamps_in_db(&db_path)?;
+        // Nor is its selection one known here: what was allowed or opened under
+        // the accounts it replaces, for as long as they are selected, ends.
+        crate::user_partitions::renew_selection_in_db(&db_path)?;
         put_right_restored_profile_names(store, staging.path());
         // Include the active account: profile decisions are applied afterwards,
         // but a crash before that write must still leave a safe partition.
@@ -5313,6 +5316,59 @@ mod tests {
             asked,
             crate::ai_approval_window::selection(),
             "what was asked before can still be approved"
+        );
+    }
+
+    /// A backup put back where it was made carries the account and the revision
+    /// in use there. The accounts are the backup's from then on, so it counts as
+    /// a new selection: what was allowed for a chat before does not hold after.
+    #[test]
+    fn a_restore_of_the_accounts_is_a_new_selection_of_the_account_in_use() {
+        let _guard = crate::user_partitions::test_lock();
+        crate::user_partitions::clear_user_session();
+        let dir = tempfile::tempdir().unwrap();
+        let store = throwaway_store(dir.path(), "vault.db");
+        let cfg = dir.path().join("config");
+        partition_with(&store, &cfg, &[profile("srv_a", "Lab")]);
+        let db = cfg.join("user_partitions.db");
+        let mut payload = ExportPayload::default();
+        payload.sqlite_dumps.insert(
+            "user_partitions.db".to_string(),
+            snapshot_sqlite_db(&db).unwrap().unwrap(),
+        );
+        let backup = dir.path().join("accounts.aeroftp-keystore");
+        seal_backup(&backup, PASSWORD_736, &payload);
+        let selection = || -> (String, i64) {
+            rusqlite::Connection::open(&db)
+                .unwrap()
+                .query_row(
+                    "SELECT value, updated_at FROM global_state WHERE key = 'active_user_id'",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap()
+        };
+        let (account, revision) = selection();
+
+        let result = import_keystore_with_store(
+            &store,
+            PASSWORD_736,
+            &backup,
+            "overwrite",
+            ImportSections::default(),
+            Some(&cfg),
+            None,
+            None,
+        )
+        .unwrap();
+
+        assert!(result.sqlite_dbs_failed.is_empty());
+        assert_eq!(result.sqlite_dbs_restored, 1, "nothing was restored");
+        let (restored_account, restored_revision) = selection();
+        assert_eq!(restored_account, account, "another account is in use");
+        assert!(
+            restored_revision > revision,
+            "the restored accounts are named as the ones before"
         );
     }
 

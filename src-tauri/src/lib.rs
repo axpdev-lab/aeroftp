@@ -5297,11 +5297,12 @@ async fn connect_ftp_inner(
         return Err(provider_commands::CONNECT_CANCELLED.to_string());
     }
     // A new session from here on, whatever the outcome: the one before it
-    // is replaced, its target and owner binding with it.
-    provider_state.retire_legacy_ftp_target();
+    // is replaced, its target and owner binding with it. The generation first:
+    // whoever reads the new target finds an earlier disconnect already late.
     state
         .ftp_connection_generation
         .fetch_add(1, Ordering::SeqCst);
+    provider_state.retire_legacy_ftp_target();
     ftp_manager.set_trust_pasv_address(params.trust_pasv_address);
 
     let do_connect = async {
@@ -5385,10 +5386,9 @@ async fn disconnect_ftp_inner(
         expected_generation.is_some_and(|expected| generation.load(Ordering::SeqCst) != expected)
     };
     // Another connection's: nothing of it ends, nor waits.
-    if another() {
+    if !provider_state.end_agent_tools(|| !another()) {
         return Ok(());
     }
-    provider_state.end_agent_tools();
     let _change = provider_state
         .transfer_owner_write(std::time::Duration::from_secs(30))
         .await?;
@@ -6772,6 +6772,38 @@ mod legacy_ftp_generation_tests {
         .await
         .expect("the disconnect waited for the tool");
         assert!(tool.unwrap_err().contains("CONNECTION_CHANGED"));
+    }
+
+    /// A session that takes the place of the one to end right before the tools
+    /// end keeps its own.
+    #[test]
+    fn an_ftp_disconnect_overtaken_before_it_ends_the_tools_leaves_those_of_the_new_session() {
+        let state = std::sync::Arc::new(AppState::new());
+        let provider_state = std::sync::Arc::new(provider_commands::ProviderState::new());
+        let earlier = state.ftp_connection_generation.load(Ordering::SeqCst);
+        let tools = provider_state.hold_agent_tools();
+        let disconnect = std::thread::spawn({
+            let (state, provider_state) = (state.clone(), provider_state.clone());
+            move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(disconnect_ftp_inner(&state, &provider_state, Some(earlier)))
+            }
+        });
+        // Time to reach the lock; one that is later finds the new session.
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        state
+            .ftp_connection_generation
+            .fetch_add(1, Ordering::SeqCst);
+        let of_the_new_session = tools.clone();
+        drop(tools);
+        disconnect.join().unwrap().unwrap();
+        assert!(
+            !of_the_new_session.is_cancelled(),
+            "a tool of the new session was ended"
+        );
     }
 
     /// CodeRabbit (CLI deep, #1574): a connect B cancelled before it could

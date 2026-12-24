@@ -2059,6 +2059,14 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
         }
     };
 
+    // What starts a turn of its own ends the one whose approval is still on
+    // screen, as a new message does: approved later, it would have no turn, and
+    // no connection, to run on.
+    const leaveTurnOnScreen = useCallback(() => {
+        cancelActiveStream();
+        setPendingToolCalls([]);
+    }, [cancelActiveStream]);
+
     const executeTransferPlan = useCallback(async (messageId: string, plan: TransferPlan, selectedOperationIds: string[]) => {
         if (isLoading) return;
         const selectedSet = new Set(selectedOperationIds);
@@ -2101,6 +2109,7 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
         // A plan is its own turn (M9): without one its calls ran under
         // whatever turn the chat was on, Stop could not reach them, and a
         // later chat would have adopted the ones still queued.
+        leaveTurnOnScreen();
         const turnScope = crypto.randomUUID();
         activeTurnRef.current = turnScope;
         chatRequestsRef.current.setTurn(turnScope);
@@ -2128,7 +2137,7 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
                 setIsLoading(false);
             }
         }
-    }, [executeTool, isLoading]);
+    }, [executeTool, isLoading, leaveTurnOnScreen]);
 
     // PERF-02: stable callbacks for the memoized ChatMessageRow. The row's
     // comparator deliberately ignores callback identity, so these read the latest
@@ -2407,6 +2416,7 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
         const remoteProfiles = selectedRemoteWorkerIds
             .map(id => remoteWorkerProfiles.find(profile => profile.id === id))
             .filter((profile): profile is DelegatedRemoteProfile => Boolean(profile));
+        leaveTurnOnScreen();
         const requestId = crypto.randomUUID();
         activeDelegationIdRef.current = requestId;
         cancelRequestedDelegationIdRef.current = null;
