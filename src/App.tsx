@@ -22557,6 +22557,7 @@ const App: React.FC = () => {
           isAppLocked={isAppLocked || accountLockState === 'needed'}
           onClose={closeSettings}
           onOpenCloudPanel={() => setShowCloudPanel(true)}
+          cloudStopping={cloudStopping}
           onActivityLog={{ logRaw: humanLog.logRaw }}
           initialTab={settingsInitialTab}
           openRequest={settingsRequest}

@@ -2272,8 +2272,8 @@ mod tests {
     }
 
     /// The order every process follows, checked on the source: no mutation
-    /// of a settings file (the closure given to `with_cloud_config_mut` or
-    /// `with_cloud_pairs_mut`, anywhere in the crate, tests included) takes
+    /// of a settings file (the closure given to `with_cloud_config_mut`,
+    /// `with_cloud_pairs_mut` or `edit_cloud_pairs`, anywhere in the crate, tests included) takes
     /// the profile-list lock, writes a settings file, or awaits. The
     /// profile-list lock is therefore always taken before a settings lock,
     /// and a settings lock never waits on anything but its own file.
@@ -2297,12 +2297,16 @@ mod tests {
             "with_cloud_config_mut_at(",
             "with_cloud_pairs_mut(",
             "with_cloud_pairs_mut_at(",
+            "mutate_pairs_at(",
+            "edit_cloud_pairs(",
         ];
         let forbidden = [
             "ProfileListLock",
             "SettingsFileLock",
             "with_cloud_config_mut",
             "with_cloud_pairs_mut",
+            "mutate_pairs_at",
+            "edit_cloud_pairs",
             "save_cloud_config",
             "save_cloud_pairs_config",
             "save_settings_edit",

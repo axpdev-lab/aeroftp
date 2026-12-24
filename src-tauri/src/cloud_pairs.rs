@@ -270,6 +270,14 @@ pub fn with_cloud_pairs_mut_at<F, T>(path: &Path, f: F) -> Result<T, String>
 where
     F: FnOnce(&mut CloudPairsConfig) -> Result<T, String>,
 {
+    mutate_pairs_at(path, f).map(|(out, _)| out)
+}
+
+/// [`with_cloud_pairs_mut_at`], with the list as it was saved.
+fn mutate_pairs_at<F, T>(path: &Path, f: F) -> Result<(T, CloudPairsConfig), String>
+where
+    F: FnOnce(&mut CloudPairsConfig) -> Result<T, String>,
+{
     let _lock = crate::cloud_config::SettingsFileLock::acquire_with(&PAIRS_WRITE_LOCK, path)?;
     let mut config = load_cloud_pairs_config_strict_at(path)?;
     let before = serde_json::to_value(&config).ok();
@@ -286,7 +294,7 @@ where
     if before.is_none() || serde_json::to_value(&config).ok() != before {
         save_cloud_pairs_config_unlocked_at(&config, path)?;
     }
-    Ok(out)
+    Ok((out, config))
 }
 
 /// A pair in `off`, the pairs stored as turned off with the setup they had, that
@@ -310,6 +318,63 @@ where
     F: FnOnce(&mut CloudPairsConfig) -> Result<T, String>,
 {
     with_cloud_pairs_mut_at(&get_pairs_path(), f)
+}
+
+/// [`with_cloud_pairs_mut`] for an editor: returns the list as it was saved,
+/// which it goes on from. The setup of a pair turned on is written after `f`,
+/// so a list `f` returned would carry the one before.
+pub(crate) fn edit_cloud_pairs<F>(f: F) -> Result<CloudPairsConfig, String>
+where
+    F: FnOnce(&mut CloudPairsConfig) -> Result<(), String>,
+{
+    mutate_pairs_at(&get_pairs_path(), f).map(|((), saved)| saved)
+}
+
+/// Whether the main configuration is still on, in the setup `running` was read
+/// from. One that cannot be read does not say so.
+pub fn main_setup_is_on(running: &CloudConfig) -> bool {
+    crate::cloud_config::load_cloud_config_strict().is_ok_and(|now| {
+        now.enabled && now.setup_id == running.setup_id && now.local_folder == running.local_folder
+    })
+}
+
+/// [`main_setup_is_on`] for a configuration the sync worker runs: the folder
+/// pair it is, when there are pairs. Turning one off stops no worker, so a
+/// cycle that runs asks here.
+pub(crate) fn pair_setup_is_on(running: &CloudConfig) -> bool {
+    match load_cloud_pairs_config_strict() {
+        Ok(list) if list.pairs.is_empty() => main_setup_is_on(running),
+        Ok(list) => list
+            .pairs
+            .iter()
+            .any(|now| now.enabled && is_setup_of(now, running)),
+        Err(_) => false,
+    }
+}
+
+fn is_setup_of(pair: &CloudPathPair, running: &CloudConfig) -> bool {
+    pair.setup_id == running.setup_id && pair.local_path == running.local_folder
+}
+
+/// The pair `id` as it is on file now, for a run that takes several one after
+/// the other: `None` when it is gone, or off and not `asked_for` by its id.
+pub fn pair_to_sync(id: &str, asked_for: bool) -> Result<Option<CloudPathPair>, String> {
+    Ok(load_cloud_pairs_config_strict()?
+        .pairs
+        .into_iter()
+        .find(|pair| pair.id == id && (pair.enabled || asked_for)))
+}
+
+/// Whether `started`, a pair a command synced by its id, may still go on: it is
+/// on file in the setup it was started in, and on if it was on then. One that
+/// was off runs because it was asked for, and nobody can turn it off.
+pub fn started_pair_goes_on(started: &CloudPathPair) -> bool {
+    let running = started.to_cloud_config();
+    load_cloud_pairs_config_strict().is_ok_and(|list| {
+        list.pairs.iter().any(|now| {
+            now.id == started.id && is_setup_of(now, &running) && (now.enabled || !started.enabled)
+        })
+    })
 }
 
 /// Make every pair a new setup ([`CloudPathPair::setup_id`]), at an explicit

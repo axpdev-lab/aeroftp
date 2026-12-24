@@ -250,7 +250,6 @@ const CloudDashboard: React.FC<{
     };
 
     const getStatusText = () => {
-        if (stopping) return t('aerosync.sync.stopping');
         switch (status.type) {
             case 'syncing':
                 return `${t('cloud.syncing')}: ${status.current_file || t('cloud.starting')} (${status.progress?.toFixed(0) || 0}%)`;
@@ -270,7 +269,9 @@ const CloudDashboard: React.FC<{
                 <div className="status-info">
                     <h2>{config.cloud_name || t('cloud.title')}</h2>
                     <p className="status-text">
-                        {getStatusText()}
+                        {/* Alone in the live region: the progress and the countdown would be read out at every step. */}
+                        <span role="status">{stopping ? t('aerosync.sync.stopping') : ''}</span>
+                        {!stopping && getStatusText()}
                         {countdown && <span className="countdown"> • {t('common.next')}: {countdown}</span>}
                     </p>
                 </div>

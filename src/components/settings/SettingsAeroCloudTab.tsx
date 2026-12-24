@@ -15,7 +15,6 @@ import {
 import { invoke } from '@tauri-apps/api/core';
 import { Checkbox } from '../ui/Checkbox';
 import { useTranslation } from '../../i18n';
-import { useTauriListener } from '../../hooks/useTauriListener';
 import { SyncScheduler } from '../SyncScheduler';
 import { WatcherStatus } from '../WatcherStatus';
 import { saveCloudSettings } from '../../hooks/useCloudSync';
@@ -48,11 +47,15 @@ interface CloudSyncStatus {
 }
 
 interface SettingsAeroCloudTabProps {
+  /** Paused or disabled, with the transfers of the running cycle still ending.
+   *  From the app, which listens all the time: this tab can open later. */
+  stopping: boolean;
   onClose: () => void;
   onOpenCloudPanel?: () => void;
 }
 
 export const SettingsAeroCloudTab: React.FC<SettingsAeroCloudTabProps> = ({
+  stopping,
   onClose,
   onOpenCloudPanel,
 }) => {
@@ -91,9 +94,6 @@ export const SettingsAeroCloudTab: React.FC<SettingsAeroCloudTabProps> = ({
   const [badgeFeedback, setBadgeFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
   const [excludeText, setExcludeText] = useState('');
   const [syncing, setSyncing] = useState(false);
-  // Paused, with the transfers of the running cycle still ending.
-  const [stopping, setStopping] = useState(false);
-  useTauriListener<{ finishing?: boolean }>('cloud-sync-status', (event) => setStopping(event.payload.finishing === true));
 
   // A configuration that exists but cannot be read (the strict load refuses
   // a file that does not parse) is shown as a failure with a retry, never as
@@ -260,7 +260,7 @@ export const SettingsAeroCloudTab: React.FC<SettingsAeroCloudTabProps> = ({
         <h3 className="text-sm font-semibold text-gray-500 uppercase tracking-wide">AeroCloud</h3>
         <div className="flex items-center gap-2">
           {/* Status badge */}
-          <span className={`text-xs font-medium ${syncStateColor}`}>{syncStateLabel}</span>
+          <span role="status" className={`text-xs font-medium ${syncStateColor}`}>{syncStateLabel}</span>
           {/* Pause / Resume toggle. ON = running, OFF = paused (config retained). */}
           <button
             onClick={() => handleTogglePaused(isPaused)}
