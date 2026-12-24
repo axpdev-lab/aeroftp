@@ -240,11 +240,10 @@ const JSX_NEUTRAL: Record<string, string[]> = {
     'src/components/MegaTrashManager.tsx': ['- MEGA'],
     'src/components/OneDriveTrashManager.tsx': ['- OneDrive'],
     'src/components/ZohoTrashManager.tsx': ['- Zoho WorkDrive'],
-    // The font preview sample, the providers of the OAuth app list and a client id sample.
-    'src/components/SettingsPanel.tsx': [
-        '- AaBbCcDd 123', 'Google API', 'Google Drive, Google Photos', 'Dropbox', 'OneDrive', 'Box', 'pCloud Drive',
-        '4shared', 'Zoho WorkDrive', 'Yandex Disk', 'GitHub', 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx',
-    ],
+    // The font preview sample.
+    'src/components/SettingsPanel.tsx': ['- AaBbCcDd 123'],
+    // Providers of the OAuth app list.
+    'src/components/settings/SettingsOAuthApps.tsx': ['Google Drive, Google Photos', 'GitHub'],
     // The Model Context Protocol tab.
     'src/components/AISettings/AISettingsPanel.tsx': ['MCP'],
     // Protocol and provider lists, the license, a team member, the toolchain and a support site.

@@ -18,6 +18,7 @@ import { BatchToolApproval } from './BatchToolApproval';
 import { type Conversation, cleanupHistory, loadSession } from '../../utils/chatHistory';
 import { onVaultReady, secureGetWithFallback } from '../../utils/secureStorage';
 import { loadSavedServerProfiles } from '../../utils/serverProfileStore';
+import { sendTerminalCommand } from './terminalCommands';
 import { useTranslation } from '../../i18n';
 import { logger } from '../../utils/logger';
 import { Message, AIChatProps, SelectedModel, MAX_IMAGES, MUTATION_TOOLS, AgentMode, AGENT_MODE_MAX_STEPS, TransferPlan, TransferPlanOperation, TransferPlanResultData, CodingPatchResultData, CodingCheckpointRestoreResultData, CodingGitResultData, CodingRunCheckResultData, CodingGitHistoryResultData, CodingVerifyResultData, CodingDiagnosticsResultData, CodingSearchResultData } from './aiChatTypes';
@@ -1787,7 +1788,7 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
             if (toolCall.toolName === 'shell_execute' && result && typeof result === 'object') {
                 const cmd = (result as Record<string, unknown>).command as string;
                 if (cmd) {
-                    window.dispatchEvent(new CustomEvent('terminal-execute', { detail: { command: cmd, displayOnly: true } }));
+                    sendTerminalCommand({ command: cmd, displayOnly: true });
                     window.dispatchEvent(new CustomEvent('devtools-panel-ensure', { detail: 'terminal' }));
                 }
             }

@@ -644,12 +644,14 @@ where
         )
         .await;
     if let Err(e) = drive_res {
+        driver.close_stream().await;
         return Err(TransferError::Native {
             error: e,
             committed: driver.committed(),
         });
     }
     if let Err(e) = driver.finish_session(&mut collector).await {
+        driver.close_stream().await;
         return Err(TransferError::Native {
             error: e,
             committed: driver.committed(),
@@ -761,12 +763,14 @@ where
             .drive_upload_symlink(spec, source_entry, &mut collector)
             .await
         {
+            driver.close_stream().await;
             return Err(TransferError::Native {
                 error: e,
                 committed: driver.committed(),
             });
         }
         if let Err(e) = driver.finish_session(&mut collector).await {
+            driver.close_stream().await;
             return Err(TransferError::Native {
                 error: e,
                 committed: driver.committed(),
@@ -1160,7 +1164,7 @@ where
 /// module.
 #[cfg(unix)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SymlinkTimesOutcome {
+pub(super) enum SymlinkTimesOutcome {
     /// `utimensat` returned 0: the link itself now carries the mtime.
     Applied,
     /// The kernel or the filesystem cannot date a link at all (`ENOSYS`
@@ -1177,7 +1181,7 @@ enum SymlinkTimesOutcome {
 #[cfg(unix)]
 impl SymlinkTimesOutcome {
     /// True only when the link itself now carries the requested mtime.
-    fn applied(self) -> bool {
+    pub(super) fn applied(self) -> bool {
         matches!(self, Self::Applied)
     }
 
@@ -1204,6 +1208,28 @@ fn set_symlink_times_best_effort(
     mtime_secs: i64,
     mtime_nsec: i32,
 ) -> SymlinkTimesOutcome {
+    symlink_times_at(libc::AT_FDCWD, path, mtime_secs, mtime_nsec)
+}
+
+/// [`set_symlink_times_best_effort`] on the link `name` of the directory
+/// `dir`, reached through its handle.
+#[cfg(unix)]
+pub(super) fn set_symlink_times_at(
+    dir: &impl std::os::fd::AsRawFd,
+    name: &Path,
+    mtime_secs: i64,
+    mtime_nsec: i32,
+) -> SymlinkTimesOutcome {
+    symlink_times_at(dir.as_raw_fd(), name, mtime_secs, mtime_nsec)
+}
+
+#[cfg(unix)]
+fn symlink_times_at(
+    dir: std::os::fd::RawFd,
+    path: &Path,
+    mtime_secs: i64,
+    mtime_nsec: i32,
+) -> SymlinkTimesOutcome {
     use std::os::unix::ffi::OsStrExt;
     let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
         return SymlinkTimesOutcome::InvalidPath;
@@ -1216,14 +1242,20 @@ fn set_symlink_times_best_effort(
         },
         libc::timespec {
             tv_sec: mtime_secs as libc::time_t,
-            tv_nsec: mtime_nsec.max(0) as _,
+            // The peer's number: out of range is zero, never one of the
+            // special values that mean "now" or "leave it".
+            tv_nsec: if (0..1_000_000_000).contains(&mtime_nsec) {
+                mtime_nsec as _
+            } else {
+                0
+            },
         },
     ];
     // SAFETY: `c_path` is a valid NUL-terminated path and `times` is a
     // valid 2-element timespec array for the whole call.
     let rc = unsafe {
         libc::utimensat(
-            libc::AT_FDCWD,
+            dir,
             c_path.as_ptr(),
             times.as_ptr(),
             libc::AT_SYMLINK_NOFOLLOW,
@@ -1469,6 +1501,7 @@ where
             error: e,
             committed: driver.committed(),
         };
+        driver.close_stream().await;
         discard_streaming_temp(writer).await;
         return Err(mapped);
     }
@@ -1479,6 +1512,7 @@ where
             error: e,
             committed: driver.committed(),
         };
+        driver.close_stream().await;
         discard_streaming_temp(writer).await;
         return Err(mapped);
     }
@@ -2800,6 +2834,7 @@ mod tests {
             MockRemoteShellTransport::new(MockTransportConfig::healthy_upload().with_raw_inbound(
                 download_session_inbound(content, peer_algos, trailer, basis_len),
             ));
+        let shutdown = transport.last_raw_shutdown.clone();
         let result = do_download(
             transport,
             CancelHandle::inert(),
@@ -2812,7 +2847,101 @@ mod tests {
             false,
         )
         .await;
+        // However the download went, its channel was ended: russh sends
+        // nothing for one that is only dropped, and the remote rsync would
+        // wait on it for as long as the connection lives.
+        if let Some(flag) = shutdown.lock().unwrap().as_ref() {
+            assert!(*flag.lock().unwrap(), "stream left open: {result:?}");
+        }
         (result, local_path)
+    }
+
+    /// A failed upload ends its channel too, of a file and of a symlink,
+    /// whether the peer goes away while the file is sent or at the closing
+    /// exchange (`finish_session`).
+    #[tokio::test]
+    async fn a_failed_upload_ends_its_channel() {
+        use crate::aerorsync::mock::{MockRemoteShellTransport, MockTransportConfig};
+
+        let dir = fresh_tempdir();
+        let file = dir.path().join("source.bin");
+        std::fs::write(&file, b"some bytes").unwrap();
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut sources = vec![file];
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link");
+            std::os::unix::fs::symlink("source.bin", &link).unwrap();
+            sources.push(link);
+        }
+        for source in sources {
+            for at_the_end in [false, true] {
+                let inbound = if at_the_end {
+                    // One marker answers the file list; the rest never come.
+                    noop_upload_session_inbound(1)
+                } else {
+                    Vec::new()
+                };
+                let transport = MockRemoteShellTransport::new(
+                    MockTransportConfig::healthy_upload().with_raw_inbound(inbound),
+                );
+                let shutdown = transport.last_raw_shutdown.clone();
+                let result = do_upload(
+                    transport,
+                    CancelHandle::inert(),
+                    &source,
+                    "/remote/target.bin",
+                    0,
+                    PreambleProfile::default(),
+                    None,
+                    false,
+                    false,
+                )
+                .await;
+                let case = format!("{}, at the end: {at_the_end}", source.display());
+                assert!(
+                    matches!(result, Err(TransferError::Native { .. })),
+                    "{case}: {result:?}"
+                );
+                let shutdown = shutdown.lock().unwrap();
+                let flag = shutdown.as_ref().expect("the stream was opened");
+                assert!(*flag.lock().unwrap(), "left open: {case}");
+            }
+        }
+    }
+
+    /// The nanoseconds come from the peer. Two values outside the range tell
+    /// `utimensat` "now" and "leave it": neither may reach it.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_time_from_the_peer_is_never_a_special_value() {
+        let dir = fresh_tempdir();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink("nowhere", &link).unwrap();
+        let handle = std::fs::File::open(dir.path()).unwrap();
+        for nsec in [
+            0,
+            libc::UTIME_NOW as i32,
+            libc::UTIME_OMIT as i32,
+            1_000_000_000,
+            -1,
+        ] {
+            // Another time first, so "leave it" would show.
+            let before = filetime::FileTime::from_unix_time(1_000_000_000, 0);
+            if let Err(e) = filetime::set_symlink_file_times(&link, before, before) {
+                eprintln!("skipped: this file system cannot date a symlink: {e}");
+                return;
+            }
+            let outcome = set_symlink_times_at(&handle, Path::new("link"), 1_700_000_000, nsec);
+            assert!(outcome.applied(), "{nsec}: {outcome:?}");
+            let md = std::fs::symlink_metadata(&link).unwrap();
+            let time = filetime::FileTime::from_last_modification_time(&md);
+            assert_eq!(
+                (time.unix_seconds(), time.nanoseconds()),
+                (1_700_000_000, 0),
+                "{nsec}"
+            );
+        }
     }
 
     /// The guard's reason for existing: a delta whose reconstruction does
@@ -4323,6 +4452,11 @@ mod tests {
     /// `native_driver::tests::driver_upload_symlink_emits_flist_only_and_finishes_noop`).
     #[cfg(unix)]
     fn symlink_upload_session_inbound() -> Vec<u8> {
+        noop_upload_session_inbound(5)
+    }
+
+    /// The same session cut after the first `markers` of them.
+    fn noop_upload_session_inbound(markers: usize) -> Vec<u8> {
         use crate::aerorsync::real_wire::{
             encode_server_preamble, MuxHeader, MuxTag, ServerPreamble,
         };
@@ -4334,7 +4468,7 @@ mod tests {
             checksum_seed: 0xDEAD_BEEF,
             consumed: 0,
         });
-        let payload = [0x00u8; 5];
+        let payload = vec![0x00u8; markers];
         let header = MuxHeader {
             tag: MuxTag::Data,
             length: payload.len() as u32,

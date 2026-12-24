@@ -714,7 +714,10 @@
             "queuedOverlayChanged": "Ekki hafið: dulkóðaða yfirlagið sem þessi flutningur var settur í biðröð undir er læst eða nær ekki lengur yfir þessa möppu. Aflæstu því á þeim netþjóni og reyndu aftur.",
             "pasteFromAnotherServer": "Ekki límt: þessar skrár voru klipptar eða afritaðar á netþjóni, reikningi eða dulkóðuðu yfirlagi sem er ekki virkt núna. Farðu aftur á flipa þess og límdu aftur.",
             "resumeConnectConfirm_one": "Tengjast \"{name}\" og halda áfram {count} flutningi?",
-            "resumeConnectConfirm_many": "Tengjast \"{name}\" og halda áfram flutningum ({count})?"
+            "resumeConnectConfirm_many": "Tengjast \"{name}\" og halda áfram flutningum ({count})?",
+            "badgeServerCopy": "AFRITUN Á NETÞJÓNI",
+            "serverCopyObjectsProgress": "Hlutir: {done}/{total}",
+            "resumeEndedByUnlock": "Forritið var tekið úr lás eða skipt var um reikning á meðan verið var að halda flutningum áfram. Þeir sem eftir voru voru ekki ræstir. Haltu þeim áfram aftur."
         },
         "settings": {
             "title": "Stillingar",
@@ -819,6 +822,8 @@
             "lockScreenPattern": "Bakgrunnur læsiskjás",
             "saved": "Vistað",
             "saving": "Vistar...",
+            "oauthAddProvider": "Bæta við veitu",
+            "oauthKeysShared": "Lyklar þíns eigin þróunarforrits fyrir hverja veitu. Eitt lyklapar gildir fyrir öll snið þeirrar veitu; Google Drive og Google Photos nota sama parið.",
             "oauthNote": "OAuth2 skilríki eru geymd staðbundið í dulkóðuðu hvelfingunni þinni og eru aldrei send til AeroFTP netþjóna.",
             "appBackgroundPattern": "Bakgrunnsmynstur forrits",
             "appBackgroundPatternDesc": "Veldu fíngert mynstur fyrir aðalbakgrunn forritsins",
@@ -934,7 +939,6 @@
             "nFilesAtATime": "{n} skrár í einu",
             "retryCountOnError": "Fjöldi endurtilrauna við villu",
             "cloudProviderSettings": "Stillingar Skýjaveitu",
-            "cloudProviderDesc": "Stilltu skýjageymsluveitur. AeroCloud breytir hvaða studdum þjóni sem er í þitt persónulega ský (FTP, FTPS, SFTP, WebDAV og innbyggðar skýjaveitur); OAuth2 veitur þurfa API-auðkenni.",
             "hideSecrets": "Fela leynilykla",
             "showSecrets": "Sýna leynilykla",
             "aerocloudName": "AeroCloud",
@@ -1190,6 +1194,7 @@
             "resumeRecords": "Framhaldsfærslur",
             "resumeRecordsDesc": "Rofnir fjölhluta flutningar geyma litla færslu svo hægt sé að halda þeim áfram. Geymslan hefur efri mörk, svo elsti flutningurinn sem hægt er að halda áfram er felldur niður þegar hún fyllist. Hreinsaðu frekar færslur netþjóns sem þú notar ekki lengur til að losa pláss.",
             "resumeRecordsEmpty": "Engir rofnir flutningar eru geymdir.",
+            "resumeUnknownS3": "S3-þjónn sem ekkert vistað snið á þessum reikningi notar",
             "resumeColumnDestination": "Áfangastaður",
             "resumeColumnRecords": "Færslur",
             "resumeForget": "Gleyma þessum áfangastað",
@@ -1354,6 +1359,8 @@
                 "stopShell": "Stöðva skel",
                 "closed": "Útstöð lokuð.",
                 "commandInsertedReview": "Skipun sett inn í útstöðina. Ýttu á Enter til að keyra.",
+                "commandNotSent": "Skipunin var ekki send í útstöðina.",
+                "commandUnconfirmed": "Verið getur að skipunin hafi aðeins borist útstöðinni að hluta eða alls ekki. Athugaðu útstöðina áður en þú sendir hana aftur.",
                 "decreaseFont": "Minnka leturstærð (Ctrl+-)",
                 "emptyClickPlus": "Smelltu á {plus} til að opna útstöð",
                 "emptySshHint": "eða {ssh} fyrir fjarskel á {host}",
@@ -1672,7 +1679,8 @@
             "saveOnAnotherServer": "Ekki vistað: þessi skrá var opnuð frá netþjóni, reikningi eða dulkóðuðu yfirlagi sem er ekki virkt núna. Farðu aftur á flipa þess og vistaðu aftur.",
             "openedOnAnotherServer": "Ekki opnað: þjóninum var breytt meðan skráin var lesin. Opnaðu hana aftur.",
             "remoteTargetChanged": "Engu var breytt: þjónninn, reikningurinn eða dulkóðaða lagið hefur breyst frá því aðgerðin hófst, eða er enn að tengjast aftur. Reyndu aftur á núverandi tengingu.",
-            "connectEarlierNotStopped": "Ekki tókst að stöðva fyrri tengingartilraun og hún er enn í gangi, því var þessi tenging ekki ræst. Reyndu aftur þegar henni lýkur."
+            "connectEarlierNotStopped": "Ekki tókst að stöðva fyrri tengingartilraun og hún er enn í gangi, því var þessi tenging ekki ræst. Reyndu aftur þegar henni lýkur.",
+            "copyStopped": "Afritun stöðvuð"
         },
         "about": {
             "tagline": "Meira en FTP. Heildarverkfærapakki fyrir þróunaraðila.",
@@ -1985,7 +1993,9 @@
             "download_details": "({size} á {seconds} sek.)",
             "transfer_details": "({size} á {time})",
             "download_error_reason": "[Staðbundinn] Niðurhal {filename} mistókst: {reason}",
-            "upload_error_reason": "[Fjartengdur] Upphleðsla {filename} mistókst: {reason}"
+            "upload_error_reason": "[Fjartengdur] Upphleðsla {filename} mistókst: {reason}",
+            "servercopy_start": "[Fjartengd afritun] Afrita {source} í {dest}",
+            "servercopy_progress": "[Fjartengd afritun] Afrita {source} í {dest} (hlutir: {done}/{total})"
         },
         "protocol": {
             "selectProtocol": "Veldu samskiptareglu...",

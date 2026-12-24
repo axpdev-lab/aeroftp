@@ -2219,7 +2219,8 @@ const runSync = async (
         let total_size = 0;
         for (const s of deps.deltaStats.values()) {
             files_using_delta += 1;
-            total_bytes_sent += s.bytes_sent;
+            // A download's data is what it received, an upload's what it sent.
+            total_bytes_sent += s.bytes_sent + (s.bytes_received ?? 0);
             total_size += s.total_size;
         }
         const average_speedup =

@@ -4761,12 +4761,13 @@ mod tests {
     /// not reach a file exported without credentials.
     #[allow(clippy::await_holding_lock)]
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn an_export_without_credentials_leaves_out_secrets_left_in_options() {
-        // The export asks the open vault for the active account: hold the
-        // locks of the tests that open one, and start with none open.
+        // The list was read with no vault open: another test's vault would
+        // make this an export of another account.
         let _env = crate::test_env::lock();
         let _partition = crate::user_partitions::test_lock();
-        crate::credential_store::CredentialStore::clear_cache();
+        CredentialStore::clear_cache();
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("rclone.conf");
         let servers = json!([{

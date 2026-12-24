@@ -5,15 +5,17 @@
 
 #[path = "support/isolated_cli.rs"]
 mod isolated_cli;
+#[path = "support/passive_ports.rs"]
+mod passive_ports;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::process::{Child, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 const USER: &str = "u";
-const PASSWORD: &str = "serve-ftp-transfers-test";
 
 fn cli() -> &'static Path {
     Path::new(env!("CARGO_BIN_EXE_aeroftp-cli"))
@@ -38,54 +40,105 @@ fn pattern(len: usize) -> Vec<u8> {
 struct Server {
     child: Child,
     port: u16,
-    _config: tempfile::TempDir,
+    /// Only this server takes it, so a login proves the port is its own.
+    password: String,
+    config: tempfile::TempDir,
+}
+
+fn spawn(folder: &Path, config: &Path, global_args: &[&str], port: u16, password: &str) -> Child {
+    isolated_cli::command(cli(), config)
+        .args(global_args)
+        .args(["serve", "ftp"])
+        .arg(folder)
+        .args(["--addr", &format!("127.0.0.1:{port}")])
+        .args(["--passive-ports", &passive_ports::own_range()])
+        .env("AEROFTP_SERVE_USER", USER)
+        .env("AEROFTP_SERVE_PASSWORD", password)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn aeroftp-cli serve ftp")
 }
 
 impl Server {
     fn start(folder: &Path, global_args: &[&str]) -> Self {
-        let config = isolated_cli::root();
-        let port = free_port();
-        let child = isolated_cli::command(cli(), config.path())
-            .args(global_args)
-            .args(["serve", "ftp"])
-            .arg(folder)
-            .args(["--addr", &format!("127.0.0.1:{port}")])
-            .env("AEROFTP_SERVE_USER", USER)
-            .env("AEROFTP_SERVE_PASSWORD", PASSWORD)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn aeroftp-cli serve ftp");
-        Self {
-            child,
-            port,
-            _config: config,
-        }
+        Self::start_on(folder, global_args, free_port())
     }
 
-    /// A logged-in binary session, once the server answers.
-    fn session(&self) -> Ftp {
+    /// Starts on `port`, or on another one if a server already has it.
+    fn start_on(folder: &Path, global_args: &[&str], port: u16) -> Self {
+        static SERVERS: AtomicUsize = AtomicUsize::new(0);
+        let password = format!(
+            "serve-ftp-transfers-{}-{}",
+            std::process::id(),
+            SERVERS.fetch_add(1, Ordering::Relaxed)
+        );
+        let config = isolated_cli::root();
+        let child = spawn(folder, config.path(), global_args, port, &password);
+        let mut server = Self {
+            child,
+            port,
+            password,
+            config,
+        };
+        for _ in 0..5 {
+            if server.wait_ready() {
+                return server;
+            }
+            // Another server took the port between `free_port` and the bind.
+            server.port = free_port();
+            server.child = spawn(
+                folder,
+                server.config.path(),
+                global_args,
+                server.port,
+                &server.password,
+            );
+        }
+        panic!("serve ftp kept exiting");
+    }
+
+    /// True once this server takes its login; false if it exited.
+    fn wait_ready(&mut self) -> bool {
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
-            if let Ok(stream) = TcpStream::connect(("127.0.0.1", self.port)) {
-                stream
-                    .set_read_timeout(Some(Duration::from_secs(30)))
-                    .unwrap();
-                let mut ftp = Ftp {
-                    reader: BufReader::new(stream.try_clone().unwrap()),
-                    writer: stream,
-                };
-                if ftp.reply().starts_with("220") {
-                    assert!(ftp.send(&format!("USER {USER}")).starts_with("331"));
-                    assert!(ftp.send(&format!("PASS {PASSWORD}")).starts_with("230"));
-                    assert!(ftp.send("TYPE I").starts_with("200"));
-                    return ftp;
-                }
+            if self.child.try_wait().expect("serve status").is_some() {
+                return false;
+            }
+            if self.login().is_some() {
+                return true;
             }
             assert!(Instant::now() < deadline, "serve ftp did not answer");
             std::thread::sleep(Duration::from_millis(100));
         }
+    }
+
+    /// A session with this server's own password; none while it does not
+    /// listen yet, or if the port answers for another server.
+    fn login(&self) -> Option<Ftp> {
+        let stream = TcpStream::connect(("127.0.0.1", self.port)).ok()?;
+        stream
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
+        let mut ftp = Ftp {
+            reader: BufReader::new(stream.try_clone().unwrap()),
+            writer: stream,
+        };
+        // Another server on this port can be killed at any point of this.
+        ftp.try_reply().filter(|r| r.starts_with("220"))?;
+        ftp.try_send(&format!("USER {USER}"))
+            .filter(|r| r.starts_with("331"))?;
+        ftp.try_send(&format!("PASS {}", self.password))
+            .filter(|r| r.starts_with("230"))?;
+        Some(ftp)
+    }
+
+    /// A logged-in binary session.
+    fn session(&self) -> Ftp {
+        let mut ftp = self.login().expect("log in to serve ftp");
+        assert!(ftp.send("TYPE I").starts_with("200"));
+        ftp
     }
 }
 
@@ -102,23 +155,35 @@ struct Ftp {
 }
 
 impl Ftp {
-    /// One reply; of a multi-line one, its last line.
-    fn reply(&mut self) -> String {
+    /// One reply; of a multi-line one, its last line. None once the
+    /// connection is closed or fails.
+    fn try_reply(&mut self) -> Option<String> {
         loop {
             let mut line = String::new();
-            self.reader.read_line(&mut line).expect("a reply line");
-            assert!(!line.is_empty(), "the server closed the control connection");
+            if self.reader.read_line(&mut line).ok()? == 0 {
+                return None;
+            }
             if line.len() >= 4 && line.as_bytes()[3] == b' ' {
-                return line;
+                return Some(line);
             }
         }
     }
 
-    fn send(&mut self, command: &str) -> String {
+    fn try_send(&mut self, command: &str) -> Option<String> {
         self.writer
             .write_all(format!("{command}\r\n").as_bytes())
-            .unwrap();
-        self.reply()
+            .ok()?;
+        self.try_reply()
+    }
+
+    fn reply(&mut self) -> String {
+        self.try_reply()
+            .expect("the server closed the control connection")
+    }
+
+    fn send(&mut self, command: &str) -> String {
+        self.try_send(command)
+            .expect("the server closed the control connection")
     }
 
     /// A data connection opened with PASV.
@@ -160,6 +225,21 @@ impl Ftp {
         drop(data);
         self.reply()
     }
+}
+
+/// Two tests can be handed the same free port. The second one then read the
+/// first one's folder: a download that ended well, with another file's bytes.
+#[test]
+fn a_server_whose_port_is_taken_moves_to_another() {
+    let folders = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+    std::fs::write(folders[0].path().join("big.bin"), b"first").unwrap();
+    std::fs::write(folders[1].path().join("big.bin"), b"second").unwrap();
+    let first = Server::start(folders[0].path(), &[]);
+    let second = Server::start_on(folders[1].path(), &[], first.port);
+
+    assert_ne!(first.port, second.port);
+    assert_eq!(first.session().download("RETR big.bin"), b"first");
+    assert_eq!(second.session().download("RETR big.bin"), b"second");
 }
 
 #[test]

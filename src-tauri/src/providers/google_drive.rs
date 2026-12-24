@@ -3135,10 +3135,14 @@ impl StorageProvider for GoogleDriveProvider {
             format!("{}/files/{}/copy", self.drive_api(), file.id)
         };
 
+        // Read first: it can renew the token over the network.
+        let auth = self.auth_header().await?;
+        super::copy_stop::stop_if_requested()?;
+
         let response = self
             .client
             .post(&url)
-            .header(AUTHORIZATION, self.auth_header().await?)
+            .header(AUTHORIZATION, auth)
             .header(CONTENT_TYPE, "application/json")
             .body(metadata.to_string())
             .send()
@@ -7103,5 +7107,40 @@ mod tests {
             matches!(&refused, Err(super::ProviderError::ServerError(m)) if m == super::super::CURRENT_VERSION_UNKNOWN),
             "{refused:?}"
         );
+    }
+
+    /// A Stop pressed while the copy still looks things up sends no write;
+    /// without one the same copy is sent.
+    #[tokio::test]
+    async fn a_stop_during_the_lookup_sends_no_copy() {
+        use crate::providers::copy_stop::{fixture, stoppable};
+        let (base, seen) = fixture::serve(|request, _| {
+            if request.starts_with("POST") {
+                fixture::reply(200, r#"{"id":"C"}"#)
+            } else {
+                fixture::reply(
+                    200,
+                    r#"{"files":[{"id":"F","name":"a.txt","mimeType":"text/plain"}]}"#,
+                )
+            }
+        })
+        .await;
+        let mut provider = test_provider();
+        provider.connected = true;
+        provider.api_origin_override = Some(base);
+        provider.test_access_token = Some("t".into());
+        for (stop_on, copies) in [(None, 1), (Some("GET"), 0)] {
+            seen.stop_on(stop_on);
+            let copy = provider.server_side_copy("/a.txt", "/b.txt");
+            let outcome = stoppable(seen.as_ref(), copy).await;
+            assert_eq!(seen.count("POST"), copies, "{outcome:?}");
+            assert_eq!(outcome.is_ok(), copies == 1, "{outcome:?}");
+            if copies == 0 {
+                assert!(
+                    matches!(outcome, Err(ProviderError::Cancelled)),
+                    "{outcome:?}"
+                );
+            }
+        }
     }
 }

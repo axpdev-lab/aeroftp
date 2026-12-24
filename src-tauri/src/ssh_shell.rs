@@ -8,15 +8,21 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
-use crate::providers::sftp::{ssh_login_pinned, SshHandler};
+use crate::providers::sftp::{ssh_login_over, SshHandler};
 use crate::providers::types::SftpConfig;
-use russh::client::{Handle, Msg};
+use russh::client::{self, Config, Handle, Handler, Msg};
 use russh::{Channel, ChannelMsg, ChannelReadHalf, ChannelWriteHalf};
 use std::collections::HashMap;
+use std::future::Future;
+use std::io;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, State};
-use tokio::sync::{oneshot, Mutex};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::{TcpStream, ToSocketAddrs};
+use tokio::sync::{oneshot, Mutex, OwnedSemaphorePermit, Semaphore};
 
 /// An SSH shell session: its connection, and the half of its channel that
 /// takes input and window sizes
@@ -25,6 +31,8 @@ struct SshShellSession {
     input: ChannelWriteHalf<Msg>,
     /// Lets the reader start; taken by [`ssh_shell_ready`].
     ready: Option<oneshot::Sender<()>>,
+    /// Its place among the [`MAX_SSH_SESSIONS`], given back with it.
+    _place: OwnedSemaphorePermit,
     /// Reader task that pumps `ChannelMsg` into the `ssh-shell-data-*` event
     /// stream. Wrapping in `AbortOnDrop` guarantees the task is cancelled
     /// when the session is removed from the map: previously the JoinHandle
@@ -33,25 +41,31 @@ struct SshShellSession {
     _reader: crate::util::AbortOnDrop<()>,
 }
 
-/// Maximum concurrent SSH shell sessions (matches PTY limit)
+/// Maximum concurrent SSH shell sessions, those still opening included
+/// (matches PTY limit)
 const MAX_SSH_SESSIONS: usize = 20;
 
 /// Global state for SSH shell sessions
 pub struct SshShellState {
     sessions: HashMap<String, SshShellSession>,
     next_id: u64,
+    places: Arc<Semaphore>,
+    /// The sessions still opening, by the id their caller chose. Dropping the
+    /// sender ends the opening.
+    openings: HashMap<String, oneshot::Sender<()>>,
 }
 
 impl SshShellState {
-    /// Err when no further session may be opened.
-    fn check_room(&self) -> Result<(), String> {
-        if self.sessions.len() >= MAX_SSH_SESSIONS {
-            return Err(format!(
+    /// A place for one more session, taken before it opens and held until it
+    /// ends, so shells opening at the same time cannot pass the limit
+    /// together. Err when all are taken.
+    fn take_place(&self) -> Result<OwnedSemaphorePermit, String> {
+        self.places.clone().try_acquire_owned().map_err(|_| {
+            format!(
                 "SSH session limit reached ({} max). Close existing sessions first.",
                 MAX_SSH_SESSIONS
-            ));
-        }
-        Ok(())
+            )
+        })
     }
 }
 
@@ -60,6 +74,8 @@ impl Default for SshShellState {
         Self {
             sessions: HashMap::new(),
             next_id: 1,
+            places: Arc::new(Semaphore::new(MAX_SSH_SESSIONS)),
+            openings: HashMap::new(),
         }
     }
 }
@@ -70,36 +86,148 @@ pub fn create_ssh_shell_state() -> SshShellManager {
     Arc::new(Mutex::new(SshShellState::default()))
 }
 
-/// The login of a terminal: the profile's own, as SFTP uses it. A host key
-/// that is not known yet is refused here: the frontend asks about it first
-/// (`sftp_check_host_key`, `sftp_accept_host_key`).
-fn login_config(
-    host: String,
-    port: u16,
-    username: String,
-    password: Option<String>,
-    private_key_path: Option<String>,
-    key_passphrase: Option<String>,
-) -> SftpConfig {
-    SftpConfig {
-        host,
-        port,
-        username,
-        password: password.map(Into::into),
-        private_key_path,
-        key_passphrase: key_passphrase.map(Into::into),
-        initial_path: None,
-        timeout_secs: 60,
-        trust_unknown_hosts: false,
+/// Take a place for one more session and run `open` in it, for as long as
+/// `limit` and until `opening_id` is closed. The place is given back at once
+/// when it does not open.
+async fn open_in_place<T>(
+    state: &SshShellManager,
+    opening_id: &str,
+    limit: Duration,
+    open: impl std::future::Future<Output = Result<T, String>>,
+) -> Result<(T, OwnedSemaphorePermit), String> {
+    let (place, closed) = {
+        let mut mgr = state.lock().await;
+        let place = mgr.take_place()?;
+        let (closer, closed) = oneshot::channel::<()>();
+        mgr.openings.insert(opening_id.to_string(), closer);
+        (place, closed)
+    };
+    let opened = tokio::select! {
+        biased;
+        _ = closed => Err("The terminal was closed while it was opening".to_string()),
+        opened = tokio::time::timeout(limit, open) => opened.unwrap_or_else(|_| {
+            Err(format!(
+                "The server did not open a session within {} s",
+                limit.as_secs()
+            ))
+        }),
+    };
+    state.lock().await.openings.remove(opening_id);
+    Ok((opened?, place))
+}
+
+/// The socket of a session that is opening. russh reads and writes it in a
+/// task of its own, which goes on when the opening is dropped: during the key
+/// exchange nothing else ends it, and the server would see the connection stay
+/// for as long as the inactivity limit. So the socket itself fails once the
+/// [`Opening`] it belongs to is gone, and that ends the task.
+struct OpeningStream {
+    socket: TcpStream,
+    opening: OpeningState,
+}
+
+enum OpeningState {
+    Pending(oneshot::Receiver<()>),
+    /// The session opened: a plain socket from here on.
+    Done,
+    Dropped,
+}
+
+/// Held while a session opens. Dropping it closes the connection.
+struct Opening(oneshot::Sender<()>);
+
+impl Opening {
+    /// With what [`connect`] needs to see it dropped.
+    fn new() -> (Self, oneshot::Receiver<()>) {
+        let (opening, dropped) = oneshot::channel();
+        (Self(opening), dropped)
+    }
+
+    /// The session is open, and its handle ends it from now on.
+    fn done(self) {
+        let _ = self.0.send(());
     }
 }
 
-/// Open an SSH shell session to a remote server
+impl OpeningStream {
+    /// Err once the opening was dropped. Polled with every read and write, so
+    /// that the task waiting for either is woken by it.
+    fn check(&mut self, cx: &mut Context<'_>) -> io::Result<()> {
+        if let OpeningState::Pending(opening) = &mut self.opening {
+            match Pin::new(opening).poll(cx) {
+                Poll::Ready(Ok(())) => self.opening = OpeningState::Done,
+                Poll::Ready(Err(_)) => self.opening = OpeningState::Dropped,
+                Poll::Pending => {}
+            }
+        }
+        match self.opening {
+            OpeningState::Dropped => Err(io::ErrorKind::ConnectionAborted.into()),
+            _ => Ok(()),
+        }
+    }
+}
+
+impl AsyncRead for OpeningStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        self.check(cx)?;
+        Pin::new(&mut self.socket).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for OpeningStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        self.check(cx)?;
+        Pin::new(&mut self.socket).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.check(cx)?;
+        Pin::new(&mut self.socket).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.socket).poll_shutdown(cx)
+    }
+}
+
+/// [`client::connect`], for a session whose [`Opening`] can be given up on.
+async fn connect<H: Handler<Error = russh::Error> + Send + 'static>(
+    config: Arc<Config>,
+    addr: impl ToSocketAddrs,
+    handler: H,
+    dropped: oneshot::Receiver<()>,
+) -> Result<Handle<H>, russh::Error> {
+    let socket = TcpStream::connect(addr).await?;
+    if config.nodelay {
+        if let Err(e) = socket.set_nodelay(true) {
+            tracing::warn!("SSH Shell: set_nodelay failed: {e}");
+        }
+    }
+    let stream = OpeningStream {
+        socket,
+        opening: OpeningState::Pending(dropped),
+    };
+    client::connect_stream(config, stream, handler).await
+}
+
+/// Open an SSH shell session to a remote server.
+///
+/// `opening_id` is the caller's own: [`ssh_shell_close`] with it ends the
+/// opening before there is a session id.
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn ssh_shell_open(
     app: AppHandle,
     state: State<'_, SshShellManager>,
+    opening_id: String,
     host: String,
     port: u16,
     username: String,
@@ -115,48 +243,15 @@ pub async fn ssh_shell_open(
         private_key_path,
         key_passphrase,
     );
-    let handle = ssh_login_pinned(
-        &config,
-        false,
-        Default::default(),
-        Default::default(),
-        Default::default(),
-    )
-    .await
-    .map_err(|e| e.to_string())?;
-
-    // Enforce session limit
-    {
-        state.lock().await.check_room()?;
-    }
-
-    // Open shell channel with PTY
-    let mut channel = handle
-        .channel_open_session()
-        .await
-        .map_err(|e| format!("Open session: {}", e))?;
-
-    channel
-        .request_pty(true, "xterm-256color", 80, 24, 0, 0, &[])
-        .await
-        .map_err(|e| format!("Request PTY: {}", e))?;
-
-    channel
-        .request_shell(true)
-        .await
-        .map_err(|e| format!("Request shell: {}", e))?;
-
-    // A refusal is this command's error, not an event of a session that never
-    // came to be.
-    let answered = await_shell(&mut channel, SHELL_REPLY_LIMIT).await?;
+    let open = connect_shell(&config);
+    let ((handle, channel, answered), place) =
+        open_in_place(state.inner(), &opening_id, OPEN_LIMIT, open).await?;
 
     let (output, input) = channel.split();
 
     // Held until the session is in the map: a reader that ends at once must
     // find the entry it removes.
     let mut mgr = state.lock().await;
-    // Again: other shells may have opened while the server was answering.
-    mgr.check_room()?;
     let session_id = format!("ssh-shell-{}", mgr.next_id);
     mgr.next_id += 1;
 
@@ -187,6 +282,7 @@ pub async fn ssh_shell_open(
             handle,
             input,
             ready: Some(ready),
+            _place: place,
             _reader: reader,
         },
     );
@@ -195,6 +291,81 @@ pub async fn ssh_shell_open(
     Ok(format!("SSH shell opened [session:{}]", session_id))
 }
 
+/// The login of a terminal: the profile's own, as SFTP uses it. A host key
+/// that is not known yet is refused here: the frontend asks about it first
+/// (`sftp_check_host_key`, `sftp_accept_host_key`).
+fn login_config(
+    host: String,
+    port: u16,
+    username: String,
+    password: Option<String>,
+    private_key_path: Option<String>,
+    key_passphrase: Option<String>,
+) -> SftpConfig {
+    SftpConfig {
+        host,
+        port,
+        username,
+        password: password.map(Into::into),
+        private_key_path,
+        key_passphrase: key_passphrase.map(Into::into),
+        initial_path: None,
+        timeout_secs: 60,
+        trust_unknown_hosts: false,
+    }
+}
+
+/// Connect, log in and get a shell from the server.
+async fn connect_shell(config: &SftpConfig) -> Result<OpenedShell, String> {
+    let addr = format!("{}:{}", config.host, config.port);
+    let (opening, dropped) = Opening::new();
+    let handle = ssh_login_over(
+        config,
+        false,
+        Default::default(),
+        Default::default(),
+        Default::default(),
+        |ssh_config, handler| connect(ssh_config, addr, handler, dropped),
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+
+    // Open shell channel with PTY
+    let mut channel = handle
+        .channel_open_session()
+        .await
+        .map_err(|e| format!("Open session: {}", e))?;
+
+    channel
+        .request_pty(true, "xterm-256color", 80, 24, 0, 0, &[])
+        .await
+        .map_err(|e| format!("Request PTY: {}", e))?;
+
+    channel
+        .request_shell(true)
+        .await
+        .map_err(|e| format!("Request shell: {}", e))?;
+
+    // A refusal is this command's error, not an event of a session that never
+    // came to be.
+    let answered = await_shell(&mut channel, SHELL_REPLY_LIMIT).await?;
+    opening.done();
+
+    Ok((handle, channel, answered))
+}
+
+/// The connection, its shell channel, and what [`await_shell`] gave.
+type OpenedShell = (
+    Handle<SshHandler>,
+    Channel<Msg>,
+    (Vec<ChannelMsg>, OwedAnswers),
+);
+
+/// How long a session may take to open, from the connection to the shell.
+/// russh waits for the server's greeting without a limit of its own. Long
+/// enough for a login the user confirms on another device.
+const OPEN_LIMIT: Duration = Duration::from_secs(120);
+
 /// How long the server may take to answer the PTY and shell requests before
 /// the terminal opens without the answer.
 const SHELL_REPLY_LIMIT: Duration = Duration::from_secs(10);
@@ -202,7 +373,19 @@ const SHELL_REPLY_LIMIT: Duration = Duration::from_secs(10);
 /// How long the reader waits for [`ssh_shell_ready`] before it starts anyway.
 const READY_LIMIT: Duration = Duration::from_secs(5);
 
+/// How long after a refusal that came late the answer to the other request may
+/// take, before the user is told that the shell is in doubt.
+const OTHER_ANSWER_LIMIT: Duration = Duration::from_secs(1);
+
+/// What the server may send before it answers the shell request: it is kept in
+/// memory until the terminal listens. Far above any greeting.
+const EARLY_OUTPUT_LIMIT: usize = 1024 * 1024;
+
 const SHELL_REFUSED: &str = "The server refused to open a shell";
+
+/// Shown when the server refused one request and left the other unanswered.
+const SHELL_UNCONFIRMED: &str =
+    "The server refused a request and did not confirm the shell: it may not allow one";
 
 /// The answers the server still owes to the PTY and the shell request.
 ///
@@ -210,7 +393,11 @@ const SHELL_REFUSED: &str = "The server refused to open a shell";
 /// (RFC 4254 section 5.4), so the first is the PTY's and the second the
 /// shell's. A shell can run without a PTY; without a shell nothing will ever
 /// arrive, and an SFTP-only server may keep the channel open in silence.
-struct OwedAnswers(u8);
+struct OwedAnswers {
+    left: u8,
+    /// Whether one of the answers given is a refusal.
+    refused: bool,
+}
 
 impl OwedAnswers {
     /// Whether `msg` is the server refusing the shell.
@@ -218,9 +405,19 @@ impl OwedAnswers {
         if !matches!(msg, ChannelMsg::Success | ChannelMsg::Failure) {
             return false;
         }
-        let is_shell_answer = self.0 == 1;
-        self.0 = self.0.saturating_sub(1);
-        is_shell_answer && matches!(msg, ChannelMsg::Failure)
+        let is_shell_answer = self.left == 1;
+        self.left = self.left.saturating_sub(1);
+        let refusal = matches!(msg, ChannelMsg::Failure);
+        self.refused |= refusal;
+        is_shell_answer && refusal
+    }
+
+    /// Whether the only answer in time was a refusal. A server that skips an
+    /// answer, against the RFC, makes "no PTY, and nothing about the shell"
+    /// and "nothing about the PTY, and no shell" the same bytes: the shell may
+    /// work, so it is kept, and the user is told that it may not.
+    fn leaves_shell_in_doubt(&self) -> bool {
+        self.left > 0 && self.refused
     }
 }
 
@@ -251,15 +448,20 @@ fn refusal_with_reason(early: &[ChannelMsg]) -> String {
 
 /// Wait for the server's answers to the PTY and the shell request, and
 /// return what it sent before them, for the reader to show, with the answers
-/// not given within `limit`, for the reader to watch for.
+/// not given within `limit`, for the reader to watch for. More output than
+/// [`EARLY_OUTPUT_LIMIT`] before the answers is an error.
 async fn await_shell(
     channel: &mut Channel<Msg>,
     limit: Duration,
 ) -> Result<(Vec<ChannelMsg>, OwedAnswers), String> {
     let mut early = Vec::new();
-    let mut owed = OwedAnswers(2);
+    let mut early_size = 0;
+    let mut owed = OwedAnswers {
+        left: 2,
+        refused: false,
+    };
     let deadline = tokio::time::Instant::now() + limit;
-    while owed.0 > 0 {
+    while owed.left > 0 {
         let Ok(msg) = tokio::time::timeout_at(deadline, channel.wait()).await else {
             break;
         };
@@ -268,7 +470,19 @@ async fn await_shell(
                 return Err("The server closed the channel without opening a shell".to_string())
             }
             Some(msg) if owed.refuses_shell(&msg) => return Err(refusal_with_reason(&early)),
-            Some(msg) => early.push(msg),
+            Some(msg) => {
+                if let ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. } = &msg {
+                    // With the message itself, so that a flood of tiny ones
+                    // counts for what it holds.
+                    early_size += data.len() + std::mem::size_of::<ChannelMsg>();
+                    if early_size > EARLY_OUTPUT_LIMIT {
+                        return Err(
+                            "The server sent too much output without opening a shell".to_string()
+                        );
+                    }
+                    early.push(msg);
+                }
+            }
         }
     }
     Ok((early, owed))
@@ -286,14 +500,37 @@ async fn read_channel(
     mut show: impl FnMut(String),
 ) {
     let _ = tokio::time::timeout(ready_limit, ready).await;
+    let mut told = owed.leaves_shell_in_doubt();
+    if told {
+        show(format!("{SHELL_UNCONFIRMED}\r\n"));
+    }
+    // When to say it of a refusal that comes only now. The other answer
+    // usually follows at once and settles it.
+    let mut tell_at = None;
     let mut early = early.into_iter();
     loop {
         // What came early was already checked for answers.
         let (msg, refused) = match early.next() {
             Some(msg) => (Some(msg), false),
             None => {
-                let msg = channel.wait().await;
+                let msg = match tell_at {
+                    None => channel.wait().await,
+                    Some(at) => match tokio::time::timeout_at(at, channel.wait()).await {
+                        Ok(msg) => msg,
+                        Err(_) => {
+                            show(format!("{SHELL_UNCONFIRMED}\r\n"));
+                            told = true;
+                            tell_at = None;
+                            continue;
+                        }
+                    },
+                };
                 let refused = msg.as_ref().is_some_and(|m| owed.refuses_shell(m));
+                if !owed.leaves_shell_in_doubt() {
+                    tell_at = None;
+                } else if !told && tell_at.is_none() {
+                    tell_at = Some(tokio::time::Instant::now() + OTHER_ANSWER_LIMIT);
+                }
                 (msg, refused)
             }
         };
@@ -372,13 +609,15 @@ pub async fn ssh_shell_resize(
         .map_err(|e| format!("SSH resize error: {e}"))
 }
 
-/// Close an SSH shell session
+/// Close an SSH shell session, or end one still opening by the id its caller
+/// gave to [`ssh_shell_open`]
 #[tauri::command]
 pub async fn ssh_shell_close(
     state: State<'_, SshShellManager>,
     session_id: String,
 ) -> Result<(), String> {
     let mut mgr = state.lock().await;
+    mgr.openings.remove(&session_id);
     if let Some(session) = mgr.sessions.remove(&session_id) {
         let _ = session
             .handle
@@ -391,7 +630,7 @@ pub async fn ssh_shell_close(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use russh::client::{self, AuthResult, Config, Handler};
+    use russh::client::AuthResult;
     use russh::keys::{self, PublicKeyOrCertificate};
     use russh::ChannelId;
 
@@ -408,13 +647,16 @@ mod tests {
     }
 
     /// Answers the PTY and the shell request as told (`None`: not at all),
-    /// the shell after `delay`. An accepted shell prints a prompt and, with
+    /// the PTY after `pty_delay` and the shell after `delay`, with `flood`
+    /// more bytes of output before the answer. An accepted shell prints a prompt and, with
     /// `ends`, is over at once; otherwise the channel stays open.
     #[derive(Clone, Copy)]
     struct Answers {
         pty: Option<bool>,
         shell: Option<bool>,
+        pty_delay: Duration,
         delay: Duration,
+        flood: usize,
         ends: bool,
     }
 
@@ -423,7 +665,9 @@ mod tests {
             Self {
                 pty,
                 shell,
+                pty_delay: Duration::ZERO,
                 delay: Duration::ZERO,
+                flood: 0,
                 ends: false,
             }
         }
@@ -470,6 +714,7 @@ mod tests {
             _modes: &[(russh::Pty, u32)],
             session: &mut russh::server::Session,
         ) -> Result<(), Self::Error> {
+            tokio::time::sleep(self.pty_delay).await;
             answer(self.pty, channel, session)
         }
 
@@ -492,6 +737,9 @@ mod tests {
         ) -> Result<(), Self::Error> {
             tokio::time::sleep(self.delay).await;
             session.data(channel, b"motd".to_vec())?;
+            if self.flood > 0 {
+                session.data(channel, vec![b'x'; self.flood])?;
+            }
             answer(self.shell, channel, session)?;
             if self.shell == Some(true) {
                 session.data(channel, b"$ ".to_vec())?;
@@ -506,20 +754,7 @@ mod tests {
     /// A channel with the PTY and the shell requested of such a server, and
     /// the connection that keeps it alive.
     async fn requested(answers: Answers) -> (Handle<AnyHost>, Channel<Msg>) {
-        let host_key =
-            keys::PrivateKey::random(&mut rand_010::rng(), keys::Algorithm::Ed25519).unwrap();
-        let config = Arc::new(russh::server::Config {
-            keys: vec![host_key],
-            ..Default::default()
-        });
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            if let Ok(running) = russh::server::run_stream(config, stream, answers).await {
-                let _ = running.await;
-            }
-        });
+        let address = start_server(answers).await;
         let mut client = client::connect(Arc::new(Config::default()), address, AnyHost)
             .await
             .unwrap();
@@ -534,6 +769,24 @@ mod tests {
             .unwrap();
         channel.request_shell(true).await.unwrap();
         (client, channel)
+    }
+
+    async fn start_server(answers: Answers) -> std::net::SocketAddr {
+        let host_key =
+            keys::PrivateKey::random(&mut rand_010::rng(), keys::Algorithm::Ed25519).unwrap();
+        let config = Arc::new(russh::server::Config {
+            keys: vec![host_key],
+            ..Default::default()
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            if let Ok(running) = russh::server::run_stream(config, stream, answers).await {
+                let _ = running.await;
+            }
+        });
+        address
     }
 
     const PLENTY: Duration = Duration::from_secs(20);
@@ -574,8 +827,217 @@ mod tests {
         ] {
             let (_client, mut channel) = requested(Answers::new(pty, shell)).await;
             let (_, owed) = await_shell(&mut channel, limit).await.unwrap();
-            assert_eq!(owed.0, still_owed, "{pty:?} {shell:?}");
+            assert_eq!(owed.left, still_owed, "{pty:?} {shell:?}");
+            assert!(!owed.leaves_shell_in_doubt(), "{pty:?} {shell:?}");
         }
+    }
+
+    /// Output before the answer is kept up to a limit: past it the opening
+    /// fails without waiting for an answer that may never come, below it a
+    /// refusal is still a refusal.
+    #[tokio::test]
+    async fn output_before_the_answer_is_bounded() {
+        let flooded = |flood, shell| Answers {
+            flood,
+            ..Answers::new(Some(true), shell)
+        };
+        let (_client, mut channel) = requested(flooded(EARLY_OUTPUT_LIMIT + 1, None)).await;
+        let error = tokio::time::timeout(PLENTY, await_shell(&mut channel, PLENTY * 2))
+            .await
+            .expect("must not wait for the answer")
+            .err()
+            .expect("too much output is an error");
+        assert!(error.contains("too much output"), "{error}");
+
+        let (_client, mut channel) = requested(flooded(EARLY_OUTPUT_LIMIT / 2, Some(false))).await;
+        let error = await_shell(&mut channel, PLENTY).await.err().unwrap();
+        assert!(error.starts_with(SHELL_REFUSED), "{error}");
+    }
+
+    /// With one place left, two shells opening at the same time are one
+    /// shell and one limit error, whichever the server answers first, and a
+    /// place comes back when its shell ends or fails to open.
+    #[tokio::test]
+    async fn shells_opening_together_do_not_pass_the_limit() {
+        let state = create_ssh_shell_state();
+        let open = |id: &'static str, shell: Option<bool>| {
+            let state = state.clone();
+            async move {
+                let open = async {
+                    let (_client, mut channel) = requested(Answers {
+                        delay: SHORT,
+                        ..Answers::new(Some(true), shell)
+                    })
+                    .await;
+                    await_shell(&mut channel, PLENTY).await.map(|_| ())
+                };
+                let ((), place) = open_in_place(&state, id, PLENTY, open).await?;
+                Ok::<_, String>(place)
+            }
+        };
+        let mut stored = Vec::new();
+        for _ in 1..MAX_SSH_SESSIONS {
+            stored.push(state.lock().await.take_place().unwrap());
+        }
+        let (one, other) = tokio::join!(open("one", Some(true)), open("other", Some(true)));
+        let (opened, refused): (Vec<_>, Vec<_>) =
+            [one, other].into_iter().partition(|result| result.is_ok());
+        assert_eq!((opened.len(), refused.len()), (1, 1));
+        let error = refused.into_iter().next().unwrap().unwrap_err();
+        assert!(error.contains("limit reached"), "{error}");
+
+        stored.pop();
+        let error = open("one", Some(false)).await.unwrap_err();
+        assert!(error.starts_with(SHELL_REFUSED), "{error}");
+        let reopened = open("one", Some(true)).await;
+        assert!(reopened.is_ok(), "{reopened:?}");
+        assert!(open("one", Some(true)).await.is_err(), "full again");
+    }
+
+    /// Accepts connections and never answers a login, or never even greets.
+    async fn start_silent_server(greets: bool) -> std::net::SocketAddr {
+        struct NeverLogsIn;
+        impl russh::server::Handler for NeverLogsIn {
+            type Error = russh::Error;
+            async fn auth_none(
+                &mut self,
+                _user: &str,
+            ) -> Result<russh::server::Auth, russh::Error> {
+                std::future::pending().await
+            }
+        }
+        let host_key =
+            keys::PrivateKey::random(&mut rand_010::rng(), keys::Algorithm::Ed25519).unwrap();
+        let config = Arc::new(russh::server::Config {
+            keys: vec![host_key],
+            ..Default::default()
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            if !greets {
+                std::future::pending::<()>().await;
+            }
+            if let Ok(running) = russh::server::run_stream(config, stream, NeverLogsIn).await {
+                let _ = running.await;
+            }
+        });
+        address
+    }
+
+    /// An opening the server leaves hanging, at the greeting or at the login,
+    /// ends when its tab is closed or its time is up, and its place is free
+    /// again at once.
+    #[tokio::test]
+    async fn a_pending_opening_gives_its_place_back_when_closed_or_late() {
+        for greets in [true, false] {
+            for closed in [true, false] {
+                let address = start_silent_server(greets).await;
+                let state = create_ssh_shell_state();
+                let (logging_in, reached) = oneshot::channel();
+                let open = async {
+                    if greets {
+                        let mut client =
+                            client::connect(Arc::new(Config::default()), address, AnyHost)
+                                .await
+                                .unwrap();
+                        let _ = logging_in.send(());
+                        let _ = client.authenticate_none("any").await;
+                    } else {
+                        let _ = logging_in.send(());
+                        let _ =
+                            client::connect(Arc::new(Config::default()), address, AnyHost).await;
+                    }
+                    Ok(())
+                };
+                let limit = if closed { PLENTY * 2 } else { SHORT * 5 };
+                let opening = open_in_place(&state, "tab", limit, open);
+                let close = async {
+                    reached.await.unwrap();
+                    tokio::time::sleep(SHORT).await;
+                    let mut mgr = state.lock().await;
+                    assert_eq!(mgr.places.available_permits(), MAX_SSH_SESSIONS - 1);
+                    if closed {
+                        assert!(mgr.openings.remove("tab").is_some());
+                    }
+                };
+                let (opened, ()) =
+                    tokio::time::timeout(PLENTY, async { tokio::join!(opening, close) })
+                        .await
+                        .expect("the opening must end");
+                let error = opened.unwrap_err();
+                let expected = if closed { "was closed" } else { "did not open" };
+                assert!(error.contains(expected), "{error}");
+                let mgr = state.lock().await;
+                assert_eq!(mgr.places.available_permits(), MAX_SSH_SESSIONS);
+                assert!(mgr.openings.is_empty());
+            }
+        }
+    }
+
+    /// A server that stalls the key exchange sees the connection end when the
+    /// opening does, closed or late: russh's own task would keep it.
+    #[tokio::test]
+    async fn a_dropped_opening_closes_its_socket() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for closed in [true, false] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let (exchanging, reached) = oneshot::channel();
+            let server = async move {
+                let (mut peer, _) = listener.accept().await.unwrap();
+                peer.write_all(b"SSH-2.0-stalls\r\n").await.unwrap();
+                let mut received = Vec::new();
+                // Its greeting and, after the line, its key exchange.
+                while !received
+                    .iter()
+                    .position(|byte| *byte == b'\n')
+                    .is_some_and(|end| received.len() > end + 1)
+                {
+                    assert!(peer.read_buf(&mut received).await.unwrap() > 0);
+                }
+                let _ = exchanging.send(());
+                while matches!(peer.read_buf(&mut received).await, Ok(1..)) {}
+            };
+            let state = create_ssh_shell_state();
+            let open = async {
+                let (_opening, dropped) = Opening::new();
+                connect(Arc::new(Config::default()), address, AnyHost, dropped)
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            };
+            let limit = if closed { PLENTY * 2 } else { SHORT * 5 };
+            let opening = open_in_place(&state, "tab", limit, open);
+            let close = async {
+                reached.await.unwrap();
+                if closed {
+                    assert!(state.lock().await.openings.remove("tab").is_some());
+                }
+            };
+            let (opened, (), ()) =
+                tokio::time::timeout(PLENTY, async { tokio::join!(opening, close, server) })
+                    .await
+                    .expect("the server must see the connection end");
+            assert!(opened.is_err());
+        }
+    }
+
+    /// A session that opened keeps its connection when the opening is over.
+    #[tokio::test]
+    async fn an_opened_session_outlives_its_opening() {
+        let address = start_server(Answers::new(Some(true), Some(true))).await;
+        let (opening, dropped) = Opening::new();
+        let mut client = connect(Arc::new(Config::default()), address, AnyHost, dropped)
+            .await
+            .unwrap();
+        opening.done();
+        tokio::time::sleep(SHORT).await;
+        assert!(matches!(
+            client.authenticate_none("any").await.unwrap(),
+            AuthResult::Success
+        ));
     }
 
     /// Nothing is shown while nobody listens; then all of it, in order, from
@@ -632,6 +1094,70 @@ mod tests {
         .await
         .expect("the refusal ends the reader");
         assert_eq!(all, format!("motd{SHELL_REFUSED}\r\n"));
+    }
+
+    /// A server that skips one answer and refuses the other: which one it
+    /// refused cannot be known, so the terminal stays open and says so first.
+    #[tokio::test]
+    async fn a_refusal_with_the_other_answer_missing_is_reported() {
+        for (pty, shell) in [(None, Some(false)), (Some(false), None)] {
+            let (_client, mut channel) = requested(Answers::new(pty, shell)).await;
+            let answered = await_shell(&mut channel, SHORT).await.unwrap();
+            let (shown_tx, mut shown) = tokio::sync::mpsc::unbounded_channel();
+            let (ready, on_ready) = oneshot::channel();
+            ready.send(()).unwrap();
+            let (output, _input) = channel.split();
+            let reader = crate::util::AbortOnDrop::spawn(read_channel(
+                output,
+                answered,
+                on_ready,
+                PLENTY,
+                move |text| shown_tx.send(text).unwrap(),
+            ));
+            let first = tokio::time::timeout(PLENTY, shown.recv()).await.unwrap();
+            assert_eq!(
+                first.as_deref(),
+                Some(format!("{SHELL_UNCONFIRMED}\r\n").as_str()),
+                "{pty:?} {shell:?}"
+            );
+            drop(reader);
+        }
+    }
+
+    /// The same doubt when the refusal comes after the terminal opened, and
+    /// none when the other answer follows it.
+    #[tokio::test]
+    async fn a_late_refusal_leaves_the_shell_in_doubt_only_without_the_other_answer() {
+        for (shell, expected) in [
+            (None, format!("motd{SHELL_UNCONFIRMED}\r\n")),
+            (Some(true), "motd$ ".to_string()),
+        ] {
+            let (_client, mut channel) = requested(Answers {
+                pty_delay: SHORT * 3,
+                ..Answers::new(Some(false), shell)
+            })
+            .await;
+            let answered = await_shell(&mut channel, SHORT).await.unwrap();
+            assert_eq!(answered.1.left, 2, "both answers are late");
+            let (shown_tx, mut shown) = tokio::sync::mpsc::unbounded_channel();
+            let (ready, on_ready) = oneshot::channel();
+            ready.send(()).unwrap();
+            let (output, _input) = channel.split();
+            let reader = crate::util::AbortOnDrop::spawn(read_channel(
+                output,
+                answered,
+                on_ready,
+                PLENTY,
+                move |text| shown_tx.send(text).unwrap(),
+            ));
+            let mut all = String::new();
+            let quiet = SHORT * 3 + OTHER_ANSWER_LIMIT * 2;
+            while let Ok(Some(text)) = tokio::time::timeout(quiet, shown.recv()).await {
+                all.push_str(&text);
+            }
+            assert_eq!(all, expected, "{shell:?}");
+            drop(reader);
+        }
     }
 
     /// The half kept for the session resizes the remote terminal while the

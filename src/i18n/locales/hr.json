@@ -714,7 +714,10 @@
             "queuedOverlayChanged": "Nije pokrenuto: šifrirani sloj pod kojim je ovaj prijenos stavljen u red zaključan je ili više ne pokriva ovu mapu. Otključajte ga na tom poslužitelju, zatim pokušajte ponovno.",
             "pasteFromAnotherServer": "Nije zalijepljeno: ove su datoteke izrezane ili kopirane na poslužitelju, računu ili šifriranom sloju koji trenutno nije aktivan. Vratite se na njegovu karticu pa ponovno zalijepite.",
             "resumeConnectConfirm_one": "Poveži se s „{name}“ i nastavi {count} prijenos?",
-            "resumeConnectConfirm_many": "Poveži se s „{name}“ i nastavi prijenose ({count})?"
+            "resumeConnectConfirm_many": "Poveži se s „{name}“ i nastavi prijenose ({count})?",
+            "badgeServerCopy": "KOPIJA NA POSLUŽITELJU",
+            "serverCopyObjectsProgress": "Objekti: {done}/{total}",
+            "resumeEndedByUnlock": "Aplikacija je otključana ili je račun promijenjen dok su se prijenosi nastavljali. Preostali nisu pokrenuti. Ponovno ih nastavite."
         },
         "settings": {
             "title": "Postavke",
@@ -836,6 +839,8 @@
             "lockScreenPattern": "Pozadina zaključanog zaslona",
             "appBackgroundPattern": "Pozadinski uzorak aplikacije",
             "appBackgroundPatternDesc": "Odaberite suptilni uzorak za glavnu pozadinu aplikacije",
+            "oauthAddProvider": "Dodaj pružatelja",
+            "oauthKeysShared": "Ključevi vaše vlastite razvojne aplikacije za svakog pružatelja. Jedan par ključeva vrijedi za sve profile tog pružatelja; Google Drive i Google Photos dijele isti par.",
             "oauthNote": "OAuth2 vjerodajnice su pohranjene lokalno u vašem kriptiranom trezoru i nikada se ne šalju na AeroFTP poslužitelje.",
             "keystoreBackup": "Sigurnosna kopija trezora",
             "exportKeystore": "Izvezi trezor",
@@ -934,7 +939,6 @@
             "nFilesAtATime": "Broj datoteka odjednom: {n}",
             "retryCountOnError": "Broj ponovnih pokušaja pri greški",
             "cloudProviderSettings": "Postavke pružatelja oblaka",
-            "cloudProviderDesc": "Konfigurirajte pružatelje usluga skladištenja u oblaku. AeroCloud pretvara bilo koji podržani poslužitelj u vaš osobni oblak (FTP, FTPS, SFTP, WebDAV i izvorne pružatelje usluga u oblaku); OAuth2 pružatelji zahtijevaju API vjerodajnice.",
             "hideSecrets": "Sakrij tajne",
             "showSecrets": "Prikaži tajne",
             "aerocloudName": "AeroCloud",
@@ -1190,6 +1194,7 @@
             "resumeRecords": "Zapisi nastavka",
             "resumeRecordsDesc": "Prekinuti višedijelni prijenosi čuvaju mali zapis kako bi se mogli nastaviti. Pohrana ima gornju granicu, pa se pri popunjavanju odbacuje najstariji prijenos koji se može nastaviti. Oslobodite prostor brisanjem poslužitelja koji više ne koristite.",
             "resumeRecordsEmpty": "Nema pohranjenih prekinutih prijenosa.",
+            "resumeUnknownS3": "S3 poslužitelj koji ne koristi nijedan spremljeni profil ovog računa",
             "resumeColumnDestination": "Odredište",
             "resumeColumnRecords": "Zapisi",
             "resumeForget": "Zaboravi ovo odredište",
@@ -1354,6 +1359,8 @@
                 "stopShell": "Zaustavi ljusku",
                 "closed": "Terminal zatvoren.",
                 "commandInsertedReview": "Naredba umetnuta u Terminal. Pritisnite Enter za pokretanje.",
+                "commandNotSent": "Naredba nije poslana u terminal.",
+                "commandUnconfirmed": "Naredba je možda stigla u terminal samo djelomično ili uopće nije. Provjerite terminal prije nego što je ponovno pošaljete.",
                 "decreaseFont": "Smanji veličinu fonta (Ctrl+-)",
                 "emptyClickPlus": "Kliknite {plus} za otvaranje terminala",
                 "emptySshHint": "ili {ssh} za udaljenu ljusku na {host}",
@@ -1672,7 +1679,8 @@
             "saveOnAnotherServer": "Nije spremljeno: ova je datoteka otvorena s poslužitelja, računa ili šifriranog sloja koji trenutno nije aktivan. Vratite se na njegovu karticu pa ponovno spremite.",
             "openedOnAnotherServer": "Nije otvoreno: poslužitelj se promijenio tijekom čitanja datoteke. Otvorite je ponovno.",
             "remoteTargetChanged": "Ništa nije promijenjeno: poslužitelj, račun ili šifrirani sloj promijenio se otkako je radnja započela ili se još ponovno povezuje. Pokušajte ponovno na trenutnoj vezi.",
-            "connectEarlierNotStopped": "Prethodni pokušaj povezivanja nije se mogao zaustaviti i još uvijek traje, pa ovo povezivanje nije pokrenuto. Pokušajte ponovno kada završi."
+            "connectEarlierNotStopped": "Prethodni pokušaj povezivanja nije se mogao zaustaviti i još uvijek traje, pa ovo povezivanje nije pokrenuto. Pokušajte ponovno kada završi.",
+            "copyStopped": "Kopiranje zaustavljeno"
         },
         "about": {
             "tagline": "Više od FTP-a. Potpuni alat za programere.",
@@ -1985,7 +1993,9 @@
             "download_details": "({size} za {seconds} s)",
             "transfer_details": "({size} za {time})",
             "download_error_reason": "[Lokalno] Preuzimanje {filename} nije uspjelo: {reason}",
-            "upload_error_reason": "[Udaljeno] Prijenos {filename} nije uspio: {reason}"
+            "upload_error_reason": "[Udaljeno] Prijenos {filename} nije uspio: {reason}",
+            "servercopy_start": "[Udaljena kopija] Kopiranje {source} u {dest}",
+            "servercopy_progress": "[Udaljena kopija] Kopiranje {source} u {dest} (objekti: {done}/{total})"
         },
         "protocol": {
             "selectProtocol": "Odaberi protokol...",

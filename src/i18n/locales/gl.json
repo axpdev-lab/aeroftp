@@ -714,7 +714,10 @@
             "queuedOverlayChanged": "Non iniciada: o overlay cifrado baixo o que se puxo en cola esta transferencia está bloqueado ou xa non cobre este cartafol. Desbloquéao nese servidor e téntao de novo.",
             "pasteFromAnotherServer": "Non pegado: estes ficheiros cortáronse ou copiáronse nun servidor, conta ou superposición cifrada que agora non está activa. Volve á súa lapela e pega de novo.",
             "resumeConnectConfirm_one": "Conectar a \"{name}\" e retomar {count} transferencia?",
-            "resumeConnectConfirm_many": "Conectar a \"{name}\" e retomar {count} transferencias?"
+            "resumeConnectConfirm_many": "Conectar a \"{name}\" e retomar {count} transferencias?",
+            "badgeServerCopy": "COPIA NO SERVIDOR",
+            "serverCopyObjectsProgress": "Obxectos: {done}/{total}",
+            "resumeEndedByUnlock": "A aplicación desbloqueouse ou cambiouse de conta mentres se retomaban as transferencias. As restantes non se iniciaron. Retómaas de novo."
         },
         "settings": {
             "title": "Axustes",
@@ -836,6 +839,8 @@
             "lockScreenPattern": "Fondo da pantalla de bloqueo",
             "appBackgroundPattern": "Patrón de fondo da aplicación",
             "appBackgroundPatternDesc": "Elixe un patrón sutil para o fondo principal da aplicación",
+            "oauthAddProvider": "Engadir un provedor",
+            "oauthKeysShared": "As claves da túa propia aplicación de desenvolvedor para cada provedor. Un par de claves serve para todos os perfís dese provedor; Google Drive e Google Photos comparten o mesmo par.",
             "oauthNote": "As credenciais OAuth gárdanse localmente na túa bóveda cifrada e nunca se envían aos servidores de AeroFTP.",
             "keystoreBackup": "Copia da bóveda",
             "exportKeystore": "Exportar bóveda",
@@ -934,7 +939,6 @@
             "nFilesAtATime": "{n} ficheiros de vez",
             "retryCountOnError": "Número de reintentos en caso de erro",
             "cloudProviderSettings": "Axustes de proveedor na nube",
-            "cloudProviderDesc": "Configura os provedores de almacenamento na nube. AeroCloud converte calquera servidor compatible na túa nube persoal (FTP, FTPS, SFTP, WebDAV e os provedores de nube nativos); os provedores OAuth2 necesitan credenciais de API.",
             "hideSecrets": "Ocultar segredos",
             "showSecrets": "Mostrar segredos",
             "aerocloudName": "AeroCloud",
@@ -1190,6 +1194,7 @@
             "resumeRecords": "Rexistros de retoma",
             "resumeRecordsDesc": "As transferencias multipart interrompidas gardan un pequeno rexistro para poderen retomar. O almacenamento ten un límite, así que a transferencia retomable máis antiga descártase cando se enche. Fai sitio borrando un servidor que xa non uses.",
             "resumeRecordsEmpty": "Non hai transferencias interrompidas almacenadas.",
+            "resumeUnknownS3": "Servidor S3 que ningún perfil gardado desta conta utiliza",
             "resumeColumnDestination": "Destino",
             "resumeColumnRecords": "Rexistros",
             "resumeForget": "Esquecer este destino",
@@ -1354,6 +1359,8 @@
                 "stopShell": "Deter shell",
                 "closed": "Terminal pechado.",
                 "commandInsertedReview": "Comando inserido no Terminal. Preme Enter para executar.",
+                "commandNotSent": "O comando non se enviou ao terminal.",
+                "commandUnconfirmed": "É posible que o comando chegase ao terminal só en parte, ou que non chegase. Comproba o terminal antes de envialo de novo.",
                 "decreaseFont": "Reducir tamaño da letra (Ctrl+-)",
                 "emptyClickPlus": "Preme {plus} para abrir un terminal",
                 "emptySshHint": "ou {ssh} para unha shell remota en {host}",
@@ -1672,7 +1679,8 @@
             "saveOnAnotherServer": "Non gardado: este ficheiro abriuse desde un servidor, conta ou superposición cifrada que agora non está activa. Volve á súa lapela e garda de novo.",
             "openedOnAnotherServer": "Non aberto: o servidor cambiou mentres se lía o ficheiro. Ábreo de novo.",
             "remoteTargetChanged": "Non se cambiou nada: o servidor, a conta ou a capa cifrada cambiou desde que comezou a acción, ou aínda se está reconectando. Téntao de novo na conexión actual.",
-            "connectEarlierNotStopped": "Non se puido deter un intento de conexión anterior e aínda está en curso, polo que esta conexión non se iniciou. Téntao de novo cando remate."
+            "connectEarlierNotStopped": "Non se puido deter un intento de conexión anterior e aínda está en curso, polo que esta conexión non se iniciou. Téntao de novo cando remate.",
+            "copyStopped": "Copia detida"
         },
         "about": {
             "tagline": "Máis que FTP. Unha caixa de ferramentas completa para desenvolvedores.",
@@ -1985,7 +1993,9 @@
             "download_details": "({size} en {seconds} s)",
             "transfer_details": "({size} en {time})",
             "download_error_reason": "Erro ao descargar {filename}: {reason}",
-            "upload_error_reason": "Erro ao subir {filename}: {reason}"
+            "upload_error_reason": "Erro ao subir {filename}: {reason}",
+            "servercopy_start": "[Copia remota] Copiando {source} a {dest}",
+            "servercopy_progress": "[Copia remota] Copiando {source} a {dest} (obxectos: {done}/{total})"
         },
         "protocol": {
             "selectProtocol": "Seleccionar protocolo...",

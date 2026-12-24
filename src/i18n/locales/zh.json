@@ -714,7 +714,10 @@
             "queuedOverlayChanged": "未开始：此传输排队时所用的加密覆盖层已锁定，或不再覆盖此文件夹。请在该服务器上解锁，然后重试。",
             "pasteFromAnotherServer": "未粘贴：这些文件是在当前未激活的服务器、账户或加密叠加层上剪切或复制的。请切回其标签页，然后再次粘贴。",
             "resumeConnectConfirm_one": "连接到“{name}”并恢复 {count} 个传输？",
-            "resumeConnectConfirm_many": "连接到“{name}”并恢复 {count} 个传输？"
+            "resumeConnectConfirm_many": "连接到“{name}”并恢复 {count} 个传输？",
+            "badgeServerCopy": "服务器复制",
+            "serverCopyObjectsProgress": "对象：{done}/{total}",
+            "resumeEndedByUnlock": "在继续传输的过程中，应用被解锁或账户被切换。其余传输未启动。请再次继续这些传输。"
         },
         "settings": {
             "title": "设置",
@@ -819,6 +822,8 @@
             "lockScreenPattern": "锁屏背景",
             "saved": "已保存",
             "saving": "正在保存...",
+            "oauthAddProvider": "添加提供商",
+            "oauthKeysShared": "您在各提供商处自己的开发者应用的密钥。一对密钥适用于该提供商的所有配置文件；Google Drive 和 Google Photos 共用同一对密钥。",
             "oauthNote": "OAuth2 凭据存储在本地加密保险库中，绝不会发送到 AeroFTP 服务器。",
             "appBackgroundPattern": "应用背景图案",
             "appBackgroundPatternDesc": "为主应用背景选择一个微妙的图案",
@@ -934,7 +939,6 @@
             "nFilesAtATime": "一次 {n} 个文件",
             "retryCountOnError": "错误时的重试次数",
             "cloudProviderSettings": "云存储提供商设置",
-            "cloudProviderDesc": "配置云存储提供商。AeroCloud 可将任何受支持的服务器变成您的个人云（FTP、FTPS、SFTP、WebDAV 以及原生云提供商）；OAuth2 提供商需要 API 凭据。",
             "hideSecrets": "隐藏密钥",
             "showSecrets": "显示密钥",
             "aerocloudName": "AeroCloud",
@@ -1190,6 +1194,7 @@
             "resumeRecords": "续传记录",
             "resumeRecordsDesc": "中断的分片传输会保留一条小记录以便续传。该存储有上限，写满后会丢弃最旧的可续传传输。删除不再使用的服务器即可腾出空间。",
             "resumeRecordsEmpty": "没有已存储的中断传输。",
+            "resumeUnknownS3": "此账户中保存的配置文件均未使用的 S3 服务器",
             "resumeColumnDestination": "目标",
             "resumeColumnRecords": "记录",
             "resumeForget": "忘记此目标",
@@ -1354,6 +1359,8 @@
                 "stopShell": "停止终端",
                 "closed": "终端已关闭。",
                 "commandInsertedReview": "命令已插入 Terminal。按 Enter 运行。",
+                "commandNotSent": "命令未发送到终端。",
+                "commandUnconfirmed": "命令可能只有一部分到达终端，或者完全没有到达。请先检查终端，再重新发送。",
                 "decreaseFont": "减小字号 (Ctrl+-)",
                 "emptyClickPlus": "点击 {plus} 打开终端",
                 "emptySshHint": "或通过 {ssh} 打开到 {host} 的远程命令行",
@@ -1672,7 +1679,8 @@
             "saveOnAnotherServer": "未保存：此文件是从当前未激活的服务器、账户或加密叠加层打开的。请切回其标签页，然后再次保存。",
             "openedOnAnotherServer": "未打开：读取文件时服务器已更改。请重新打开。",
             "remoteTargetChanged": "未做任何更改：自操作开始以来，服务器、账户或加密叠加层已发生变化，或仍在重新连接。请在当前连接上重试。",
-            "connectEarlierNotStopped": "之前的连接尝试无法停止且仍在运行，因此未启动此次连接。请在其结束后重试。"
+            "connectEarlierNotStopped": "之前的连接尝试无法停止且仍在运行，因此未启动此次连接。请在其结束后重试。",
+            "copyStopped": "复制已停止"
         },
         "about": {
             "tagline": "不仅仅是 FTP。完整的开发者工具包。",
@@ -1985,7 +1993,9 @@
             "download_details": "（{size}，用时 {seconds} 秒）",
             "transfer_details": "({size}，用时 {time})",
             "download_error_reason": "下载 {filename} 失败：{reason}",
-            "upload_error_reason": "上传 {filename} 失败：{reason}"
+            "upload_error_reason": "上传 {filename} 失败：{reason}",
+            "servercopy_start": "[远程复制] 正在将 {source} 复制到 {dest}",
+            "servercopy_progress": "[远程复制] 正在将 {source} 复制到 {dest}（对象：{done}/{total}）"
         },
         "protocol": {
             "selectProtocol": "选择协议...",

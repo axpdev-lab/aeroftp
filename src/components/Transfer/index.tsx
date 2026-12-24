@@ -6,7 +6,7 @@
  */
 
 import React, { useEffect, useLayoutEffect, useRef } from 'react';
-import { Download, Upload, Folder, X, Minus, ArrowUpDown } from 'lucide-react';
+import { Download, Upload, Folder, X, Minus, ArrowUpDown, Copy } from 'lucide-react';
 import { formatSpeed, formatETA } from '../../utils/formatters';
 import { useTheme, getEffectiveTheme } from '../../hooks/useTheme';
 import { useTranslation } from '../../i18n';
@@ -38,7 +38,7 @@ export interface TransferProgress {
     percentage: number;
     speed_bps: number;
     eta_seconds: number;
-    direction: 'download' | 'upload';
+    direction: 'download' | 'upload' | 'server-copy';
     total_files?: number; // When set, transferred/total are file counts (folder transfer)
     path?: string;        // Full path for context
 }
@@ -51,7 +51,7 @@ export interface TransferToastLane {
     percentage: number;
     speed_bps: number;
     eta_seconds: number;
-    direction: 'download' | 'upload';
+    direction: 'download' | 'upload' | 'server-copy';
     path?: string;
     state?: 'active' | 'completed' | 'error';
 }
@@ -200,7 +200,12 @@ export const ProgressCard: React.FC<ProgressCardProps> = ({ transfer, onCancel, 
     // transfer onto a close button that calls `onCancel`.
     const isComplete = isTransferComplete(summary.percentage, lanes);
     const displayName = summary.path ? truncatePath(summary.path) : summary.filename;
-    const transferModeLabel = isUpload ? t('transfer.badgeUpload') : t('transfer.badgeDownload');
+    // A server-side copy moves no bytes through this computer: it counts
+    // objects when the provider walks them, and is indeterminate otherwise.
+    const isServerCopy = summary.direction === 'server-copy';
+    const transferModeLabel = isServerCopy
+        ? t('transfer.badgeServerCopy')
+        : isUpload ? t('transfer.badgeUpload') : t('transfer.badgeDownload');
     const transferStateLabel = isFolderTransfer ? t('transfer.badgeBatch') : (isIndeterminate ? t('transfer.badgeStream') : t('transfer.badgeLive'));
     // Each file of a sync starts with an empty profile: the last one with data
     // stays on screen until the new file has its own, or the graph and its
@@ -275,7 +280,9 @@ export const ProgressCard: React.FC<ProgressCardProps> = ({ transfer, onCancel, 
             </div>
             <div className="flex items-start gap-3 px-4 py-3">
                 <div className={`mt-0.5 rounded-lg p-2 ${styles.panel} ${isUpload && !isFolderTransfer ? 'animate-pulse' : ''}`}>
-                    {isFolderTransfer
+                    {isServerCopy
+                        ? <Copy size={18} className="text-violet-400" />
+                        : isFolderTransfer
                         ? <Folder size={18} className={isUpload ? 'text-cyan-400' : 'text-orange-400'} />
                         : summary.direction === 'download'
                             ? <Download size={18} className="text-orange-400" />
@@ -291,7 +298,7 @@ export const ProgressCard: React.FC<ProgressCardProps> = ({ transfer, onCancel, 
                                 <span className={`rounded-md px-1.5 py-0.5 font-medium ${styles.badge}`}>{transferModeLabel}</span>
                                 <span className={`rounded-md px-1.5 py-0.5 font-medium ${styles.badge}`}>{transferStateLabel}</span>
                                 {isFolderTransfer && (
-                                    <span className={`rounded-md px-1.5 py-0.5 ${styles.badgeMuted}`}>{t('transfer.folderFilesProgress', { done: summary.transferred, total: summary.total })}</span>
+                                    <span className={`rounded-md px-1.5 py-0.5 ${styles.badgeMuted}`}>{t(isServerCopy ? 'transfer.serverCopyObjectsProgress' : 'transfer.folderFilesProgress', { done: summary.transferred, total: summary.total })}</span>
                                 )}
                             </div>
                         </div>
@@ -381,7 +388,9 @@ export const MinimizedTransferIndicator: React.FC<MinimizedTransferIndicatorProp
             title={summary.path || summary.filename}
         >
             <div className={`rounded-full p-1 ${styles.panel}`}>
-                {isFolderTransfer ? (
+                {summary.direction === 'server-copy' ? (
+                    <Copy size={12} className="text-violet-400" />
+                ) : isFolderTransfer ? (
                     <Folder size={12} className={isUpload ? 'text-cyan-400' : 'text-orange-400'} />
                 ) : isUpload ? (
                     <Upload size={12} className="text-cyan-400" />
