@@ -1492,18 +1492,14 @@ impl ObjectFacts {
             |name: reqwest::header::HeaderName| headers.get(name).and_then(|v| v.to_str().ok());
         Self {
             size: text(reqwest::header::CONTENT_LENGTH).and_then(|v| v.trim().parse().ok()),
-            modified: text(reqwest::header::LAST_MODIFIED)
-                .and_then(|v| DateTime::parse_from_rfc2822(v.trim()).ok())
-                .map(|at| at.timestamp()),
+            modified: text(reqwest::header::LAST_MODIFIED).and_then(crate::parse_remote_mtime),
         }
     }
 
     fn of_listing(size: &str, modified: &str) -> Self {
         Self {
             size: size.trim().parse().ok(),
-            modified: DateTime::parse_from_rfc3339(modified.trim())
-                .ok()
-                .map(|at| at.timestamp()),
+            modified: crate::parse_remote_mtime(modified),
         }
     }
 
