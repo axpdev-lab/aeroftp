@@ -2309,6 +2309,8 @@ impl ProfileListLock {
                 .map(|dir| dir.join(db_path.file_name().unwrap_or_default()))
         });
         let resolved = resolved.map_err(|e| format!("Resolve user partitions dir: {e}"))?;
+        #[cfg(test)]
+        let wait = wait.max(TEST_LOCK_WAIT);
         let file = std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -2539,6 +2541,8 @@ impl CredentialPublishLock {
         wait: std::time::Duration,
         exclusive: bool,
     ) -> Result<Self, String> {
+        #[cfg(test)]
+        let wait = wait.max(TEST_LOCK_WAIT);
         let file = open_publish_lock(db_path)?;
         let try_lock = || {
             #[cfg(test)]
@@ -15153,6 +15157,12 @@ pub async fn user_partitions_storage_stats(
     user_storage_stats(&conn)
 }
 
+/// The least a file lock waits in tests. A child another test forks holds
+/// every lock file open until its exec, so a lock nobody took can look busy
+/// for a moment; the app meets the same and tries again at its next pass.
+#[cfg(test)]
+const TEST_LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
+
 /// Serializes the tests that prime, hold or clear the session, or that read
 /// what clearing it cancels, here and in the modules whose transactions go
 /// through a partition. The session is process-wide: a test that changed it
@@ -17204,6 +17214,7 @@ mod tests {
     #[test]
     fn dual_writes_use_the_account_active_before_the_vault_write() {
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = crate::portable::TestDataRoot::new(dir.path());
         let store = throwaway_vault(dir.path());
         let active = std::cell::Cell::new(1i64);
         let mirrored = std::cell::Cell::new(None);
@@ -17428,6 +17439,7 @@ mod tests {
     fn a_token_relocated_between_other_accounts_leaves_the_owners_vault_keys() {
         let _guard = test_lock();
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = crate::portable::TestDataRoot::new(dir.path());
         let store = throwaway_vault(dir.path());
         let mut conn = open_or_init_path(dir.path().join("partitions.db")).expect("open");
         let root = store.derive_user_partition_wrapping_key();
@@ -18399,6 +18411,7 @@ mod tests {
     #[test]
     fn a_failed_mirror_puts_back_the_value_its_write_replaced() {
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = crate::portable::TestDataRoot::new(dir.path());
         let store = throwaway_vault(dir.path());
         let key = "server_raced";
         let refused = || Err::<(), _>("refused".to_string());

@@ -4122,6 +4122,7 @@ pub fn read_keystore_metadata(file_path: &Path) -> Result<KeystoreMetadata, Keys
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::portable::TestDataRoot;
 
     thread_local! {
         /// Runs once, at the start of the next profile step: another writer
@@ -4795,12 +4796,9 @@ mod tests {
     /// Tauri identifier-scoped config directory.
     #[test]
     fn cli_app_config_dir_matches_canonical_data_leaf() {
-        let Some(p) = crate::portable::cli_app_config_dir() else {
-            // No HOME / no APPDATA in the test environment: this is
-            // a soft skip rather than a failure (CI containers can
-            // run without a real config_dir).
-            return;
-        };
+        let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
+        let p = crate::portable::cli_app_config_dir().unwrap();
         let last = p.file_name().and_then(|s| s.to_str()).unwrap_or_default();
         let expected = crate::portable::aeroftp_data_leaf_for_debug(cfg!(debug_assertions));
         assert_eq!(
@@ -4827,6 +4825,7 @@ mod tests {
         // Exercise the encrypted file and real vault writes on two disposable
         // machines, including the legacy shapes older installs can contain.
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let source = throwaway_store(dir.path(), "source-vault.db");
         let entries = [
             ("oauth_fourshared_client_id", "fixture-consumer-key"),
@@ -5813,6 +5812,7 @@ mod tests {
     #[test]
     fn a_merged_restore_resets_only_the_backup_profiles() {
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let store = throwaway_store(dir.path(), "vault.db");
         let cfg = dir.path().join("config");
         let mine = serde_json::json!({
@@ -6062,6 +6062,7 @@ mod tests {
         let _guard = crate::user_partitions::test_lock();
         crate::user_partitions::clear_user_session();
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let store = throwaway_store(dir.path(), "vault.db");
         let cfg = dir.path().join("config");
         partition_with(&store, &cfg, &[]);
@@ -6137,6 +6138,7 @@ mod tests {
         let _guard = crate::user_partitions::test_lock();
         crate::user_partitions::clear_user_session();
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let source_path = dir.path().join("source-vault.db");
         crate::credential_store::CredentialStore::write_test_vault(&source_path, &[0x29; 32]);
         let source =
@@ -6289,6 +6291,7 @@ mod tests {
         let _guard = crate::user_partitions::test_lock();
         crate::user_partitions::clear_user_session();
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let store = throwaway_store(dir.path(), "vault.db");
         let cfg = dir.path().join("config");
         partition_with(&store, &cfg, &[]);
@@ -6368,6 +6371,7 @@ mod tests {
         let _guard = crate::user_partitions::test_lock();
         crate::user_partitions::clear_user_session();
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let store = throwaway_store(dir.path(), "vault.db");
         let cfg = dir.path().join("config");
         partition_with(&store, &cfg, &[dropbox("srv_drive", "Drive")]);
@@ -6592,6 +6596,7 @@ mod tests {
             let _guard = crate::user_partitions::test_lock();
             crate::user_partitions::clear_user_session();
             let dir = tempfile::tempdir().unwrap();
+            let _data_root = TestDataRoot::new(dir.path());
             let store = throwaway_store(dir.path(), "vault.db");
             let cfg = dir.path().join("config");
             let key = "oauth_dropbox_srv_drive";
@@ -6682,6 +6687,7 @@ mod tests {
         let _guard = crate::user_partitions::test_lock();
         crate::user_partitions::clear_user_session();
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let store = throwaway_store(dir.path(), "vault.db");
         let cfg = dir.path().join("config");
         let key = "oauth_dropbox_srv_drive";
@@ -6740,6 +6746,7 @@ mod tests {
         let _guard = crate::user_partitions::test_lock();
         crate::user_partitions::clear_user_session();
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let store = throwaway_store(dir.path(), "vault.db");
         let cfg = dir.path().join("config");
         let key = "oauth_dropbox_srv_drive";
@@ -6792,6 +6799,7 @@ mod tests {
         let _guard = crate::user_partitions::test_lock();
         crate::user_partitions::clear_user_session();
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let store = throwaway_store(dir.path(), "vault.db");
         let cfg = dir.path().join("config");
         let key = "oauth_dropbox_srv_drive";
@@ -6876,6 +6884,7 @@ mod tests {
         let _guard = crate::user_partitions::test_lock();
         crate::user_partitions::clear_user_session();
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let store = throwaway_store(dir.path(), "vault.db");
         let cfg = dir.path().join("config");
         let key = "oauth_box";
@@ -6960,6 +6969,7 @@ mod tests {
         let _guard = crate::user_partitions::test_lock();
         crate::user_partitions::clear_user_session();
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let store = throwaway_store(dir.path(), "vault.db");
         let cfg = dir.path().join("config");
         let key = "oauth_dropbox_srv_drive";
@@ -7086,6 +7096,7 @@ mod tests {
         let _guard = crate::user_partitions::test_lock();
         crate::user_partitions::clear_user_session();
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let store = throwaway_store(dir.path(), "vault.db");
         let cfg = dir.path().join("config");
         let key = "oauth_dropbox_srv_shared";
@@ -7191,6 +7202,7 @@ mod tests {
         let _guard = crate::user_partitions::test_lock();
         crate::user_partitions::clear_user_session();
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let store = throwaway_store(dir.path(), "vault.db");
         let cfg = dir.path().join("config");
         let key = "oauth_dropbox_srv_shared";
@@ -7257,6 +7269,7 @@ mod tests {
         let _guard = crate::user_partitions::test_lock();
         crate::user_partitions::clear_user_session();
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let store = throwaway_store(dir.path(), "vault.db");
         let cfg = dir.path().join("config");
         let key = "oauth_dropbox_srv_shared";
@@ -7334,6 +7347,7 @@ mod tests {
         let _guard = crate::user_partitions::test_lock();
         crate::user_partitions::clear_user_session();
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let store = throwaway_store(dir.path(), "vault.db");
         let cfg = dir.path().join("config");
         let key = "oauth_dropbox_srv_shared";
@@ -7416,6 +7430,7 @@ mod tests {
         let _guard = crate::user_partitions::test_lock();
         crate::user_partitions::clear_user_session();
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let store = throwaway_store(dir.path(), "vault.db");
         let cfg = dir.path().join("config");
         let key = "oauth_dropbox_srv_drive";
@@ -7512,6 +7527,7 @@ mod tests {
         let _guard = crate::user_partitions::test_lock();
         crate::user_partitions::clear_user_session();
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let store = throwaway_store(dir.path(), "vault.db");
         let cfg = dir.path().join("config");
         let key = "oauth_dropbox_srv_drive";
@@ -7596,6 +7612,7 @@ mod tests {
         let _guard = crate::user_partitions::test_lock();
         crate::user_partitions::clear_user_session();
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let store = throwaway_store(dir.path(), "vault.db");
         let cfg = dir.path().join("config");
         let key = "oauth_dropbox_srv_drive";
@@ -7678,6 +7695,7 @@ mod tests {
         let _guard = crate::user_partitions::test_lock();
         crate::user_partitions::clear_user_session();
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let store = throwaway_store(dir.path(), "vault.db");
         let cfg = dir.path().join("config");
         let key = "oauth_dropbox_srv_drive";
@@ -7764,6 +7782,7 @@ mod tests {
         let _guard = crate::user_partitions::test_lock();
         crate::user_partitions::clear_user_session();
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let store = throwaway_store(dir.path(), "vault.db");
         let cfg = dir.path().join("config");
         let key_a = "oauth_dropbox_srv_a";
@@ -7850,6 +7869,7 @@ mod tests {
         let _guard = crate::user_partitions::test_lock();
         crate::user_partitions::clear_user_session();
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let store = throwaway_store(dir.path(), "vault.db");
         let cfg = dir.path().join("config");
         let key = "oauth_dropbox_srv_drive";
@@ -7936,6 +7956,7 @@ mod tests {
         let _guard = crate::user_partitions::test_lock();
         crate::user_partitions::clear_user_session();
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let store = throwaway_store(dir.path(), "vault.db");
         let cfg = dir.path().join("config");
         let key = "oauth_dropbox_srv_drive";
@@ -7996,27 +8017,6 @@ mod tests {
             before_bytes,
             "the partition is never overwritten without its snapshot"
         );
-    }
-
-    /// `cli_db_path` isolation for the block-record pins: the readers under
-    /// test resolve the partition database through the portable data root,
-    /// so the throwaway root is restored on drop.
-    struct TestDataRoot {
-        previous: Option<PathBuf>,
-    }
-
-    impl TestDataRoot {
-        fn new(dir: &Path) -> Self {
-            Self {
-                previous: crate::portable::set_test_data_root(Some(dir.to_path_buf())),
-            }
-        }
-    }
-
-    impl Drop for TestDataRoot {
-        fn drop(&mut self) {
-            crate::portable::set_test_data_root(self.previous.take());
-        }
     }
 
     /// A partition database at the resolved CLI path, seeded with the legacy
@@ -8370,6 +8370,7 @@ mod tests {
         let _guard = crate::user_partitions::test_lock();
         crate::user_partitions::clear_user_session();
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let store = throwaway_store(dir.path(), "vault.db");
         let cfg = dir.path().join("config");
         let key = "oauth_dropbox_srv_drive";
@@ -8419,6 +8420,7 @@ mod tests {
         let _guard = crate::user_partitions::test_lock();
         crate::user_partitions::clear_user_session();
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let store = throwaway_store(dir.path(), "vault.db");
         let cfg = dir.path().join("config");
         let key = "oauth_dropbox_srv_drive";
@@ -8463,6 +8465,7 @@ mod tests {
         let _guard = crate::user_partitions::test_lock();
         crate::user_partitions::clear_user_session();
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let store = throwaway_store(dir.path(), "vault.db");
         let cfg = dir.path().join("config");
         let key = "oauth_dropbox_srv_drive";
@@ -8532,6 +8535,7 @@ mod tests {
         let _guard = crate::user_partitions::test_lock();
         crate::user_partitions::clear_user_session();
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let store = throwaway_store(dir.path(), "vault.db");
         let cfg = dir.path().join("config");
         let key = "oauth_dropbox_srv_drive";
@@ -8610,6 +8614,7 @@ mod tests {
             let _guard = crate::user_partitions::test_lock();
             crate::user_partitions::clear_user_session();
             let dir = tempfile::tempdir().unwrap();
+            let _data_root = TestDataRoot::new(dir.path());
             let store = throwaway_store(dir.path(), "vault.db");
             let cfg = dir.path().join("config");
             let key = "oauth_dropbox_srv_drive";
@@ -8687,6 +8692,7 @@ mod tests {
         let _guard = crate::user_partitions::test_lock();
         crate::user_partitions::clear_user_session();
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let store = throwaway_store(dir.path(), "vault.db");
         let cfg = dir.path().join("config");
         let key = "jottacloud_refresh_srv_jotta";
@@ -8798,6 +8804,7 @@ mod tests {
         let _guard = crate::user_partitions::test_lock();
         crate::user_partitions::clear_user_session();
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let store = throwaway_store(dir.path(), "vault.db");
         let cfg = dir.path().join("config");
         let key = "oauth_dropbox_srv_drive";
@@ -8864,6 +8871,7 @@ mod tests {
         let _guard = crate::user_partitions::test_lock();
         crate::user_partitions::clear_user_session();
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let store = throwaway_store(dir.path(), "vault.db");
         let cfg = dir.path().join("config");
         let key = "oauth_dropbox_srv_drive";
@@ -8921,6 +8929,7 @@ mod tests {
         let _guard = crate::user_partitions::test_lock();
         crate::user_partitions::clear_user_session();
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let store = throwaway_store(dir.path(), "vault.db");
         let cfg = dir.path().join("config");
         let key = "oauth_dropbox_srv_drive";
@@ -9070,6 +9079,7 @@ mod tests {
         let _guard = crate::user_partitions::test_lock();
         crate::user_partitions::clear_user_session();
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let store = throwaway_store(dir.path(), "vault.db");
         let cfg = dir.path().join("config");
         let key = "oauth_dropbox_srv_drive";
@@ -9167,6 +9177,7 @@ mod tests {
         let _guard = crate::user_partitions::test_lock();
         crate::user_partitions::clear_user_session();
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let store = throwaway_store(dir.path(), "vault.db");
         let cfg = dir.path().join("config");
         let (absent, carried) = ("oauth_dropbox_srv_drive", "oauth_dropbox_srv_yard");
@@ -9249,6 +9260,7 @@ mod tests {
             let _guard = crate::user_partitions::test_lock();
             crate::user_partitions::clear_user_session();
             let dir = tempfile::tempdir().unwrap();
+            let _data_root = TestDataRoot::new(dir.path());
             let store = throwaway_store(dir.path(), "vault.db");
             let cfg = dir.path().join("config");
             let key = "oauth_dropbox_srv_drive";
@@ -9329,6 +9341,7 @@ mod tests {
             let _guard = crate::user_partitions::test_lock();
             crate::user_partitions::clear_user_session();
             let dir = tempfile::tempdir().unwrap();
+            let _data_root = TestDataRoot::new(dir.path());
             let store = throwaway_store(dir.path(), "vault.db");
             let cfg = dir.path().join("config");
             let key = "oauth_dropbox_srv_drive";
@@ -9375,6 +9388,7 @@ mod tests {
         let _guard = crate::user_partitions::test_lock();
         crate::user_partitions::clear_user_session();
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let store = throwaway_store(dir.path(), "vault.db");
         let cfg = dir.path().join("config");
         let key = "oauth_dropbox_srv_drive";
@@ -9675,6 +9689,7 @@ mod tests {
         let _guard = crate::user_partitions::test_lock();
         crate::user_partitions::clear_user_session();
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let store = throwaway_store(dir.path(), "vault.db");
         let cfg = dir.path().join("config");
         let key = "oauth_dropbox_srv_drive";
@@ -9724,6 +9739,7 @@ mod tests {
         let _guard = crate::user_partitions::test_lock();
         crate::user_partitions::clear_user_session();
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let store = throwaway_store(dir.path(), "vault.db");
         let cfg = dir.path().join("config");
         let key = "oauth_dropbox_srv_drive";
@@ -9791,6 +9807,7 @@ mod tests {
         let _guard = crate::user_partitions::test_lock();
         crate::user_partitions::clear_user_session();
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let store = throwaway_store(dir.path(), "vault.db");
         let cfg = dir.path().join("config");
         let drive_key = "oauth_dropbox_srv_drive";
@@ -9864,6 +9881,7 @@ mod tests {
         let _guard = crate::user_partitions::test_lock();
         crate::user_partitions::clear_user_session();
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let store = throwaway_store(dir.path(), "vault.db");
         let cfg = dir.path().join("config");
         let key = "oauth_dropbox_srv_drive";
@@ -9946,6 +9964,7 @@ mod tests {
         let _guard = crate::user_partitions::test_lock();
         crate::user_partitions::clear_user_session();
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let store = throwaway_store(dir.path(), "vault.db");
         let cfg = dir.path().join("config");
         let key = "oauth_dropbox_srv_drive";
@@ -9999,6 +10018,7 @@ mod tests {
         let _guard = crate::user_partitions::test_lock();
         crate::user_partitions::clear_user_session();
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let store = throwaway_store(dir.path(), "vault.db");
         let cfg = dir.path().join("config");
         let key = "oauth_dropbox_srv_drive";
@@ -10105,6 +10125,7 @@ mod tests {
         let _guard = crate::user_partitions::test_lock();
         crate::user_partitions::clear_user_session();
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let store = throwaway_store(dir.path(), "vault.db");
         let cfg = dir.path().join("config");
         let key = "oauth_dropbox_srv_drive";
@@ -10178,6 +10199,7 @@ mod tests {
         let _guard = crate::user_partitions::test_lock();
         crate::user_partitions::clear_user_session();
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let store = throwaway_store(dir.path(), "vault.db");
         let cfg = dir.path().join("config");
         let key = "oauth_dropbox_srv_drive";
@@ -10260,6 +10282,7 @@ mod tests {
         let _guard = crate::user_partitions::test_lock();
         crate::user_partitions::clear_user_session();
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let store = throwaway_store(dir.path(), "vault.db");
         let cfg = dir.path().join("config");
         let key = "oauth_dropbox_srv_drive";
@@ -10333,6 +10356,7 @@ mod tests {
             let _guard = crate::user_partitions::test_lock();
             crate::user_partitions::clear_user_session();
             let dir = tempfile::tempdir().unwrap();
+            let _data_root = TestDataRoot::new(dir.path());
             let store = throwaway_store(dir.path(), "vault.db");
             let cfg = dir.path().join("config");
             let key = "oauth_dropbox_srv_drive";
@@ -10395,6 +10419,7 @@ mod tests {
         let _guard = crate::user_partitions::test_lock();
         crate::user_partitions::clear_user_session();
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let store = throwaway_store(dir.path(), "vault.db");
         let cfg = dir.path().join("config");
         partition_with(&store, &cfg, &[dropbox("srv_drive", "Drive")]);
@@ -10496,6 +10521,7 @@ mod tests {
         let _guard = crate::user_partitions::test_lock();
         crate::user_partitions::clear_user_session();
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let store = throwaway_store(dir.path(), "vault.db");
         let cfg = dir.path().join("config");
         let key = "oauth_dropbox_srv_drive";
@@ -10601,6 +10627,7 @@ mod tests {
     #[test]
     fn the_preview_reads_the_backup_partition_and_writes_nothing() {
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let (store, cfg, backup) = machine_and_backup_347(dir.path());
         let db = cfg.join("user_partitions.db");
         let db_before = std::fs::read(&db).unwrap();
@@ -10667,6 +10694,7 @@ mod tests {
         let _guard = crate::user_partitions::test_lock();
         crate::user_partitions::clear_user_session();
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let store = throwaway_store(dir.path(), "vault.db");
         let cfg = dir.path().join("config");
         partition_with(&store, &cfg, &[]);
@@ -10833,6 +10861,7 @@ mod tests {
     #[test]
     fn decisions_keep_this_machine_add_a_copy_and_drop_a_rejected_profile() {
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let (store, cfg, backup) = machine_and_backup_347(dir.path());
         let decisions = [
             ProfileDecisionInput {
@@ -10903,6 +10932,7 @@ mod tests {
     #[test]
     fn a_stale_decision_stops_the_import_before_it_writes() {
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let (store, cfg, backup) = machine_and_backup_347(dir.path());
         let vault_file = dir.path().join("vault.db");
         let vault_before = std::fs::read(&vault_file).unwrap();
@@ -10942,6 +10972,7 @@ mod tests {
     #[test]
     fn decisions_for_another_preview_stop_the_import() {
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let (store, cfg, backup) = machine_and_backup_347(dir.path());
         let vault_file = dir.path().join("vault.db");
         let vault_before = std::fs::read(&vault_file).unwrap();
@@ -10978,6 +11009,7 @@ mod tests {
     fn a_failed_profile_step_puts_the_secrets_back() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let (store, cfg, backup) = machine_and_backup_347(dir.path());
         let payload = open_backup(PASSWORD_736, &backup, None).unwrap();
         let inputs = profile_plan_inputs(
@@ -11034,6 +11066,7 @@ mod tests {
     #[test]
     fn a_partition_row_that_cannot_be_written_is_kept_and_reported() {
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let (store, cfg) = machine_with_a_frozen_blob(dir.path());
         set_partition_secret(&store, &cfg, "server_srv_drive", "partition-password");
         let other_path = dir.path().join("other-vault.db");
@@ -11069,6 +11102,7 @@ mod tests {
     #[test]
     fn a_failed_profile_step_puts_back_the_state_before_the_import() {
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let (store, cfg, backup) = machine_and_backup_347(dir.path());
         let mut payload = open_backup(PASSWORD_736, &backup, None).unwrap();
         let refusing = dir.path().join("refusing.db");
@@ -11195,6 +11229,7 @@ mod tests {
     #[test]
     fn skip_existing_without_decisions_keeps_a_local_only_profile() {
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let (store, cfg, backup) = machine_and_backup_347(dir.path());
         // A profile added on this device after the backup was taken.
         let mut root = store.derive_user_partition_wrapping_key();
@@ -11579,6 +11614,7 @@ mod tests {
     #[test]
     fn skip_existing_without_review_keeps_the_partition_it_cannot_replace_with_a_readable_one() {
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let (store, cfg) = machine_with_a_frozen_blob(dir.path());
         store.store("server_srv_drive", "local-password").unwrap();
         let (backup, _other_vault) = backup_of_another_machine(dir.path());
@@ -11624,6 +11660,7 @@ mod tests {
     #[test]
     fn a_reviewed_skip_existing_import_leaves_out_the_partition_it_cannot_read() {
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let (store, cfg) = machine_with_a_frozen_blob(dir.path());
         store.store("server_srv_drive", "local-password").unwrap();
         let (backup, _other_vault) = backup_of_another_machine(dir.path());
@@ -11716,6 +11753,7 @@ mod tests {
     #[test]
     fn a_backup_partition_unreadable_here_still_previews_a_replacement() {
         let dir = tempfile::tempdir().unwrap();
+        let _data_root = TestDataRoot::new(dir.path());
         let (store, cfg) = machine_with_a_frozen_blob(dir.path());
 
         // The backup's partition, made on another machine (another vault key)

@@ -272,6 +272,40 @@ pub(crate) fn set_test_data_root(path: Option<PathBuf>) -> Option<PathBuf> {
     std::mem::replace(&mut *guard, path)
 }
 
+/// A data root for the test that holds it, gone when it is dropped (on a
+/// failed assertion too). It is seen by this thread only, so a test beside it
+/// neither moves it nor finds its files; code that asks for the data root on
+/// another thread needs [`set_test_data_root`] under `test_env::lock()`.
+#[cfg(test)]
+pub(crate) struct TestDataRoot {
+    previous: Option<PathBuf>,
+    _thread: std::marker::PhantomData<*const ()>,
+}
+
+#[cfg(test)]
+thread_local! {
+    static THREAD_TEST_DATA_ROOT: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+impl TestDataRoot {
+    pub(crate) fn new(dir: &Path) -> Self {
+        Self {
+            previous: THREAD_TEST_DATA_ROOT.with(|root| root.replace(Some(dir.to_path_buf()))),
+            _thread: std::marker::PhantomData,
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestDataRoot {
+    fn drop(&mut self) {
+        let previous = self.previous.take();
+        THREAD_TEST_DATA_ROOT.with(|root| *root.borrow_mut() = previous);
+    }
+}
+
 /// The legacy tree an installed build would still have to merge into the test
 /// data root: [`cli_app_config_dir`] merges it when it is asked.
 #[cfg(test)]
@@ -286,6 +320,9 @@ pub(crate) fn set_test_pending_legacy(path: Option<PathBuf>) {
 
 #[cfg(test)]
 fn test_data_root_override() -> Option<PathBuf> {
+    if let Some(root) = THREAD_TEST_DATA_ROOT.with(|root| root.borrow().clone()) {
+        return Some(root);
+    }
     TEST_DATA_ROOT
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -383,8 +420,26 @@ pub fn try_aeroftp_data_root() -> Result<PathBuf, DataRootError> {
         if let Some(base) = test_config_base(std::env::var_os("XDG_CONFIG_HOME")) {
             return Some(base);
         }
+        #[cfg(test)]
+        refuse_real_data_root();
+        #[cfg(not(test))]
         dirs::config_dir().or_else(dirs::home_dir)
     })
+}
+
+/// A unit test that reaches the data root without one of its own would read
+/// and write the databases of whoever runs the suite, and share them with the
+/// tests running beside it. It fails here instead, on every OS.
+#[cfg(test)]
+fn refuse_real_data_root() -> ! {
+    eprintln!(
+        "REAL DATA ROOT asked by {:?}",
+        std::thread::current().name()
+    );
+    panic!(
+        "this unit test resolves the real AeroFTP data root: give it one of its own with \
+         portable::TestDataRoot"
+    )
 }
 
 /// Resolve the legacy identifier-scoped config directory used before the
