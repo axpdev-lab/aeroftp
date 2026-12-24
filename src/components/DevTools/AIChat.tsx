@@ -25,6 +25,8 @@ import { logger } from '../../utils/logger';
 import { Message, AIChatProps, SelectedModel, MAX_IMAGES, MUTATION_TOOLS, AgentMode, AGENT_MODE_MAX_STEPS, TransferPlan, TransferPlanOperation, TransferPlanResultData, CodingPatchResultData, CodingCheckpointRestoreResultData, CodingGitResultData, CodingRunCheckResultData, CodingGitHistoryResultData, CodingVerifyResultData, CodingDiagnosticsResultData, CodingSearchResultData } from './aiChatTypes';
 import { checkRateLimit, recordRequest, withRetry, estimateTokens, buildMessageWindow, detectTaskType, parseToolCalls, formatToolResult, formatProviderError, isFailoverWorthy } from './aiChatUtils';
 import { resolveRoutedModels } from './aiChatModelRouting';
+import { joinToolOutcomes, TOOL_CANCELLED, TOOL_DENIED, TOOL_TARGET_CHANGED, ToolDeniedError, toolErrorText, toolFailed, toolRan, type ToolOutcome } from './aiChatToolOutcome';
+import { redactCredentials } from '../../utils/redactSensitive';
 import { appendAssistantTurn, appendToolResult, assertToolResultsComplete, hasStructuredTurn, nativeTurnMatches, requiresNativeTurn, type NativeTurn } from './aiChatNativeTurn';
 import { createChatRequests } from './aiChatCancellableChat';
 import { accountHistory, createTurnTargets, reviewedPlans } from './aiChatTurnTarget';
@@ -1623,7 +1625,7 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
                     });
 
                     if (!grant.approved || !grant.grantId) {
-                        throw new Error('Operation was not approved in the approval window.');
+                        throw new ToolDeniedError('Operation was not approved in the approval window.');
                     }
 
                     return await invokePluginTool(grant.grantId);
@@ -1732,7 +1734,7 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
             });
 
             if (!grant.approved || !grant.grantId) {
-                throw new Error('Operation was not approved in the approval window.');
+                throw new ToolDeniedError('Operation was not approved in the approval window.');
             }
 
             return await invokeBuiltInTool(grant.grantId);
@@ -1745,7 +1747,7 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
         _macroDepth = 0,
         _stepCounter?: MacroStepCounter,
         options: ExecuteToolOptions = {},
-    ): Promise<string | null> => {
+    ): Promise<ToolOutcome> => {
         // The plan pipeline is still awaiting this call when Stop or a new chat
         // replaces the active turn. A result, a retry or an error published
         // afterwards would be appended to the chat that replaced the plan.
@@ -1755,8 +1757,15 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
             setPendingToolCalls([]);
             return true;
         };
+        // Shows a failure in the chat and hands the model the same reason.
+        const failTool = (reason: string, shown = reason): ToolOutcome => publishToolMessage({
+            id: crypto.randomUUID(),
+            role: 'assistant',
+            content: shown,
+            timestamp: new Date(),
+        }) ? toolFailed(reason) : TOOL_CANCELLED;
         if (!toolOutputBelongsToActiveTurn(options.turnScope, activeTurnRef.current)) {
-            return 'Error: execution cancelled';
+            return TOOL_CANCELLED;
         }
         const registered = resolveRegisteredTool(toolRegistryRef.current, toolCall.toolName);
         const tool = registered?.tool;
@@ -1764,14 +1773,7 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
         // Handle macro tool calls
         if (registered?.source.kind === 'macro') {
             if (_macroDepth >= 5) {
-                const errMsg: Message = {
-                    id: crypto.randomUUID(),
-                    role: 'assistant',
-                    content: 'Macro recursion limit exceeded (max depth: 5)',
-                    timestamp: new Date(),
-                };
-                if (!publishToolMessage(errMsg)) return 'Error: execution cancelled';
-                return null;
+                return failTool('Macro recursion limit exceeded (max depth: 5)');
             }
 
             // Initialize step counter at top-level macro call
@@ -1780,14 +1782,7 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
             const macro = registered.source.macro;
             const macroName = macro.name;
             if (!macro) {
-                const errMsg: Message = {
-                    id: crypto.randomUUID(),
-                    role: 'assistant',
-                    content: `Unknown macro: ${macroName}`,
-                    timestamp: new Date(),
-                };
-                if (!publishToolMessage(errMsg)) return 'Error: execution cancelled';
-                return null;
+                return failTool(`Unknown macro: ${macroName}`);
             }
 
             // Resolve template variables and execute steps sequentially
@@ -1796,7 +1791,7 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
                 const resolved = resolveMacroStep(toolRegistryRef.current, step.toolName);
                 if (!resolved) {
                     if (options.macroState) options.macroState.failed = true;
-                    return `Error: unknown or ambiguous macro step ${step.toolName}`;
+                    return toolFailed(`unknown or ambiguous macro step ${step.toolName}`);
                 }
                 step.toolName = resolved.tool.name;
             }
@@ -1807,29 +1802,15 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
                     .map(([k, v]) => `${s.toolName}.${k}=${v}`)
             );
             if (unresolvedVars.length > 0) {
-                const errMsg: Message = {
-                    id: crypto.randomUUID(),
-                    role: 'assistant',
-                    content: `Macro "${macroName}" has unresolved variables: ${unresolvedVars.join(', ')}`,
-                    timestamp: new Date(),
-                };
-                if (!publishToolMessage(errMsg)) return 'Error: execution cancelled';
-                return null;
+                return failTool(`Macro "${macroName}" has unresolved variables: ${unresolvedVars.join(', ')}`);
             }
 
-            let lastResult: string | null = null;
+            let lastResult = toolFailed(`macro ${macroName} has no steps`);
             const macroState = options.macroState || { failed: false };
             for (const step of steps) {
-                if (options.turnScope && activeTurnRef.current !== options.turnScope) return 'Error: execution cancelled';
+                if (options.turnScope && activeTurnRef.current !== options.turnScope) return TOOL_CANCELLED;
                 if (++stepCounter.total > MAX_TOTAL_MACRO_STEPS) {
-                    const errMsg: Message = {
-                        id: crypto.randomUUID(),
-                        role: 'assistant',
-                        content: `Maximum macro execution steps (${MAX_TOTAL_MACRO_STEPS}) exceeded`,
-                        timestamp: new Date(),
-                    };
-                    if (!publishToolMessage(errMsg)) return 'Error: execution cancelled';
-                    return null;
+                    return failTool(`Maximum macro execution steps (${MAX_TOTAL_MACRO_STEPS}) exceeded`);
                 }
                 // The wrapper is conservative; each child still obtains its own backend
                 // approval. Never manufacture a native child call/result ID in this loop.
@@ -1840,7 +1821,7 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
                     status: 'approved',
                 };
                 lastResult = await executeTool(stepCall, _macroDepth + 1, stepCounter, { turnScope: options.turnScope, macroState });
-                if (!lastResult || macroState.failed || options.turnScope && activeTurnRef.current !== options.turnScope) break;
+                if (!toolRan(lastResult) || macroState.failed || options.turnScope && activeTurnRef.current !== options.turnScope) break;
             }
             return lastResult;
         }
@@ -1848,16 +1829,15 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
         if (!tool) {
             // Only remove the unknown tool from pending, not the entire batch
             setPendingToolCalls(prev => prev.filter(tc => tc.toolName !== toolCall.toolName || tc.id !== toolCall.id));
-            return null;
+            return toolFailed(`unknown tool ${toolCall.toolName}`);
         }
 
+        if (toolCall.toolName === 'agent_memory_write' && !projectPath) {
+            if (options.macroState) options.macroState.failed = true;
+            return failTool(t('ai.error.noProjectContext'));
+        }
         const executionArgs = toolCall.toolName === 'agent_memory_write'
-            ? (() => {
-                if (!projectPath) {
-                    throw new Error(t('ai.error.noProjectContext'));
-                }
-                return { ...toolCall.args, project_path: projectPath };
-            })()
+            ? { ...toolCall.args, project_path: projectPath }
             : toolCall.args;
 
         try {
@@ -1866,13 +1846,13 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
             const reviewedFor = toolCall.toolName === 'generate_transfer_plan' ? await turnTargetsRef.current.held(options.turnScope) : undefined;
             const result = await executeToolByName(toolCall.toolName, executionArgs, options);
             if (!toolOutputBelongsToActiveTurn(options.turnScope, activeTurnRef.current)) {
-                return 'Error: execution cancelled';
+                return TOOL_CANCELLED;
             }
 
             if (toolCall.toolName === 'agent_memory_write') {
                 await refreshAgentMemory(10);
                 if (!toolOutputBelongsToActiveTurn(options.turnScope, activeTurnRef.current)) {
-                    return 'Error: execution cancelled';
+                    return TOOL_CANCELLED;
                 }
             }
 
@@ -1902,10 +1882,10 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
             // Check for soft failures (tool returned success: false)
             if (result && typeof result === 'object' && 'success' in (result as Record<string, unknown>) && !(result as Record<string, unknown>).success) {
                 if (options.macroState) options.macroState.failed = true;
-                const softError = String(
+                const softError = redactCredentials(String(
                     (result as Record<string, unknown>).message
                     || (codingToolResultData ? 'Coding tool validation failed' : t('ai.error.operationFailed')),
-                );
+                ));
                 const strategy = analyzeToolError(toolCall.toolName, toolCall.args, softError);
 
                 const errorMessage: Message = {
@@ -1918,7 +1898,7 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
                     toolName: codingToolResultData ? toolCall.toolName : undefined,
                     toolResultData: codingToolResultData,
                 };
-                if (!publishToolMessage(errorMessage)) return 'Error: execution cancelled';
+                if (!publishToolMessage(errorMessage)) return TOOL_CANCELLED;
 
                 // Inject suggestion into multi-step context if active
                 if (strategy.suggestedTool && multiStepContextRef.current && !hasStructuredTurn(multiStepContextRef.current.messageHistory)) {
@@ -1928,7 +1908,8 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
                     });
                 }
 
-                return formattedResult; // Still return so multi-step can continue with the error info
+                // A coding result keeps its source text as it is, like a successful one.
+                return { content: codingToolResultData ? formattedResult : redactCredentials(formattedResult), status: 'reported' };
             }
 
             const resultMessage: Message = {
@@ -1939,7 +1920,7 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
                 timestamp: new Date(),
                 toolResultData,
             };
-            if (!publishToolMessage(resultMessage)) return 'Error: execution cancelled';
+            if (!publishToolMessage(resultMessage)) return TOOL_CANCELLED;
             if (reviewedFor && transferPlanData) reviewedPlans.set(resultMessage.id, reviewedFor);
 
             // Refresh file panels after mutation tools
@@ -1965,17 +1946,23 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
                 }
             }
 
-            return formattedResult;
-        } catch (error: any) {
+            return { content: formattedResult, status: 'ok' };
+        } catch (error: unknown) {
             if (!toolOutputBelongsToActiveTurn(options.turnScope, activeTurnRef.current)) {
                 if (options.macroState) options.macroState.failed = true;
-                return 'Error: execution cancelled';
+                return TOOL_CANCELLED;
             }
-            const errorStr = error.message || error.toString();
-            if (options.turnScope && isTargetChangedRefusal(errorStr)) {
+            const rawError = toolErrorText(error);
+            // The chat shows it, and the next message sends the chat to the model.
+            const errorStr = redactCredentials(rawError);
+            if (options.turnScope && isTargetChangedRefusal(rawError)) {
                 if (options.macroState) options.macroState.failed = true;
                 endTurnOfPreviousTarget();
-                return 'Error: execution cancelled';
+                return TOOL_TARGET_CHANGED;
+            }
+            if (error instanceof ToolDeniedError) {
+                if (options.macroState) options.macroState.failed = true;
+                return failTool(errorStr, `Tool failed: ${errorStr}`) === TOOL_CANCELLED ? TOOL_CANCELLED : TOOL_DENIED;
             }
             const strategy = analyzeToolError(toolCall.toolName, toolCall.args, errorStr);
 
@@ -1987,7 +1974,7 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
                         strategy.maxRetries || 3,
                     );
                     if (!toolOutputBelongsToActiveTurn(options.turnScope, activeTurnRef.current)) {
-                        return 'Error: execution cancelled';
+                        return TOOL_CANCELLED;
                     }
                     const retryFormatted = formatToolResult(toolCall.toolName, retryResult);
                     const retryPatchResultData = buildCodingPatchResultData(toolCall.toolName, retryResult, executionArgs);
@@ -2007,45 +1994,34 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
                         toolResultData: retryCodingToolResultData,
                         timestamp: new Date(),
                     };
-                    if (!publishToolMessage(retryMsg)) return 'Error: execution cancelled';
+                    if (!publishToolMessage(retryMsg)) return TOOL_CANCELLED;
 
                     const mutationTarget = getMutationTargetForTool(toolCall.toolName, executionArgs);
                     if (mutationTarget && onFileMutation) onFileMutation(mutationTarget);
 
-                    return retryFormatted;
-                } catch (retryError: any) {
+                    return { content: retryFormatted, status: 'ok' };
+                } catch (retryError: unknown) {
                     // Retry exhausted, fall through to error display. Only now has the
                     // step failed: a macro keeps going when an automatic retry recovers.
                     if (!toolOutputBelongsToActiveTurn(options.turnScope, activeTurnRef.current)) {
                         if (options.macroState) options.macroState.failed = true;
-                        return 'Error: execution cancelled';
+                        return TOOL_CANCELLED;
                     }
                     if (options.macroState) options.macroState.failed = true;
-                    const exhaustedStr = retryError.message || retryError.toString();
-                    if (options.turnScope && isTargetChangedRefusal(exhaustedStr)) {
+                    const rawExhausted = toolErrorText(retryError);
+                    const exhaustedStr = redactCredentials(rawExhausted);
+                    if (options.turnScope && isTargetChangedRefusal(rawExhausted)) {
                         endTurnOfPreviousTarget();
-                        return 'Error: execution cancelled';
+                        return TOOL_TARGET_CHANGED;
                     }
-                    const errorMessage: Message = {
-                        id: crypto.randomUUID(),
-                        role: 'assistant',
-                        content: `Tool failed after retries: ${exhaustedStr}\n\n**Suggestion**: ${strategy.suggestion}`,
-                        timestamp: new Date(),
-                    };
-                    if (!publishToolMessage(errorMessage)) return 'Error: execution cancelled';
-                    return null;
+                    return failTool(exhaustedStr, `Tool failed after retries: ${exhaustedStr}\n\n**Suggestion**: ${strategy.suggestion}`);
                 }
             }
 
             // Non-retryable error
             if (options.macroState) options.macroState.failed = true;
-            const errorMessage: Message = {
-                id: crypto.randomUUID(),
-                role: 'assistant',
-                content: `Tool failed: ${errorStr}\n\n**Suggestion**: ${strategy.suggestion}`,
-                timestamp: new Date(),
-            };
-            if (!publishToolMessage(errorMessage)) return 'Error: execution cancelled';
+            const outcome = failTool(errorStr, `Tool failed: ${errorStr}\n\n**Suggestion**: ${strategy.suggestion}`);
+            if (outcome === TOOL_CANCELLED) return outcome;
 
             // Inject suggestion into multi-step context
             if (strategy.suggestedTool && multiStepContextRef.current && !hasStructuredTurn(multiStepContextRef.current.messageHistory)) {
@@ -2055,7 +2031,7 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
                 });
             }
 
-            return null;
+            return outcome;
         }
     };
 
@@ -2178,19 +2154,18 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
 
     const executeToolWithHistory = async (
         tc: AgentToolCall, history: Array<Record<string, unknown>>, scope: unknown, options?: ExecuteToolOptions,
-    ): Promise<string> => {
-        if (autoStopRef.current || activeTurnRef.current !== scope) return 'Error: execution cancelled';
+    ): Promise<ToolOutcome> => {
+        if (autoStopRef.current || activeTurnRef.current !== scope) return TOOL_CANCELLED;
         if (!recordToolDispatch(toolExposureRef.current, scope, toolRegistryRef.current, tc.toolName, tc.args, executedToolSignaturesRef.current)) {
-            const content = 'Error: tool is not loaded for this turn or its identity changed. Use tool_search first.';
-            appendToolResult(history, tc.id, content);
-            return content;
+            const refused = toolFailed('tool is not loaded for this turn or its identity changed. Use tool_search first.');
+            appendToolResult(history, tc.id, refused.content);
+            return refused;
         }
-        const result = await executeTool(tc, 0, undefined, { ...options, turnScope: typeof scope === 'string' ? scope : undefined });
-        if (autoStopRef.current || activeTurnRef.current !== scope) return 'Error: execution cancelled';
-        if (options?.rememberForSession && result !== null) sessionApprovedToolsRef.current.add(tc.toolName);
-        const content = result ?? 'Error: tool failed or was not approved';
-        appendToolResult(history, tc.id, content);
-        return content;
+        const outcome = await executeTool(tc, 0, undefined, { ...options, turnScope: typeof scope === 'string' ? scope : undefined });
+        if (autoStopRef.current || activeTurnRef.current !== scope) return TOOL_CANCELLED;
+        if (options?.rememberForSession && toolRan(outcome)) sessionApprovedToolsRef.current.add(tc.toolName);
+        appendToolResult(history, tc.id, outcome.content);
+        return outcome;
     };
 
     // Multi-step autonomous tool execution loop
@@ -2316,7 +2291,7 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
                 }));
                 const levels = buildExecutionLevels(safeToolCalls);
                 const results = await executePipeline(levels, tc => executeToolWithHistory(tc, messageHistory, aiRequest.turn_scope));
-                const combinedResult = results.filter(Boolean).join('\n---\n')
+                const combinedResult = joinToolOutcomes(results)
                     || (allToolsParsedMS.some(call => !isLoadedTool(call.tool)) ? 'Error: tool not loaded or identity changed; call tool_search first' : '');
 
                 if (autoStopRef.current || activeTurnRef.current !== aiRequest.turn_scope) return;
@@ -2987,7 +2962,7 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
                             }));
                             const levels = buildExecutionLevels(safeToolCalls);
                             const results = await executePipeline(levels, tc => executeToolWithHistory(tc, messageHistory, aiRequest.turn_scope));
-                            const combinedResult = results.filter(Boolean).join('\n---\n');
+                            const combinedResult = joinToolOutcomes(results);
                             if (combinedResult && !autoStopRef.current && approvalCalls.length === 0) {
                                 await executeMultiStep(combinedResult, aiRequest, [...messageHistory], modelInfo, modelDef);
                                 return;
@@ -3087,7 +3062,7 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
                             }));
                             const levels = buildExecutionLevels(safeToolCalls);
                             const results = await executePipeline(levels, tc => executeToolWithHistory(tc, messageHistory, aiRequest.turn_scope));
-                            const combinedResult = results.filter(Boolean).join('\n---\n');
+                            const combinedResult = joinToolOutcomes(results);
                             if (combinedResult && !autoStopRef.current && approvalCalls.length === 0) {
                                 await executeMultiStep(combinedResult, aiRequest, [...messageHistory], modelInfo, modelDef);
                                 return;
@@ -3558,10 +3533,10 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
                                     const toolResult = await executeToolWithHistory(tc0, context.messageHistory, context.aiRequest.turn_scope, { rememberForSession, panelApproved: true });
                                     if (autoStopRef.current || activeTurnRef.current !== context.aiRequest.turn_scope) return;
                                     setPendingToolCalls([]);
-                                    if (toolResult && multiStepContextRef.current && !autoStopRef.current) {
+                                    if (toolResult.content && multiStepContextRef.current && !autoStopRef.current) {
                                         const ctx = multiStepContextRef.current;
                                         multiStepContextRef.current = null;
-                                        await executeMultiStep(toolResult, ctx.aiRequest, ctx.messageHistory, ctx.modelInfo, ctx.modelDef);
+                                        await executeMultiStep(toolResult.content, ctx.aiRequest, ctx.messageHistory, ctx.modelInfo, ctx.modelDef);
                                     } else {
                                         setIsLoading(false);
                                     }
@@ -3596,7 +3571,7 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
                                         executeToolWithHistory(tc, context.messageHistory, context.aiRequest.turn_scope, { panelApproved: true }));
                                     if (autoStopRef.current || activeTurnRef.current !== context.aiRequest.turn_scope) return;
                                     setPendingToolCalls([]);
-                                    const combinedResult = results.filter(Boolean).join('\n---\n');
+                                    const combinedResult = joinToolOutcomes(results);
                                     if (combinedResult && multiStepContextRef.current && !autoStopRef.current) {
                                         const ctx = multiStepContextRef.current;
                                         multiStepContextRef.current = null;
@@ -3615,10 +3590,10 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
                                     if (autoStopRef.current || activeTurnRef.current !== context.aiRequest.turn_scope) return;
                                     const remaining = pendingToolCalls.filter(t => t.id !== id);
                                     setPendingToolCalls(remaining);
-                                    if (remaining.length === 0 && result && multiStepContextRef.current && !autoStopRef.current) {
+                                    if (remaining.length === 0 && result.content && multiStepContextRef.current && !autoStopRef.current) {
                                         const ctx = multiStepContextRef.current;
                                         multiStepContextRef.current = null;
-                                        await executeMultiStep(result, ctx.aiRequest, ctx.messageHistory, ctx.modelInfo, ctx.modelDef);
+                                        await executeMultiStep(result.content, ctx.aiRequest, ctx.messageHistory, ctx.modelInfo, ctx.modelDef);
                                     } else {
                                         setIsLoading(false);
                                     }

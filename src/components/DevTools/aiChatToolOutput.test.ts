@@ -3,6 +3,7 @@
 
 import { describe, expect, it } from 'vitest';
 import { buildExecutionLevels, executePipeline } from './aiChatToolPipeline';
+import { TOOL_CANCELLED } from './aiChatToolOutcome';
 import { toolOutputBelongsToActiveTurn } from './aiChatToolOutput';
 import type { AgentToolCall } from '../../types/tools';
 
@@ -18,8 +19,8 @@ describe('tool output after the turn is cancelled', () => {
         expect(toolOutputBelongsToActiveTurn('plan', 'later-chat')).toBe(false);
     });
 
-    // The plan pipeline does not stop when the in-flight tool settles. The
-    // next step still runs, and neither step may append after the turn is gone.
+    // The plan pipeline does not stop when the in-flight tool settles. A
+    // step that waited for it does not run, and neither may append after the turn is gone.
     it('publishes nothing when a two-step plan resumes after the turn is cleared', async () => {
         const published: string[] = [];
         const scope = 'plan';
@@ -32,9 +33,9 @@ describe('tool output after the turn is cancelled', () => {
         await executePipeline(buildExecutionLevels(calls), async (toolCall) => {
             await Promise.resolve();
             if (toolCall.id === 'a') active = null;
-            if (!toolOutputBelongsToActiveTurn(scope, active)) return 'Error: execution cancelled';
+            if (!toolOutputBelongsToActiveTurn(scope, active)) return TOOL_CANCELLED;
             published.push(toolCall.toolName);
-            return toolCall.toolName;
+            return { content: toolCall.toolName, status: 'ok' };
         });
 
         expect(published).toEqual([]);
@@ -49,9 +50,9 @@ describe('tool output after the turn is cancelled', () => {
         ];
 
         await executePipeline(buildExecutionLevels(calls), async (toolCall) => {
-            if (!toolOutputBelongsToActiveTurn(scope, scope)) return 'Error: execution cancelled';
+            if (!toolOutputBelongsToActiveTurn(scope, scope)) return TOOL_CANCELLED;
             published.push(toolCall.toolName);
-            return toolCall.toolName;
+            return { content: toolCall.toolName, status: 'ok' };
         });
 
         expect(published).toEqual(['remote_upload', 'remote_mkdir']);

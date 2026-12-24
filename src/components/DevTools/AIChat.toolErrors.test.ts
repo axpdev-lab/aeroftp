@@ -1,0 +1,148 @@
+// @vitest-environment jsdom
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
+
+import { act, createElement as h } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { AIChat } from './AIChat';
+import { getDefaultAISettings } from '../../types/ai';
+
+type Call = { command: string; args?: Record<string, unknown> };
+const backend = vi.hoisted(() => ({
+    calls: [] as Call[], epoch: 4, owner: '1:1', account: '1:1', holds: true, ownerRead: true, answers: [] as unknown[], settings: '', settingsRead: undefined as Promise<void> | undefined, approval: { approvalRequired: false } as Record<string, unknown>,
+    grant: (): Promise<unknown> => new Promise(() => {}),
+    tool: (async () => ({ success: true })) as (args: Record<string, unknown>) => Promise<unknown>,
+    delegate: (async () => undefined) as () => Promise<unknown>,
+}));
+const mcp = vi.hoisted(() => ({ reset: vi.fn() }));
+const chat = vi.hoisted(() => ({ said: [] as Array<{ role: string; content: string }> }));
+const conversations = vi.hoisted(() => ({
+    // One message, so the list with the approvals is on screen instead of the welcome page.
+    messages: [{ id: 'first', role: 'user', content: 'first', timestamp: new Date(0) }] as Array<{ id: string; role: string; content: string; timestamp: Date }>, conversations: [], activeConversationId: null,
+    showHistory: false, showExportMenu: false, expandedMessages: new Set<string>(), activeBranchId: null,
+    messagesRef: { current: [] }, conversationsRef: { current: [] },
+    setMessages: (update: unknown) => { if (typeof update === 'function') chat.said = update(chat.said); },
+    setConversations: vi.fn(), setShowHistory: vi.fn(), setShowExportMenu: vi.fn(),
+    setExpandedMessages: vi.fn(), persistConversation: vi.fn(), startNewChat: vi.fn(), switchConversation: vi.fn(),
+    handleDeleteConversation: vi.fn(), loadChatHistory: vi.fn(), exportConversation: vi.fn(), conversationUsageKey: () => 'test',
+    forkConversation: vi.fn(), switchBranch: vi.fn(), deleteBranch: vi.fn(),
+}));
+vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(async (command: string, args?: Record<string, unknown>) => {
+    backend.calls.push({ command, args });
+    if (command === 'get_credential' && args?.account === 'config_ai_settings') await backend.settingsRead;
+    if (command === 'get_credential') return args?.account === 'config_ai_settings' ? backend.settings : 'FIXTURE-KEY';
+    if (command === 'list_plugins') return [];
+    if (command === 'provider_gui_owner') {
+        if (!backend.ownerRead) throw new Error('STORE_NOT_READY');
+        return { target: backend.epoch, owner: backend.owner, holds: backend.holds, account: backend.account };
+    }
+    if (command === 'prepare_ai_tool_approval') return backend.approval;
+    if (command === 'grant_ai_tool_approval') return backend.grant();
+    if (command === 'validate_tool_args') return { valid: true, errors: [], warnings: [] };
+    if (command === 'ai_chat') return backend.answers.shift() ?? { content: 'done', model: 'm' };
+    if (command === 'execute_ai_tool') return backend.tool(args ?? {});
+    if (command === 'ai_delegate_local') return backend.delegate();
+    return undefined;
+}) }));
+vi.mock('../../i18n', () => {
+    const t = (key: string) => key;
+    return { useTranslation: () => t, useI18n: () => ({ t }) };
+});
+vi.mock('../../hooks/useTauriListener', () => ({ createTauriListener: () => () => {}, useTauriListener: () => {} }));
+vi.mock('./useAIChatConversations', () => ({ useAIChatConversations: () => conversations }));
+vi.mock('./useAIChatImages', () => ({ useAIChatImages: () => ({
+    attachedImages: [], handleImagePick: vi.fn(), handlePaste: vi.fn(), removeImage: vi.fn(), clearImages: vi.fn(),
+}) }));
+vi.mock('./useAgentMemory', () => ({ useAgentMemory: () => ({ memory: '', searchMemory: async () => '', refreshMemory: vi.fn() }) }));
+vi.mock('./useKeyboardShortcuts', () => ({ useKeyboardShortcuts: () => {}, getDefaultShortcuts: () => ({}) }));
+vi.mock('./aiChatMcp', () => ({
+    MCP_SERVERS_CHANGED: 'mcp-servers-changed', mcpSnapshotLoader: () => ({ load: vi.fn(), reset: mcp.reset, stop: vi.fn() }),
+    notifyMcpServersChanged: vi.fn(), runMcpTool: vi.fn(),
+}));
+// The retry itself, without the seconds it waits between two tries.
+vi.mock('./aiChatUtils', async original => ({ ...await original<object>(), withRetry: (run: () => Promise<unknown>) => run() }));
+vi.mock('../AISettings', () => ({ AISettingsPanel: () => null }));
+vi.mock('./AIChatHeader', () => ({ AIChatHeader: () => null }));
+vi.mock('./ChatSearchOverlay', () => ({ ChatSearchOverlay: () => null }));
+vi.mock('./ChatHistoryManager', () => ({ ChatHistoryManager: () => null }));
+vi.mock('./PromptTemplateSelector', () => ({ default: () => null }));
+vi.mock('./TokenBudgetIndicator', () => ({ TokenBudgetIndicator: () => null }));
+
+const sent = (command: string) => backend.calls.filter(call => call.command === command);
+const asksFor = (name: string, args: Record<string, unknown>) =>
+    ({ content: '', model: 'm', tool_calls: [{ id: `call-${name}`, name, arguments: args }] });
+const settle = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 20)); });
+let fixtures = 0;
+let root: Root;
+let host: HTMLDivElement;
+const render = () => act(async () => root.render(h(AIChat, {})));
+async function send(text: string) {
+    const input = host.querySelector('textarea')!;
+    await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(input, text);
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => { input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })); });
+    await settle();
+}
+
+beforeEach(async () => {
+    (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
+    vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => window.setTimeout(callback, 0));
+    vi.stubGlobal('cancelAnimationFrame', (id: number) => window.clearTimeout(id));
+    Element.prototype.scrollIntoView = () => {};
+    localStorage.clear();
+    const settings = getDefaultAISettings();
+    // Its own provider: the messages of a minute are counted for each.
+    const provider = `p${++fixtures}`;
+    settings.providers = [{ id: provider, name: 'Fixture Provider', type: 'custom', baseUrl: 'http://127.0.0.1:1',
+        isEnabled: true, isDefault: true, createdAt: new Date(0), updatedAt: new Date(0) }];
+    settings.models = [{ id: 'm', providerId: provider, name: 'fixture-model', displayName: 'Fixture', isEnabled: true, isDefault: true,
+        maxTokens: 4096, supportsStreaming: false, supportsTools: true, supportsVision: false }];
+    Object.assign(backend, { calls: [], epoch: 4, owner: '1:1', account: '1:1', holds: true, ownerRead: true, answers: [], approval: { approvalRequired: false }, grant: () => new Promise(() => {}), settings: JSON.stringify(settings), settingsRead: undefined, tool: async () => ({ success: true }) });
+    chat.said = [];
+    host = document.createElement('div');
+    document.body.append(host);
+    root = createRoot(host);
+    await render();
+});
+afterEach(async () => {
+    await act(async () => root.unmount());
+    host.remove();
+    vi.unstubAllGlobals();
+});
+
+/** What the model was sent by the last call. */
+const seen = () => JSON.stringify(sent('ai_chat').slice(-1)[0]?.args);
+
+describe('a tool that fails', () => {
+    it('reaches the model with its own error, without the credentials in it', async () => {
+        backend.answers = [asksFor('remote_list', { path: '/a' })];
+        backend.tool = async () => { throw 'Permission denied on /private/a, password=FIXTUREWORD'; };
+        await send('list');
+        expect(sent('ai_chat')).toHaveLength(2);
+        expect(seen()).toContain('Permission denied on /private/a');
+        expect(seen()).not.toContain('was not approved');
+        expect(seen()).not.toContain('FIXTUREWORD');
+        // The chat goes to the model again with the next message.
+        expect(JSON.stringify(chat.said)).toContain('Permission denied on /private/a');
+        expect(JSON.stringify(chat.said)).not.toContain('FIXTUREWORD');
+    });
+
+    it('gives its error after the retries too', async () => {
+        backend.answers = [asksFor('remote_list', { path: '/a' })];
+        backend.tool = async () => { throw 'HTTP 503 from the server'; };
+        await send('list');
+        expect(seen()).toContain('HTTP 503 from the server');
+    });
+
+    it('is told apart from one the user denied', async () => {
+        backend.answers = [asksFor('remote_list', { path: '/a' })];
+        backend.approval = { approvalRequired: true, requestId: 'req', allowSessionGrant: true };
+        backend.grant = async () => ({ approved: false });
+        await send('list');
+        expect(sent('execute_ai_tool').filter(call => call.args?.toolName === 'remote_list')).toHaveLength(0);
+        expect(seen()).toContain('The user denied this tool call. Do not try it again');
+    });
+});
