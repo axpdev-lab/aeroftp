@@ -109,6 +109,9 @@ jobs:
       - name: Coverage resource guard reports only a kill that happened
         run: python3 -m unittest discover -s .github/scripts -p test_ci_resource_guard.py -v
 
+      - name: Memory cap regression tests
+        run: python3 -m unittest discover -s .github/scripts -p test_with_memory_cap.py -v
+
       # The snap gate's two passes, with stub snapcraft and unsquashfs: a gpu:
       # finding fails it, and a linter that never ran is UNVERIFIED, never OK.
       # The snap and AppImage gates below read text from tools this repo does
