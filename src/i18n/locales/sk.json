@@ -2937,7 +2937,8 @@
                 "familyHintMistral": "Zameraný na dodržiavanie pokynov. Udržujte prompty štruktúrované s jasným opisom úlohy.",
                 "familyHintPhi": "Kompaktný model: udržujte pokyny stručné. Najlepší pre cielené úlohy, nie pre dlhé texty.",
                 "familyHintGemma": "Formát pokynov v štýle Google. Dobrý v sumarizácii a analýze.",
-                "familyHintStarcoder": "Zameraný na dopĺňanie kódu. Pre najlepšie výsledky uveďte kontext súboru a importy."
+                "familyHintStarcoder": "Zameraný na dopĺňanie kódu. Pre najlepšie výsledky uveďte kontext súboru a importy.",
+                "maxResponseOrder": "Limit nastavený pri modeli má prednosť, až potom táto hodnota. Kým je táto hodnota 4096, Claude a Gemini používajú maximum modelu."
             },
             "copy": "Kopírovať",
             "attachImage": "Priložiť obrázok",

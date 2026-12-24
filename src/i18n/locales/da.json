@@ -2937,7 +2937,8 @@
                 "familyHintMistral": "Orienteret mod at følge instruktioner. Hold prompts strukturerede med klare opgavebeskrivelser.",
                 "familyHintPhi": "Kompakt model: hold instruktionerne korte. Bedst til fokuserede opgaver, ikke lange tekster.",
                 "familyHintGemma": "Instruktionsformat i Google-stil. God til opsummering og analyse.",
-                "familyHintStarcoder": "Fokuseret på kodefuldførelse. Angiv filkontekst og imports for de bedste resultater."
+                "familyHintStarcoder": "Fokuseret på kodefuldførelse. Angiv filkontekst og imports for de bedste resultater.",
+                "maxResponseOrder": "En grænse, du sætter på modellen, kommer først, derefter denne værdi. Så længe denne værdi er 4096, bruger Claude og Gemini modellens maksimum."
             },
             "copy": "Kopiér",
             "attachImage": "Vedhæft billede",

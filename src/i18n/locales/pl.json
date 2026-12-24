@@ -2937,7 +2937,8 @@
                 "familyHintMistral": "Nastawiony na wykonywanie instrukcji. Utrzymuj prompty w uporządkowanej formie z jasnym opisem zadania.",
                 "familyHintPhi": "Kompaktowy model: utrzymuj instrukcje zwięzłe. Najlepszy do konkretnych zadań, nie do długich tekstów.",
                 "familyHintGemma": "Format instrukcji w stylu Google. Dobry w streszczaniu i analizie.",
-                "familyHintStarcoder": "Skupiony na uzupełnianiu kodu. Aby uzyskać najlepsze wyniki, podaj kontekst pliku i importy."
+                "familyHintStarcoder": "Skupiony na uzupełnianiu kodu. Aby uzyskać najlepsze wyniki, podaj kontekst pliku i importy.",
+                "maxResponseOrder": "Limit ustawiony dla modelu ma pierwszeństwo, a potem ta wartość. Dopóki ta wartość wynosi 4096, Claude i Gemini używają maksimum modelu."
             },
             "copy": "Kopiuj",
             "attachImage": "Załącz obraz",

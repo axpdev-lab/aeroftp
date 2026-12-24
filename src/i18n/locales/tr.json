@@ -2937,7 +2937,8 @@
                 "familyHintMistral": "Talimat izlemeye yöneliktir. İstemleri net görev açıklamalarıyla yapılandırılmış tutun.",
                 "familyHintPhi": "Kompakt model: talimatları kısa tutun. Uzun metinler için değil, odaklı görevler için en iyisidir.",
                 "familyHintGemma": "Google tarzı talimat biçimi. Özetleme ve analizde iyidir.",
-                "familyHintStarcoder": "Kod tamamlamaya odaklıdır. En iyi sonuç için dosya bağlamını ve içe aktarmaları sağlayın."
+                "familyHintStarcoder": "Kod tamamlamaya odaklıdır. En iyi sonuç için dosya bağlamını ve içe aktarmaları sağlayın.",
+                "maxResponseOrder": "Model için belirlediğiniz sınır önceliklidir, ardından bu değer gelir. Bu değer 4096 olduğu sürece Claude ve Gemini modelin maksimumunu kullanır."
             },
             "copy": "Kopyala",
             "attachImage": "Görsel ekle",

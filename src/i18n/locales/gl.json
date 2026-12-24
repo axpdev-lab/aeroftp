@@ -2947,7 +2947,8 @@
                 "familyHintMistral": "Orientado a seguir instrucións. Mantén os prompts estruturados con descricións claras da tarefa.",
                 "familyHintPhi": "Modelo compacto: mantén as instrucións concisas. Ideal para tarefas concretas, non para textos longos.",
                 "familyHintGemma": "Formato de instrucións ao estilo de Google. Bo en resumos e análise.",
-                "familyHintStarcoder": "Centrado en completar código. Proporciona o contexto do ficheiro e as importacións para mellores resultados."
+                "familyHintStarcoder": "Centrado en completar código. Proporciona o contexto do ficheiro e as importacións para mellores resultados.",
+                "maxResponseOrder": "Un límite que estableza no modelo ten prioridade, e despois este valor. Mentres este valor sexa 4096, Claude e Gemini usan o máximo do modelo."
             },
             "codeBlock": {
                 "copy": "Copiar",

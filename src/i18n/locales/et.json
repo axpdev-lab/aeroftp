@@ -2937,7 +2937,8 @@
                 "familyHintMistral": "Suunatud juhiste järgimisele. Hoia viibad struktureeritud ja selgete ülesandekirjeldustega.",
                 "familyHintPhi": "Kompaktne mudel: hoia juhised lühikesed. Sobib kõige paremini kitsastele ülesannetele, mitte pikkadele tekstidele.",
                 "familyHintGemma": "Google'i stiilis juhiste vorming. Hea kokkuvõtete ja analüüsi tegemisel.",
-                "familyHintStarcoder": "Keskendub koodi lõpetamisele. Parimate tulemuste saamiseks anna faili kontekst ja impordid."
+                "familyHintStarcoder": "Keskendub koodi lõpetamisele. Parimate tulemuste saamiseks anna faili kontekst ja impordid.",
+                "maxResponseOrder": "Mudelile määratud piirang on esikohal, seejärel see väärtus. Kuni see väärtus on 4096, kasutavad Claude ja Gemini mudeli maksimumi."
             },
             "copy": "Kopeeri",
             "attachImage": "Lisa pilt",

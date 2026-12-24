@@ -2937,7 +2937,8 @@
                 "familyHintMistral": "Berorientasi pada mengikuti instruksi. Jaga prompt tetap terstruktur dengan deskripsi tugas yang jelas.",
                 "familyHintPhi": "Model ringkas: jaga instruksi tetap singkat. Terbaik untuk tugas terfokus, bukan teks panjang.",
                 "familyHintGemma": "Format instruksi gaya Google. Bagus dalam meringkas dan menganalisis.",
-                "familyHintStarcoder": "Berfokus pada pelengkapan kode. Berikan konteks file dan impor untuk hasil terbaik."
+                "familyHintStarcoder": "Berfokus pada pelengkapan kode. Berikan konteks file dan impor untuk hasil terbaik.",
+                "maxResponseOrder": "Batas yang Anda tetapkan pada model didahulukan, lalu nilai ini. Selama nilai ini 4096, Claude dan Gemini menggunakan maksimum model."
             },
             "copy": "Salin",
             "attachImage": "Lampirkan Gambar",

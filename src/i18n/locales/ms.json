@@ -2937,7 +2937,8 @@
                 "familyHintMistral": "Berorientasikan pematuhan arahan. Pastikan prompt berstruktur dengan penerangan tugasan yang jelas.",
                 "familyHintPhi": "Model padat: pastikan arahan ringkas. Terbaik untuk tugasan berfokus, bukan teks panjang.",
                 "familyHintGemma": "Format arahan gaya Google. Bagus dalam meringkaskan dan menganalisis.",
-                "familyHintStarcoder": "Berfokus pada pelengkapan kod. Berikan konteks fail dan import untuk hasil terbaik."
+                "familyHintStarcoder": "Berfokus pada pelengkapan kod. Berikan konteks fail dan import untuk hasil terbaik.",
+                "maxResponseOrder": "Had yang anda tetapkan pada model diutamakan, kemudian nilai ini. Selagi nilai ini ialah 4096, Claude dan Gemini menggunakan maksimum model."
             },
             "copy": "Salin",
             "attachImage": "Lampirkan imej",

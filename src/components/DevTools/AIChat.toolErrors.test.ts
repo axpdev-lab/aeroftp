@@ -179,3 +179,42 @@ describe('the circuit breaker', () => {
         expect(sent('ai_chat')).toHaveLength(5);
     });
 });
+
+describe('the Max Tokens of a request', () => {
+    const asked = () => sent('ai_chat').map(call => (call.args?.request as { max_tokens?: number }).max_tokens);
+    /** The model as saved, on a provider of its own type. */
+    const use = (provider: { type: string; baseUrl: string }, model: Record<string, unknown>) => {
+        const settings = JSON.parse(backend.settings);
+        Object.assign(settings.providers[0], provider);
+        Object.assign(settings.models[0], model);
+        backend.settings = JSON.stringify(settings);
+    };
+    const claude = { type: 'anthropic', baseUrl: 'https://api.anthropic.com/v1' };
+
+    it('is the one of the model, at every step', async () => {
+        use(claude, { name: 'claude-haiku-4-5-20251001', maxTokens: 16000 });
+        backend.answers = [asksFor('remote_list', { path: '/a' })];
+        await send('list');
+        expect(asked()).toEqual([16000, 16000]);
+    });
+
+    it('is the general setting where the model has none of its own', async () => {
+        use({ type: 'openrouter', baseUrl: 'https://openrouter.ai/api/v1' }, { name: 'vendor/model', maxTokens: 4096 });
+        const settings = JSON.parse(backend.settings);
+        settings.advancedSettings.maxTokens = 12000;
+        backend.settings = JSON.stringify(settings);
+        await send('hello');
+        expect(asked()).toEqual([12000]);
+    });
+
+    it('leaves room for what the tools answered', async () => {
+        use(claude, { name: 'claude-not-in-the-catalog', maxTokens: 100_000, maxContextTokens: 200_000 });
+        backend.answers = [asksFor('remote_list', { path: '/a' })];
+        backend.tool = async () => ({ success: true, entries: Array.from({ length: 4000 }, (_, i) => ({ name: `${'x'.repeat(100)}${i}`, is_dir: true })) });
+        await send('read');
+        const [first, second] = asked();
+        expect(first).toBeGreaterThan(50_000);
+        expect(second).toBeLessThan(first!);
+        expect(second).toBeGreaterThanOrEqual(4096);
+    });
+});

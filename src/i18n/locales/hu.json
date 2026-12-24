@@ -2937,7 +2937,8 @@
                 "familyHintMistral": "Az utasítások követésére orientált. A promptok legyenek strukturáltak, egyértelmű feladatleírással.",
                 "familyHintPhi": "Kompakt modell: az utasítások legyenek tömörek. Célzott feladatokra a legjobb, hosszú szövegekre nem.",
                 "familyHintGemma": "Google-stílusú utasításformátum. Jó az összefoglalásban és az elemzésben.",
-                "familyHintStarcoder": "Kódkiegészítésre összpontosít. A legjobb eredményért adja meg a fájl kontextusát és az importokat."
+                "familyHintStarcoder": "Kódkiegészítésre összpontosít. A legjobb eredményért adja meg a fájl kontextusát és az importokat.",
+                "maxResponseOrder": "A modellnél megadott korlát élvez elsőbbséget, utána ez az érték következik. Amíg ez az érték 4096, a Claude és a Gemini a modell maximumát használja."
             },
             "copy": "Másolás",
             "attachImage": "Kép csatolása",

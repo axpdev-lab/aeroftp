@@ -2937,7 +2937,8 @@
                 "familyHintMistral": "Wedi'i anelu at ddilyn cyfarwyddiadau. Cadwch yr anogwyr yn strwythuredig gyda disgrifiadau tasg clir.",
                 "familyHintPhi": "Model cryno: cadwch y cyfarwyddiadau'n gryno. Gorau ar gyfer tasgau penodol, nid testun hir.",
                 "familyHintGemma": "Fformat cyfarwyddiadau yn arddull Google. Da am grynhoi a dadansoddi.",
-                "familyHintStarcoder": "Wedi'i ganolbwyntio ar gwblhau cod. Rhowch gyd-destun y ffeil a'r mewnforion i gael y canlyniadau gorau."
+                "familyHintStarcoder": "Wedi'i ganolbwyntio ar gwblhau cod. Rhowch gyd-destun y ffeil a'r mewnforion i gael y canlyniadau gorau.",
+                "maxResponseOrder": "Terfyn a osodwch ar y model sy'n dod gyntaf, yna'r gwerth hwn. Tra bo'r gwerth hwn yn 4096, mae Claude a Gemini yn defnyddio uchafswm y model."
             },
             "copy": "Copïo",
             "attachImage": "Atodi delwedd",

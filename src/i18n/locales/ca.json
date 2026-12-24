@@ -2937,7 +2937,8 @@
                 "familyHintMistral": "Orientat a seguir instruccions. Mantingui els prompts estructurats amb descripcions clares de la tasca.",
                 "familyHintPhi": "Model compacte: mantingui les instruccions concises. Ideal per a tasques concretes, no per a textos llargs.",
                 "familyHintGemma": "Format d'instruccions a l'estil de Google. Bo en resums i anàlisi.",
-                "familyHintStarcoder": "Centrat en la compleció de codi. Proporcioni el context del fitxer i les importacions per obtenir els millors resultats."
+                "familyHintStarcoder": "Centrat en la compleció de codi. Proporcioni el context del fitxer i les importacions per obtenir els millors resultats.",
+                "maxResponseOrder": "Un límit que establiu al model té prioritat, i després aquest valor. Mentre aquest valor sigui 4096, Claude i Gemini usen el màxim del model."
             },
             "copy": "Copiar",
             "attachImage": "Adjuntar imatge",

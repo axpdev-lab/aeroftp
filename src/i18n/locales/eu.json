@@ -2947,7 +2947,8 @@
                 "familyHintMistral": "Jarraibideak betetzera bideratua. Mantendu promptak egituratuta, zereginen deskribapen argiekin.",
                 "familyHintPhi": "Eredu trinkoa: mantendu jarraibideak laburrak. Egokiena zeregin zehatzetarako, ez testu luzeetarako.",
                 "familyHintGemma": "Google estiloko jarraibide-formatua. Ona laburpenetan eta analisian.",
-                "familyHintStarcoder": "Kodea osatzera bideratua. Emaitza onenak lortzeko, eman fitxategiaren testuingurua eta inportazioak."
+                "familyHintStarcoder": "Kodea osatzera bideratua. Emaitza onenak lortzeko, eman fitxategiaren testuingurua eta inportazioak.",
+                "maxResponseOrder": "Ereduan ezartzen duzun mugak lehentasuna du, eta gero balio honek. Balio hau 4096 den bitartean, Claude eta Gemini zerbitzuek ereduaren gehienekoa erabiltzen dute."
             },
             "codeBlock": {
                 "copy": "Kopiatu",

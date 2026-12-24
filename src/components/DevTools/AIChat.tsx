@@ -25,6 +25,7 @@ import { logger } from '../../utils/logger';
 import { Message, AIChatProps, SelectedModel, MAX_IMAGES, MUTATION_TOOLS, AgentMode, AGENT_MODE_MAX_STEPS, TransferPlan, TransferPlanOperation, TransferPlanResultData, CodingPatchResultData, CodingCheckpointRestoreResultData, CodingGitResultData, CodingRunCheckResultData, CodingGitHistoryResultData, CodingVerifyResultData, CodingDiagnosticsResultData, CodingSearchResultData } from './aiChatTypes';
 import { checkRateLimit, recordRequest, withRetry, estimateTokens, buildMessageWindow, detectTaskType, parseToolCalls, formatToolResult, formatProviderError, isFailoverWorthy } from './aiChatUtils';
 import { resolveRoutedModels } from './aiChatModelRouting';
+import { fitMaxTokens, promptChars, resolveMaxTokens } from './aiChatMaxTokens';
 import { joinToolOutcomes, resultReportsFailure, stepFailed, TOOL_CANCELLED, TOOL_DENIED, TOOL_TARGET_CHANGED, ToolDeniedError, toolErrorText, toolFailed, toolRan, type ToolOutcome } from './aiChatToolOutcome';
 import { redactCredentials } from '../../utils/redactSensitive';
 import { appendAssistantTurn, appendToolResult, assertToolResultsComplete, hasStructuredTurn, nativeTurnMatches, requiresNativeTurn, type NativeTurn } from './aiChatNativeTurn';
@@ -2196,6 +2197,8 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
                     messageHistory.push({ role: 'user', content: 'Continue with the next step based on the tool result above. If the task is complete, respond normally without calling a tool.' });
                 }
 
+                const loadedTools = aiRequest.tools && toolExposureRef.current && toolExposureRef.current.scope === aiRequest.turn_scope
+                    ? toolExposureRef.current.definitions() : aiRequest.tools;
                 // Make another AI call, cancellable by Stop like the stream
                 const response = await chatRequestsRef.current.call<{
                     content: string;
@@ -2209,8 +2212,9 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
                     tool_calls?: Array<{ id: string; name: string; arguments: unknown }>;
                 }>({
                     ...aiRequest, messages: messageHistory,
-                    ...(aiRequest.tools && toolExposureRef.current && toolExposureRef.current.scope === aiRequest.turn_scope
-                        ? { tools: toolExposureRef.current.definitions() } : {}),
+                    ...(loadedTools ? { tools: loadedTools } : {}),
+                    // The history grew by a step, so there is less room for the reply.
+                    max_tokens: fitMaxTokens(aiRequest.max_tokens as number, modelDef?.maxContextTokens, promptChars(messageHistory, loadedTools)),
                 });
 
                 // Each step was billed whether or not the loop goes on, and a step
@@ -2549,6 +2553,8 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
             if (!settings) {
                 throw new Error('No AI providers configured. Click ⚙️ to add one.');
             }
+            // Read before the models are completed: what is filled in there was not set by the user.
+            const savedMaxTokens = new Map((settings.models ?? []).map(model => [model.id, model.maxTokens]));
             settings.models = reconcileProviderModels(settings.models, settings.providers);
             setCachedAiSettings(settings);
 
@@ -2739,7 +2745,15 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
                     api_key: apiKey,
                     base_url: provider.baseUrl,
                     messages: messageHistory,
-                    max_tokens: settings.advancedSettings?.maxTokens ?? preset.maxTokens,
+                    max_tokens: fitMaxTokens(resolveMaxTokens({
+                        providerType: activeModel.providerType,
+                        baseUrl: provider.baseUrl,
+                        model: activeModel.modelName,
+                        saved: savedMaxTokens.get(activeModel.modelId),
+                        ceiling: modelDef?.providerCapabilities?.maxTokens,
+                        general: settings.advancedSettings?.maxTokens,
+                        preset: preset.maxTokens,
+                    }), modelDef?.maxContextTokens, promptChars(messageHistory, useNativeTools ? exposure.definitions() : [])),
                     temperature: settings.advancedSettings?.temperature ?? preset.temperature,
                     ...(() => { const rawTopP = settings.advancedSettings?.topP ?? preset.topP; return rawTopP != null ? { top_p: Math.max(0, Math.min(1, rawTopP)) } : {}; })(),
                     ...(() => { const rawTopK = settings.advancedSettings?.topK ?? preset.topK; return rawTopK != null ? { top_k: Math.max(1, Math.min(500, Math.round(rawTopK))) } : {}; })(),

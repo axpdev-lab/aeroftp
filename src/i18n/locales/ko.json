@@ -2937,7 +2937,8 @@
                 "familyHintMistral": "지시 따르기에 최적화되어 있습니다. 명확한 작업 설명과 함께 프롬프트를 구조화하세요.",
                 "familyHintPhi": "소형 모델: 지시를 간결하게 유지하세요. 긴 글보다는 집중된 작업에 가장 적합합니다.",
                 "familyHintGemma": "Google 스타일 지시 형식입니다. 요약과 분석에 능숙합니다.",
-                "familyHintStarcoder": "코드 완성에 특화되어 있습니다. 최상의 결과를 위해 파일 컨텍스트와 import를 제공하세요."
+                "familyHintStarcoder": "코드 완성에 특화되어 있습니다. 최상의 결과를 위해 파일 컨텍스트와 import를 제공하세요.",
+                "maxResponseOrder": "모델에 설정한 제한이 먼저 적용되고, 그다음이 이 값입니다. 이 값이 4096인 동안에는 Claude와 Gemini가 모델의 최댓값을 사용합니다."
             },
             "copy": "복사",
             "attachImage": "이미지 첨부",

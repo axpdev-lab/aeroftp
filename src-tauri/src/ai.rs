@@ -14,14 +14,23 @@ use std::time::Duration;
 /// Both AI clients carry API keys in `x-api-key` and `x-goog-api-key`, which
 /// reqwest does not strip on a cross-origin redirect, so they only follow
 /// redirects that stay on the origin addressed (a custom base URL included).
-pub static AI_HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+pub static AI_HTTP_CLIENT: LazyLock<reqwest::Client> =
+    LazyLock::new(|| ai_http_client(Duration::from_secs(120)));
+
+/// Shared HTTP client for a reply that arrives whole. The provider sends nothing
+/// until the last token is written, and a long reply takes more than the two
+/// minutes of [`AI_HTTP_CLIENT`]; the user can stop it before.
+pub static AI_REPLY_CLIENT: LazyLock<reqwest::Client> =
+    LazyLock::new(|| ai_http_client(Duration::from_secs(600)));
+
+fn ai_http_client(timeout: Duration) -> reqwest::Client {
     reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(120))
+        .timeout(timeout)
         .redirect(crate::providers::redirect_policy::same_origin_redirect_policy())
         .build()
         .expect("Failed to create AI HTTP client")
-});
+}
 
 /// Shared HTTP client for streaming (no read timeout, only connect timeout).
 /// Pool idle timeout prevents zombie connections from stalled providers.
@@ -1535,7 +1544,7 @@ pub async fn call_ai(mut request: AIRequest) -> Result<AIResponse, AIError> {
 
     validate_provider_endpoint(&request.provider_type, &request.base_url)?;
     crate::ai_native::validate_history(&request)?;
-    let client = &*AI_HTTP_CLIENT;
+    let client = &*AI_REPLY_CLIENT;
     if crate::ai_native::modern_anthropic(&request) || crate::ai_native::modern_chat(&request) {
         return crate::ai_native::call(client, &request).await;
     }

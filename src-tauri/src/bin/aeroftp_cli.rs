@@ -82592,6 +82592,17 @@ fn detect_ai_provider_from_vault(cli: &Cli) -> Option<(String, String, String)> 
     resolve_vault_ai_provider(&store, None)
 }
 
+/// The AI settings saved by the desktop app.
+fn vault_ai_settings(
+    store: &ftp_client_gui_lib::credential_store::CredentialStore,
+) -> Option<serde_json::Value> {
+    let settings = store
+        .get("config_ai_settings")
+        .or_else(|_| store.get("ai_settings"))
+        .ok()?;
+    serde_json::from_str(&settings).ok()
+}
+
 /// Shared logic: resolve an AI provider from vault settings.
 /// If `target_type` is Some, only match that provider type (e.g. "cohere").
 /// If None, pick the first enabled provider with a valid key.
@@ -82599,11 +82610,7 @@ fn resolve_vault_ai_provider(
     store: &ftp_client_gui_lib::credential_store::CredentialStore,
     target_type: Option<&str>,
 ) -> Option<(String, String, String)> {
-    let settings_json = store
-        .get("config_ai_settings")
-        .or_else(|_| store.get("ai_settings"))
-        .ok()?;
-    let settings: serde_json::Value = serde_json::from_str(&settings_json).ok()?;
+    let settings = vault_ai_settings(store)?;
     let providers = settings.get("providers")?.as_array()?;
 
     // Priority order for auto-detect (when target_type is None)
@@ -84175,9 +84182,15 @@ mod cli_runner_tests;
 impl ftp_client_gui_lib::ai_core::runner::RunnerAdapter for CliRunnerAdapter<'_> {
     async fn complete(
         &self,
-        request: ftp_client_gui_lib::ai::AIRequest,
+        mut request: ftp_client_gui_lib::ai::AIRequest,
         cancel: &tokio_util::sync::CancellationToken,
     ) -> Result<ftp_client_gui_lib::ai::AIResponse, String> {
+        // The history grows with every step, so the room left is read each time.
+        let prompt = serde_json::to_string(&(&request.messages, &request.tools))
+            .map_or(0, |text| text.chars().count());
+        request.max_tokens = request.max_tokens.map(|max| {
+            ftp_client_gui_lib::ai_max_tokens::fit_max_tokens(max, self.cfg.context_tokens, prompt)
+        });
         let stream_id = format!("cli-agent-{}", uuid::Uuid::new_v4());
         if let Ok(mut streamed) = self.streamed.lock() {
             streamed.clear();
@@ -84415,7 +84428,7 @@ async fn agent_run(
             tool_calls_echo: None,
             tool_call_id: None,
         }],
-        max_tokens: Some(4096),
+        max_tokens: Some(cfg.max_tokens),
         temperature: Some(0.3),
         tools: Some(cli_tool_definitions()),
         tool_results: None, // Tool results are embedded in conversation messages
@@ -84535,7 +84548,10 @@ async fn cmd_agent(
     };
 
     // Ensure vault is open for server_list_saved/server_exec tools (even when provider came from env)
-    let _ = open_vault(_cli);
+    let ai_settings = open_vault(_cli)
+        .ok()
+        .and_then(|store| vault_ai_settings(&store))
+        .unwrap_or_default();
 
     if prov_name == "bedrock" && model_override.as_deref().unwrap_or("").trim().is_empty() {
         eprintln!(
@@ -84545,6 +84561,19 @@ async fn cmd_agent(
     }
     let model = model_override.unwrap_or_else(|| default_model(&prov_name).to_string());
     let provider_type = provider_type_from_name(&prov_name);
+    let limits = ftp_client_gui_lib::ai_max_tokens::SavedLimits::from_settings(
+        &ai_settings,
+        &provider_type,
+        &base_url,
+        &model,
+    );
+    let max_tokens = ftp_client_gui_lib::ai_max_tokens::resolve_max_tokens(
+        &provider_type,
+        &base_url,
+        &model,
+        &limits,
+    );
+    let context_tokens = ftp_client_gui_lib::ai_max_tokens::context_tokens(&model, &limits);
     let approve_level = parse_approve_level(&auto_approve);
     let mut system = build_agent_system_prompt(&system_prompt);
 
@@ -84603,6 +84632,8 @@ async fn cmd_agent(
         max_steps,
         system,
         plan_only,
+        max_tokens,
+        context_tokens,
         token_limit,
         usage: Arc::new(Mutex::new(AgentUsage::default())),
     };
@@ -84657,6 +84688,10 @@ struct AgentConfig {
     max_steps: u32,
     system: String,
     plan_only: bool,
+    /// The most tokens one reply may use.
+    max_tokens: u32,
+    /// The context window of the model, when the settings or the catalog say.
+    context_tokens: Option<u32>,
     token_limit: Option<u64>,
     usage: Arc<Mutex<AgentUsage>>,
 }

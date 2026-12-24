@@ -2937,7 +2937,8 @@
                 "familyHintMistral": "Orientat spre respectarea instrucțiunilor. Păstrați prompturile structurate, cu descrieri clare ale sarcinii.",
                 "familyHintPhi": "Model compact: păstrați instrucțiunile concise. Potrivit pentru sarcini precise, nu pentru texte lungi.",
                 "familyHintGemma": "Format de instrucțiuni în stil Google. Bun la rezumare și analiză.",
-                "familyHintStarcoder": "Axat pe completarea codului. Oferiți contextul fișierului și importurile pentru rezultate optime."
+                "familyHintStarcoder": "Axat pe completarea codului. Oferiți contextul fișierului și importurile pentru rezultate optime.",
+                "maxResponseOrder": "O limită setată pe model are prioritate, apoi această valoare. Cât timp această valoare este 4096, Claude și Gemini folosesc maximul modelului."
             },
             "copy": "Copiați",
             "attachImage": "Atașați imagine",

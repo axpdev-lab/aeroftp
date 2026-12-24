@@ -2937,7 +2937,8 @@
                 "familyHintMistral": "Gericht op het opvolgen van instructies. Houd prompts gestructureerd met duidelijke taakomschrijvingen.",
                 "familyHintPhi": "Compact model: houd instructies beknopt. Het best voor gerichte taken, niet voor lange teksten.",
                 "familyHintGemma": "Instructieformaat in Google-stijl. Goed in samenvatten en analyseren.",
-                "familyHintStarcoder": "Gericht op codeaanvulling. Geef bestandscontext en imports voor de beste resultaten."
+                "familyHintStarcoder": "Gericht op codeaanvulling. Geef bestandscontext en imports voor de beste resultaten.",
+                "maxResponseOrder": "Een limiet die u op het model instelt, gaat voor, daarna deze waarde. Zolang deze waarde 4096 is, gebruiken Claude en Gemini het maximum van het model."
             },
             "copy": "Kopiëren",
             "attachImage": "Afbeelding bijvoegen",
