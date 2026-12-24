@@ -410,11 +410,10 @@ fn a_call_that_does_not_name_its_target_is_refused() {
 }
 
 /// What `gui_run` asks of the page on the open connection.
-const GUI_RUN_ON_THE_CONNECTION: [&str; 4] = [
+const GUI_RUN_ON_THE_CONNECTION: [&str; 3] = [
     r#"{"intent":"navigate","panel":"remote","path":"/a"}"#,
     r#"{"intent":"refresh","panel":"remote"}"#,
     r#"{"intent":"disconnect"}"#,
-    r#"{"intent":"aerosync_compare"}"#,
 ];
 
 #[track_caller]
@@ -452,6 +451,47 @@ fn a_gui_run_on_the_connection_is_held_to_the_target_of_the_turn() {
     }
     state.advance_gui_target();
     gui_run_refused(&state, turn);
+}
+
+/// A Compare of two local folders needs no connection, and only the page knows
+/// the sides: it gets the target of the turn also when that one was closed.
+#[test]
+fn a_compare_goes_to_the_page_with_the_target_of_the_turn() {
+    let state = ProviderState::new();
+    let turn = Some(epoch(&state));
+    let compare = json!({"intent": "aerosync_compare"});
+    assert_eq!(block_on(gui_run_target(&state, &compare, turn)), Ok(turn));
+    state.advance_gui_target();
+    assert_eq!(block_on(gui_run_target(&state, &compare, turn)), Ok(turn));
+    assert!(block_on(gui_run_target(&state, &compare, None)).is_err());
+}
+
+/// What the text of a message and the answers of `gui_run` go by.
+#[test]
+fn the_open_connection_is_the_one_of_the_account_that_opened_it() {
+    if !in_isolated_child(
+        "ai_tool_owner::tests::the_open_connection_is_the_one_of_the_account_that_opened_it",
+    ) {
+        return;
+    }
+    let _session = partitions::test_lock();
+    let (mut conn, first) = open_first_account();
+    let second = second_account(&mut conn, first);
+    let nobody = ProviderState::new().gui_connection_owner();
+    assert_eq!((nobody.owner, nobody.holds), (None, false));
+
+    let state = connected();
+    let key = || partitions::gui_account_snapshot().unwrap().selection_key();
+    let opened = state.gui_connection_owner();
+    assert_eq!(opened.owner, Some(key()));
+    assert!(opened.holds);
+    assert_eq!(opened.target, epoch(&state));
+
+    assert!(!unlock_account(&state, &conn, second, None));
+    let seen_by_second = state.gui_connection_owner();
+    assert!(!seen_by_second.holds);
+    assert_eq!(seen_by_second.owner, opened.owner, "still the first one's");
+    assert_ne!(seen_by_second.owner, Some(key()));
 }
 
 #[test]

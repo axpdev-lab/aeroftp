@@ -169,9 +169,9 @@ fn gui_run_uses_open_connection(args: &Value) -> bool {
     let arg = |name: &str| args.get(name).and_then(Value::as_str);
     match arg("intent") {
         Some("navigate" | "refresh") => arg("panel") == Some("remote"),
-        Some("disconnect" | "aerosync_compare") => true,
+        Some("disconnect") => true,
         // `connect` replaces the connection whatever it is, the others work
-        // on the page.
+        // on the page. `aerosync_compare`: see `gui_run_target`.
         _ => false,
     }
 }
@@ -185,11 +185,18 @@ pub(crate) async fn gui_run_target(
     args: &Value,
     expected_gui_target: Option<u64>,
 ) -> Result<Option<u64>, String> {
-    if !gui_run_uses_open_connection(args) {
+    // Which two sides it compares is known to the page alone. With a remote
+    // one it holds the connection to this target and its owner; two local
+    // folders need none, also after the turn closed its connection.
+    let compare = args.get("intent").and_then(Value::as_str) == Some("aerosync_compare");
+    if !compare && !gui_run_uses_open_connection(args) {
         return Ok(None);
     }
     if expected_gui_target.is_none() {
         return Err(no_target());
+    }
+    if compare {
+        return Ok(expected_gui_target);
     }
     // Checked, not kept: see `connection_use`.
     drop(state.pin_gui_target(expected_gui_target).await?);

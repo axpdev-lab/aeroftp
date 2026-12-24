@@ -685,6 +685,23 @@ impl ProviderState {
         Ok(pin)
     }
 
+    /// Whose the open connection is, for what tells a model about it. A
+    /// connection nobody published an owner for is nobody's: it does not hold.
+    pub(crate) fn gui_connection_owner(&self) -> GuiConnectionOwner {
+        let owner = self
+            .gui_owner_context
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        GuiConnectionOwner {
+            target: self.gui_target_epoch.load(Ordering::SeqCst),
+            holds: owner.as_ref().is_some_and(|(_, owner)| {
+                crate::credential_store::off_async_worker(|| owner.validate()).is_ok()
+            }),
+            owner: owner.map(|(_, owner)| owner.selection_key()),
+        }
+    }
+
     fn validate_gui_owner(&self) -> Result<(), String> {
         let owner = self
             .gui_owner_context
@@ -10181,6 +10198,30 @@ pub async fn provider_gui_target_epoch(state: State<'_, ProviderState>) -> Resul
     let _target = state.transfer_owner_gate.read().await;
     state.observe_target_poison();
     Ok(state.gui_target_epoch.load(Ordering::SeqCst))
+}
+
+/// The open connection and whose it is, in one read.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct GuiConnectionOwner {
+    /// As [`provider_gui_target_epoch`] answers it.
+    pub(crate) target: u64,
+    /// The selection of the account that opened it. A session tab keeps the
+    /// one it was opened with, and is shown to the agent of no other.
+    pub(crate) owner: Option<String>,
+    /// That account is the one in use, and is not locked.
+    pub(crate) holds: bool,
+}
+
+/// The target of an AeroAgent turn, with whether the turn may be told what is
+/// on that connection. Read together: between two reads the connection could
+/// become another account's.
+#[tauri::command]
+pub async fn provider_gui_owner(
+    state: State<'_, ProviderState>,
+) -> Result<GuiConnectionOwner, String> {
+    let _target = state.transfer_owner_gate.read().await;
+    state.observe_target_poison();
+    Ok(state.gui_connection_owner())
 }
 
 /// What tells a page that armed the overlay whether anything else decided it

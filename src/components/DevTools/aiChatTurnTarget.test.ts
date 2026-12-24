@@ -8,10 +8,10 @@ import { countUnlock, noteUnlock } from '../../utils/unlockCount';
 
 /** A backend whose open target is `open.epoch`; `null` makes the read fail. */
 function backend(epoch: number | null) {
-    const open = { epoch };
+    const open = { epoch, owner: '1:1' as string | null, holds: true };
     const invoke = vi.fn(async () => {
         if (open.epoch === null) throw new Error('STORE_NOT_READY');
-        return open.epoch;
+        return { target: open.epoch, owner: open.owner, holds: open.holds };
     }) as unknown as ChatInvoke;
     return { open, targets: createTurnTargets(invoke) };
 }
@@ -60,7 +60,48 @@ describe('the connection of a turn', () => {
     });
 });
 
+describe('whose connection the turn may be told of', () => {
+    it('is the account that opened it, read with the target in one call', async () => {
+        const { open, targets } = backend(4);
+        targets.start('turn-1');
+        open.owner = '2:2';
+        expect(await targets.ownerOf('turn-1')).toBe('1:1');
+        expect(await targets.ownerOf('turn-0')).toBeUndefined();
+        targets.end();
+        expect(await targets.ownerOf('turn-1')).toBeUndefined();
+    });
+
+    it.each([
+        ['another account opened it', { holds: false }],
+        ['nobody is known to have opened it', { owner: null }],
+    ])('is nobody when %s, and the target stays', async (_, change) => {
+        const { open, targets } = backend(4);
+        Object.assign(open, change);
+        targets.start('turn-1');
+        expect(await targets.ownerOf('turn-1')).toBeUndefined();
+        expect(await targets.of('turn-1')).toBe(4);
+    });
+
+    it('is nobody when it cannot be read, or an unlock overtook the read', async () => {
+        const unread = backend(null).targets;
+        unread.start('turn-1');
+        expect(await unread.ownerOf('turn-1')).toBeUndefined();
+        const { targets } = backend(4);
+        targets.start('turn-1');
+        noteUnlock();
+        expect(await targets.ownerOf('turn-1')).toBeUndefined();
+    });
+});
+
 describe('a gui_run of the turn', () => {
+    it('follows a navigation that moved the target and then failed', async () => {
+        const { targets } = backend(4);
+        targets.start('turn-1');
+        const failed = async () => ({ ok: false, error: 'action_failed', gui_target: 6 });
+        expect(await targets.followGuiRun('turn-1', failed)).toEqual({ ok: false, error: 'action_failed' });
+        expect(await targets.of('turn-1')).toBe(6);
+    });
+
     /** The page answers with the target the operation left open. */
     const leaves = (open: { epoch: number | null }, epoch: number) =>
         async () => { open.epoch = epoch; return { ok: true, gui_target: epoch }; };
@@ -83,7 +124,7 @@ describe('a gui_run of the turn', () => {
         const { open, targets } = backend(4);
         targets.start('turn-1');
         await targets.of('turn-1');
-        for (const result of [{ ok: true }, { ok: false, gui_target: 7 }, { ok: true, gui_target: -1 }, null, 'text']) {
+        for (const result of [{ ok: true }, { ok: false }, { ok: false, gui_target: '7' }, { ok: true, gui_target: -1 }, null, 'text']) {
             await targets.followGuiRun('turn-1', async () => { open.epoch = 7; return result; });
             expect(await targets.of('turn-1')).toBe(4);
         }

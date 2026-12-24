@@ -561,7 +561,7 @@ const TransferPlanReview: React.FC<{
     );
 };
 
-export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, localPath, appTheme = 'dark', providerType, isConnected, selectedFiles, serverHost, serverPort, serverUser, activeFilePanel, isCloudConnection, onFileMutation, editorFileName, editorFilePath, editorFileIsRemote, aiSettingsOpenRequest, appLocked = false }) => {
+export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, localPath, appTheme = 'dark', providerType, isConnected, selectedFiles, serverHost, serverPort, serverUser, activeFilePanel, isCloudConnection, onFileMutation, editorFileName, editorFilePath, editorFileIsRemote, editorFileOwner, aiSettingsOpenRequest, appLocked = false }) => {
     const t = useTranslation();
 
     // Conversation management (hook)
@@ -977,8 +977,16 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
         const loader = mcpSnapshotLoader(invoke, setMcpServers);
         const load = () => { void loader.load(); };
         load();
+        const onProfilesChanged = (event: Event) => {
+            if ((event as CustomEvent<{ accountChanged?: boolean }>).detail?.accountChanged) void loader.reset();
+        };
         window.addEventListener(MCP_SERVERS_CHANGED, load);
-        return () => { loader.stop(); window.removeEventListener(MCP_SERVERS_CHANGED, load); };
+        window.addEventListener(PROFILES_CHANGED_EVENT, onProfilesChanged);
+        return () => {
+            loader.stop();
+            window.removeEventListener(MCP_SERVERS_CHANGED, load);
+            window.removeEventListener(PROFILES_CHANGED_EVENT, onProfilesChanged);
+        };
     }, []);
 
     const toolRegistry = useMemo(() => buildToolRegistry(pluginManifests, macros, mcpServers), [pluginManifests, macros, mcpServers]);
@@ -2528,6 +2536,15 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
                 throw new Error('No model selected. Click ⚙️ to configure a provider.');
             }
 
+            // The window can show a connection, and a file open in the editor,
+            // of the account that was in use before this one: the model is
+            // told only what belongs to the account sending the message.
+            const owner = await turnTargetsRef.current.ownerOf(turnScope);
+            const shown = owner === undefined ? {} : { providerType, isConnected, serverHost, serverPort, serverUser, selectedFiles };
+            const shownRemotePath = owner === undefined ? undefined : remotePath;
+            const shownPanel = activeFilePanel === 'remote' && owner === undefined ? undefined : activeFilePanel;
+            const editorShown = !editorFileIsRemote || (owner !== undefined && editorFileOwner === owner);
+
             const attemptSend = async (activeModel: SelectedModel, fallbackFrom?: string): Promise<void> => {
                 const provider = settings.providers.find(p => p.id === activeModel.providerId);
                 if (!provider) {
@@ -2561,13 +2578,13 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
                 const taskType = detectTaskType(userMessage.content);
                 const relevantAgentMemory = await searchMemory(userMessage.content, 5);
                 const workspaceCtx = await buildCodingWorkspaceContext({
-                    projectPath,
+                    projectPath: localPath || shownRemotePath,
                     localPath,
-                    remotePath,
+                    remotePath: shownRemotePath,
                     projectContext: projectContextRef.current,
                     gitBranch: gitBranchRef.current,
                     gitSummary: gitSummaryRef.current,
-                    fileImports: fileImportsRef.current,
+                    fileImports: editorShown ? fileImportsRef.current : [],
                     ragIndex: ragIndexRef.current,
                     userPrompt: userMessage.content,
                 });
@@ -2594,10 +2611,10 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
 
                 // Build context-aware system prompt with Phase 3 data
                 const contextBlock = buildContextBlock({
-                    providerType, isConnected, serverHost, serverPort, serverUser,
-                    selectedFiles,
-                    activeFilePanel, isCloudConnection,
-                    editorFileName, editorFilePath,
+                    ...shown, isCloudConnection,
+                    connectionWithheld: isConnected && owner === undefined,
+                    activeFilePanel: shownPanel,
+                    ...(editorShown ? { editorFileName, editorFilePath } : {}),
                     ragIndex: ragIndexRef.current,
                     macros: [], // Deferred macro schemas are returned by tool_search.
                     agentMemory: relevantAgentMemory || agentMemory,

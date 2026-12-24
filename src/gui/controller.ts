@@ -24,7 +24,8 @@ interface PanelSource {
 export interface GuiSource {
     version: string; locked: boolean; blocked: boolean; view: GuiView; connected: boolean;
     activeSessionId: string | null;
-    sessions: readonly { id: string; name: string; protocol: string; status: string; savedProfileId?: string }[];
+    /** `owner`: the account selection the tab was opened under. */
+    sessions: readonly { id: string; name: string; protocol: string; status: string; savedProfileId?: string; owner?: string }[];
     panels: Partial<Record<GuiPanel, PanelSource>>;
     queue: { active: number; pending: number; failed: number };
     /** Safe Settings projection: allowlisted public values only, never secrets. */
@@ -36,7 +37,8 @@ export interface GuiSource {
 export interface GuiSnapshot {
     schema_version: 1; state_revision: number; version: string; locked: boolean; blocked: boolean;
     view: GuiView; connected: boolean; active_session_id: string | null;
-    sessions: { id: string; name: string; protocol: string; status: string; saved_profile_id?: string }[];
+    /** `owner` goes to the backend, which decides with it whether the agent sees the tab. */
+    sessions: { id: string; name: string; protocol: string; status: string; saved_profile_id?: string; owner?: string }[];
     panels: Partial<Record<GuiPanel, { path: string; loading: boolean; selection: string[];
         selection_count: number; entries_count: number }>>;
     queue: { active: number; pending: number; failed: number };
@@ -63,6 +65,7 @@ export function buildGuiSnapshot(source: GuiSource, revision = 0): GuiSnapshot {
     result.sessions = sessions.map(s => ({
         id: boundedText(s.id), name: boundedText(s.name), protocol: boundedText(s.protocol), status: boundedText(s.status),
         ...(s.savedProfileId ? { saved_profile_id: boundedText(s.savedProfileId) } : {}),
+        ...(s.owner ? { owner: boundedText(s.owner) } : {}),
     }));
     for (const panel of ['remote', 'local', 'local2'] as const) {
         const p = source.panels[panel];
@@ -293,6 +296,8 @@ export class GuiController {
         let returned = false;
         let connectScope: ConnectScope | undefined;
         let settingsScope: ConnectScope | undefined;
+        // The target the turn goes on with, when this moved it.
+        let left: number | undefined;
         if (this.pending >= 16) return { ok: false, error: 'busy', snapshot: this.state() };
         this.pending++;
         try {
@@ -387,8 +392,6 @@ export class GuiController {
                 this.settingsScope = settingsScope;
             }
             const onTarget: [] | [number] = target === undefined || (args.panel !== undefined && args.panel !== 'remote') ? [] : [target];
-            // The target the turn goes on with, when this moved it.
-            let left: number | undefined;
             const operation = async () => {
                 switch (intent) {
                     case 'connect':
@@ -529,6 +532,9 @@ export class GuiController {
             return { ok: true, error: null, snapshot: this.state(), ...(left === undefined ? {} : { gui_target: left }) };
         } catch (error) {
             settingsScope?.cancel(error instanceof GuiError ? error : new GuiError('action_failed'));
+            // A navigation that failed after moving the target itself: the
+            // turn stays on its connection, unless the user took over.
+            const moved = intent === 'navigate' && laneEpoch === this.epoch ? left : undefined;
             // A failed/pending-human connect leaves the human dialog intact.
             if (connectScope && (!handlerSettled || (error instanceof GuiError && ['lease_interrupted', 'gui_timeout', 'locked'].includes(error.code)))) {
                 connectScope.cancel(error instanceof GuiError ? error : new GuiError('action_failed'));
@@ -540,7 +546,8 @@ export class GuiController {
                     this.lease = { owner, intent: null }; this.publish(); this.retain();
                 } else this.interrupt();
             }
-            return { ok: false, error: error instanceof GuiError ? error.code : 'action_failed', ...(error instanceof GuiError && error.detail ? { detail: error.detail } : {}), snapshot: this.state() };
+            return { ok: false, error: error instanceof GuiError ? error.code : 'action_failed', ...(error instanceof GuiError && error.detail ? { detail: error.detail } : {}), snapshot: this.state(),
+                ...(moved === undefined ? {} : { gui_target: moved }) };
         } finally {
             if (this.settingsScope === settingsScope) this.settingsScope = null;
             returned = true;

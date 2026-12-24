@@ -434,6 +434,20 @@ describe('a request held to the connection of its turn', () => {
         expect(handlers.guiTarget).not.toHaveBeenCalled();
     });
 
+    it('answers with the target a navigate moved before it failed, unless the user took over', async () => {
+        handlers.navigate = vi.fn(async (_panel: GuiPanel, path: string, _target?: number, moved?: (target: number) => void) => {
+            moved?.(6); if (path === '/taken') controller.interrupt(); throw new GuiError('action_failed');
+        });
+        expect(await forTurn('navigate', { panel: 'remote', path: '/missing' })).toMatchObject({ ok: false, gui_target: 6 });
+        const taken = await forTurn('navigate', { panel: 'remote', path: '/taken' });
+        expect(taken.ok).toBe(false); expect(taken).not.toHaveProperty('gui_target');
+    });
+
+    it('sends the account each tab was opened under, for the backend to choose', () => {
+        source.sessions = [{ ...source.sessions[0], owner: '1:1' }, { id: 's2', name: 'Two', protocol: 'ftp', status: 'cached' }];
+        expect(buildGuiSnapshot(source).sessions.map(tab => tab.owner)).toEqual(['1:1', undefined]);
+    });
+
     describe('a connect', () => {
         const connect = () => forTurn('connect', { profile_id: 'p2' });
         beforeEach(() => {

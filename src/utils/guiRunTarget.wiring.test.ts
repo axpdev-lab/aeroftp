@@ -60,6 +60,61 @@ function scope(server: ReturnType<typeof backend>, more: Record<string, unknown>
 type Navigate = (path: string, protocol?: string, plain?: boolean, target?: number, moved?: (target: number) => void) => Promise<string | null>;
 type Disconnect = (reason?: string, target?: number) => Promise<boolean>;
 
+/** The server has no such folder; everything else answers. */
+const missing = (server: ReturnType<typeof backend>, gone: string) => async (command: string, args?: { path?: string }) => {
+    if (command === 'provider_change_dir' && args?.path === gone) throw 'Failed to change directory: 404';
+    return server.invoke(command, args);
+};
+
+describe('a Compare of the turn', () => {
+    /** The production handler, on these panels. */
+    const compare = async (more: Record<string, unknown>, open = { target: 5, holds: true }) => {
+        const start = app.indexOf('    aeroSyncCompare: async target => {');
+        const body = app.slice(start, app.indexOf('\n    },\n', start) + 6).replace('aeroSyncCompare: ', '');
+        const { code } = await transformWithOxc(`const run = ${body};`, 'compare.ts');
+        const openAeroSync = vi.fn();
+        const names = { showDualLocalPanel: true, isConnected: false, showRemotePanel: false, openAeroSync, AEROSYNC_DEFAULT_BACKUP_DIR: '', TURN_CONNECTION_GONE: 'gone',
+            GuiError: class extends Error {}, captureGuiTarget: async () => open.target, invoke: async () => open, ...more };
+        await new Function('names', `with (names) { ${code}\nreturn run; }`)(names)(4).catch(() => {});
+        return openAeroSync.mock.calls.length;
+    };
+    it('of two local folders runs after the turn closed its connection', async () => {
+        expect(await compare({})).toBe(1);
+    });
+    it('with a remote side runs on the connection of the turn alone, while its account holds', async () => {
+        const remote = { isConnected: true, showRemotePanel: true };
+        expect(await compare(remote, { target: 4, holds: true })).toBe(1);
+        expect(await compare(remote, { target: 5, holds: true })).toBe(0);
+        expect(await compare(remote, { target: 4, holds: false })).toBe(0);
+    });
+});
+
+describe('the account of a tab', () => {
+    type Create = (name: string, params: object, remote: string, local: string, files: object[], locals: object[], initial?: undefined, mark?: object) => Promise<string>;
+    const opened = async (invoke: () => Promise<unknown>, replaced = false) => {
+        const tabs: { owner?: string }[] = [];
+        const create = await load<Create>('createSession', {
+            invoke, loadSavedServerProfiles: async () => [], t: (key: string) => key, notify: { error: vi.fn() },
+            backendReplacementSeqRef: { current: replaced ? 1 : 0 }, backendConfirmationsRef: { current: 0 },
+            liveConnectionOwner: await load('liveConnectionOwner', { invoke }),
+            setSessions: (update: (tabs: object[]) => { owner?: string }[]) => { tabs.push(...update([])); },
+        });
+        await create('n', {}, '/', '/', [], [], undefined, { replacements: 0, confirmations: 0 });
+        return tabs.map(tab => tab.owner);
+    };
+    it('is the one that opened the connection, as the backend names it', async () => {
+        expect(await opened(async () => ({ target: 4, owner: '1:1', holds: true }))).toEqual(['1:1']);
+    });
+    it('is nobody when it cannot be read, or another connection took its place', async () => {
+        expect(await opened(async () => { throw new Error('STORE_NOT_READY'); })).toEqual([undefined]);
+        expect(await opened(async () => ({ target: 5, owner: '2:2', holds: true }), true)).toEqual([undefined]);
+    });
+    it('is written when the tab opens and nowhere else', () => {
+        expect(app.match(/\{ owner \}/g)).toHaveLength(2);
+        expect(app).not.toMatch(/\.\.\.s,[^}]*\bowner\b/);
+    });
+});
+
 describe('a gui_run of AeroAgent on a connection that is no longer the one of its turn', () => {
     it.each(['webdav', 'ftp'])('opens no folder there (%s), and opens one on its own', async (protocol) => {
         const server = backend();
@@ -98,6 +153,19 @@ describe('a gui_run of AeroAgent on a connection that is no longer the one of it
             expect(server.done).toEqual(['provider_clear_crypt_overlay', 'provider_change_dir']);
         });
 
+        it('puts the overlay back when the folder does not exist, and stays on its connection', async () => {
+            const server = backend();
+            const unlock = vi.fn(async (_id: string, _current: () => boolean, generation?: number) => { server.open.epoch += 2; return { vaultId: 'v', prefix: 'aerocrypt_provider', generation }; });
+            const navigate = await load<Navigate>('changeRemoteDirectory', scope(server, {
+                ...leaving, sessions: [{ id: 's', savedServerId: 'p' }], activeSessionId: 's', invoke: missing(server, '/gone'), maybeAutoUnlockProfileOverlay: unlock }));
+            const moved = vi.fn();
+            expect(await navigate('/gone', undefined, false, 4, moved)).toBeNull();
+            expect(unlock).toHaveBeenCalledExactlyOnceWith('p', expect.any(Function), 1);
+            expect(server.done).toEqual(['provider_clear_crypt_overlay', 'provider_change_dir']);
+            expect(moved).toHaveBeenCalledExactlyOnceWith(7);
+            expect(server.open.epoch).toBe(7);
+        });
+
         it('takes no overlay off another connection', async () => {
             const server = backend();
             const navigate = await load<Navigate>('changeRemoteDirectory', scope(server, leaving));
@@ -134,6 +202,17 @@ describe('a gui_run of AeroAgent on a connection that is no longer the one of it
             expect(await navigate('/enc', undefined, false, 4, moved)).toBe('/enc');
             expect(unlock).toHaveBeenCalledExactlyOnceWith('p', expect.any(Function), 1);
             expect(moved).toHaveBeenCalledExactlyOnceWith(6);
+        });
+
+        it('takes the overlay off again when the folder cannot be entered, and stays on its connection', async () => {
+            const server = backend();
+            const unlock = async (_id: string, _current: () => boolean, generation?: number) => { server.open.epoch += 2; return { vaultId: 'v', prefix: 'aerocrypt_provider', generation }; };
+            const navigate = await load<Navigate>('changeRemoteDirectory', scope(server, { ...entering, invoke: missing(server, '/enc/gone'), maybeAutoUnlockProfileOverlay: unlock }));
+            const moved = vi.fn();
+            expect(await navigate('/enc/gone', undefined, false, 4, moved)).toBeNull();
+            expect(server.done).toEqual(['provider_clear_crypt_overlay', 'provider_change_dir']);
+            expect(moved).toHaveBeenCalledExactlyOnceWith(7);
+            expect(server.open.epoch).toBe(7);
         });
 
         it('opens nothing on a connection that came in during it', async () => {

@@ -2493,6 +2493,7 @@ async fn grant_approval(
             },
             request.asked,
             &stop,
+            || crate::ai_tool_owner::approval_can_be_asked(&request.session_key),
         )
         .await?;
 

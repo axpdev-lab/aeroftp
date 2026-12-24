@@ -10,11 +10,12 @@ import { getDefaultAISettings } from '../../types/ai';
 
 type Call = { command: string; args?: Record<string, unknown> };
 const backend = vi.hoisted(() => ({
-    calls: [] as Call[], epoch: 4, answers: [] as unknown[], settings: '', approval: { approvalRequired: false } as Record<string, unknown>,
+    calls: [] as Call[], epoch: 4, owner: '1:1', holds: true, ownerRead: true, answers: [] as unknown[], settings: '', approval: { approvalRequired: false } as Record<string, unknown>,
     grant: (): Promise<unknown> => new Promise(() => {}),
     tool: (async () => ({ success: true })) as (args: Record<string, unknown>) => Promise<unknown>,
     delegate: (async () => undefined) as () => Promise<unknown>,
 }));
+const mcp = vi.hoisted(() => ({ reset: vi.fn() }));
 const chat = vi.hoisted(() => ({ said: [] as Array<{ role: string; content: string }> }));
 const conversations = vi.hoisted(() => ({
     // One message, so the list with the approvals is on screen instead of the welcome page.
@@ -31,7 +32,10 @@ vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(async (command: string, a
     backend.calls.push({ command, args });
     if (command === 'get_credential') return args?.account === 'config_ai_settings' ? backend.settings : 'FIXTURE-KEY';
     if (command === 'list_plugins') return [];
-    if (command === 'provider_gui_target_epoch') return backend.epoch;
+    if (command === 'provider_gui_owner') {
+        if (!backend.ownerRead) throw new Error('STORE_NOT_READY');
+        return { target: backend.epoch, owner: backend.owner, holds: backend.holds };
+    }
     if (command === 'prepare_ai_tool_approval') return backend.approval;
     if (command === 'grant_ai_tool_approval') return backend.grant();
     if (command === 'validate_tool_args') return { valid: true, errors: [], warnings: [] };
@@ -52,7 +56,7 @@ vi.mock('./useAIChatImages', () => ({ useAIChatImages: () => ({
 vi.mock('./useAgentMemory', () => ({ useAgentMemory: () => ({ memory: '', searchMemory: async () => '', refreshMemory: vi.fn() }) }));
 vi.mock('./useKeyboardShortcuts', () => ({ useKeyboardShortcuts: () => {}, getDefaultShortcuts: () => ({}) }));
 vi.mock('./aiChatMcp', () => ({
-    MCP_SERVERS_CHANGED: 'mcp-servers-changed', mcpSnapshotLoader: () => ({ load: vi.fn(), stop: vi.fn() }),
+    MCP_SERVERS_CHANGED: 'mcp-servers-changed', mcpSnapshotLoader: () => ({ load: vi.fn(), reset: mcp.reset, stop: vi.fn() }),
     notifyMcpServersChanged: vi.fn(), runMcpTool: vi.fn(),
 }));
 vi.mock('../AISettings', () => ({ AISettingsPanel: () => null }));
@@ -99,7 +103,7 @@ beforeEach(async () => {
         isEnabled: true, isDefault: true, createdAt: new Date(0), updatedAt: new Date(0) }];
     settings.models = [{ id: 'm', providerId: 'p', name: 'fixture-model', displayName: 'Fixture', isEnabled: true, isDefault: true,
         maxTokens: 4096, supportsStreaming: false, supportsTools: true, supportsVision: false }];
-    Object.assign(backend, { calls: [], epoch: 4, answers: [], approval: { approvalRequired: false }, grant: () => new Promise(() => {}), settings: JSON.stringify(settings), tool: async () => ({ success: true }) });
+    Object.assign(backend, { calls: [], epoch: 4, owner: '1:1', holds: true, ownerRead: true, answers: [], approval: { approvalRequired: false }, grant: () => new Promise(() => {}), settings: JSON.stringify(settings), tool: async () => ({ success: true }) });
     chat.said = [];
     window.addEventListener('ai-status-changed', onStatus);
     host = document.createElement('div');
@@ -228,4 +232,53 @@ it('says nothing when no turn was running', async () => {
     await render(true);
     await accountChanged(true);
     expect(notices()).toBe(0);
+});
+
+// The window keeps the connection, the selection and the remote file of the
+// account before: each of these goes out with a message, no tool asked.
+const OF_A = { isConnected: true, providerType: 'webdav', serverHost: 'HOST-OF-A', serverPort: 8443, serverUser: 'USER-OF-A',
+    remotePath: '/FOLDER-OF-A', selectedFiles: ['SELECTED-OF-A'], activeFilePanel: 'remote' as const,
+    editorFileName: 'EDITOR-OF-A', editorFilePath: '/EDITOR-OF-A', editorFileIsRemote: true, editorFileOwner: '1:1' };
+const shows = (props: Record<string, unknown>) => act(async () => root.render(h(AIChat, { appLocked: false, ...props })));
+const told = async () => { await send('fix the build and refactor the code'); return JSON.stringify(sent('ai_chat')); };
+const SECRETS = ['HOST-OF-A', '8443', 'USER-OF-A', 'FOLDER-OF-A', 'SELECTED-OF-A', 'EDITOR-OF-A'];
+
+it('tells the model of the connection of the account that writes', async () => {
+    await shows(OF_A);
+    const text = await told();
+    for (const secret of SECRETS) expect(text).toContain(secret);
+});
+
+it.each([
+    ['another account opened the connection', { holds: false }],
+    ['whose it is cannot be read', { ownerRead: false }],
+])('tells the model nothing of it when %s', async (_, change) => {
+    Object.assign(backend, change);
+    await shows(OF_A);
+    const text = await told();
+    expect(sent('ai_chat')).toHaveLength(1);
+    for (const secret of SECRETS) expect(text).not.toContain(secret);
+    expect(text).toContain('a connection is open that belongs to another account');
+});
+
+it('does not name the file another account left in the editor, on a connection of its own', async () => {
+    backend.owner = '2:2';
+    await shows({ ...OF_A, serverHost: 'HOST-OF-B' });
+    const text = await told();
+    expect(text).toContain('HOST-OF-B');
+    expect(text).not.toContain('EDITOR-OF-A');
+});
+
+it('names a local file in the editor whatever the connection', async () => {
+    backend.holds = false;
+    await shows({ ...OF_A, editorFileName: 'notes.txt', editorFilePath: '/home/u/notes.txt', editorFileIsRemote: false, editorFileOwner: undefined });
+    expect(await told()).toContain('notes.txt');
+});
+
+it('lists the MCP tools again when the account changes, and only then', async () => {
+    mcp.reset.mockClear();
+    await accountChanged(false);
+    expect(mcp.reset).not.toHaveBeenCalled();
+    await accountChanged(true);
+    expect(mcp.reset).toHaveBeenCalledTimes(1);
 });

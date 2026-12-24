@@ -167,12 +167,16 @@ impl Board {
 /// Shows `prompt` in a new approval window and waits for the user's answer.
 /// A refusal when the user refuses or closes the window and when the turn is
 /// stopped, [`selection_is_over`] when the selection it was asked under is: the
-/// window is then closed, or not opened at all.
+/// window is then closed, or not opened at all. `still_there` says whether the
+/// account the request was made under is the one in use: read again while the
+/// window is open, for a change made by another process, which refuses nothing
+/// here ([`refuse_all_waiting`]).
 pub(crate) async fn ask(
     app: &tauri::AppHandle,
     prompt: ApprovalPrompt,
     asked: Selection,
     stop: &CancellationToken,
+    still_there: impl Fn() -> Result<bool, String>,
 ) -> Result<ApprovalDecision, String> {
     let open = |label| open_window(app, label);
     let close = |label: &str| {
@@ -181,7 +185,30 @@ pub(crate) async fn ask(
             let _ = window.close();
         }
     };
-    ask_on(&BOARD, prompt, asked, stop, open, close).await
+    ask_on(
+        &BOARD,
+        prompt,
+        asked,
+        stop,
+        account_left(still_there),
+        open,
+        close,
+    )
+    .await
+}
+
+/// How often an open window asks whether its account is still the one in use.
+const ACCOUNT_CHECK: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Resolves once `still_there` answers no. A read that fails is tried again:
+/// the approval itself is held to the account, whatever the window shows.
+async fn account_left(still_there: impl Fn() -> Result<bool, String>) {
+    loop {
+        tokio::time::sleep(ACCOUNT_CHECK).await;
+        if let Ok(false) = still_there() {
+            return;
+        }
+    }
 }
 
 /// [`ask`] on a given board, with the window in the caller's hands.
@@ -190,6 +217,7 @@ async fn ask_on<Opened: Future<Output = Result<(), String>>>(
     prompt: ApprovalPrompt,
     asked: Selection,
     stop: &CancellationToken,
+    account_left: impl Future<Output = ()>,
     open: impl FnOnce(String) -> Opened,
     close: impl FnOnce(&str),
 ) -> Result<ApprovalDecision, String> {
@@ -205,17 +233,22 @@ async fn ask_on<Opened: Future<Output = Result<(), String>>>(
     }
     // The request may be over since it was registered: the window that has
     // just come up is closed at once, and cannot read it.
+    let mut left = false;
     let answer = tokio::select! {
         biased;
         () = stop.cancelled() => None,
         answer = receiver => answer.ok(),
+        () = account_left => {
+            left = true;
+            None
+        }
     };
     if answer.is_none() {
         board.forget(&label);
         close(&label);
     }
     // Given for the user who was there: a change since then voids it.
-    if board.selection() != asked {
+    if left || board.selection() != asked {
         return Err(selection_is_over());
     }
     Ok(answer.unwrap_or(REFUSED))
@@ -417,6 +450,17 @@ mod tests {
         stop: &CancellationToken,
         opened: impl FnOnce(&str),
     ) -> (Option<ApprovalDecision>, bool, bool) {
+        ask_while(board, asked, stop, std::future::pending(), opened)
+    }
+
+    /// [`ask_and`], with the account in use gone when `left` resolves.
+    fn ask_while(
+        board: &Board,
+        asked: Selection,
+        stop: &CancellationToken,
+        left: impl Future<Output = ()>,
+        opened: impl FnOnce(&str),
+    ) -> (Option<ApprovalDecision>, bool, bool) {
         let (shown, closed) = (Cell::new(false), Cell::new(false));
         let open = |label: String| {
             shown.set(true);
@@ -428,7 +472,9 @@ mod tests {
             .build()
             .unwrap()
             .block_on(async {
-                let asking = ask_on(board, prompt(), asked, stop, open, |_| closed.set(true));
+                let asking = ask_on(board, prompt(), asked, stop, left, open, |_| {
+                    closed.set(true)
+                });
                 tokio::time::timeout(Duration::from_secs(5), asking)
                     .await
                     .expect("the window still waits for an answer")
@@ -503,6 +549,37 @@ mod tests {
             },
         );
         assert_eq!(answer.0, None);
+    }
+
+    /// Another process selects another account: nothing here refuses the
+    /// request, so the open window has to find out by itself. A read that
+    /// fails says nothing about the account, and does not close it.
+    #[test]
+    fn a_window_closes_when_another_process_changes_the_account() {
+        let board = Board::new();
+        let reads = Cell::new(0);
+        let still_there = || {
+            reads.set(reads.get() + 1);
+            match reads.get() {
+                1 => Ok(true),
+                2 => Err("the database is busy".to_string()),
+                _ => Ok(false),
+            }
+        };
+        let label = std::cell::RefCell::new(String::new());
+        let answer = ask_while(
+            &board,
+            board.selection(),
+            &CancellationToken::new(),
+            account_left(still_there),
+            |opened| *label.borrow_mut() = opened.to_string(),
+        );
+        assert_eq!(answer, (None, true, true));
+        assert_eq!(reads.get(), 3);
+        assert!(
+            board.prompt_for(&label.borrow()).is_err(),
+            "the window can still read the request"
+        );
     }
 
     /// L14 of the 4.2.1 review: Linux release builds load this window from

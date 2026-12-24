@@ -54,7 +54,9 @@ export function mcpSnapshotLoader(invoke: Invoke, apply: (servers: McpServerSnap
             () => { if (current()) apply([]); },
         );
     };
-    return { load, stop: () => { active = false; } };
+    // The names and descriptions listed so far are of the account that left.
+    const reset = () => { if (active) apply([]); return load(); };
+    return { load, reset, stop: () => { active = false; } };
 }
 interface Preparation { approvalRequired: boolean; requestId?: string | null }
 interface Grant { approved: boolean; grantId?: string | null }

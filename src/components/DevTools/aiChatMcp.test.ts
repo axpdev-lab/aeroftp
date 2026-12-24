@@ -47,6 +47,22 @@ describe('MCP snapshot loader', () => {
         await third;
         expect(applied).toHaveLength(1);
     });
+
+    it('drops at once what another account listed, also when that answer comes late', async () => {
+        const answers: ((value: unknown) => void)[] = [];
+        const invoke = vi.fn(() => new Promise(resolve => { answers.push(resolve); }));
+        const applied: string[][] = [];
+        const loader = mcpSnapshotLoader(invoke as never, servers => applied.push(servers.map(s => s.id)));
+        const ofTheFirst = loader.load();
+        const ofTheSecond = loader.reset();
+        expect(applied).toEqual([[]]);
+        answers[0]([ready]);
+        await ofTheFirst;
+        expect(applied).toEqual([[]]);
+        answers[1]([{ ...ready, id: 'second' }]);
+        await ofTheSecond;
+        expect(applied).toEqual([[], ['second']]);
+    });
 });
 
 function context(overrides: Partial<McpToolCallContext> = {}): McpToolCallContext {

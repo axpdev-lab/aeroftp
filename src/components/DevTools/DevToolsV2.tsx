@@ -43,6 +43,8 @@ interface DevToolsV2Props {
     isConnected?: boolean;
     /** Selected files for AI context */
     selectedFiles?: string[];
+    /** The account a session tab was opened under. */
+    tabOwner?: (sessionId: string | null | undefined) => string | undefined;
     /** Server hostname */
     serverHost?: string;
     /** Server port */
@@ -87,6 +89,7 @@ export const DevToolsV2: React.FC<DevToolsV2Props> = ({
     providerType,
     isConnected,
     selectedFiles,
+    tabOwner,
     serverHost,
     serverPort,
     serverUser,
@@ -851,7 +854,7 @@ export const DevToolsV2: React.FC<DevToolsV2Props> = ({
                                 <span className={`text-xs ${theme.text}`}>{t('devtools.agent')}</span>
                             </div>
                             <div className="flex-1 overflow-hidden">
-                                <AIChat className="h-full" remotePath={remotePath} localPath={localPath} appTheme={appTheme} providerType={providerType} isConnected={isConnected} selectedFiles={selectedFiles} serverHost={serverHost} serverPort={serverPort} serverUser={serverUser} activeFilePanel={activeFilePanel} isCloudConnection={isCloudConnection} onFileMutation={onFileMutation} editorFileName={editorFile?.name} editorFilePath={editorFile?.path} editorFileIsRemote={!!editorFile?.isRemote} aiSettingsOpenRequest={aiSettingsOpenRequest} appLocked={appLocked} />
+                                <AIChat className="h-full" remotePath={remotePath} localPath={localPath} appTheme={appTheme} providerType={providerType} isConnected={isConnected} selectedFiles={selectedFiles} serverHost={serverHost} serverPort={serverPort} serverUser={serverUser} activeFilePanel={activeFilePanel} isCloudConnection={isCloudConnection} onFileMutation={onFileMutation} editorFileName={editorFile?.name} editorFilePath={editorFile?.path} editorFileIsRemote={!!editorFile?.isRemote} editorFileOwner={editorFile?.isRemote ? tabOwner?.(editorFile.target?.sessionId) : undefined} aiSettingsOpenRequest={aiSettingsOpenRequest} appLocked={appLocked} />
                             </div>
                         </div>
 

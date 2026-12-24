@@ -5945,6 +5945,7 @@ const App: React.FC = () => {
 
       // Session tab so disconnect / multi-tab plumbing treats MTP like any provider.
       // savedServerId makes activeProfileIds pulse the My Servers card.
+      const owner = await liveConnectionOwner(); connectScope.assert();
       if (backendReplacementSeqRef.current !== deviceReplacedAt) {
         throw new Error(t('toast.remoteTargetChanged'));
       }
@@ -5952,6 +5953,7 @@ const App: React.FC = () => {
       confirmBackendConnection();
       const newSession: FtpSession = {
         id: `session_mtp_${Date.now()}`,
+        ...(owner ? { owner } : {}),
         serverId: displayName,
         ...(profile?.id ? { savedServerId: profile.id } : {}),
         serverName: displayName,
@@ -10289,6 +10291,16 @@ const App: React.FC = () => {
     }
   };
 
+  // The account that opened the live connection, for the tab being opened on
+  // it. Read before the caller checks that nothing replaced the connection.
+  const liveConnectionOwner = async (): Promise<string | undefined> => {
+    try {
+      return (await invoke<{ owner: string | null }>('provider_gui_owner')).owner ?? undefined;
+    } catch {
+      return undefined; // The tab opens all the same; no agent is told of it.
+    }
+  };
+
   // Session Management for Multi-Tab
   // Accept optional file lists to avoid stale closure captures: callers that
   // just did setRemoteFiles/setLocalFiles should pass the fresh arrays here.
@@ -10311,6 +10323,7 @@ const App: React.FC = () => {
         if (match?.initialPath) cachedInitialPath = match.initialPath;
       }
     } catch { /* ignore */ }
+    const owner = await liveConnectionOwner();
 
     // Another invoke replaced the backend after this connect's own returned
     // (`replacedAt`, read then by the caller): the backend holds that one's
@@ -10328,6 +10341,7 @@ const App: React.FC = () => {
     }
     const newSession: FtpSession = {
       id: `session_${Date.now()}`,
+      ...(owner && !replacedMeanwhile ? { owner } : {}),
       serverId: serverName,
       savedServerId: paramsCopy.savedServerId,
       serverName,
@@ -11826,6 +11840,9 @@ const App: React.FC = () => {
     setRemoteListLoading(true);
     setRemoteListReason(listingReason(resolveTargetDisplayPath(currentRemoteDisplayPath, path, plainPath)));
     let navigationOverlayLogId: string | null = null;
+    // Puts the overlay back as it was, once this crossed its boundary and
+    // until the folder on the other side is entered.
+    let undoCrossing: (() => Promise<void>) | null = null;
     const settleNavigationOverlayLog = (status: 'success' | 'error') => {
       if (navigationOverlayLogId && overlayLogIdRef.current === navigationOverlayLogId) {
         humanLog.updateEntry(navigationOverlayLogId, { status, message: t(status === 'success' ? 'activity.overlay_unlocked' : 'activity.overlay_failed') });
@@ -11856,6 +11873,24 @@ const App: React.FC = () => {
       const crossingOut = !!overlayBinding && currentInScope && !targetInScope;
       const crossingIn = overlayCapable && !currentInScope && targetInScope;
       const providerNavPath = (crossingOut || crossingIn) ? targetDisplay : path;
+      // A folder that cannot be entered leaves the page where it was: the
+      // overlay and the backend's folder go back there too, and the turn that
+      // asked goes on with the target this leaves.
+      const undoAfter = (entered: boolean) => async () => {
+        const current = () => navId === remoteNavCounter.current;
+        const generation = navGeneration;
+        if (entered) {
+          await invoke('provider_clear_crypt_overlay', { full: false, expectedGuiTarget: navTarget });
+        } else {
+          const back = await maybeAutoUnlockProfileOverlay(activeSession?.savedServerId, current, generation);
+          navigationOverlayLogId = back?.openingLogId ?? null;
+          if (back) { setOverlayDecrypting(false); settleNavigationOverlayLog('success'); }
+        }
+        if (!current()) return;
+        const left = guiTarget === undefined ? undefined : await captureGuiTarget(() => {});
+        await invoke('provider_change_dir', { path: currentRemoteDisplayPath, expectedGeneration: generation, expectedGuiTarget: left });
+        if (left !== undefined && left !== guiTarget) targetMoved?.(left);
+      };
       let reactivatedOverlayForNav = false;
       let reactivatedOverlayGeneration: number | undefined;
       let navTarget = guiTarget;
@@ -11877,6 +11912,7 @@ const App: React.FC = () => {
       } else if (isProvider) {
         if (crossingOut) {
           await invoke('provider_clear_crypt_overlay', { full: false, expectedGuiTarget: guiTarget });
+          undoCrossing = undoAfter(false);
         } else if (crossingIn) {
           if (!activeSession?.savedServerId) {
             throw new Error('Re-open the crypt overlay to enter its encrypted scope.');
@@ -11911,10 +11947,12 @@ const App: React.FC = () => {
           }
           reactivatedOverlayGeneration = reactivated.generation;
           reactivatedOverlayForNav = true;
+          undoCrossing = undoAfter(true);
         }
         if (navGeneration !== undefined) navTarget = await captureGuiTarget(() => {});
         const generation = navGeneration ?? reactivatedOverlayGeneration;
         response = await invoke('provider_change_dir', { path: providerNavPath, expectedGeneration: generation, expectedGuiTarget: navTarget });
+        undoCrossing = null;
         if (navTarget !== undefined && navTarget !== guiTarget) targetMoved?.(navTarget);
         if (reactivatedOverlayForNav && navId === remoteNavCounter.current) settleNavigationOverlayLog('success');
       } else {
@@ -11992,6 +12030,13 @@ const App: React.FC = () => {
       return (response as FileListResponse & { display_current_path?: string }).display_current_path || response.current_path;
     } catch (error) {
       if (navId !== remoteNavCounter.current) return null;
+      if (undoCrossing) {
+        // Another connection, or another account, is not this navigation's to
+        // put back. What fails here leaves the refusal of the first error.
+        const refused = error instanceof QueuedTargetChangedError || isTargetChangedRefusal(error);
+        if (!refused) await undoCrossing().catch(() => {});
+        if (navId !== remoteNavCounter.current) return null;
+      }
       // A listing the user aborted is not a failed navigation: stay silent.
       if (isListingCancelled(error)) return null;
       if (String(error).toLowerCase().includes('overlay session')) {
@@ -21286,7 +21331,7 @@ const App: React.FC = () => {
     connected: isConnected,
     activeSessionId,
     sessions: sessions.map(session => ({ id: session.id, name: session.serverName,
-      protocol: session.connectionParams.protocol || 'ftp', status: session.status, savedProfileId: session.savedServerId })),
+      protocol: session.connectionParams.protocol || 'ftp', status: session.status, savedProfileId: session.savedServerId, owner: session.owner })),
     panels: {
       ...(isConnected && showRemotePanel ? { remote: { path: (rcloneCryptVaultId || aeroCryptVaultId || overlayBadgeDecrypting) ? currentRemoteDisplayPath : currentRemotePath,
         loading: remoteListLoading || !!pendingOverlayUnlock || overlayBadgeDecrypting,
@@ -21321,8 +21366,14 @@ const App: React.FC = () => {
     aeroSyncOpen: () => openAeroSync('compare'),
     aeroSyncCompare: async target => {
       // With one side alone the window opens with nothing to scan, and the caller would wait for a result that never comes.
-      if (!showDualLocalPanel && !(isConnected && showRemotePanel)) throw new GuiError('blocked', 'needs a connected server or the second local panel');
-      if (target !== undefined && await captureGuiTarget(() => {}) !== target) throw new GuiError('action_failed', TURN_CONNECTION_GONE);
+      const remoteSide = isConnected && showRemotePanel;
+      if (!showDualLocalPanel && !remoteSide) throw new GuiError('blocked', 'needs a connected server or the second local panel');
+      // Two local folders are nobody's connection. A remote side is the
+      // turn's only while the same target is open and its account holds.
+      if (target !== undefined && remoteSide) {
+        const open = await invoke<{ target: number; holds: boolean }>('provider_gui_owner');
+        if (open.target !== target || !open.holds || await captureGuiTarget(() => {}) !== target) throw new GuiError('action_failed', TURN_CONNECTION_GONE);
+      }
       openAeroSync('compare', [], AEROSYNC_DEFAULT_BACKUP_DIR, true);
     },
     aeroSyncClose: () => setAeroSync(null),
@@ -25431,6 +25482,7 @@ const App: React.FC = () => {
           providerType={liveConnectionParams.protocol}
           isConnected={isConnected}
           selectedFiles={Array.from(selectedRemoteFiles)}
+          tabOwner={sessionId => sessions.find(session => session.id === sessionId)?.owner}
           serverHost={liveConnectionParams.server}
           serverPort={liveConnectionParams.port}
           serverUser={liveConnectionParams.username}

@@ -224,6 +224,10 @@ struct Session {
     status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     saved_profile_id: Option<String>,
+    /// The account selection the tab was opened under: it decides whether the
+    /// tab is in the answer ([`Snapshot::for_account`]) and is not in it.
+    #[serde(default, skip_serializing)]
+    owner: Option<String>,
 }
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -440,6 +444,85 @@ struct Snapshot {
     tools: Option<ToolsView>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     aerosync: Option<AeroSyncView>,
+}
+impl Snapshot {
+    /// What the agent of `account` may be told of the window. The connection
+    /// on screen can be one another account opened, and so can any tab.
+    ///
+    /// Every field is named, with no `..`: one added to the state does not
+    /// compile until somebody decides here whose it is.
+    fn for_account(
+        self,
+        account: Option<&str>,
+        connection: &crate::provider_commands::GuiConnectionOwner,
+    ) -> Self {
+        let Self {
+            control,
+            schema_version,
+            state_revision,
+            version,
+            locked,
+            blocked,
+            view,
+            // Says that something is connected, as `app_info`, not to what.
+            connected,
+            active_session_id,
+            sessions,
+            panels:
+                Panels {
+                    remote,
+                    // Folders of the system's user, whatever the account.
+                    local,
+                    local2,
+                },
+            // Counts of the whole window, with no name in them.
+            queue,
+            settings,
+            tools,
+            aerosync,
+        } = self;
+        let sessions: Vec<Session> = sessions
+            .into_iter()
+            .filter(|tab| tab.owner.is_some() && tab.owner.as_deref() == account)
+            .collect();
+        Self {
+            control,
+            schema_version,
+            state_revision,
+            version,
+            locked,
+            blocked,
+            view,
+            connected,
+            active_session_id: active_session_id
+                .filter(|active| sessions.iter().any(|tab| &tab.id == active)),
+            sessions,
+            panels: Panels {
+                remote: remote.filter(|_| connection.holds),
+                local,
+                local2,
+            },
+            queue,
+            settings,
+            tools,
+            aerosync: aerosync.map(
+                |AeroSyncView {
+                     open,
+                     scanning,
+                     entries,
+                     busy,
+                     scan_failed,
+                 }| AeroSyncView {
+                    open,
+                    scanning,
+                    // With nothing connected the two sides are local.
+                    entries: entries.filter(|_| connection.holds || connection.owner.is_none()),
+                    busy,
+                    scan_failed,
+                },
+            ),
+        }
+    }
 }
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -817,7 +900,15 @@ pub async fn gui_intent_result(
 ) -> Result<(), String> {
     check_window(window.label())?;
     let current = scope(&app).await?;
-    let reply = parse_reply(payload, current.unlocked)?;
+    let mut reply = parse_reply(payload, current.unlocked)?;
+    let connection = app
+        .state::<crate::provider_commands::ProviderState>()
+        .gui_connection_owner();
+    let account =
+        crate::credential_store::off_async_worker(crate::user_partitions::gui_account_snapshot)
+            .map(|account| account.selection_key())
+            .ok();
+    reply.snapshot = reply.snapshot.for_account(account.as_deref(), &connection);
     let mut map = pending();
     if map.get(&id).is_some_and(|entry| entry.cancelled) && reply.ok {
         return Err("gui_cancelled".into());
@@ -836,6 +927,77 @@ pub async fn gui_intent_result(
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// The window as one account left it: a tab of each account, a tab nobody
+    /// is known to have opened, a selection on both sides, a finished Compare.
+    fn window_left_by_the_first_account() -> Snapshot {
+        serde_json::from_value(json!({
+            "schema_version": 1, "state_revision": 1, "version": "test", "locked": false,
+            "blocked": false, "view": "files", "connected": true, "active_session_id": "a",
+            "sessions": [
+                { "id": "a", "name": "NAME-OF-A", "protocol": "ftp", "status": "connected", "saved_profile_id": "PROFILE-OF-A", "owner": "1:1" },
+                { "id": "b", "name": "NAME-OF-B", "protocol": "ftp", "status": "cached", "owner": "2:2" },
+                { "id": "n", "name": "NAME-OF-NOBODY", "protocol": "ftp", "status": "cached" }
+            ],
+            "panels": {
+                "remote": { "path": "/FOLDER-OF-A", "loading": false, "selection": ["FILE-OF-A"], "selection_count": 1, "entries_count": 3 },
+                "local": { "path": "/home/u", "loading": false, "selection": [], "selection_count": 0, "entries_count": 1 }
+            },
+            "queue": { "active": 0, "pending": 0, "failed": 0 },
+            "aerosync": { "open": true, "scanning": false, "entries": 41, "busy": false, "scan_failed": false }
+        }))
+        .unwrap()
+    }
+    fn open(owner: Option<&str>, holds: bool) -> crate::provider_commands::GuiConnectionOwner {
+        crate::provider_commands::GuiConnectionOwner {
+            target: 4,
+            owner: owner.map(str::to_string),
+            holds,
+        }
+    }
+    fn answer(account: Option<&str>, owner: Option<&str>, holds: bool) -> Value {
+        serde_json::to_value(
+            window_left_by_the_first_account().for_account(account, &open(owner, holds)),
+        )
+        .unwrap()
+    }
+    #[test]
+    fn an_answer_shows_an_account_its_own_connection_and_tabs() {
+        let seen = answer(Some("1:1"), Some("1:1"), true);
+        assert_eq!(seen["panels"]["remote"]["selection"][0], "FILE-OF-A");
+        assert_eq!(seen["active_session_id"], "a");
+        assert_eq!(seen["aerosync"]["entries"], 41);
+        assert_eq!(seen["sessions"].as_array().unwrap().len(), 1);
+        assert_eq!(seen["sessions"][0]["name"], "NAME-OF-A");
+        assert!(seen["sessions"][0].get("owner").is_none(), "{seen}");
+    }
+    #[test]
+    fn an_answer_shows_nothing_of_the_connection_of_another_account() {
+        // The first two: the connection of A on screen. The third: B on a
+        // connection of its own, with the tab of A still there. The last: the
+        // account cannot be read.
+        for (account, owner, holds) in [
+            (Some("2:2"), Some("1:1"), false),
+            (Some("2:2"), None, false),
+            (Some("2:2"), Some("2:2"), true),
+            (None, Some("1:1"), false),
+        ] {
+            let seen = answer(account, owner, holds);
+            let text = seen.to_string();
+            assert!(!text.contains("NAME-OF-A"), "{text}");
+            assert!(!text.contains("PROFILE-OF-A"), "{text}");
+            assert!(!text.contains("NAME-OF-NOBODY"), "{text}");
+            assert!(seen["active_session_id"].is_null(), "{text}");
+            assert_eq!(text.contains("NAME-OF-B"), account.is_some(), "{text}");
+            assert_eq!(text.contains("FOLDER-OF-A"), holds, "{text}");
+            assert_eq!(seen["panels"]["local"]["path"], "/home/u");
+        }
+        assert!(answer(Some("2:2"), Some("1:1"), false)["aerosync"]["entries"].is_null());
+    }
+    /// After a disconnect the two sides are local, and their Compare is read.
+    #[test]
+    fn a_compare_with_nothing_connected_keeps_its_result() {
+        assert_eq!(answer(Some("1:1"), None, false)["aerosync"]["entries"], 41);
+    }
     fn locked_reply() -> Value {
         json!({ "ok": true, "error": null, "snapshot": { "schema_version": 1, "state_revision": 1,
             "version": "test", "locked": true, "blocked": true, "view": "other", "connected": false,
