@@ -22,6 +22,7 @@ import {
     type SyncRunFile,
     type SyncRunDirs,
     type RemoteSyncConfig,
+    type SeenFile,
     type RemoteSyncDeps,
 } from './remoteSyncRunner';
 import { adaptFileComparisons } from './recursiveCompare';
@@ -3651,6 +3652,84 @@ describe('remoteSyncRunner: a local file saved after the compare', () => {
         expect(calls.filter((c) => c.cmd === 'sync_backup_archive_local')).toHaveLength(archived);
         expect(calls.filter((c) => c.cmd === 'download_file')).toHaveLength(archived);
         expect(report.errors).toHaveLength(1 - archived);
+    });
+
+    /** A disk whose downloads refuse, as the native side does, a file that is not the one stated. */
+    const disk = (files: Record<string, { size: number; modified: string }>, more: Parameters<typeof makeInvoke>[0] = {}) => {
+        const replaced: string[] = [];
+        const { invoke, calls } = makeInvoke({
+            get_file_properties: (args) => files[String(args!.path).split('/').pop()!],
+            download_file: (args) => {
+                const params = args!.params as { local_path: string; seen_local?: SeenFile };
+                const name = params.local_path.split('/').pop()!;
+                const now = files[name];
+                if (params.seen_local && !isStillAsSeen(params.seen_local, {
+                    size: now?.size ?? null, modifiedMs: now ? Date.parse(now.modified) : null,
+                })) throw new Error(refusal);
+                replaced.push(name);
+                return undefined;
+            },
+            ...more,
+        });
+        return { invoke, calls, replaced };
+    };
+    /** A run stopped after its first file, and its journal as the native side gives it back. */
+    const stopped = async (config: RemoteSyncConfig = baseConfig()): Promise<SyncJournal> => {
+        const { invoke, calls } = makeInvoke({ get_file_properties: () => undefined });
+        await runRemoteSync(
+            [file('first.txt', 'download'), file('saved.txt', 'download', { overwritesExisting: true, seenDestination: seen }),
+                file('same.txt', 'download', { overwritesExisting: true, seenDestination: seen }),
+                file('new.txt', 'download', { seenDestination: { size: null, modifiedMs: null } })],
+            noDirs, config, { isCancelled: () => calls.some((c) => c.cmd === 'download_file') }, noWaitDeps(invoke),
+        );
+        const journal = JSON.parse(JSON.stringify(lastSavedJournal(calls))) as SyncJournal;
+        expect(journal.entries.map((e) => e.status), 'setup: only the first file was done').toEqual(['completed', 'pending', 'pending', 'pending']);
+        return journal;
+    };
+    const untouched = { size: 3, modified: '2026-05-22T10:00:00Z' };
+    const savedLater = { size: 5, modified: '2026-05-22T11:00:00Z' };
+
+    it.each([
+        ['', null],
+        [' and does not move it to the backup folder', { dir: '.aeroftp-versions' }],
+    ])('keeps on Resume a file saved after the stop%s, and replaces one nobody touched', async (_name, versionedBackup) => {
+        const config = baseConfig({ versionedBackup });
+        const journal = await stopped(config);
+        expect(journal.entries.map((e) => e.seen_destination)).toEqual([undefined, seen, seen, { size: null, modifiedMs: null }]);
+        const { invoke, calls, replaced } = disk(
+            { 'saved.txt': savedLater, 'same.txt': untouched, 'new.txt': savedLater },
+            {
+                sync_backup_run_stamp: () => '20260925T070000Z',
+                sync_backup_archive_local: () => '/home/u/work/.aeroftp-versions/same.txt',
+            },
+        );
+        const report = await runRemoteSync(filesFromJournal(journal), noDirs, config, {}, noWaitDeps(invoke, { resumeJournal: journal }));
+        expect(replaced).toEqual(['same.txt']);
+        expect(report.errors.map((e) => e.file_path)).toEqual(['saved.txt', 'new.txt']);
+        for (const error of report.errors) expect(error.message).toMatch(/saved after the comparison, so it was kept/);
+        expect(calls.filter((c) => c.cmd === 'sync_backup_archive_local')).toHaveLength(versionedBackup ? 1 : 0);
+    });
+
+    it('resumes a journal written before it kept what the compare saw, as before', async () => {
+        const journal = await stopped();
+        for (const entry of journal.entries) delete entry.seen_destination;
+        const files = { 'saved.txt': savedLater, 'same.txt': untouched };
+        const { invoke, replaced } = disk(files);
+        const report = await runRemoteSync(filesFromJournal(journal), noDirs, baseConfig(), {}, noWaitDeps(invoke, { resumeJournal: journal }));
+        expect(replaced).toEqual(['saved.txt', 'same.txt', 'new.txt']);
+        expect(report.errors).toEqual([]);
+        // What this run found is what a run resumed after it goes by.
+        expect(journal.entries[1].seen_destination).toEqual({ size: 5, modifiedMs: Date.parse(savedLater.modified) });
+    });
+
+    it('writes in the journal only what was seen on this computer', async () => {
+        const seenOf = async (over: Partial<RemoteSyncConfig>) => {
+            const { invoke, calls } = makeInvoke();
+            await runRemoteSync([file('a.txt', 'upload', { seenDestination: seen })], noDirs, baseConfig(over), {}, noWaitDeps(invoke));
+            return lastSavedJournal(calls)!.entries[0].seen_destination;
+        };
+        expect(await seenOf({})).toBeUndefined();
+        expect(await seenOf({ isLocalLocal: true })).toEqual(seen);
     });
 
     it('compares as the native side does', () => {

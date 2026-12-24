@@ -3449,6 +3449,7 @@ mod tests {
                 local_size: None,
                 local_modified: None,
                 uploaded_at: None,
+                seen_destination: None,
             });
         }
         journal

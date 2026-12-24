@@ -471,6 +471,7 @@ export const filesFromJournal = (journal: SyncJournal): SyncRunFile[] =>
                 : (e.source_mtime ?? null),
             expectedSha256: e.source_sha256 ?? null,
             overwritesExisting: e.overwrites_existing ?? (e.action === 'download'),
+            ...(e.seen_destination ? { seenDestination: e.seen_destination } : {}),
         }));
 
 /**
@@ -1126,6 +1127,12 @@ const runSync = async (
         }).catch(() => undefined);
     }
 
+    /** Where a file is written, when that is on this computer. */
+    const localDestination = (f: SyncRunFile): string | null => {
+        if (f.action === 'download') return `${localBase}/${f.relativePath}`;
+        return f.action === 'upload' && config.isLocalLocal ? `${remoteBase}/${f.relativePath}` : null;
+    };
+
     // ── Build (or resume) the checkpoint journal ───────────────────────────
     const journal: SyncJournal = deps.resumeJournal ?? {
         id: makeId(),
@@ -1160,6 +1167,7 @@ const runSync = async (
             source_sha256: f.expectedSha256 ?? null,
             source_path: f.sourcePath ?? null,
             ...(f.baselineKey != null ? { baseline_key: f.baselineKey } : {}),
+            ...(f.seenDestination && localDestination(f) ? { seen_destination: f.seenDestination } : {}),
             action: journalAction(f.action),
             status: 'pending',
             attempts: 0,
@@ -1191,11 +1199,6 @@ const runSync = async (
             modified: props?.modified ?? null,
         };
     };
-    /** Where a file is written, when that is on this computer. */
-    const localDestination = (f: SyncRunFile): string | null => {
-        if (f.action === 'download') return `${localBase}/${f.relativePath}`;
-        return f.action === 'upload' && config.isLocalLocal ? `${remoteBase}/${f.relativePath}` : null;
-    };
     const readSeen = async (path: string): Promise<SeenFile> => {
         const state = await readLocalState(path);
         const ms = state.modified ? Date.parse(state.modified) : NaN;
@@ -1208,14 +1211,16 @@ const runSync = async (
         if (!path || !f.seenDestination) return;
         if (!isStillAsSeen(f.seenDestination, await readSeen(path))) throw new Error(`${LOCAL_CHANGED_MARKER} ${f.relativePath}`);
     };
-    // A resumed run has no compare: what is there as it starts may be replaced,
-    // a file saved from now on may not.
+    // A journal written before it kept what the compare saw: what is there as
+    // the resumed run starts may be replaced, a file saved from now on may
+    // not, neither by this run nor by one resumed after it.
     if (deps.resumeJournal) {
         for (const f of files) {
             const path = localDestination(f);
             const entry = resumeEntries.get(f.relativePath);
             if (!path || f.seenDestination || entry?.status === 'completed' || entry?.status === 'transferred') continue;
             f.seenDestination = await readSeen(path);
+            if (entry) entry.seen_destination = f.seenDestination;
         }
     }
     // What the index records for a completed transfer, kept in its journal

@@ -7544,6 +7544,11 @@ pub struct SyncJournalEntry {
     /// When an upload ended, for the same reason: the index dates it with this.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uploaded_at: Option<String>,
+    /// What the comparison saw where this entry writes on this computer: a
+    /// resumed run has no comparison, and keeps a file saved since that one.
+    /// No size: no file. Absent (older journals): the comparison is not known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seen_destination: Option<crate::providers::seen_local::SeenLocalParam>,
 }
 
 /// Persistent transfer journal for checkpoint/resume
@@ -13760,6 +13765,7 @@ mod tests {
             local_size: None,
             local_modified: None,
             uploaded_at: None,
+            seen_destination: None,
         });
         let mut value = serde_json::to_value(&journal).unwrap();
         assert_eq!(value["resume_safe"], false);
@@ -13783,6 +13789,66 @@ mod tests {
         value.as_object_mut().unwrap().remove("resume_safe");
         let legacy: SyncJournal = serde_json::from_value(value).unwrap();
         assert_eq!(legacy.resume_safe, None);
+    }
+
+    /// The journal keeps what the comparison saw as the page sends it, "no
+    /// file" apart from "not known". One written before that field reads, has
+    /// entries to resume, and is written back, so signed, as it was.
+    #[test]
+    fn a_journal_keeps_what_the_comparison_saw_and_an_older_one_still_reads() {
+        use crate::providers::seen_local::SeenLocal;
+        let mut journal = SyncJournal::new(
+            "/local".into(),
+            "/remote".into(),
+            CompareDirection::Bidirectional,
+            RetryPolicy::default(),
+            VerifyPolicy::default(),
+        );
+        let entry = serde_json::json!({
+            "relative_path": "a.txt", "action": "download", "status": "pending", "attempts": 0,
+            "last_error": null, "verified": null, "bytes_transferred": 0,
+        });
+        let mut with_file = entry.clone();
+        with_file["seen_destination"] = serde_json::json!({ "size": 3, "modifiedMs": 1500 });
+        let mut with_none = entry.clone();
+        with_none["seen_destination"] = serde_json::json!({ "size": null, "modifiedMs": null });
+        for value in [&with_file, &with_none, &entry] {
+            journal
+                .entries
+                .push(serde_json::from_value(value.clone()).unwrap());
+        }
+        let text = serde_json::to_string(&journal).unwrap();
+        let read: SyncJournal = serde_json::from_str(&text).unwrap();
+        let seen: Vec<Option<SeenLocal>> = read
+            .entries
+            .iter()
+            .map(|entry| entry.seen_destination.map(SeenLocal::from))
+            .collect();
+        assert!(
+            matches!(
+                seen[..],
+                [
+                    Some(SeenLocal::File {
+                        size: 3,
+                        modified_ms: Some(1500)
+                    }),
+                    Some(SeenLocal::Absent),
+                    None
+                ]
+            ),
+            "{text}"
+        );
+        assert_eq!(serde_json::to_value(&read.entries[0]).unwrap(), with_file);
+
+        journal.entries.drain(..2);
+        let older = serde_json::to_string(&journal).unwrap();
+        assert!(!older.contains("seen_destination"), "{older}");
+        let read: SyncJournal = serde_json::from_str(&older).unwrap();
+        assert!(read.has_resumable_entries());
+        assert_eq!(
+            sign_journal(&read, b"test-secret").unwrap(),
+            sign_journal(&journal, b"test-secret").unwrap()
+        );
     }
 
     #[test]
@@ -13816,6 +13882,7 @@ mod tests {
             local_size: None,
             local_modified: None,
             uploaded_at: None,
+            seen_destination: None,
         });
         assert!(journal.has_resumable_entries());
         let old_wire = serde_json::to_string(&journal).unwrap();
@@ -13875,6 +13942,7 @@ mod tests {
             local_size: None,
             local_modified: None,
             uploaded_at: None,
+            seen_destination: None,
         });
         journal.entries.push(SyncJournalEntry {
             intent_token: None,
@@ -13898,6 +13966,7 @@ mod tests {
             local_size: None,
             local_modified: None,
             uploaded_at: None,
+            seen_destination: None,
         });
         assert_eq!(journal.count_by_status(&JournalEntryStatus::Completed), 1);
         assert_eq!(journal.count_by_status(&JournalEntryStatus::Failed), 1);
@@ -18254,6 +18323,7 @@ mod sync_intent_tests {
             local_size: None,
             local_modified: None,
             uploaded_at: None,
+            seen_destination: None,
         });
 
         let mut base = SyncIndex::new("/local".into(), "/remote".into());
