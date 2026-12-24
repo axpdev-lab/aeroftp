@@ -31478,7 +31478,7 @@ mod background_sync_quit_guard_tests {
     ) -> Option<tokio::task::JoinHandle<bool>> {
         let stop = stop_background_sync_worker(std::time::Duration::from_millis(30)).await;
         let mut recovery = None;
-        let closing = async { Err("refused".to_string()) };
+        let closing = async { Err::<(), _>("refused".to_string()) };
         let refused = close_or_restart_background_sync(stop.restart, closing, |epoch| {
             recovery = Some(recover_with_an_idle_worker(exiting, active, epoch));
         })
@@ -31673,7 +31673,7 @@ mod background_sync_quit_guard_tests {
         let stop = stop_background_sync_worker(std::time::Duration::from_secs(5)).await;
         assert!(!may_register(stop.epoch), "nothing runs during the Disable");
         let mut recovery = None;
-        let closing = async { Err("refused".to_string()) };
+        let closing = async { Err::<(), _>("refused".to_string()) };
         let refused = close_or_restart_background_sync(stop.restart, closing, |epoch| {
             let admitted = admitted.clone();
             let start = move || {
@@ -35076,7 +35076,7 @@ mod background_sync_quit_guard_tests {
                         ..CloudConfig::default()
                     })
                 },
-                stop_worker: || async { Ok(true) },
+                stop_worker: || async { (Ok("stopped".to_string()), Some(1)) },
                 restore_old_root: |_old: std::path::PathBuf| async { Ok(()) },
                 commit_save: |_cfg: CloudConfig, _base: CloudConfig| async {
                     Err("simulated commit failure".to_string())
@@ -35088,6 +35088,7 @@ mod background_sync_quit_guard_tests {
                         Ok(())
                     }
                 },
+                restart_after_refusal: |_epoch: u64| {},
             },
         )
         .await;
