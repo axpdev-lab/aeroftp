@@ -185,6 +185,22 @@ describe('many files at once on GitHub or GitLab with the overlay open', () => {
     });
 });
 
+describe('the commit dialog of GitHub and GitLab', () => {
+    const ENCRYPTED = `return ${part('            encrypted={', '}\n').slice('            encrypted={'.length)};`;
+    const IN_FOLDER = part('  const inOpenCryptFolder = ', '\n\n');
+    it.each([
+        ['one file of the open encrypted folder', 'vault', ['/B/secret.txt'], true],
+        ['one of them in it', 'vault', ['/plain/x', '/B/secret.txt'], true],
+        ['a file outside it', 'vault', ['/plain/x'], false],
+        ['no overlay open', null, ['/B/secret.txt'], false],
+    ])('is told of %s', async (_, vault, remotes, encrypted) => {
+        expect(await run(IN_FOLDER, ENCRYPTED, {
+            isWithinCryptScope, rawActiveCryptOverlay: () => vault, activeBoundRemoteScope: '/B',
+            gitHubCommitDialog: { files: remotes.map(remote => ({ local: '', remote })) },
+        })).toBe(encrypted);
+    });
+});
+
 describe('a connection that opens outside the encrypted folder of its profile', () => {
     const CLOSE = part('  const closeOverlayFolder = async (', '  const getEnabledProfileOverlay = async (');
     const VAULTS = "// A new connection must not inherit another session's vault mirrors.";

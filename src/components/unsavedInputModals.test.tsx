@@ -72,6 +72,21 @@ describe('GitHubCommitDialog (Discussion #1527)', () => {
             branch="main" writeMode="direct" onCommit={vi.fn()} onCancel={onCancel} />,
     );
 
+    it.each(['upload', 'delete'] as const)('proposes no name of a file in the open encrypted folder (%s)', async (operation) => {
+        const onCommit = vi.fn();
+        const dialog = (encrypted: boolean, names: string[]) => render(
+            <GitHubCommitDialog key={`${encrypted}${names}`} isOpen files={names.map(name => ({ local: '', remote: `/vault/${name}` }))}
+                operation={operation} branch="main" writeMode="direct" encrypted={encrypted} onCommit={onCommit} onCancel={vi.fn()} />,
+        );
+        const proposed = () => (host.querySelector('input[type="text"]') as HTMLInputElement).value;
+        await dialog(false, ['secret.txt']);
+        expect(proposed()).toContain('secret.txt');
+        await dialog(true, ['secret.txt']);
+        expect(proposed()).toBe(`${operation === 'upload' ? 'Update' : 'Delete'} 1 item via AeroFTP`);
+        await dialog(true, ['secret.txt', 'other.txt']);
+        expect(proposed()).toBe(`${operation === 'upload' ? 'Update' : 'Delete'} 2 items via AeroFTP`);
+    });
+
     it('closes from the backdrop while the generated message is untouched', async () => {
         const onCancel = vi.fn();
         await open(onCancel);

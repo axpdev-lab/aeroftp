@@ -49,6 +49,8 @@ interface GitHubCommitDialogProps {
   branch: string;
   writeMode: 'direct' | 'branch' | 'readonly';
   workingBranch?: string;
+  /** The files are in the encrypted folder that is open: their names are not proposed for the commit, which anyone who sees the repository reads. */
+  encrypted?: boolean;
   onCommit: (message: string) => void;
   onCancel: () => void;
 }
@@ -60,6 +62,7 @@ export const GitHubCommitDialog: React.FC<GitHubCommitDialogProps> = ({
   branch,
   writeMode,
   workingBranch,
+  encrypted = false,
   onCommit,
   onCancel,
 }) => {
@@ -98,15 +101,17 @@ export const GitHubCommitDialog: React.FC<GitHubCommitDialogProps> = ({
   // Auto-generate default commit message and focus input on open
   useEffect(() => {
     if (isOpen) {
-      const fileName = files.length === 1
-        ? files[0].remote.split('/').pop() || files[0].remote
-        : `${files.length} items`;
+      const fileName = files.length !== 1
+        ? `${files.length} items`
+        : encrypted
+          ? '1 item'
+          : files[0].remote.split('/').pop() || files[0].remote;
       const verb = operation === 'delete' ? 'Delete' : 'Update';
       setMessage(`${verb} ${fileName} via AeroFTP`);
       setGeneratedMessage(`${verb} ${fileName} via AeroFTP`);
       setTimeout(() => inputRef.current?.select(), 100);
     }
-  }, [isOpen, files, operation]);
+  }, [isOpen, files, operation, encrypted]);
 
   // Hide scrollbars when dialog is open (WebKitGTK fix)
   useEffect(() => {

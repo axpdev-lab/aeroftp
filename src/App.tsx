@@ -22293,6 +22293,7 @@ const App: React.FC = () => {
             branch={gitHubCommitDialog.branch}
             writeMode={gitHubCommitDialog.writeMode}
             workingBranch={gitHubCommitDialog.workingBranch}
+            encrypted={gitHubCommitDialog.files.some(file => inOpenCryptFolder(file.remote))}
             onCommit={gitHubCommitDialog.onCommit}
             onCancel={gitHubCommitDialog.onCancel || (() => setGitHubCommitDialog(null))}
           />

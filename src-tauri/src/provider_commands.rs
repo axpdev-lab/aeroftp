@@ -8929,7 +8929,11 @@ async fn provider_upload_folder_inner(
                 .create_directory(remote_path, commit_message.as_deref())
                 .await
         } else {
-            provider.mkdir(remote_path).await
+            crate::providers::commit_message::with(
+                commit_message.as_deref(),
+                provider.mkdir(remote_path),
+            )
+            .await
         };
         if let Err(e) = created {
             if !folder_is_there_after_failed_mkdir(provider.as_mut(), remote_path, &e).await {
@@ -9077,7 +9081,12 @@ async fn provider_upload_folder_inner(
                 .await
                 .map_err(|e| e.to_string())
         } else {
-            provider.mkdir(remote_dir).await.map_err(|e| e.to_string())
+            crate::providers::commit_message::with(
+                commit_message.as_deref(),
+                provider.mkdir(remote_dir),
+            )
+            .await
+            .map_err(|e| e.to_string())
         };
 
         if let Err(error) = mkdir_result {
@@ -9883,7 +9892,7 @@ async fn upload_file_for_ipc<R: tauri::Runtime>(
         // so an in-flight Stop drops the current upload.
         let cancel_token = state.current_cancel_token().await;
         drop(provider_lock);
-        let result = run_dag_upload_leaf(
+        let upload = run_dag_upload_leaf(
             app,
             provider_arc,
             op_guard,
@@ -9895,8 +9904,9 @@ async fn upload_file_for_ipc<R: tauri::Runtime>(
             file_size,
             delta_fallback_reason,
             Some(cancel_token),
-        )
-        .await;
+        );
+        let result =
+            crate::providers::commit_message::with(commit_message.as_deref(), upload).await;
         // A whole upload that succeeded has no resume left to prove; a
         // failed or stopped one keeps its record.
         if result.is_ok() {
@@ -10184,8 +10194,7 @@ async fn mkdir_for_ipc(
             .await
             .map_err(crate::sync::IpcError::from)?;
     } else {
-        provider
-            .mkdir(&path)
+        crate::providers::commit_message::with(commit_message.as_deref(), provider.mkdir(&path))
             .await
             .map_err(crate::sync::IpcError::from)?;
     }
@@ -10259,10 +10268,12 @@ pub(crate) async fn delete_file_for_ipc(
                 .await
                 .map_err(crate::sync::IpcError::from)
         } else {
-            provider
-                .delete(&path)
-                .await
-                .map_err(crate::sync::IpcError::from)
+            crate::providers::commit_message::with(
+                commit_message.as_deref(),
+                provider.delete(&path),
+            )
+            .await
+            .map_err(crate::sync::IpcError::from)
         }
     };
     match cancel {
@@ -10404,14 +10415,17 @@ pub(crate) async fn provider_delete_dir_with<R: tauri::Runtime>(
                 .await
                 .map_err(crate::sync::IpcError::from)
         } else if recursive {
-            provider
-                .rmdir_recursive(&path)
-                .await
-                .map_err(crate::sync::IpcError::from)
+            crate::providers::commit_message::with(
+                commit_message.as_deref(),
+                provider.rmdir_recursive(&path),
+            )
+            .await
+            .map_err(crate::sync::IpcError::from)
         } else {
             // Not recursive: only an empty directory, since `rmdir` itself takes
             // the content along on several backends.
-            crate::providers::remove_empty_directory(provider.as_mut(), &path)
+            let removal = crate::providers::remove_empty_directory(provider.as_mut(), &path);
+            crate::providers::commit_message::with(commit_message.as_deref(), removal)
                 .await
                 .map_err(crate::sync::IpcError::from)
         }
@@ -34966,39 +34980,200 @@ mod closed_overlay_folder_tests {
         assert!(found > 100, "setup: only {found} commands were read");
     }
 
+    /// The provider with the overlay open on [`IN`], in an app.
+    async fn opened<P: StorageProvider + 'static>(
+        provider: P,
+    ) -> tauri::App<tauri::test::MockRuntime> {
+        use crate::crypt_overlay_provider::{CryptOverlayProvider, OverlayKeys};
+        use tauri::Manager;
+        let keys = OverlayKeys::AeroCrypt {
+            master_key: [7; 32],
+            config: crate::aerocrypt::overlay::OverlayConfig::v3_bootstrap([9; 32]),
+        };
+        let state = ProviderState::new();
+        *state.provider.lock().await = Some(Box::new(CryptOverlayProvider::new(
+            Box::new(provider),
+            keys.clone(),
+            IN,
+        )));
+        state.store_overlay_key_cache(keys, IN.to_string(), "aerocrypt".to_string());
+        state.active_crypt_overlay.store(true, Ordering::SeqCst);
+        state.overlay_wrapped.store(true, Ordering::SeqCst);
+        assert!(
+            state
+                .guard_no_raw_crypt_write_outside("Upload", &["/Docs/Vault/x.txt"])
+                .is_ok(),
+            "setup: the overlay is not open"
+        );
+        let app = tauri::test::mock_app();
+        app.manage(state);
+        app
+    }
+
+    /// GitHub and GitLab on one address: everything asked for is there, and
+    /// every commit is accepted. Answers the messages of the commits made and
+    /// the paths of all the requests.
+    async fn git_server() -> (
+        String,
+        Arc<std::sync::Mutex<Vec<String>>>,
+        Arc<std::sync::Mutex<Vec<String>>>,
+    ) {
+        let commits = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let paths = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (made, asked) = (commits.clone(), paths.clone());
+        let app = axum::Router::new().fallback(axum::routing::any(
+            move |method: axum::http::Method, uri: axum::http::Uri, body: String| async move {
+                asked.lock().unwrap().push(format!("{uri} {body}"));
+                let sent: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+                let message = sent.get("commit_message").or_else(|| sent.get("message"));
+                if let Some(message) = message.and_then(|m| m.as_str()) {
+                    made.lock().unwrap().push(message.to_string());
+                }
+                if uri.path().ends_with("/repository/tree") {
+                    // One file in the folder asked for.
+                    let folder = uri
+                        .query()
+                        .unwrap_or_default()
+                        .split('&')
+                        .find_map(|pair| pair.strip_prefix("path="))
+                        .map(|path| urlencoding::decode(path).unwrap().into_owned())
+                        .unwrap_or_default();
+                    return axum::Json(serde_json::json!([{
+                        "id": "1", "name": "child", "type": "blob",
+                        "path": format!("{folder}/child"), "mode": "100644"
+                    }]));
+                }
+                // The file itself when read, what the commit left there when written.
+                let content = if method == axum::http::Method::GET {
+                    serde_json::Value::Null
+                } else {
+                    serde_json::json!({"sha": "abc123"})
+                };
+                axum::Json(serde_json::json!({
+                    "name": "x", "path": "x", "type": "file", "size": 1, "sha": "abc123",
+                    "content": content, "id": "c", "short_id": "c", "title": "t",
+                    "message": "m", "author_name": "a", "created_at": "2026-01-01T00:00:00Z"
+                }))
+            },
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.ok() });
+        (address, commits, paths)
+    }
+
+    /// One write of each kind in the page's own commands, with `message`.
+    async fn write_once_each(
+        app: &tauri::App<tauri::test::MockRuntime>,
+        message: Option<&str>,
+        folders_too: bool,
+    ) {
+        use crate::transfer_orchestrator::TransferExecutor;
+        use tauri::Manager;
+        let state = app.state::<ProviderState>();
+        let message = message.map(str::to_string);
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("secret.txt");
+        std::fs::write(&local, b"content").unwrap();
+        let local = local.to_string_lossy().into_owned();
+        let remote = format!("{IN}/secret.txt");
+        provider_upload_file(
+            app.handle().clone(),
+            app.state(),
+            local.clone(),
+            remote.clone(),
+            message.clone(),
+            Some(false),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("setup: upload");
+        let (settings, model, capabilities) = resolve_provider_transfer_runtime(
+            &state.provider,
+            TransferSettingsInput {
+                max_concurrent: Some(1),
+                ..Default::default()
+            },
+        )
+        .await;
+        let outcome = ProviderUploadExecutor::new(
+            Arc::new(crate::transfer_event_sink::NoopTransferSink),
+            state.provider.clone(),
+            settings,
+            message.clone(),
+            CancellationToken::new(),
+            model,
+            capabilities,
+        )
+        .execute(TransferEntry {
+            id: "one".into(),
+            display_name: "secret.txt".into(),
+            remote_path: remote.clone(),
+            local_path: local,
+            size: 7,
+            modified: None,
+        })
+        .await;
+        assert!(
+            matches!(outcome, crate::transfer_domain::TransferOutcome::Success),
+            "setup: batch upload: {outcome:?}"
+        );
+        mkdir_for_ipc(&state, format!("{IN}/secret"), message.clone(), None)
+            .await
+            .expect("setup: mkdir");
+        delete_file_for_ipc(&state, remote, message.clone(), None, None)
+            .await
+            .expect("setup: delete");
+        if folders_too {
+            app.manage(crate::AppState::new());
+            provider_delete_dir_with(
+                app.handle(),
+                &state,
+                format!("{IN}/secret"),
+                true,
+                message,
+                None,
+                None,
+            )
+            .await
+            .expect("setup: delete folder");
+        }
+    }
+
+    const TYPED: &str = "sentinel message the user typed";
+
+    /// With the overlay open every write goes through it, whose methods take
+    /// no commit message: the one typed was dropped, and GitHub got the
+    /// provider's own. The provider's own, when none is typed, is written
+    /// from the names on the server: never from the one the page shows.
+    #[tokio::test]
+    async fn a_commit_under_an_open_overlay_has_the_message_typed_on_github() {
+        let (address, commits, asked) = git_server().await;
+        let github = crate::providers::github::GitHubProvider::protected_for_test(address);
+        let app = opened(github).await;
+        write_once_each(&app, None, false).await;
+        assert_eq!(commits.lock().unwrap().len(), 4, "setup: one commit each");
+        for sent in asked.lock().unwrap().iter() {
+            assert!(!sent.contains("secret"), "a plaintext name left: {sent}");
+        }
+        commits.lock().unwrap().clear();
+        write_once_each(&app, Some(TYPED), false).await;
+        assert_eq!(*commits.lock().unwrap(), vec![TYPED; 4]);
+    }
+
     /// The commands that write on the provider under the overlay, run with the
     /// overlay open: in its folder they are refused before they do anything,
     /// outside they go on, to an error that is not the refusal.
     #[tokio::test]
     async fn a_command_that_goes_past_an_open_overlay_does_not_write_in_its_folder() {
-        use crate::crypt_overlay_provider::{CryptOverlayProvider, OverlayKeys};
         use tauri::Manager;
-        async fn opened<P: StorageProvider + 'static>(
-            provider: P,
-        ) -> tauri::App<tauri::test::MockRuntime> {
-            let keys = OverlayKeys::AeroCrypt {
-                master_key: [7; 32],
-                config: crate::aerocrypt::overlay::OverlayConfig::v3_bootstrap([9; 32]),
-            };
-            let state = ProviderState::new();
-            *state.provider.lock().await = Some(Box::new(CryptOverlayProvider::new(
-                Box::new(provider),
-                keys.clone(),
-                IN,
-            )));
-            state.store_overlay_key_cache(keys, IN.to_string(), "aerocrypt".to_string());
-            state.active_crypt_overlay.store(true, Ordering::SeqCst);
-            state.overlay_wrapped.store(true, Ordering::SeqCst);
-            assert!(
-                state
-                    .guard_no_raw_crypt_write_outside("Upload", &["/Docs/Vault/x.txt"])
-                    .is_ok(),
-                "setup: the overlay is not open"
-            );
-            let app = tauri::test::mock_app();
-            app.manage(state);
-            app
-        }
         let refused = |error: String| error.contains("without encryption");
 
         let app = opened(crate::providers::filelu::FileLuProvider::new(
