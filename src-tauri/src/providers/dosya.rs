@@ -4355,6 +4355,10 @@ mod tests {
             return (AxStatus::NOT_FOUND, "no such key").into_response();
         };
         let file = &fs.files[i];
+        let tag = format!(
+            "\"{id}-{}\"",
+            q.get("version").unwrap_or(&file.version.to_string())
+        );
         let data = match q.get("version").and_then(|v| v.parse::<u64>().ok()) {
             Some(v) if v != file.version => match file.versions.iter().find(|(n, _)| *n == v) {
                 Some((_, d)) => d.clone(),
@@ -4371,12 +4375,15 @@ mod tests {
             let len = data.len();
             return (
                 AxStatus::PARTIAL_CONTENT,
-                [("content-range", format!("bytes {start}-{end}/{len}"))],
+                [
+                    ("content-range", format!("bytes {start}-{end}/{len}")),
+                    ("etag", tag),
+                ],
                 data[start..=end].to_vec(),
             )
                 .into_response();
         }
-        (AxStatus::OK, data).into_response()
+        (AxStatus::OK, [("etag", tag)], data).into_response()
     }
 
     async fn delete_file(
@@ -5327,8 +5334,54 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(state.lock().unwrap().ranges, vec![None]);
-        let bytes = provider.download_to_bytes("/r.bin").await.unwrap();
-        assert_eq!(bytes, data);
+        std::fs::remove_file(&out).unwrap();
+
+        // What a download cut after 400 bytes leaves: the part, and the
+        // record of the version it came from.
+        let id = state.lock().unwrap().files[0].id.clone();
+        let url = provider.download_grant(&id, None, "/r.bin").await.unwrap();
+        let answer = provider.client.get(url).send().await.unwrap();
+        let version =
+            crate::providers::multi_thread::RangeSourceFingerprint::of_answer(&answer).unwrap();
+        drop(answer);
+        let source = crate::providers::atomic_write::ResumeSource::new(
+            "dosya",
+            &provider.api_base,
+            &provider.workspace_id,
+            &id,
+        );
+        use tokio::io::AsyncWriteExt;
+        let mut part =
+            crate::providers::atomic_write::ResumableFile::open_fresh(out.to_str().unwrap())
+                .await
+                .unwrap()
+                .bind_source(&source)
+                .await
+                .unwrap();
+        part.record_source(&version).await;
+        part.write_all(&data[..400]).await.unwrap();
+        part.file_mut().flush().await.unwrap();
+        drop(part);
+        state.lock().unwrap().ranges.clear();
+
+        provider
+            .resume_download("/r.bin", out.to_str().unwrap(), 400, None)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&out).unwrap(), data);
+        let fs = state.lock().unwrap();
+        // The last byte held is asked again, to check it is the same file.
+        assert_eq!(fs.ranges, vec![Some("bytes=399-".to_string())]);
+        assert!(!fs.storage_saw_auth, "the API key reached the storage");
+        assert!(!fs.storage_saw_hint, "the workspace reached the storage");
+    }
+
+    #[tokio::test]
+    async fn a_file_read_into_memory_comes_whole_and_without_the_key() {
+        let (state, mut provider) = connected().await;
+        let data: Vec<u8> = (0..1000u32).map(|i| (i % 251) as u8).collect();
+        add_file(&state, "r.bin", None, &data);
+        assert_eq!(provider.download_to_bytes("/r.bin").await.unwrap(), data);
         assert!(!state.lock().unwrap().storage_saw_auth);
     }
 
