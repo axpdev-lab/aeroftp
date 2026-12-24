@@ -511,6 +511,16 @@ impl MultipartAbortGuard {
         self.armed = false;
     }
 
+    /// The completion failed. An unconfirmed one may have made the object, and
+    /// the server may still be putting it together: that upload is left alone.
+    async fn end_after(&mut self, error: &ProviderError) {
+        if super::was_applied(error) {
+            self.disarm();
+        } else {
+            self.abort_now().await;
+        }
+    }
+
     /// A known failure. Abort now and observe it, so the caller returns only
     /// after the server has been told, and a test can assert the count.
     async fn abort_now(&mut self) {
@@ -962,6 +972,10 @@ pub struct S3Provider {
     /// sessions, retired at completion/abort; no upload payload is retained.
     multipart_baselines:
         Arc<std::sync::Mutex<HashMap<String, super::s3_delta_baseline::MultipartBaseline>>>,
+    /// The size of each open upload in parts and when it began, by upload id:
+    /// what its object is known by when the end of the upload gets no usable
+    /// answer. Shared like the sessions above, and dropped with the upload.
+    multipart_starts: Arc<std::sync::Mutex<HashMap<String, (u64, std::time::Instant)>>>,
     /// Keys uploaded this session while directory markers are skipped, and when.
     /// A GET of one of them can 404 until `rclone serve s3` finishes its
     /// write-back. Shared across clones of this provider.
@@ -1243,13 +1257,14 @@ struct CopyFailure {
     code: Option<String>,
 }
 
-/// What a 2xx answer to a copy proves.
+/// What the answer to a copy, or to the end of an upload in parts, proves.
 #[derive(Debug, PartialEq)]
 enum CopyDone {
-    /// The whole result came: the copy is made.
+    /// The whole result came: the object is made.
     Confirmed,
-    /// An empty, cut, unreadable or other body, and what is wrong with it:
-    /// only the destination can tell whether the copy is there.
+    /// A 2xx with an empty, cut, unreadable or other body and, for an upload
+    /// in parts, also no answer or that of a gateway, with what is wrong:
+    /// only the destination can tell whether the object is there.
     Unconfirmed(String),
 }
 
@@ -1474,6 +1489,18 @@ fn shows_a_new_copy(
         .unwrap_or(i64::MAX)
         .saturating_add(2);
     (-1..=longest).contains(&now.saturating_sub(modified))
+}
+
+/// The ETag S3 gives an object made of `parts`: the MD5 of their MD5s, then
+/// how many they are. `None` when a part has an ETag that is not an MD5 (an
+/// encrypted upload, or a server with tags of its own).
+fn etag_of_parts(parts: &[(u32, String)]) -> Option<String> {
+    use md5::{Digest, Md5};
+    let mut hasher = Md5::new();
+    for (_, etag) in parts {
+        hasher.update(hex::decode(etag_to_md5(etag, false)?).ok()?);
+    }
+    (!parts.is_empty()).then(|| format!("{}-{}", hex::encode(hasher.finalize()), parts.len()))
 }
 
 /// What a HEAD or a listing names of an object besides its ETag. A fact the
@@ -1909,6 +1936,7 @@ impl S3Provider {
             current_prefix: String::new(),
             connected: false,
             multipart_baselines: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            multipart_starts: Arc::new(std::sync::Mutex::new(HashMap::new())),
             recent_markerless_uploads: Arc::new(std::sync::Mutex::new(HashMap::new())),
             marker_source_validations: HashMap::new(),
             #[cfg(test)]
@@ -4446,6 +4474,56 @@ impl S3Provider {
         started: std::time::Instant,
         why: &str,
     ) -> Result<(), ProviderError> {
+        self.look_for_new_object(to_key, |headers| {
+            shows_a_new_copy(headers, size, source, started.elapsed())
+        })
+        .await
+        .map_err(|seen| {
+            super::applied_unconfirmed(format!(
+                "the copy to {} may have been made, but {why}, and {seen}: the source was not \
+                 deleted, check the destination before trying again",
+                listed_key_text(to_key, &self.sent_secrets())
+            ))
+        })
+    }
+
+    /// Settle the end of an upload in parts that got no usable answer
+    /// ([`CopyDone::Unconfirmed`]). The object there is the uploaded one when
+    /// its ETag is the one S3 makes of these parts, or when it has the size of
+    /// the file and is no older than the upload (S3 dates an object made in
+    /// parts from the moment the upload was opened).
+    async fn confirm_upload_made(
+        &self,
+        key: &str,
+        parts: &[(u32, String)],
+        begun: Option<(u64, std::time::Instant)>,
+        why: &str,
+    ) -> Result<(), ProviderError> {
+        let made = etag_of_parts(parts);
+        self.look_for_new_object(key, |headers| {
+            let now = single_etag_quoted(headers);
+            (made.is_some() && now.as_deref().map(|tag| tag.trim_matches('"')) == made.as_deref())
+                || begun.is_some_and(|(size, opened)| {
+                    shows_a_new_copy(headers, size, None, opened.elapsed())
+                })
+        })
+        .await
+        .map_err(|seen| {
+            super::applied_unconfirmed(format!(
+                "every part of {} was sent, but {why}, and {seen}: refresh the folder and check \
+                 the file before uploading it again",
+                listed_key_text(key, &self.sent_secrets())
+            ))
+        })
+    }
+
+    /// Read `key` until its headers are `the_new_one`, or say what was seen
+    /// instead.
+    async fn look_for_new_object(
+        &self,
+        key: &str,
+        the_new_one: impl Fn(&reqwest::header::HeaderMap) -> bool,
+    ) -> Result<(), String> {
         let mut seen = String::new();
         for attempt in 0..5 {
             if attempt > 0 {
@@ -4454,7 +4532,7 @@ impl S3Provider {
                     break;
                 }
             }
-            let response = match self.s3_request(Method::HEAD, to_key, None, None).await {
+            let response = match self.s3_request(Method::HEAD, key, None, None).await {
                 Ok(response) => response,
                 Err(e) => {
                     seen = format!(
@@ -4468,16 +4546,12 @@ impl S3Provider {
                 seen = format!("reading it answered HTTP {}", response.status());
                 continue;
             }
-            if shows_a_new_copy(response.headers(), size, source, started.elapsed()) {
+            if the_new_one(response.headers()) {
                 return Ok(());
             }
-            seen = "the object there is not known to be the new copy".to_string();
+            seen = "the object there is not known to be the new one".to_string();
         }
-        Err(super::applied_unconfirmed(format!(
-            "the server answered that the copy to {} was done, but {why}, and {seen}: the source \
-             was not deleted, check the destination before trying again",
-            listed_key_text(to_key, &self.sent_secrets())
-        )))
+        Err(seen)
     }
 
     /// Server-side copy of a folder, which on S3 is the keys under `from/`:
@@ -5710,6 +5784,7 @@ impl S3Provider {
             body.map(bytes::Bytes::from),
             extra_headers,
             None,
+            &mut false,
         )
         .await
     }
@@ -5723,6 +5798,11 @@ impl S3Provider {
     /// refusal uses one) instead of starting a fresh one, so an outer loop that
     /// repeats the request on its own signal (the Fastly 408) cannot multiply
     /// the sends. With `None` the shared wrapper applies its own allowance.
+    ///
+    /// `unanswered` is set when the request left and no answer came, so the
+    /// server may have acted on it. After any other error it stays as it was:
+    /// nothing was sent, or the server answered.
+    #[allow(clippy::too_many_arguments)]
     async fn s3_request_bytes(
         &self,
         method: Method,
@@ -5731,6 +5811,7 @@ impl S3Provider {
         body: Option<bytes::Bytes>,
         extra_headers: &[(&str, &str)],
         budget: Option<&mut u32>,
+        unanswered: &mut bool,
     ) -> Result<reqwest::Response, ProviderError> {
         use sha2::{Digest, Sha256};
 
@@ -5841,13 +5922,19 @@ impl S3Provider {
                     super::send_with_retry_replayable(&self.client, build_request, &retry_config)
                         .await;
                 super::copy_stop::refusal_kept(&sent)?;
+                if let Err(e) = &sent {
+                    *unanswered = !(e.is_connect() || e.is_builder());
+                }
                 sent.map_http_err(|e| self.transport_error(&e))?
             }
             Some(remaining) => {
                 super::http_retry::send_rebuilt_async_with_budget(
                     || std::future::ready(Ok::<_, ProviderError>(build_request())),
                     &retry_config,
-                    |e| self.transport_error(&e),
+                    |e| {
+                        *unanswered = !(e.is_connect() || e.is_builder());
+                        self.transport_error(&e)
+                    },
                     true,
                     remaining,
                 )
@@ -6869,6 +6956,7 @@ impl S3Provider {
                     Some(data.clone()),
                     &[],
                     Some(&mut remaining),
+                    &mut false,
                 )
                 .await?;
             let status = response.status().as_u16();
@@ -7015,36 +7103,39 @@ impl S3Provider {
         })
     }
 
-    /// Complete a multipart upload (internal inherent path).
+    /// Complete the multipart upload of a local file, and return the ETag the
+    /// answer names. `begun` is the size of the file and when the upload was
+    /// opened, unknown for one another run of the app opened.
     ///
-    /// Public trait-level entry point:
-    /// `<S3Provider as StorageProvider>::complete_multipart_upload`. The
-    /// `_internal` suffix avoids shadowing the trait method.
+    /// An answer that is not whole, or none, does not say whether the object
+    /// is there, so the destination is read ([`Self::confirm_upload_made`]):
+    /// the end is the upload done, or an error that says it is unconfirmed
+    /// ([`super::was_applied`]). The caller aborts the upload after any other
+    /// error, and leaves it alone after that one.
     async fn complete_multipart_upload_internal(
         &self,
         key: &str,
         upload_id: &str,
         parts: &[(u32, String)],
-    ) -> Result<Option<String>, ProviderError> {
-        self.complete_multipart_upload_internal_typed(key, upload_id, parts)
-            .await
-            .map_err(S3DeltaError::into_provider_error)
-    }
-
-    async fn complete_multipart_upload_internal_typed(
-        &self,
-        key: &str,
-        upload_id: &str,
-        parts: &[(u32, String)],
+        begun: Option<(u64, std::time::Instant)>,
     ) -> Result<Option<String>, S3DeltaError> {
-        self.complete_multipart_upload_answered(key, upload_id, parts)
-            .await
-            .map(|(etag, _)| etag)
+        match self
+            .complete_multipart_upload_answered(key, upload_id, parts)
+            .await?
+        {
+            (etag, CopyDone::Confirmed) => Ok(etag),
+            // The ETag stays unknown: what a later read names is no receipt.
+            (_, CopyDone::Unconfirmed(why)) => {
+                self.confirm_upload_made(key, parts, begun, &why).await?;
+                Ok(None)
+            }
+        }
     }
 
     /// CompleteMultipartUpload, with the ETag its answer names and whether
-    /// that answer is whole: a server-side copy, whose source a rename then
-    /// deletes, looks for its object when it is not.
+    /// that answer is whole. When it is not, or none came after the request
+    /// left, the caller looks for the object before it says anything: the
+    /// upload may be complete. A request that never left is an error.
     async fn complete_multipart_upload_answered(
         &self,
         key: &str,
@@ -7061,14 +7152,27 @@ impl S3Provider {
         }
         xml.push_str("</CompleteMultipartUpload>");
 
-        let response = self
-            .s3_request(
+        let mut unanswered = false;
+        let sent = self
+            .s3_request_bytes(
                 Method::POST,
                 key,
                 Some(&[("uploadId", upload_id)]),
-                Some(xml.into_bytes()),
+                Some(xml.into()),
+                &[],
+                None,
+                &mut unanswered,
             )
-            .await?;
+            .await;
+        let response = match sent {
+            Err(_) if unanswered => {
+                return Ok((
+                    None,
+                    CopyDone::Unconfirmed("the completion got no answer".into()),
+                ))
+            }
+            sent => sent?,
+        };
 
         let status = response.status();
         let retry_header = response
@@ -7086,6 +7190,15 @@ impl S3Provider {
                 )),
             ),
         };
+
+        // S3 names a refusal in its body. A 502, 503 or 504 without one is a
+        // proxy that gave up on a server that may have gone on.
+        if matches!(status.as_u16(), 502..=504) && self.extract_xml_tag(&body, "Code").is_none() {
+            return Ok((
+                None,
+                CopyDone::Unconfirmed(format!("a gateway answered the completion with {status}")),
+            ));
+        }
 
         if !status.is_success() {
             return Err(self.delta_response_error(
@@ -7249,23 +7362,15 @@ impl S3Provider {
             parts.sort_by_key(|(pn, _)| *pn);
         }
 
-        let completed = match self
-            .complete_multipart_upload_answered(key, &upload_id, &parts)
+        let begun = Some((total_size, started));
+        let etag = match self
+            .complete_multipart_upload_internal(key, &upload_id, &parts, begun)
             .await
+            .map_err(S3DeltaError::into_provider_error)
         {
-            // The upload that ends a rename by transfer: its source is
-            // deleted next, so an answer that is not whole is settled first.
-            Ok((etag, CopyDone::Unconfirmed(why))) if carried.is_some() => self
-                .confirm_copy_made(key, total_size, None, started, &why)
-                .await
-                .map(|()| etag),
-            Ok((etag, _)) => Ok(etag),
-            Err(e) => Err(e.into_provider_error()),
-        };
-        let etag = match completed {
             Ok(etag) => etag,
             Err(e) => {
-                abort_guard.abort_now().await;
+                abort_guard.end_after(&e).await;
                 return Err(e);
             }
         };
@@ -7610,7 +7715,13 @@ impl S3Provider {
             Err(e) => Err(e.into_provider_error()),
         };
         if let Err(e) = completed {
-            self.abort_copy_upload(to_key, &upload_id, observer).await;
+            // An unconfirmed completion may still be under way on the server:
+            // the upload is left alone, and its parts may remain.
+            if super::was_applied(&e) {
+                observer.unfinished_upload_remains();
+            } else {
+                self.abort_copy_upload(to_key, &upload_id, observer).await;
+            }
             return Err(e);
         }
 
@@ -7915,10 +8026,19 @@ impl S3Provider {
             return Err(S3DeltaError::SourceChanged);
         }
         let etag = match self
-            .complete_multipart_upload_internal_typed(key, &upload_id, &parts)
+            .complete_multipart_upload_internal(
+                key,
+                &upload_id,
+                &parts,
+                Some((total_size, started)),
+            )
             .await
         {
             Ok(etag) => etag,
+            Err(S3DeltaError::Provider(e)) => {
+                abort_guard.end_after(&e).await;
+                return Err(e.into());
+            }
             Err(e) => {
                 abort_guard.abort_now().await;
                 return Err(e);
@@ -10317,6 +10437,7 @@ impl StorageProvider for S3Provider {
         // new baseline. That grid only fills the local cache. The part
         // upload and complete below stay the same requests. The legacy
         // streaming upload still records its own baseline.
+        let opened = std::time::Instant::now();
         let upload_id = self
             .create_multipart_upload(
                 key,
@@ -10324,6 +10445,10 @@ impl StorageProvider for S3Provider {
                 local_source_path.and_then(Self::source_mtime_metadata),
             )
             .await?;
+        self.multipart_starts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(upload_id.clone(), (total_size, opened));
         Ok(MultipartHandle {
             upload_id,
             remote_path: key.to_string(),
@@ -10410,9 +10535,33 @@ impl StorageProvider for S3Provider {
                 hold = Some(self.hold_delta_for_complete(&handle.remote_path));
             }
         }
+        let begun = self
+            .multipart_starts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&handle.upload_id)
+            .copied();
         let completed = self
-            .complete_multipart_upload_internal(&handle.remote_path, &handle.upload_id, &numbered)
-            .await;
+            .complete_multipart_upload_internal(
+                &handle.remote_path,
+                &handle.upload_id,
+                &numbered,
+                begun,
+            )
+            .await
+            .map_err(S3DeltaError::into_provider_error);
+        // After any other error the upload is still open, and may be aborted
+        // or completed again.
+        let over = match &completed {
+            Ok(_) => true,
+            Err(e) => super::was_applied(e),
+        };
+        if over {
+            self.multipart_starts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&handle.upload_id);
+        }
         if pending.is_none() {
             // A legacy streaming upload of this key can complete and save its
             // own row while the Complete above is in flight. This object may
@@ -10443,6 +10592,10 @@ impl StorageProvider for S3Provider {
             return Err(ProviderError::NotConnected);
         }
         self.multipart_baselines
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&handle.upload_id);
+        self.multipart_starts
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&handle.upload_id);
@@ -20422,7 +20575,12 @@ mod tests {
             .upload_part_internal("m.bin", "u1", 1, b"part".to_vec())
             .await;
         let _ = provider
-            .complete_multipart_upload_internal("m.bin", "u1", &[(1, "\"part-etag\"".to_string())])
+            .complete_multipart_upload_internal(
+                "m.bin",
+                "u1",
+                &[(1, "\"part-etag\"".to_string())],
+                None,
+            )
             .await;
         let _ = provider
             .upload_part_copy_internal("m2.bin", "u1", 1, "/test-bucket/a.txt", 0, 0, None)
@@ -22167,7 +22325,8 @@ mod tests {
 
     /// A copy made in parts and the upload of a rename by transfer end with
     /// CompleteMultipartUpload: an empty 200 there counts only when the
-    /// object is seen and is new, and otherwise the upload is aborted.
+    /// object is seen and is new. Otherwise the end is unconfirmed, and the
+    /// upload is not aborted: the server may still be making the object.
     #[tokio::test]
     async fn a_multipart_copy_completed_without_a_result_must_be_seen() {
         const SIZE: u64 = 6 << 30;
@@ -22234,6 +22393,11 @@ mod tests {
                 )
                 .await;
             assert_eq!(copied.is_ok(), done, "{case}: {copied:?}");
+            assert_eq!(
+                copied.as_ref().is_err_and(crate::providers::was_applied),
+                !done,
+                "{case}: {copied:?}"
+            );
             let local = tempfile::NamedTempFile::new().unwrap();
             std::fs::write(local.path(), b"data").unwrap();
             let path = local.path().to_str().unwrap();
@@ -22244,8 +22408,190 @@ mod tests {
             assert_eq!(moved.is_ok(), done, "{case}: {moved:?}");
             server.abort();
             let aborts = aborts.load(std::sync::atomic::Ordering::SeqCst);
-            assert_eq!(aborts, if done { 0 } else { 2 }, "{case}");
+            assert_eq!(aborts, 0, "{case}");
         }
+    }
+
+    /// How the double of [`ending_uploads`] answers CompleteMultipartUpload.
+    #[derive(Debug, Clone, Copy)]
+    enum Ending {
+        Answer(u16, &'static str),
+        /// The request arrives and is never answered.
+        Silence,
+    }
+
+    /// What that double then shows under the key of the upload.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Shown {
+        Nothing,
+        /// Four bytes written now, with an ETag that says nothing.
+        New,
+        /// Four bytes that were there before.
+        Old,
+        /// Four bytes with an old date and the ETag of the uploaded part.
+        OfTheseParts,
+    }
+
+    /// An S3 double for uploads of the four bytes `data` in one part, whose
+    /// end goes as `ending` says. Returns the provider and the aborts.
+    async fn ending_uploads(
+        ending: Ending,
+        shown: Shown,
+    ) -> (S3Provider, Arc<std::sync::atomic::AtomicUsize>) {
+        let aborts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = Arc::clone(&aborts);
+        let app = axum::Router::new().fallback(axum::routing::any(
+            move |req: axum::extract::Request| {
+                let seen = Arc::clone(&seen);
+                async move {
+                    let method = req.method().clone();
+                    let starts = req.uri().query().unwrap_or("").starts_with("uploads");
+                    let _ = axum::body::to_bytes(req.into_body(), 1 << 20).await;
+                    let reply = axum::http::Response::builder();
+                    let body = match method.as_str() {
+                        "HEAD" if shown == Shown::Nothing => {
+                            return reply.status(404).body(axum::body::Body::empty()).unwrap();
+                        }
+                        "HEAD" => {
+                            let modified = match shown {
+                                Shown::New => Utc::now().to_rfc2822().replace("+0000", "GMT"),
+                                _ => "Sun, 20 Dec 2026 09:59:00 GMT".to_string(),
+                            };
+                            let etag = match shown {
+                                Shown::OfTheseParts => "\"2068bfdec27f4616282c1124300f0ae6-1\"",
+                                _ => "\"x-1\"",
+                            };
+                            return reply
+                                .header("content-length", 4u64)
+                                .header("last-modified", modified)
+                                .header("etag", etag)
+                                .body(axum::body::Body::empty())
+                                .unwrap();
+                        }
+                        "POST" if starts => {
+                            "<InitiateMultipartUploadResult><UploadId>u1</UploadId></InitiateMultipartUploadResult>"
+                        }
+                        "POST" => match ending {
+                            Ending::Silence => std::future::pending().await,
+                            Ending::Answer(status, body) => {
+                                return reply
+                                    .status(status)
+                                    .body(axum::body::Body::from(body))
+                                    .unwrap();
+                            }
+                        },
+                        "DELETE" => {
+                            seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            ""
+                        }
+                        _ => "",
+                    };
+                    reply
+                        .header("etag", "\"8d777f385d3dfec8815d20f7496026dc\"")
+                        .body(axum::body::Body::from(body))
+                        .unwrap()
+                }
+            },
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.ok() });
+        let mut provider = make_provider(Some(&endpoint));
+        provider.connected = true;
+        if matches!(ending, Ending::Silence) {
+            provider.client = reqwest::Client::builder()
+                .read_timeout(std::time::Duration::from_secs(1))
+                .build()
+                .unwrap();
+        }
+        (provider, aborts)
+    }
+
+    /// The end of an upload in parts that gets no usable answer, or none, does
+    /// not say whether the file is there. The file is looked for: found, the
+    /// upload is done; not found, the end is unconfirmed, and nothing is
+    /// aborted under a server that may still be making it. Only a refusal is a
+    /// failure. By the upload of one file and by the parts of the queue.
+    #[tokio::test]
+    async fn an_upload_in_parts_without_a_usable_last_answer_is_looked_for() {
+        const REFUSED: &str = "<Error><Code>SlowDown</Code></Error>";
+        let cases = [
+            (Ending::Answer(200, ""), Shown::New, "done"),
+            (Ending::Answer(200, ""), Shown::OfTheseParts, "done"),
+            (Ending::Answer(200, ""), Shown::Old, "unconfirmed"),
+            (
+                Ending::Answer(200, "<html>ok</html>"),
+                Shown::Nothing,
+                "unconfirmed",
+            ),
+            (Ending::Answer(504, "<html>late</html>"), Shown::New, "done"),
+            (
+                Ending::Answer(504, "<html>late</html>"),
+                Shown::Nothing,
+                "unconfirmed",
+            ),
+            (Ending::Silence, Shown::New, "done"),
+            (Ending::Silence, Shown::Nothing, "unconfirmed"),
+            (Ending::Answer(503, REFUSED), Shown::New, "refused"),
+        ];
+        let named = |end: &Result<(), ProviderError>| match end {
+            Ok(()) => "done",
+            Err(e) if crate::providers::was_applied(e) => "unconfirmed",
+            Err(_) => "refused",
+        };
+        let runs = cases.map(|(ending, shown, expected)| async move {
+            let case = format!("{ending:?}, {shown:?}");
+            let local = tempfile::NamedTempFile::new().unwrap();
+            std::fs::write(local.path(), b"data").unwrap();
+            let path = local.path().to_str().unwrap();
+            let (mut provider, aborts) = ending_uploads(ending, shown).await;
+            let whole = provider
+                .upload_multipart_streaming("small", path, 4, None, None)
+                .await;
+            assert_eq!(named(&whole), expected, "{case}, one file: {whole:?}");
+            assert_eq!(
+                aborts.load(std::sync::atomic::Ordering::SeqCst),
+                usize::from(expected == "refused"),
+                "{case}"
+            );
+            let handle = provider
+                .begin_multipart_upload("/small", 4, None, None)
+                .await
+                .unwrap();
+            let part = provider
+                .upload_part(&handle, 1, b"data".to_vec())
+                .await
+                .unwrap();
+            let queued = provider.complete_multipart_upload(handle, vec![part]).await;
+            assert_eq!(named(&queued), expected, "{case}, queue: {queued:?}");
+        });
+        futures_util::future::join_all(runs).await;
+    }
+
+    /// An upload in parts taken up again after a restart does not know when it
+    /// began, so a date proves nothing: only the ETag of its own parts does.
+    #[tokio::test]
+    async fn a_resumed_upload_in_parts_is_known_by_the_etag_of_its_parts() {
+        for (shown, done) in [(Shown::OfTheseParts, true), (Shown::New, false)] {
+            let (mut provider, _) = ending_uploads(Ending::Answer(200, ""), shown).await;
+            let handle = MultipartHandle {
+                upload_id: "u1".to_string(),
+                remote_path: "small".to_string(),
+            };
+            let part = provider
+                .upload_part(&handle, 1, b"data".to_vec())
+                .await
+                .unwrap();
+            let ended = provider.complete_multipart_upload(handle, vec![part]).await;
+            assert_eq!(ended.is_ok(), done, "{shown:?}: {ended:?}");
+            assert_eq!(
+                ended.as_ref().is_err_and(crate::providers::was_applied),
+                !done,
+                "{shown:?}: {ended:?}"
+            );
+        }
+        assert_eq!(etag_of_parts(&[]), None);
+        assert_eq!(etag_of_parts(&[(1, "\"opaque\"".to_string())]), None);
     }
 
     /// [`copying`] on a server whose ETags are weak.
@@ -23543,7 +23889,12 @@ mod tests {
             .upload_part_internal("m.bin", "u1", 1, b"part".to_vec())
             .await;
         let _ = provider
-            .complete_multipart_upload_internal("m.bin", "u1", &[(1, "\"part-etag\"".to_string())])
+            .complete_multipart_upload_internal(
+                "m.bin",
+                "u1",
+                &[(1, "\"part-etag\"".to_string())],
+                None,
+            )
             .await;
         let _ = provider
             .upload_part_copy_internal("m2.bin", "u1", 1, "/test-bucket/a.txt", 0, 0, None)
