@@ -2,6 +2,7 @@
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
 import { canonicalPresetId } from './providers/connectionManifest';
+import { maskCredential } from './utils/maskCredential';
 
 // Remote file from FTP server
 export interface RemoteFile {
@@ -391,6 +392,22 @@ const isTelnyxEndpoint = (server?: string | null): boolean => {
   if (!raw) return false;
   const host = raw.replace(/^[a-z][a-z0-9+.-]*:\/\//, '').split(/[/:?#]/)[0].replace(/\.$/, '');
   return host === 'telnyxcloudstorage.com' || host.endsWith('.telnyxcloudstorage.com');
+};
+
+/**
+ * The user name a list may show for a saved profile. A Telnyx profile can hold
+ * its API key there (one made as Custom S3, or saved before the form kept only
+ * the key's label): it is shown masked, whatever the eye toggle says. The
+ * profile keeps the key, which is what it signs with.
+ */
+export const shownUsername = (
+  profile: Pick<ServerProfile, 'username' | 'protocol' | 'providerId' | 'host' | 'options'>,
+): string => {
+  const name = profile.username ?? '';
+  const telnyx = profile.protocol === 's3'
+    && (canonicalPresetId(profile.providerId) === 'telnyx'
+      || isTelnyxEndpoint(profile.host) || isTelnyxEndpoint(profile.options?.endpoint));
+  return telnyx && name.trim().startsWith('KEY') ? maskCredential(name) : name;
 };
 
 export const s3OffersShareLinks = (providerId?: string | null, server?: string | null): boolean =>

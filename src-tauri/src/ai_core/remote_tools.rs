@@ -614,7 +614,12 @@ async fn list_servers(ctx: &dyn ToolCtx, args: &Value) -> Result<Value, ToolErro
                 "protocol": p.protocol,
                 "host": p.host,
                 "port": p.port,
-                "username": p.username,
+                "username": crate::bridge_shared::shown_username(
+                    &p.username,
+                    p.provider_id.as_deref(),
+                    Some(&p.protocol),
+                    [Some(&p.host), None],
+                ),
                 "initialPath": p.initial_path,
                 "providerId": p.provider_id,
                 "auth_state": auth_state,

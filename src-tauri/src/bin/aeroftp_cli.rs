@@ -18720,10 +18720,8 @@ fn host_subtitle(profile: &serde_json::Value) -> String {
         .unwrap_or("ftp");
     let host = profile.get("host").and_then(|v| v.as_str()).unwrap_or("");
     let port = profile.get("port").and_then(|v| v.as_u64()).unwrap_or(0);
-    let username = profile
-        .get("username")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
+    let username = ftp_client_gui_lib::bridge_shared::shown_profile_username(profile);
+    let username = username.as_str();
 
     let port_suffix = if !is_default_port(proto, port) {
         format!(":{}", port)
@@ -20823,7 +20821,7 @@ fn list_vault_profiles(cli: &Cli, format: OutputFormat, overrides: ProfilesViewO
                     "protocol": proto,
                     "host": p.get("host").and_then(|v| v.as_str()).unwrap_or(""),
                     "port": p.get("port").and_then(|v| v.as_u64()).unwrap_or(0),
-                    "username": p.get("username").and_then(|v| v.as_str()).unwrap_or(""),
+                    "username": ftp_client_gui_lib::bridge_shared::shown_profile_username(p),
                     "initialPath": p.get("initialPath").and_then(|v| v.as_str()).unwrap_or("/"),
                     "auth_state": auth_state,
                     "providerId": p.get("providerId").and_then(|v| v.as_str()),
@@ -31834,7 +31832,7 @@ fn safe_profile_record(p: &serde_json::Value, auth_state: &str) -> serde_json::V
         "protocol": p.get("protocol").and_then(|v| v.as_str()).unwrap_or(""),
         "host": p.get("host").and_then(|v| v.as_str()).unwrap_or(""),
         "port": p.get("port").and_then(|v| v.as_u64()).unwrap_or(0),
-        "username": p.get("username").and_then(|v| v.as_str()).unwrap_or(""),
+        "username": ftp_client_gui_lib::bridge_shared::shown_profile_username(p),
         "initialPath": p.get("initialPath").and_then(|v| v.as_str()).unwrap_or("/"),
         "providerId": p.get("providerId").and_then(|v| v.as_str()).unwrap_or(""),
         "auth_state": auth_state,
@@ -32157,9 +32155,9 @@ fn cmd_agent_info(cli: &Cli, redact_identifiers: bool) -> i32 {
                 p.get("host").and_then(|v| v.as_str()).unwrap_or("")
             };
             let username = if redact_identifiers {
-                "[redacted]"
+                "[redacted]".to_string()
             } else {
-                p.get("username").and_then(|v| v.as_str()).unwrap_or("")
+                ftp_client_gui_lib::bridge_shared::shown_profile_username(p)
             };
             serde_json::json!({
                 "id": p.get("id").and_then(|v| v.as_str()).unwrap_or(""),

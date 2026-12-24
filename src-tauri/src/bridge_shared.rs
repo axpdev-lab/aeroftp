@@ -2075,6 +2075,33 @@ pub fn telnyx_api_key<'a>(username: &'a str, secret: Option<&'a str>) -> Option<
     }
 }
 
+/// The user name a list, a table or an agent may show for a profile. A Telnyx
+/// profile can hold its API key as `username` (one made as Custom S3, or saved
+/// before the form kept only the key's label): its label is shown instead. The
+/// profile is not changed, since that key is what it signs with.
+pub fn shown_username(
+    username: &str,
+    provider_id: Option<&str>,
+    protocol: Option<&str>,
+    hosts: [Option<&str>; 2],
+) -> String {
+    if username.trim().starts_with("KEY") && is_telnyx_s3_profile(provider_id, protocol, hosts) {
+        return telnyx_profile_label(username);
+    }
+    username.to_string()
+}
+
+/// [`shown_username`] of a saved profile in its JSON shape.
+pub fn shown_profile_username(profile: &serde_json::Value) -> String {
+    let text = |key: &str| profile.get(key).and_then(serde_json::Value::as_str);
+    shown_username(
+        text("username").unwrap_or_default(),
+        text("providerId"),
+        text("protocol"),
+        [text("host"), endpoint_option(profile.get("options"))],
+    )
+}
+
 /// Moves the API key of a Telnyx profile into `credential` (see
 /// [`telnyx_api_key`]) and puts its label in `username`; the other value is
 /// ignored by Telnyx and dropped. A profile that holds no key, or already has
@@ -3291,6 +3318,32 @@ mod tests {
         assert!(is_telnyx_profile_label(&label));
         assert!(!is_telnyx_profile_label("telnyx-KEY123"));
         assert!(!is_telnyx_profile_label("me@example.com"));
+    }
+
+    #[test]
+    fn a_telnyx_key_saved_as_the_user_name_is_shown_as_its_label() {
+        let shown = |profile: serde_json::Value| shown_profile_username(&profile);
+        let label = telnyx_profile_label("KEY123");
+        for profile in [
+            serde_json::json!({"username": "KEY123", "protocol": "s3", "providerId": "telnyx"}),
+            serde_json::json!({"username": "KEY123", "protocol": "s3", "providerId": "custom-s3",
+                "host": "eu-central-1.telnyxcloudstorage.com"}),
+            serde_json::json!({"username": "KEY123", "protocol": "s3",
+                "options": {"endpoint": "https://us-central-1.telnyxcloudstorage.com"}}),
+        ] {
+            assert_eq!(shown(profile.clone()), label, "{profile}");
+        }
+        // A label, a name the user typed, and other providers stay as saved.
+        for (username, protocol, provider) in [
+            (label.as_str(), "s3", "telnyx"),
+            ("mine", "s3", "telnyx"),
+            ("KEY123", "s3", "wasabi"),
+            ("KEY123", "sftp", "telnyx"),
+        ] {
+            let profile = serde_json::json!({
+                "username": username, "protocol": protocol, "providerId": provider});
+            assert_eq!(shown(profile), username);
+        }
     }
 
     #[test]

@@ -9,7 +9,7 @@ import { pickFile, pickSave } from '../utils/pickPath';
 import { Upload, Download, Shield, AlertCircle, CheckCircle2, X, Eye, EyeOff, Lock, FolderInput, FileText } from 'lucide-react';
 import { PasswordStrengthBar } from './vault/PasswordStrengthBar';
 import { PasswordMatchHint } from './common/PasswordMatchHint';
-import { ServerProfile } from '../types';
+import { ServerProfile, shownUsername } from '../types';
 import { useTranslation } from '../i18n';
 import { SearchBox } from './SearchBox';
 import { Checkbox } from './ui/Checkbox';
@@ -816,7 +816,7 @@ export const ExportImportDialog: React.FC<ExportImportDialogProps> = ({ servers,
                                             <div className="min-w-0 flex-1">
                                                 <div className="text-sm font-medium truncate">{server.name}</div>
                                                 <div className="text-xs text-gray-500 dark:text-gray-400 truncate">
-                                                    {server.host}:{server.port}: {server.username}
+                                                    {server.host}:{server.port}: {shownUsername(server)}
                                                 </div>
                                             </div>
                                             <span className="text-[10px] text-gray-400 uppercase flex-shrink-0">
