@@ -1721,7 +1721,7 @@ describe('remoteSyncRunner — GAP-6 sync index', () => {
         const { invoke } = makeInvoke({
             get_file_properties: () => ({
                 size: 7,
-                modified: indexPhase ? '2026-09-26T11:00:00' : '2026-09-26T10:00:00',
+                modified: indexPhase ? '2026-09-26T11:00:00Z' : '2026-09-26T10:00:00Z',
             }),
             load_sync_index_cmd: () => {
                 indexPhase = true;
@@ -1750,7 +1750,7 @@ describe('remoteSyncRunner — GAP-6 sync index', () => {
     it('records the downloaded file time when the remote gives none', async () => {
         let savedIndex: Record<string, unknown> | undefined;
         const { invoke } = makeInvoke({
-            get_file_properties: () => ({ size: 7, modified: '2026-09-26T10:00:00' }),
+            get_file_properties: () => ({ size: 7, modified: '2026-09-26T10:00:00Z' }),
             save_sync_index_cmd: (args) => {
                 savedIndex = args?.index as Record<string, unknown>;
             },
@@ -1865,7 +1865,7 @@ describe('remoteSyncRunner — GAP-6 sync index', () => {
         ]);
         let saved: SyncIndex | undefined;
         const { invoke, calls } = makeInvoke({
-            get_file_properties: () => ({ size: 17, modified: edited.slice(0, -1) }),
+            get_file_properties: () => ({ size: 17, modified: edited }),
             provider_bulk_support: () => ({ upload: bulk, download: false }),
             provider_sync_transfer_bulk: args => (args!.items as unknown[]).map(() => ({ status: 'completed' })),
             load_sync_index_cmd: savedAt(old, {}), save_sync_index_cmd: args => { saved = structuredClone(args!.index as SyncIndex); },
@@ -1890,7 +1890,7 @@ describe('remoteSyncRunner — GAP-6 sync index', () => {
     it.each([true, false])('uses current resumed upload sizes for bulk budget admission (writeIndex=%s), allowing only the final file to cross the limit', async writeIndex => {
         const resume = resumeOf(['one', 'two'].map(relative_path => ({ relative_path, action: 'upload', status: 'pending',
             attempts: 0, last_error: null, verified: null, bytes_transferred: 0, source_size: 1, source_mtime: '2026-09-26T09:00:00Z' })));
-        const { invoke, calls } = makeInvoke({ get_file_properties: () => ({ size: 100, modified: '2026-09-26T10:00:00' }),
+        const { invoke, calls } = makeInvoke({ get_file_properties: () => ({ size: 100, modified: '2026-09-26T10:00:00Z' }),
             provider_bulk_support: () => ({ upload: true, download: false }) });
         const report = await runRemoteSync(filesFromJournal(resume), noDirs, baseConfig({ isProvider: true, transferBudget: 50 }), {},
             noWaitDeps(invoke, { resumeJournal: resume, writeIndex }));
@@ -1909,7 +1909,7 @@ describe('remoteSyncRunner — GAP-6 sync index', () => {
         const resume = resumeOf([{ relative_path: 'one', action: 'upload', status: 'pending', attempts: 0,
             last_error: null, verified: null, bytes_transferred: 0, source_size: 1, source_mtime: '2026-09-26T09:00:00Z' }]);
         const { invoke, calls } = makeInvoke({ get_file_properties: async () => {
-            await metadata; return { size: 100, modified: '2026-09-26T10:00:00' };
+            await metadata; return { size: 100, modified: '2026-09-26T10:00:00Z' };
         }});
         const pending = runRemoteSync(filesFromJournal(resume), noDirs,
             baseConfig({ isProvider: path === 'provider', isFtp: path === 'legacy', isLocalLocal: path === 'local' }),
@@ -2040,7 +2040,7 @@ describe('remoteSyncRunner — GAP-6 sync index', () => {
     it('records the time and size of the uploads of a resumed run', async () => {
         let savedIndex: Record<string, unknown> | undefined;
         const { invoke, calls } = makeInvoke({
-            get_file_properties: () => ({ size: 7, modified: '2026-09-26T10:00:00' }),
+            get_file_properties: () => ({ size: 7, modified: '2026-09-26T10:00:00Z' }),
             load_sync_index_cmd: savedAt('2026-09-26T09:05:00Z', {}),
             save_sync_index_cmd: (args) => {
                 savedIndex = args?.index as Record<string, unknown>;
@@ -2103,7 +2103,7 @@ describe('remoteSyncRunner — GAP-6 sync index', () => {
     it('records in the journal what the index records for a transfer', async () => {
         const journals: SyncJournal[] = [];
         const { invoke } = makeInvoke({
-            get_file_properties: () => ({ size: 7, modified: '2026-09-26T10:00:00' }),
+            get_file_properties: () => ({ size: 7, modified: '2026-09-26T10:00:00Z' }),
             save_sync_journal_cmd: (args) => {
                 journals.push(JSON.parse(JSON.stringify(args?.journal)) as SyncJournal);
             },
@@ -3635,9 +3635,9 @@ describe('remoteSyncRunner: a local file saved after the compare', () => {
     });
 
     it.each([
-        ['another size', { size: 9, modified: '2026-05-22T10:00:00' }, 0],
-        ['another time', { size: 3, modified: '2026-05-22T10:05:00' }, 0],
-        ['as it was seen', { size: 3, modified: '2026-05-22T10:00:00' }, 1],
+        ['another size', { size: 9, modified: '2026-05-22T10:00:00Z' }, 0],
+        ['another time', { size: 3, modified: '2026-05-22T10:05:00Z' }, 0],
+        ['as it was seen', { size: 3, modified: '2026-05-22T10:00:00Z' }, 1],
     ])('moves the local file to the backup folder only as the compare saw it: %s', async (_name, now, archived) => {
         const { invoke, calls } = makeInvoke({
             sync_backup_run_stamp: () => '20260925T070000Z',

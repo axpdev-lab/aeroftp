@@ -1186,10 +1186,9 @@ const runSync = async (
             'get_file_properties',
             { path },
         ).catch(() => undefined);
-        // get_file_properties formats UTC without the zone.
         return {
             size: typeof props?.size === 'number' ? props.size : null,
-            modified: props?.modified ? `${props.modified}Z` : null,
+            modified: props?.modified ?? null,
         };
     };
     /** Where a file is written, when that is on this computer. */
