@@ -602,8 +602,17 @@ pub async fn ssh_shell_resize(
         .sessions
         .get(&session_id)
         .ok_or("SSH shell session not found")?;
-    session
-        .input
+    resize_terminal(&session.input, cols, rows).await
+}
+
+/// Send a window size to the remote terminal, whose output another half of
+/// the channel is being read from.
+async fn resize_terminal(
+    input: &ChannelWriteHalf<Msg>,
+    cols: u32,
+    rows: u32,
+) -> Result<(), String> {
+    input
         .window_change(cols, rows, 0, 0)
         .await
         .map_err(|e| format!("SSH resize error: {e}"))
@@ -1179,12 +1188,14 @@ mod tests {
                 let _ = shown_tx.send(text);
             },
         ));
-        input.window_change(132, 40, 0, 0).await.unwrap();
+        resize_terminal(&input, 132, 40).await.unwrap();
         let mut all = String::new();
-        while !all.contains("40 132") {
+        while !all.contains("132") {
             let text = tokio::time::timeout(PLENTY, shown.recv()).await;
-            all.push_str(&text.expect("the new size arrives").unwrap());
+            all.push_str(&text.expect("the server answers the resize").unwrap());
         }
+        // The server answers with the rows, then the columns, it was given.
+        assert_eq!(all, "motd$ 40 132");
     }
 
     /// The terminal logs in as SFTP does, key path and all, and never trusts
