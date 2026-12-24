@@ -16,6 +16,7 @@ import {
     filesFromJournal,
     retryPolicyForSpeed,
     deltaGateDecision,
+    isStillAsSeen,
     runDeltaGate,
     type DeltaGateDeps,
     type SyncRunFile,
@@ -3593,5 +3594,71 @@ describe('7AaEWq exact Unicode intent spelling', () => {
         expect(freshReport.uploaded).toBe(1);
         expect(savedCalls).toHaveLength(2);
         expect(savedCalls[1]?.retireFenceTokens).toBeUndefined();
+    });
+});
+
+describe('remoteSyncRunner: a local file saved after the compare', () => {
+    const seen = { size: 3, modifiedMs: Date.parse('2026-05-22T10:00:00Z') };
+    const refusal = 'LOCAL_CHANGED: the local file is not the one the comparison saw [sync-error:unknown:false]';
+
+    it('sends what the compare saw with every download, and with a copy to either side of a local pair', async () => {
+        const run = async (over: Partial<RemoteSyncConfig>, action: SyncRunFile['action']) => {
+            const { invoke, calls } = makeInvoke();
+            await runRemoteSync([file('a.txt', action, { seenDestination: seen })], noDirs, baseConfig(over), {}, noWaitDeps(invoke));
+            return calls;
+        };
+        const args = (calls: Call[], cmd: string) => calls.find((c) => c.cmd === cmd)?.args;
+        expect(args(await run({}, 'download'), 'download_file')?.params).toMatchObject({ seen_local: seen });
+        expect(args(await run({ isProvider: true }, 'download'), 'provider_download_file')).toMatchObject({ seenLocal: seen });
+        for (const action of ['upload', 'download'] as const) {
+            expect(args(await run({ isLocalLocal: true }, action), 'copy_local_file')).toMatchObject({ seenLocal: seen });
+        }
+    });
+
+    it('reports a file the native side kept, once, and goes on with the others', async () => {
+        const { invoke, calls } = makeInvoke({
+            download_file: (args) => {
+                if (String((args?.params as { local_path: string }).local_path).endsWith('kept.txt')) throw new Error(refusal);
+                return undefined;
+            },
+        });
+        const report = await runRemoteSync(
+            [file('kept.txt', 'download', { seenDestination: seen }), file('b.txt', 'download')],
+            noDirs, baseConfig(), {}, noWaitDeps(invoke),
+        );
+        expect(calls.filter((c) => c.cmd === 'download_file')).toHaveLength(2);
+        expect(calls.some((c) => c.cmd === 'classify_transfer_error')).toBe(false);
+        expect(report.downloaded).toBe(1);
+        expect(report.errors).toHaveLength(1);
+        expect(report.errors[0]).toMatchObject({ file_path: 'kept.txt', retryable: false });
+        expect(report.errors[0].message).toMatch(/saved after the comparison, so it was kept/);
+    });
+
+    it.each([
+        ['another size', { size: 9, modified: '2026-05-22T10:00:00' }, 0],
+        ['another time', { size: 3, modified: '2026-05-22T10:05:00' }, 0],
+        ['as it was seen', { size: 3, modified: '2026-05-22T10:00:00' }, 1],
+    ])('moves the local file to the backup folder only as the compare saw it: %s', async (_name, now, archived) => {
+        const { invoke, calls } = makeInvoke({
+            sync_backup_run_stamp: () => '20260925T070000Z',
+            sync_backup_archive_local: () => '/home/u/work/.aeroftp-versions/a.txt',
+            get_file_properties: () => now,
+        });
+        const report = await runRemoteSync(
+            [file('a.txt', 'download', { overwritesExisting: true, seenDestination: seen })],
+            noDirs, baseConfig({ versionedBackup: { dir: '.aeroftp-versions' } }), {}, noWaitDeps(invoke),
+        );
+        expect(calls.filter((c) => c.cmd === 'sync_backup_archive_local')).toHaveLength(archived);
+        expect(calls.filter((c) => c.cmd === 'download_file')).toHaveLength(archived);
+        expect(report.errors).toHaveLength(1 - archived);
+    });
+
+    it('compares as the native side does', () => {
+        expect(isStillAsSeen(seen, { size: 3, modifiedMs: seen.modifiedMs + 999 })).toBe(true);
+        expect(isStillAsSeen(seen, { size: 3, modifiedMs: seen.modifiedMs + 1000 })).toBe(false);
+        expect(isStillAsSeen(seen, { size: 4, modifiedMs: seen.modifiedMs })).toBe(false);
+        expect(isStillAsSeen({ size: 3, modifiedMs: null }, seen)).toBe(true);
+        expect(isStillAsSeen({ size: null, modifiedMs: null }, seen)).toBe(false);
+        expect(isStillAsSeen(seen, { size: null, modifiedMs: null })).toBe(true);
     });
 });

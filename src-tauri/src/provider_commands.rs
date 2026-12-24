@@ -6249,8 +6249,19 @@ pub async fn provider_download_file<R: tauri::Runtime>(
     expected_profile_id: Option<String>,
     expected_crypt_scope: Option<String>,
     sync_run_lease: Option<String>,
+    seen_local: Option<crate::providers::seen_local::SeenLocalParam>,
 ) -> Result<String, String> {
+    use crate::providers::seen_local as seen;
     let _native_work = crate::sync_run_lease::admit(sync_run_lease.as_deref())?;
+    // A file saved after the comparison of a sync is kept.
+    let destination = std::path::PathBuf::from(&local_path);
+    let _seen = seen_local.map(|saw| seen::expect(&destination, saw.into()));
+    if seen::check(&destination).is_err() {
+        return ipc_result(
+            "provider_download_file",
+            Err(crate::sync::IpcError::Marker(seen::MARKER)),
+        );
+    }
     ipc_result(
         "provider_download_file",
         download_file_for_ipc(
@@ -6268,7 +6279,8 @@ pub async fn provider_download_file<R: tauri::Runtime>(
             expected_profile_id,
             expected_crypt_scope,
         )
-        .await,
+        .await
+        .map_err(|error| seen::ipc_error(&destination, error)),
     )
 }
 
@@ -25124,6 +25136,44 @@ mod tests {
             .collect()
     }
 
+    /// The page tells a file it kept from a failed download by the marker, and
+    /// the server is not asked for a byte.
+    #[tokio::test]
+    async fn a_provider_download_keeps_a_file_saved_after_the_comparison() {
+        use tauri::Manager;
+        let app = tauri::test::mock_app();
+        let provider_state = ProviderState::new();
+        *provider_state.provider.lock().await = Some(Box::new(LeakyServer));
+        app.manage(provider_state);
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("saved.txt");
+        std::fs::write(&local, b"saved by the user").unwrap();
+        let returned = provider_download_file(
+            app.handle().clone(),
+            app.state::<ProviderState>(),
+            "/remote/saved.txt".to_string(),
+            local.to_string_lossy().into_owned(),
+            None,
+            Some(false),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(crate::providers::seen_local::SeenLocalParam {
+                size: Some(3),
+                modified_ms: None,
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert!(returned.starts_with("LOCAL_CHANGED:"), "{returned}");
+        assert_eq!(std::fs::read(&local).unwrap(), b"saved by the user");
+    }
+
     /// The real download command, not a fabricated error: `LeakyServer`'s
     /// opaque token is in neither the returned error nor the emitted events,
     /// and the error event says what the command returns.
@@ -25148,6 +25198,7 @@ mod tests {
             local.to_string_lossy().into_owned(),
             None,
             Some(false),
+            None,
             None,
             None,
             None,
@@ -25624,6 +25675,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             )
             .await
             .map(drop),
@@ -25661,6 +25713,7 @@ mod tests {
                         local_path: local("legacy-down.txt"),
                         modified: None,
                         use_delta: false,
+                        seen_local: None,
                     },
                 )
                 .await,

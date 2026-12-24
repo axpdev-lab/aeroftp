@@ -11462,6 +11462,10 @@ async fn download_with_resume(
                 .await;
         if offset > 0 {
             refuse_local_name(local_path)?;
+            // No comparison came first: what is there now may be replaced, a
+            // file saved while the rest arrives may not.
+            let _seen =
+                ftp_client_gui_lib::providers::seen_local::expect_as_it_is(Path::new(local_path));
             return provider
                 .resume_download_checked(remote_path, local_path, offset, progress_cb)
                 .await;
@@ -11968,6 +11972,13 @@ async fn until_ctrl_c<T>(
     }
 }
 
+/// Refuses a download over a file saved after the scan of its sync, before
+/// anything is read. No sync, no refusal.
+fn keep_saved_file(local_path: &str) -> Result<(), TransferOnError> {
+    ftp_client_gui_lib::providers::seen_local::check(Path::new(local_path))
+        .map_err(|kept| TransferOnError::about_the_file(kept.to_string()))
+}
+
 /// One download on a connection the caller holds: it neither opens nor
 /// closes it (see [`run_on_worker_connections`]). With `cancelled`, Ctrl-C
 /// ends the transfer in flight, as the shared executor does: it settles as a
@@ -11991,6 +12002,8 @@ async fn download_transfer_on(
             "max-transfer limit reached".to_string(),
         ));
     }
+
+    keep_saved_file(&local_path)?;
 
     let (progress_cb, attempt) = match aggregate {
         Some(aggregate) => {
@@ -12024,6 +12037,7 @@ async fn download_transfer_on(
     // (same as the shared executor and the GUI).
     let mut landed = None;
     if result.is_ok() {
+        ftp_client_gui_lib::providers::seen_local::landed(Path::new(&local_path));
         let read_time = provider.take_download_time(false);
         ftp_client_gui_lib::preserve_remote_mtime(
             &local_path,
@@ -12071,6 +12085,7 @@ async fn download_staged_on(
     cancelled: &AtomicBool,
     refusal: Option<&BindRefusal>,
 ) -> Result<(Option<(u64, String)>, Vec<String>), TransferOnError> {
+    keep_saved_file(&local_path)?;
     let stage = ftp_client_gui_lib::delta_sync_rsync::ClassicFallbackStage::open_owed(
         owed,
         Path::new(&local_path),
@@ -64383,6 +64398,15 @@ async fn cmd_sync(
         let size = remote_map.get(path).map(|(size, _)| *size).unwrap_or(0);
         download_jobs.push((relative, local_path, remote_path, size));
     }
+    // Held until the run ends: a file saved after the scan is not replaced.
+    let _seen: Vec<_> = download_jobs
+        .iter()
+        .map(|(relative, local_path, _, _)| {
+            use ftp_client_gui_lib::providers::seen_local::{expect, SeenLocal};
+            let seen = SeenLocal::from_scan(local_map.get(relative.as_str()).copied());
+            expect(Path::new(local_path), seen)
+        })
+        .collect();
 
     // G91: mirror of the upload batch above, for the download leg. The delta
     // engine has always routed both directions
@@ -64486,6 +64510,12 @@ async fn cmd_sync(
                             continue;
                         }
                         let local_path = Path::new(&local_path_s);
+                        if let Err(kept) =
+                            ftp_client_gui_lib::providers::seen_local::check(local_path)
+                        {
+                            errors.push(format!("download {rel}: {kept}"));
+                            continue;
+                        }
                         let res = with_download_policy(
                             try_delta_transfer_with_batch(
                                 batch.as_mut(),
@@ -111556,6 +111586,8 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
         cancel_on_transfer: Option<Arc<AtomicBool>>,
         /// A download, once its first chunk has arrived, never ends.
         hang_download: bool,
+        /// What the user saves on this computer during the first download.
+        saved_meanwhile: Vec<(std::path::PathBuf, Vec<u8>)>,
         /// An upload, once half of it has gone out, never ends.
         hang_upload: bool,
         /// `supports_resume` answers yes while the provider has no append
@@ -111756,6 +111788,9 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
             self.record(remote_path)?;
             if self.state.lock().unwrap().hang_download {
                 return std::future::pending().await;
+            }
+            for (path, bytes) in std::mem::take(&mut self.state.lock().unwrap().saved_meanwhile) {
+                std::fs::write(path, bytes).expect("setup: the user's save");
             }
             let bytes = self
                 .state
@@ -115121,6 +115156,82 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
             }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// `sync` scans first and downloads later. A file the user saves while an
+    /// earlier one comes down is not the one the scan saw: it stays, nothing is
+    /// read for it, and the run reports it. The others are replaced.
+    #[test]
+    fn sync_keeps_a_file_saved_while_its_download_waits() {
+        let _session = SESSION_TRANSFER_TEST_LOCK.blocking_lock();
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (local_dir, cli) = local_batch(&dir, 1);
+        let at = |i: usize| std::path::Path::new(&local_dir).join(format!("f{i}.txt"));
+        for i in 1..=5 {
+            std::fs::write(at(i), b"old").unwrap();
+        }
+        let state = WorkerFake::state();
+        remote_batch(&state);
+        state.lock().unwrap().saved_meanwhile = vec![(at(5), b"saved by the user".to_vec())];
+        let stats = run_on_fake(&state, || {
+            cmd_sync(
+                "memory://",
+                &local_dir,
+                "/root",
+                "download",
+                false,
+                false,
+                &[],
+                None,
+                0,
+                false,
+                None,
+                None,
+                "",
+                false,
+                None,
+                None,
+                None,
+                SyncPairRule {
+                    conflict_mode: "source",
+                    skip_matching: false,
+                    update: false,
+                    modify_window: None,
+                    checksum: false,
+                },
+                false,
+                &cli,
+                OutputFormat::Json,
+                Arc::new(AtomicBool::new(false)),
+                None,
+                false,
+            )
+        });
+        let st = state.lock().unwrap();
+        assert_ne!(
+            st.served.first().map(|(_, path)| path.as_str()),
+            Some("/root/f5.txt"),
+            "setup: the save happens during an earlier download"
+        );
+        assert!(st.saved_meanwhile.is_empty(), "setup: nothing was saved");
+        assert_eq!(
+            std::fs::read(at(5)).unwrap(),
+            b"saved by the user",
+            "the saved file was replaced"
+        );
+        assert!(
+            st.served.iter().all(|(_, path)| path != "/root/f5.txt"),
+            "downloaded for nothing: {:?}",
+            st.served
+        );
+        for i in 1..=4 {
+            assert_eq!(
+                std::fs::read(at(i)).unwrap(),
+                format!("file {i}").as_bytes()
+            );
+        }
+        assert_eq!((stats.downloaded, stats.error_count), (4, 1));
+        assert_ne!(stats.exit_code, 0, "the run did not report it");
     }
 
     /// A sync's staged downloads end on a bind refused its login before any

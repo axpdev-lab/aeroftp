@@ -47,6 +47,19 @@ const rightMeta = (e: CompareResultEntry): SideMeta => ({
 });
 
 /**
+ * What the compare saw where a file is about to be written. A side with no size
+ * holds no file. A folder says nothing: a file never replaces one.
+ */
+const seenAt = (e: CompareResultEntry, side: 'left' | 'right'): Pick<SyncRunFile, 'seenDestination'> => {
+    const [size, modifiedMs, isDir] = side === 'left'
+        ? [e.leftSize, e.leftMtimeMs, e.leftIsDir]
+        : [e.rightSize, e.rightMtimeMs, e.rightIsDir];
+    if (isDir === true) return {};
+    if (typeof size !== 'number') return { seenDestination: { size: null, modifiedMs: null } };
+    return { seenDestination: { size, modifiedMs: typeof modifiedMs === 'number' && Number.isFinite(modifiedMs) ? Math.trunc(modifiedMs) : null } };
+};
+
+/**
  * The path the runner resolves against both roots. GAP-5: recursive
  * connected-remote compares carry a `/`-separated `relativePath`; the flat
  * classifier sets it equal to `name`, so the fallback keeps both cases sound.
@@ -110,6 +123,7 @@ export const buildRemoteSyncInput = (
             size: meta.size,
             mtime: meta.mtime,
             overwritesExisting: overwrites,
+            ...seenAt(entry, sourceSide === 'left' ? 'right' : 'left'),
             isDir: false,
             expectedSha256: destIsRemote ? null : sourceSha256(entry, sourceSide),
         });
@@ -156,6 +170,7 @@ export const buildRemoteSyncInput = (
             size: meta.size,
             mtime: meta.mtime,
             overwritesExisting: false,
+            seenDestination: { size: null, modifiedMs: null },
             isDir: false,
             expectedSha256: destIsRemote ? null : sourceSha256(entry, sourceSide),
         });
@@ -261,6 +276,7 @@ export const buildMirrorSyncInput = (
             mtime: meta.mtime,
             // `newer-*` rows overwrite an existing destination copy.
             overwritesExisting: entry.bucket === 'newer-left' || entry.bucket === 'newer-right',
+            ...seenAt(entry, sourceSide === 'left' ? 'right' : 'left'),
             isDir: false,
         });
     }

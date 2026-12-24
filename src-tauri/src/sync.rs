@@ -1703,6 +1703,7 @@ pub async fn sync_tree_core(
         opts.direction,
         SyncDirection::Download | SyncDirection::Both
     ) {
+        let _seen = expect_scanned_locals(local_root, &locals, &remotes);
         for remote_entry in &remotes {
             if !seen_remote.insert(remote_entry.rel_path.clone()) {
                 continue;
@@ -2470,6 +2471,8 @@ async fn verify_repair_sync_ec_after_download(
     options: &SyncErrorCorrectionOptions,
     local_access: Option<&crate::sync_core::access::LocalAccessScope>,
 ) -> Option<SyncEcStatus> {
+    // The file of the download is in place, by whichever way it came.
+    crate::providers::seen_local::landed(Path::new(local_path));
     if !options.enabled() {
         return None;
     }
@@ -2756,6 +2759,35 @@ pub(crate) async fn perform_upload(
     }
 }
 
+/// State what the scan saw at the destination of every file the server lists,
+/// for as long as the answer is held: a file saved while the run goes on is
+/// not replaced (see [`crate::providers::seen_local`]).
+pub(crate) fn expect_scanned_locals(
+    local_root: &str,
+    locals: &[crate::sync_core::LocalEntry],
+    remotes: &[crate::sync_core::RemoteEntry],
+) -> Vec<crate::providers::seen_local::Expectation> {
+    use crate::providers::seen_local::{expect, SeenLocal};
+    let seen: std::collections::HashMap<&str, (u64, Option<&str>)> = locals
+        .iter()
+        .map(|entry| {
+            (
+                entry.rel_path.as_str(),
+                (entry.size, entry.mtime.as_deref()),
+            )
+        })
+        .collect();
+    remotes
+        .iter()
+        .filter(|remote| validate_relative_path(&remote.rel_path).is_ok())
+        .map(|remote| {
+            let local_path = join_clean(local_root, &remote.rel_path);
+            let seen = SeenLocal::from_scan(seen.get(remote.rel_path.as_str()).copied());
+            expect(Path::new(&local_path), seen)
+        })
+        .collect()
+}
+
 // download_segments is a runtime-configuration parameter (set by the
 // caller's segments preset), distinct from the transfer descriptor in
 // SyncTransferSpec. Folding it into the spec would conflate runtime
@@ -2800,6 +2832,13 @@ pub(crate) async fn perform_download(
     authorize_sync_io!(transfer.local_access, local_root, transfer.rel);
     if let Some(parent) = Path::new(&local_path).parent() {
         let _ = std::fs::create_dir_all(parent);
+    }
+
+    // The run stated what its scan saw there (`expect_scanned_locals`).
+    if let Err(kept) = crate::providers::seen_local::check(Path::new(&local_path)) {
+        return FileOutcome::Failed {
+            error: kept.to_string(),
+        };
     }
 
     authorize_sync_io!(transfer.local_access, local_root, transfer.rel);
@@ -6917,8 +6956,13 @@ fn ipc_error_parts(command: &str, error: &IpcError) -> (String, String) {
             // Classified as the page reads it, with its colon: the bare word
             // is no refusal (`is_target_changed_text`), and would be read as
             // a generic, retryable failure.
-            let info = classify_sync_error(&format!("{marker}: "), None);
+            let info = if *marker == crate::providers::seen_local::MARKER {
+                classify_sync_error(crate::providers::seen_local::CHANGED, None)
+            } else {
+                classify_sync_error(&format!("{marker}: "), None)
+            };
             let human = match *marker {
+                crate::providers::seen_local::MARKER => crate::providers::seen_local::CHANGED,
                 "CONNECTION_CHANGED" => "The connection changed; reconnect and compare again",
                 _ => kind_message(&info.kind),
             };
@@ -7030,6 +7074,16 @@ pub fn classify_sync_error(raw: &str, file_path: Option<&str>) -> SyncErrorInfo 
     if crate::providers::types::is_target_changed_text(raw) {
         return SyncErrorInfo {
             kind: SyncErrorKind::Auth,
+            message: raw.to_string(),
+            retryable: false,
+            file_path: file_path.map(|s| s.to_string()),
+        };
+    }
+    // The saved file stays until a new comparison: the same download is refused
+    // again.
+    if raw.contains(crate::providers::seen_local::CHANGED) {
+        return SyncErrorInfo {
+            kind: SyncErrorKind::Unknown,
             message: raw.to_string(),
             retryable: false,
             file_path: file_path.map(|s| s.to_string()),

@@ -670,6 +670,15 @@ fn refused_bulk_members(
         .iter()
         .map(|t| {
             crate::sync_core::access::authorize(t.local_access.as_deref(), local_root, &t.rel)
+                .and_then(|()| {
+                    if t.op != "download" {
+                        return Ok(());
+                    }
+                    // A file saved after the scan is kept.
+                    let local_path = crate::sync::join_clean(local_root, &t.rel);
+                    crate::providers::seen_local::check(std::path::Path::new(&local_path))
+                        .map_err(|kept| kept.to_string())
+                })
                 .err()
                 .map(|error| FileOutcome::Failed { error })
         })
@@ -1752,6 +1761,12 @@ pub async fn execute_sync_dag(
     // Raised by a transfer whose delta login was refused (the batch's
     // reconnect, or a per-file login with no batch): the run stops there.
     let mut refused: Option<String> = None;
+    // Held until the run ends: a file saved after the scan is not replaced.
+    let _seen = matches!(
+        opts.direction,
+        SyncDirection::Download | SyncDirection::Both
+    )
+    .then(|| crate::sync::expect_scanned_locals(local_root, &locals, &remotes));
     if !plan.transfers.is_empty() {
         let endpoint = provider.endpoint_identity();
         // Acquire the entire plan's devices before entering any worker. A
@@ -2528,6 +2543,83 @@ mod tests {
             .iter()
             .all(|o| matches!(o, Some(FileOutcome::Uploaded { .. }))));
         assert_eq!(bulks.lock().unwrap().len(), 1);
+    }
+
+    /// A sync replaces the file its scan saw and no other. While the first file
+    /// comes down, the user saves that one, one that waits its turn and one the
+    /// scan did not find: all three stay, and each is reported.
+    #[tokio::test]
+    async fn a_file_saved_while_the_sync_runs_is_kept() {
+        use crate::providers::seen_local::CHANGED;
+        use crate::sync_core::scan::tests::WalkTreeProvider;
+        let home = tempfile::tempdir().unwrap();
+        let at = |name: &str| home.path().join(name);
+        let names = [
+            "a-during.txt",
+            "b-queued.txt",
+            "c-created.txt",
+            "d-untouched.txt",
+        ];
+        let remote = names
+            .iter()
+            .map(|name| ProviderRemoteEntry::file(name.to_string(), format!("/root/{name}"), 4))
+            .collect();
+        for name in ["a-during.txt", "b-queued.txt", "d-untouched.txt"] {
+            std::fs::write(at(name), b"old").unwrap();
+        }
+        let saved = ["a-during.txt", "b-queued.txt", "c-created.txt"];
+        let mut tree = WalkTreeProvider::new(HashMap::from([("/root".into(), remote)]), false);
+        tree.publishes = true;
+        tree.saved_meanwhile = saved
+            .iter()
+            .map(|name| (at(name), b"saved by the user".to_vec()))
+            .collect();
+        let events = tree.events.clone();
+        let mut provider: Box<dyn StorageProvider> = Box::new(tree);
+        let mut options = opts(SyncDirection::Download);
+        options.conflict_mode = crate::sync::ConflictMode::Larger;
+        let report = crate::sync::sync_tree_core(
+            &mut provider,
+            home.path().to_str().unwrap(),
+            "/root",
+            &options,
+            &mut TestSyncSink::default(),
+        )
+        .await;
+        let downloads: Vec<String> = events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(op, _)| op == "download")
+            .map(|(_, path)| path.clone())
+            .collect();
+        assert_eq!(
+            downloads.first().map(String::as_str),
+            Some("/root/a-during.txt"),
+            "setup: the save happens during the download of a-during.txt"
+        );
+        for name in saved {
+            assert_eq!(
+                std::fs::read(at(name)).unwrap(),
+                b"saved by the user",
+                "{name}: the saved file was replaced"
+            );
+            assert!(
+                report
+                    .errors
+                    .iter()
+                    .any(|e| e.rel_path == name && e.message.contains(CHANGED)),
+                "{name}: not reported: {:?}",
+                report.errors
+            );
+        }
+        assert_eq!(std::fs::read(at("d-untouched.txt")).unwrap(), b"data");
+        assert_eq!(
+            downloads,
+            ["/root/a-during.txt", "/root/d-untouched.txt"],
+            "nothing is downloaded over a file saved in the queue, nor twice"
+        );
+        assert_eq!(report.errors.len(), saved.len(), "{:?}", report.errors);
     }
 
     #[tokio::test]

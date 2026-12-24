@@ -186,6 +186,30 @@ export function readEmptyDirAnswer(answer: unknown): { outcome: 'removed' } | { 
  * `/` separators (recursive sync) — the runner pre-creates parent dirs either
  * way.
  */
+/** A file as it was seen: no size means that there was none. */
+export interface SeenFile {
+    size: number | null;
+    modifiedMs: number | null;
+}
+
+/** Starts the native error for a local file saved after the compare. */
+const LOCAL_CHANGED_MARKER = 'LOCAL_CHANGED:';
+const LOCAL_CHANGED_MESSAGE = 'The local file was saved after the comparison, so it was kept. Compare again to decide.';
+const isLocalChanged = (error: unknown): boolean =>
+    String((error as { message?: string } | null)?.message ?? error).replace(/^Error: /, '').startsWith(LOCAL_CHANGED_MARKER);
+const localChangedError = (filePath: string): SyncErrorInfo => ({
+    kind: 'unknown', message: LOCAL_CHANGED_MESSAGE, retryable: false, file_path: filePath,
+});
+
+/** The native rule (`SeenLocal::is_still`): an empty place holds nothing to lose. */
+export const isStillAsSeen = (seen: SeenFile, now: SeenFile): boolean => {
+    if (now.size === null) return true;
+    if (seen.size !== now.size) return false;
+    if (seen.modifiedMs === null || now.modifiedMs === null) return true;
+    // The properties are read in whole seconds.
+    return Math.floor(seen.modifiedMs / 1000) === Math.floor(now.modifiedMs / 1000);
+};
+
 export interface SyncRunFile {
     /** Exact index entry this operation supersedes; retained across resume. */
     baselineKey?: string;
@@ -204,6 +228,11 @@ export interface SyncRunFile {
      * archives regardless of this flag.
      */
     overwritesExisting?: boolean;
+    /**
+     * What the compare saw at the destination. On this computer, a file saved
+     * there since then is kept and the item fails. Absent: nothing is checked.
+     */
+    seenDestination?: SeenFile;
     /**
      * True for directory entries. Only meaningful for `delete-remote` /
      * `delete-local`: a directory skips the archive step and is removed only
@@ -878,6 +907,8 @@ const runSync = async (
                 if (targetError) return failed({ success: false, attempts: attempt, error: {
                     kind: 'unknown', message: errorText(targetError), retryable: false, file_path: filePath,
                 } });
+                // Nothing was written, and another attempt gets the same answer.
+                if (isLocalChanged(err)) return failed({ success: false, attempts: attempt, error: localChangedError(filePath) });
                 const rawMsg = (err as { toString?: () => string })?.toString?.()
                     || 'Unknown error';
                 const { info: errorInfo, classified } = await classifyRunError(invoke, rawMsg, filePath);
@@ -1023,7 +1054,7 @@ const runSync = async (
     /** Record a file refused before writing, by the backup step or for its name:
      *  its destination copy is untouched. */
     const failBackup = (item: SyncRunFile, journalEntry: SyncJournalEntry | undefined, e: unknown): void => {
-        const errInfo: SyncErrorInfo = {
+        const errInfo: SyncErrorInfo = isLocalChanged(e) ? localChangedError(item.relativePath) : {
             kind: 'disk_error',
             message: redactCredentials(withoutErrorTag((e as Error)?.message || String(e))),
             retryable: false,
@@ -1161,6 +1192,33 @@ const runSync = async (
             modified: props?.modified ? `${props.modified}Z` : null,
         };
     };
+    /** Where a file is written, when that is on this computer. */
+    const localDestination = (f: SyncRunFile): string | null => {
+        if (f.action === 'download') return `${localBase}/${f.relativePath}`;
+        return f.action === 'upload' && config.isLocalLocal ? `${remoteBase}/${f.relativePath}` : null;
+    };
+    const readSeen = async (path: string): Promise<SeenFile> => {
+        const state = await readLocalState(path);
+        const ms = state.modified ? Date.parse(state.modified) : NaN;
+        return { size: state.size, modifiedMs: Number.isFinite(ms) ? ms : null };
+    };
+    // The backup moves the file away, and the transfer then finds nothing to
+    // keep: a file saved since the compare is recognised before that.
+    const keepSavedFile = async (f: SyncRunFile): Promise<void> => {
+        const path = localDestination(f);
+        if (!path || !f.seenDestination) return;
+        if (!isStillAsSeen(f.seenDestination, await readSeen(path))) throw new Error(`${LOCAL_CHANGED_MARKER} ${f.relativePath}`);
+    };
+    // A resumed run has no compare: what is there as it starts may be replaced,
+    // a file saved from now on may not.
+    if (deps.resumeJournal) {
+        for (const f of files) {
+            const path = localDestination(f);
+            const entry = resumeEntries.get(f.relativePath);
+            if (!path || f.seenDestination || entry?.status === 'completed' || entry?.status === 'transferred') continue;
+            f.seenDestination = await readSeen(path);
+        }
+    }
     // What the index records for a completed transfer, kept in its journal
     // entry too: a run resumed from the journal reads nothing of the
     // transfers it skips, and takes this for them.
@@ -1332,6 +1390,7 @@ const runSync = async (
             if (idx !== undefined) journal.entries[idx].status = 'in_progress';
             if (config.versionedBackup && (f.overwritesExisting || deps.resumeJournal)) {
                 try {
+                    await keepSavedFile(f);
                     await archiveBeforeMutation(action === 'upload' ? 'remote' : 'local', f.relativePath, !f.overwritesExisting);
                 } catch (error) {
                     if (targetError || checkpointError) throw error;
@@ -1368,6 +1427,7 @@ const runSync = async (
                         remotePath: `${remoteBase}/${f.relativePath}`,
                         size: f.size,
                         modified: action === 'download' ? (f.mtime || null) : null,
+                        seenLocal: action === 'download' ? f.seenDestination : undefined,
                     })),
                     // The single-file timeout, per file: the bulk's own limit
                     // grows with its files. No race here: a timer in the page
@@ -1396,7 +1456,8 @@ const runSync = async (
         // A `failed` file may have reached the server, whatever the other
         // results say: the journal is unsafe to resume before the first
         // checkpoint below saves it, even when the run stops on a target change.
-        if (results?.some(result => result.status === 'failed')) journal.resume_safe = false;
+        // One kept for the user's own save was not written.
+        if (results?.some(result => result.status === 'failed' && !isLocalChanged(result.message))) journal.resume_safe = false;
         for (const [k, file] of send.entries()) {
             const result = results?.[k];
             const index = journalEntryMap.get(file.relativePath);
@@ -1434,6 +1495,9 @@ const runSync = async (
     /** The outcome of a file the bulk sent or failed, as the single-file path reports it. */
     const bulkOutcome = async (result: SyncBulkResult, filePath: string): Promise<TransferOutcome> => {
         if (result.status === 'completed') return { success: true, attempts: 1 };
+        if (result.status === 'failed' && isLocalChanged(result.message)) {
+            return { success: false, attempts: 1, error: localChangedError(filePath) };
+        }
         // A bulk `failed` file was handed to the native program and may have
         // reached the server: its journal row cannot say which. A resume must
         // not trust it as a plain failure, so a new compare decides.
@@ -1651,6 +1715,7 @@ const runSync = async (
             }
             if (!sentByBulk && !preparedByBulk && config.versionedBackup && (item.overwritesExisting || deps.resumeJournal)) {
                 try {
+                    await keepSavedFile(item);
                     await archiveBeforeMutation('remote', item.relativePath, !item.overwritesExisting);
                 } catch (e) {
                     if (checkpointError) { i--; continue; }
@@ -1665,7 +1730,7 @@ const runSync = async (
             let args: Record<string, unknown>;
             if (config.isLocalLocal) {
                 cmd = 'copy_local_file';
-                args = { from: localFilePath, to: remoteFilePath };
+                args = { from: localFilePath, to: remoteFilePath, seenLocal: item.seenDestination };
             } else if (config.isProvider) {
                 cmd = 'provider_upload_file';
                 args = { localPath: localFilePath, remotePath: remoteFilePath, useDelta: config.deltaSyncEnabled };
@@ -1747,6 +1812,7 @@ const runSync = async (
             }
             if (!sentByBulk && !preparedByBulk && config.versionedBackup && (item.overwritesExisting || deps.resumeJournal)) {
                 try {
+                    await keepSavedFile(item);
                     await archiveBeforeMutation('local', item.relativePath, !item.overwritesExisting);
                 } catch (e) {
                     if (checkpointError) { i--; continue; }
@@ -1756,18 +1822,19 @@ const runSync = async (
                     continue;
                 }
             }
+            const seenLocal = item.seenDestination;
             // GAP-10: a local-local download is a filesystem copy right → left.
             let cmd: string;
             let args: Record<string, unknown>;
             if (config.isLocalLocal) {
                 cmd = 'copy_local_file';
-                args = { from: remoteFilePath, to: localFilePath };
+                args = { from: remoteFilePath, to: localFilePath, seenLocal };
             } else if (config.isProvider) {
                 cmd = 'provider_download_file';
-                args = { remotePath: remoteFilePath, localPath: localFilePath, modified: item.mtime || undefined, useDelta: config.deltaSyncEnabled };
+                args = { remotePath: remoteFilePath, localPath: localFilePath, modified: item.mtime || undefined, useDelta: config.deltaSyncEnabled, seenLocal };
             } else {
                 cmd = 'download_file';
-                args = { params: { remote_path: remoteFilePath, local_path: localFilePath, modified: item.mtime || undefined, use_delta: config.deltaSyncEnabled } };
+                args = { params: { remote_path: remoteFilePath, local_path: localFilePath, modified: item.mtime || undefined, use_delta: config.deltaSyncEnabled, seen_local: seenLocal } };
             }
             const result = sentByBulk
                 ? await bulkOutcome(fromBulk, item.relativePath)

@@ -1366,6 +1366,11 @@ impl ProviderDownloadExecutor {
         let file_transfer_id = entry.id.clone();
         self.emit_download_start(&entry, &file_transfer_id);
 
+        let destination = std::path::PathBuf::from(&entry.local_path);
+        if crate::providers::seen_local::check(&destination).is_err() {
+            return self.failed_download(entry, DownloadAttemptFailure::LocalChanged);
+        }
+
         let retry_policy = self.runtime_settings.retry_policy();
         let mut last_error = DownloadAttemptFailure::Text(String::new());
 
@@ -1409,6 +1414,12 @@ impl ProviderDownloadExecutor {
                 }
                 Err(error) => {
                     last_error = error;
+                    if crate::providers::seen_local::was_refused(&destination)
+                        && !last_error.is_cancellation()
+                    {
+                        last_error = DownloadAttemptFailure::LocalChanged;
+                        break;
+                    }
                     // The next attempt forgets a refusal inside the provider.
                     source_refused |= provider.download_was_refused();
                     if attempt_is_over(self.cancel_token.is_cancelled(), &last_error) {
@@ -1748,6 +1759,9 @@ enum DownloadAttemptFailure {
     Provider(crate::providers::ProviderError),
     TimedOut(u64),
     Cancelled,
+    /// The file at the destination was saved after the comparison
+    /// ([`crate::providers::seen_local`]): it stays, and no attempt helps.
+    LocalChanged,
     /// Text with no typed error behind it (no worker, no provider, a
     /// segmented reading): its class only, never an owner change.
     Text(String),
@@ -1760,6 +1774,7 @@ impl DownloadAttemptFailure {
             Self::Provider(error) => error.to_string(),
             Self::TimedOut(seconds) => format!("Download timed out after {seconds} seconds"),
             Self::Cancelled => "Transfer cancelled by user".into(),
+            Self::LocalChanged => crate::providers::seen_local::CHANGED.into(),
             Self::Text(text) => text.clone(),
         }
     }
@@ -1775,7 +1790,7 @@ impl DownloadAttemptFailure {
                     != crate::transfer_dag::error::RetryDirective::Never
             }
             Self::TimedOut(_) => true,
-            Self::Cancelled => false,
+            Self::Cancelled | Self::LocalChanged => false,
             Self::Text(text) => crate::sync::classify_sync_error(text, Some(path)).retryable,
         }
     }
@@ -1804,6 +1819,11 @@ impl DownloadAttemptFailure {
                 crate::transfer_domain::TransferFailureKind::Timeout,
                 format!("Download timed out after {seconds} seconds"),
                 true,
+            ),
+            Self::LocalChanged => TransferFailure::new(
+                crate::transfer_domain::TransferFailureKind::LocalIo,
+                crate::providers::seen_local::CHANGED,
+                false,
             ),
             Self::Text(text) => TransferFailure::from_transfer_error(
                 &crate::transfer_dag::TransferError::from_untrusted_text(text),
@@ -5032,6 +5052,35 @@ mod tests {
                 failure()
             );
         }
+    }
+
+    /// A download that follows a comparison fails at once on a file saved since,
+    /// with nothing read; one the user asked for replaces the file as always.
+    #[tokio::test]
+    async fn a_file_saved_after_the_comparison_is_kept_by_the_executor() {
+        use crate::providers::seen_local::{expect, SeenLocal, CHANGED};
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("out.bin");
+        std::fs::write(&local, b"compared").unwrap();
+        let held = expect(&local, SeenLocal::now(&local));
+        std::fs::write(&local, b"saved by the user").unwrap();
+        let run = || {
+            let provider = FlakyDownloadProvider::fail_first(0);
+            retry_download_executor(provider, 2, CancellationToken::new())
+        };
+        let executor = run();
+        match executor.execute(retry_entry(dir.path())).await {
+            TransferOutcome::Failed(failure) => {
+                assert_eq!(failure.message, CHANGED);
+                assert!(!failure.retryable, "the same download is refused again");
+            }
+            other => panic!("the saved file was replaced: {other:?}"),
+        }
+        assert_eq!(std::fs::read(&local).unwrap(), b"saved by the user");
+        drop(held);
+        let outcome = run().execute(retry_entry(dir.path())).await;
+        assert!(matches!(outcome, TransferOutcome::Success), "{outcome:?}");
+        assert_eq!(std::fs::read(&local).unwrap(), b"ok", "asked by the user");
     }
 
     /// One injected failure then success: exactly one retry is metered, and

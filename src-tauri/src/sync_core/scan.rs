@@ -4257,6 +4257,11 @@ pub(crate) mod tests {
         pub(crate) stat_misses: std::collections::HashSet<String>,
         pub(crate) events: Arc<std::sync::Mutex<Vec<(String, String)>>>,
         pub(crate) record_checksums: bool,
+        /// What the user saves on this computer while the first file is being
+        /// downloaded: a path and its bytes.
+        pub(crate) saved_meanwhile: Vec<(std::path::PathBuf, Vec<u8>)>,
+        /// A download takes its name through `AtomicFile`, as the real ones do.
+        pub(crate) publishes: bool,
     }
 
     impl WalkTreeProvider {
@@ -4278,6 +4283,8 @@ pub(crate) mod tests {
                 stat_misses: std::collections::HashSet::new(),
                 events: Arc::default(),
                 record_checksums: false,
+                saved_meanwhile: Vec::new(),
+                publishes: false,
             }
         }
 
@@ -4409,6 +4416,18 @@ pub(crate) mod tests {
                 .unwrap()
                 .push(("download".into(), remote_path.into()));
             let data = self.read(remote_path)?;
+            for (path, bytes) in std::mem::take(&mut self.saved_meanwhile) {
+                std::fs::write(path, bytes).expect("setup: the user's save");
+            }
+            if self.publishes {
+                let mut file = crate::providers::atomic_write::AtomicFile::new(local_path)
+                    .await
+                    .map_err(ProviderError::IoError)?;
+                file.write_all(&data)
+                    .await
+                    .map_err(ProviderError::IoError)?;
+                return file.commit().await.map_err(ProviderError::IoError);
+            }
             std::fs::write(local_path, data).map_err(|e| ProviderError::Other(e.to_string()))
         }
         async fn download_to_bytes(&mut self, remote_path: &str) -> Result<Vec<u8>, ProviderError> {

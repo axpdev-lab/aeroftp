@@ -351,3 +351,26 @@ describe('AeroSync EC P3 — Backup profile default (handoff §4)', () => {
         }
     });
 });
+
+describe('buildRemoteSyncInput: what the compare saw where a file is written', () => {
+    it('takes the size and the time of the destination side, not of the source', () => {
+        const sides = { leftSize: 10, leftMtimeMs: 1000, rightSize: 20, rightMtimeMs: 2000.4 };
+        const plan = planOf([
+            { entry: entry('up.txt', sides), action: 'copy-to-right' },
+            { entry: entry('down.txt', sides), action: 'copy-to-left' },
+        ]);
+        const { files } = buildRemoteSyncInput(plan, true);
+        expect(files[0].seenDestination).toEqual({ size: 20, modifiedMs: 2000 });
+        expect(files[1].seenDestination).toEqual({ size: 10, modifiedMs: 1000 });
+    });
+
+    it('says that there was no file for a new one and for a keep-both copy', () => {
+        const plan = planOf([
+            { entry: entry('new.txt', { rightSize: 5, rightMtimeMs: 1000 }), action: 'copy-to-left' },
+            { entry: entry('both.txt', { leftSize: 7, leftMtimeMs: 900, rightSize: 5 }), action: 'rename-to-left' },
+        ]);
+        const { files } = buildRemoteSyncInput(plan, true, '20260522T143012');
+        const none = { size: null, modifiedMs: null };
+        expect(files.map((f) => f.seenDestination)).toEqual([none, none]);
+    });
+});

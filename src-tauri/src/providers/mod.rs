@@ -80,6 +80,7 @@ pub mod s3_delta_baseline;
 pub mod s3_delta_plan;
 pub(crate) mod s3_vendor_limits;
 pub mod scp;
+pub mod seen_local;
 pub mod served_file;
 pub mod server_copy_progress;
 pub mod sftp;
@@ -3647,6 +3648,7 @@ pub trait StorageProvider: Send + Sync {
         size_hint: Option<u64>,
         on_progress: Option<Box<dyn Fn(u64, u64) + Send>>,
     ) -> Result<(), ProviderError> {
+        seen_local::ensure_not_refused(local_path)?;
         let Some(expected) = self.content_digest(remote_path, size_hint).await else {
             log::debug!("[content-check] {local_path}: no usable hash, size alone decides");
             return self
@@ -3699,6 +3701,7 @@ pub trait StorageProvider: Send + Sync {
         offset: u64,
         on_progress: Option<Box<dyn Fn(u64, u64) + Send>>,
     ) -> Result<(), ProviderError> {
+        seen_local::ensure_not_refused(local_path)?;
         let expected = self.content_digest(remote_path, None).await;
         let (first, rest) = multi_thread::share_progress(on_progress);
         let check = content_check::ContentCheck::expecting(expected.clone(), local_path);

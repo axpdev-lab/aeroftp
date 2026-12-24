@@ -3116,6 +3116,9 @@ pub struct DownloadParams {
     modified: Option<String>,
     #[serde(default = "default_true")]
     use_delta: bool,
+    /// What the comparison of a sync saw at `local_path`.
+    #[serde(default)]
+    seen_local: Option<providers::seen_local::SeenLocalParam>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -5554,8 +5557,27 @@ async fn download_file(
     let _native_work = crate::sync_run_lease::admit(sync_run_lease.as_deref())?;
     provider_commands::ipc_result(
         "download_file",
-        download_file_for_ipc(app, state, provider_state, params).await,
+        download_file_unless_changed(app, state, provider_state, params).await,
     )
+}
+
+/// [`download_file_for_ipc`] of a file a comparison saw first: one saved since
+/// then is kept, and the page is told so.
+async fn download_file_unless_changed<R: tauri::Runtime>(
+    app: AppHandle<R>,
+    state: State<'_, AppState>,
+    provider_state: State<'_, provider_commands::ProviderState>,
+    params: DownloadParams,
+) -> Result<String, crate::sync::IpcError> {
+    let destination = PathBuf::from(&params.local_path);
+    let _seen = params
+        .seen_local
+        .map(|seen| providers::seen_local::expect(&destination, seen.into()));
+    let result = match providers::seen_local::check(&destination) {
+        Ok(()) => download_file_for_ipc(app, state, provider_state, params).await,
+        Err(kept) => Err(kept.to_string().into()),
+    };
+    result.map_err(|error| providers::seen_local::ipc_error(&destination, error))
 }
 
 async fn download_file_for_ipc<R: tauri::Runtime>(
@@ -11287,15 +11309,45 @@ async fn copy_local_file(
     to: String,
     overwrite: Option<bool>,
     sync_run_lease: Option<String>,
+    seen_local: Option<providers::seen_local::SeenLocalParam>,
 ) -> Result<(), String> {
-    copy_local_file_with(
+    copy_local_file_unless_changed(
         state.operation_cancel(sync_run_lease.is_some(), None),
         from,
         to,
         overwrite,
         sync_run_lease,
+        seen_local,
     )
     .await
+}
+
+/// [`copy_local_file_with`] of a file a comparison saw first: one saved since
+/// then is kept, and the page is told so.
+async fn copy_local_file_unless_changed(
+    cancel: Arc<AtomicBool>,
+    from: String,
+    to: String,
+    overwrite: Option<bool>,
+    sync_run_lease: Option<String>,
+    seen_local: Option<providers::seen_local::SeenLocalParam>,
+) -> Result<(), String> {
+    let destination = PathBuf::from(&to);
+    let _seen = seen_local.map(|seen| providers::seen_local::expect(&destination, seen.into()));
+    let result = match providers::seen_local::check(&destination) {
+        Ok(()) => copy_local_file_with(cancel, from, to, overwrite, sync_run_lease).await,
+        Err(kept) => Err(kept.to_string()),
+    };
+    result.map_err(|error| {
+        if providers::seen_local::was_refused(&destination) {
+            crate::sync::ipc_error_render(
+                "copy_local_file",
+                &crate::sync::IpcError::Marker(providers::seen_local::MARKER),
+            )
+        } else {
+            error
+        }
+    })
 }
 
 /// The body of `copy_local_file`, with the flag a Stop raises.
@@ -12370,7 +12422,9 @@ fn publish_local_copy<T>(
     let published = written.and_then(|written| {
         target = Some(written);
         match publish {
-        LocalPublish::Replace => std::fs::rename(temp, to).map_err(local_copy_failed),
+        LocalPublish::Replace => providers::seen_local::may_publish(to)
+            .and_then(|()| std::fs::rename(temp, to))
+            .map_err(local_copy_failed),
         LocalPublish::NoReplace => rename_no_replace(temp, to).map_err(|e| {
             if e.kind() == std::io::ErrorKind::AlreadyExists {
                 crate::sync::IpcError::from(format!("{DEST_EXISTS_MARKER}: {}", to.display()))
@@ -16967,6 +17021,49 @@ mod local_link_tests {
         .await;
         assert!(through.is_err(), "{through:?}");
         assert!(!elsewhere.exists(), "nothing written through the link");
+    }
+
+    /// Both sides of a sync can be on this computer: the copy keeps a file saved
+    /// after the comparison, and one the user asked for replaces as always.
+    #[tokio::test]
+    async fn a_local_copy_keeps_a_file_saved_after_the_comparison() {
+        use crate::providers::seen_local::SeenLocalParam;
+        let dir = tempfile::tempdir().unwrap();
+        let (src, to) = (dir.path().join("src.txt"), dir.path().join("to.txt"));
+        std::fs::write(&src, b"new").unwrap();
+        std::fs::write(&to, b"saved by the user").unwrap();
+        let copy = |seen_local| {
+            copy_local_file_unless_changed(
+                std::sync::Arc::default(),
+                src.to_string_lossy().into(),
+                to.to_string_lossy().into(),
+                None,
+                None,
+                seen_local,
+            )
+        };
+        let compared = SeenLocalParam {
+            size: Some(3),
+            modified_ms: None,
+        };
+        let created = SeenLocalParam {
+            size: None,
+            modified_ms: None,
+        };
+        for seen in [compared, created] {
+            let refused = copy(Some(seen)).await.unwrap_err();
+            assert!(refused.starts_with("LOCAL_CHANGED:"), "{refused}");
+            assert_eq!(std::fs::read(&to).unwrap(), b"saved by the user");
+        }
+        let untouched = SeenLocalParam {
+            size: Some(17),
+            modified_ms: None,
+        };
+        copy(Some(untouched)).await.unwrap();
+        assert_eq!(std::fs::read(&to).unwrap(), b"new", "untouched");
+        std::fs::write(&to, b"saved by the user").unwrap();
+        copy(None).await.unwrap();
+        assert_eq!(std::fs::read(&to).unwrap(), b"new", "asked by the user");
     }
 
     #[tokio::test]
