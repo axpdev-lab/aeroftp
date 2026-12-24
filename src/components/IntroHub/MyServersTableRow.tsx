@@ -205,7 +205,7 @@ export const MyServersTableRow = React.memo(function MyServersTableRow({
         if (view.kind === 'ask') return { used: '…', total: '…', pct: '…', toneText };
         // A cap is known (manual or API) but `used` is not.
         if (view.kind === 'cap') return { used: '-', total: formatBytes(view.total), pct: '-', toneText };
-        if (view.kind === 'used') return { used: formatBytes(view.used), total: '∞', pct: '-', toneText };
+        if (view.kind === 'used') return { used: formatBytes(view.used), total: '-', pct: '-', toneText };
         const { tone, pct } = getStorageTone(view.used, view.total, thresholds);
         const pctText = pct === null
             ? '-'
@@ -230,7 +230,7 @@ export const MyServersTableRow = React.memo(function MyServersTableRow({
             total: formatBytes(view.total),
         })}${filesSuffix}${versioningTitle}`
         : view.kind === 'used'
-            ? `${formatBytes(view.used)} ${t('statusBar.usedNoCap')}${filesSuffix}${versioningTitle}`
+            ? `${t('introHub.storageNoCapReported', { used: formatBytes(view.used) })}${filesSuffix}${versioningTitle}`
             : view.kind === 'cap'
                 ? t('introHub.storageUsedOf', { used: '-', total: formatBytes(view.total) })
                 : view.kind === 'ask'

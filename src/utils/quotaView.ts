@@ -25,7 +25,8 @@ export type QuotaView =
     | { kind: 'ask' }
     /** A total, from the server or typed by the user; the used space is not known. */
     | { kind: 'cap'; total: number }
-    /** Used space with no total to measure it against. */
+    /** Used space with no total. Backends answer 0 for unlimited, unknown and
+     *  not sent alike, so this never means "unlimited". */
     | { kind: 'used'; used: number }
     | { kind: 'full'; used: number; total: number };
 

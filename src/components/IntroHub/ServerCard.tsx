@@ -64,16 +64,13 @@ function StorageUsageBar({ server, thresholds }: { server: ServerProfile; thresh
             </div>
         );
     }
-    // `used` known but no cap at all: the figure and "∞", without a bar. There
-    // is no share to draw, and a filled bar read as a full account.
+    // `used` known but no total: the figure alone. A missing total can mean
+    // unlimited, unknown or not sent, so neither "∞" nor a bar is drawn.
     if (view.kind === 'used') {
         const title = `${t('introHub.storageNoCapReported', { used: formatBytes(view.used) })}${filesSuffix}`;
         return (
             <div className="leading-tight" title={title} aria-label={title}>
-                <div className="flex items-center justify-between text-[10px] text-gray-500 dark:text-gray-400 tabular-nums">
-                    <span className="truncate">{formatBytes(view.used)}</span>
-                    <span className="shrink-0 ml-1 tabular-nums text-gray-400">∞</span>
-                </div>
+                <div className="truncate text-[10px] text-gray-500 dark:text-gray-400 tabular-nums">{formatBytes(view.used)}</div>
             </div>
         );
     }

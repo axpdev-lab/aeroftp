@@ -95,3 +95,10 @@ it('shows no account-total note on an ordinary session', async () => {
     await render({ storageQuota: { used: 40, total: 0, free: 0, files: 3 } });
     expect(host.querySelector('[data-used-scan-note]')).toBeNull();
 });
+
+it('says that no cap was reported, not that there is none, when the total is unknown', async () => {
+    await render({ storageQuota: { used: 40, total: 0, free: 0 } });
+    const titles = [chip()!, ...chip()!.querySelectorAll<HTMLElement>('[title]')].map((e) => e.title);
+    expect(titles.some((t) => t.includes('introHub.storageNoCapReported'))).toBe(true);
+    expect(titles.some((t) => t.includes('usedNoCap'))).toBe(false);
+});

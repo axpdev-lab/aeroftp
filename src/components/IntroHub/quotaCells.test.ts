@@ -59,13 +59,16 @@ it('keeps the placeholder until the server was asked', async () => {
     expect(cells[0].title).toContain('storageQuotaUnavailable');
 });
 
-it('draws no bar for used space without a limit', async () => {
+it('shows the used space alone when no total is known', async () => {
     const server = profile({ lastQuota: { used: 26, total: 0, fetched_at: at, usedSource: 'api' } });
     const shown = await card(server);
     expect(shown.text).toContain('26 B');
-    expect(shown.text).toContain('∞');
+    expect(shown.text).not.toContain('∞');
+    expect(host.querySelector('[title*="storageNoCapReported"]')).not.toBeNull();
     expect(shown.bars).toBe(0);
-    expect((await row(server)).map(c => c.text)).toEqual(['26 B', '∞', '-']);
+    const cells = await row(server);
+    expect(cells.map(c => c.text)).toEqual(['26 B', '-', '-']);
+    expect(cells[0].title).toContain('storageNoCapReported');
 });
 
 it('draws the manual total on a server without a quota', async () => {
