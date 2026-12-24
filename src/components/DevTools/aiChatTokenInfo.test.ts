@@ -2,7 +2,7 @@
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
 import { describe, expect, it } from 'vitest';
-import { computeTokenInfo } from './aiChatTokenInfo';
+import { addTokenInfo, computeTokenInfo } from './aiChatTokenInfo';
 
 describe('the token count of a reply', () => {
     it('counts the cached input Anthropic reports apart from input_tokens', () => {
@@ -22,6 +22,14 @@ describe('the token count of a reply', () => {
     it('reports nothing for a reply without usage', () => {
         expect(computeTokenInfo(undefined, undefined, undefined)).toBeUndefined();
         expect(computeTokenInfo(0, 0, 0, 0, 0)).toBeUndefined();
+    });
+
+    it('adds up the requests of one turn', () => {
+        const turn = addTokenInfo(computeTokenInfo(100, 10, undefined, 5, 0), computeTokenInfo(200, 20, undefined, 0, 90));
+        expect(turn).toEqual({ inputTokens: 300, outputTokens: 30, totalTokens: 425, cacheCreationTokens: 5, cacheReadTokens: 90 });
+        expect(addTokenInfo(undefined, turn)).toEqual(turn);
+        expect(addTokenInfo(turn, undefined)).toEqual(turn);
+        expect(addTokenInfo(computeTokenInfo(1, 1, 2), computeTokenInfo(1, 1, 2))?.cacheReadTokens).toBeUndefined();
     });
 
     it('carries token counts and nothing priced', () => {

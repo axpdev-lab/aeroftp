@@ -251,3 +251,18 @@ describe('the thinking time of a streamed answer', () => {
         expect(reply().thinkingDuration).toBeUndefined();
     });
 });
+
+describe('the token count of a reply', () => {
+    const counted = () => (chat.said.slice(-1)[0] as unknown as { tokenInfo?: { totalTokens?: number } }).tokenInfo?.totalTokens;
+    const step = (path: string, input_tokens: number) => ({ ...asksFor('remote_list', { path }), input_tokens, output_tokens: 10 });
+
+    it('is the one of the whole turn, and starts again with the next', async () => {
+        backend.answers = [step('/a', 100), step('/b', 200), { content: 'done', model: 'm', input_tokens: 300, output_tokens: 10 }];
+        await send('list');
+        expect(chat.said.slice(-1)[0].content).toBe('done');
+        expect(counted()).toBe(630);
+        backend.answers = [{ content: 'again', model: 'm', input_tokens: 50, output_tokens: 5 }];
+        await send('and now');
+        expect(counted()).toBe(55);
+    });
+});

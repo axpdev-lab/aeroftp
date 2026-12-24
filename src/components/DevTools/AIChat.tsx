@@ -39,7 +39,7 @@ import { buildToolRegistry, resolveRegisteredTool, resolveMacroStep, ToolExposur
 import { MCP_SERVERS_CHANGED, mcpSnapshotLoader, notifyMcpServersChanged, runMcpTool } from './aiChatMcp';
 import { describeMcpError } from '../AISettings/mcpErrors';
 import { validateToolArgs } from './aiChatToolValidation';
-import { computeTokenInfo } from './aiChatTokenInfo';
+import { addTokenInfo, computeTokenInfo } from './aiChatTokenInfo';
 import { delegationCardEntries } from './aiChatDelegationCards';
 import { useAIChatImages } from './useAIChatImages';
 import { useAIChatConversations } from './useAIChatConversations';
@@ -915,6 +915,9 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
     const toolExposureRef = useRef<ToolExposure | null>(null);
     // Track executed tool signatures to detect duplicate consecutive calls across multi-step restarts
     const executedToolSignaturesRef = useRef(new Set<string>());
+    // The tokens of the turn on screen: its reply shows the whole of it, since a
+    // step that ends in a tool call has no message of its own.
+    const turnTokensRef = useRef<{ scope: unknown; info: Message['tokenInfo'] }>({ scope: undefined, info: undefined });
     const multiStepContextRef = useRef<{
         aiRequest: Record<string, unknown>;
         messageHistory: Array<Record<string, unknown>>;
@@ -2169,6 +2172,16 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
         return outcome;
     };
 
+    /** Counts one request toward the conversation and returns the tokens of its turn so far. */
+    const countTurnTokens = (usageKey: string, scope: unknown, request: Message['tokenInfo']): Message['tokenInfo'] => {
+        if (request) recordTokenUsage(usageKey, request.totalTokens ?? 0);
+        // The late answer of a turn that was left must not start the count again.
+        if (activeTurnRef.current !== scope) return request;
+        const before = turnTokensRef.current.scope === scope ? turnTokensRef.current.info : undefined;
+        turnTokensRef.current = { scope, info: addTokenInfo(before, request) };
+        return turnTokensRef.current.info;
+    };
+
     // Multi-step autonomous tool execution loop
     const executeMultiStep = async (
         initialToolResult: string,
@@ -2219,8 +2232,7 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
 
                 // Each step was billed whether or not the loop goes on, and a step
                 // that ends in a tool call has no message: count it here, first.
-                const stepTokens = computeTokenInfo(response.input_tokens, response.output_tokens, response.tokens_used, response.cache_creation_input_tokens, response.cache_read_input_tokens);
-                if (stepTokens) recordTokenUsage(usageKey, stepTokens.totalTokens ?? 0);
+                const turnTokens = countTurnTokens(usageKey, aiRequest.turn_scope, computeTokenInfo(response.input_tokens, response.output_tokens, response.tokens_used, response.cache_creation_input_tokens, response.cache_read_input_tokens));
 
                 if (autoStopRef.current || activeTurnRef.current !== aiRequest.turn_scope) return;
                 if (requiresNativeTurn(aiRequest) && response.tool_calls?.length && !response.native_turn) throw new Error(t('ai.error.missingNativeToolState'));
@@ -2254,7 +2266,7 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
                         content: response.content,
                         timestamp: new Date(),
                         modelInfo,
-                        tokenInfo: stepTokens,
+                        tokenInfo: turnTokens,
                     };
                     setMessages(prev => [...prev, finalMsg]);
                     break;
@@ -2274,6 +2286,7 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
                         content: response.content || lastToolResult,
                         timestamp: new Date(),
                         modelInfo,
+                        tokenInfo: turnTokens,
                     };
                     setMessages(prev => [...prev, finalMsg]);
                     break;
@@ -2930,12 +2943,10 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
                         throw streamError;
                     }
 
-                    // Calculate cost. The provider has billed these tokens whether or
-                    // not the turn goes on, so record them before any early return.
-                    const tokenInfo = computeTokenInfo(streamResult.inputTokens, streamResult.outputTokens, undefined, streamResult.cacheCreationTokens, streamResult.cacheReadTokens);
-
+                    // The provider has billed these tokens whether or not the turn
+                    // goes on, so record them before any early return.
                     // Every request counts toward the conversation's tokens, tool-loop steps included.
-                    if (tokenInfo) recordTokenUsage(usageKey, tokenInfo.totalTokens ?? 0);
+                    const tokenInfo = countTurnTokens(usageKey, turnScope, computeTokenInfo(streamResult.inputTokens, streamResult.outputTokens, undefined, streamResult.cacheCreationTokens, streamResult.cacheReadTokens));
 
                     if (autoStopRef.current || activeTurnRef.current !== turnScope) return;
                     if (streamError !== null || (requiresNativeTurn(aiRequest) && !streamResult.nativeTurn)) {
@@ -3043,10 +3054,8 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
                     );
 
                     // Billed tokens are recorded before any check that can end the turn.
-                    const tokenInfo = computeTokenInfo(response.input_tokens, response.output_tokens, response.tokens_used, response.cache_creation_input_tokens, response.cache_read_input_tokens);
-
                     // Every request counts toward the conversation's tokens (non-streaming path).
-                    if (tokenInfo) recordTokenUsage(usageKey, tokenInfo.totalTokens ?? 0);
+                    const tokenInfo = countTurnTokens(usageKey, turnScope, computeTokenInfo(response.input_tokens, response.output_tokens, response.tokens_used, response.cache_creation_input_tokens, response.cache_read_input_tokens));
 
                     if (autoStopRef.current || activeTurnRef.current !== turnScope) return;
                     if (requiresNativeTurn(aiRequest) && response.tool_calls?.length && !response.native_turn) throw new Error(t('ai.error.missingNativeToolState'));
