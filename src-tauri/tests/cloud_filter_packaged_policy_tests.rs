@@ -623,7 +623,7 @@ fn dehydrate_refusal_returns_the_ntstatus() {
     );
 }
 
-/// Req 7: tree scans skip any desktop.ini (any case) and any symlink or
+/// Req 7: tree scans skip the root desktop.ini (any case) and any symlink or
 /// foreign reparse point, and keep ordinary files and lookalike names.
 #[test]
 fn tree_entries_skip_desktop_ini_and_reparse_points() {

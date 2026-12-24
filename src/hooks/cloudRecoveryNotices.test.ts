@@ -238,15 +238,20 @@ describe('createRecoveryNoticeSession & AckDriver (R5-4)', () => {
     }
 
     const acked: RecoveryBackupNotice[] = [];
-    const res = await session.flushCommittedAcks(log.commit(), async (batch) => {
+    const ack = async (batch: RecoveryBackupNotice[]) => {
       acked.push(...batch);
       return batch;
-    });
+    };
+    const first = await session.flushCommittedAcks(log.commit(), ack);
+    // One snapshot without them does not yet prove that they were evicted.
+    expect(first.evictedCount).toBe(0);
+    const second = await session.flushCommittedAcks(log.commit(), ack);
 
     // Only the 5 notices still visible in the ring buffer may be ACKed;
     // the 5 evicted notices remain unacknowledged in SQLite for future view.
-    expect(res.ackedCount).toBe(5);
-    expect(res.evictedCount).toBe(5);
+    expect(first.ackedCount).toBe(5);
+    expect(second.ackedCount).toBe(0);
+    expect(second.evictedCount).toBe(5);
     expect(acked.map((n) => n.originalPath)).toEqual([
       'evicted_5.txt',
       'evicted_6.txt',
@@ -256,6 +261,60 @@ describe('createRecoveryNoticeSession & AckDriver (R5-4)', () => {
     ]);
     expect(session.getStateSnapshot().ackedCount).toBe(5);
     expect(session.getStateSnapshot().overflowCount).toBe(5);
+  });
+
+  it('acknowledges a notice logged between a React commit and its effect', async () => {
+    const log = makeDeferredActivityLog();
+    const session = createRecoveryNoticeSession();
+    const ack = async (batch: RecoveryBackupNotice[]) => batch;
+
+    // React has committed this snapshot, its effect has not run yet.
+    log.log('UPLOAD', 'before the notice', 'success');
+    const committedBefore = log.commit();
+    session.ingest(makeNotices(1, 'late'), log);
+
+    // The effect runs, twice under StrictMode, with the snapshot from before.
+    await session.flushCommittedAcks(committedBefore, ack);
+    const early = await session.flushCommittedAcks(committedBefore, ack);
+    expect(early).toEqual({ ackedCount: 0, evictedCount: 0, retriableFailure: false });
+    expect(session.getStateSnapshot().overflowCount).toBe(0);
+
+    const res = await session.flushCommittedAcks(log.commit(), ack);
+    expect(res.ackedCount).toBe(1);
+
+    // Known as displayed: the same notice again adds no row.
+    const rows = log.getTotalLogCalls();
+    session.ingest(makeNotices(1, 'late'), log);
+    expect(log.getTotalLogCalls()).toBe(rows);
+  });
+
+  it('writes the overflow summary again after the log has dropped its row', async () => {
+    const log = makeDeferredActivityLog();
+    const session = createRecoveryNoticeSession(1);
+    const ack = async (batch: RecoveryBackupNotice[]) => batch;
+    const summaries = (entries: readonly LogEntry[]) =>
+      entries.filter((e) => e.message.includes('additional preserved backup'));
+
+    session.ingest(makeNotices(3, 'first'), log);
+    await session.flushCommittedAcks(log.commit(), ack);
+    expect(summaries(log.getCommittedEntries())).toHaveLength(1);
+
+    for (let i = 0; i < ACTIVITY_LOG_RING_CAP; i += 1) {
+      log.log('UPLOAD', `AeroCloud upload #${i}`, 'success');
+    }
+    await session.flushCommittedAcks(log.commit(), ack);
+    expect(summaries(log.getCommittedEntries())).toHaveLength(0);
+
+    session.ingest(makeNotices(2, 'second'), log);
+    const shown = summaries(log.commit());
+    expect(shown).toHaveLength(1);
+    expect(shown[0].message).toContain('+4 additional');
+
+    // While its row is there, the summary is updated in place.
+    session.ingest(makeNotices(1, 'third'), log);
+    const updated = summaries(log.commit());
+    expect(updated).toHaveLength(1);
+    expect(updated[0].message).toContain('+5 additional');
   });
 
   it('keeps unconfirmed fallback notices and partial-batch remainders pending for retry without duplicating log rows (P2-2)', async () => {

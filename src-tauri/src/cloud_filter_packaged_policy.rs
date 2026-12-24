@@ -1492,34 +1492,57 @@ pub fn dehydrate_refusal_ntstatus() -> i32 {
     NTSTATUS_CLOUD_FILE_DEHYDRATION_DISALLOWED
 }
 
-/// True when a tree entry must be skipped during registration/sync walks:
-/// symlinks and foreign reparse points, any `desktop.ini`, and internal
-/// download staging/backup sibling artifacts.
+/// True for the reparse tags of the Cloud Files filter: `IO_REPARSE_TAG_CLOUD`
+/// and its fifteen variants, which differ only in the bits of
+/// `IO_REPARSE_TAG_CLOUD_MASK`. The tags of other filters are neighbours in
+/// number (ProjFS is `0x9000001C`), so every other bit must match.
+pub fn is_cloud_files_reparse_tag(tag: u32) -> bool {
+    const IO_REPARSE_TAG_CLOUD: u32 = 0x9000_001A;
+    const IO_REPARSE_TAG_CLOUD_MASK: u32 = 0x0000_F000;
+    tag & !IO_REPARSE_TAG_CLOUD_MASK == IO_REPARSE_TAG_CLOUD
+}
+
+/// True for the `desktop.ini` of the root itself, which carries the icon of the
+/// root and is never synced. One in a subfolder is a file of the user, synced
+/// like any other.
+fn is_root_desktop_ini(relative_path: &str) -> bool {
+    relative_path.eq_ignore_ascii_case("desktop.ini")
+}
+
+/// True when the entry at `relative_path`, from the root, must be skipped
+/// during registration/sync walks: symlinks and foreign reparse points, the
+/// `desktop.ini` of the root, and internal download staging/backup sibling
+/// artifacts.
 pub fn should_skip_tree_entry_for_sync(
-    file_name: &str,
+    relative_path: &str,
     is_symlink_or_foreign_reparse: bool,
 ) -> bool {
+    let file_name = relative_path
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(relative_path);
     is_symlink_or_foreign_reparse
-        || file_name.eq_ignore_ascii_case("desktop.ini")
+        || is_root_desktop_ini(relative_path)
         || is_internal_download_artifact_name(file_name)
 }
 
-/// True when a tree entry must be skipped during Disable / root-move restore
-/// walks: symlinks, foreign reparse points, and `desktop.ini` (handled
-/// separately by content-verified removal). Preserved `.aeroftp_bak_*.aerotmp`
+/// True when the entry at `relative_path`, from the root, must be skipped
+/// during Disable / root-move restore walks: symlinks, foreign reparse points,
+/// and the `desktop.ini` of the root (handled separately by content-verified
+/// removal). Preserved `.aeroftp_bak_*.aerotmp`
 /// and `.aeroftp_dl_*.aerotmp` files are intentionally NOT skipped so any
 /// cloud placeholder tags on recovery copies are reverted cleanly to plain
 /// files before `Unregister`.
 pub fn should_skip_tree_entry_for_restore(
-    file_name: &str,
+    relative_path: &str,
     is_symlink_or_foreign_reparse: bool,
 ) -> bool {
-    is_symlink_or_foreign_reparse || file_name.eq_ignore_ascii_case("desktop.ini")
+    is_symlink_or_foreign_reparse || is_root_desktop_ini(relative_path)
 }
 
 /// Alias for [`should_skip_tree_entry_for_sync`].
-pub fn should_skip_tree_entry(file_name: &str, is_symlink_or_foreign_reparse: bool) -> bool {
-    should_skip_tree_entry_for_sync(file_name, is_symlink_or_foreign_reparse)
+pub fn should_skip_tree_entry(relative_path: &str, is_symlink_or_foreign_reparse: bool) -> bool {
+    should_skip_tree_entry_for_sync(relative_path, is_symlink_or_foreign_reparse)
 }
 
 /// Identity bytes stored on a placeholder: the normalized relative path as
@@ -2062,6 +2085,50 @@ mod tests {
             NTSTATUS_CLOUD_FILE_DEHYDRATION_DISALLOWED
         );
         assert_eq!(dehydrate_refusal_ntstatus(), 0xC000_CF20_u32 as i32);
+    }
+
+    /// A `desktop.ini` in a subfolder is synced, so both walks must see it: the
+    /// first to mark it, the second to give it back as a plain file.
+    #[test]
+    fn only_the_desktop_ini_of_the_root_is_skipped() {
+        for nested in [
+            "photos/desktop.ini",
+            "photos\\Desktop.ini",
+            "a/b/DESKTOP.INI",
+        ] {
+            assert!(!should_skip_tree_entry_for_sync(nested, false), "{nested}");
+            assert!(
+                !should_skip_tree_entry_for_restore(nested, false),
+                "{nested}"
+            );
+        }
+        assert!(should_skip_tree_entry_for_sync("desktop.ini", false));
+        assert!(should_skip_tree_entry_for_restore("Desktop.ini", false));
+        for artifact in ["photos/.aeroftp_dl_1.aerotmp", "a\\.aeroftp_bak_1.aerotmp"] {
+            assert!(
+                should_skip_tree_entry_for_sync(artifact, false),
+                "{artifact}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_cloud_files_tags_are_cloud_placeholders() {
+        for variant in 0..16u32 {
+            assert!(is_cloud_files_reparse_tag(0x9000_001A | variant << 12));
+        }
+        for (other, tag) in [
+            ("projfs", 0x9000_001C_u32),
+            ("projfs tombstone", 0xA000_0022),
+            ("wci", 0x8000_0018),
+            ("wci 1", 0x9000_1018),
+            ("wci link", 0xA000_0027),
+            ("onedrive", 0x8000_0021),
+            ("symlink", 0xA000_000C),
+            ("mount point", 0xA000_0003),
+        ] {
+            assert!(!is_cloud_files_reparse_tag(tag), "{other}");
+        }
     }
 
     #[test]

@@ -82,9 +82,8 @@ pub enum PackagedBadgeCommitOutcome {
 }
 
 /// Leaf-lock ordering gate for packaged badge updates (per canonical root).
-/// Lock order is strictly `PACKAGED_OPS_LOCK -> PACKAGED_BADGE_GATE` and
-/// `BADGE_TRACKER` is never held while acquiring `PACKAGED_BADGE_GATE` or
-/// `PACKAGED_OPS_LOCK`.
+/// Innermost of the global lock order at `PACKAGED_BADGE_COMMIT_LOCK`: no other
+/// lock is taken while `PACKAGED_BADGE_GATE` is held.
 #[derive(Debug, Default, Clone)]
 struct PackagedRootBadgeGateState {
     active_epoch: Option<u64>,
@@ -894,6 +893,10 @@ pub(crate) fn store_packaged_publication(
         return None;
     }
     let canonical_root = crate::cloud_filter_packaged_policy::canonical_packaged_root_key(dir_buf);
+    // The number is given and the tuple stored under one lock: between the two,
+    // a later publication could be stored and then replaced by this older one,
+    // which the gate refuses at the replay.
+    let mut tracker = BADGE_TRACKER.write().unwrap_or_else(|p| p.into_inner());
     let seq = record_packaged_badge_publication_seq(&canonical_root, worker_epoch);
     if seq == 0 {
         return None;
@@ -905,25 +908,20 @@ pub(crate) fn store_packaged_publication(
         state,
         scope: cycle_scope,
     };
-    {
-        let mut tracker = BADGE_TRACKER.write().unwrap_or_else(|p| p.into_inner());
-
-        let paths_to_update: Vec<PathBuf> = tracker
-            .states
-            .keys()
-            .filter(|p| p.starts_with(dir_buf))
-            .cloned()
-            .collect();
-
-        for path in paths_to_update {
-            tracker.set_state(path, state);
-        }
-        // Track the root directory itself so its badge state is known.
-        tracker.set_state(dir_buf.to_path_buf(), state);
-        tracker
-            .packaged_publications
-            .insert(canonical_root, publication.clone());
+    let paths_to_update: Vec<PathBuf> = tracker
+        .states
+        .keys()
+        .filter(|p| p.starts_with(dir_buf))
+        .cloned()
+        .collect();
+    for path in paths_to_update {
+        tracker.set_state(path, state);
     }
+    // Track the root directory itself so its badge state is known.
+    tracker.set_state(dir_buf.to_path_buf(), state);
+    tracker
+        .packaged_publications
+        .insert(canonical_root, publication.clone());
     Some(publication)
 }
 

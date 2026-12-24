@@ -27614,19 +27614,24 @@ static CLOUD_LIFECYCLE_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
 
 /// Hooks injected into [`execute_packaged_root_move_save`] so both production
 /// and cross-platform async orchestration tests run the exact same state machine.
-struct PackagedRootMoveOps<FLoad, FStop, FRestore, FCommit, FRecover> {
+struct PackagedRootMoveOps<FLoad, FStop, FRestore, FCommit, FRecover, FRestart> {
     load_strict: FLoad,
+    /// Stops the worker, and says whether it owes a restart
+    /// ([`StoppedWorker::restart`]), also when the stop is refused.
     stop_worker: FStop,
     restore_old_root: FRestore,
     commit_save: FCommit,
     recover_still_valid_root: FRecover,
+    /// Starts the worker again after a move that failed.
+    restart_after_refusal: FRestart,
 }
 
 /// Orchestrates a packaged (MSIX) AeroCloud settings save when moving or
 /// disabling an active sync root, strictly validating the current on-disk
 /// config before touching the worker or filesystem, completing old-root
 /// restore BEFORE committing the new config, and recovering from the still-
-/// valid on-disk config if the commit fails after restore (Contract C).
+/// valid on-disk config if the commit fails after restore (Contract C). A move
+/// that fails once the worker was asked to stop starts it again, for any error.
 async fn execute_packaged_root_move_save<
     FLoad,
     FStop,
@@ -27637,22 +27642,24 @@ async fn execute_packaged_root_move_save<
     FCommitFut,
     FRecover,
     FRecoverFut,
+    FRestart,
 >(
     config: CloudConfig,
     read_as: CloudConfig,
     is_packaged: bool,
-    ops: PackagedRootMoveOps<FLoad, FStop, FRestore, FCommit, FRecover>,
+    ops: PackagedRootMoveOps<FLoad, FStop, FRestore, FCommit, FRecover, FRestart>,
 ) -> Result<(CloudConfig, bool), String>
 where
     FLoad: Fn() -> Result<CloudConfig, String>,
     FStop: FnOnce() -> FStopFut,
-    FStopFut: std::future::Future<Output = Result<bool, String>>,
+    FStopFut: std::future::Future<Output = (Result<String, String>, Option<u64>)>,
     FRestore: FnOnce(std::path::PathBuf) -> FRestoreFut,
     FRestoreFut: std::future::Future<Output = Result<(), String>>,
     FCommit: FnOnce(CloudConfig, CloudConfig) -> FCommitFut,
     FCommitFut: std::future::Future<Output = Result<CloudConfig, String>>,
     FRecover: FnOnce(CloudConfig, bool) -> FRecoverFut,
     FRecoverFut: std::future::Future<Output = Result<(), String>>,
+    FRestart: FnOnce(u64),
 {
     let PackagedRootMoveOps {
         load_strict,
@@ -27660,6 +27667,7 @@ where
         restore_old_root,
         commit_save,
         recover_still_valid_root,
+        restart_after_refusal,
     } = ops;
     if !is_packaged {
         let saved = commit_save(config, read_as).await?;
@@ -27685,79 +27693,70 @@ where
 
     // Step 2: Suspend worker (outside any config file lock) and fully restore
     // + unregister the ACTUAL on-disk old root BEFORE committing the new path.
-    let was_running = stop_worker().await?;
-    let effective_old_root = stored.local_folder.clone();
-    if let Err(restore_err) = restore_old_root(effective_old_root).await {
-        // Old config is still intact on disk. Re-activate if worker was running
-        // so the user can retry cleanly or click Disable on the intact root,
-        // surfacing any reload or reactivation error alongside `restore_err`.
-        let mut msg = format!(
-            "Previous Cloud Filter sync root restore failed; folder change not saved: {restore_err}"
-        );
-        if was_running {
-            match load_strict() {
-                Ok(still_valid) if still_valid.enabled => {
-                    if let Err(recover_err) = recover_still_valid_root(still_valid, true).await {
+    let (stopped, owed) = stop_worker().await;
+    let moving = async {
+        stopped?;
+        let was_running = owed.is_some();
+        let effective_old_root = stored.local_folder.clone();
+        if let Err(restore_err) = restore_old_root(effective_old_root).await {
+            // Old config is still intact on disk. Re-activate if worker was running
+            // so the user can retry cleanly or click Disable on the intact root,
+            // surfacing any reload or reactivation error alongside `restore_err`.
+            let mut msg = format!(
+                "Previous Cloud Filter sync root restore failed; folder change not saved: {restore_err}"
+            );
+            if was_running {
+                match load_strict() {
+                    Ok(still_valid) if still_valid.enabled => {
+                        if let Err(recover_err) = recover_still_valid_root(still_valid, true).await
+                        {
+                            msg.push_str(&format!(
+                                "; failed to reactivate previous sync root: {recover_err}"
+                            ));
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(reload_err) => {
                         msg.push_str(&format!(
-                            "; failed to reactivate previous sync root: {recover_err}"
+                            "; failed to reload previous cloud config for recovery: {reload_err}"
                         ));
                     }
                 }
-                Ok(_) => {}
-                Err(reload_err) => {
-                    msg.push_str(&format!(
-                        "; failed to reload previous cloud config for recovery: {reload_err}"
-                    ));
-                }
             }
+            return Err(msg);
         }
-        return Err(msg);
-    }
 
-    // Step 3: Commit the new config under the config file lock (which again
-    // validates against any concurrent external edit).
-    match commit_save(config, read_as).await {
-        Ok(saved) => Ok((saved, was_running)),
-        Err(save_err) => {
-            // Save failed AFTER old-root restore succeeded: recover directly
-            // from the still-valid on-disk config (do not rely on WinRT root
-            // enumeration since the old registration was already removed) and
-            // surface any reactivation error together with the save error.
-            match load_strict() {
-                Ok(still_valid) if still_valid.enabled => {
-                    if let Err(recover_err) =
-                        recover_still_valid_root(still_valid, was_running).await
-                    {
+        // Step 3: Commit the new config under the config file lock (which again
+        // validates against any concurrent external edit).
+        match commit_save(config, read_as).await {
+            Ok(saved) => Ok((saved, was_running)),
+            Err(save_err) => {
+                // Save failed AFTER old-root restore succeeded: recover directly
+                // from the still-valid on-disk config (do not rely on WinRT root
+                // enumeration since the old registration was already removed) and
+                // surface any reactivation error together with the save error.
+                match load_strict() {
+                    Ok(still_valid) if still_valid.enabled => {
+                        if let Err(recover_err) =
+                            recover_still_valid_root(still_valid, was_running).await
+                        {
+                            return Err(format!(
+                                "{save_err}; failed to reactivate previous sync root: {recover_err}"
+                            ));
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(reload_err) => {
                         return Err(format!(
-                            "{save_err}; failed to reactivate previous sync root: {recover_err}"
+                            "{save_err}; failed to reload previous cloud config for recovery: {reload_err}"
                         ));
                     }
                 }
-                Ok(_) => {}
-                Err(reload_err) => {
-                    return Err(format!(
-                        "{save_err}; failed to reload previous cloud config for recovery: {reload_err}"
-                    ));
-                }
+                Err(save_err)
             }
-            Err(save_err)
         }
-    }
-}
-
-/// Adapter used by `save_cloud_config_cmd` for stopping background sync before
-/// a packaged root move: ALWAYS invokes `stop_fn` even when
-/// `BACKGROUND_SYNC_RUNNING` is already `false`, so a draining worker handle
-/// retained after an earlier timed-out stop is awaited (or refuses the move)
-/// before touching the old sync root.
-async fn stop_background_sync_for_packaged_root_move<F, Fut>(stop_fn: F) -> Result<bool, String>
-where
-    F: FnOnce() -> Fut,
-    Fut: std::future::Future<Output = Result<String, String>>,
-{
-    let was_running = BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst);
-    stop_fn().await?;
-    Ok(was_running)
+    };
+    close_or_restart_background_sync(owed, moving, restart_after_refusal).await
 }
 
 /// Saves the settings edited from `read_as`, the configuration the settings
@@ -27772,6 +27771,7 @@ async fn save_cloud_config_cmd(
     let old_local_folder = read_as.local_folder.clone();
     let app_for_stop = app.clone();
     let app_for_recover = app.clone();
+    let app_for_restart = app.clone();
 
     let (saved, was_running_before_move) = execute_packaged_root_move_save(
         config,
@@ -27779,10 +27779,9 @@ async fn save_cloud_config_cmd(
         crate::windows_packaging::is_packaged(),
         PackagedRootMoveOps {
             load_strict: cloud_config::load_cloud_config_strict,
-            stop_worker: move || async move {
-                stop_background_sync_for_packaged_root_move(|| stop_background_sync(app_for_stop))
-                    .await
-            },
+            // Always asked, also when no worker runs: one that is still ending
+            // its last transfer refuses the move.
+            stop_worker: move || stop_background_sync_noting_epoch(app_for_stop),
             restore_old_root: |old_root: std::path::PathBuf| async move {
                 #[cfg(windows)]
                 {
@@ -27826,6 +27825,9 @@ async fn save_cloud_config_cmd(
                     let _ = (still_valid, app_for_recover);
                     Ok(())
                 }
+            },
+            restart_after_refusal: move |epoch| {
+                restart_background_sync_after_refusal(app_for_restart, epoch)
             },
         },
     )
@@ -28855,15 +28857,15 @@ async fn release_cloud_filter_roots(local_folder: std::path::PathBuf) -> Result<
     Ok(())
 }
 
-/// Runs `closing`, all that a Disable does once the worker is stopped. When it
-/// fails, for any reason, the worker starts again with `restart`, if `stopped`
-/// says it owes one. One place for every error, so a step added to `closing`
-/// cannot leave AeroCloud on and stopped.
-async fn close_or_restart_background_sync(
+/// Runs `closing`, all that a Disable or a move of the root does once the worker
+/// is stopped. When it fails, for any reason, the worker starts again with
+/// `restart`, if `stopped` says it owes one. One place for every error, so a step
+/// added to `closing` cannot leave AeroCloud on and stopped.
+async fn close_or_restart_background_sync<T>(
     stopped: Option<u64>,
-    closing: impl std::future::Future<Output = Result<(), String>>,
+    closing: impl std::future::Future<Output = Result<T, String>>,
     restart: impl FnOnce(u64),
-) -> Result<(), String> {
+) -> Result<T, String> {
     let closed = closing.await;
     if let (Err(_), Some(epoch)) = (&closed, stopped) {
         restart(epoch);
@@ -31514,6 +31516,101 @@ mod background_sync_quit_guard_tests {
         transfer.notify_one();
         assert!(restarted(recovery).await, "sync stayed stopped");
         assert!(BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst));
+        stop_what_runs().await;
+    }
+
+    /// `stop_background_sync_noting_epoch`, on the worker alone.
+    async fn stop_for_a_move(
+        timeout: std::time::Duration,
+    ) -> (Result<String, String>, Option<u64>) {
+        let stop = stop_background_sync_worker(timeout).await;
+        let answer = match stop.state {
+            StopWorkerState::StillDraining => Err("Background sync is still stopping".to_string()),
+            _ => Ok("Stopped".to_string()),
+        };
+        (answer, stop.restart)
+    }
+
+    /// Moves the packaged root from `/old` to `/new` with the real stop. The
+    /// second value is the restart the failed move asked for.
+    async fn move_the_root(
+        timeout: std::time::Duration,
+        restored: Result<(), String>,
+    ) -> (
+        Result<(CloudConfig, bool), String>,
+        Option<tokio::task::JoinHandle<bool>>,
+    ) {
+        let folder = |folder: &str| CloudConfig {
+            enabled: true,
+            local_folder: folder.into(),
+            ..CloudConfig::default()
+        };
+        let mut recovery = None;
+        let moved = execute_packaged_root_move_save(
+            folder("/new"),
+            folder("/old"),
+            true,
+            PackagedRootMoveOps {
+                load_strict: || Ok(folder("/old")),
+                stop_worker: || stop_for_a_move(timeout),
+                restore_old_root: |_| async { restored },
+                commit_save: |config, _| async { Ok(config) },
+                recover_still_valid_root: |_, _| async { Err("not registered".to_string()) },
+                restart_after_refusal: |epoch| {
+                    recovery = Some(recover_with_an_idle_worker(&EXITING, &EXIT_ACTIVE, epoch));
+                },
+            },
+        )
+        .await;
+        (moved, recovery)
+    }
+
+    /// The stop of a move gives up on a transfer that takes too long, but the
+    /// worker was told to stop all the same: it must start again once it ends.
+    #[tokio::test]
+    async fn a_root_move_refused_by_a_long_transfer_restarts_the_worker() {
+        let _serial = TEST_SERIALIZE.lock().await;
+        as_at_startup().await;
+        let transfer = worker_with_a_transfer().await;
+        let (moved, recovery) = move_the_root(std::time::Duration::from_millis(30), Ok(())).await;
+        assert!(moved.unwrap_err().contains("still stopping"));
+        transfer.notify_one();
+        assert!(restarted(recovery).await);
+        assert_eq!(*restart_owed(), None);
+        stop_what_runs().await;
+    }
+
+    /// The old root is not given back and its recovery fails too: AeroCloud is
+    /// still on, so the worker still starts again.
+    #[tokio::test]
+    async fn a_root_move_whose_recovery_fails_restarts_the_worker() {
+        let _serial = TEST_SERIALIZE.lock().await;
+        as_at_startup().await;
+        worker_with_a_transfer().await.notify_one();
+        let locked = Err("desktop.ini locked".to_string());
+        let (moved, recovery) = move_the_root(std::time::Duration::from_secs(5), locked).await;
+        assert!(moved.unwrap_err().contains("desktop.ini locked"));
+        assert!(restarted(recovery).await);
+        stop_what_runs().await;
+    }
+
+    /// A refused Disable still owes a restart when the root is moved. The stop
+    /// of the move cancels that recovery, so the move takes the restart over,
+    /// though no worker runs at that moment.
+    #[tokio::test]
+    async fn a_root_move_takes_over_the_restart_a_refused_disable_owes() {
+        let _serial = TEST_SERIALIZE.lock().await;
+        as_at_startup().await;
+        let transfer = worker_with_a_transfer().await;
+        let owed_by_the_disable = refused_disable().await;
+        assert!(owed_by_the_disable.is_some());
+        assert!(!BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst));
+        transfer.notify_one();
+        let (moved, recovery) = move_the_root(std::time::Duration::from_secs(5), Ok(())).await;
+        let (_, restart_on_the_new_root) = moved.unwrap();
+        assert!(restart_on_the_new_root);
+        assert!(recovery.is_none());
+        assert!(!restarted(owed_by_the_disable).await);
         stop_what_runs().await;
     }
 
@@ -34269,7 +34366,7 @@ mod background_sync_quit_guard_tests {
             true,
             PackagedRootMoveOps {
                 load_strict: move || Ok(s1.lock().unwrap().clone()),
-                stop_worker: || async { Ok(true) },
+                stop_worker: || async { (Ok(String::new()), Some(1)) },
                 restore_old_root: move |old_root: PathBuf| {
                     let r = Arc::clone(&r1);
                     async move {
@@ -34291,6 +34388,7 @@ mod background_sync_quit_guard_tests {
                         Ok(())
                     }
                 },
+                restart_after_refusal: |_| {},
             },
         )
         .await
@@ -34316,7 +34414,7 @@ mod background_sync_quit_guard_tests {
             true,
             PackagedRootMoveOps {
                 load_strict: move || Ok(s1b.lock().unwrap().clone()),
-                stop_worker: || async { Ok(true) },
+                stop_worker: || async { (Ok(String::new()), Some(1)) },
                 restore_old_root: |_old: PathBuf| async { Ok(()) },
                 commit_save: move |cfg: CloudConfig, _read_as: CloudConfig| {
                     let s = Arc::clone(&s1c);
@@ -34326,6 +34424,7 @@ mod background_sync_quit_guard_tests {
                     }
                 },
                 recover_still_valid_root: |_cfg: CloudConfig, _restart: bool| async { Ok(()) },
+                restart_after_refusal: |_| {},
             },
         )
         .await
@@ -34345,7 +34444,7 @@ mod background_sync_quit_guard_tests {
             true,
             PackagedRootMoveOps {
                 load_strict: move || Ok(s2a.lock().unwrap().clone()),
-                stop_worker: || async { Ok(true) },
+                stop_worker: || async { (Ok(String::new()), Some(1)) },
                 restore_old_root: |_old: PathBuf| async { Ok(()) },
                 commit_save: |_cfg: CloudConfig, _read_as: CloudConfig| async {
                     Err("disk full during config write".to_string())
@@ -34357,6 +34456,7 @@ mod background_sync_quit_guard_tests {
                         Err("WinRT reactivate failed".to_string())
                     }
                 },
+                restart_after_refusal: |_| {},
             },
         )
         .await
@@ -34385,12 +34485,13 @@ mod background_sync_quit_guard_tests {
                         }
                     }
                 },
-                stop_worker: || async { Ok(true) },
+                stop_worker: || async { (Ok(String::new()), Some(1)) },
                 restore_old_root: |_old: PathBuf| async {
                     Err("desktop.ini locked during restore".to_string())
                 },
                 commit_save: |cfg: CloudConfig, _read_as: CloudConfig| async { Ok(cfg) },
                 recover_still_valid_root: |_cfg: CloudConfig, _restart: bool| async { Ok(()) },
+                restart_after_refusal: |_| {},
             },
         )
         .await
@@ -34410,7 +34511,7 @@ mod background_sync_quit_guard_tests {
             true,
             PackagedRootMoveOps {
                 load_strict: || Ok(make_cfg("/old/root")),
-                stop_worker: || async { Ok(true) },
+                stop_worker: || async { (Ok(String::new()), Some(1)) },
                 restore_old_root: |_old: PathBuf| async {
                     Err("placeholder revert denied".to_string())
                 },
@@ -34418,6 +34519,7 @@ mod background_sync_quit_guard_tests {
                 recover_still_valid_root: |_cfg: CloudConfig, _restart: bool| async {
                     Err("worker restart failed after restore error".to_string())
                 },
+                restart_after_refusal: |_| {},
             },
         )
         .await
@@ -34431,9 +34533,8 @@ mod background_sync_quit_guard_tests {
             "{err_reactivate}"
         );
 
-        // 2c. N2 + R3-5 regression: exercise the REAL root-move stop adapter
-        //     (`stop_background_sync_for_packaged_root_move`) through
-        //     `execute_packaged_root_move_save` when `BACKGROUND_SYNC_RUNNING`
+        // 2c. N2 + R3-5 regression: exercise the REAL stop of the worker
+        //     through `execute_packaged_root_move_save` when `BACKGROUND_SYNC_RUNNING`
         //     is false (e.g. after a prior timed-out stop) while an unfinished
         //     draining worker handle is still held. The move MUST be refused
         //     and `restore_old_root` MUST NOT be called.
@@ -34460,18 +34561,7 @@ mod background_sync_quit_guard_tests {
                 PackagedRootMoveOps {
                     load_strict: || Ok(make_cfg("/old/root")),
                     stop_worker: move || async move {
-                        stop_background_sync_for_packaged_root_move(|| async {
-                            let state = stop_background_sync_worker_state(
-                                std::time::Duration::from_millis(30),
-                            )
-                            .await;
-                            if state == StopWorkerState::StillDraining {
-                                Err("Background sync is still stopping".to_string())
-                            } else {
-                                Ok("Stopped".to_string())
-                            }
-                        })
-                        .await
+                        stop_for_a_move(std::time::Duration::from_millis(30)).await
                     },
                     restore_old_root: move |_old: PathBuf| {
                         let rs = Arc::clone(&restores_drain_c);
@@ -34488,6 +34578,7 @@ mod background_sync_quit_guard_tests {
                         }
                     },
                     recover_still_valid_root: |_cfg: CloudConfig, _restart: bool| async { Ok(()) },
+                    restart_after_refusal: |_| {},
                 },
             )
             .await
@@ -34533,7 +34624,7 @@ mod background_sync_quit_guard_tests {
                     let st = Arc::clone(&st3);
                     async move {
                         st.fetch_add(1, Ordering::SeqCst);
-                        Ok(true)
+                        (Ok(String::new()), Some(1))
                     }
                 },
                 restore_old_root: move |_old: PathBuf| {
@@ -34545,6 +34636,7 @@ mod background_sync_quit_guard_tests {
                 },
                 commit_save: |cfg: CloudConfig, _read_as: CloudConfig| async { Ok(cfg) },
                 recover_still_valid_root: |_cfg: CloudConfig, _restart: bool| async { Ok(()) },
+                restart_after_refusal: |_| {},
             },
         )
         .await;
@@ -35331,6 +35423,31 @@ mod background_sync_quit_guard_tests {
             scope.verified_entries.is_empty(),
             "post-registration replay must observe empty verified_entries on shared Pending root"
         );
+    }
+
+    /// Two cycles publish on the same root at once. The one stored for the
+    /// replay is the last one numbered, or the gate refuses the replay and the
+    /// folder keeps the state from before.
+    #[test]
+    fn the_publication_kept_for_the_replay_is_the_last_one_numbered() {
+        let root = tempfile::tempdir().unwrap();
+        let epoch = sync_badge::current_packaged_stop_epoch_barrier() + 1_000_000;
+        let together = std::sync::Barrier::new(8);
+        for round in 0..500 {
+            let publish = || {
+                together.wait();
+                let state = sync_badge::SyncBadgeState::Synced;
+                sync_badge::store_packaged_publication(root.path(), state, Some(epoch), None)
+                    .expect("the epoch is current")
+                    .seq
+            };
+            let last = std::thread::scope(|scope| {
+                let threads: Vec<_> = (0..8).map(|_| scope.spawn(publish)).collect();
+                threads.into_iter().map(|t| t.join().unwrap()).max()
+            });
+            let kept = sync_badge::latest_packaged_publication_for_test(root.path());
+            assert_eq!(kept.map(|kept| kept.seq), last, "round {round}");
+        }
     }
 }
 

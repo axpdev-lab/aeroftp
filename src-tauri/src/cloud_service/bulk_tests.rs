@@ -939,3 +939,26 @@ async fn bulk_download_never_certifies_post_transfer_path_read() {
         "bulk download must not certify files from post-transfer path reads"
     );
 }
+
+/// A packaged build installs every download through the guarded single-file
+/// path, so nothing of it is handed to the native bulk. A new file is the case
+/// the bulk would take: the unguarded service shows that it does.
+#[tokio::test]
+async fn a_guarded_download_never_goes_through_the_bulk() {
+    for guarded in [false, true] {
+        let local = tempfile::tempdir().unwrap();
+        let mut provider = BulkMemory::new(true);
+        let rows: Vec<_> = ["one.txt", "two.txt"]
+            .iter()
+            .map(|rel| changed_on_the_server(&provider, local.path(), rel, None))
+            .collect();
+        let mut svc = CloudService::new();
+        svc.force_packaged_download_guard = guarded;
+        let outcomes = cycle_of(&svc, &mut provider, &config(local.path()), &rows).await;
+        assert!(outcomes
+            .iter()
+            .all(|o| matches!(o, Ok(SyncAction::Download))));
+        assert_eq!(provider.remote().bulk_downloads.is_empty(), guarded);
+        assert_eq!(provider.remote().singles.len(), if guarded { 2 } else { 0 });
+    }
+}

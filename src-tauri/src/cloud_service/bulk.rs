@@ -116,7 +116,7 @@ impl CloudService {
             // single-file path (unpackaged MSI/NSIS/portable remains unchanged).
             SyncAction::Download
                 if download
-                    && !crate::windows_packaging::is_packaged()
+                    && !self.use_packaged_download_guard()
                     && comparison.remote_info.is_some() =>
             {
                 Some(false)

@@ -26,14 +26,40 @@ export const MAX_RECOVERY_NOTICES_PER_WINDOW = 200;
 
 export const DEFAULT_ACK_RETRY_DELAY_MS = 5000;
 
-interface TrackedNotice {
-  notice: RecoveryBackupNotice;
+type CommittedEntries = readonly Pick<LogEntry, 'id'>[];
+
+/** A row this session wrote in the activity log. */
+interface TrackedRow {
   entryId: string;
-  /**
-   * True until a post-React-commit `flushCommittedAcks` call has observed a
-   * committed `activityLog.entries` snapshot after this row was logged.
-   */
+  /** True until a committed `activityLog.entries` snapshot contained the row. */
   awaitingCommit: boolean;
+  /** The first committed snapshot without the row, while it awaits its commit. */
+  absentFrom: CommittedEntries | null;
+}
+
+interface TrackedNotice extends TrackedRow {
+  notice: RecoveryBackupNotice;
+}
+
+/**
+ * True when the log no longer holds `row`. A row logged after React committed a
+ * snapshot, but before the effect of that commit ran, is missing from it and
+ * comes with the next one: a row never seen yet is gone only when a second
+ * snapshot misses it too.
+ */
+function isRowGone(
+  row: TrackedRow,
+  committed: CommittedEntries,
+  presentIds: ReadonlySet<string>
+): boolean {
+  if (presentIds.has(row.entryId)) {
+    row.awaitingCommit = false;
+    row.absentFrom = null;
+    return false;
+  }
+  if (!row.awaitingCommit) return true;
+  row.absentFrom ??= committed;
+  return row.absentFrom !== committed;
 }
 
 export interface IngestResult {
@@ -74,7 +100,7 @@ export interface RecoveryNoticeSession {
    * fallback notices) are retained for retry without duplicating log rows.
    */
   flushCommittedAcks: (
-    committedEntries: readonly Pick<LogEntry, 'id'>[],
+    committedEntries: CommittedEntries,
     ackFn: AckRecoveryNoticesFn
   ) => Promise<FlushAckResult>;
 
@@ -85,7 +111,7 @@ export interface RecoveryNoticeSession {
    * React commits `setEntries` can never misclassify brand-new rows as evicted.
    */
   retryCommittedAcks: (
-    committedEntries: readonly Pick<LogEntry, 'id'>[],
+    committedEntries: CommittedEntries,
     ackFn: AckRecoveryNoticesFn
   ) => Promise<FlushAckResult>;
 
@@ -112,11 +138,11 @@ export interface RecoveryNoticeAckDriver {
   activate: () => void;
   /** Called strictly from `useEffect([activityLog.entries])` after React commits. */
   onCommittedEntries: (
-    committedEntries: readonly Pick<LogEntry, 'id'>[]
+    committedEntries: CommittedEntries
   ) => Promise<FlushAckResult>;
   /** Called when `ingest()` re-queued already-committed notices without adding rows. */
   onRequeuedCommitted: (
-    committedEntries: readonly Pick<LogEntry, 'id'>[]
+    committedEntries: CommittedEntries
   ) => Promise<FlushAckResult>;
   /** Cancel any scheduled retry timer and stop future scheduling on unmount ONLY. */
   dispose: () => void;
@@ -136,20 +162,24 @@ export function createRecoveryNoticeSession(
   const pendingAckByKey = new Map<string, TrackedNotice>();
   const inFlightAckKeys = new Set<string>();
   const overflowKeys = new Set<string>();
-  let overflowSummaryEntryId: string | null = null;
+  let overflowSummary: TrackedRow | null = null;
 
   const updateOverflowSummary = (
     activityLog: Pick<ActivityLogContextValue, 'log' | 'updateEntry'>
   ) => {
     if (overflowKeys.size === 0) return;
     const msg = `AeroCloud recovery: +${overflowKeys.size} additional preserved backup notice(s) remain pending and will appear on next view`;
-    if (overflowSummaryEntryId) {
-      activityLog.updateEntry(overflowSummaryEntryId, {
+    if (overflowSummary) {
+      activityLog.updateEntry(overflowSummary.entryId, {
         status: 'success',
         message: msg,
       });
     } else {
-      overflowSummaryEntryId = activityLog.log('INFO', msg, 'success');
+      overflowSummary = {
+        entryId: activityLog.log('INFO', msg, 'success'),
+        awaitingCommit: true,
+        absentFrom: null,
+      };
     }
   };
 
@@ -214,6 +244,7 @@ export function createRecoveryNoticeSession(
           notice,
           entryId,
           awaitingCommit: true,
+          absentFrom: null,
         };
         displayedByKey.set(key, tracked);
         pendingAckByKey.set(key, tracked);
@@ -235,14 +266,22 @@ export function createRecoveryNoticeSession(
   };
 
   const flushInternal = async (
-    committedEntries: readonly Pick<LogEntry, 'id'>[],
+    committedEntries: CommittedEntries,
     ackFn: AckRecoveryNoticesFn,
     includeAwaitingCommit: boolean
   ): Promise<FlushAckResult> => {
-    if (pendingAckByKey.size === 0) {
+    if (pendingAckByKey.size === 0 && !overflowSummary) {
       return { ackedCount: 0, evictedCount: 0, retriableFailure: false };
     }
     const presentIds = new Set(committedEntries.map((entry) => entry.id));
+    // The retry has no new commit to look at, so it says nothing of a new row.
+    if (
+      overflowSummary &&
+      (includeAwaitingCommit || !overflowSummary.awaitingCommit) &&
+      isRowGone(overflowSummary, committedEntries, presentIds)
+    ) {
+      overflowSummary = null;
+    }
     const batchKeys: string[] = [];
     const batchNotices: RecoveryBackupNotice[] = [];
     let evictedCount = 0;
@@ -256,7 +295,7 @@ export function createRecoveryNoticeSession(
         // Wait for the React post-commit effect before checking presence.
         continue;
       }
-      if (!presentIds.has(tracked.entryId)) {
+      if (isRowGone(tracked, committedEntries, presentIds)) {
         // Evicted from the 500-entry activity log ring buffer before ACK:
         // do NOT acknowledge it so it remains pending in SQLite for future view.
         pendingAckByKey.delete(key);
@@ -265,7 +304,10 @@ export function createRecoveryNoticeSession(
         evictedCount += 1;
         continue;
       }
-      tracked.awaitingCommit = false;
+      if (tracked.awaitingCommit) {
+        // Not in this snapshot, but logged after it: the next one decides.
+        continue;
+      }
       batchKeys.push(key);
       batchNotices.push(tracked.notice);
       inFlightAckKeys.add(key);
@@ -372,7 +414,7 @@ export function createRecoveryNoticeAckDriver(
 
   let disposed = false;
   let retryTimer: ReturnType<typeof setTimeout> | null = null;
-  let latestEntries: readonly Pick<LogEntry, 'id'>[] = [];
+  let latestEntries: CommittedEntries = [];
 
   const clearRetryTimer = () => {
     if (retryTimer !== null) {

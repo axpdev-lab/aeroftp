@@ -63,7 +63,6 @@ use windows::Win32::System::Ioctl::{
     USN_RECORD_V2, USN_RECORD_V3,
 };
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
-use windows::Win32::System::SystemServices::IO_REPARSE_TAG_CLOUD;
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::UI::Shell::{SHChangeNotify, SHCNE_UPDATEITEM, SHCNF_PATHW};
@@ -72,8 +71,8 @@ use crate::cloud_filter_packaged_policy::{
     build_desktop_ini, canonical_packaged_root_key, classify_packaged_root,
     combine_packaged_tree_sync_dispositions_iter, convert_hr_disposition,
     convert_placeholder_flags, decide_packaged_unregister_candidate, dehydrate_refusal_ntstatus,
-    desktop_ini_handle_metadata_is_safe, effective_exclude_patterns, is_our_desktop_ini_bytes,
-    is_safe_verified_relative_path, load_packaged_root_exclusions_strict,
+    desktop_ini_handle_metadata_is_safe, effective_exclude_patterns, is_cloud_files_reparse_tag,
+    is_our_desktop_ini_bytes, is_safe_verified_relative_path, load_packaged_root_exclusions_strict,
     normalize_windows_file_attributes, packaged_profile_hash, packaged_sync_root_id,
     packaged_sync_root_policies, packaged_tree_path_disposition, packaged_tree_sync_disposition,
     pin_reset_hr_is_benign, placeholder_identity_bytes, provider_status_for_badge_state,
@@ -96,7 +95,6 @@ use crate::cloud_filter_policy::{
 use crate::sync_badge::{PackagedBadgeCommitOutcome, PackagedBadgePublication, SyncBadgeState};
 
 const MAX_SYNC_ROOT_IDENTITY: u32 = 64 * 1024;
-const CLOUD_REPARSE_TAG_FAMILY_MASK: u32 = 0xFFFF_0000;
 
 /// Serializes every query/guard/mutation sequence in this module.
 static PACKAGED_OPS_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
@@ -586,9 +584,7 @@ fn read_handle_proof_with(
             )
             .ok()?;
         }
-        if (tag_info.ReparseTag & CLOUD_REPARSE_TAG_FAMILY_MASK)
-            != (IO_REPARSE_TAG_CLOUD & CLOUD_REPARSE_TAG_FAMILY_MASK)
-        {
+        if !is_cloud_files_reparse_tag(tag_info.ReparseTag) {
             // Foreign reparse point (symlink, junction, mount point): refuse.
             return None;
         }
@@ -1848,10 +1844,6 @@ fn update_provider_status(key: CF_CONNECTION_KEY, status: u32) -> Result<(), Str
     }
 }
 
-fn is_cloud_reparse_tag(tag: u32) -> bool {
-    tag & CLOUD_REPARSE_TAG_FAMILY_MASK == IO_REPARSE_TAG_CLOUD & CLOUD_REPARSE_TAG_FAMILY_MASK
-}
-
 fn reparse_tag(path: &Path) -> Result<u32, String> {
     let handle = open_existing_handle(path, FILE_READ_ATTRIBUTES.0, FILE_FLAG_OPEN_REPARSE_POINT)?;
     let mut info = FILE_ATTRIBUTE_TAG_INFO::default();
@@ -1875,9 +1867,10 @@ enum TreeWalkMode {
     Restore,
 }
 
-/// Classifies one entry without following it. Cloud placeholders are accepted
-/// only when their containing root file id is the root being processed.
+/// Classifies one entry of `root` without following it. Cloud placeholders are
+/// accepted only when their containing root file id is the root being processed.
 fn classify_tree_entry(
+    root: &Path,
     path: &Path,
     root_file_id: i64,
     mode: TreeWalkMode,
@@ -1887,11 +1880,7 @@ fn classify_tree_entry(
     let _exposed = ExposedPlaceholders::on_this_thread()?;
     let metadata = std::fs::symlink_metadata(path)
         .map_err(|e| format!("symlink_metadata failed for {path:?}: {e}"))?;
-    let file_name = path
-        .file_name()
-        .unwrap_or(path.as_os_str())
-        .to_string_lossy()
-        .into_owned();
+    let relative = relative_identity_path(root, path);
     let attributes = file_attributes(path)?;
     let is_reparse = attributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0;
     let mut is_symlink_or_foreign = metadata.file_type().is_symlink();
@@ -1899,7 +1888,7 @@ fn classify_tree_entry(
 
     if is_reparse {
         let tag = reparse_tag(path)?;
-        if is_cloud_reparse_tag(tag) {
+        if is_cloud_files_reparse_tag(tag) {
             match query_sync_root_by_path(path)? {
                 Some(info) if path_is_the_root_itself(info.root_file_id, root_file_id) => {
                     is_placeholder = true;
@@ -1912,9 +1901,9 @@ fn classify_tree_entry(
     }
 
     let skip = match mode {
-        TreeWalkMode::Sync => should_skip_tree_entry_for_sync(&file_name, is_symlink_or_foreign),
+        TreeWalkMode::Sync => should_skip_tree_entry_for_sync(&relative, is_symlink_or_foreign),
         TreeWalkMode::Restore => {
-            should_skip_tree_entry_for_restore(&file_name, is_symlink_or_foreign)
+            should_skip_tree_entry_for_restore(&relative, is_symlink_or_foreign)
         }
     };
     if skip {
@@ -1948,7 +1937,7 @@ fn collect_tree_entries(
         for item in read_dir {
             let item = item.map_err(|e| format!("read_dir entry failed for {directory:?}: {e}"))?;
             let path = item.path();
-            if let Some(entry) = classify_tree_entry(&path, root_file_id, mode)? {
+            if let Some(entry) = classify_tree_entry(sync_root, &path, root_file_id, mode)? {
                 let disposition = match filter {
                     Some(f) => f.disposition(sync_root, &entry.path, entry.is_dir),
                     None => PackagedTreeSyncDisposition::Include,
@@ -3328,7 +3317,7 @@ fn ancestors_within_sync_root_are_safe(
             break;
         }
         current.push(segment);
-        match classify_tree_entry(&current, root_file_id, TreeWalkMode::Sync)? {
+        match classify_tree_entry(root, &current, root_file_id, TreeWalkMode::Sync)? {
             Some(entry) if entry.is_dir => {}
             _ => return Ok(false),
         }
@@ -3596,7 +3585,7 @@ pub fn set_packaged_file_state(
     if !ancestors_within_sync_root_are_safe(&root, path, root_identity.1)? {
         return Ok(());
     }
-    let Some(entry) = classify_tree_entry(path, root_identity.1, TreeWalkMode::Sync)? else {
+    let Some(entry) = classify_tree_entry(&root, path, root_identity.1, TreeWalkMode::Sync)? else {
         return Ok(());
     };
     let filter = CombinedSyncTreeFilter::load(&root, None)?;
@@ -4688,7 +4677,7 @@ mod windows_tests {
             open_existing_handle(&file, FILE_READ_ATTRIBUTES.0, FILE_FLAG_OPEN_REPARSE_POINT)
                 .unwrap();
         let read = || {
-            let walked = classify_tree_entry(&file, root_id, TreeWalkMode::Restore);
+            let walked = classify_tree_entry(dir.path(), &file, root_id, TreeWalkMode::Restore);
             let (_, _, is_placeholder) = read_handle_proof(handle.0).unwrap();
             (walked.is_ok(), is_placeholder)
         };
