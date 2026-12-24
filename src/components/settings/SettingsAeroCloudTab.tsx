@@ -34,10 +34,13 @@ interface CloudConfig {
   public_url_base: string | null;
   protocol_type: string;
   last_sync: string | null;
+  /** The setup these folders belong to, set by the backend alone. It goes back
+   *  with every save: one from a setup replaced since is refused. */
+  setup_id?: string | null;
 }
 
 interface CloudSyncStatus {
-  state: string;
+  type: string;
   last_sync?: string;
   error?: string;
   files_synced?: number;
@@ -158,7 +161,10 @@ export const SettingsAeroCloudTab: React.FC<SettingsAeroCloudTabProps> = ({
     setSyncing(true);
     try {
       await invoke('trigger_cloud_sync');
+      const asked = configOperation.current;
       const st = await invoke<CloudSyncStatus>('get_cloud_status').catch(() => null);
+      // Paused or resumed meanwhile: the reply is of before.
+      if (asked !== configOperation.current) return;
       setStatus(st);
     } catch (e) {
       console.error('Sync trigger failed:', e);
@@ -175,6 +181,10 @@ export const SettingsAeroCloudTab: React.FC<SettingsAeroCloudTabProps> = ({
       const cmd = running ? 'resume_aerocloud' : 'pause_aerocloud';
       const result = await invoke<CloudConfig>(cmd);
       if (asked !== configOperation.current) return;
+      // A status read before the toggle, or while it was pending, is of
+      // before: `config.paused` now says it.
+      configOperation.current++;
+      setStatus(null);
       setConfig(result);
       setReadAs(result);
     } catch (e) {
@@ -224,14 +234,14 @@ export const SettingsAeroCloudTab: React.FC<SettingsAeroCloudTabProps> = ({
   }
 
   const isPaused = Boolean(config.paused);
-  const syncStateLabel = status?.state === 'syncing' ? t('cloud.syncing') || 'Syncing...'
-    : isPaused || status?.state === 'paused' ? t('cloud.paused') || 'Paused'
-    : status?.state === 'error' ? t('cloud.error') || 'Error'
+  const syncStateLabel = status?.type === 'syncing' ? t('cloud.syncing') || 'Syncing...'
+    : isPaused || status?.type === 'paused' ? t('cloud.paused') || 'Paused'
+    : status?.type === 'error' ? t('cloud.error') || 'Error'
     : t('cloud.idle') || 'Idle';
 
-  const syncStateColor = status?.state === 'syncing' ? 'text-cyan-500'
-    : status?.state === 'error' ? 'text-red-500'
-    : isPaused || status?.state === 'paused' ? 'text-amber-500'
+  const syncStateColor = status?.type === 'syncing' ? 'text-cyan-500'
+    : status?.type === 'error' ? 'text-red-500'
+    : isPaused || status?.type === 'paused' ? 'text-amber-500'
     : 'text-green-500';
 
   const isHours = config.sync_interval_secs >= 3600;
