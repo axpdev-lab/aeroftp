@@ -33,6 +33,14 @@ pub struct CloudPathPair {
     #[serde(default)]
     pub server_profile: String,
 
+    /// As [`CloudConfig::server_profile_id`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_profile_id: Option<String>,
+
+    /// As [`CloudConfig::account`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+
     /// "ftp", "sftp", "mega", etc. Resolved at sync time for CLI-created pairs.
     #[serde(default = "default_protocol_type")]
     pub protocol_type: String,
@@ -104,6 +112,8 @@ impl CloudPathPair {
             remote_path: legacy.remote_folder.clone(),
             enabled: legacy.enabled,
             server_profile: legacy.server_profile.clone(),
+            server_profile_id: legacy.server_profile_id.clone(),
+            account: legacy.account.clone(),
             protocol_type: legacy.protocol_type.clone(),
             connection_params: legacy.connection_params.clone(),
             sync_direction: legacy.sync_direction,
@@ -131,6 +141,8 @@ impl CloudPathPair {
             local_folder: self.local_path.clone(),
             remote_folder: self.remote_path.clone(),
             server_profile: self.server_profile.clone(),
+            server_profile_id: self.server_profile_id.clone(),
+            account: self.account.clone(),
             sync_interval_secs: 86400,
             sync_on_change: true,
             sync_on_startup: false,
@@ -518,6 +530,14 @@ pub fn pairs_save(
         if moved {
             pair.last_sync = None;
         }
+        // The account and the id recorded since the read stay with the
+        // profile they are of; an edit that chose another, or that turned on a
+        // pair whose account was not known, brings its own.
+        let given = pair.account != read.account && now.account == read.account;
+        if read.server_profile == pair.server_profile && !given {
+            pair.server_profile_id = now.server_profile_id.clone();
+            pair.account = now.account.clone();
+        }
         let (Ok(read), Ok(now), Ok(mut edited)) = (
             serde_json::to_value(read),
             serde_json::to_value(now),
@@ -635,6 +655,8 @@ pub fn new_cloud_path_pair(
         remote_path: remote,
         enabled: true,
         server_profile: profile,
+        server_profile_id: None,
+        account: None,
         protocol_type: default_protocol_type(),
         connection_params: serde_json::Value::Null,
         sync_direction: CompareDirection::Bidirectional,
@@ -935,6 +957,8 @@ mod tests {
             remote_path: "/r1".into(),
             enabled: true,
             server_profile: "p".into(),
+            server_profile_id: None,
+            account: None,
             protocol_type: "ftp".into(),
             connection_params: serde_json::Value::Null,
             sync_direction: CompareDirection::Bidirectional,

@@ -17144,6 +17144,7 @@ async fn cmd_aerocloud_sync(cli: &Cli, dry_run: bool, format: OutputFormat) -> i
             }
         }
         Err(e) => {
+            let e = ftp_client_gui_lib::cloud_account::cli_text(&e);
             print_error(format, &format!("sync failed: {e}"), 4);
             4
         }
@@ -17224,6 +17225,15 @@ async fn cmd_aerocloud(cli: &Cli, command: &AeroCloudCommands, format: OutputFor
                 }
             }
 
+            // A setup saved before accounts were recorded takes its own first,
+            // so the edit below moves it only if it chooses another.
+            let store = profile.as_ref().and_then(|_| open_vault(cli).ok());
+            if let Some(store) = &store {
+                if let Err(e) = ftp_client_gui_lib::cloud_account::record_known_accounts(store) {
+                    print_error(format, &e, 11);
+                    return 11;
+                }
+            }
             let read_as = match cloud_config::load_cloud_config_strict() {
                 Ok(config) => config,
                 Err(e) => {
@@ -17253,9 +17263,9 @@ async fn cmd_aerocloud(cli: &Cli, command: &AeroCloudCommands, format: OutputFor
                 // here, the name alone is stored and resolved by the sync, so
                 // this improves the stored truth without becoming a new way to
                 // fail `set`.
-                if let Ok(store) = open_vault(cli) {
+                if let Some(store) = &store {
                     if let Ok(profiles) =
-                        ftp_client_gui_lib::user_partitions::mcp_list_active_server_profiles(&store)
+                        ftp_client_gui_lib::user_partitions::mcp_list_active_server_profiles(store)
                     {
                         let field = |p: &serde_json::Value, key: &str| {
                             p.get(key).and_then(|v| v.as_str()).map(str::to_string)
@@ -17291,6 +17301,12 @@ async fn cmd_aerocloud(cli: &Cli, command: &AeroCloudCommands, format: OutputFor
                             }
                         }
                     }
+                }
+                // The profile is one of the active account's list.
+                if let Err(e) = ftp_client_gui_lib::cloud_account::bind_to_active(None, &mut config)
+                {
+                    print_error(format, &e, 5);
+                    return 5;
                 }
                 changed = true;
             }
@@ -17499,7 +17515,16 @@ async fn cmd_aerocloud_pair(cli: &Cli, command: &PairCommands, format: OutputFor
             // `cloud_provider_factory::apply_saved_profile_protocol_to_pair`: the
             // connect, the worker, `pair sync` and the placement check alike.
             // So the lookup never asks for a secret.
-            if let Ok(store) = open_vault_without_asking(cli) {
+            let store = open_vault_without_asking(cli).ok();
+            // The account is known without the vault, the profile's id is not.
+            if let Err(e) = ftp_client_gui_lib::cloud_account::bind_pair_to_active(
+                store.as_ref(),
+                &mut new_pair,
+            ) {
+                print_error(format, &e, 5);
+                return 5;
+            }
+            if let Some(store) = store {
                 ftp_client_gui_lib::cloud_provider_factory::apply_saved_profile_protocol_to_pair(
                     &store,
                     &mut new_pair,
@@ -17570,18 +17595,40 @@ async fn cmd_aerocloud_pair(cli: &Cli, command: &PairCommands, format: OutputFor
             }
         }
         PairCommands::Enable { id } | PairCommands::Disable { id } => {
+            use ftp_client_gui_lib::cloud_account;
             let enable = matches!(command, PairCommands::Enable { .. });
+            // A pair saved before accounts were recorded, whose account could
+            // not be told, is of the account that turns it on. The vault is
+            // opened for such a pair only.
+            let off = match cloud_pairs::load_cloud_pairs_config_strict() {
+                Ok(list) => list.pairs.into_iter().find(|p| p.id == *id && !p.enabled),
+                Err(e) => {
+                    print_error(format, &e, 11);
+                    return 11;
+                }
+            };
+            let mut bound = None;
+            if let Some(pair) =
+                off.filter(|pair| enable && cloud_account::needs_vault_to_tell(pair))
+            {
+                let store = match open_vault(cli) {
+                    Ok(store) => store,
+                    Err(e) => {
+                        print_error(format, &e, 5);
+                        return 5;
+                    }
+                };
+                bound = match cloud_account::claim_pair_turned_on(&store, &pair).await {
+                    Ok(bound) => bound,
+                    Err(e) => {
+                        print_error(format, &cloud_account::cli_text(&e), 5);
+                        return 5;
+                    }
+                };
+            }
             // Read, changed and written under the pairs write lock, on the
             // list as it is at the write.
-            let found = cloud_pairs::with_cloud_pairs_mut(|stored| {
-                Ok(match stored.pairs.iter_mut().find(|p| p.id == *id) {
-                    Some(p) => {
-                        p.enabled = enable;
-                        true
-                    }
-                    None => false,
-                })
-            });
+            let found = cloud_account::set_pair_enabled(id, enable, bound.as_ref());
             match found {
                 Err(e) => {
                     print_error(format, &e, 11);
@@ -17714,6 +17761,7 @@ async fn cmd_aerocloud_pair(cli: &Cli, command: &PairCommands, format: OutputFor
                         }
                     }
                     Err(e) => {
+                        let e = ftp_client_gui_lib::cloud_account::cli_text(&e);
                         total.errors.push(format!("{}: {}", pair.id, e));
                     }
                 }

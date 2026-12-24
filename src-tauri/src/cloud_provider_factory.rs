@@ -512,6 +512,11 @@ pub(crate) async fn create_cloud_connection(
             .unwrap_or(crate::user_partitions::LEGACY_ONLY_ACCOUNT),
     );
     let store = credential_store::CredentialStore::from_cache();
+    // The profile is one of the account the config belongs to: under another
+    // one the same name may be another server.
+    crate::credential_store::off_async_worker(|| {
+        crate::cloud_account::refuse_another_account(store.as_ref(), config, account.user)
+    })?;
     let config = connecting_config(store.as_ref(), config, reads);
     let mut opened = CONNECTING_ACCOUNT
         .scope(account.clone(), open_cloud_connection(&config, reads))
@@ -698,6 +703,9 @@ fn saved_profile(
         .is_some_and(|id| !id.trim().is_empty());
     if !has_id && config.server_profile.is_empty() {
         return Ok(None);
+    }
+    if !crate::cloud_account::reads_for(config.account.as_deref(), account)? {
+        return Err(crate::cloud_account::ANOTHER_ACCOUNT.to_string());
     }
     let profiles = crate::user_partitions::mcp_list_server_profiles(store, account)?;
     Ok(crate::crypt_overlay_provider::select_aerocloud_profile(

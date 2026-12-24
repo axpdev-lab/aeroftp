@@ -1363,6 +1363,14 @@ impl CloudService {
         )
     }
 
+    /// The scope a cycle of `config` over a connection of `identity` gives its
+    /// receipts; `None` where it would mint none.
+    pub(crate) fn receipt_mark(config: &CloudConfig, identity: Option<String>) -> Option<String> {
+        let mut service = Self::new();
+        service.connection_identity = Some(identity);
+        service.effective_receipt_scope(config)
+    }
+
     /// Add the factory's resolved target; unknown authenticated accounts cannot authorize deletion.
     fn effective_receipt_scope(&self, config: &CloudConfig) -> Option<String> {
         let key =
@@ -5882,6 +5890,7 @@ async fn anchor_and_save_login_relative_remote_folder(
     let config_unplaced = |stored: &CloudConfig| {
         stored.remote_folder == unresolved
             && stored.local_folder == config.local_folder
+            && !crate::cloud_account::differ(stored.account.as_deref(), config.account.as_deref())
             && same_server_profile(
                 stored.server_profile_id.as_deref(),
                 &stored.server_profile,
@@ -5893,11 +5902,17 @@ async fn anchor_and_save_login_relative_remote_folder(
     // Profile names are not unique: the local folder is part of the pair's
     // identity (`pair_key`), so an homonymous pair on another machine keeps
     // its own `~` form until its own connect places it.
-    // A pair names its profile without an id, so it resolves by name: a
+    // A pair saved without the id of its profile resolves by name: a
     // connection pinned by id may have reached another homonymous profile.
     let pair_unplaced = |pair: &cloud_pairs::CloudPathPair| {
         pair.remote_path == unresolved
-            && same_server_profile(None, &pair.server_profile, config, resolution)
+            && !crate::cloud_account::differ(pair.account.as_deref(), config.account.as_deref())
+            && same_server_profile(
+                pair.server_profile_id.as_deref(),
+                &pair.server_profile,
+                config,
+                resolution,
+            )
             && pair.local_path == config.local_folder
             && reaches_the_endpoint(&pair.to_cloud_config())
     };

@@ -143,6 +143,16 @@ pub struct CloudConfig {
     /// the id was stored, which keeps resolving by exact name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_profile_id: Option<String>,
+    /// The account of this computer whose profile that is, as
+    /// `cloud_account` records it: the config syncs only while it is the
+    /// active one. None without accounts, and for a config saved before it was
+    /// recorded, until its account is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    /// Set where the app reads the config, never saved: `paused` is true
+    /// because the config waits for its account, not because the user paused.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub waits_for_account: bool,
     /// The id of the saved profile this config selects, as the connect
     /// selects it: set where a config is read to sync (the background worker)
     /// and by the connect from the profile it used. The scheduler keys a
@@ -296,6 +306,8 @@ impl Default for CloudConfig {
             remote_folder: "/cloud/".to_string(),
             server_profile: String::new(),
             server_profile_id: None,
+            account: None,
+            waits_for_account: false,
             resolved_profile_id: None,
             setup_id: None,
             pair_id: None,
@@ -879,6 +891,12 @@ pub fn settings_save(
         draft.last_sync = None;
     }
     draft.paused = stored.paused;
+    draft.waits_for_account = false;
+    // The account recorded since the read stays; one the edit chose, with
+    // the profile, replaces it.
+    if draft.account == read_as.account && same_profile(read_as, &draft) {
+        draft.account = stored.account.clone();
+    }
     draft.setup_id = if draft.enabled && !stored.enabled {
         // Turned on again: what happened meanwhile is not this setup's.
         Some(new_setup_id())
@@ -915,6 +933,15 @@ fn destination_params(
         .collect()
 }
 
+/// Whether two configs name the same profile: by id where both carry one,
+/// else by name.
+pub(crate) fn same_profile(one: &CloudConfig, other: &CloudConfig) -> bool {
+    match (&one.server_profile_id, &other.server_profile_id) {
+        (Some(one), Some(other)) => one == other,
+        _ => one.server_profile == other.server_profile,
+    }
+}
+
 /// The [`CloudConfig::setup_id`] of `edited`, saved over `stored`: the same
 /// setup while it syncs the same folders with the same profile, a new one
 /// when the edit moved it. Folders it returns to later may hold an index from
@@ -922,12 +949,13 @@ fn destination_params(
 /// renamed, or whose id is recorded for the first time, is the same profile,
 /// and what does not change the destination (a password, TLS, a timeout) is
 /// the same setup: a new one brings back the files deleted since the last
-/// cycle, so a harmless edit must not make it.
+/// cycle, so a harmless edit must not make it. Another account is another
+/// setup, whatever the profile is called: the index of the first account's
+/// server decides no deletion on the second's. An entry that only gets its
+/// own account recorded is not edited, and does not come here
+/// (`cloud_account::record_known_accounts`).
 pub(crate) fn setup_id_after_edit(stored: &CloudConfig, edited: &CloudConfig) -> Option<String> {
-    let same_profile = match (&stored.server_profile_id, &edited.server_profile_id) {
-        (Some(before), Some(after)) => before == after,
-        _ => stored.server_profile == edited.server_profile,
-    };
+    let same_profile = same_profile(stored, edited) && stored.account == edited.account;
     // The protocol of a config that names a profile is a copy of the
     // profile's, corrected when the vault opens: not a move.
     let same_protocol =

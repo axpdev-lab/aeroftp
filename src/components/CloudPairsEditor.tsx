@@ -260,6 +260,7 @@ export const CloudPairsEditor: React.FC<CloudPairsEditorProps> = ({ isOpen, onCl
             p.id === pairId ? { ...p, enabled: !p.enabled } : p
         );
         setPairs(updated);
+        setSaveError(null);
         const asked = opening.current;
         requests.begin(pairId);
         try {
@@ -278,6 +279,7 @@ export const CloudPairsEditor: React.FC<CloudPairsEditorProps> = ({ isOpen, onCl
         } catch (e) {
             logger.error('[CloudPairsEditor] toggle save failed, rolling back:', e);
             if (asked !== opening.current) return;
+            setSaveError(String(e));
             // Only the toggle goes back: fields typed meanwhile stay.
             const toggled = updated.find(p => p.id === pairId)?.enabled;
             setPairs(current => current.map(p => p.id === pairId && p.enabled === toggled ? { ...p, enabled: !toggled } : p));

@@ -264,3 +264,22 @@ describe('CloudPairsEditor saves', () => {
         expect(values()).toContain('Mine');
     });
 });
+
+describe('CloudPairsEditor when a pair cannot be turned on', () => {
+    it('puts the switch back and shows why', async () => {
+        (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
+        const pair = { id: 'p1', name: 'docs', local_name: 'docs', local_path: '/l', remote_path: '/r', server_profile: 'nas', enabled: false };
+        mocks.invoke.mockImplementation(async (command: string) => {
+            if (command === 'get_cloud_pairs_config') return { pairs: [pair], parallel_pairs: false };
+            if (command === 'save_cloud_pairs_config_cmd') throw 'could not confirm which account';
+            return undefined;
+        });
+        host = document.createElement('div'); document.body.append(host); root = createRoot(host);
+        await React.act(async () => root!.render(<CloudPairsEditor isOpen onClose={vi.fn()} />));
+        const on = host.querySelector<HTMLButtonElement>('button[title="cloud.enable"]')!;
+        await React.act(async () => on.click());
+        expect(mocks.invoke.mock.calls.map(([command]) => command)).toContain('save_cloud_pairs_config_cmd');
+        expect(host.textContent).toContain('common.saveFailed could not confirm which account');
+        expect(host.querySelector('button[title="cloud.enable"]')).toBeTruthy();
+    });
+});

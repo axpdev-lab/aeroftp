@@ -111,6 +111,7 @@ mod bridge_export_endpoint_tests;
 pub(crate) mod bridge_import_scan;
 pub mod bridge_shared;
 mod chat_history;
+pub mod cloud_account;
 pub mod cloud_config;
 pub mod cloud_pairs;
 pub mod cloud_provider_factory;
@@ -27796,7 +27797,12 @@ async fn get_cloud_config() -> Result<CloudConfig, String> {
 /// Strict: a file that exists but cannot be read is an error, never defaults
 /// an editor could later save over it.
 fn get_cloud_config_blocking() -> Result<CloudConfig, String> {
-    cloud_config::load_cloud_config_strict()
+    let mut config = cloud_config::load_cloud_config_strict()?;
+    if config.enabled && !config.paused && cloud_account::shows_as_paused() {
+        config.paused = true;
+        config.waits_for_account = true;
+    }
+    Ok(config)
 }
 
 /// Saves the settings edited from `read_as`, the configuration the settings
@@ -27832,6 +27838,11 @@ fn save_cloud_config_cmd_blocking(
     config: CloudConfig,
     read_as: CloudConfig,
 ) -> Result<CloudConfig, String> {
+    let mut config = config;
+    if !cloud_config::same_profile(&config, &read_as) {
+        let store = credential_store::CredentialStore::from_cache();
+        cloud_account::bind_to_active(store.as_ref(), &mut config)?;
+    }
     cloud_config::save_settings_edit(config, &read_as)
 }
 
@@ -27856,6 +27867,7 @@ async fn save_cloud_pairs_config_cmd(
     config: cloud_pairs::CloudPairsConfig,
     read_as: cloud_pairs::CloudPairsConfig,
 ) -> Result<cloud_pairs::CloudPairsConfig, String> {
+    let config = cloud_account::claim_pairs_turned_on(config).await?;
     tokio::task::spawn_blocking(move || save_cloud_pairs_config_cmd_blocking(config, read_as))
         .await
         .unwrap_or_else(|err| Err(format!("save_cloud_pairs_config_cmd task failed: {err}")))
@@ -27872,9 +27884,20 @@ fn save_cloud_pairs_config_cmd_blocking(
 ) -> Result<cloud_pairs::CloudPairsConfig, String> {
     // Each pair is saved with the protocol its profile speaks.
     let mut config = config;
-    if let Some(store) = credential_store::CredentialStore::from_cache() {
+    let store = credential_store::CredentialStore::from_cache();
+    for pair in &mut config.pairs {
+        // A pair added, or given another profile, is the active account's.
+        let read = read_as.pairs.iter().find(|read| read.id == pair.id);
+        if read.is_none_or(|read| read.server_profile != pair.server_profile) {
+            cloud_account::bind_pair_to_active(store.as_ref(), pair)?;
+        }
+    }
+    if let Some(store) = store {
         for pair in &mut config.pairs {
-            cloud_provider_factory::apply_saved_profile_protocol_to_pair(&store, pair);
+            // The active account's list speaks for its own pairs only.
+            if !cloud_account::waits(&store, &pair.to_cloud_config()) {
+                cloud_provider_factory::apply_saved_profile_protocol_to_pair(&store, pair);
+            }
         }
     }
     cloud_pairs::edit_cloud_pairs(|stored| {
@@ -27909,7 +27932,9 @@ fn add_cloud_pair_blocking(
     cloud_config::refuse_an_unusable_remote_folder(&pair.remote_path, None)?;
     let mut pair = pair;
     pair.setup_id = Some(cloud_config::new_setup_id());
-    if let Some(store) = credential_store::CredentialStore::from_cache() {
+    let store = credential_store::CredentialStore::from_cache();
+    cloud_account::bind_pair_to_active(store.as_ref(), &mut pair)?;
+    if let Some(store) = store {
         cloud_provider_factory::apply_saved_profile_protocol_to_pair(&store, &mut pair);
     }
     cloud_pairs::edit_cloud_pairs(|config| {
@@ -28620,6 +28645,13 @@ async fn setup_aerocloud(
         setup_id: Some(cloud_config::new_setup_id()),
         ..CloudConfig::default()
     };
+    let config = tokio::task::spawn_blocking(move || {
+        let mut config = config;
+        let store = credential_store::CredentialStore::from_cache();
+        cloud_account::bind_to_active(store.as_ref(), &mut config).map(|()| config)
+    })
+    .await
+    .unwrap_or_else(|err| Err(format!("setup_aerocloud task failed: {err}")))?;
 
     // Validate configuration
     cloud_config::validate_config(&config)?;
@@ -28662,7 +28694,7 @@ fn get_cloud_status_blocking() -> CloudSyncStatus {
         return CloudSyncStatus::NotConfigured;
     }
 
-    if config.paused {
+    if config.paused || cloud_account::shows_as_paused() {
         return CloudSyncStatus::Paused;
     }
 
@@ -28729,6 +28761,19 @@ async fn resume_aerocloud(
     app: AppHandle,
     state: tauri::State<'_, AppState>,
 ) -> Result<CloudConfig, String> {
+    // Paused for want of its account: the worker was never stopped, and looks
+    // again at its next turn.
+    let taken = cloud_account::resume_for_active().await?;
+    let config = tokio::task::spawn_blocking(get_cloud_config_blocking)
+        .await
+        .unwrap_or_else(|err| Err(format!("resume_aerocloud task failed: {err}")))?;
+    if taken && !config.paused {
+        if !BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst) {
+            start_background_sync(app.clone(), state).await?;
+        }
+        tray_badge::update_tray_badge(&app, tray_badge::TrayBadgeState::Default);
+        return Ok(config);
+    }
     let config = resume_aerocloud_with(
         |paused| {
             cloud_config::with_cloud_config_mut(|config| {
@@ -29289,6 +29334,11 @@ const WATCHER_CHANNEL_CAPACITY: usize = 1024;
 /// scan. The id keys the pair in the scheduler
 /// ([`cloud_scan_schedule::pair_key`]), as the connect then keys it.
 fn enabled_cloud_configs() -> Vec<cloud_config::CloudConfig> {
+    if let Some(store) = credential_store::CredentialStore::from_cache() {
+        if let Err(e) = cloud_account::record_known_accounts(&store) {
+            warn!("AeroCloud: the accounts of its folders were not recorded: {e}");
+        }
+    }
     let pc = cloud_pairs::load_cloud_pairs_config();
     let mut configs: Vec<cloud_config::CloudConfig> = if pc.pairs.is_empty() {
         let legacy = cloud_config::load_cloud_config();
@@ -29306,6 +29356,11 @@ fn enabled_cloud_configs() -> Vec<cloud_config::CloudConfig> {
     };
     if let Some(store) = credential_store::CredentialStore::from_cache() {
         for config in &mut configs {
+            // The active account's list says nothing of a config that waits
+            // for another one: its protocol and its key stay as saved.
+            if cloud_account::waits(&store, config) {
+                continue;
+            }
             cloud_provider_factory::apply_saved_profile_protocol(&store, config);
             let unresolved = cloud_scan_schedule::pair_key(config);
             cloud_provider_factory::resolve_scheduler_profile(Some(&store), config);
@@ -29578,6 +29633,26 @@ async fn finish_background_cycle(
     });
 }
 
+/// Show AeroCloud as paused while it waits for its account, and as idle once
+/// that account is active again.
+fn show_waiting_for_account(app: Option<&AppHandle>, waiting: bool) {
+    let Some(app) = app else {
+        return;
+    };
+    let (badge, status, message) = if waiting {
+        let badge = tray_badge::TrayBadgeState::Paused;
+        (badge, "paused", "AeroCloud paused")
+    } else {
+        let badge = tray_badge::TrayBadgeState::Default;
+        (badge, "idle", "AeroCloud resumed")
+    };
+    tray_badge::update_tray_badge(app, badge);
+    let _ = app.emit(
+        "cloud-sync-status",
+        serde_json::json!({ "status": status, "message": message }),
+    );
+}
+
 /// What one pair runs in a cycle of the background worker.
 enum PairRun {
     /// List the whole remote folder.
@@ -29679,6 +29754,8 @@ async fn background_sync_worker(app: Option<AppHandle>) {
     let mut next_tick_not_before = tokio::time::Instant::now();
     // The wait below saw an event that lost changes.
     let mut lost_while_waiting = false;
+    // Whether AeroCloud was last shown as paused for want of its account.
+    let mut shown_waiting = false;
 
     loop {
         // Check global stop flag
@@ -29711,6 +29788,18 @@ async fn background_sync_worker(app: Option<AppHandle>) {
             break;
         }
         let pair_cfgs = enabled_cloud_configs();
+        // Read before the choice below, which holds the ledger.
+        let waiting: Vec<bool> = match credential_store::CredentialStore::from_cache() {
+            Some(store) => pair_cfgs
+                .iter()
+                .map(|cfg| cloud_account::waits(&store, cfg))
+                .collect(),
+            None => vec![false; pair_cfgs.len()],
+        };
+        let shows_waiting = cloud_account::shows_as_paused();
+        if shows_waiting != std::mem::replace(&mut shown_waiting, shows_waiting) {
+            show_waiting_for_account(app.as_ref(), shows_waiting);
+        }
 
         // Take in what the watchers reported since the last look. A lost
         // event names no path: every pair asks for a full scan.
@@ -29760,10 +29849,11 @@ async fn background_sync_worker(app: Option<AppHandle>) {
         let watcher_ready = cooldown_left.is_zero() && !transfer_running;
 
         let jobs: Vec<(cloud_config::CloudConfig, PairJob)> = {
-            let ledger = ledger();
+            let mut ledger = ledger();
             pair_cfgs
                 .into_iter()
-                .map(|cfg| {
+                .zip(waiting)
+                .map(|(cfg, waits)| {
                     let job = choose_pair_job(
                         &ledger,
                         &pair_key(&cfg),
@@ -29773,7 +29863,19 @@ async fn background_sync_worker(app: Option<AppHandle>) {
                         scheduled_tick,
                         watcher_ready,
                     );
-                    (cfg, job)
+                    if !waits {
+                        return (cfg, job);
+                    }
+                    // Its account is not the active one: nothing runs, and
+                    // nothing is lost. The changes stay in the backlog, and a
+                    // full scan that came due waits in the ledger.
+                    if job == PairJob::FullScan {
+                        ledger.request_full_scan(
+                            &pair_key(&cfg),
+                            "its full scan came due while its account was not active",
+                        );
+                    }
+                    (cfg, PairJob::Idle)
                 })
                 .collect()
         };
@@ -30165,6 +30267,10 @@ async fn background_sync_worker(app: Option<AppHandle>) {
         } else if has_work {
             // The vault is locked: look again now and then, not every few
             // seconds for as long as it stays locked.
+            wait = wait.min(Duration::from_secs(30));
+        }
+        if cloud_account::several_accounts() {
+            // An account change starts or ends the wait of a pair.
             wait = wait.min(Duration::from_secs(30));
         }
         // Emit schedule countdown to frontend
@@ -33655,6 +33761,90 @@ mod background_sync_quit_guard_tests {
         stop_background_sync_worker(Duration::from_millis(10)).await;
         assert!(stopped());
         as_at_startup().await;
+    }
+
+    /// The worker keeps running while another account is active: it contacts
+    /// neither server, and the full scan that came due is not lost. Once the
+    /// folder's account is back it runs, and the file goes to its server.
+    #[test]
+    fn worker_waits_for_the_account_of_its_folder_and_loses_nothing() {
+        use cloud_account::tests::{save, sent, Bench};
+        use cloud_scan_schedule::ledger;
+        use cloud_service::baseline_tests::with_isolated_index;
+
+        with_isolated_index(async {
+            let _serial = TEST_SERIALIZE.lock().await;
+            struct ResetWorker(u64);
+            impl Drop for ResetWorker {
+                fn drop(&mut self) {
+                    BACKGROUND_SYNC_RUNNING.store(false, Ordering::SeqCst);
+                    background_sync_cancel_token().cancel();
+                    LAST_SYNC_EPOCH.store(self.0, Ordering::SeqCst);
+                }
+            }
+            let _reset = ResetWorker(LAST_SYNC_EPOCH.load(Ordering::SeqCst));
+            let bench = Bench::new().await;
+            let mut config = bench.old_config(Some("srv_a"));
+            config.sync_on_startup = true;
+            config.sync_on_change = false;
+            config.sync_interval_secs = 24 * 3600;
+            save(&config);
+            sync_scheduler::save_sync_schedule(&sync_scheduler::SyncSchedule {
+                enabled: false,
+                ..Default::default()
+            })
+            .unwrap();
+            let key = cloud_scan_schedule::pair_key(&config);
+            bench.activate(bench.second);
+
+            tokio::time::pause();
+            let stop = reset_background_sync_cancel_token();
+            BACKGROUND_SYNC_RUNNING.store(true, Ordering::SeqCst);
+            let worker = tokio::spawn(background_sync_worker(None));
+            let wait_for = |what: &'static str, done: Box<dyn Fn() -> bool>| async move {
+                let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                while !done() {
+                    assert!(std::time::Instant::now() < deadline, "{what}");
+                    tokio::task::yield_now().await;
+                }
+            };
+            let at_start = tokio::time::Instant::now().into_std();
+            let pending = key.clone();
+            let first_sent = Arc::clone(&bench.first_server.control);
+            let second_sent = Arc::clone(&bench.second_server.control);
+            wait_for(
+                "the scan of the start was neither run nor kept",
+                Box::new(move || {
+                    ledger().pending_full_scan_due(&pending, at_start)
+                        || !first_sent.received.lock().unwrap().is_empty()
+                        || !second_sent.received.lock().unwrap().is_empty()
+                }),
+            )
+            .await;
+            assert!(
+                bench.first_server.log.lock().unwrap().is_empty()
+                    && bench.second_server.log.lock().unwrap().is_empty(),
+                "no server is contacted while the account waits"
+            );
+            assert!(ledger().pending_full_scan_due(&key, at_start));
+            assert!(cloud_account::shows_as_paused());
+
+            bench.activate(bench.first);
+            tokio::time::advance(Duration::from_secs(31)).await;
+            let first_sent = Arc::clone(&bench.first_server.control);
+            wait_for(
+                "the folder did not sync once its account was back",
+                Box::new(move || !first_sent.received.lock().unwrap().is_empty()),
+            )
+            .await;
+            assert_eq!(sent(&bench.first_server).len(), 1);
+            assert!(bench.second_server.log.lock().unwrap().is_empty());
+
+            config.enabled = false;
+            save(&config);
+            stop.cancel();
+            worker.await.unwrap();
+        });
     }
 
     /// Greptile P1 7Aom0X: native/tray Quit delegates to the frontend's

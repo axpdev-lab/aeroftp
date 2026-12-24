@@ -191,6 +191,7 @@ export const SettingsAeroCloudTab: React.FC<SettingsAeroCloudTabProps> = ({
   // Disable button to fully remove the configuration.
   const handleTogglePaused = useCallback((running: boolean) => runAlone(async () => {
     const asked = ++configOperation.current;
+    setSaveError(null);
     try {
       const cmd = running ? 'resume_aerocloud' : 'pause_aerocloud';
       const result = await invoke<CloudConfig>(cmd);
@@ -203,6 +204,7 @@ export const SettingsAeroCloudTab: React.FC<SettingsAeroCloudTabProps> = ({
       setReadAs(result);
     } catch (e) {
       console.error('Failed to toggle AeroCloud pause:', e);
+      if (asked === configOperation.current) setSaveError(String(e));
     }
   }), [runAlone]);
 

@@ -364,7 +364,7 @@ fn plan_with_held(
     for pair in pairs
         .pairs
         .iter()
-        .filter(|pair| !name.is_empty() && pair.server_profile == name)
+        .filter(|pair| bound_config(&pair.to_cloud_config(), &id, name))
     {
         let to_path = held_or_translated(&pair.remote_path, Some(&pair.id), from, to, held);
         if to_path.is_none() {
@@ -466,7 +466,12 @@ fn plan_with_held(
     Ok(plan)
 }
 
+/// Whether an AeroCloud entry syncs with the profile, of the active account.
+/// An account that cannot be read binds it: the switch then takes it in.
 fn bound_config(cloud: &CloudConfig, id: &str, name: &str) -> bool {
+    if !crate::cloud_account::reads_for(cloud.account.as_deref(), None).unwrap_or(true) {
+        return false;
+    }
     match cloud.server_profile_id.as_deref() {
         Some(bound) => bound == id,
         None => !name.is_empty() && cloud.server_profile == name,
@@ -492,7 +497,7 @@ fn bound_index_keys(
     for pair in pairs
         .pairs
         .iter()
-        .filter(|pair| !name.is_empty() && pair.server_profile == name)
+        .filter(|pair| bound_config(&pair.to_cloud_config(), id, name))
     {
         keys.insert((
             pair.local_path.to_string_lossy().into_owned(),
@@ -1025,7 +1030,7 @@ pub(crate) fn apply_in(
     for pair in new_pairs
         .pairs
         .iter_mut()
-        .filter(|pair| !name.is_empty() && pair.server_profile == name)
+        .filter(|pair| bound_config(&pair.to_cloud_config(), &id, name))
     {
         if let Some(target) =
             held_or_translated(&pair.remote_path, Some(&pair.id), from, to, &held_folders)
@@ -1507,7 +1512,7 @@ fn aerocloud_refusal_from(
     pairs
         .pairs
         .iter()
-        .find(|pair| pair.enabled && !name.is_empty() && pair.server_profile == name)
+        .find(|pair| pair.enabled && bound_config(&pair.to_cloud_config(), id, name))
         .map(|pair| {
             format!(
                 "the AeroCloud pair {} syncs {} with this profile: disable it, switch, then enable it again (or switch from the app)",

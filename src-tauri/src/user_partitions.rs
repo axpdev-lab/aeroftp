@@ -8992,6 +8992,35 @@ pub(crate) fn profile_credential_owner_ids(
         .map_err(|e| format!("Read credential owner row: {e}"))
 }
 
+/// The accounts whose profile list holds the profile `profile_id`, read from
+/// the tag of its id: a locked account answers too.
+pub(crate) fn accounts_with_profile(
+    conn: &Connection,
+    root_key: &[u8; 32],
+    profile_id: &str,
+) -> Result<Vec<i64>, String> {
+    let root_secret = user_crypto::secret_key_from_bytes(root_key);
+    let uid = user_crypto::metadata_tag(&root_secret, b"profile-uid", profile_id)?;
+    let mut statement = conn
+        .prepare("SELECT user_id FROM server_profiles WHERE profile_uid = ?1 ORDER BY user_id")
+        .map_err(|e| format!("Prepare profile accounts: {e}"))?;
+    let rows = statement
+        .query_map(params![uid], |row| row.get(0))
+        .map_err(|e| format!("Read profile accounts: {e}"))?;
+    rows.collect::<rusqlite::Result<Vec<i64>>>()
+        .map_err(|e| format!("Read profile account row: {e}"))
+}
+
+/// Whether account `user_id` has any saved profile, locked or not.
+pub(crate) fn has_server_profiles(conn: &Connection, user_id: i64) -> Result<bool, String> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM server_profiles WHERE user_id = ?1)",
+        params![user_id],
+        |row| row.get(0),
+    )
+    .map_err(|e| format!("Read the profiles of account {user_id}: {e}"))
+}
+
 /// Whether an account other than `user` may hold the native Proton session
 /// `uid`: one of its rows holds that session, or it has a saved session this
 /// process cannot read (an account locked by its passphrase), which may be
