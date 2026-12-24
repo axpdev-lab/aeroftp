@@ -9,14 +9,28 @@
 # process fails the step with a named cause instead of letting the runner
 # starve until GitHub reports "lost communication" and discards the log.
 #
+# Swap can hide a starving machine from that sum: a runner was lost with 10 GB
+# of swap still free. GUARD_RAM_FLOOR_MB adds a floor on available memory
+# alone. It counts only while with-memory-cap.sh holds a build under its cap:
+# without the cap a healthy build goes that low too, and would be killed.
+#
 # Usage: ci-resource-guard.sh &   (from the step that does the heavy work)
 # Sourcing it skips the monitor loop (the tests do that); it still turns on
-# set -u and sets INTERVAL and FLOOR_MB in the calling shell.
+# set -u and sets the variables below in the calling shell.
 set -u
 INTERVAL=${GUARD_INTERVAL:-15}
 FLOOR_MB=${GUARD_FLOOR_MB:-1200}
+RAM_FLOOR_MB=${GUARD_RAM_FLOOR_MB:-0}
+CAP_CGROUP=${MEMORY_CAP_CGROUP:-/sys/fs/cgroup/build-memory-cap}
 
 meminfo() { awk -v k="$1" '$1==k":"{print int($2/1024)}' /proc/meminfo; }
+
+# True when the machine is under one of the two floors.
+under_floor() {
+  local avail=$1 swapfree=$2
+  [ $((avail + swapfree)) -lt "$FLOOR_MB" ] && return 0
+  [ "$avail" -lt "$RAM_FLOOR_MB" ] && [ -n "$(cat "$CAP_CGROUP/cgroup.procs" 2>/dev/null)" ]
+}
 
 # Send SIGKILL to the chosen process and report what actually happened: the
 # process may have exited between the choice and the signal, and a log that
@@ -46,7 +60,7 @@ while true; do
   load=$(cut -d' ' -f1 /proc/loadavg)
   top3=$(ps -eo rss=,comm= --sort=-rss | head -3 | awk '{printf "%s:%dMB ", $2, $1/1024}')
   echo "GUARD $(date -u +%H:%M:%S) avail=${avail}MB swapfree=${swapfree}MB load=${load} ${top3}"
-  if [ $((avail + swapfree)) -lt "$FLOOR_MB" ]; then
+  if under_floor "$avail" "$swapfree"; then
     echo "::warning::GUARD memory floor reached: avail=${avail}MB swapfree=${swapfree}MB"
     ps -eo pid=,rss=,args= --sort=-rss | head -20 | awk '{printf "GUARD  pid=%s rss=%dMB ", $1, $2/1024; $1=""; $2=""; print substr($0, 1, 300)}'
     victim=$(ps -eo pid=,comm= --sort=-rss | awk '$2 !~ /^Runner\./ {print $1; exit}')
