@@ -714,7 +714,10 @@
             "queuedOverlayChanged": "Ni zagnano: šifrirani overlay, pod katerim je bil ta prenos postavljen v čakalno vrsto, je zaklenjen ali te mape ne pokriva več. Odklenite ga na tem strežniku in poskusite znova.",
             "pasteFromAnotherServer": "Ni prilepljeno: te datoteke so bile izrezane ali kopirane na strežniku, računu ali šifriranem sloju, ki trenutno ni aktiven. Vrnite se na njegov zavihek in prilepite znova.",
             "resumeConnectConfirm_one": "Poveži se z \"{name}\" in nadaljuj {count} prenos?",
-            "resumeConnectConfirm_many": "Poveži se z \"{name}\" in nadaljuj prenose ({count})?"
+            "resumeConnectConfirm_many": "Poveži se z \"{name}\" in nadaljuj prenose ({count})?",
+            "badgeServerCopy": "KOPIJA NA STREŽNIKU",
+            "serverCopyObjectsProgress": "Objekti: {done}/{total}",
+            "resumeEndedByUnlock": "Aplikacija je bila med nadaljevanjem prenosov odklenjena ali pa je bil zamenjan račun. Preostali niso bili zagnani. Znova jih nadaljujte."
         },
         "settings": {
             "title": "Nastavitve",
@@ -819,6 +822,8 @@
             "lockScreenPattern": "Ozadje zaklenjenega zaslona",
             "saved": "Shranjeno",
             "saving": "Shranjevanje...",
+            "oauthAddProvider": "Dodaj ponudnika",
+            "oauthKeysShared": "Ključi vaše lastne razvijalske aplikacije za vsakega ponudnika. En par ključev velja za vse profile tega ponudnika; Google Drive in Google Photos si delita isti par.",
             "oauthNote": "Poverilnice OAuth2 so shranjene lokalno v vašem šifriranem trezorju in nikoli poslane na strežnike AeroFTP.",
             "appBackgroundPattern": "Vzorec ozadja aplikacije",
             "appBackgroundPatternDesc": "Izberite subtilen vzorec za glavno ozadje aplikacije",
@@ -934,7 +939,6 @@
             "nFilesAtATime": "Število datotek hkrati: {n}",
             "retryCountOnError": "Število ponovnih poskusov pri napaki",
             "cloudProviderSettings": "Nastavitve ponudnika oblaka",
-            "cloudProviderDesc": "Konfigurirajte ponudnike shrambe v oblaku. AeroCloud spremeni kateri koli podprt strežnik v vaš osebni oblak (FTP, FTPS, SFTP, WebDAV in izvorni ponudniki oblaka); ponudniki OAuth2 potrebujejo poverilnice API.",
             "hideSecrets": "Skrij skrivnosti",
             "showSecrets": "Prikaži skrivnosti",
             "aerocloudName": "AeroCloud",
@@ -1190,6 +1194,7 @@
             "resumeRecords": "Zapisi nadaljevanja",
             "resumeRecordsDesc": "Prekinjeni večdelni prenosi ohranijo majhen zapis, da jih je mogoče nadaljevati. Shramba ima zgornjo mejo, zato se ob zapolnitvi zavrže najstarejši prenos, ki bi ga bilo mogoče nadaljevati. Sprostite prostor tako, da izbrišete strežnik, ki ga ne uporabljate več.",
             "resumeRecordsEmpty": "Shranjenih ni nobenih prekinjenih prenosov.",
+            "resumeUnknownS3": "Strežnik S3, ki ga ne uporablja noben shranjen profil tega računa",
             "resumeColumnDestination": "Cilj",
             "resumeColumnRecords": "Zapisi",
             "resumeForget": "Pozabi ta cilj",
@@ -1354,6 +1359,8 @@
                 "stopShell": "Ustavi lupino",
                 "closed": "Terminal zaprt.",
                 "commandInsertedReview": "Ukaz vstavljen v Terminal. Pritisnite Enter za zagon.",
+                "commandNotSent": "Ukaz ni bil poslan v terminal.",
+                "commandUnconfirmed": "Ukaz je morda prispel v terminal le delno ali pa sploh ne. Preden ga pošljete znova, preverite terminal.",
                 "decreaseFont": "Pomanjšaj pisavo (Ctrl+-)",
                 "emptyClickPlus": "Kliknite {plus} za odpiranje terminala",
                 "emptySshHint": "ali {ssh} za oddaljeno lupino na {host}",
@@ -1672,7 +1679,8 @@
             "saveOnAnotherServer": "Ni shranjeno: ta datoteka je bila odprta s strežnika, računa ali šifriranega sloja, ki trenutno ni aktiven. Vrnite se na njegov zavihek in shranite znova.",
             "openedOnAnotherServer": "Ni odprto: strežnik se je spremenil med branjem datoteke. Odprite jo znova.",
             "remoteTargetChanged": "Nič ni bilo spremenjeno: strežnik, račun ali šifrirana plast so se od začetka dejanja spremenili ali se še ponovno povezujejo. Poskusite znova na trenutni povezavi.",
-            "connectEarlierNotStopped": "Prejšnjega poskusa povezave ni bilo mogoče ustaviti in se še izvaja, zato ta povezava ni bila zagnana. Poskusite znova, ko se konča."
+            "connectEarlierNotStopped": "Prejšnjega poskusa povezave ni bilo mogoče ustaviti in se še izvaja, zato ta povezava ni bila zagnana. Poskusite znova, ko se konča.",
+            "copyStopped": "Kopiranje ustavljeno"
         },
         "about": {
             "tagline": "Več kot FTP. Popolno razvojno orodje.",
@@ -1985,7 +1993,9 @@
             "download_details": "({size} v {seconds} s)",
             "transfer_details": "({size} v {time})",
             "download_error_reason": "Prenos {filename} ni uspel: {reason}",
-            "upload_error_reason": "Nalaganje {filename} ni uspelo: {reason}"
+            "upload_error_reason": "Nalaganje {filename} ni uspelo: {reason}",
+            "servercopy_start": "[Oddaljena kopija] Kopiranje {source} v {dest}",
+            "servercopy_progress": "[Oddaljena kopija] Kopiranje {source} v {dest} (objekti: {done}/{total})"
         },
         "protocol": {
             "selectProtocol": "Izberi protokol...",

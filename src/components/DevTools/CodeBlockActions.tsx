@@ -5,6 +5,7 @@ import React, { useState, useCallback } from 'react';
 import { Copy, Check, Terminal, FileInput, AlertTriangle, FileDiff, ShieldAlert } from 'lucide-react';
 import { pickSave } from '../../utils/pickPath';
 import { writeTextFile, readTextFile } from '@tauri-apps/plugin-fs';
+import { sendTerminalCommand } from './terminalCommands';
 import { useTranslation } from '../../i18n';
 import { DiffPreview } from './DiffPreview';
 import { copyText } from '../../utils/clipboard';
@@ -138,7 +139,7 @@ export const CodeBlockActions: React.FC<CodeBlockActionsProps> = ({
                 setTimeout(() => setBlocked(false), 3000);
                 return;
             }
-            window.dispatchEvent(new CustomEvent('terminal-execute', { detail: { command: sanitizedCode } }));
+            sendTerminalCommand({ command: sanitizedCode });
             window.dispatchEvent(new CustomEvent('devtools-panel-ensure', { detail: 'terminal' }));
             setConfirmRun(false);
         } else {

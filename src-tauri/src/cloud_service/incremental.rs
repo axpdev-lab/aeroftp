@@ -27,9 +27,9 @@ use crate::cloud_config::{CloudConfig, CloudSyncStatus};
 use crate::credential_store;
 use crate::providers::{ProviderError, RemoteEntry, StorageProvider};
 use crate::sync::{
-    build_comparison_results_with_index, decide_sync_action, local_changed_since,
-    normalize_relative_key, save_sync_index, CompareDirection, CompareOptions, FileComparison,
-    FileInfo, SyncAction, SyncIndex, SyncIndexEntry, SyncStatus, SYNC_INDEX_VERSION,
+    classify_with_summary, decide_sync_action, local_changed_since, normalize_relative_key,
+    CompareDirection, CompareOptions, FileComparison, FileInfo, SyncAction, SyncIndex,
+    SyncIndexEntry, SyncStatus, SYNC_INDEX_VERSION,
 };
 use crate::sync_ignore::AeroIgnore;
 use chrono::{DateTime, Utc};
@@ -438,7 +438,16 @@ fn plan(
         ));
     }
     let root_identity = super::LocalRootIdentity::read(root);
-    let Some(mut index) = index else {
+    if index
+        .as_ref()
+        .is_some_and(|index| index.setup_id != config.setup_id)
+    {
+        return Ok(IncrementalPrep::FullScanOnly(
+            "the baseline is of an earlier setup: only a full scan can take it over".to_string(),
+        ));
+    }
+    let Some(mut index) = crate::sync::bind_index_to_setup(index, config.setup_id.as_deref())
+    else {
         return Ok(IncrementalPrep::FullScanOnly(
             "the pair has no baseline yet".to_string(),
         ));
@@ -691,6 +700,15 @@ fn plan_renames(
         {
             continue;
         }
+        // A rename moves the remote copy on the word of the baseline, as a
+        // deletion does.
+        if index
+            .history_only_keys
+            .iter()
+            .any(|key| key == from || is_under(key, from))
+        {
+            continue;
+        }
         let mut rename = PlannedRename {
             from: from.clone(),
             to: to.clone(),
@@ -880,29 +898,39 @@ impl CloudService {
                 }
             }
         };
-        let save_res = if !tokens.is_empty() || !conditional_retire_tokens.is_empty() {
-            let commit_root_check = || -> Result<(), String> {
-                if captured_root.is_some()
-                    && super::LocalRootIdentity::read(&config.local_folder) == captured_root
-                {
-                    Ok(())
-                } else {
-                    Err("Local root changed before index commit".to_string())
-                }
-            };
-            crate::sync::save_sync_index_with_intents_checked(
-                &index,
-                &tokens,
-                &conditional_retire_tokens,
-                Some(&commit_root_check),
-            )
-        } else {
-            save_sync_index(&index)
+        #[cfg(test)]
+        if let Some(hook) = &self.before_index_save {
+            hook();
+        }
+        // A pass too large to finish gives back the plan's index, with its date.
+        index.last_sync = Utc::now();
+        let publishes_landings = !tokens.is_empty() || !conditional_retire_tokens.is_empty();
+        let commit_root_check = || -> Result<(), String> {
+            if captured_root.is_some()
+                && super::LocalRootIdentity::read(&config.local_folder) == captured_root
+            {
+                Ok(())
+            } else {
+                Err("Local root changed before index commit".to_string())
+            }
         };
+        let save_res = crate::sync::save_sync_index_read_at(
+            &index,
+            &tokens,
+            &conditional_retire_tokens,
+            prior_index.stored_date,
+            publishes_landings.then_some(&commit_root_check as &dyn Fn() -> Result<(), String>),
+        );
         if let Err(e) = save_res {
+            // Another run published since the plan read the index: its index
+            // and the fences stay, and the next cycle compares.
+            let changed = e == crate::sync::INDEX_CHANGED;
+            if changed {
+                self.add_unsent_to_newer_index(&index);
+            }
             let root_changed = e.contains("Local root changed before index commit");
             let superseded = e.contains("Sync intent was superseded");
-            if !tokens.is_empty() && !root_changed && !superseded {
+            if !tokens.is_empty() && !root_changed && !superseded && !changed {
                 // Only retire newly minted tokens for landed KeepBoth downloads;
                 // never retire fences for `kb_restored` paths whose conflict is
                 // still unresolved (mirroring `cloud_service::save_unsettled_into`).
@@ -993,6 +1021,14 @@ impl CloudService {
             return Err(
                 "AeroCloud local root changed after watcher preparation; discard plan".into(),
             );
+        }
+        // The pass ends by saving the baseline it was planned on. When another
+        // run (AeroSync, the CLI) published the index of these folders since,
+        // that save would put the older one back over it, and what the pass
+        // decides would come from it. One that cannot be read is not known to
+        // be the same.
+        if !crate::sync::sync_index_is_as_read(&plan.index).unwrap_or(false) {
+            return Err("The AeroCloud index changed after watcher preparation; discard plan and run a full scan".into());
         }
         let start = std::time::Instant::now();
         let IncrementalPlan {
@@ -1138,8 +1174,8 @@ impl CloudService {
             super::log_size_only_window("AeroCloud", &config, options.modify_window);
         }
         self.remember_unsettled(Some(&index));
-        let mut comparisons =
-            build_comparison_results_with_index(locals, remotes, &options, Some(&index));
+        let report = classify_with_summary(locals, remotes, &options, Some(&index));
+        let mut comparisons = report.differences;
         // A new child is absent from the remote inventory, so pairing keeps
         // the local spelling. The parent projection above is where the bytes
         // belong. A row that already names another remote path is left as the
@@ -1194,7 +1230,8 @@ impl CloudService {
         };
 
         // A local file whose remote copy is gone reads as deleted on the
-        // remote: a remote change, left to the full scan and its gate.
+        // remote: a remote change, left to the full scan and its gate. One
+        // edited here since is not such a row: it is sent.
         let (deferred, mut comparisons): (Vec<FileComparison>, Vec<FileComparison>) =
             comparisons.into_iter().partition(|c| {
                 self.resolve_action(&config, c, update_policy) == SyncAction::DeleteLocal
@@ -1286,6 +1323,8 @@ impl CloudService {
             }
         }
 
+        // Identical, so never executed, but the baseline has to learn them.
+        done.extend(report.mirrored);
         let mut files = self.post_sync_baseline(&done, &config, Some(&index), update_policy);
         for key in gone_on_both {
             files.remove(&key);
@@ -1315,8 +1354,11 @@ impl CloudService {
             pending_recovery_tokens: Default::default(),
             target_identity: None,
             dav_folder: self.dav_folder.as_ref().map(|target| target.opened.clone()),
+            setup_id: index.setup_id.clone(),
+            withheld_keys: self.still_withheld(&done, &config, Some(&index), update_policy),
             history_only_keys: Default::default(),
             read_seq: index.read_seq,
+            stored_date: None,
         };
 
         result.duration_secs = start.elapsed().as_secs();
@@ -1324,12 +1366,12 @@ impl CloudService {
             result.errors.push(Self::unsettled_message(&config, &path));
         }
         if result.conflicts > 0 {
-            self.set_status(CloudSyncStatus::HasConflicts {
+            self.set_end_status(CloudSyncStatus::HasConflicts {
                 count: result.conflicts,
             })
             .await;
         } else if !result.errors.is_empty() {
-            self.set_status(CloudSyncStatus::Error {
+            self.set_end_status(CloudSyncStatus::Error {
                 message: format!("{} errors during sync", result.errors.len()),
             })
             .await;
@@ -1337,7 +1379,7 @@ impl CloudService {
             // The status says when files last synced. The config's
             // `last_sync` is not moved: it dates the last full scan, and
             // the countdown to the next one is read from it.
-            self.set_status(CloudSyncStatus::Idle {
+            self.set_end_status(CloudSyncStatus::Idle {
                 last_sync: Some(Utc::now()),
                 next_sync: None,
             })

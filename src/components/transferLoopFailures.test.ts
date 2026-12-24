@@ -2,6 +2,8 @@
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
 import { describe, expect, it, vi } from 'vitest';
+import { countUnlock, noteUnlock } from '../utils/unlockCount';
+import { waitedOn } from '../utils/waitedOn.testkit';
 import { parseSync } from 'rolldown/experimental';
 import { transformWithOxc } from 'vite';
 import { splitForFileBatch } from '../utils/fileBatchRouting';
@@ -550,6 +552,90 @@ describe('a failed file is seen by its queue row, the retry and the circuit brea
     await f.retryAllFailedItems();
     expect(attempts(f, UPLOAD)).toBe(3);
     expect(f.row('q1')).toMatchObject({ status: 'pending' });
+  });
+
+  it.each([true, false])('a Retry pressed while the batch still sends other files (unlocked meanwhile: %s)', async unlocked => {
+    const f = fixture({ folders: { [LOCAL]: [local('a.txt'), local('b.txt')] }, breaker: breaker() });
+    const answer = f.invoke.getMockImplementation()!;
+    const batches: string[][] = [];
+    f.invoke.mockImplementation(async (command, args) => {
+      if (command !== 'provider_upload_files_batch') return answer(command, args);
+      batches.push(args!.params.entries.map((entry: { local_path: string }) => entry.local_path));
+      if (batches.length > 1) return answer(command, args);
+      // a.txt failed and the batch is still on b.txt: the click waits.
+      f.transferQueue.failTransfer('q0', 'No such file or directory');
+      f.transferQueue.retryItem('q0');
+      void [...f.retryCallbacksRef.current.values()][0]();
+      await Promise.resolve();
+      if (unlocked) noteUnlock();
+      return { completed: 1, failed: 1, cancelled: false, succeeded: [1] };
+    });
+    await f.drop([local('a.txt'), local('b.txt')], false, REMOTE, 'local');
+    await vi.waitFor(() => expect(f.row('q0')).toMatchObject(unlocked ? { status: 'error', error: 'toast.remoteTargetChanged' } : { status: 'completed' }));
+    expect(batches.slice(1)).toEqual(unlocked ? [] : [[`${LOCAL}/a.txt`]]);
+  });
+
+  // Bam on #1774: the read of the target can wait in the backend, and an unlock
+  // meanwhile answers it with the renewed one.
+  it.each([
+    ['upload', false], ['download', false], ['upload', true], ['download', true],
+  ] as const)('a Retry unlocked while its target was read sends nothing (%s, several files: %s)', async (direction, several) => {
+    const names = several ? ['a.txt', 'b.txt'] : ['a.txt'];
+    const f = direction === 'upload'
+      ? fixture({ folders: { [LOCAL]: names.map(name => local(name)) }, breaker: breaker() })
+      : fixture({ folders: { [REMOTE]: names.map(name => remote(name)) }, breaker: breaker() });
+    if (direction === 'upload') await f.drop(names.map(name => local(name)), false, REMOTE, 'local');
+    else await f.drop(names.map(name => remote(name)), true, SUB);
+    f.transferQueue.cancelTransfer('q0', 'stopped');
+    const row = f.row('q0')!;
+    Object.assign(row, { status: 'error', error: 'No such file or directory' });
+    const answer = f.invoke.getMockImplementation()!;
+    f.invoke.mockImplementation(async (command, args) => {
+      if (command === 'provider_gui_target_epoch') noteUnlock();
+      return answer(command, args);
+    });
+    const sent = () => f.invoke.mock.calls.filter(([command]) => /^provider_(upload|download)_file(s_batch)?$/.test(command)).length;
+    const before = sent();
+    f.transferQueue.retryItem('q0');
+    await [...f.retryCallbacksRef.current.values()][0]();
+    await vi.waitFor(() => expect(f.row('q0')).toMatchObject({ status: 'error', error: expect.stringContaining('toast.remoteTargetChanged') }));
+    expect(sent()).toBe(before);
+  });
+
+  // The backend renews the target before the page hears that the unlock
+  // succeeded; a refused password renews nothing, and the Retry goes on.
+  it.each([true, false])('a Retry that reads its target while an unlock is running (succeeds: %s)', async succeeds => {
+    const f = fixture({ folders: { [LOCAL]: [local('up.txt')] }, breaker: breaker(), fail: (_command, call) => (call === 1 ? 'No such file or directory' : undefined) });
+    await f.drop([local('up.txt')], false, REMOTE, 'local');
+    expect(attempts(f, UPLOAD)).toBe(1);
+    let finish!: () => void;
+    const attempt = countUnlock(() => new Promise<void>((resolve, reject) => { finish = () => (succeeds ? resolve() : reject('refused')); }));
+    const unlock = attempt.catch(() => undefined);
+    const reached = waitedOn(attempt);
+    f.transferQueue.retryItem('q0');
+    const retrying = [...f.retryCallbacksRef.current.values()][0]();
+    await reached;
+    expect(attempts(f, UPLOAD)).toBe(1);
+    finish();
+    await unlock;
+    await retrying;
+    expect(attempts(f, UPLOAD)).toBe(succeeds ? 1 : 2);
+    expect(f.row('q0')).toMatchObject(succeeds ? { status: 'error', error: expect.stringContaining('toast.remoteTargetChanged') } : { status: 'completed' });
+  });
+
+  // #1774 CodeRabbit: one click starts these rows one after the other, and the
+  // unlock renewed the target the next one would read.
+  it('an unlock during Retry All Failed sends no further row, and says so on it', async () => {
+    const fail = (_command: string, call: number) => {
+      if (call === 3) noteUnlock();
+      return 'No such file or directory';
+    };
+    const f = fixture({ folders: { [LOCAL]: [local('up.txt')] }, breaker: breaker(), fail });
+    await f.drop([local('up.txt')], false, REMOTE, 'local');
+    await f.drop([local('up.txt')], false, REMOTE, 'local');
+    await f.retryAllFailedItems();
+    expect(attempts(f, UPLOAD)).toBe(3);
+    expect(f.row('q1')).toMatchObject({ status: 'error', error: 'toast.remoteTargetChanged' });
   });
 });
 

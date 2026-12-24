@@ -714,7 +714,10 @@
             "queuedOverlayChanged": "Nicht gestartet: Das verschlüsselte Overlay, unter dem diese Übertragung eingereiht wurde, ist gesperrt oder deckt diesen Ordner nicht mehr ab. Entsperre es auf diesem Server und versuche es dann erneut.",
             "pasteFromAnotherServer": "Nicht eingefügt: Diese Dateien wurden auf einem Server, Konto oder verschlüsselten Overlay ausgeschnitten oder kopiert, das jetzt nicht aktiv ist. Wechseln Sie zurück zu dessen Tab und fügen Sie sie erneut ein.",
             "resumeConnectConfirm_one": "Mit \"{name}\" verbinden und {count} Übertragung fortsetzen?",
-            "resumeConnectConfirm_many": "Mit \"{name}\" verbinden und {count} Übertragungen fortsetzen?"
+            "resumeConnectConfirm_many": "Mit \"{name}\" verbinden und {count} Übertragungen fortsetzen?",
+            "badgeServerCopy": "SERVER-KOPIE",
+            "serverCopyObjectsProgress": "Objekte: {done}/{total}",
+            "resumeEndedByUnlock": "Die App wurde entsperrt oder das Konto wurde gewechselt, während Übertragungen fortgesetzt wurden. Die verbleibenden wurden nicht gestartet. Setzen Sie sie erneut fort."
         },
         "settings": {
             "title": "Einstellungen",
@@ -819,6 +822,8 @@
             "lockScreenPattern": "Sperrbildschirm-Hintergrund",
             "saved": "Gespeichert",
             "saving": "Speichere...",
+            "oauthAddProvider": "Anbieter hinzufügen",
+            "oauthKeysShared": "Die Schlüssel Ihrer eigenen Entwickler-App für jeden Anbieter. Ein Schlüsselpaar gilt für alle Profile dieses Anbieters; Google Drive und Google Photos verwenden dasselbe Paar.",
             "oauthNote": "OAuth2-Anmeldedaten werden lokal in Ihrem verschlüsselten Tresor gespeichert und niemals an AeroFTP-Server gesendet.",
             "appBackgroundPattern": "App-Hintergrundmuster",
             "appBackgroundPatternDesc": "Wählen Sie ein dezentes Muster für den App-Hintergrund",
@@ -934,7 +939,6 @@
             "nFilesAtATime": "{n} Dateien auf einmal",
             "retryCountOnError": "Wiederholungsanzahl bei Fehler",
             "cloudProviderSettings": "Cloud-Anbieter-Einstellungen",
-            "cloudProviderDesc": "Konfigurieren Sie Cloud-Speicheranbieter. AeroCloud verwandelt jeden unterstützten Server in Ihre persönliche Cloud (FTP, FTPS, SFTP, WebDAV und die nativen Cloud-Anbieter); OAuth2-Anbieter benötigen API-Anmeldedaten.",
             "hideSecrets": "Geheimnisse ausblenden",
             "showSecrets": "Geheimnisse anzeigen",
             "aerocloudName": "AeroCloud",
@@ -1190,6 +1194,7 @@
             "resumeRecords": "Fortsetzungsdaten",
             "resumeRecordsDesc": "Unterbrochene Multipart-Übertragungen behalten einen kleinen Datensatz, um fortsetzen zu können. Der Speicher ist begrenzt, daher wird die älteste fortsetzbare Übertragung verworfen, sobald er voll ist. Schaffen Sie Platz, indem Sie einen nicht mehr genutzten Server löschen.",
             "resumeRecordsEmpty": "Keine unterbrochenen Übertragungen gespeichert.",
+            "resumeUnknownS3": "S3-Server, den kein gespeichertes Profil dieses Kontos verwendet",
             "resumeColumnDestination": "Ziel",
             "resumeColumnRecords": "Datensätze",
             "resumeForget": "Dieses Ziel vergessen",
@@ -1354,6 +1359,8 @@
                 "stopShell": "Shell stoppen",
                 "closed": "Terminal geschlossen.",
                 "commandInsertedReview": "Befehl im Terminal eingefügt. Enter drücken zum Ausführen.",
+                "commandNotSent": "Der Befehl wurde nicht an das Terminal gesendet.",
+                "commandUnconfirmed": "Der Befehl ist möglicherweise nur teilweise oder gar nicht im Terminal angekommen. Prüfen Sie das Terminal, bevor Sie ihn erneut senden.",
                 "decreaseFont": "Schrift verkleinern (Ctrl+-)",
                 "emptyClickPlus": "Klicken Sie auf {plus}, um ein Terminal zu öffnen",
                 "emptySshHint": "oder {ssh} für eine Remote-Shell zu {host}",
@@ -1672,7 +1679,8 @@
             "saveOnAnotherServer": "Nicht gespeichert: Diese Datei wurde von einem Server, Konto oder verschlüsselten Overlay geöffnet, das jetzt nicht aktiv ist. Wechseln Sie zurück zu dessen Tab und speichern Sie erneut.",
             "openedOnAnotherServer": "Nicht geöffnet: Der Server hat sich während des Lesens der Datei geändert. Öffne sie erneut.",
             "remoteTargetChanged": "Nichts wurde geändert: Server, Konto oder verschlüsseltes Overlay haben sich seit dem Start der Aktion geändert oder verbinden sich noch neu. Versuchen Sie es erneut mit der aktuellen Verbindung.",
-            "connectEarlierNotStopped": "Ein früherer Verbindungsversuch konnte nicht gestoppt werden und läuft noch, daher wurde diese Verbindung nicht gestartet. Versuchen Sie es erneut, sobald er beendet ist."
+            "connectEarlierNotStopped": "Ein früherer Verbindungsversuch konnte nicht gestoppt werden und läuft noch, daher wurde diese Verbindung nicht gestartet. Versuchen Sie es erneut, sobald er beendet ist.",
+            "copyStopped": "Kopieren gestoppt"
         },
         "about": {
             "tagline": "Mehr als FTP. Ein komplettes Entwickler-Toolkit.",
@@ -1985,7 +1993,9 @@
             "download_details": "({size} in {seconds} s)",
             "transfer_details": "({size} in {time})",
             "download_error_reason": "Download von {filename} fehlgeschlagen: {reason}",
-            "upload_error_reason": "Upload von {filename} fehlgeschlagen: {reason}"
+            "upload_error_reason": "Upload von {filename} fehlgeschlagen: {reason}",
+            "servercopy_start": "[Remote-Kopie] {source} wird nach {dest} kopiert",
+            "servercopy_progress": "[Remote-Kopie] {source} wird nach {dest} kopiert (Objekte: {done}/{total})"
         },
         "protocol": {
             "selectProtocol": "Protokoll auswählen...",

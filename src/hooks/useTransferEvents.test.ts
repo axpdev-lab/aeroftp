@@ -35,7 +35,7 @@ const queueWith = (row: { id: string; filename: string; status: string }) => ({
 let root: Root;
 let host: HTMLDivElement;
 
-const mount = async (transferQueue: ReturnType<typeof queueWith>) => {
+const mount = async (transferQueue: ReturnType<typeof queueWith>, overrides: Partial<Options> = {}) => {
     const options = {
         t: (key: string) => key,
         activityLog: { updateEntry: vi.fn() },
@@ -47,6 +47,7 @@ const mount = async (transferQueue: ReturnType<typeof queueWith>) => {
         loadLocalFiles: () => undefined,
         currentLocalPath: '/home/u/work',
         currentRemotePath: '/srv/data',
+        ...overrides,
     } as unknown as Options;
     let controls!: ReturnType<typeof useTransferEvents>;
     const Probe = () => {
@@ -144,6 +145,250 @@ describe('cross-profile terminal events', () => {
         expect(options.activityLog.updateEntry).toHaveBeenCalledExactlyOnceWith('log', { status: 'error', message: '' });
         await emit({ ...transfer, event_type: 'complete' });
         expect(options.activityLog.updateEntry).toHaveBeenCalledTimes(1);
+    });
+});
+
+// #1633: a server-side copy shows the floating card. The backend counts
+// objects when the provider walks them (S3 folders) and sends nothing between
+// start and end otherwise; a progress of total 0 withdraws the count.
+describe('server-copy events', () => {
+    type CardSummary = { transfer_id: string; transferred: number; total: number; total_files?: number; direction: string; path?: string };
+    const summaries = () => toastStates
+        .map((state) => (state as { summary?: CardSummary } | null)?.summary ?? null);
+    const lastSummary = () => summaries()[summaries().length - 1];
+    const copy = { transfer_id: 'server-copy-1', filename: 'docs', direction: 'server-copy', path: '/bucket/docs' };
+    const progress = (transferred: number, total: number) => ({
+        ...copy, event_type: 'progress',
+        progress: {
+            transfer_id: copy.transfer_id, filename: 'docs', transferred, total,
+            percentage: total ? Math.round((transferred * 100) / total) : 0,
+            speed_bps: 0, eta_seconds: 0, direction: 'server-copy', total_files: total, path: '/bucket/docs',
+        },
+    });
+
+    beforeEach(() => { toastStates.length = 0; });
+
+    it('opens an indeterminate card on start and logs the copy', async () => {
+        const logRaw = vi.fn(() => 'copy-log');
+        const options = await mount(queueWith({ id: 'q1', filename: 'x', status: 'pending' }));
+        (options.humanLog as unknown as { logRaw: typeof logRaw }).logRaw = logRaw;
+        await emit({ ...copy, event_type: 'start', message: '/bucket/docs -> /bucket/backup/docs' });
+        expect(logRaw).toHaveBeenCalledWith('activity.servercopy_start', 'INFO',
+            { source: '/bucket/docs', dest: '/bucket/backup/docs' }, 'running');
+        expect(lastSummary()).toMatchObject({ direction: 'server-copy', total: 0, transferred: 0 });
+        expect(lastSummary()?.total_files).toBeUndefined();
+        expect(options.transferQueue.startTransfer).not.toHaveBeenCalled();
+    });
+
+    it('counts objects, then withdraws the count when it falls to 0', async () => {
+        await mount(queueWith({ id: 'q1', filename: 'x', status: 'pending' }));
+        await emit({ ...copy, event_type: 'start', message: 'a -> b' });
+        await emit(progress(3, 10));
+        expect(lastSummary()).toMatchObject({ transferred: 3, total: 10, total_files: 10, path: '/bucket/docs' });
+        await emit(progress(0, 0));
+        expect(lastSummary()).toMatchObject({ transferred: 0, total: 0 });
+        expect(lastSummary()?.total_files).toBeUndefined();
+    });
+
+    it.each([
+        ['complete', 'success', '/bucket/docs -> b: '],
+        ['cancelled', 'cancelled', ''],
+        ['error', 'error', '/bucket/docs -> b: '],
+    ])('closes the card and the activity on %s, saying which copy ended', async (eventType, status, named) => {
+        const options = await mount(queueWith({ id: 'q1', filename: 'x', status: 'pending' }));
+        await emit({ ...copy, event_type: 'start', message: '/bucket/docs -> b' });
+        await emit(progress(2, 10));
+        await emit({ ...copy, event_type: eventType, message: 'Copy of a stopped after 2 of 10 objects' });
+        expect(toastStates[toastStates.length - 1]).toBeNull();
+        // The count of the progress updated the running entry; the terminal
+        // event closes it once.
+        const closing = () => vi.mocked(options.activityLog.updateEntry).mock.calls.filter(([, update]) => 'status' in update);
+        expect(closing()).toEqual([['log', { status, message: `${named}Copy of a stopped after 2 of 10 objects` }, 'INFO']]);
+        // A late duplicate updates nothing.
+        const calls = vi.mocked(options.activityLog.updateEntry).mock.calls.length;
+        await emit({ ...copy, event_type: 'complete' });
+        expect(options.activityLog.updateEntry).toHaveBeenCalledTimes(calls);
+    });
+
+    // CodeRabbit on #1752: the start message is `<from> -> <to>`, and either
+    // name can hold " -> " itself: the destination is what follows the exact
+    // source the event names in `path`, never a split on the delimiter.
+    it('keeps a " -> " inside the source and the destination names', async () => {
+        const logRaw = vi.fn(() => 'copy-log');
+        const options = await mount(queueWith({ id: 'q1', filename: 'x', status: 'pending' }));
+        (options.humanLog as unknown as { logRaw: typeof logRaw }).logRaw = logRaw;
+        await emit({ ...copy, path: '/bucket/a -> b', event_type: 'start', message: '/bucket/a -> b -> /backup/a -> b' });
+        expect(logRaw).toHaveBeenCalledWith('activity.servercopy_start', 'INFO',
+            { source: '/bucket/a -> b', dest: '/backup/a -> b' }, 'running');
+    });
+
+    // CodeRabbit on #1752: an ordinary transfer shared the card's owner, so
+    // its start took the card and its completion cleared it while the copy
+    // still ran. The copy keeps the card until its own terminal event.
+    it('keeps the card on the copy while a download starts, runs and ends', async () => {
+        const active = vi.fn();
+        await mount(queueWith({ id: 'q1', filename: 'x', status: 'pending' }), { setActiveTransfer: active } as Partial<Options>);
+        await emit({ ...copy, event_type: 'start', message: '/bucket/docs -> /backup/docs' });
+        await emit(progress(3, 10));
+        const download = { transfer_id: 'dl-1', filename: 'big.iso', direction: 'download', path: '/home/u/work/big.iso' };
+        await emit({ ...download, event_type: 'start' });
+        await emit({
+            ...download, event_type: 'progress',
+            progress: { transfer_id: 'dl-1', filename: 'big.iso', transferred: 10, total: 100, percentage: 10, speed_bps: 5, eta_seconds: 18, direction: 'download' },
+        });
+        expect(lastSummary()).toMatchObject({ transfer_id: copy.transfer_id, transferred: 3, total: 10 });
+        vi.useFakeTimers();
+        try {
+            await emit({ ...download, event_type: 'complete', message: 'Downloaded big.iso' });
+            // The download's delayed card cleanup runs while the copy runs.
+            await act(async () => { vi.advanceTimersByTime(600); });
+        } finally {
+            vi.useRealTimers();
+        }
+        expect(toastStates[toastStates.length - 1]).not.toBeNull();
+        expect(active).not.toHaveBeenLastCalledWith(null);
+        await emit(progress(4, 10));
+        expect(lastSummary()).toMatchObject({ transfer_id: copy.transfer_id, transferred: 4, total: 10 });
+        expect(active).toHaveBeenLastCalledWith(expect.objectContaining({ transfer_id: copy.transfer_id, transferred: 4 }));
+        await emit({ ...copy, event_type: 'complete', message: 'Copied 10 of 10 objects server-side' });
+        expect(toastStates[toastStates.length - 1]).toBeNull();
+        expect(active).toHaveBeenLastCalledWith(null);
+    });
+
+    it('gives the card back to a download still running when the copy ends', async () => {
+        await mount(queueWith({ id: 'q1', filename: 'x', status: 'pending' }));
+        await emit({ ...copy, event_type: 'start', message: '/bucket/docs -> /backup/docs' });
+        const download = { transfer_id: 'dl-2', filename: 'big.iso', direction: 'download', path: '/home/u/work/big.iso' };
+        await emit({ ...download, event_type: 'start' });
+        expect(lastSummary()).toMatchObject({ transfer_id: copy.transfer_id });
+        await emit({ ...copy, event_type: 'complete', message: 'Copied server-side' });
+        expect(lastSummary()).toMatchObject({ transfer_id: 'dl-2', direction: 'download' });
+    });
+
+    // CodeRabbit on #1752: the object count reached the card only, and the
+    // Activity Log kept its first line until the end. The running entry
+    // follows the count, and loses it when the count is withdrawn.
+    it('updates the running Activity Log entry with the count, then drops it', async () => {
+        const t = (key: string, params?: Record<string, string | number>) => (params ? `${key} ${JSON.stringify(params)}` : key);
+        const options = await mount(queueWith({ id: 'q1', filename: 'x', status: 'pending' }), { t } as Partial<Options>);
+        await emit({ ...copy, event_type: 'start', message: '/bucket/docs -> /backup/docs' });
+        const updates = () => vi.mocked(options.activityLog.updateEntry).mock.calls;
+        await emit(progress(3, 10));
+        expect(updates()).toEqual([['log', {
+            message: t('activity.servercopy_progress', { source: '/bucket/docs', dest: '/backup/docs', done: 3, total: 10 }),
+        }]]);
+        // The same count again changes nothing.
+        await emit(progress(3, 10));
+        expect(updates()).toHaveLength(1);
+        await emit(progress(4, 10));
+        expect(updates()[1]).toEqual(['log', {
+            message: t('activity.servercopy_progress', { source: '/bucket/docs', dest: '/backup/docs', done: 4, total: 10 }),
+        }]);
+        await emit(progress(0, 0));
+        expect(updates()[2]).toEqual(['log', {
+            message: t('activity.servercopy_start', { source: '/bucket/docs', dest: '/backup/docs' }),
+        }]);
+        expect(updates()).toHaveLength(3);
+    });
+
+    // CodeRabbit on #1752: a copy the server cannot run goes on through this
+    // computer, so its running entry must not say it runs on the server.
+    it('words the running entry without claiming the copy runs on the server', async () => {
+        const en = (await import('../i18n/locales/en.json')).default.translations as unknown as Record<string, Record<string, string>>;
+        const t = (key: string, params: Record<string, string | number> = {}) => {
+            const [group, name] = key.split('.');
+            return en[group][name].replace(/\{(\w+)\}/g, (_, token: string) => String(params[token]));
+        };
+        const entries: string[] = [];
+        const options = await mount(queueWith({ id: 'q1', filename: 'x', status: 'pending' }), {
+            t,
+            humanLog: { logStart: () => 'log', logRaw: (key: string, _type: string, params: Record<string, string>) => { entries.push(t(key, params)); return 'log'; } },
+        } as unknown as Partial<Options>);
+        await emit({ ...copy, event_type: 'start', message: '/bucket/docs -> /backup/docs' });
+        await emit(progress(3, 10));
+        // The count is withdrawn: the copy went on through this computer.
+        await emit(progress(0, 0));
+        const running = [...entries, ...vi.mocked(options.activityLog.updateEntry).mock.calls.map(([, update]) => update.message!)];
+        expect(running).toEqual([
+            '[Remote copy] Copying /bucket/docs to /backup/docs',
+            '[Remote copy] Copying /bucket/docs to /backup/docs (objects: 3/10)',
+            '[Remote copy] Copying /bucket/docs to /backup/docs',
+        ]);
+        for (const line of running) expect(line).not.toMatch(/server/i);
+    });
+
+    // CodeRabbit on #1752: two pastes can run at once, and a later start takes
+    // the card. The copy that lost the card still updates its own running
+    // entry, and a progress after its terminal event changes nothing.
+    it('updates each running copy\'s own entry whichever copy owns the card', async () => {
+        const t = (key: string, params?: Record<string, string | number>) => (params ? `${key} ${JSON.stringify(params)}` : key);
+        const options = await mount(queueWith({ id: 'q1', filename: 'x', status: 'pending' }), {
+            t,
+            humanLog: { logStart: () => 'log', logRaw: (_key: string, _type: string, params: Record<string, string>) => `log ${params.source}` },
+        } as unknown as Partial<Options>);
+        const copyB = { transfer_id: 'server-copy-2', filename: 'pics', direction: 'server-copy', path: '/bucket/pics' };
+        await emit({ ...copy, event_type: 'start', message: '/bucket/docs -> /backup/docs' });
+        await emit({ ...copyB, event_type: 'start', message: '/bucket/pics -> /backup/pics' });
+        expect(lastSummary()).toMatchObject({ transfer_id: copyB.transfer_id });
+        const updates = () => vi.mocked(options.activityLog.updateEntry).mock.calls;
+        await emit(progress(3, 10));
+        expect(updates()).toEqual([['log /bucket/docs', {
+            message: t('activity.servercopy_progress', { source: '/bucket/docs', dest: '/backup/docs', done: 3, total: 10 }),
+        }]]);
+        // The card stays on the copy that owns it.
+        expect(lastSummary()).toMatchObject({ transfer_id: copyB.transfer_id, transferred: 0, total: 0 });
+        await emit({ ...copy, event_type: 'complete', message: 'Copied 10 of 10 objects' });
+        expect(updates()[1]).toEqual(['log /bucket/docs', { status: 'success', message: '/bucket/docs -> /backup/docs: Copied 10 of 10 objects' }, 'INFO']);
+        // A progress of A after its terminal event leaves its closed entry.
+        await emit(progress(7, 10));
+        expect(updates()).toHaveLength(2);
+        expect(updates().every(([id]) => id === 'log /bucket/docs')).toBe(true);
+        expect(lastSummary()).toMatchObject({ transfer_id: copyB.transfer_id, transferred: 0, total: 0 });
+    });
+
+    // Greptile on #1752: a second copy took the card, and its end cleared the
+    // card (and its Stop) while the first copy still ran.
+    it('gives the card back to a copy still running when a later one ends', async () => {
+        const active = vi.fn();
+        await mount(queueWith({ id: 'q1', filename: 'x', status: 'pending' }), { setActiveTransfer: active } as Partial<Options>);
+        const copyB = { transfer_id: 'server-copy-2', filename: 'pics', direction: 'server-copy', path: '/bucket/pics' };
+        await emit({ ...copy, event_type: 'start', message: '/bucket/docs -> /backup/docs' });
+        await emit({ ...copyB, event_type: 'start', message: '/bucket/pics -> /backup/pics' });
+        // The count of the copy without the card is not lost.
+        await emit(progress(3, 10));
+        await emit({ ...copyB, event_type: 'complete', message: 'Copied server-side' });
+        expect(lastSummary()).toMatchObject({ transfer_id: copy.transfer_id, transferred: 3, total: 10, path: '/bucket/docs' });
+        expect(active).toHaveBeenLastCalledWith(expect.objectContaining({ transfer_id: copy.transfer_id }));
+        await emit(progress(4, 10));
+        expect(lastSummary()).toMatchObject({ transfer_id: copy.transfer_id, transferred: 4 });
+        await emit({ ...copy, event_type: 'complete', message: 'Copied 10 of 10 objects server-side' });
+        expect(toastStates[toastStates.length - 1]).toBeNull();
+        expect(active).toHaveBeenLastCalledWith(null);
+    });
+
+    // Greptile on #1752: names and messages reached the Activity Log raw.
+    it('redacts credential parameters in every line of the Activity Log', async () => {
+        const logRaw = vi.fn((_key: string, _type: string, _params: Record<string, string>) => 'copy-log');
+        const t = (key: string, params?: Record<string, string | number>) => (params ? `${key} ${JSON.stringify(params)}` : key);
+        const options = await mount(queueWith({ id: 'q1', filename: 'x', status: 'pending' }), { t } as Partial<Options>);
+        (options.humanLog as unknown as { logRaw: typeof logRaw }).logRaw = logRaw;
+        const from = '/bucket/a?sig=FROMSECRET';
+        await emit({ ...copy, path: from, event_type: 'start', message: `${from} -> /backup/a?sig=TOSECRET` });
+        await emit(progress(1, 2));
+        await emit({ ...copy, path: from, event_type: 'error', message: 'Failed to copy: https://h/x?token=MSGSECRET' });
+        expect(logRaw.mock.calls[0][2]).toEqual({ source: '/bucket/a?sig=[redacted]', dest: '/backup/a?sig=[redacted]' });
+        const lines = JSON.stringify([...logRaw.mock.calls, ...vi.mocked(options.activityLog.updateEntry).mock.calls]);
+        expect(lines).toContain('token=[redacted]');
+        expect(lines).not.toMatch(/SECRET/);
+    });
+
+    it('ignores the progress of a copy whose card is no longer shown', async () => {
+        await mount(queueWith({ id: 'q1', filename: 'x', status: 'pending' }));
+        await emit({ ...copy, event_type: 'start', message: 'a -> b' });
+        await emit({ ...copy, event_type: 'complete' });
+        const shown = toastStates.length;
+        await emit(progress(5, 10));
+        expect(toastStates.length).toBe(shown);
     });
 });
 

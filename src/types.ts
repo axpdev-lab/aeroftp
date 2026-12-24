@@ -379,10 +379,6 @@ export const s3PresetOffersObjectTags = (providerId?: string | null): boolean =>
   return !preset || !S3_PRESETS_WITHOUT_OBJECT_TAGS.has(preset);
 };
 
-/** Fastly has no object versions, so it has no version-based trash view. */
-export const s3PresetOffersTrash = (providerId?: string | null): boolean =>
-  canonicalPresetId(providerId) !== "fastly";
-
 // Whether a native share link can be made for a folder row. An object store
 // signs a link for one object: its folders are key prefixes, so a link made
 // for a folder row would sign the object of the same name, a file the user
@@ -640,7 +636,7 @@ export interface TransferProgress {
   percentage: number;
   speed_bps: number;
   eta_seconds: number;
-  direction: "download" | "upload";
+  direction: "download" | "upload" | "server-copy";
   total_files?: number; // When set, transferred/total are file counts (folder transfer)
   path?: string; // Full path for context
 }
@@ -652,6 +648,7 @@ export interface TransferProgress {
 // aggregate lives in `DeltaSavingsSummary`.
 export interface DeltaTransferStats {
   bytes_sent: number;
+  bytes_received?: number; // carries the data on a download
   total_size: number;
   speedup: number;
 }
@@ -662,7 +659,7 @@ export interface DeltaTransferStats {
 // Absent (summary never built) when no file used the delta path.
 export interface DeltaSavingsSummary {
   files_using_delta: number;
-  total_bytes_sent: number;
+  total_bytes_sent: number; // bytes on the wire, both ways
   total_size: number;
   bytes_saved: number; // total_size - total_bytes_sent (can be negative on overhead)
   average_speedup: number | null;
@@ -692,7 +689,7 @@ export interface TransferEvent {
     | "delete_dir_complete";
   transfer_id: string;
   filename: string;
-  direction: "download" | "upload" | "local" | "remote" | "cross-profile" | "delete";
+  direction: "download" | "upload" | "local" | "remote" | "cross-profile" | "delete" | "server-copy";
   message?: string;
   progress?: TransferProgress;
   path?: string; // Full path for context (file or folder)

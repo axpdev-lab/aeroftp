@@ -1416,7 +1416,9 @@ impl ZohoWorkdriveProvider {
                 retry = retry.max_retries.saturating_sub(remaining_retries),
                 "Waiting on Zoho WorkDrive after HTTP 429"
             );
-            tokio::time::sleep(wait).await;
+            if super::copy_stop::stopped_during(wait).await {
+                return Err(ProviderError::Cancelled);
+            }
         }
     }
 
@@ -2805,7 +2807,9 @@ impl ZohoWorkdriveProvider {
                         "Zoho WorkDrive: folder {} listed {} times in {:?}, next listing in {:?}",
                         folder, listings.limit, listings.window, wait
                     );
-                    tokio::time::sleep(wait).await;
+                    if super::copy_stop::stopped_during(wait).await {
+                        return Err(ProviderError::Cancelled);
+                    }
                     continue;
                 }
             }
@@ -2835,7 +2839,9 @@ impl ZohoWorkdriveProvider {
             retries += 1;
             // Release the connection before a wait that can last minutes.
             drop(response);
-            tokio::time::sleep(wait).await;
+            if super::copy_stop::stopped_during(wait).await {
+                return Err(ProviderError::Cancelled);
+            }
         }
     }
 
@@ -4931,6 +4937,10 @@ impl StorageProvider for ZohoWorkdriveProvider {
 
         let file = found.ok_or_else(|| ProviderError::NotFound(from.to_string()))?;
 
+        // Before anything is written, as for `rename`: the copy gets its name
+        // in a second call, and a taken one would leave it under another.
+        super::refuse_occupied_destination(self, from, to).await?;
+
         // Resolve destination folder
         let to_path = to.trim_matches('/');
         let dest_parent = if let Some(pos) = to_path.rfind('/') {
@@ -4953,10 +4963,13 @@ impl StorageProvider for ZohoWorkdriveProvider {
         });
 
         let url = format!("{}/files/{}/copy", self.api_base(), file.id);
+        // Read first: it can renew the token and waits for its turn.
+        let auth = self.auth_header().await?;
+        super::copy_stop::stop_if_requested()?;
         let resp = self
             .client
             .post(&url)
-            .header(AUTHORIZATION, self.auth_header().await?)
+            .header(AUTHORIZATION, auth)
             .header(
                 CONTENT_TYPE,
                 HeaderValue::from_static("application/vnd.api+json"),
@@ -4971,6 +4984,43 @@ impl StorageProvider for ZohoWorkdriveProvider {
                 "Copy failed: {}",
                 resp.status()
             )));
+        }
+
+        // The copy endpoint takes only the destination folder: the copy keeps
+        // the source's name. A different destination name (a paste into the
+        // same folder asks for "name (copy).ext") is set on the copy by its
+        // id, never by path: in the same folder the path would name the
+        // original.
+        let to_name = to_path.rsplit('/').next().unwrap_or(to_path);
+        if !to_name.is_empty() && to_name != file_name {
+            // The server has made the copy: whatever goes wrong from here is
+            // a partial copy, never retried another way (a download and
+            // upload would leave a second copy), and it says what is left.
+            let body = resp.text().await.unwrap_or_default();
+            let Some(copy_id) = copied_item_id(&body) else {
+                self.forget_folder(to);
+                return Err(ProviderError::PartialCopy(format!(
+                    "Copied {file_name} into the destination folder, but the server did not say which item is the copy, so it keeps the name {file_name} instead of {to_name}; rename it there instead of copying again"
+                )));
+            };
+            // An answer that names the source itself would turn the rename
+            // onto the original: the copy would become a move.
+            if copy_id == file.id {
+                self.forget_folder(to);
+                return Err(ProviderError::PartialCopy(format!(
+                    "Copied {file_name} into the destination folder, but the server named the original as the copy, so nothing was renamed and the copy keeps the name {file_name} instead of {to_name}; rename it there instead of copying again"
+                )));
+            }
+            if let Err(error) =
+                super::copy_stop::finish_anyway(self.rename_file_in_place(&copy_id, to_name, to))
+                    .await
+            {
+                self.forget_folder(to);
+                return Err(ProviderError::PartialCopy(format!(
+                    "Copied {file_name} into the destination folder as item {copy_id}, but whether it was named {to_name} is unknown ({error}): the server may have renamed it and lost its answer. Look at item {copy_id} in the destination folder (named {file_name} or {to_name}) and rename it there if needed, instead of copying again"
+                )));
+            }
+            self.forget_folder(to);
         }
 
         info!("Copied {} to {}", from, to);
@@ -5502,6 +5552,29 @@ impl StorageProvider for ZohoWorkdriveProvider {
             ..Default::default()
         }
     }
+}
+
+/// The id of the item a WorkDrive copy created, from the copy's answer:
+/// `data` is one resource object or a list of them, and the id is the
+/// object's `id` (some answers carry it as `attributes.resource_id`). It
+/// becomes a path segment of the rename, so anything but a plain id names no
+/// item: `../files/other` would rename another one.
+fn copied_item_id(body: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(body).ok()?;
+    let item = match &value["data"] {
+        serde_json::Value::Array(items) => items.first()?.clone(),
+        other => other.clone(),
+    };
+    item["id"]
+        .as_str()
+        .or_else(|| item["attributes"]["resource_id"].as_str())
+        .filter(|id| {
+            !id.is_empty()
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        })
+        .map(str::to_string)
 }
 
 #[cfg(test)]
@@ -8033,6 +8106,210 @@ mod tests {
             p.folder_cache.contains_key("/ab"),
             "a sibling sharing the prefix stays"
         );
+    }
+
+    /// A WorkDrive double for a copy of `/a.txt` (id F) in the root: the copy
+    /// answers `copy_answer`, and every PATCH (a rename) is recorded as
+    /// "<id>:<name>".
+    async fn copy_double(
+        copy_answer: &'static str,
+    ) -> (
+        ZohoWorkdriveProvider,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    ) {
+        let listing = r#"{"data":[{"id":"F","attributes":{"name":"a.txt","type":"file"}},{"id":"SUB","attributes":{"name":"sub","type":"folder"}}]}"#;
+        let renames: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+        let seen = std::sync::Arc::clone(&renames);
+        let app = axum::Router::new()
+            .route(
+                "/workdrive/api/v1/files/ROOT/files",
+                axum::routing::get(move || async move { listing }),
+            )
+            .route(
+                "/workdrive/api/v1/privatespace/ROOT/files",
+                axum::routing::get(move || async move { listing }),
+            )
+            .route(
+                "/workdrive/api/v1/files/F/copy",
+                axum::routing::post(move || async move { copy_answer }),
+            )
+            .route(
+                "/workdrive/api/v1/files/SUB/files",
+                axum::routing::get(|| async { r#"{"data":[]}"# }),
+            )
+            .route(
+                "/workdrive/api/v1/files/SUB",
+                axum::routing::get(|| async {
+                    r#"{"data":{"id":"SUB","attributes":{"name":"sub","type":"folder","parent_id":"ROOT","status":"1"}}}"#
+                }),
+            )
+            .route(
+                "/workdrive/api/v1/files/{id}",
+                axum::routing::patch(
+                    move |axum::extract::Path(id): axum::extract::Path<String>, body: String| {
+                        let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+                        let name = value["data"]["attributes"]["name"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_string();
+                        seen.lock().unwrap().push(format!("{id}:{name}"));
+                        // The item `DROPPED` is renamed, but the connection
+                        // closes before any answer.
+                        if id == "DROPPED" {
+                            panic!("the server renamed DROPPED and dropped its answer");
+                        }
+                        // The item `REFUSED` cannot be renamed.
+                        let status = if id == "REFUSED" {
+                            axum::http::StatusCode::INTERNAL_SERVER_ERROR
+                        } else {
+                            axum::http::StatusCode::OK
+                        };
+                        async move { (status, "{}") }
+                    },
+                ),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.ok() });
+        let mut p = ZohoWorkdriveProvider::new(config("com"));
+        p.endpoint_override = Some(format!("http://{addr}"));
+        p.test_access_token = Some("test-token".into());
+        p.connected = true;
+        p.privatespace_id = Some("ROOT".into());
+        p.folder_cache.insert("/".to_string(), "ROOT".to_string());
+        p.current_folder_id = "ROOT".to_string();
+        (p, renames)
+    }
+
+    /// #1633 follow-up: the copy endpoint takes no name, so a copy under a
+    /// new name (a paste into the same folder) renames the copy, by the id
+    /// the server returned, and never the original.
+    #[tokio::test]
+    async fn a_copy_under_a_new_name_renames_the_copy_not_the_original() {
+        for answer in [
+            r#"{"data":[{"id":"C","attributes":{"name":"a.txt"},"type":"files"}]}"#,
+            r#"{"data":{"id":"C","attributes":{"name":"a.txt"},"type":"files"}}"#,
+            r#"{"data":[{"attributes":{"resource_id":"C","name":"a.txt"},"type":"files"}]}"#,
+        ] {
+            let (mut p, renames) = copy_double(answer).await;
+            p.server_side_copy("/a.txt", "/a (copy).txt").await.unwrap();
+            assert_eq!(
+                *renames.lock().unwrap(),
+                vec!["C:a (copy).txt".to_string()],
+                "{answer}"
+            );
+        }
+    }
+
+    /// Quick F9: an answer naming the source as the copy renames nothing.
+    #[tokio::test]
+    async fn a_copy_whose_answer_names_the_source_renames_nothing() {
+        let (mut p, renames) = copy_double(r#"{"data":[{"id":"F"}]}"#).await;
+        let error = p
+            .server_side_copy("/a.txt", "/a (copy).txt")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("named the original as the copy"), "{error}");
+        assert!(renames.lock().unwrap().is_empty());
+    }
+
+    /// CodeRabbit on #1752: once the server made the copy, a failure of what
+    /// follows is a partial copy that the copy pipeline never retries as a
+    /// download and upload, even when its text holds a capability word
+    /// ("not supported" in the destination name); a failed rename names the
+    /// copy's id so it can be finished.
+    #[tokio::test]
+    async fn a_failure_after_the_server_copied_is_partial_and_never_falls_back() {
+        for (answer, renamed) in [
+            (r#"{"data":{}}"#, 0),
+            // Greptile on #1752: an id that is no plain id would send the
+            // rename to another item, here the original.
+            (r#"{"data":[{"id":"../files/F"}]}"#, 0),
+            (r#"{"data":[{"id":"F?x=1"}]}"#, 0),
+            (r#"{"data":[{"id":"F"}]}"#, 0),
+            (r#"{"data":[{"id":"REFUSED"}]}"#, 1usize),
+            (r#"{"data":[{"id":"DROPPED"}]}"#, 1usize),
+        ] {
+            let (mut p, renames) = copy_double(answer).await;
+            let outcome = crate::copy_fallback::server_side_copy_with_fallback(
+                &mut p,
+                "/a.txt",
+                "/copy not supported.txt",
+            )
+            .await;
+            let Err(ProviderError::PartialCopy(message)) = outcome else {
+                panic!("{answer}: {outcome:?}");
+            };
+            assert!(message.contains("instead of copying again"), "{message}");
+            let renames = renames.lock().unwrap().clone();
+            if renamed == 0 {
+                assert!(renames.is_empty(), "{answer}: {renames:?}");
+            } else {
+                // The failed rename may be retried, always on the copy.
+                let id = if answer.contains("DROPPED") {
+                    "DROPPED"
+                } else {
+                    "REFUSED"
+                };
+                assert!(!renames.is_empty(), "{answer}");
+                assert!(
+                    renames.iter().all(|r| r.starts_with(&format!("{id}:"))),
+                    "{renames:?}"
+                );
+                // The server may have applied it: no name is asserted.
+                assert!(message.contains(&format!("Look at item {id}")), "{message}");
+                assert!(message.contains("is unknown"), "{message}");
+                assert!(!message.contains("is there under the name"), "{message}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_copy_that_keeps_its_name_sends_no_rename() {
+        let (mut p, renames) = copy_double(r#"{"data":[{"id":"C"}]}"#).await;
+        p.server_side_copy("/a.txt", "/sub/a.txt").await.unwrap();
+        assert!(renames.lock().unwrap().is_empty());
+    }
+
+    /// CodeRabbit on #1752: a taken name is refused before the copy is made,
+    /// under a new name and under the source's own.
+    #[tokio::test]
+    async fn a_copy_onto_a_taken_name_makes_no_copy() {
+        use crate::providers::copy_stop::fixture;
+        let listing = r#"{"data":[{"id":"F","attributes":{"name":"a.txt","type":"file"}},{"id":"G","attributes":{"name":"b.txt","type":"file"}}]}"#;
+        let (base, seen) = fixture::serve(move |request, _| {
+            let copied = r#"{"data":[{"id":"C","attributes":{"name":"a.txt"}}]}"#;
+            let copy = request.starts_with("POST");
+            fixture::reply(200, if copy { copied } else { listing })
+        })
+        .await;
+        let (mut p, _) = copy_double("").await;
+        p.endpoint_override = Some(base);
+        for (to, taken) in [("/b.txt", true), ("/a.txt", true), ("/c.txt", false)] {
+            let outcome = p.server_side_copy("/a.txt", to).await;
+            assert_eq!(
+                matches!(outcome, Err(ProviderError::AlreadyExists(_))),
+                taken,
+                "{to}: {outcome:?}"
+            );
+            assert_eq!(seen.count("POST"), usize::from(!taken), "{to}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_copy_whose_answer_names_no_item_says_so_and_renames_nothing() {
+        let (mut p, renames) = copy_double(r#"{"data":[]}"#).await;
+        let error = p
+            .server_side_copy("/a.txt", "/a (copy).txt")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("keeps the name a.txt instead of a (copy).txt"),
+            "{error}"
+        );
+        assert!(renames.lock().unwrap().is_empty());
     }
 
     /// A move under a new name is two calls. When the move went through and
@@ -11651,10 +11928,7 @@ mod tests {
                     .with_max_level(tracing::Level::DEBUG)
                     .with_writer(capture.clone())
                     .finish();
-                let _guard = tracing::subscriber::set_default(subscriber);
-                // Another test thread can cache these callsites' interest while
-                // no subscriber of its own wants them: read it again for this one.
-                tracing::callsite::rebuild_interest_cache();
+                let _guard = crate::log_capture::set_default(subscriber);
                 let options = ShareLinkOptions {
                     password: Some("ECHO-PW".into()),
                     ..Default::default()
@@ -12399,5 +12673,170 @@ mod tests {
                 text.trim()
             );
         }
+    }
+
+    /// WorkDrive asks for a minute's wait after a 429: a Stop ends it, and the
+    /// upload is not sent again.
+    #[tokio::test]
+    async fn a_stop_during_a_refused_upload_does_not_wait_the_minute() {
+        use crate::providers::copy_stop::{fixture, stoppable};
+        let (base, seen) = fixture::serve(|_, _| fixture::reply(429, "")).await;
+        let mut provider = ZohoWorkdriveProvider::new(config("com"));
+        provider.test_access_token = Some("test-token".into());
+        seen.stop_on(Some("POST"));
+        let client = reqwest::Client::new();
+        let retry = HttpRetryConfig::default();
+        let upload = provider.send_paced_upload(
+            |auth| std::future::ready(Ok(client.post(&base).header(AUTHORIZATION, auth))),
+            &retry,
+        );
+        let started = std::time::Instant::now();
+        let outcome = stoppable(seen.as_ref(), upload).await;
+        assert!(
+            matches!(outcome, Err(ProviderError::Cancelled)),
+            "{outcome:?}"
+        );
+        assert_eq!(seen.count("POST"), 1);
+        assert!(started.elapsed() < std::time::Duration::from_secs(30));
+    }
+
+    /// A Stop pressed while the copy still looks things up sends no write;
+    /// without one the same copy is sent.
+    #[tokio::test]
+    async fn a_stop_during_the_lookup_sends_no_copy() {
+        use crate::providers::copy_stop::{fixture, stoppable};
+        let (base, seen) = fixture::serve(|request, _| {
+            if request.starts_with("POST") {
+                fixture::reply(
+                    200,
+                    r#"{"data":[{"id":"C","attributes":{"name":"a.txt"},"type":"files"}]}"#,
+                )
+            } else {
+                fixture::reply(
+                    200,
+                    r#"{"data":[{"id":"F","attributes":{"name":"a.txt","type":"file"}}]}"#,
+                )
+            }
+        })
+        .await;
+        let mut provider = ZohoWorkdriveProvider::new(config("com"));
+        provider.endpoint_override = Some(base);
+        provider.test_access_token = Some("test-token".into());
+        provider.connected = true;
+        provider.privatespace_id = Some("ROOT".into());
+        provider
+            .folder_cache
+            .insert("/".to_string(), "ROOT".to_string());
+        provider.current_folder_id = "ROOT".to_string();
+        for (stop_on, copies) in [(None, 1), (Some("GET"), 0)] {
+            seen.stop_on(stop_on);
+            let copy = provider.server_side_copy("/a.txt", "/b.txt");
+            let outcome = stoppable(seen.as_ref(), copy).await;
+            assert_eq!(seen.count("POST"), copies, "{outcome:?}");
+            assert_eq!(outcome.is_ok(), copies == 1, "{outcome:?}");
+            if copies == 0 {
+                assert!(
+                    matches!(outcome, Err(ProviderError::Cancelled)),
+                    "{outcome:?}"
+                );
+            }
+        }
+    }
+
+    /// Once the copy is made it gets its name, Stop or not, also when the
+    /// rename fails at first.
+    #[tokio::test]
+    async fn a_stop_after_the_copy_still_names_it() {
+        use crate::providers::copy_stop::{fixture, stoppable};
+        let (base, seen) = fixture::serve(|request, nth| {
+            if request.starts_with("POST") {
+                fixture::reply(
+                    200,
+                    r#"{"data":[{"id":"C","attributes":{"name":"a.txt"},"type":"files"}]}"#,
+                )
+            } else if request.starts_with("PATCH") {
+                fixture::reply(if nth == 1 { 503 } else { 200 }, "{}")
+            } else {
+                fixture::reply(
+                    200,
+                    r#"{"data":[{"id":"F","attributes":{"name":"a.txt","type":"file"}}]}"#,
+                )
+            }
+        })
+        .await;
+        let mut provider = ZohoWorkdriveProvider::new(config("com"));
+        provider.endpoint_override = Some(base);
+        provider.test_access_token = Some("test-token".into());
+        provider.connected = true;
+        provider.privatespace_id = Some("ROOT".into());
+        provider
+            .folder_cache
+            .insert("/".to_string(), "ROOT".to_string());
+        provider.current_folder_id = "ROOT".to_string();
+        provider.retry.base_delay_ms = 1;
+        seen.stop_on(Some("POST"));
+        let copy = provider.server_side_copy("/a.txt", "/b.txt");
+        stoppable(seen.as_ref(), copy).await.expect("a whole copy");
+        assert_eq!(seen.count("PATCH"), 2);
+    }
+
+    /// The account's limit makes WorkDrive wait a minute before a lookup is
+    /// sent again: a Stop ends that wait.
+    #[tokio::test]
+    async fn a_stop_ends_the_wait_of_a_refused_lookup() {
+        use crate::providers::copy_stop::{fixture, stoppable};
+        let (base, seen) = fixture::serve(|_, _| fixture::reply(429, "")).await;
+        let mut provider = ZohoWorkdriveProvider::new(config("com"));
+        provider.endpoint_override = Some(base);
+        provider.test_access_token = Some("test-token".into());
+        provider.connected = true;
+        provider.privatespace_id = Some("ROOT".into());
+        provider
+            .folder_cache
+            .insert("/".to_string(), "ROOT".to_string());
+        provider.current_folder_id = "ROOT".to_string();
+        seen.stop_on(Some("GET"));
+        let started = std::time::Instant::now();
+        let copy = provider.server_side_copy("/a.txt", "/b.txt");
+        let outcome = stoppable(seen.as_ref(), copy).await;
+        assert!(
+            matches!(outcome, Err(ProviderError::Cancelled)),
+            "{outcome:?}"
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(20));
+        assert_eq!(seen.count("GET"), 1);
+    }
+
+    /// A Stop ends the wait for a folder's turn to be listed.
+    #[tokio::test]
+    async fn a_stop_ends_the_wait_for_a_listing_turn() {
+        use crate::providers::copy_stop::{fixture, stoppable};
+        let (base, seen) = fixture::serve(|_, _| fixture::reply(200, r#"{"data":[]}"#)).await;
+        let mut provider = ZohoWorkdriveProvider::new(config("com"));
+        provider.endpoint_override = Some(base);
+        provider.test_access_token = Some("test-token".into());
+        provider.connected = true;
+        provider.privatespace_id = Some("ROOT".into());
+        provider
+            .folder_cache
+            .insert("/".to_string(), "ROOT".to_string());
+        provider.current_folder_id = "ROOT".to_string();
+        let pace = ZohoPace {
+            calls: super::super::tpslimit::TpsLimiter::new(100.0, 1.0),
+            listings: FolderListings::new(1, std::time::Duration::from_secs(30)),
+        };
+        let taken = pace.listings.reserve("ROOT", tokio::time::Instant::now());
+        assert!(taken.is_none());
+        provider.pace = std::sync::Arc::new(pace);
+        seen.press_stop();
+        let started = std::time::Instant::now();
+        let copy = provider.server_side_copy("/a.txt", "/b.txt");
+        let outcome = stoppable(seen.as_ref(), copy).await;
+        assert!(
+            matches!(outcome, Err(ProviderError::Cancelled)),
+            "{outcome:?}"
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(20));
+        assert_eq!(seen.count("GET"), 0);
     }
 }

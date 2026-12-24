@@ -203,6 +203,9 @@ pub struct ProviderState {
     /// Unlike `connection_generation`, this also covers view-only overlay changes
     /// and the legacy FTP manager without invalidating cached overlay keys.
     gui_target_epoch: AtomicU64,
+    /// How many of its steps only gave the connection back to its account
+    /// (see [`Self::renew_gui_owner_after_unlock`]).
+    gui_owner_renewals: AtomicU64,
     /// The account the GUI's connection belongs to, with the transport that
     /// published it: each transport's disconnect retires its own owner only.
     gui_owner_context:
@@ -246,6 +249,11 @@ pub struct ProviderState {
     /// and the token. Kept apart from `cancel_flag` because the single-file
     /// commands read that one as "abort the file in flight now" (issue #332).
     pub batch_stop_flag: Arc<AtomicBool>,
+    /// The Stop flag of each server-side copy in flight, one entry per copy.
+    /// A copy starts from its own clear flag instead of clearing the shared
+    /// ones, which another transfer may still be honouring; the GUI's Stop
+    /// and hard cancel raise every flag here as they raise the shared ones.
+    server_copy_stops: std::sync::Mutex<Vec<Arc<AtomicBool>>>,
     /// Cancellation token cloned into async retry waits so user cancel wakes them immediately.
     cancel_token: Mutex<CancellationToken>,
     /// Held GitHub App installation token: never crosses IPC.
@@ -292,6 +300,7 @@ impl ProviderState {
             overlay_activation_id: std::sync::Mutex::new(None),
             connection_generation: Arc::new(AtomicU64::new(0)),
             gui_target_epoch: AtomicU64::new(0),
+            gui_owner_renewals: AtomicU64::new(0),
             gui_owner_context: std::sync::Mutex::new(None),
             gui_process_nonce: uuid::Uuid::new_v4().to_string(),
             legacy_owner_binding: std::sync::Mutex::new(None),
@@ -307,6 +316,7 @@ impl ProviderState {
             config: Arc::new(Mutex::new(None)),
             cancel_flag: Arc::new(AtomicBool::new(false)),
             batch_stop_flag: Arc::new(AtomicBool::new(false)),
+            server_copy_stops: std::sync::Mutex::new(Vec::new()),
             cancel_token: Mutex::new(CancellationToken::new()),
             held_github_app_token: Mutex::new(None),
             in_flight_transfers: Arc::new(AtomicUsize::new(0)),
@@ -598,7 +608,11 @@ impl ProviderState {
     }
 
     /// Pin a GUI operation to the transport and overlay observed by its caller.
-    /// Every writer of that target holds the write side while advancing the epoch.
+    /// Every writer of that target holds the write side while advancing the
+    /// epoch, except the two that move no work to another target:
+    /// [`Self::observe_target_poison`], whose provider refuses the writes
+    /// itself, and [`Self::renew_gui_owner_after_unlock`], which keeps the same
+    /// transport and paths.
     pub(crate) async fn pin_gui_target(
         &self,
         expected: Option<u64>,
@@ -670,6 +684,68 @@ impl ProviderState {
             crate::credential_store::off_async_worker(|| owner.validate())?;
         }
         Ok(())
+    }
+
+    /// Give the live connection back to the account that opened it, once that
+    /// account has unlocked the same vault again. The GUI target advances, so
+    /// whatever carries the target it read before the lock stays refused: a
+    /// clipboard, a GUI batch admitting its next file, an open dialog. A native
+    /// bulk call admitted before the lock runs to its end, as it did before the
+    /// renewal. A gesture made after the unlock reads the target anew and is
+    /// accepted, also on a queue row (Start, Retry) or an editor (Save) from
+    /// before the lock, as after a reconnect to the same server. Another vault,
+    /// another account (one switched away from and back to included) or a
+    /// connection replaced meanwhile renews nothing. The transport and its
+    /// paths do not change, so this does not wait for the operations holding a
+    /// pin.
+    pub(crate) fn renew_gui_owner_after_unlock(&self) -> bool {
+        let live = self
+            .gui_owner_context
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        live.is_some_and(|(source, owner)| self.renew_gui_owner(source, owner))
+    }
+
+    /// Renew `owner`, unless another connection took its place.
+    fn renew_gui_owner(
+        &self,
+        source: GuiOwnerSource,
+        owner: crate::sync_owner::GuiOwnerContext,
+    ) -> bool {
+        let renewed = crate::credential_store::off_async_worker(|| {
+            // Still accepted: nothing was locked, so nothing is renewed.
+            if owner.validate().is_ok() {
+                return Ok(false);
+            }
+            let Some(now) = owner.recaptured_after_unlock()? else {
+                return Ok(false);
+            };
+            now.clone().with_current_beside_the_list(|| {
+                let mut slot = self
+                    .gui_owner_context
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if slot.as_ref() != Some(&(source, owner)) {
+                    return Ok(false);
+                }
+                // Before the owner: a pin reads the owner and then the epoch,
+                // so one that finds the renewed owner finds this epoch too.
+                self.advance_gui_target();
+                self.gui_owner_renewals.fetch_add(1, Ordering::SeqCst);
+                *slot = Some((source, now));
+                Ok(true)
+            })
+        });
+        renewed.unwrap_or_else(|error: String| {
+            // An account with a password that was locked too is still locked
+            // here, and its own unlock renews the connection. Anything else
+            // leaves the user with a refusal until they reconnect.
+            if error != "USER_LOCKED" {
+                warn!("the connection stays refused after the unlock: {error}");
+            }
+            false
+        })
     }
 
     pub(crate) fn set_legacy_gui_owner(
@@ -755,15 +831,16 @@ impl ProviderState {
         let account = provider
             .sync_namespace_identity()
             .or_else(|| provider.account_email());
-        // With the GUI target epoch too: an overlay armed, applied, cleared
-        // or rearmed and a namespace change all advance it without a new
-        // connection, and each is another target (K7).
+        // With the overlay epoch too: an overlay armed, applied, cleared or
+        // rearmed and a namespace change all advance it without a new
+        // connection, and each is another target (K7). An unlock does not: the
+        // same account is back on the same target, and its history still holds.
         let this_connection = || {
             format!(
                 "target-v1:connection:{}:{}:{}",
                 self.gui_process_nonce,
                 self.connection_generation.load(Ordering::SeqCst),
-                self.gui_target_epoch.load(Ordering::SeqCst)
+                self.gui_overlay_epoch()
             )
         };
         let overlay = if self.active_crypt_overlay.load(Ordering::SeqCst) {
@@ -870,10 +947,12 @@ impl ProviderState {
     }
 
     /// Caller keeps the read pin throughout capture/verification. The epoch
-    /// then guards every subsequent command, including a change A -> B -> A.
+    /// then guards every subsequent command, including a change A -> B -> A. An
+    /// unlock by the same account keeps the binding, so what was interrupted
+    /// before the lock can still be resumed.
     async fn gui_owner_binding(&self, is_provider: bool) -> Result<String, String> {
         self.validate_gui_owner()?;
-        let epoch = self.gui_target_epoch.load(Ordering::SeqCst);
+        let epoch = self.gui_overlay_epoch();
         if !is_provider {
             return Ok(self
                 .legacy_owner_binding
@@ -921,9 +1000,26 @@ impl ProviderState {
         self.transfer_owner_gate.try_write().is_ok()
     }
 
-    /// Called only while holding `transfer_owner_write` when the GUI target changes.
+    /// Called while holding `transfer_owner_write` when the GUI target changes.
+    /// [`Self::observe_target_poison`] and [`Self::renew_gui_owner_after_unlock`]
+    /// call it without: the provider refuses the writes itself there, and here
+    /// the target stays the same.
     pub(crate) fn advance_gui_target(&self) {
         self.gui_target_epoch.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// The target epoch without the steps of a renewal, which leaves the
+    /// target and its overlay as they are: what a page that armed an overlay
+    /// compares, so an unlock meanwhile does not make it drop the answer, and
+    /// what identifies a target that has no lasting identity of its own. A
+    /// renewal takes both of its steps under this lock.
+    fn gui_overlay_epoch(&self) -> u64 {
+        let _renewal = self
+            .gui_owner_context
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.gui_target_epoch.load(Ordering::SeqCst)
+            - self.gui_owner_renewals.load(Ordering::SeqCst)
     }
 
     /// The provider in the slot moved to another tree without a reconnect
@@ -1074,6 +1170,7 @@ impl ProviderState {
     pub async fn request_cancel(&self) {
         self.cancel_flag.store(true, Ordering::Relaxed);
         self.batch_stop_flag.store(true, Ordering::Relaxed);
+        self.stop_server_copies();
         self.cancel_token.lock().await.cancel();
     }
 
@@ -1081,6 +1178,40 @@ impl ProviderState {
     /// finish. See [`Self::batch_stop_flag`].
     pub fn request_batch_stop(&self) {
         self.batch_stop_flag.store(true, Ordering::Relaxed);
+        self.stop_server_copies();
+    }
+
+    /// A clear Stop flag for one server copy, raised by the next Stop or
+    /// cancel and by nothing else. A server copy stops between two objects,
+    /// so the soft Stop and the hard cancel mean the same to it. Every
+    /// running copy has its own entry, whatever transfer id its caller chose:
+    /// two copies with one id are both stopped.
+    fn register_server_copy(&self) -> Arc<AtomicBool> {
+        let flag = Arc::new(AtomicBool::new(false));
+        self.server_copy_stops
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(Arc::clone(&flag));
+        flag
+    }
+
+    /// Forget `flag` once its copy has ended.
+    fn unregister_server_copy(&self, flag: &Arc<AtomicBool>) {
+        self.server_copy_stops
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retain(|held| !Arc::ptr_eq(held, flag));
+    }
+
+    fn stop_server_copies(&self) {
+        for flag in self
+            .server_copy_stops
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+        {
+            flag.store(true, Ordering::Relaxed);
+        }
     }
 
     /// Fail-closed guard against a raw write into a crypt-bound session.
@@ -4256,10 +4387,11 @@ pub struct RearmCryptOverlayResult {
     pub scope: String,
     /// Wire tag: `"rclone-crypt"` | `"aerocrypt"`.
     pub kind: String,
-    /// The GUI target epoch this re-arm set. Any lock, clear, re-arm or
+    /// The overlay epoch this re-arm set. Any overlay lock, clear, re-arm or
     /// connection change after it moves the epoch on, so the window publishes
-    /// the re-armed state only while the live epoch still equals this one.
-    pub gui_target_epoch: u64,
+    /// the re-armed state only while the live epoch still equals this one. An
+    /// unlock of the app that renews the connection does not move it.
+    pub gui_overlay_epoch: u64,
 }
 
 /// Instant re-arm from the connection-scoped key cache: re-wrap the live raw
@@ -4288,7 +4420,7 @@ async fn provider_rearm_cached_crypt_overlay_inner(
         .cached_overlay_for_rearm()
         .ok_or_else(|| "no cached overlay key for this connection".to_string())?;
     state.advance_gui_target();
-    let gui_target_epoch = state.gui_target_epoch.load(Ordering::SeqCst);
+    let gui_overlay_epoch = state.gui_overlay_epoch();
     // Revert any existing overlay first so we never stack two decorators, then
     // take the raw inner, wrap it with the cached keys, and put it back.
     crate::crypt_overlay_provider::clear_overlay_in_place(&mut guard);
@@ -4304,7 +4436,7 @@ async fn provider_rearm_cached_crypt_overlay_inner(
     Ok(RearmCryptOverlayResult {
         scope,
         kind,
-        gui_target_epoch,
+        gui_overlay_epoch,
     })
 }
 
@@ -9200,39 +9332,38 @@ async fn upload_file_for_ipc<R: tauri::Runtime>(
         }
     }
 
-    // Resume-aware classic upload. When the caller asked to resume an
-    // interrupted transfer and the provider can append from a byte offset
-    // (currently SFTP), continue from the remote's current size instead of
-    // re-sending from zero. Reached only when the delta path did not already
-    // handle the transfer (delta itself resumes efficiently for key-auth SFTP).
-    // Crypt overlay providers report supports_resume_upload_append()=false, so a
-    // crypt-bound upload always falls through to a full re-encrypt (fail-safe),
-    // and guard_no_raw_crypt_write above already blocks an unwrapped crypt store.
-    if resume.unwrap_or(false)
-        && !is_plain_github_provider(provider.as_mut())
-        && provider.supports_resume_upload_append()
-    {
-        let remote_size = provider.size(&remote_path).await.unwrap_or(0);
-        // Only resume a genuine partial: a smaller-but-nonzero remote file.
-        if remote_size > 0 && remote_size < file_size {
-            info!(
-                "Resuming upload from offset {} bytes: {}",
-                remote_size, filename
-            );
-            // FINDING-4 Part B parity: race the append against the live cancel
-            // token so an in-flight Stop drops the resume future (the russh
-            // write stream tears down on drop) instead of running to completion.
-            let cancel_token = state.current_cancel_token().await;
-            let up_fut =
-                provider.resume_upload(&local_path, &remote_path, remote_size, progress_cb);
-            tokio::pin!(up_fut);
-            let mut resume_outcome: Option<Result<(), ProviderError>> = None;
-            let cancelled = tokio::select! {
-                biased;
-                _ = cancel_token.cancelled() => true,
-                r = &mut up_fut => { resume_outcome = Some(r); false }
-            };
-            if cancelled {
+    // Resume-aware classic upload. An append-resume runs only on the proof a
+    // local record gives (`upload_resume::plan_upload`): this machine started
+    // uploading this version of the file to this destination, and the remote
+    // bytes checked match the local ones. Everything else uploads whole, so
+    // a resume is never an error where a plain upload would work. Reached
+    // only when the delta path did not already handle the transfer (delta
+    // itself resumes efficiently for key-auth SFTP). Crypt overlay providers
+    // report supports_resume_upload_append()=false, so a crypt-bound upload
+    // writes no record and always re-encrypts whole (fail-safe), and
+    // guard_no_raw_crypt_write above already blocks an unwrapped crypt store.
+    // The ticket of a whole upload is held across the DAG upload below and
+    // completed after its success; the GitHub branch plans nothing.
+    let resume_ticket = if !is_plain_github_provider(provider.as_mut()) {
+        let store = crate::upload_resume::UploadResumeStore::default_store();
+        // The checks talk to the server: a Stop must end them too.
+        let cancel_token = state.current_cancel_token().await;
+        let planned = tokio::select! {
+            biased;
+            _ = cancel_token.cancelled() => Err(ProviderError::Cancelled),
+            planned = crate::upload_resume::plan_upload(
+                provider.as_mut(),
+                store.as_ref(),
+                &local_path,
+                &remote_path,
+                resume.unwrap_or(false),
+            ) => planned,
+        };
+        let plan = match planned {
+            Ok(plan) => plan,
+            Err(e) => {
+                // Stopped, no connection, or another upload to this place is running.
+                let error = crate::sync::IpcError::of(&e);
                 crate::provider_commands::emit_runner_error_event(
                     "provider_upload_file",
                     &app,
@@ -9247,39 +9378,33 @@ async fn upload_file_for_ipc<R: tauri::Runtime>(
                         delta_stats: None,
                         fallback_reason: None,
                     },
-                    &crate::sync::IpcError::Cancelled,
+                    &error,
                 );
-                return Err(crate::sync::IpcError::Cancelled);
+                return Err(error);
             }
-            return match resume_outcome.expect("resume outcome set when not cancelled") {
-                Ok(()) => {
-                    crate::provider_commands::emit_gui_transfer_event_for_runner(
-                        "provider_upload_file",
-                        &app,
-                        crate::TransferEvent {
-                            event_type: "complete".to_string(),
-                            transfer_id: transfer_id.clone(),
-                            filename: filename.clone(),
-                            direction: "upload".to_string(),
-                            message: Some(format!(
-                                "({} via resume)",
-                                if file_size > 1_048_576 {
-                                    format!("{:.1} MB", file_size as f64 / 1_048_576.0)
-                                } else {
-                                    format!("{:.1} KB", file_size as f64 / 1024.0)
-                                }
-                            )),
-                            progress: None,
-                            path: None,
-                            delta_stats: None,
-                            fallback_reason: delta_fallback_reason,
-                        },
-                    );
-                    info!("Upload resumed to completion: {}", filename);
-                    Ok(format!("Uploaded: {}", filename))
-                }
-                Err(e) => {
-                    let error = crate::sync::IpcError::of(&e);
+        };
+        match plan.action {
+            crate::upload_resume::UploadAction::Resume { offset, proof } => {
+                info!("Resuming upload from offset {} bytes: {}", offset, filename);
+                // FINDING-4 Part B parity: race the append against the live cancel
+                // token so an in-flight Stop drops the resume future (the russh
+                // write stream tears down on drop) instead of running to completion.
+                let up_fut = crate::upload_resume::append_and_check(
+                    provider.as_mut(),
+                    &local_path,
+                    &remote_path,
+                    offset,
+                    &proof,
+                    progress_cb,
+                );
+                tokio::pin!(up_fut);
+                let mut resume_outcome: Option<Result<(), ProviderError>> = None;
+                let cancelled = tokio::select! {
+                    biased;
+                    _ = cancel_token.cancelled() => true,
+                    r = &mut up_fut => { resume_outcome = Some(r); false }
+                };
+                if cancelled {
                     crate::provider_commands::emit_runner_error_event(
                         "provider_upload_file",
                         &app,
@@ -9294,15 +9419,70 @@ async fn upload_file_for_ipc<R: tauri::Runtime>(
                             delta_stats: None,
                             fallback_reason: None,
                         },
-                        &error,
+                        &crate::sync::IpcError::Cancelled,
                     );
-                    Err(error)
+                    return Err(crate::sync::IpcError::Cancelled);
                 }
-            };
+                return match resume_outcome.expect("resume outcome set when not cancelled") {
+                    Ok(()) => {
+                        // A completed upload has no resume left to prove.
+                        if let Some(ticket) = plan.ticket {
+                            ticket.completed();
+                        }
+                        crate::provider_commands::emit_gui_transfer_event_for_runner(
+                            "provider_upload_file",
+                            &app,
+                            crate::TransferEvent {
+                                event_type: "complete".to_string(),
+                                transfer_id: transfer_id.clone(),
+                                filename: filename.clone(),
+                                direction: "upload".to_string(),
+                                message: Some(format!(
+                                    "({} via resume)",
+                                    if file_size > 1_048_576 {
+                                        format!("{:.1} MB", file_size as f64 / 1_048_576.0)
+                                    } else {
+                                        format!("{:.1} KB", file_size as f64 / 1024.0)
+                                    }
+                                )),
+                                progress: None,
+                                path: None,
+                                delta_stats: None,
+                                fallback_reason: delta_fallback_reason,
+                            },
+                        );
+                        info!("Upload resumed to completion: {}", filename);
+                        Ok(format!("Uploaded: {}", filename))
+                    }
+                    Err(e) => {
+                        let error = crate::sync::IpcError::of(&e);
+                        crate::provider_commands::emit_runner_error_event(
+                            "provider_upload_file",
+                            &app,
+                            crate::TransferEvent {
+                                event_type: "error".to_string(),
+                                transfer_id: transfer_id.clone(),
+                                filename: filename.clone(),
+                                direction: "upload".to_string(),
+                                message: None,
+                                progress: None,
+                                path: None,
+                                delta_stats: None,
+                                fallback_reason: None,
+                            },
+                            &error,
+                        );
+                        Err(error)
+                    }
+                };
+            }
+            // Hold the ticket across the DAG upload below; progress_cb is
+            // untouched here.
+            crate::upload_resume::UploadAction::Whole => plan.ticket,
         }
-        // remote_size == 0 or >= file_size: nothing to resume; fall through to
-        // the normal DAG upload below (progress_cb is untouched here).
-    }
+    } else {
+        None
+    };
 
     // DAG-ENGINE: route the plain classic single-file upload through the
     // graph engine. GitHub keeps its dedicated commit-based upload (a
@@ -9318,7 +9498,7 @@ async fn upload_file_for_ipc<R: tauri::Runtime>(
         // so an in-flight Stop drops the current upload.
         let cancel_token = state.current_cancel_token().await;
         drop(provider_lock);
-        return run_dag_upload_leaf(
+        let result = run_dag_upload_leaf(
             app,
             provider_arc,
             op_guard,
@@ -9332,6 +9512,14 @@ async fn upload_file_for_ipc<R: tauri::Runtime>(
             Some(cancel_token),
         )
         .await;
+        // A whole upload that succeeded has no resume left to prove; a
+        // failed or stopped one keeps its record.
+        if result.is_ok() {
+            if let Some(ticket) = resume_ticket {
+                ticket.completed();
+            }
+        }
+        return result;
     }
 
     // Issue #332: make an in-flight upload interruptible, mirroring
@@ -9894,7 +10082,11 @@ pub async fn provider_rename(
         .as_mut()
         .ok_or("Not connected to any provider")?;
 
-    info!("Renaming: {} -> {}", from, to);
+    let secrets = provider.session_values();
+    info!(
+        "{}",
+        crate::providers::server_copy_progress::rename_log_line(&from, &to, secrets.as_deref())
+    );
 
     // Reject names with characters this provider's backend forbids before the
     // rename hits the API, so the user sees a clear message instead of a silent
@@ -9959,6 +10151,15 @@ pub async fn provider_gui_target_epoch(state: State<'_, ProviderState>) -> Resul
     Ok(state.gui_target_epoch.load(Ordering::SeqCst))
 }
 
+/// What tells a page that armed the overlay whether anything else decided it
+/// since: see [`ProviderState::gui_overlay_epoch`].
+#[tauri::command]
+pub async fn provider_gui_overlay_epoch(state: State<'_, ProviderState>) -> Result<u64, String> {
+    let _target = state.transfer_owner_gate.read().await;
+    state.observe_target_poison();
+    Ok(state.gui_overlay_epoch())
+}
+
 /// Change a remote entry's permission bits through the active provider
 /// session, the one every FTP, FTPS and SFTP connection uses since v3.1.5.
 /// `mode` is what the Permissions dialog sends: octal (`644`, `0755`), or
@@ -10014,14 +10215,51 @@ async fn provider_chmod_inner(
 /// The graph exposes either one native `ServerSideCopy` core or an explicit
 /// `DownloadFile` then `UploadFile` core. Recoverable native-copy rejection
 /// is observed at the node boundary before the fallback graph runs.
+///
+/// The copy reports to the GUI as `transfer_event`s of direction
+/// `server-copy`, keyed by `transfer_id` (one is made when the caller sends
+/// none): see [`crate::server_copy_events`]. A Stop or a cancel stops it
+/// between two objects, where the provider copies object by object.
 #[tauri::command]
 pub async fn provider_server_copy(
+    app: AppHandle,
     state: State<'_, ProviderState>,
     from: String,
     to: String,
+    transfer_id: Option<String>,
     expected_gui_target: Option<u64>,
 ) -> Result<(), String> {
-    let _target = state.pin_gui_target(expected_gui_target).await?;
+    run_server_copy(
+        &state,
+        Arc::new(AppHandleSink::new(app)),
+        from,
+        to,
+        transfer_id,
+        expected_gui_target,
+    )
+    .await
+}
+
+/// [`provider_server_copy`] with its event sink given, so a test can watch
+/// the copy without a webview.
+async fn run_server_copy(
+    state: &ProviderState,
+    sink: Arc<dyn TransferEventSink>,
+    from: String,
+    to: String,
+    transfer_id: Option<String>,
+    expected_gui_target: Option<u64>,
+) -> Result<(), String> {
+    // The copy's own Stop flag, registered before the first wait: a Stop
+    // pressed while the copy waits for its target or for the connection
+    // reaches it. A Stop left from an earlier transfer does not stop it, and
+    // starting it does not clear the shared flags another transfer on this
+    // connection may still be honouring.
+    let transfer_id =
+        transfer_id.unwrap_or_else(|| format!("server-copy-{}", uuid::Uuid::new_v4()));
+    let stop = ServerCopyStopRegistration::new(state);
+
+    let target = state.pin_gui_target(expected_gui_target).await?;
     // Fail-closed: a raw server-side copy while the overlay is unwrapped would
     // land a cleartext-named object in the encrypted store (the content stays
     // ciphertext but the name never gets encrypted), orphaning it from the
@@ -10040,31 +10278,81 @@ pub async fn provider_server_copy(
     crate::restricted_chars::validate_path(provider_lock.as_ref().unwrap().provider_type(), &to)
         .map_err(|e| e.to_string())?;
 
-    info!("Server copy: {} -> {}", from, to);
-
+    let secrets = provider_lock.as_ref().unwrap().session_values();
     let provider = Arc::clone(&state.provider);
-    let _op_guard = TransferOperationGuard::acquire(&state);
+    let op_guard = TransferOperationGuard::acquire(state);
     drop(provider_lock);
 
-    match crate::transfer_dag_single_file::execute_copy_dag(
-        crate::transfer_dag_single_file::CopyProviderHandle::optional(provider),
+    let events = Arc::new(
+        crate::server_copy_events::ServerCopyEvents::new(
+            sink,
+            transfer_id,
+            &from,
+            &to,
+            Arc::clone(&stop.flag),
+        )
+        .withholding(secrets),
+    );
+    info!("Server copy: {}", events.shown_paths());
+    events.started();
+    // Stopped while it waited: nothing reaches the provider, whatever kind
+    // of copy it would have made.
+    if stop.flag.load(Ordering::SeqCst) {
+        return events.finished(Err(ProviderError::Cancelled));
+    }
+    let handle = crate::transfer_dag_single_file::CopyProviderHandle::optional(provider)
+        .with_server_copy_observer(Arc::clone(&events) as _);
+    let copy = crate::transfer_dag_single_file::execute_copy_dag(
+        handle,
         from,
         to,
         Arc::new(crate::transfer_dag::NoopDagObserver),
-    )
-    .await
-    {
-        Ok(outcome) => {
-            info!(
-                decision = ?outcome.decision,
-                logical_bytes = outcome.metrics.logical_bytes,
-                wire_bytes = outcome.metrics.wire_bytes,
-                local_payload_bytes = outcome.metrics.local_payload_bytes,
-                "Copy DAG completed"
-            );
-            Ok(())
+    );
+    tokio::pin!(copy);
+    // A copy the server has accepted whole uses this connection no more: its
+    // target and the connection are given back, so a disconnect or a switch
+    // does not wait for a job that can run for minutes.
+    let result = tokio::select! {
+        biased;
+        result = &mut copy => result,
+        () = events.accepted_by_the_server() => {
+            drop(op_guard);
+            drop(target);
+            copy.await
         }
-        Err(e) => Err(format!("Failed to copy: {}", e)),
+    }
+    .map(|outcome| {
+        info!(
+            decision = ?outcome.decision,
+            logical_bytes = outcome.metrics.logical_bytes,
+            wire_bytes = outcome.metrics.wire_bytes,
+            local_payload_bytes = outcome.metrics.local_payload_bytes,
+            "Copy DAG completed"
+        );
+        outcome.decision
+    });
+    events.finished(result)
+}
+
+/// A server copy's entry in [`ProviderState::server_copy_stops`], removed on
+/// every exit of the command.
+struct ServerCopyStopRegistration<'a> {
+    state: &'a ProviderState,
+    flag: Arc<AtomicBool>,
+}
+
+impl<'a> ServerCopyStopRegistration<'a> {
+    fn new(state: &'a ProviderState) -> Self {
+        Self {
+            state,
+            flag: state.register_server_copy(),
+        }
+    }
+}
+
+impl Drop for ServerCopyStopRegistration<'_> {
+    fn drop(&mut self) {
+        self.state.unregister_server_copy(&self.flag);
     }
 }
 
@@ -19341,6 +19629,25 @@ mod tests {
         /// The first `cd` to an absolute folder (a reconnect's restore)
         /// signals here, then never returns.
         restore_waits: Option<Arc<Notify>>,
+        /// A server-side copy is accepted as a job that ends here:
+        /// (the wait began, let it end).
+        copy_job: Option<Arc<(Notify, Notify)>>,
+        /// What this session sent its server.
+        session_values: Vec<String>,
+    }
+
+    struct WaitingCopyJob(Arc<(Notify, Notify)>);
+
+    #[async_trait::async_trait]
+    impl crate::providers::ServerCopyJob for WaitingCopyJob {
+        async fn wait(
+            self: Box<Self>,
+            _observer: &dyn crate::providers::ServerCopyObserver,
+        ) -> Result<(), ProviderError> {
+            self.0 .0.notify_one();
+            self.0 .1.notified().await;
+            Ok(())
+        }
     }
 
     impl Wanderer {
@@ -19355,6 +19662,8 @@ mod tests {
                     reports_folder: true,
                     hold: None,
                     restore_waits: None,
+                    copy_job: None,
+                    session_values: Vec::new(),
                 },
                 log,
             )
@@ -19378,6 +19687,22 @@ mod tests {
         }
         fn display_name(&self) -> String {
             "wanderer".to_string()
+        }
+        fn supports_server_copy(&self) -> bool {
+            self.copy_job.is_some()
+        }
+        fn session_values(&self) -> Option<Vec<String>> {
+            Some(self.session_values.clone())
+        }
+        async fn start_server_side_copy(
+            &mut self,
+            from: &str,
+            to: &str,
+            _observer: &dyn crate::providers::ServerCopyObserver,
+        ) -> Result<Option<Box<dyn crate::providers::ServerCopyJob>>, ProviderError> {
+            self.log.note(format!("copy {from} to {to}"));
+            let gates = self.copy_job.clone().expect("a copy job");
+            Ok(Some(Box::new(WaitingCopyJob(gates))))
         }
         async fn connect(&mut self) -> Result<(), ProviderError> {
             self.log.dials.fetch_add(1, Ordering::SeqCst);
@@ -24147,14 +24472,11 @@ mod tests {
             .with_ansi(false)
             .with_writer(move || sink.clone())
             .finish();
-        (tracing::subscriber::set_default(subscriber), buffer)
+        (crate::log_capture::set_default(subscriber), buffer)
     }
 
     /// What was logged: the fmt layer's output, plus every line the IPC
-    /// boundary wrote to the log on this thread (`sync::IPC_LOG_LINES`). The
-    /// second is what the assertions rely on: in a parallel run a thread's
-    /// own subscriber can miss an event whose callsite interest another
-    /// thread cached.
+    /// boundary wrote to the log on this thread (`sync::IPC_LOG_LINES`).
     fn logged(buffer: &std::sync::Mutex<Vec<u8>>) -> String {
         let mut text = String::from_utf8_lossy(&buffer.lock().unwrap()).into_owned();
         crate::sync::IPC_LOG_LINES.with(|lines| {
@@ -24312,10 +24634,9 @@ mod tests {
         assert!(raw.text().contains(SECRETS[1]));
     }
 
-    /// The tracing event itself, as a subscriber receives it: in a child
-    /// process with this test alone on one thread, so no other test's
-    /// subscriber has decided the callsite's interest first. The event names
-    /// the command and the kind, and holds none of the server's text.
+    /// The tracing event itself, as a subscriber receives it, in a child
+    /// process with this test alone. The event names the command and the kind,
+    /// and holds none of the server's text.
     #[test]
     fn the_logged_tracing_event_of_a_command_error_holds_no_server_text() {
         if !crate::provider_commands::isolated_account_fixture::in_isolated_child(
@@ -24324,7 +24645,6 @@ mod tests {
             return;
         }
         let (guard, buffer) = capture_logs();
-        tracing::callsite::rebuild_interest_cache();
         let returned =
             ipc_result::<(), String>("provider_delete_file", Err(LEAKED.into())).unwrap_err();
         drop(guard);
@@ -25925,6 +26245,217 @@ mod tests {
         for index in &outcome.succeeded {
             assert!(dir.path().join(format!("f{index}.bin")).exists());
         }
+    }
+
+    /// #1633 follow-up: a server copy starts from its own clear Stop flag, so
+    /// it neither inherits a Stop left from an earlier transfer nor clears
+    /// one another transfer is still honouring; the GUI's soft Stop and hard
+    /// cancel, which are global, reach it; its entry goes with it.
+    #[tokio::test]
+    async fn a_server_copy_has_its_own_stop_flag_that_the_global_stop_raises() {
+        let state = ProviderState::new();
+        state.request_batch_stop();
+        {
+            let copy = ServerCopyStopRegistration::new(&state);
+            assert!(!copy.flag.load(Ordering::SeqCst), "no inherited Stop");
+            assert!(
+                state.batch_stop_flag.load(Ordering::SeqCst),
+                "starting a copy must not clear another transfer's Stop"
+            );
+            state.request_batch_stop();
+            assert!(copy.flag.load(Ordering::SeqCst), "the soft Stop reaches it");
+        }
+        assert!(state.server_copy_stops.lock().unwrap().is_empty());
+
+        let _ = state.reset_cancel_state().await;
+        let copy = ServerCopyStopRegistration::new(&state);
+        let _ = state.reset_cancel_state().await;
+        state.request_cancel().await;
+        assert!(
+            copy.flag.load(Ordering::SeqCst),
+            "the hard cancel reaches it"
+        );
+        drop(copy);
+
+        // CodeRabbit on #1752: copies that overlap are all stopped, whatever
+        // ids they were given, and the end of one keeps the others' entries.
+        let first = ServerCopyStopRegistration::new(&state);
+        let second = ServerCopyStopRegistration::new(&state);
+        let third = ServerCopyStopRegistration::new(&state);
+        drop(second);
+        state.request_batch_stop();
+        assert!(first.flag.load(Ordering::SeqCst));
+        assert!(third.flag.load(Ordering::SeqCst));
+        drop((first, third));
+        assert!(state.server_copy_stops.lock().unwrap().is_empty());
+    }
+
+    /// CodeRabbit on #1752: a Stop pressed while a server copy waits for the
+    /// connection reaches it. Nothing reaches the provider, and the copy
+    /// ends as stopped.
+    #[tokio::test]
+    async fn a_stop_while_a_server_copy_waits_for_the_connection_copies_nothing() {
+        let (wanderer, log) = Wanderer::in_folder(ProviderType::Sftp, "/work");
+        let state = ProviderState::new();
+        *state.provider.lock().await = Some(Box::new(wanderer));
+        struct Kinds(Arc<std::sync::Mutex<Vec<String>>>);
+        impl TransferEventSink for Kinds {
+            fn emit_transfer_event(&self, e: crate::TransferEvent) {
+                self.0.lock().unwrap().push(e.event_type);
+            }
+        }
+        let kinds = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let held = state.provider.lock().await;
+        let copy = run_server_copy(
+            &state,
+            Arc::new(Kinds(Arc::clone(&kinds))),
+            "/work/a.txt".to_string(),
+            "/work/b.txt".to_string(),
+            Some("copy-waiting".to_string()),
+            None,
+        );
+        let stop_then_release = async {
+            while state.server_copy_stops.lock().unwrap().is_empty() {
+                tokio::task::yield_now().await;
+            }
+            state.request_batch_stop();
+            drop(held);
+        };
+        let (outcome, ()) = tokio::join!(copy, stop_then_release);
+        let message = outcome.expect_err("a stopped copy is not a success");
+        assert!(
+            message.starts_with("Copy of /work/a.txt stopped"),
+            "{message}"
+        );
+        assert!(log.requests().is_empty(), "{:?}", log.requests());
+        assert_eq!(*kinds.lock().unwrap(), ["start", "cancelled"]);
+    }
+
+    /// CodeRabbit on #1752: a pinned Paste whose copy the server accepted as
+    /// a job gives back its target, its in-flight count and the provider: a
+    /// disconnect goes through while the job runs, and the copy still ends
+    /// with the job's own outcome.
+    #[tokio::test]
+    async fn a_disconnect_does_not_wait_for_a_copy_the_server_accepted() {
+        struct Quiet;
+        impl TransferEventSink for Quiet {
+            fn emit_transfer_event(&self, _: crate::TransferEvent) {}
+        }
+        let (mut wanderer, log) = Wanderer::in_folder(ProviderType::OneDrive, "/work");
+        let gates = Arc::new((Notify::new(), Notify::new()));
+        wanderer.copy_job = Some(Arc::clone(&gates));
+        let state = ProviderState::new();
+        *state.provider.lock().await = Some(Box::new(wanderer));
+        let epoch = state.gui_target_epoch.load(Ordering::SeqCst);
+        let copy = run_server_copy(
+            &state,
+            Arc::new(Quiet),
+            "/work/a.txt".to_string(),
+            "/work/b.txt".to_string(),
+            Some("copy-accepted".to_string()),
+            Some(epoch),
+        );
+        let disconnect = async {
+            gates.0.notified().await;
+            let outcome = tokio::time::timeout(
+                Duration::from_secs(60),
+                provider_disconnect_inner(&state, None, |_| async {}),
+            )
+            .await;
+            gates.1.notify_one();
+            outcome
+        };
+        let (copied, disconnected) = tokio::join!(copy, disconnect);
+        disconnected
+            .expect("the disconnect waited for the server's job")
+            .expect("disconnect");
+        copied.expect("the copy ends with its job");
+        assert_eq!(log.disconnects.load(Ordering::SeqCst), 1);
+        assert!(state.provider.lock().await.is_none());
+    }
+
+    /// Greptile on #1752: the command takes the provider's session values for
+    /// its events, and the provider still gets the real paths.
+    #[tokio::test]
+    async fn a_server_copy_withholds_the_session_values_in_its_paths() {
+        struct Sent(std::sync::Mutex<Vec<String>>);
+        impl TransferEventSink for Sent {
+            fn emit_transfer_event(&self, event: crate::TransferEvent) {
+                let event = serde_json::to_string(&event).unwrap();
+                self.0.lock().unwrap().push(event);
+            }
+        }
+        let (mut wanderer, log) = Wanderer::in_folder(ProviderType::Sftp, "/work");
+        let gates = Arc::new((Notify::new(), Notify::new()));
+        gates.1.notify_one();
+        wanderer.copy_job = Some(gates);
+        wanderer.session_values = vec!["s3cr3t-t0ken".to_string()];
+        let state = ProviderState::new();
+        *state.provider.lock().await = Some(Box::new(wanderer));
+        let sent = Arc::new(Sent(std::sync::Mutex::new(Vec::new())));
+        run_server_copy(
+            &state,
+            Arc::clone(&sent) as _,
+            "/work/s3cr3t-t0ken.txt".to_string(),
+            "/work/b-s3cr3t-t0ken.txt".to_string(),
+            Some("copy-withheld".to_string()),
+            None,
+        )
+        .await
+        .expect("copied");
+        let sent = sent.0.lock().unwrap().join("\n");
+        assert!(sent.contains("[REDACTED].txt"), "{sent}");
+        assert!(!sent.contains("s3cr3t"), "{sent}");
+        let requests = log.requests();
+        assert!(
+            requests
+                .contains(&"copy /work/s3cr3t-t0ken.txt to /work/b-s3cr3t-t0ken.txt".to_string()),
+            "{requests:?}"
+        );
+    }
+
+    /// CodeRabbit on #1752: two commands that overlap with one transfer id
+    /// are both reached by the global Stop.
+    #[tokio::test]
+    async fn a_stop_reaches_every_copy_that_shares_a_transfer_id() {
+        struct Quiet;
+        impl TransferEventSink for Quiet {
+            fn emit_transfer_event(&self, _: crate::TransferEvent) {}
+        }
+        let (wanderer, log) = Wanderer::in_folder(ProviderType::Sftp, "/work");
+        let state = ProviderState::new();
+        *state.provider.lock().await = Some(Box::new(wanderer));
+        let held = state.provider.lock().await;
+        let copy = |from: &str| {
+            run_server_copy(
+                &state,
+                Arc::new(Quiet),
+                from.to_string(),
+                "/work/z.txt".to_string(),
+                Some("one-id".to_string()),
+                None,
+            )
+        };
+        let stop_then_release = async {
+            while state.server_copy_stops.lock().unwrap().len() < 2 {
+                tokio::task::yield_now().await;
+            }
+            state.request_batch_stop();
+            drop(held);
+        };
+        let (first, second, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(copy("/work/a.txt"), copy("/work/b.txt"), stop_then_release)
+        })
+        .await
+        .expect("both copies are registered");
+        for (outcome, from) in [(first, "/work/a.txt"), (second, "/work/b.txt")] {
+            let message = outcome.expect_err("a stopped copy is not a success");
+            assert!(
+                message.starts_with(&format!("Copy of {from} stopped")),
+                "{message}"
+            );
+        }
+        assert!(log.requests().is_empty(), "{:?}", log.requests());
     }
 
     /// The two Stop levels reach different flags. The soft one must leave
@@ -28639,6 +29170,40 @@ mod tests {
             config.extra.get("endpoint").map(String::as_str),
             Some("https://s3.eu-de.cloud-object-storage.appdomain.cloud")
         );
+    }
+
+    /// The Fetch button of a Neon form whose S3 Endpoint is still empty: the
+    /// request the GUI sends must be refused before anything is signed. It
+    /// used to reach Amazon with the Neon access key.
+    #[tokio::test]
+    async fn bucket_fetch_on_a_preset_without_its_endpoint_is_refused() {
+        // Isolated child: the discovery compares the process-global vault
+        // generation before and after, and another test may change it between.
+        if !crate::provider_commands::isolated_account_fixture::in_isolated_child(
+            "provider_commands::tests::bucket_fetch_on_a_preset_without_its_endpoint_is_refused",
+        ) {
+            return;
+        }
+        for (provider_id, region) in [
+            ("neon-s3", Some("eu-central-1")),
+            ("minio", None),
+            ("oracle-cloud", None),
+            ("storj", None),
+        ] {
+            let mut params = s3_params(None);
+            params.server = String::new();
+            params.port = None;
+            params.provider_id = Some(provider_id.to_string());
+            params.region = region.map(String::from);
+            params.endpoint = Some(String::new());
+            let error = super::provider_discover_targets(params)
+                .await
+                .expect_err(provider_id);
+            assert!(
+                error.contains("S3 endpoint required"),
+                "{provider_id}: {error}"
+            );
+        }
     }
 
     #[test]
@@ -33215,7 +33780,7 @@ mod overlay_activation_generation_tests {
     /// moves the epoch on: the window compares the two before it shows the
     /// overlay as unlocked.
     #[tokio::test]
-    async fn a_rearm_answers_the_gui_target_epoch_it_set() {
+    async fn a_rearm_answers_the_overlay_epoch_it_set() {
         use crate::crypt_overlay_provider::tests::{NextcloudStandIn, NC_ROOT};
         let server = NextcloudStandIn::start(&[("Vault", true)]).await;
         let url = format!("{}{NC_ROOT}", server.origin);
@@ -33229,26 +33794,20 @@ mod overlay_activation_generation_tests {
         provider_apply_crypt_overlay_inner(&state, params)
             .await
             .unwrap();
-        let before = state.gui_target_epoch.load(Ordering::SeqCst);
+        let before = state.gui_overlay_epoch();
         let rearm = provider_rearm_cached_crypt_overlay_inner(&state)
             .await
             .unwrap();
-        assert!(rearm.gui_target_epoch > before);
+        assert!(rearm.gui_overlay_epoch > before);
+        assert_eq!(rearm.gui_overlay_epoch, state.gui_overlay_epoch());
         assert_eq!(
-            rearm.gui_target_epoch,
-            state.gui_target_epoch.load(Ordering::SeqCst)
-        );
-        assert_eq!(
-            serde_json::to_value(&rearm).unwrap()["guiTargetEpoch"],
-            serde_json::json!(rearm.gui_target_epoch)
+            serde_json::to_value(&rearm).unwrap()["guiOverlayEpoch"],
+            serde_json::json!(rearm.gui_overlay_epoch)
         );
         clear_crypt_overlay_with_wait(&state, true, Duration::from_secs(5))
             .await
             .unwrap();
-        assert_ne!(
-            rearm.gui_target_epoch,
-            state.gui_target_epoch.load(Ordering::SeqCst)
-        );
+        assert_ne!(rearm.gui_overlay_epoch, state.gui_overlay_epoch());
     }
 
     #[tokio::test]
@@ -36110,6 +36669,445 @@ mod installer_account_switch_tests {
             }
             assert!(wrong.is_empty(), "{wrong:#?}");
         });
+    }
+}
+
+/// A connection that lives through a lock of the app: it writes again once
+/// its own account has unlocked its own vault, and nothing else brings it back.
+#[cfg(test)]
+mod owner_after_unlock_tests {
+    use super::isolated_account_fixture::in_isolated_child;
+    use super::*;
+    use crate::credential_store::CredentialStore;
+    use crate::sync_owner::GuiOwnerContext;
+    use crate::user_partitions as partitions;
+
+    const MASTER: &str = "owner-after-unlock-master";
+
+    /// A real vault with its first account selected, in the isolated child.
+    fn open_first_account() -> (rusqlite::Connection, i64) {
+        CredentialStore::clear_cache();
+        CredentialStore::bootstrap_master_password(MASTER).unwrap();
+        let store = CredentialStore::from_cache().unwrap();
+        partitions::init_or_migrate_cli(&store).unwrap();
+        let conn = partitions::open_or_init_cli().unwrap();
+        let user = partitions::get_active_user(&conn).unwrap().unwrap().id;
+        (conn, user)
+    }
+
+    fn root() -> [u8; 32] {
+        CredentialStore::from_cache()
+            .unwrap()
+            .derive_user_partition_wrapping_key()
+    }
+
+    fn connected() -> ProviderState {
+        let state = ProviderState::new();
+        state
+            .set_legacy_gui_owner(GuiOwnerContext::capture().unwrap(), None)
+            .unwrap();
+        state
+    }
+
+    fn epoch(state: &ProviderState) -> u64 {
+        state.gui_target_epoch.load(Ordering::SeqCst)
+    }
+
+    fn accepts(state: &ProviderState, epoch: u64) -> bool {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(async { state.pin_gui_target(Some(epoch)).await.is_ok() })
+    }
+
+    /// The body of the `user_partitions_unlock_user` command; whether the
+    /// connection was renewed.
+    fn unlock_account(
+        state: &ProviderState,
+        conn: &rusqlite::Connection,
+        user: i64,
+        password: Option<&str>,
+    ) -> bool {
+        let store = CredentialStore::from_cache().unwrap();
+        let renewals = || state.gui_owner_renewals.load(Ordering::SeqCst);
+        let before = renewals();
+        partitions::unlock_user_and_renew(
+            &store,
+            conn,
+            user,
+            password.map(str::to_string),
+            Some(state),
+        )
+        .unwrap();
+        renewals() != before
+    }
+
+    #[test]
+    fn the_same_vault_and_account_write_again_after_the_unlock() {
+        if !in_isolated_child(
+            "provider_commands::owner_after_unlock_tests::\
+             the_same_vault_and_account_write_again_after_the_unlock",
+        ) {
+            return;
+        }
+        let _session = partitions::test_lock();
+        let (_conn, _) = open_first_account();
+        let state = connected();
+        let before = epoch(&state);
+        assert!(accepts(&state, before));
+        // Nothing was locked: nothing is renewed, and what is prepared stays good.
+        assert!(!state.renew_gui_owner_after_unlock());
+        assert_eq!(epoch(&state), before);
+
+        CredentialStore::lock();
+        partitions::clear_user_session();
+        assert!(!state.renew_gui_owner_after_unlock(), "still locked");
+        assert!(!accepts(&state, epoch(&state)));
+
+        CredentialStore::unlock_with_master(MASTER, None).unwrap();
+        assert!(!accepts(&state, before), "refused until it is renewed");
+        assert!(state.renew_gui_owner_after_unlock());
+        assert!(accepts(&state, epoch(&state)));
+        assert!(!accepts(&state, before), "prepared before the lock");
+    }
+
+    /// A page that armed the overlay before an unlock still publishes it: the
+    /// renewal moves the target, and leaves the overlay as it is.
+    #[test]
+    fn a_renewal_moves_the_target_and_not_the_overlay() {
+        if !in_isolated_child(
+            "provider_commands::owner_after_unlock_tests::\
+             a_renewal_moves_the_target_and_not_the_overlay",
+        ) {
+            return;
+        }
+        let _session = partitions::test_lock();
+        let (_conn, _) = open_first_account();
+        let state = connected();
+        let (target, overlay) = (epoch(&state), state.gui_overlay_epoch());
+        CredentialStore::lock();
+        CredentialStore::unlock_with_master(MASTER, None).unwrap();
+        assert!(state.renew_gui_owner_after_unlock());
+        assert_eq!(epoch(&state), target + 1);
+        assert_eq!(state.gui_overlay_epoch(), overlay);
+        // A lock, a clear or another connection still moves both.
+        state.advance_gui_target();
+        assert_eq!(state.gui_overlay_epoch(), overlay + 1);
+    }
+
+    /// Greptile on #1774: a connection with no lasting identity (loopback,
+    /// bridge) is told apart by an epoch. An unlock moved it, so a two-way sync
+    /// lost its history and a Resume of before the lock was refused.
+    #[test]
+    fn an_unlock_keeps_the_sync_history_and_the_resume_of_its_connection() {
+        if !in_isolated_child(
+            "provider_commands::owner_after_unlock_tests::\
+             an_unlock_keeps_the_sync_history_and_the_resume_of_its_connection",
+        ) {
+            return;
+        }
+        let _session = partitions::test_lock();
+        let (_conn, _) = open_first_account();
+        let state = connected();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let read = || {
+            runtime.block_on(async {
+                (
+                    state.gui_target_identity(true).await.unwrap(),
+                    state.gui_owner_binding(true).await.unwrap(),
+                    state.gui_owner_binding(false).await.unwrap(),
+                )
+            })
+        };
+        *state.provider.blocking_lock() = Some(Box::new(
+            crate::providers::edit_replace_tests::EditFake::new(true, false),
+        ));
+        let before = read();
+        assert!(before.0.starts_with("target-v1:connection:"), "{before:?}");
+        assert!(before.1.starts_with("epoch-v1:"), "{before:?}");
+        assert!(before.2.starts_with("epoch-v1:"), "{before:?}");
+        let target = epoch(&state);
+
+        CredentialStore::lock();
+        CredentialStore::unlock_with_master(MASTER, None).unwrap();
+        assert!(state.renew_gui_owner_after_unlock());
+        assert_ne!(epoch(&state), target);
+        assert_eq!(read(), before);
+
+        // An overlay change or another namespace is still another target.
+        state.advance_gui_target();
+        let changed = read();
+        assert_ne!(changed.0, before.0);
+        assert_ne!(changed.1, before.1);
+        assert_ne!(changed.2, before.2);
+    }
+
+    /// The lock screen does not wait for an import, which holds the list for
+    /// as long as it takes.
+    #[test]
+    fn a_held_profile_list_does_not_keep_the_connection_refused() {
+        if !in_isolated_child(
+            "provider_commands::owner_after_unlock_tests::\
+             a_held_profile_list_does_not_keep_the_connection_refused",
+        ) {
+            return;
+        }
+        let _session = partitions::test_lock();
+        let (conn, _) = open_first_account();
+        let state = connected();
+        CredentialStore::lock();
+        CredentialStore::unlock_with_master(MASTER, None).unwrap();
+        let import = partitions::ProfileListLock::acquire(&conn)
+            .unwrap()
+            .unwrap();
+        assert!(import.is_exclusive());
+        assert!(state.renew_gui_owner_after_unlock());
+        assert!(accepts(&state, epoch(&state)));
+    }
+
+    /// The lock and unlock commands themselves, as the lock screen calls them.
+    #[test]
+    fn the_unlock_command_renews_the_connection() {
+        if !in_isolated_child(
+            "provider_commands::owner_after_unlock_tests::\
+             the_unlock_command_renews_the_connection",
+        ) {
+            return;
+        }
+        use tauri::Manager;
+        let _session = partitions::test_lock();
+        let (_conn, _) = open_first_account();
+        let app = tauri::test::mock_app();
+        app.manage(connected());
+        app.manage(crate::master_password::MasterPasswordState::new());
+        app.manage(crate::totp::TotpState::default());
+        let state = app.state::<ProviderState>();
+        let before = epoch(&state);
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(async {
+                crate::lock_credential_store(app.state()).await.unwrap();
+                assert!(state.pin_gui_target(Some(before)).await.is_err());
+                crate::unlock_credential_store(
+                    MASTER.to_string(),
+                    None,
+                    app.state(),
+                    app.state(),
+                    app.state(),
+                )
+                .await
+                .unwrap();
+            });
+        assert!(accepts(&state, epoch(&state)));
+        assert!(!accepts(&state, before), "prepared before the lock");
+    }
+
+    /// The unlock of a vault that needs no password, only the 2FA code. The
+    /// passphrase is in `vault.key` (the mode of an install without a
+    /// keyring), so the real keyring is never read; the command is the same.
+    #[test]
+    fn the_auto_keyring_unlock_with_2fa_renews_the_connection() {
+        if !in_isolated_child(
+            "provider_commands::owner_after_unlock_tests::\
+             the_auto_keyring_unlock_with_2fa_renews_the_connection",
+        ) {
+            return;
+        }
+        use tauri::Manager;
+        const TOTP_SECRET: &str = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP";
+        let _session = partitions::test_lock();
+        CredentialStore::clear_cache();
+        let dir = crate::portable::credential_store_dir().unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("vault.key"), legacy_auto_key()).unwrap();
+        let (path, key) = CredentialStore::verify_auto_keyring().unwrap();
+        CredentialStore::cache_vault(path, key);
+        let store = CredentialStore::from_cache().unwrap();
+        store.store_internal("totp_secret", TOTP_SECRET).unwrap();
+        partitions::init_or_migrate_cli(&store).unwrap();
+
+        let app = tauri::test::mock_app();
+        app.manage(connected());
+        app.manage(crate::master_password::MasterPasswordState::new());
+        app.manage(crate::totp::TotpState::default());
+        let state = app.state::<ProviderState>();
+        let before = epoch(&state);
+        assert!(accepts(&state, before));
+        let unlock = |code: String| {
+            crate::unlock_auto_keyring_credential_store(code, app.state(), app.state(), app.state())
+        };
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(async {
+                crate::lock_credential_store(app.state()).await.unwrap();
+                assert_eq!(
+                    unlock("wrong!".to_string()).await.unwrap_err(),
+                    "2FA_INVALID"
+                );
+                assert_eq!(epoch(&state), before, "a refused code renews nothing");
+                assert!(state.pin_gui_target(Some(before)).await.is_err());
+                let code = crate::providers::totp_helper::generate_totp_code(
+                    &secrecy::SecretString::from(TOTP_SECRET),
+                )
+                .unwrap();
+                unlock(code).await.unwrap();
+            });
+        assert!(accepts(&state, epoch(&state)));
+        assert!(!accepts(&state, before), "prepared before the lock");
+    }
+
+    /// A `vault.key` that carries its own passphrase: magic, version 2, mode
+    /// 0x00, 64 bytes, 2 of padding.
+    fn legacy_auto_key() -> Vec<u8> {
+        [&b"AEROVKEY"[..], &[2, 0x00], &[7; 64], &[0; 2]].concat()
+    }
+
+    #[test]
+    fn an_account_with_a_password_writes_again_after_its_own_unlock() {
+        if !in_isolated_child(
+            "provider_commands::owner_after_unlock_tests::\
+             an_account_with_a_password_writes_again_after_its_own_unlock",
+        ) {
+            return;
+        }
+        let _session = partitions::test_lock();
+        let (mut conn, _) = open_first_account();
+        let user = partitions::create_user(&mut conn, &root(), "P", None, None, Some("p-pass-1"))
+            .unwrap()
+            .id;
+        partitions::unlock_user(&conn, &root(), user, Some("p-pass-1")).unwrap();
+        let state = connected();
+        let before = epoch(&state);
+        assert!(accepts(&state, before));
+
+        // The idle lock closes the vault and leaves the account open: the
+        // vault's unlock is the only one there will be.
+        CredentialStore::lock();
+        CredentialStore::unlock_with_master(MASTER, None).unwrap();
+        assert!(state.renew_gui_owner_after_unlock());
+        let idle = epoch(&state);
+        assert!(accepts(&state, idle));
+        assert!(!accepts(&state, before), "prepared before the idle lock");
+
+        CredentialStore::lock();
+        partitions::clear_user_session();
+        CredentialStore::unlock_with_master(MASTER, None).unwrap();
+        assert!(!state.renew_gui_owner_after_unlock());
+        assert!(
+            !accepts(&state, epoch(&state)),
+            "the account is still locked"
+        );
+
+        assert!(unlock_account(&state, &conn, user, Some("p-pass-1")));
+        assert!(accepts(&state, epoch(&state)));
+        assert!(!accepts(&state, idle), "prepared before the lock");
+    }
+
+    #[test]
+    fn another_account_never_gets_the_connection_nor_does_a_switch_back() {
+        if !in_isolated_child(
+            "provider_commands::owner_after_unlock_tests::\
+             another_account_never_gets_the_connection_nor_does_a_switch_back",
+        ) {
+            return;
+        }
+        let _session = partitions::test_lock();
+        let (mut conn, first) = open_first_account();
+        let second = partitions::create_user(&mut conn, &root(), "Second", None, None, None)
+            .unwrap()
+            .id;
+        partitions::set_active_user(&conn, first).unwrap();
+        let state = connected();
+
+        CredentialStore::lock();
+        CredentialStore::unlock_with_master(MASTER, None).unwrap();
+        assert!(!unlock_account(&state, &conn, second, None));
+        assert!(!accepts(&state, epoch(&state)));
+        assert!(!state.renew_gui_owner_after_unlock());
+        // Back on the first account: the connection crossed another account.
+        assert!(!unlock_account(&state, &conn, first, None));
+        assert!(!state.renew_gui_owner_after_unlock());
+        assert!(!accepts(&state, epoch(&state)));
+    }
+
+    /// Another process selects an account while this one asks for the
+    /// password: the unlock that follows selects the first account again.
+    #[test]
+    fn an_account_selected_elsewhere_during_the_unlock_retires_the_connection() {
+        if !in_isolated_child(
+            "provider_commands::owner_after_unlock_tests::\
+             an_account_selected_elsewhere_during_the_unlock_retires_the_connection",
+        ) {
+            return;
+        }
+        let _session = partitions::test_lock();
+        let (mut conn, first) = open_first_account();
+        let user = partitions::create_user(&mut conn, &root(), "P", None, None, Some("p-pass-1"))
+            .unwrap()
+            .id;
+        partitions::unlock_user(&conn, &root(), user, Some("p-pass-1")).unwrap();
+        let state = connected();
+
+        CredentialStore::lock();
+        partitions::clear_user_session();
+        CredentialStore::unlock_with_master(MASTER, None).unwrap();
+        let elsewhere = partitions::open_or_init_cli().unwrap();
+        partitions::set_active_user(&elsewhere, first).unwrap();
+        assert!(!unlock_account(&state, &conn, user, Some("p-pass-1")));
+        assert!(!accepts(&state, epoch(&state)));
+    }
+
+    #[test]
+    fn a_vault_replaced_during_the_lock_does_not_get_the_connection() {
+        if !in_isolated_child(
+            "provider_commands::owner_after_unlock_tests::\
+             a_vault_replaced_during_the_lock_does_not_get_the_connection",
+        ) {
+            return;
+        }
+        let _session = partitions::test_lock();
+        let (_conn, _) = open_first_account();
+        let state = connected();
+        CredentialStore::lock();
+        let root = crate::portable::aeroftp_data_root().unwrap();
+        for file in ["vault.key", "vault.db"] {
+            std::fs::remove_file(root.join(file)).unwrap();
+        }
+        // Same path, same password, another key.
+        CredentialStore::bootstrap_master_password(MASTER).unwrap();
+        assert!(!state.renew_gui_owner_after_unlock());
+        assert!(!accepts(&state, epoch(&state)));
+    }
+
+    #[test]
+    fn a_connection_made_during_the_unlock_keeps_its_own_owner() {
+        if !in_isolated_child(
+            "provider_commands::owner_after_unlock_tests::\
+             a_connection_made_during_the_unlock_keeps_its_own_owner",
+        ) {
+            return;
+        }
+        let _session = partitions::test_lock();
+        let (_conn, _) = open_first_account();
+        let state = connected();
+        CredentialStore::lock();
+        CredentialStore::unlock_with_master(MASTER, None).unwrap();
+        let (source, locked) = state.gui_owner_context.lock().unwrap().clone().unwrap();
+        // Another transport connects before the renewal lands.
+        let newer = GuiOwnerContext::capture().unwrap();
+        *state.gui_owner_context.lock().unwrap() = Some((GuiOwnerSource::Provider, newer));
+        let current = epoch(&state);
+        assert!(!state.renew_gui_owner(source, locked));
+        assert_eq!(epoch(&state), current);
+        assert!(accepts(&state, current));
+        assert!(matches!(
+            *state.gui_owner_context.lock().unwrap(),
+            Some((GuiOwnerSource::Provider, _))
+        ));
     }
 }
 

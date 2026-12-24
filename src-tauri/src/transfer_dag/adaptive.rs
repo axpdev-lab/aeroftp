@@ -1792,7 +1792,7 @@ mod tests {
             class_overrides: AimdClassOverrides::default(),
         };
         let ctrl = AimdController::new(8, 1, 1, 1, cfg);
-        tracing::subscriber::with_default(subscriber, || {
+        crate::log_capture::with_default(subscriber, || {
             ctrl.on_congestion_with_hint(AdaptiveClass::File, Some(Duration::from_secs(3600)));
         });
         let out = String::from_utf8_lossy(&capture.0.lock().unwrap()).into_owned();

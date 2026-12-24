@@ -38,8 +38,10 @@
 use russh::client::{Handle, Handler};
 use russh::ChannelMsg;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::AsyncWrite;
 use tokio::sync::{mpsc, oneshot, Mutex as TokioMutex};
+use tokio::time::Instant;
 
 /// Handle to a running remote command.
 ///
@@ -141,6 +143,13 @@ impl ExitTracker {
             }
             ChannelMsg::Eof => ReaderControl::Drain,
             ChannelMsg::Close => ReaderControl::Stop,
+            // The exec request is the only one sent on this channel with a
+            // reply wanted, so a failure is the server refusing to run the
+            // command at all (a hosted SFTP-only service, a `ForceCommand`).
+            // Nothing will follow: such a server keeps the channel open and
+            // sends no `Eof` or `Close`, so waiting on would hang the caller
+            // for good (seen on Dosya SFTP: `hashsum` never returned).
+            ChannelMsg::Failure => ReaderControl::Stop,
             // Data / ExtendedData / window adjustments / etc. are inert for
             // exit accounting (their payloads are handled by the loop).
             _ => ReaderControl::Continue,
@@ -152,11 +161,33 @@ impl ExitTracker {
         self.code.is_some()
     }
 
+    /// How long the reader may wait for the next message, if bounded at all:
+    /// a running command may stay silent for as long as it works.
+    /// `reply_by` is one deadline for the answer, not renewed by messages that
+    /// are none.
+    fn wait_until(answered: bool, draining: bool, reply_by: Instant) -> Option<Instant> {
+        if draining {
+            Some(Instant::now() + EOF_GRACE)
+        } else if !answered {
+            Some(reply_by)
+        } else {
+            None
+        }
+    }
+
     /// Exit code to deliver once the channel terminates definitively.
     fn resolve(&self) -> u32 {
         self.code.unwrap_or(EXIT_ABNORMAL)
     }
 }
+
+/// How long the server may take to answer the exec request. RFC 4254 owes a
+/// reply to it, sent when the command starts, not when it ends; a server
+/// that accepts the channel and never answers must not hold the caller.
+const REPLY_LIMIT: Duration = Duration::from_secs(30);
+
+/// How long a late `exit-status` and `Close` are waited for after `Eof`.
+const EOF_GRACE: Duration = Duration::from_secs(5);
 
 /// Stdout chunks held for a consumer that is behind: about 2 MiB at the
 /// 32 KiB packets SSH servers send. The queue, not the size of the stream,
@@ -171,9 +202,11 @@ const STDERR_QUEUE: usize = 64;
 /// `command` is bytes, not text: the remote shell takes any byte but NUL, and
 /// a path read back from the server need not be UTF-8.
 ///
-/// Returns immediately after the exec request has been acknowledged; caller pumps I/O
+/// Returns once the exec request has been sent; caller pumps I/O
 /// by reading `stdout_rx` / `stderr_rx` and writing to `stdin`. Remote exit status is
 /// delivered on `exit_rx` (lossy if the process exits abnormally: `EXIT_ABNORMAL`).
+/// A server that refuses the request, or leaves it unanswered for [`REPLY_LIMIT`], ends
+/// the session the same way: stdout and stderr close empty and the exit is `EXIT_ABNORMAL`.
 ///
 /// The handle mutex is held only for the duration of `channel_open_session()`
 /// (typically microseconds); concurrent SFTP operations on the same handle are not
@@ -220,13 +253,15 @@ where
         // wrongly synthesize `EXIT_ABNORMAL`. So we keep draining past
         // `Eof` until `Close`, but bound that post-`Eof` wait so a server
         // that never sends `Close` cannot wedge the reader task.
-        const EOF_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
         let mut draining = false;
+        let mut answered = false;
+        let reply_by = Instant::now() + REPLY_LIMIT;
         'outer: loop {
-            let msg = if draining {
-                match tokio::time::timeout(EOF_GRACE, read_half.wait()).await {
+            let msg = if let Some(limit) = ExitTracker::wait_until(answered, draining, reply_by) {
+                match tokio::time::timeout_at(limit, read_half.wait()).await {
                     Ok(Some(m)) => m,
-                    // Stream ended, or the grace elapsed without `Close`:
+                    // Stream ended, the grace elapsed without `Close`, or
+                    // the server never answered the exec request:
                     // stop (do not hang). `tracker.resolve()` preserves the
                     // genuine-abnormal sentinel when no status was seen.
                     Ok(None) | Err(_) => break 'outer,
@@ -237,6 +272,8 @@ where
                     None => break 'outer,
                 }
             };
+            // A window update says nothing about the request.
+            answered |= !matches!(msg, ChannelMsg::WindowAdjusted { .. });
             // Forward payload before interpreting control so the server's
             // stdout/stderr ordering is preserved. A closed consumer (send
             // error) tears the reader down.
@@ -467,6 +504,37 @@ mod tests {
         assert!(t.is_resolved());
         assert_eq!(t.observe(&ChannelMsg::Close), ReaderControl::Stop);
         assert_eq!(exit_signal_control(), ReaderControl::Continue);
+    }
+
+    #[test]
+    fn a_refused_exec_request_ends_the_session() {
+        // Dosya SFTP answers the exec request with a channel failure and then
+        // keeps the channel open in silence: the reader must stop on the
+        // failure itself, with no status, instead of waiting for a `Close`.
+        assert_eq!(
+            ExitTracker::default().observe(&ChannelMsg::Failure),
+            ReaderControl::Stop
+        );
+        assert_eq!(drive(vec![ChannelMsg::Failure]), EXIT_ABNORMAL);
+        // Nothing the server might still send after the refusal is read.
+        assert_eq!(
+            drive(vec![
+                ChannelMsg::Failure,
+                ChannelMsg::ExitStatus { exit_status: 0 },
+            ]),
+            EXIT_ABNORMAL
+        );
+    }
+
+    #[test]
+    fn only_the_answer_and_the_end_are_waited_for_with_a_limit() {
+        // Long past: the deadline stays where the request put it.
+        let start = Instant::now();
+        assert_eq!(ExitTracker::wait_until(false, false, start), Some(start));
+        // A command at work may be silent for as long as it needs.
+        assert_eq!(ExitTracker::wait_until(true, false, start), None);
+        let grace = ExitTracker::wait_until(true, true, start).expect("bounded");
+        assert!(grace >= start + EOF_GRACE && grace <= Instant::now() + EOF_GRACE);
     }
 
     fn exit_signal_control() -> ReaderControl {

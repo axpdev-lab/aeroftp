@@ -55,11 +55,11 @@ describe("the app-wide ESC shortcut", () => {
     it('leaves an open preview to its own guard, and closes nothing underneath it', () => {
         const spy = runEscape({ ...closed, universalPreviewOpen: true });
         expect(spy('closeUniversalPreview')).toBeUndefined();
-        expect(spy('setShowSettingsPanel')).toBeUndefined();
+        expect(spy('closeSettings')).toBeUndefined();
     });
 
     it('still closes the next layer when no preview is open', () => {
         const spy = runEscape(closed);
-        expect(spy('setShowSettingsPanel')).toHaveBeenCalledWith(false);
+        expect(spy('closeSettings')).toHaveBeenCalledTimes(1);
     });
 });

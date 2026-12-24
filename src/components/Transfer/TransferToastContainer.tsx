@@ -109,9 +109,12 @@ export const TransferToastContainer: React.FC<TransferToastContainerProps> = ({ 
         return () => window.removeEventListener(TRANSFER_TOAST_TOGGLE_EVENT, toggle);
     }, []);
 
-    // Stuck detection: auto-close if no updates for 30 seconds
+    // Stuck detection: auto-close if no updates for 30 seconds. Not for a
+    // server copy (#1633): one the provider does not count sends nothing
+    // between its start and its terminal event, which closes the card.
+    const serverCopy = transfer?.summary.direction === 'server-copy';
     useEffect(() => {
-        if (!transfer) return;
+        if (!transfer || serverCopy) return;
 
         lastProgressUpdate.current = Date.now();
 
@@ -124,7 +127,7 @@ export const TransferToastContainer: React.FC<TransferToastContainerProps> = ({ 
         }, 5000);
 
         return () => clearInterval(checkStuck);
-    }, [transfer?.summary.percentage]);
+    }, [transfer?.summary.percentage, serverCopy]);
 
     const handleCancel = useCallback(() => {
         setTransfer(null);

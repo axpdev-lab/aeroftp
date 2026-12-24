@@ -2499,12 +2499,14 @@ impl StorageProvider for FilenProvider {
             }))
             .build()
             .map_err(|e| ProviderError::NetworkError(e.to_string()))?;
-        let done_resp: serde_json::Value = self
-            .send_retry(done_request)
-            .await?
-            .json()
-            .await
-            .map_http_err(|e| ProviderError::ParseError(e.to_string()))?;
+        // Every chunk is stored: a Stop does not keep back the call that makes
+        // them a file, which would leave them behind unseen.
+        let done_resp: serde_json::Value =
+            super::copy_stop::finish_anyway(self.send_retry(done_request))
+                .await?
+                .json()
+                .await
+                .map_http_err(|e| ProviderError::ParseError(e.to_string()))?;
 
         if done_resp["status"].as_bool() != Some(true) {
             return Err(ProviderError::TransferFailed(
@@ -3338,12 +3340,14 @@ impl StorageProvider for FilenProvider {
             }))
             .build()
             .map_err(|e| ProviderError::NetworkError(e.to_string()))?;
-        let done_resp: serde_json::Value = self
-            .send_retry(done_request)
-            .await?
-            .json()
-            .await
-            .map_http_err(|e| ProviderError::ParseError(e.to_string()))?;
+        // Every chunk is stored: a Stop does not keep back the call that makes
+        // them a file, which would leave them behind unseen.
+        let done_resp: serde_json::Value =
+            super::copy_stop::finish_anyway(self.send_retry(done_request))
+                .await?
+                .json()
+                .await
+                .map_http_err(|e| ProviderError::ParseError(e.to_string()))?;
 
         if done_resp["status"].as_bool() != Some(true) {
             return Err(ProviderError::TransferFailed(
@@ -3767,6 +3771,59 @@ mod tests {
         server.abort();
         assert!(result.is_ok());
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    /// Once every chunk is stored, the call that makes them a file is sent
+    /// again when refused, Stop or not, on both upload paths.
+    #[tokio::test]
+    async fn a_stop_after_the_last_chunk_still_makes_the_file() {
+        use crate::providers::copy_stop::{fixture, stoppable};
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), b"contents").unwrap();
+        let path = file.path().to_str().unwrap();
+        for in_parts in [false, true] {
+            let done = std::sync::atomic::AtomicUsize::new(0);
+            let (base, seen) = fixture::serve(move |request, _| {
+                let first = request.contains("/v3/upload/done")
+                    && done.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+                fixture::reply(if first { 429 } else { 200 }, r#"{"status":true}"#)
+            })
+            .await;
+            let mut provider = FilenProvider::connected_for_test(demo_cfg());
+            provider.gateway_base_override = Some(base.clone());
+            provider.ingest_base_override = Some(base);
+            seen.stop_on(Some("/v3/upload"));
+            let upload = async {
+                if in_parts {
+                    let meta = FilenMultipartMeta {
+                        file_uuid: "F".into(),
+                        parent_uuid: "P".into(),
+                        file_key: "k".repeat(64),
+                        upload_key: "u".into(),
+                        file_name: "a.txt".into(),
+                        mime: "text/plain".into(),
+                        total: 8,
+                        part: 8,
+                        total_chunks: 1,
+                        last_modified_ms: None,
+                    };
+                    let handle = MultipartHandle {
+                        upload_id: meta.encode(),
+                        remote_path: "/a.txt".into(),
+                    };
+                    let part = UploadedPart {
+                        part_number: 1,
+                        etag: String::new(),
+                    };
+                    provider.complete_multipart_upload(handle, vec![part]).await
+                } else {
+                    provider.upload(path, "/a.txt", None).await
+                }
+            };
+            let outcome = stoppable(seen.as_ref(), upload).await;
+            assert!(outcome.is_ok(), "{in_parts}: {outcome:?}");
+            assert_eq!(seen.count("/v3/upload/done"), 2, "{in_parts}");
+        }
     }
 
     #[tokio::test]
@@ -4427,7 +4484,7 @@ mod tests {
             .with_writer(move || CaptureWriter(Arc::clone(&sink)))
             .finish();
         let outcome = {
-            let _guard = tracing::subscriber::set_default(subscriber);
+            let _guard = crate::log_capture::set_default(subscriber);
             provider.mkdir("/Reports").await
         };
         server.abort();

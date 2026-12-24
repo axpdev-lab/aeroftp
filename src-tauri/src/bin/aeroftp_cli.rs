@@ -538,7 +538,7 @@ struct Cli {
     )]
     parallel: usize,
 
-    /// Resume interrupted transfers when supported; in-place downloads restart from byte 0
+    /// Resume interrupted transfers when supported; an upload that cannot prove the remote partial is its own sends the whole file; in-place downloads restart from byte 0
     #[arg(
         long,
         global = true,
@@ -4200,6 +4200,10 @@ enum Commands {
 #[allow(dead_code)]
 #[path = "../cli_dispatch.rs"]
 mod cli_dispatch;
+
+#[cfg(test)]
+#[path = "../../tests/support/log_capture.rs"]
+mod log_capture;
 
 #[cfg(test)]
 mod username_template_tests {
@@ -8092,6 +8096,7 @@ fn provider_error_to_exit_code(err: &ProviderError) -> i32 {
         ProviderError::TransferFailed(_)
         | ProviderError::ParallelRefused(_)
         | ProviderError::PinRefused(_)
+        | ProviderError::PartialCopy(_)
         | ProviderError::Cancelled => 4,
         ProviderError::InvalidConfig(_)
         | ProviderError::InvalidPath(_)
@@ -8099,7 +8104,7 @@ fn provider_error_to_exit_code(err: &ProviderError) -> i32 {
         | ProviderError::QuotaExceeded(_)
         | ProviderError::RestrictedChar { .. } => 5,
         ProviderError::AuthenticationFailed(_) | ProviderError::HostKeyRejected(_) => 6,
-        ProviderError::NotSupported(_) => 7,
+        ProviderError::NotSupported(_) | ProviderError::CopyRefused(_) => 7,
         ProviderError::Timeout => 8,
         ProviderError::AlreadyExists(_) | ProviderError::DirectoryNotEmpty(_) => 9,
         ProviderError::ParseError(_)
@@ -11486,28 +11491,6 @@ async fn download_with_resume(
         .await
 }
 
-async fn upload_with_resume(
-    provider: &mut dyn StorageProvider,
-    local_path: &str,
-    remote_path: &str,
-    cli: &Cli,
-    progress_cb: Option<Box<dyn Fn(u64, u64) + Send>>,
-) -> Result<(), ProviderError> {
-    if cli.partial && provider.supports_resume() {
-        let local_size = std::fs::metadata(local_path)
-            .map(|meta| meta.len())
-            .unwrap_or(0);
-        if let Ok(remote_size) = provider.size(remote_path).await {
-            if remote_size > 0 && remote_size < local_size {
-                return provider
-                    .resume_upload(local_path, remote_path, remote_size, progress_cb)
-                    .await;
-            }
-        }
-    }
-    provider.upload(local_path, remote_path, progress_cb).await
-}
-
 /// What a local file is before a download that may write it in place: its
 /// size and modification time and, on Unix, its inode and change time, or
 /// nothing when it does not exist.
@@ -11756,9 +11739,10 @@ fn cli_transfer_engine_override(cli: &Cli) -> ftp_client_gui_lib::transfer_route
 /// data-driven router (or by the user override, when `--transfer-engine`
 /// is not `auto`).
 ///
-/// Reached for the plain leaf (`!cli.partial`, so neither
-/// `download_with_resume` nor `upload_with_resume` would take a resume
-/// branch and the leaf is a bare `provider.download` / `provider.upload`).
+/// Reached for every whole-file upload, `--partial` included: an
+/// append-resume runs only on the proof `upload_resume::plan_upload`
+/// gives, and everything else takes this road, so a multipart provider
+/// resumes from its own checkpoint instead of failing with NotSupported.
 /// The owned provider is briefly wrapped in an `Arc<Mutex<_>>` so the DAG
 /// transfer node can reach it from its spawned task, then handed back to
 /// the caller for the disconnect. The CLI renders progress through the
@@ -12216,6 +12200,75 @@ async fn staged_sync_download_job(
     )
 }
 
+/// `--immutable`, and `--no-clobber` where the provider has no create-if-absent
+/// of its own: refuse the upload when the destination exists.
+async fn refuse_existing_remote(
+    provider: &mut dyn StorageProvider,
+    local_path: &str,
+    remote_path: &str,
+    cli: &Cli,
+) -> Result<(), TransferOnError> {
+    match provider.stat(remote_path).await {
+        Ok(entry) => {
+            let local_size = std::fs::metadata(local_path).map(|m| m.len()).ok();
+            let refusal = if put_run_left_incomplete(remote_path) {
+                Some(left_incomplete_refusal(remote_path))
+            } else {
+                let exact = remote_size_is_exact(provider, &entry);
+                immutable_size_mismatch(cli, remote_path, &entry, local_size, exact)
+            };
+            if let Some(message) = refusal {
+                put_run_note_refused();
+                return Err(TransferOnError {
+                    message,
+                    session_lost: false,
+                    retry_safe: true,
+                    untouched: false,
+                    #[cfg(feature = "aerorsync")]
+                    login_refused: false,
+                });
+            }
+            let flag = if cli.immutable {
+                "--immutable"
+            } else {
+                "--no-clobber"
+            };
+            return Err(TransferOnError::skipped(format!(
+                "{UPLOAD_SKIP_PREFIX}{flag}): {remote_path}"
+            )));
+        }
+        Err(ProviderError::NotFound(_)) => {}
+        // As a single `put` does: under `--immutable` a `stat` that fails
+        // for another reason fails closed, and `--no-clobber` proceeds,
+        // unless the check lost the session or the provider cannot prove
+        // absence from its listing. A worker's connection can end
+        // between two jobs, and its `stat` then fails at once (SFTP's does
+        // not dial again) while the upload dials again by itself and would
+        // truncate the very file `--no-clobber` protects. Nothing is
+        // written yet, so the job runs again on a new connection instead
+        // (`untouched`), which sees the file.
+        Err(e) => {
+            let mut err = TransferOnError::from_provider(provider, e, &[local_path, remote_path]);
+            err.untouched = err.session_lost;
+            if cli.immutable {
+                err.message = format!(
+                    "--immutable: cannot verify that {} does not exist ({}); refusing to write rather than risk an overwrite",
+                    remote_path, err.message
+                );
+                return Err(err);
+            }
+            if err.session_lost || !provider.listing_is_authoritative() {
+                err.message = format!(
+                    "--no-clobber: cannot verify that {} does not exist ({}); not written",
+                    remote_path, err.message
+                );
+                return Err(err);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// One upload on a connection the caller holds: it neither opens nor closes
 /// it (see [`run_on_worker_connections`]). With `create_parent` it creates the
 /// remote parent first; a caller that created every parent before its
@@ -12258,66 +12311,9 @@ async fn upload_transfer_on(
         });
     }
     // --immutable / --no-clobber: never overwrite a remote file.
-    if cli.immutable || (no_clobber && !native_guard) {
-        match provider.stat(&remote_path).await {
-            Ok(entry) => {
-                let local_size = std::fs::metadata(&local_path).map(|m| m.len()).ok();
-                let refusal = if put_run_left_incomplete(&remote_path) {
-                    Some(left_incomplete_refusal(&remote_path))
-                } else {
-                    let exact = remote_size_is_exact(&*provider, &entry);
-                    immutable_size_mismatch(cli, &remote_path, &entry, local_size, exact)
-                };
-                if let Some(message) = refusal {
-                    put_run_note_refused();
-                    return Err(TransferOnError {
-                        message,
-                        session_lost: false,
-                        retry_safe: true,
-                        untouched: false,
-                        #[cfg(feature = "aerorsync")]
-                        login_refused: false,
-                    });
-                }
-                let flag = if cli.immutable {
-                    "--immutable"
-                } else {
-                    "--no-clobber"
-                };
-                return Err(TransferOnError::skipped(format!(
-                    "{UPLOAD_SKIP_PREFIX}{flag}): {remote_path}"
-                )));
-            }
-            Err(ProviderError::NotFound(_)) => {}
-            // As a single `put` does: under `--immutable` a `stat` that fails
-            // for another reason fails closed, and `--no-clobber` proceeds,
-            // unless the check lost the session or the provider cannot prove
-            // absence from its listing. A worker's connection can end
-            // between two jobs, and its `stat` then fails at once (SFTP's does
-            // not dial again) while the upload dials again by itself and would
-            // truncate the very file `--no-clobber` protects. Nothing is
-            // written yet, so the job runs again on a new connection instead
-            // (`untouched`), which sees the file.
-            Err(e) => {
-                let mut err =
-                    TransferOnError::from_provider(provider, e, &[&local_path, &remote_path]);
-                err.untouched = err.session_lost;
-                if cli.immutable {
-                    err.message = format!(
-                        "--immutable: cannot verify that {} does not exist ({}); refusing to write rather than risk an overwrite",
-                        remote_path, err.message
-                    );
-                    return Err(err);
-                }
-                if err.session_lost || !provider.listing_is_authoritative() {
-                    err.message = format!(
-                        "--no-clobber: cannot verify that {} does not exist ({}); not written",
-                        remote_path, err.message
-                    );
-                    return Err(err);
-                }
-            }
-        }
+    let checked_guard = cli.immutable || (no_clobber && !native_guard);
+    if checked_guard {
+        refuse_existing_remote(provider, &local_path, &remote_path, cli).await?;
     }
 
     if create_parent {
@@ -12347,13 +12343,68 @@ async fn upload_transfer_on(
         }
         None => (None, None),
     };
+    let mut refused = None;
     let transfer = async {
         if native_guard {
             provider
                 .upload_if_absent(&local_path, &remote_path, progress_cb)
                 .await
         } else {
-            upload_with_resume(provider, &local_path, &remote_path, cli, progress_cb).await
+            // An append-resume runs only on the proof a local record gives;
+            // everything else uploads the whole file.
+            let store = cli_upload_resume_store();
+            let reservation = ftp_client_gui_lib::upload_resume::reserve_upload(
+                provider,
+                store.as_ref(),
+                &local_path,
+                &remote_path,
+            )
+            .await?;
+            // It can have waited for another upload to this place to end, and
+            // that one created the destination, whole or not.
+            if checked_guard && reservation.may_have_waited() {
+                if let Err(e) =
+                    refuse_existing_remote(provider, &local_path, &remote_path, cli).await
+                {
+                    reservation.release();
+                    refused = Some(e);
+                    return Ok(());
+                }
+            }
+            match reservation.plan(provider, cli.partial).await {
+                Ok(plan) => {
+                    let result = match plan.action {
+                        ftp_client_gui_lib::upload_resume::UploadAction::Resume {
+                            offset,
+                            proof,
+                        } => {
+                            ftp_client_gui_lib::upload_resume::append_and_check(
+                                provider,
+                                &local_path,
+                                &remote_path,
+                                offset,
+                                &proof,
+                                progress_cb,
+                            )
+                            .await
+                        }
+                        ftp_client_gui_lib::upload_resume::UploadAction::Whole => {
+                            provider
+                                .upload(&local_path, &remote_path, progress_cb)
+                                .await
+                        }
+                    };
+                    // A completed upload has no resume left to prove; a
+                    // failed or interrupted one keeps its record.
+                    if result.is_ok() {
+                        if let Some(ticket) = plan.ticket {
+                            ticket.completed();
+                        }
+                    }
+                    result
+                }
+                Err(e) => Err(e),
+            }
         }
     };
     let (result, stopped) = match cancelled {
@@ -12363,6 +12414,12 @@ async fn upload_transfer_on(
         },
         None => (transfer.await, false),
     };
+    if let Some(refused) = refused {
+        if let Some(attempt) = attempt {
+            attempt.take_back();
+        }
+        return Err(refused);
+    }
     if stopped {
         if let Some(attempt) = attempt {
             attempt.take_back();
@@ -14704,6 +14761,52 @@ fn open_vault_without_asking(
     open_vault_asking(cli, Asking::Never)
 }
 
+/// [`open_vault_without_asking`] for a command that only reads: a computer
+/// with no vault is left without one, the vault, its key file and the system
+/// keyring stay as they are, and the accounts database is not created,
+/// upgraded or migrated. A vault with a second factor stays closed, also when
+/// `AEROFTP_TOTP_CODE` is set: a code opens once, and that one is for the
+/// command the caller gave it for.
+fn open_vault_to_read(
+    cli: &Cli,
+) -> Result<ftp_client_gui_lib::credential_store::CredentialStore, String> {
+    use ftp_client_gui_lib::credential_store::CredentialStore;
+    if !CredentialStore::vault_exists() {
+        return Err("there is no vault on this computer".to_string());
+    }
+    vault_once(CredentialStore::from_cache, || unlock_vault_to_read(cli))
+}
+
+fn unlock_vault_to_read(cli: &Cli) -> Result<(), String> {
+    use ftp_client_gui_lib::credential_store::{CredentialError, CredentialStore};
+    let opened = match CredentialStore::init_to_read() {
+        Ok(status) if status == "MASTER_PASSWORD_REQUIRED" => {
+            let Some(password) = cli.master_password.as_deref() else {
+                return Err(VAULT_LOCKED.to_string());
+            };
+            warn_of_master_password_argument();
+            CredentialStore::unlock_with_master(password, None)
+        }
+        Ok(status) if status == "2FA_REQUIRED" => Err(CredentialError::TotpRequired),
+        Ok(_) => Ok(()),
+        Err(e) => return Err(format!("Failed to open vault: {e}")),
+    };
+    opened.map_err(|e| match e {
+        CredentialError::TotpRequired => {
+            "the vault has a second factor, and listing does not use a code".to_string()
+        }
+        e => format!("Failed to unlock vault: {e}"),
+    })
+}
+
+const VAULT_LOCKED: &str = "Vault is locked. Use --master-password or set AEROFTP_MASTER_PASSWORD";
+
+fn warn_of_master_password_argument() {
+    if std::env::var("AEROFTP_MASTER_PASSWORD").is_err() {
+        eprintln!("Warning: --master-password on command line is visible in process list. Use AEROFTP_MASTER_PASSWORD env var instead.");
+    }
+}
+
 fn open_vault_asking(
     cli: &Cli,
     asking: Asking,
@@ -14725,7 +14828,6 @@ fn open_vault_asking(
 /// for either only when `asking` allows it.
 fn unlock_vault(cli: &Cli, asking: Asking) -> Result<(), String> {
     use ftp_client_gui_lib::credential_store::CredentialStore;
-
     // Try to init vault (auto mode unlocks automatically)
     match CredentialStore::init() {
         Ok(status) if status == "MASTER_PASSWORD_REQUIRED" => {
@@ -14733,9 +14835,7 @@ fn unlock_vault(cli: &Cli, asking: Asking) -> Result<(), String> {
             // WARNING: --master-password flag is visible in /proc/*/cmdline and `ps` output.
             // Prefer AEROFTP_MASTER_PASSWORD env var or interactive prompt (rpassword).
             if let Some(ref mp) = cli.master_password {
-                if std::env::var("AEROFTP_MASTER_PASSWORD").is_err() {
-                    eprintln!("Warning: --master-password on command line is visible in process list. Use AEROFTP_MASTER_PASSWORD env var instead.");
-                }
+                warn_of_master_password_argument();
                 // VER-006: Clone to allow zeroization after use (original in Cli struct cannot be mutated)
                 let mut mp_copy = mp.clone();
                 // 2FA code comes from AEROFTP_TOTP_CODE, or an interactive
@@ -14753,10 +14853,7 @@ fn unlock_vault(cli: &Cli, asking: Asking) -> Result<(), String> {
                 mp.zeroize();
                 result?;
             } else {
-                return Err(
-                    "Vault is locked. Use --master-password or set AEROFTP_MASTER_PASSWORD"
-                        .to_string(),
-                );
+                return Err(VAULT_LOCKED.to_string());
             }
         }
         Ok(status) if status == "2FA_REQUIRED" => {
@@ -34366,6 +34463,30 @@ thread_local! {
     static TEST_PROVIDER_FACTORY: std::cell::RefCell<
         Option<std::rc::Rc<dyn Fn() -> Box<dyn StorageProvider>>>,
     > = const { std::cell::RefCell::new(None) };
+    /// The directory the upload-resume store uses, so a test never writes
+    /// the real data root. Unset means no store, which plans a whole upload
+    /// without a ticket. Test builds only.
+    static TEST_UPLOAD_RESUME_DIR: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The upload-resume store a single-file CLI upload plans with. Under
+/// cfg(test) it comes from the seam above or is None, so a test never
+/// writes the real data root; production uses the default store. A None
+/// store plans a whole upload without a ticket, never a failed upload.
+fn cli_upload_resume_store() -> Option<ftp_client_gui_lib::upload_resume::UploadResumeStore> {
+    #[cfg(test)]
+    {
+        TEST_UPLOAD_RESUME_DIR.with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .map(ftp_client_gui_lib::upload_resume::UploadResumeStore::new)
+        })
+    }
+    #[cfg(not(test))]
+    {
+        ftp_client_gui_lib::upload_resume::UploadResumeStore::default_store()
+    }
 }
 
 async fn create_and_connect(
@@ -35795,7 +35916,9 @@ fn provider_error_to_status_code(error: &ProviderError) -> StatusCode {
         ProviderError::NotFound(_) => StatusCode::NOT_FOUND,
         ProviderError::PermissionDenied(_) => StatusCode::FORBIDDEN,
         ProviderError::AuthenticationFailed(_) => StatusCode::UNAUTHORIZED,
-        ProviderError::NotSupported(_) => StatusCode::NOT_IMPLEMENTED,
+        ProviderError::NotSupported(_) | ProviderError::CopyRefused(_) => {
+            StatusCode::NOT_IMPLEMENTED
+        }
         ProviderError::Timeout => StatusCode::GATEWAY_TIMEOUT,
         ProviderError::Cancelled => StatusCode::REQUEST_TIMEOUT,
         ProviderError::InvalidPath(_)
@@ -41598,7 +41721,7 @@ async fn cmd_put(
     // `try_delta_transfer` returns `None` when the provider does not expose a
     // delta transport (everything except SFTP today, or password-auth SFTP
     // without dispatch wire-up); in that case we silently fall back to the
-    // classic `upload_with_resume` path. A `Some(DeltaSyncResult { hard_error })`
+    // classic planned path below. A `Some(DeltaSyncResult { hard_error })`
     // is propagated up immediately and MUST NOT trigger a classic retry: it
     // signals a security-relevant fault (host-key mismatch, etc.) that the
     // operator must see.
@@ -41682,9 +41805,11 @@ async fn cmd_put(
         }
     }
 
-    // DAG-ENGINE: route the plain classic single-file upload through the
-    // graph engine. `--partial` keeps the legacy `upload_with_resume` (its
-    // resume branch is not the plain leaf). Both stop on Ctrl-C.
+    // DAG-ENGINE: route the classic single-file upload through the graph
+    // engine. An append-resume runs only on the proof a local record gives
+    // (`upload_resume::plan_upload`); everything else, `--partial` included,
+    // takes the DAG, so a multipart provider resumes from its own checkpoint
+    // and NotSupported cannot happen. Both stop on Ctrl-C.
     let native_guard = no_clobber && !cli.immutable && provider.supports_upload_if_absent();
     let (mut provider, up_result) = if native_guard {
         let result = run_until_interrupted(
@@ -41694,26 +41819,101 @@ async fn cmd_put(
         .await
         .unwrap_or_else(|| Err(interrupted_by_user()));
         (provider, result)
-    } else if !cli.partial {
-        cli_run_single_file_dag(
-            provider,
-            ftp_client_gui_lib::transfer_dag::TransferDirection::Upload,
-            remote_path,
-            local,
-            progress_cb,
-            cli,
-            Some(url),
-            Some(&cancelled),
-        )
-        .await
     } else {
-        let res = run_until_interrupted(
+        use ftp_client_gui_lib::upload_resume::UploadAction;
+        let store = cli_upload_resume_store();
+        let reserved = run_until_interrupted(
             &cancelled,
-            upload_with_resume(&mut *provider, local, remote_path, cli, progress_cb),
+            ftp_client_gui_lib::upload_resume::reserve_upload(
+                provider.as_mut(),
+                store.as_ref(),
+                local,
+                remote_path,
+            ),
         )
         .await
         .unwrap_or_else(|| Err(interrupted_by_user()));
-        (provider, res)
+        let planned = match reserved {
+            Err(e) => Err(e),
+            Ok(reservation) => {
+                // It can have waited for another upload to this place to end,
+                // and that one created the destination, whole or not: ask again.
+                if (no_clobber || cli.immutable) && reservation.may_have_waited() {
+                    let exists = run_until_interrupted(
+                        &cancelled,
+                        skip_if_destination_exists(
+                            provider.as_mut(),
+                            remote_path,
+                            if cli.immutable {
+                                "--immutable"
+                            } else {
+                                "--no-clobber"
+                            },
+                            Some(file_size),
+                            cli,
+                            format,
+                        ),
+                    )
+                    .await;
+                    if exists != Some(None) {
+                        reservation.release();
+                        if let Some(pb) = pb {
+                            pb.finish_and_clear();
+                        }
+                        let Some(Some(code)) = exists else {
+                            return interrupted_exit(Some(&mut *provider), format, NOT_STARTED)
+                                .await;
+                        };
+                        let _ = provider.disconnect().await;
+                        return code;
+                    }
+                }
+                run_until_interrupted(&cancelled, reservation.plan(provider.as_mut(), cli.partial))
+                    .await
+                    .unwrap_or_else(|| Err(interrupted_by_user()))
+            }
+        };
+        match planned {
+            Err(e) => (provider, Err(e)),
+            Ok(plan) => {
+                let (provider, res) = match plan.action {
+                    UploadAction::Resume { offset, proof } => {
+                        let res = run_until_interrupted(
+                            &cancelled,
+                            ftp_client_gui_lib::upload_resume::append_and_check(
+                                provider.as_mut(),
+                                local,
+                                remote_path,
+                                offset,
+                                &proof,
+                                progress_cb,
+                            ),
+                        )
+                        .await
+                        .unwrap_or_else(|| Err(interrupted_by_user()));
+                        (provider, res)
+                    }
+                    UploadAction::Whole => {
+                        cli_run_single_file_dag(
+                            provider,
+                            ftp_client_gui_lib::transfer_dag::TransferDirection::Upload,
+                            remote_path,
+                            local,
+                            progress_cb,
+                            cli,
+                            Some(url),
+                            Some(&cancelled),
+                        )
+                        .await
+                    }
+                };
+                // A failed or interrupted upload keeps its record.
+                if let (Ok(()), Some(ticket)) = (&res, plan.ticket) {
+                    ticket.completed();
+                }
+                (provider, res)
+            }
+        }
     };
     if let Err(ref err) = up_result {
         if cancelled.load(Ordering::Relaxed) {
@@ -43538,11 +43738,24 @@ async fn cmd_cp(url: &str, from: &str, to: &str, cli: &Cli, format: OutputFormat
         Ok(outcome) => {
             let (suffix, decision) = match &outcome.decision {
                 ftp_client_gui_lib::transfer_dag_single_file::CopyDecision::ServerSide => {
-                    ("", "server_side")
+                    (String::new(), "server_side")
                 }
+                ftp_client_gui_lib::transfer_dag_single_file::CopyDecision::FileByFile {
+                    server_side,
+                    relayed,
+                    ..
+                } => (
+                    format!(
+                        " (file by file: {server_side} server-side, {relayed} download->upload)"
+                    ),
+                    "file_by_file",
+                ),
                 ftp_client_gui_lib::transfer_dag_single_file::CopyDecision::DownloadUpload {
                     ..
-                } => (" (fallback: download->upload)", "download_upload"),
+                } => (
+                    " (fallback: download->upload)".to_string(),
+                    "download_upload",
+                ),
             };
             match format {
                 OutputFormat::Text => {
@@ -46941,6 +47154,7 @@ async fn cmd_export_filezilla(
             username: p.username.clone(),
             protocol: Some(p.protocol.clone()),
             options: p.options.clone(),
+            provider_id: p.provider_id.clone(),
             initial_path: p.initial_path.clone(),
         })
         .collect();
@@ -57289,7 +57503,12 @@ const TRASH_UNSUPPORTED: &str =
 /// These two are deliberately synchronous and touch no network: the checkpoint
 /// store is a local directory, and the whole point of the escape is that it
 /// works for a server you can no longer reach.
-fn cmd_checkpoints_list(format: OutputFormat) -> i32 {
+///
+/// An S3 destination is stored as two hashes, so `list` names the saved profiles
+/// that connect to it when they can be read ([`profiles_to_name_checkpoints`]),
+/// and lists the records without names otherwise.
+fn cmd_checkpoints_list(cli: &Cli, format: OutputFormat) -> i32 {
+    use ftp_client_gui_lib::transfer_dag::endpoint_names::{is_hashed_s3, S3EndpointNames};
     let store = match ftp_client_gui_lib::transfer_dag::TransferCheckpointStore::default_store() {
         Ok(store) => store,
         Err(e) => {
@@ -57304,6 +57523,16 @@ fn cmd_checkpoints_list(format: OutputFormat) -> i32 {
             return 1;
         }
     };
+    let names = if endpoints.iter().any(|(id, _, _)| is_hashed_s3(id)) {
+        profiles_to_name_checkpoints(cli)
+            .map(|profiles| {
+                S3EndpointNames::resolve(endpoints.iter().map(|(id, _, _)| id), &profiles)
+            })
+            .map_err(|e| eprintln!("Note: S3 profiles not named, saved profiles not read: {e}"))
+            .ok()
+    } else {
+        None
+    };
     if matches!(format, OutputFormat::Json) {
         let rows: Vec<serde_json::Value> = endpoints
             .iter()
@@ -57315,6 +57544,8 @@ fn cmd_checkpoints_list(format: OutputFormat) -> i32 {
                     "account": id.account,
                     "records": count,
                     "updatedUnixSecs": updated,
+                    "hashed": is_hashed_s3(id),
+                    "profileNames": names.as_ref().map(|names| names.of(id)),
                 })
             })
             .collect();
@@ -57326,16 +57557,70 @@ fn cmd_checkpoints_list(format: OutputFormat) -> i32 {
         return 0;
     }
     println!(
-        "{:<14} {:<10} {:<28} {:<24} {:>7}",
+        "{:<14} {:<10} {:<28} {:<24} {:>7}  PROFILE",
         "PROVIDER", "PROTOCOL", "HOST", "ACCOUNT", "RECORDS"
     );
     for (id, count, _) in &endpoints {
-        println!(
-            "{:<14} {:<10} {:<28} {:<24} {:>7}",
-            id.provider, id.protocol, id.host, id.account, count
-        );
+        println!("{}", checkpoint_row(cli, names.as_ref(), id, *count));
     }
     0
+}
+
+/// One line of the table. Any of its texts can come from a server or a saved
+/// profile: control characters are taken out, so that none can move the cursor
+/// or hide a row. The JSON output has them as they are.
+fn checkpoint_row(
+    cli: &Cli,
+    names: Option<&ftp_client_gui_lib::transfer_dag::endpoint_names::S3EndpointNames>,
+    id: &ftp_client_gui_lib::transfer_dag::CheckpointDestinationIdentity,
+    count: usize,
+) -> String {
+    let shown = |text: &str| sanitize_filename(text).replace('\t', " ");
+    let profile = names
+        .map(|names| checkpoint_profiles(cli, names, id))
+        .unwrap_or_default();
+    format!(
+        "{:<14} {:<10} {:<28} {:<24} {:>7}  {}",
+        shown(&id.provider),
+        shown(&id.protocol),
+        shown(&id.host),
+        shown(&id.account),
+        count,
+        shown(&profile)
+    )
+}
+
+/// What the PROFILE column says of a row. Only one account is searched, and it
+/// is named: another one may still use a server that none of its profiles does.
+fn checkpoint_profiles(
+    cli: &Cli,
+    names: &ftp_client_gui_lib::transfer_dag::endpoint_names::S3EndpointNames,
+    id: &ftp_client_gui_lib::transfer_dag::CheckpointDestinationIdentity,
+) -> String {
+    let own = names.of(id);
+    if !own.is_empty() || !ftp_client_gui_lib::transfer_dag::endpoint_names::is_hashed_s3(id) {
+        return own.join(", ");
+    }
+    match cli.user.as_deref() {
+        Some(user) => format!("(no saved profile of account {user:?} connects here)"),
+        None => "(no saved profile of the active account connects here)".to_string(),
+    }
+}
+
+/// The saved profiles `checkpoints list` names its rows by. Listing only
+/// reads: it asks for nothing, creates no vault, unlocks no account and
+/// migrates nothing, so a profile list that would need any of these is an
+/// error here and the rows stay unnamed.
+fn profiles_to_name_checkpoints(cli: &Cli) -> Result<Vec<serde_json::Value>, String> {
+    let vault = open_vault_to_read(cli)?;
+    ftp_client_gui_lib::user_partitions::read_profiles_without_unlocking(
+        &vault,
+        cli.user.as_deref(),
+    )
+    .map_err(|e| match e.as_str() {
+        "USER_LOCKED" => "the account is locked, and listing does not unlock it".to_string(),
+        _ => e,
+    })
 }
 
 fn cmd_checkpoints_forget(
@@ -85833,7 +86118,7 @@ async fn main() {
             }
         }
         Commands::Checkpoints { command } => match command {
-            CheckpointCommands::List => cmd_checkpoints_list(format),
+            CheckpointCommands::List => cmd_checkpoints_list(&cli, format),
             CheckpointCommands::Forget {
                 provider,
                 protocol,
@@ -91799,7 +92084,7 @@ mod tests {
         }
         for (asked, level, targets) in filters {
             let capture = Capture::default();
-            tracing::subscriber::with_default(
+            crate::log_capture::with_default(
                 cli_log_subscriber(level, targets, capture.clone()),
                 || {
                     tracing::trace!(
@@ -91867,7 +92152,7 @@ mod tests {
                 .expect("a filter");
         assert_eq!(level, Level::DEBUG);
         let capture = Capture::default();
-        tracing::subscriber::with_default(
+        crate::log_capture::with_default(
             cli_log_subscriber(level, targets, capture.clone()),
             || {
                 tracing::debug!(
@@ -91958,7 +92243,7 @@ mod tests {
             for value in &values {
                 let (level, targets) = cli_log_filter_from_rust_log(value).expect("a filter");
                 let capture = Capture::default();
-                tracing::subscriber::with_default(
+                crate::log_capture::with_default(
                     cli_log_subscriber(level, targets, capture.clone()),
                     || {
                         for target in [held_crate.as_str(), module.as_str()] {
@@ -93274,6 +93559,353 @@ mod tests {
                 ("AEROFTP_MASTER_PASSWORD", "test-vault-master-password"),
             ],
         );
+    }
+
+    /// Runs `check` in a child with its own data root and a vault that opens
+    /// from the environment alone.
+    fn in_checkpoint_list_child(test: &str, check: fn()) {
+        const CHILD: &str = "AEROFTP_CLI_TEST_CHECKPOINT_LIST_CHILD";
+        if std::env::var(CHILD).is_ok() {
+            assert_child_data_root_is_private();
+            on_big_stack(check);
+            return;
+        }
+        let root = crate::isolated_cli::root();
+        assert_child_finishes_in(root.path(), &format!("tests::{test}"), &[(CHILD, "1")]);
+    }
+
+    fn checkpoint_list_cli() -> Cli {
+        let mut cli = test_cli();
+        cli.master_password = std::env::var("AEROFTP_MASTER_PASSWORD").ok();
+        cli
+    }
+
+    /// `checkpoints list` with a protected account: the vault opens by itself,
+    /// the account does not. Its profiles stay unread with a reason, even with
+    /// the passphrase at hand, and the account stays locked.
+    #[test]
+    fn checkpoints_list_leaves_a_protected_account_locked() {
+        in_checkpoint_list_child("checkpoints_list_leaves_a_protected_account_locked", || {
+            use ftp_client_gui_lib::user_partitions as up;
+            let mut cli = checkpoint_list_cli();
+            let store = open_vault(&cli).expect("open CLI test vault");
+            let user = up::cli_create_user(&store, "Carol", None, None, Some("carol-pass"))
+                .unwrap()
+                .id;
+            up::cli_unlock_user(&store, user, Some("carol-pass")).unwrap();
+            up::cli_lock_session();
+            // Counts what other connections commit, in the WAL too.
+            let watch = rusqlite::Connection::open(up::cli_db_path().unwrap()).unwrap();
+            let version = || {
+                watch
+                    .query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0))
+                    .unwrap()
+            };
+            for passphrase in [Some("carol-pass"), Some("wrong"), None] {
+                cli.user_passphrase = passphrase.map(str::to_string);
+                let before = version();
+                let error = profiles_to_name_checkpoints(&cli).unwrap_err();
+                assert!(error.contains("the account is locked"), "{error}");
+                assert_eq!(
+                    up::ensure_credential_user_unlocked(user).unwrap_err(),
+                    "USER_LOCKED"
+                );
+                assert_eq!(version(), before, "listing wrote to the accounts database");
+            }
+        });
+    }
+
+    /// The legacy list mirrors whichever account was active when it was
+    /// written: when the account's own list cannot be read, no name comes from
+    /// it and nobody is told that no profile uses a server.
+    #[test]
+    fn checkpoints_list_never_names_from_the_legacy_list_of_an_unread_account() {
+        in_checkpoint_list_child(
+            "checkpoints_list_never_names_from_the_legacy_list_of_an_unread_account",
+            || {
+                use ftp_client_gui_lib::user_partitions as up;
+                let cli = checkpoint_list_cli();
+                let store = open_vault(&cli).expect("open CLI test vault");
+                let user = up::cli_get_active_user(&store).unwrap().unwrap().id;
+                let own = [serde_json::json!({"id": "srv-own", "name": "Own"})];
+                up::cli_replace_server_profiles_for_user(&store, user, &own).unwrap();
+                store
+                    .store(
+                        "config_server_profiles",
+                        r#"[{"id":"srv-other","name":"Another account"}]"#,
+                    )
+                    .unwrap();
+                let listed = profiles_to_name_checkpoints(&cli).unwrap();
+                assert_eq!(listed[0]["name"], "Own");
+
+                let conn = rusqlite::Connection::open(up::cli_db_path().unwrap()).unwrap();
+                conn.execute("UPDATE server_profiles SET encrypted_blob = x'00'", [])
+                    .unwrap();
+                assert!(profiles_to_name_checkpoints(&cli).is_err());
+                // The commands that need a list keep their fallback.
+                let (fallback, account) =
+                    load_active_user_profiles_with_account(&cli, &store).unwrap();
+                assert_eq!(
+                    (fallback[0]["name"].as_str(), account),
+                    (Some("Another account"), None)
+                );
+            },
+        );
+    }
+
+    /// Two accounts, one of which uses the server: the other one's list says
+    /// whose profiles were searched, and never shows the first one's names.
+    #[test]
+    fn checkpoints_list_names_the_account_it_searched() {
+        in_checkpoint_list_child("checkpoints_list_names_the_account_it_searched", || {
+            use ftp_client_gui_lib::providers as pv;
+            use ftp_client_gui_lib::transfer_dag as dag;
+            use ftp_client_gui_lib::user_partitions as up;
+            let mut cli = checkpoint_list_cli();
+            let store = open_vault(&cli).expect("open CLI test vault");
+            let active = up::cli_get_active_user(&store).unwrap().unwrap();
+            let second = up::cli_create_user(&store, "Second", None, None, None).unwrap();
+            up::cli_set_active_user(&store, active.id).unwrap();
+            let photos = serde_json::json!({"id": "srv_p", "name": "Pho\u{1b}[2K\rtos", "protocol": "s3",
+                "username": "KEY-A",
+                "options": {"endpoint": "https://minio.example.com:9000", "bucket": "one"}});
+            up::cli_replace_server_profiles_for_user(&store, second.id, &[photos]).unwrap();
+
+            let config = pv::S3Config::from_provider_config(&pv::ProviderConfig {
+                name: String::new(),
+                provider_type: pv::ProviderType::S3,
+                host: String::new(),
+                port: None,
+                username: Some("KEY-A".into()),
+                password: None,
+                initial_path: None,
+                extra: std::collections::HashMap::from([
+                    ("bucket".into(), "one".into()),
+                    ("endpoint".into(), "https://minio.example.com:9000".into()),
+                ]),
+            })
+            .unwrap();
+            let identity =
+                pv::StorageProvider::endpoint_identity(&pv::S3Provider::new(config).unwrap());
+            let id = dag::CheckpointDestinationIdentity {
+                provider: "S3".into(),
+                protocol: identity.protocol,
+                host: identity.host,
+                account: identity.account,
+                remote_path: "/a".into(),
+            };
+            let shown = |cli: &Cli| {
+                let profiles = profiles_to_name_checkpoints(cli).unwrap();
+                let names = dag::endpoint_names::S3EndpointNames::resolve([&id], &profiles);
+                assert_eq!(
+                    names.of(&id).is_empty(),
+                    cli.user.as_deref() != Some("Second")
+                );
+                let row = checkpoint_row(cli, Some(&names), &id, 1);
+                let (_, profile) = row.split_once("      1  ").unwrap();
+                profile.to_string()
+            };
+            assert_eq!(
+                shown(&cli),
+                "(no saved profile of the active account connects here)"
+            );
+            cli.user = Some(active.name.clone());
+            assert_eq!(
+                shown(&cli),
+                format!(
+                    "(no saved profile of account {:?} connects here)",
+                    active.name
+                )
+            );
+            cli.user = Some("Second".into());
+            assert_eq!(shown(&cli), "Photos");
+        });
+    }
+
+    /// Listing only reads: a computer without a vault gets none, and an
+    /// accounts database from an older build is not upgraded.
+    #[test]
+    fn checkpoints_list_creates_and_upgrades_nothing() {
+        in_checkpoint_list_child("checkpoints_list_creates_and_upgrades_nothing", || {
+            use ftp_client_gui_lib::credential_store::CredentialStore;
+            use ftp_client_gui_lib::user_partitions as up;
+            let cli = checkpoint_list_cli();
+            let error = profiles_to_name_checkpoints(&cli).unwrap_err();
+            assert!(error.contains("no vault"), "{error}");
+            assert!(!CredentialStore::vault_exists());
+            assert!(!up::cli_db_path().unwrap().exists());
+
+            drop(open_vault(&cli).expect("open CLI test vault"));
+            let conn = rusqlite::Connection::open(up::cli_db_path().unwrap()).unwrap();
+            let changed = conn
+                .execute(
+                    "UPDATE global_state SET value = '4' WHERE key = 'schema_version'",
+                    [],
+                )
+                .unwrap();
+            assert_eq!(changed, 1);
+            profiles_to_name_checkpoints(&cli).expect("an older list is still readable");
+            let version: String = conn
+                .query_row(
+                    "SELECT value FROM global_state WHERE key = 'schema_version'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(version, "4");
+        });
+    }
+
+    /// A vault whose key is still on disk: listing opens it from there. The
+    /// key file and the vault stay as they are, no file appears, and the key
+    /// is not moved to the system keyring.
+    #[test]
+    fn checkpoints_list_leaves_an_on_disk_vault_key_where_it_is() {
+        in_checkpoint_list_child(
+            "checkpoints_list_leaves_an_on_disk_vault_key_where_it_is",
+            || {
+                use ftp_client_gui_lib::credential_store::CredentialStore;
+                use ftp_client_gui_lib::user_partitions as up;
+                let cli = checkpoint_list_cli();
+                // vault.key in the old format: magic, version, mode 0, the
+                // passphrase, two bytes of padding.
+                let folder = up::cli_db_path().unwrap().parent().unwrap().to_path_buf();
+                std::fs::create_dir_all(&folder).unwrap();
+                let key = [&b"AEROVKEY\x02\x00"[..], &[29u8; 64], &[0, 0]].concat();
+                std::fs::write(folder.join("vault.key"), &key).unwrap();
+                // Creates vault.db for that key; the keyring is not used.
+                CredentialStore::unlock_auto_keyring_with_totp(None).unwrap();
+                let store = CredentialStore::from_cache().unwrap();
+                store
+                    .store(
+                        "config_server_profiles",
+                        r#"[{"id":"srv-old","name":"Old vault"}]"#,
+                    )
+                    .unwrap();
+                drop(store);
+                CredentialStore::lock();
+                assert!(CredentialStore::from_cache().is_none());
+
+                let files = || -> std::collections::BTreeMap<_, _> {
+                    std::fs::read_dir(&folder)
+                        .unwrap()
+                        .map(|entry| {
+                            let path = entry.unwrap().path();
+                            let bytes = std::fs::read(&path).ok();
+                            (path, bytes)
+                        })
+                        .collect()
+                };
+                let before = files();
+                let listed = profiles_to_name_checkpoints(&cli).unwrap();
+                assert_eq!(listed[0]["name"], "Old vault");
+                assert!(before == files(), "listing changed the vault folder");
+                assert!(std::fs::read(folder.join("vault.key")).unwrap() == key);
+            },
+        );
+    }
+
+    /// A vault with a second factor, opened by itself or by a master password:
+    /// listing reads no names and leaves the code in the environment unused.
+    /// The command it was given for can still open the vault with it, and a
+    /// wrong one is not counted.
+    #[test]
+    fn checkpoints_list_does_not_use_a_second_factor_code() {
+        in_checkpoint_list_child("checkpoints_list_does_not_use_a_second_factor_code", || {
+            use ftp_client_gui_lib::credential_store::CredentialStore;
+            use ftp_client_gui_lib::user_partitions as up;
+            const SECRET: &[u8] = b"twenty-byte-secret!!";
+            const PASSWORD: &str = "listing-master-password";
+            let folder = up::cli_db_path().unwrap().parent().unwrap().to_path_buf();
+            std::fs::create_dir_all(&folder).unwrap();
+            let key_file = [&b"AEROVKEY\x02\x00"[..], &[29u8; 64], &[0, 0]].concat();
+            std::fs::write(folder.join("vault.key"), &key_file).unwrap();
+            CredentialStore::unlock_auto_keyring_with_totp(None).unwrap();
+            CredentialStore::from_cache()
+                .unwrap()
+                .store(
+                    "config_server_profiles",
+                    r#"[{"id":"srv","name":"Photos"}]"#,
+                )
+                .unwrap();
+            CredentialStore::lock();
+
+            // The second factor, stored as Settings stores it.
+            let encoded = totp_rs::Secret::Raw(SECRET.to_vec())
+                .to_encoded()
+                .to_string();
+            let mut key = [0u8; 32];
+            hkdf::Hkdf::<sha2::Sha256>::new(None, &[29u8; 64])
+                .expand(b"aeroftp-vault-v2", &mut key)
+                .unwrap();
+            let nonce = [7u8; 12];
+            let data = {
+                use aes_gcm::{aead::Aead, KeyInit};
+                aes_gcm::Aes256Gcm::new(&key.into())
+                    .encrypt(&nonce.into(), encoded.as_bytes())
+                    .unwrap()
+            };
+            let path = folder.join("vault.db");
+            let mut vault: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            vault["entries"]["totp_secret"] =
+                serde_json::json!({"nonce": nonce.to_vec(), "data": data});
+            std::fs::write(&path, serde_json::to_vec(&vault).unwrap()).unwrap();
+            let code = totp_rs::TOTP::new(
+                totp_rs::Algorithm::SHA1,
+                6,
+                1,
+                30,
+                SECRET.to_vec(),
+                None,
+                "test".into(),
+            )
+            .unwrap()
+            .generate_current()
+            .unwrap();
+            let wrong = if code == "000000" { "111111" } else { "000000" };
+
+            let mut cli = checkpoint_list_cli();
+            for master in [false, true] {
+                if master {
+                    CredentialStore::enable_master_password(PASSWORD).unwrap();
+                    CredentialStore::lock();
+                    cli.master_password = Some(PASSWORD.into());
+                }
+                let files = || {
+                    ["vault.key", "vault.db"].map(|name| std::fs::read(folder.join(name)).unwrap())
+                };
+                let before = files();
+                for given in [code.as_str(), wrong] {
+                    std::env::set_var("AEROFTP_TOTP_CODE", given);
+                    let error = profiles_to_name_checkpoints(&cli).unwrap_err();
+                    assert!(error.contains("second factor"), "{master} {error}");
+                    assert!(CredentialStore::from_cache().is_none());
+                    assert!(before == files(), "listing wrote to the vault ({master})");
+                }
+                std::env::remove_var("AEROFTP_TOTP_CODE");
+            }
+            CredentialStore::unlock_with_master(PASSWORD, Some(&code))
+                .expect("the code is still good for the command it was meant for");
+        });
+    }
+
+    /// Names and server labels are printed without their control characters.
+    #[test]
+    fn checkpoints_list_prints_no_control_characters() {
+        use ftp_client_gui_lib::transfer_dag as dag;
+        let id = dag::CheckpointDestinationIdentity {
+            provider: "Web\u{1b}[2KDav".into(),
+            protocol: "web\rdavs".into(),
+            host: "nas\u{1b}[1A.example".into(),
+            account: "me\n\u{7}\u{9b}2J".into(),
+            remote_path: "/a".into(),
+        };
+        let row = checkpoint_row(&test_cli(), None, &id, 3);
+        assert!(!row.chars().any(char::is_control), "{row:?}");
+        for text in ["WebDav", "webdavs", "nas.example", "me"] {
+            assert!(row.contains(text), "{row:?}");
+        }
     }
 
     /// T4 / F2: a CLI connect of a profile whose stored answer is "present"
@@ -107338,9 +107970,11 @@ mod tests {
         /// Rewrites the local file with as many bytes and puts its old mtime
         /// back, then fails: a change a (size, mtime) check cannot see.
         rewrite_same_length_then_refuse: bool,
-        /// Never answers a `stat` or an `exists`: a server that hangs before
+        /// Never answers a `stat`, a `size` or an `exists`: a server that hangs before
         /// the transfer starts.
         stat_stalls: bool,
+        /// Has an append path for interrupted uploads.
+        appends: bool,
         /// Counts the whole-file downloads started, across the clones.
         downloads: Arc<AtomicU64>,
         /// Counts the closes asked for, across the clones.
@@ -107404,6 +108038,12 @@ mod tests {
         }
         fn display_name(&self) -> String {
             "stalling".to_string()
+        }
+        fn supports_resume_upload_append(&self) -> bool {
+            self.appends
+        }
+        fn resume_target(&self) -> Option<ftp_client_gui_lib::transfer_dag::EndpointIdentity> {
+            Some(self.endpoint_identity())
         }
         async fn connect(&mut self) -> Result<(), ProviderError> {
             Ok(())
@@ -107611,6 +108251,9 @@ mod tests {
             }
         }
         async fn size(&mut self, _path: &str) -> Result<u64, ProviderError> {
+            if self.stat_stalls {
+                std::future::pending::<()>().await;
+            }
             Ok(self.file_size())
         }
         async fn exists(&mut self, _path: &str) -> Result<bool, ProviderError> {
@@ -107829,6 +108472,302 @@ mod tests {
             .await
         });
         assert_eq!(code, 130, "-1 means the put was still running");
+    }
+
+    /// The checks before an upload talk to the server too: Ctrl-C has to stop
+    /// a `put` whose server never answers them, before any byte is sent.
+    #[test]
+    fn ctrl_c_stops_a_put_during_the_resume_checks() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("f.bin");
+        std::fs::write(&local, vec![7u8; 17 * 1024 * 1024]).unwrap();
+        let local = local.to_string_lossy().into_owned();
+        let store = dir.path().join("store");
+        let cli = Cli {
+            quiet: true,
+            partial: true,
+            ..test_cli()
+        };
+        let provider = StallingProvider {
+            stat_stalls: true,
+            appends: true,
+            ..Default::default()
+        };
+        let code = against_stalling(provider, |cancelled| async move {
+            TEST_UPLOAD_RESUME_DIR.with(|slot| *slot.borrow_mut() = Some(store));
+            cmd_put(
+                "memory://",
+                local.as_str(),
+                Some("/f.bin"),
+                false,
+                false,
+                false,
+                None,
+                &cli,
+                OutputFormat::Json,
+                cancelled,
+            )
+            .await
+        });
+        assert_eq!(code, 130, "-1 means the put was still waiting");
+    }
+
+    /// An upload that waits for another one to the same place checks again,
+    /// when the wait ends, that it would not overwrite: the other one created
+    /// the destination after the first check. It does so too when the record it
+    /// waited for cannot be had in the end, and, when the other upload was cut
+    /// halfway, it leaves the record that upload can be resumed with. Single
+    /// and recursive path.
+    #[test]
+    fn an_immutable_put_checks_again_after_waiting_for_another_upload() {
+        use ftp_client_gui_lib::providers::directory::DirectoryProvider;
+        use ftp_client_gui_lib::upload_resume::UploadAction;
+        use ftp_client_gui_lib::upload_resume::{plan_upload, UploadResumeStore};
+        for (single, other) in [true, false]
+            .into_iter()
+            .flat_map(|single| ["done", "store lost", "cut"].map(|other| (single, other)))
+        {
+            let case = format!("single={single}, the other upload: {other}");
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("remote");
+            std::fs::create_dir(&root).unwrap();
+            let store = dir.path().join("store");
+            let local = dir.path().join("big.bin");
+            std::fs::write(&local, vec![1u8; 17 * 1024 * 1024]).unwrap();
+            let local = local.to_string_lossy().into_owned();
+            let code = std::thread::scope(|scope| {
+                std::thread::Builder::new()
+                    .stack_size(64 * 1024 * 1024)
+                    .spawn_scoped(scope, || {
+                        let rt = tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                            .unwrap();
+                        rt.block_on(async {
+                            let cli = Cli {
+                                quiet: true,
+                                immutable: true,
+                                ..test_cli()
+                            };
+                            let mut first = DirectoryProvider::local(root.clone());
+                            first.connect().await.unwrap();
+                            let mut second = DirectoryProvider::local(root.clone());
+                            second.connect().await.unwrap();
+                            // The first upload is running, its file not there yet.
+                            let running = plan_upload(
+                                &mut first,
+                                Some(&UploadResumeStore::new(&store)),
+                                &local,
+                                "/big.bin",
+                                false,
+                            )
+                            .await
+                            .unwrap();
+                            TEST_UPLOAD_RESUME_DIR
+                                .with(|slot| *slot.borrow_mut() = Some(store.clone()));
+                            let put = async {
+                                if single {
+                                    TEST_CONNECTED_PROVIDER
+                                        .with(|slot| *slot.borrow_mut() = Some(Box::new(second)));
+                                    return cmd_put(
+                                        "memory://",
+                                        &local,
+                                        Some("/big.bin"),
+                                        false,
+                                        false,
+                                        false,
+                                        None,
+                                        &cli,
+                                        OutputFormat::Json,
+                                        Arc::new(AtomicBool::new(false)),
+                                    )
+                                    .await;
+                                }
+                                let outcome = upload_transfer_on(
+                                    &mut second,
+                                    local.clone(),
+                                    "/big.bin".to_string(),
+                                    &cli,
+                                    false,
+                                    false,
+                                    None,
+                                    None,
+                                    None,
+                                    None,
+                                )
+                                .await;
+                                match outcome {
+                                    Err(e) if e.message.starts_with(UPLOAD_SKIP_PREFIX) => 9,
+                                    Err(e) if e.message.starts_with(UPLOAD_REFUSED_PREFIX) => 4,
+                                    Err(e) => panic!("{}", e.message),
+                                    Ok(()) => 0,
+                                }
+                            };
+                            let finish = async {
+                                tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                                let ticket = running.ticket.expect("ticket");
+                                if other == "cut" {
+                                    // The beginning of the same file.
+                                    std::fs::write(
+                                        root.join("big.bin"),
+                                        vec![1u8; 8 * 1024 * 1024],
+                                    )
+                                    .unwrap();
+                                    drop(ticket);
+                                    return;
+                                }
+                                std::fs::write(root.join("big.bin"), vec![2u8; 17 * 1024 * 1024])
+                                    .unwrap();
+                                let record =
+                                    std::fs::read_dir(&store).unwrap().next().unwrap().unwrap();
+                                ticket.completed();
+                                if other == "store lost" {
+                                    // A folder in the record's place: it can
+                                    // be neither locked nor written.
+                                    std::fs::create_dir(record.path()).unwrap();
+                                }
+                            };
+                            tokio::join!(put, finish).0
+                        })
+                    })
+                    .unwrap()
+                    .join()
+                    .unwrap()
+            });
+            let kept = std::fs::read(root.join("big.bin")).unwrap();
+            if other != "cut" {
+                assert_eq!(code, 9, "{case}");
+                assert!(kept.iter().all(|b| *b == 2), "{case}: overwritten");
+                continue;
+            }
+            // Another size than the source: refused, not skipped.
+            assert_eq!(code, 4, "{case}");
+            assert_eq!(kept.len(), 8 * 1024 * 1024, "{case}: written to");
+            let later = tokio::runtime::Runtime::new().unwrap().block_on(async {
+                let mut provider = DirectoryProvider::local(root.clone());
+                provider.connect().await.unwrap();
+                let store = UploadResumeStore::new(&store);
+                plan_upload(&mut provider, Some(&store), &local, "/big.bin", true).await
+            });
+            assert!(
+                matches!(&later, Ok(plan) if matches!(plan.action, UploadAction::Resume { .. })),
+                "{case}: {later:?}"
+            );
+        }
+    }
+
+    /// The reported bug, end to end through `cmd_put`: a `--partial` put over
+    /// a remote file that is shorter than the local one used to append the
+    /// local tail to it on a size check alone, joining an older version's
+    /// bytes with the new tail at exit 0. Now the whole file goes and the
+    /// content is right. Runs against the real local-folder provider with the
+    /// upload-resume store in a temporary directory.
+    #[test]
+    fn put_partial_over_a_shorter_different_remote_uploads_whole() {
+        let local_dir = tempfile::tempdir().unwrap();
+        let remote_dir = tempfile::tempdir().unwrap();
+        let store_dir = tempfile::tempdir().unwrap();
+        let bytes: Vec<u8> = (0..17 * 1024 * 1024).map(|i| (i % 251) as u8).collect();
+        let local = local_dir.path().join("big.bin");
+        std::fs::write(&local, &bytes).unwrap();
+        // An older, different version sits at the destination.
+        std::fs::write(remote_dir.path().join("big.bin"), vec![0xAB; 1024 * 1024]).unwrap();
+        let local = local.to_string_lossy().into_owned();
+        let remote_root = remote_dir.path().to_path_buf();
+        let store_root = store_dir.path().to_path_buf();
+
+        let code = std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .name("put-partial-proof".to_string())
+                .stack_size(64 * 1024 * 1024)
+                .spawn_scoped(scope, move || {
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .expect("test runtime");
+                    let mut provider =
+                        ftp_client_gui_lib::providers::directory::DirectoryProvider::local(
+                            remote_root,
+                        );
+                    rt.block_on(provider.connect()).expect("connect");
+                    TEST_CONNECTED_PROVIDER
+                        .with(|slot| *slot.borrow_mut() = Some(Box::new(provider)));
+                    TEST_UPLOAD_RESUME_DIR.with(|slot| *slot.borrow_mut() = Some(store_root));
+                    rt.block_on(cmd_put(
+                        "memory://",
+                        &local,
+                        Some("/big.bin"),
+                        false,
+                        false,
+                        false,
+                        None,
+                        &Cli {
+                            partial: true,
+                            quiet: true,
+                            ..test_cli()
+                        },
+                        OutputFormat::Json,
+                        Arc::new(AtomicBool::new(false)),
+                    ))
+                })
+                .expect("spawn the command thread")
+                .join()
+                .expect("the command thread panicked")
+        });
+        assert_eq!(code, 0, "the put must succeed");
+        assert_eq!(
+            std::fs::read(remote_dir.path().join("big.bin")).unwrap(),
+            bytes,
+            "a shorter different remote is replaced whole, not appended to"
+        );
+    }
+
+    /// A provider that answers `supports_resume` yes but has no append path
+    /// (the S3 shape): a `--partial` put over a shorter remote used to call
+    /// `resume_upload` on a size check alone and fail with NotSupported.
+    /// Now the whole file goes through the DAG road and the content is right.
+    #[test]
+    fn put_partial_without_append_uploads_whole_instead_of_not_supported() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes: Vec<u8> = (0..2 * 1024 * 1024).map(|i| (i % 251) as u8).collect();
+        let local = dir.path().join("f.bin");
+        std::fs::write(&local, &bytes).unwrap();
+        let local = local.to_string_lossy().into_owned();
+        let state = WorkerFake::state();
+        {
+            let mut st = state.lock().unwrap();
+            st.advertise_resume = true;
+            st.files
+                .insert("/f.bin".to_string(), vec![0xEE; 1024 * 1024]);
+        }
+        let cli = Cli {
+            partial: true,
+            quiet: true,
+            ..test_cli()
+        };
+        let code = run_on_fake(&state, || async {
+            cmd_put(
+                "memory://",
+                &local,
+                Some("/f.bin"),
+                false,
+                false,
+                false,
+                None,
+                &cli,
+                OutputFormat::Json,
+                Arc::new(AtomicBool::new(false)),
+            )
+            .await
+        });
+        assert_eq!(
+            code, 0,
+            "a provider without append must upload whole, not fail with NotSupported"
+        );
+        assert_eq!(
+            state.lock().unwrap().files["/f.bin"].as_slice(),
+            bytes.as_slice()
+        );
     }
 
     /// A remote name of spaces only is a name: `versions` list, get, restore
@@ -110207,6 +111146,10 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
         hang_download: bool,
         /// An upload, once half of it has gone out, never ends.
         hang_upload: bool,
+        /// `supports_resume` answers yes while the provider has no append
+        /// path, the S3 shape: a size-only resume would fail with
+        /// NotSupported where a whole upload works.
+        advertise_resume: bool,
     }
 
     /// A provider without a transfer pool (SFTP type, no `clone_for_transfer`),
@@ -110301,6 +111244,9 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
     impl StorageProvider for WorkerFake {
         fn supports_upload_if_absent(&self) -> bool {
             self.state.lock().unwrap().conditional_uploads
+        }
+        fn supports_resume(&self) -> bool {
+            self.state.lock().unwrap().advertise_resume
         }
         async fn upload_if_absent(
             &mut self,

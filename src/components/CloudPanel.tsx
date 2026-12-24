@@ -62,6 +62,9 @@ export interface CloudConfig {
     // 1500) and cooldown between watcher-triggered syncs in seconds (default 30).
     watcher_debounce_ms?: number;
     watcher_cooldown_secs?: number;
+    // The setup these folders belong to, set by the backend alone. It goes
+    // back with every save: one from a setup replaced since is refused.
+    setup_id?: string | null;
 }
 
 type CloudVersioningStrategy =
@@ -391,6 +394,9 @@ export const CloudPanel: React.FC<CloudPanelProps> = ({ isOpen, onClose, onOpenS
     const reviewFiles = Object.values(reviewByScope).flat();
     const [errorsByScope, setErrorsByScope] = useState<Record<string, string[]>>({});
     const [workerErrors, setWorkerErrors] = useState<string[]>([]);
+    // Why the last Disable was refused. Not the status, which the next cycle
+    // replaces and which would hide Resume while paused.
+    const [disableError, setDisableError] = useState<string | null>(null);
     const cycleErrors = [...new Set([...Object.values(errorsByScope).flat(), ...workerErrors])];
     const [hasCloudPairs, setHasCloudPairs] = useState<boolean | null>(null);
     // The configuration as it was when the settings view opened. A click
@@ -466,6 +472,12 @@ export const CloudPanel: React.FC<CloudPanelProps> = ({ isOpen, onClose, onOpenS
     // before it and are dropped, and none starts until it lands, as its reply
     // is the configuration a read would bring back.
     const lifecycleRunning = useRef(false);
+    // A settings save can start a new setup, and only its reply says that the
+    // setup is this view's: a refresh that reads the file meanwhile would take
+    // it for one made elsewhere and close the view before the save is done.
+    // Its reply is held, and the file read again once the save ended.
+    const settingsSaveRunning = useRef(false);
+    const refreshHeldBySave = useRef(false);
     // The configuration as of the latest commit, for a reply that resolves
     // after an await.
     const configRef = useRef(config);
@@ -484,6 +496,7 @@ export const CloudPanel: React.FC<CloudPanelProps> = ({ isOpen, onClose, onOpenS
         setConfig(next);
         setShowSettings(false);
         setBaseline(null);
+        setDisableError(null);
     };
 
     // Use modular tray sync hook. Pause/Resume/Disable now go through the
@@ -580,12 +593,18 @@ export const CloudPanel: React.FC<CloudPanelProps> = ({ isOpen, onClose, onOpenS
             // would bring an older folder back into the newer configuration.
             if (superseded()) return;
             if (refresh && generation !== configGeneration.current) return;
+            if (refresh && settingsSaveRunning.current) {
+                refreshHeldBySave.current = true;
+                return;
+            }
             setRefreshError(null);
             // A file that names another account (another profile or local
             // folder) is not this configuration's: it replaces the panel's,
             // with any draft, instead of lending it a folder.
             // The connection parameters are compared by value: they can name
-            // another endpoint with the same profile and folders. No shown
+            // another endpoint with the same profile and folders. So can the
+            // setup: AeroCloud disabled and set up again elsewhere on the same
+            // ones, whose file refuses a save from the setup shown. No shown
             // configuration is the same account unless it failed to load:
             // then the file read now replaces the error, while one cleared by
             // Disable stays cleared.
@@ -596,6 +615,7 @@ export const CloudPanel: React.FC<CloudPanelProps> = ({ isOpen, onClose, onOpenS
                 && shown.local_folder === cfg.local_folder
                 && shown.protocol_type === cfg.protocol_type
                 && sameJson(shown.connection_params, cfg.connection_params)
+                && (shown.setup_id ?? null) === (cfg.setup_id ?? null)
             ) : !configLoadErrorRef.current;
             if (refresh && sameAccount) {
                 // A sync moves last_sync, and places a `~/...` remote folder
@@ -689,6 +709,7 @@ export const CloudPanel: React.FC<CloudPanelProps> = ({ isOpen, onClose, onOpenS
         lifecycleRunning.current = true;
         latestRead.current += 1;
         setPendingLifecycle(c => c + 1);
+        setDisableError(null);
         try {
             await command();
         } finally {
@@ -743,6 +764,8 @@ export const CloudPanel: React.FC<CloudPanelProps> = ({ isOpen, onClose, onOpenS
             logger.debug('AeroCloud disabled');
         } catch (error) {
             logger.error('Failed to disable:', error);
+            if (asked !== configIdentity.current) return;
+            setDisableError(String(error));
         }
     });
 
@@ -1073,12 +1096,17 @@ export const CloudPanel: React.FC<CloudPanelProps> = ({ isOpen, onClose, onOpenS
                             onClick={async () => {
                                 if (config && settingsBaseline && !savingSettings) {
                                     setSavingSettings(true);
+                                    settingsSaveRunning.current = true;
                                     const asked = configIdentity.current;
                                     try {
                                         const saved = await saveCloudSettings(config, settingsBaseline);
+                                        settingsSaveRunning.current = false;
                                         if (asked !== configIdentity.current) return;
                                         configGeneration.current += 1;
-                                        if (saved) setConfig(saved);
+                                        if (saved) {
+                                            configRef.current = saved;
+                                            setConfig(saved);
+                                        }
                                         // Sync interval to SyncSchedule so the background worker uses the correct value.
                                         // The schedule is one for all and its commands
                                         // take no configuration: it is written, and the
@@ -1105,7 +1133,12 @@ export const CloudPanel: React.FC<CloudPanelProps> = ({ isOpen, onClose, onOpenS
                                         if (asked !== configIdentity.current) return;
                                         setSettingsSaveError(String(e));
                                     } finally {
+                                        settingsSaveRunning.current = false;
                                         setSavingSettings(false);
+                                        if (refreshHeldBySave.current) {
+                                            refreshHeldBySave.current = false;
+                                            void loadConfig(true);
+                                        }
                                     }
                                 }
                             }}
@@ -1148,6 +1181,11 @@ export const CloudPanel: React.FC<CloudPanelProps> = ({ isOpen, onClose, onOpenS
                         >
                             {t('cloud.reauthorize') || 'Re-authorize'}
                         </button>
+                    </div>
+                )}
+                {disableError && (
+                    <div role="alert" className="mb-4 p-3 rounded-lg bg-red-50 dark:bg-red-900/20 border border-red-200 dark:border-red-700 text-sm text-red-700 dark:text-red-300 break-words">
+                        {`${t('cloud.disable')}: ${disableError}`}
                     </div>
                 )}
                 <CloudReviewNotice entries={reviewFiles} errors={cycleErrors} />
