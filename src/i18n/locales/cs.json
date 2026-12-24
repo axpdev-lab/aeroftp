@@ -709,6 +709,8 @@
             "pasteFromAnotherServer": "Nevloženo: tyto soubory byly vyjmuty nebo zkopírovány na serveru, účtu nebo šifrované vrstvě, která teď není aktivní. Vraťte se na její kartu a vložte je znovu.",
             "resumeConnectConfirm_one": "Připojit se k \"{name}\" a obnovit {count} přenos?",
             "resumeConnectConfirm_many": "Připojit se k \"{name}\" a obnovit přenosy ({count})?",
+            "badgeServerCopy": "KOPIE NA SERVERU",
+            "serverCopyObjectsProgress": "Objekty: {done}/{total}",
             "resumeEndedByUnlock": "Během obnovování přenosů byla aplikace odemknuta nebo byl přepnut účet. Zbývající přenosy nebyly spuštěny. Obnovte je znovu."
         },
         "settings": {
@@ -1671,7 +1673,8 @@
             "saveOnAnotherServer": "Neuloženo: tento soubor byl otevřen ze serveru, účtu nebo šifrované vrstvy, která teď není aktivní. Vraťte se na její kartu a uložte jej znovu.",
             "openedOnAnotherServer": "Neotevřeno: server se změnil během čtení souboru. Otevřete ho znovu.",
             "remoteTargetChanged": "Nic se nezměnilo: server, účet nebo šifrovaná vrstva se od zahájení akce změnily, nebo se stále znovu připojují. Zkuste to znovu na aktuálním připojení.",
-            "connectEarlierNotStopped": "Předchozí pokus o připojení se nepodařilo zastavit a stále běží, proto se toto připojení nespustilo. Zkuste to znovu, až skončí."
+            "connectEarlierNotStopped": "Předchozí pokus o připojení se nepodařilo zastavit a stále běží, proto se toto připojení nespustilo. Zkuste to znovu, až skončí.",
+            "copyStopped": "Kopírování zastaveno"
         },
         "about": {
             "tagline": "Více než FTP. Kompletní sada nástrojů pro vývojáře.",
@@ -1984,7 +1987,9 @@
             "download_details": "({size} za {seconds} s)",
             "transfer_details": "({size} za {time})",
             "download_error_reason": "Stažení {filename} selhalo: {reason}",
-            "upload_error_reason": "Nahrání {filename} selhalo: {reason}"
+            "upload_error_reason": "Nahrání {filename} selhalo: {reason}",
+            "servercopy_start": "[Vzdálená kopie] Kopírování {source} do {dest}",
+            "servercopy_progress": "[Vzdálená kopie] Kopírování {source} do {dest} (objekty: {done}/{total})"
         },
         "protocol": {
             "selectProtocol": "Vybrat protokol...",

@@ -2798,8 +2798,14 @@ impl StorageProvider for FileLuProvider {
             })?;
 
         self.invalidate_cache_under(&dest_dir);
-        self.settle_upload(&dest_dir, &filename, &uploaded_file_code, replaced_code)
-            .await?;
+        // The file is stored: a Stop does not keep it from its name.
+        super::copy_stop::finish_anyway(self.settle_upload(
+            &dest_dir,
+            &filename,
+            &uploaded_file_code,
+            replaced_code,
+        ))
+        .await?;
 
         progress.complete();
         filelu_log(&format!("Uploaded: {}", filename));
@@ -3318,26 +3324,32 @@ impl StorageProvider for FileLuProvider {
         let fld_id_str = dest_fld_id.to_string();
         // Step 1: Clone the file (creates copy in same folder)
         let clone_url = self.api_url_with("file/clone", &[("file_code", &file_code)]);
+        super::copy_stop::stop_if_requested()?;
         let resp = self.get_after_refusal(&clone_url).await?;
         // Object `result.filecode` or the first element of a result array.
         // HTTP success with no code is not a copy.
         let cloned = read_filelu_clone(resp).await?.code;
 
-        let move_url = self.api_url_with(
-            "file/set_folder",
-            &[("file_code", &cloned), ("fld_id", &fld_id_str)],
-        );
-        let move_resp = self.get_with_retry(&move_url).await?;
-        Self::ensure_api_ok(move_resp).await?;
-
-        if !dest_name.is_empty() && dest_name != src_name {
-            let rename_url = self.api_url_with(
-                "file/rename",
-                &[("file_code", &cloned), ("name", &dest_name)],
+        // The clone exists: a Stop does not keep it from its folder and name.
+        super::copy_stop::finish_anyway(async {
+            let move_url = self.api_url_with(
+                "file/set_folder",
+                &[("file_code", &cloned), ("fld_id", &fld_id_str)],
             );
-            let rename_resp = self.get_with_retry(&rename_url).await?;
-            Self::ensure_api_ok(rename_resp).await?;
-        }
+            let move_resp = self.get_with_retry(&move_url).await?;
+            Self::ensure_api_ok(move_resp).await?;
+
+            if !dest_name.is_empty() && dest_name != src_name {
+                let rename_url = self.api_url_with(
+                    "file/rename",
+                    &[("file_code", &cloned), ("name", &dest_name)],
+                );
+                let rename_resp = self.get_with_retry(&rename_url).await?;
+                Self::ensure_api_ok(rename_resp).await?;
+            }
+            Ok::<(), ProviderError>(())
+        })
+        .await?;
 
         self.invalidate_cache_under(&dest_dir);
         Ok(())
@@ -7275,5 +7287,118 @@ mod tests {
                 .any(|c| c.contains("file/versions") && c.contains("file_code=CUR")),
             "{calls:?}"
         );
+    }
+
+    /// A Stop pressed while the copy still looks things up sends no write;
+    /// without one the same copy is sent.
+    #[tokio::test]
+    async fn a_stop_during_the_lookup_sends_no_copy() {
+        use crate::providers::copy_stop::{fixture, stoppable};
+        let (base, seen) = fixture::serve(|request, _| {
+            if request.contains("/file/clone") {
+                fixture::reply(200, r#"{"status":200,"msg":"OK","result":{"filecode":"NEW"}}"#)
+            } else {
+                fixture::reply(200, r#"{"status":200,"msg":"OK","result":{"files":[{"name":"a.txt","file_code":"SRC","fld_id":0}],"folders":[]}}"#)
+            }
+        })
+        .await;
+        let mut provider = FileLuProvider::new(FileLuConfig {
+            api_key: secrecy::SecretString::from("k".to_string()),
+            initial_path: None,
+        });
+        provider.connected = true;
+        provider.api_origin_override = Some(base);
+        for (stop_on, copies) in [(None, 1), (Some("/list"), 0)] {
+            seen.stop_on(stop_on);
+            let copy = provider.server_side_copy("/a.txt", "/b.txt");
+            let outcome = stoppable(seen.as_ref(), copy).await;
+            assert_eq!(seen.count("/file/clone"), copies, "{outcome:?}");
+            assert_eq!(outcome.is_ok(), copies == 1, "{outcome:?}");
+            if copies == 0 {
+                assert!(
+                    matches!(outcome, Err(ProviderError::Cancelled)),
+                    "{outcome:?}"
+                );
+            }
+        }
+    }
+
+    /// Once the clone exists it gets its folder and its name, Stop or not,
+    /// also when a step is refused at first.
+    #[tokio::test]
+    async fn a_stop_after_the_clone_still_places_it() {
+        use crate::providers::copy_stop::{fixture, stoppable};
+        let (base, seen) = fixture::serve(|request, nth| {
+            if request.contains("/file/clone") {
+                fixture::reply(200, r#"{"status":200,"msg":"OK","result":{"filecode":"NEW"}}"#)
+            } else if request.contains("/file/set_folder") && nth == 1 {
+                fixture::reply(429, "")
+            } else {
+                fixture::reply(200, r#"{"status":200,"msg":"OK","result":{"files":[{"name":"a.txt","file_code":"SRC","fld_id":0}],"folders":[]}}"#)
+            }
+        })
+        .await;
+        let mut provider = FileLuProvider::new(FileLuConfig {
+            api_key: secrecy::SecretString::from("k".to_string()),
+            initial_path: None,
+        });
+        provider.connected = true;
+        provider.api_origin_override = Some(base);
+        seen.stop_on(Some("/file/clone"));
+        let copy = provider.server_side_copy("/a.txt", "/b.txt");
+        stoppable(seen.as_ref(), copy).await.expect("a whole copy");
+        assert_eq!(seen.count("/file/set_folder"), 2);
+        assert_eq!(seen.count("/file/rename"), 1);
+    }
+
+    /// A file stored under another name is still removed after a Stop, also
+    /// when the removal is refused at first, and the error says what happened
+    /// instead of only that the copy was stopped.
+    #[tokio::test]
+    async fn a_stop_after_an_upload_still_settles_it() {
+        use crate::providers::copy_stop::{fixture, stoppable};
+        let origin = std::sync::Arc::new(std::sync::OnceLock::<String>::new());
+        let server = std::sync::Arc::clone(&origin);
+        let arrived = std::sync::atomic::AtomicBool::new(false);
+        let (base, seen) = fixture::serve(move |request, nth| {
+            use std::sync::atomic::Ordering;
+            if request.contains("/upload/server") {
+                let url = server.get().unwrap();
+                let body = format!(r#"{{"status":200,"sess_id":"s","result":"{url}/up"}}"#);
+                return fixture::reply(200, body);
+            }
+            if request.starts_with("POST /up") {
+                arrived.store(true, Ordering::SeqCst);
+                return fixture::reply(200, r#"[{"file_code":"NEW","file_status":"OK"}]"#);
+            }
+            if request.contains("/file/remove") {
+                let status = if nth == 1 { 429 } else { 200 };
+                return fixture::reply(status, r#"{"status":200,"msg":"OK"}"#);
+            }
+            let files = if arrived.load(Ordering::SeqCst) {
+                r#"{"status":200,"result":{"files":[{"name":"g.txt","file_code":"NEW","size":1}],"folders":[]}}"#
+            } else {
+                r#"{"status":200,"result":{"files":[],"folders":[]}}"#
+            };
+            fixture::reply(200, files)
+        })
+        .await;
+        origin.set(base.clone()).unwrap();
+        let mut provider = FileLuProvider::new(FileLuConfig {
+            api_key: secrecy::SecretString::from("k".to_string()),
+            initial_path: None,
+        });
+        provider.connected = true;
+        provider.api_origin_override = Some(base);
+        let local = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(local.path(), b"x").unwrap();
+        seen.stop_on(Some("/file/remove"));
+        let upload = provider.upload(local.path().to_str().unwrap(), "/f.txt", None);
+        let outcome = stoppable(seen.as_ref(), upload).await;
+        assert!(
+            matches!(&outcome, Err(ProviderError::InvalidPath(m)) if m.contains("moved to the FileLu trash")),
+            "{outcome:?}"
+        );
+        assert_eq!(seen.count("/file/remove"), 2);
     }
 }

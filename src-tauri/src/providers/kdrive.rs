@@ -2147,6 +2147,7 @@ impl StorageProvider for KDriveProvider {
         let body_json = serde_json::json!({ "name": to_name })
             .to_string()
             .into_bytes();
+        super::copy_stop::stop_if_requested()?;
         let resp = self
             .post_with_retry(&url, "application/json", body_json)
             .await?;
@@ -3317,7 +3318,7 @@ impl KDriveProvider {
     /// Cancel `session` after another error, which stays the one reported.
     /// The cancel's own text is not logged: it can carry the session URL.
     async fn drop_chunk_session(&self, session: &KDriveChunkSession) -> SessionCleanup {
-        match self.cancel_chunk_session(session).await {
+        match super::copy_stop::finish_anyway(self.cancel_chunk_session(session)).await {
             Ok(()) => SessionCleanup::Confirmed,
             Err(_) => {
                 kdrive_log("Upload session cancellation could not be confirmed after an error");
@@ -8339,5 +8340,64 @@ mod tests {
             "cleanup left {run} in place: remove that folder by hand if it is still the test folder"
         );
         assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    /// A Stop pressed while the copy still looks things up sends no write;
+    /// without one the same copy is sent.
+    #[tokio::test]
+    async fn a_stop_during_the_lookup_sends_no_copy() {
+        use crate::providers::copy_stop::{fixture, stoppable};
+        let (base, seen) = fixture::serve(|request, _| {
+            if request.starts_with("POST") {
+                fixture::reply(200, r#"{"result":"success","data":{"id":12,"name":"b.txt","type":"file"}}"#)
+            } else {
+                fixture::reply(200, r#"{"result":"success","data":[{"id":11,"name":"a.txt","type":"file","size":1}]}"#)
+            }
+        })
+        .await;
+        let mut provider = test_provider();
+        provider.connected = true;
+        provider.api_base_override = Some(base);
+        for (stop_on, copies) in [(None, 1), (Some("GET"), 0)] {
+            seen.stop_on(stop_on);
+            let copy = provider.server_side_copy("/a.txt", "/b.txt");
+            let outcome = stoppable(seen.as_ref(), copy).await;
+            assert_eq!(seen.count("POST"), copies, "{outcome:?}");
+            assert_eq!(outcome.is_ok(), copies == 1, "{outcome:?}");
+            if copies == 0 {
+                assert!(
+                    matches!(outcome, Err(ProviderError::Cancelled)),
+                    "{outcome:?}"
+                );
+            }
+        }
+    }
+
+    /// An upload session is still closed after a Stop, also when that is
+    /// refused at first.
+    #[tokio::test]
+    async fn a_stop_still_closes_the_upload_session() {
+        use crate::providers::copy_stop::{fixture, stoppable};
+        let (base, seen) = fixture::serve(|_, nth| {
+            fixture::reply(
+                if nth == 1 { 429 } else { 200 },
+                r#"{"result":"success","data":true}"#,
+            )
+        })
+        .await;
+        let mut provider = test_provider();
+        provider.connected = true;
+        provider.api_base_override = Some(base.clone());
+        let session = KDriveChunkSession {
+            token: "T".into(),
+            upload_url: base,
+            part: 1,
+            total: 1,
+        };
+        seen.stop_on(Some("DELETE"));
+        let closed = async { Ok(provider.drop_chunk_session(&session).await) };
+        let outcome = stoppable(seen.as_ref(), closed).await.expect("closed");
+        assert!(matches!(outcome, SessionCleanup::Confirmed));
+        assert_eq!(seen.count("DELETE"), 2);
     }
 }

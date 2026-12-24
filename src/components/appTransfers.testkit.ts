@@ -12,7 +12,7 @@ import { FolderTransferFailedError, fileBatchCommand, folderTransferFailure, fol
 import type { FolderTransferOutcome } from '../utils/fileBatchRouting';
 import { asLocalFileEntry, localRowNameClashes, selectedLocalTrees } from '../utils/localSelection';
 import { isWindowsLocalPath, isSafeRemoteDownloadName, remoteDownloadTarget } from '../utils/localPath';
-import { RECONNECT_ERROR_KINDS, formatTransferErrorReason, getErrorKindI18nKey, redactCredentialParams } from '../utils/transferErrorClassifier';
+import { RECONNECT_ERROR_KINDS, formatTransferErrorReason, getErrorKindI18nKey, redactCredentialParams, sanitizeTransferErrorText } from '../utils/transferErrorClassifier';
 import { pushPendingFileEntry, removePendingFileEntry } from '../hooks/useTransferEvents';
 import { isCancelledTransferError } from '../utils/transferQueueJournal';
 import { isDeletionCancelled } from '../utils/localTrash';
@@ -24,6 +24,7 @@ import { connectionNumberOf, isSameConnection, savedProfileIdOf } from '../utils
 import type { ConnectionParams } from '../types';
 import { withTransferRun } from '../utils/transferRun';
 import { isTargetChangedRefusal } from '../utils/targetChanged';
+import { isServerCopyStoppedError, serverCopySource, takeServerCopyLogOwner } from '../utils/serverCopySource';
 import {
   cancelTransfer as cancelTransferRow,
   createFileBatchDispatcher,
@@ -274,9 +275,10 @@ export function fixture(options: Options = {}) {
     activityLogEntries.push({ id, operation, status, message });
     return id;
   };
-  const updateEntry = vi.fn((id: string, updates: Partial<{ status: string; message: string }>) => {
+  const updateEntry = vi.fn((id: string, updates: Partial<{ status: string; message: string }>, goneAs?: string) => {
     const entry = activityLogEntries.find(e => e.id === id);
     if (entry) Object.assign(entry, updates);
+    else if (goneAs) activityLogEntries.push({ id, operation: goneAs, status: 'success', message: '', ...updates });
   });
   const humanLog = {
     logStart: vi.fn((op: string, params?: Record<string, string>) => logActivity(op, `${op} ${params?.filename ?? ''}`, 'running')),
@@ -292,13 +294,15 @@ export function fixture(options: Options = {}) {
     updateEntry,
   };
   // Mirrors App's notify: error/success/info/warning write an Activity Log
-  // line, errorToastOnly does not; toasts only when notifications are on.
+  // line, the *ToastOnly ones do not; toasts only when notifications are on.
   const notify = {
     success: vi.fn((title: string, msg?: string) => { logActivity('INFO', msg ? `${title}: ${msg}` : title, 'success'); return null; }),
     error: vi.fn((title: string, msg?: string) => { logActivity('INFO', msg ? `${title}: ${msg}` : title, 'error'); return showToastNotifications ? toastError(title, msg) : null; }),
     errorToastOnly: vi.fn((title: string, msg?: string) => (showToastNotifications ? toastError(title, msg) : null)),
     info: vi.fn((title: string, msg?: string) => { logActivity('INFO', msg ? `${title}: ${msg}` : title, 'success'); return null; }),
     warning: vi.fn((title: string, msg?: string) => { logActivity('INFO', msg ? `${title}: ${msg}` : title, 'success'); return null; }),
+    infoToastOnly: vi.fn((_title: string, _msg?: string) => null),
+    warningToastOnly: vi.fn((_title: string, _msg?: string) => null),
   };
   const withoutErrorTag = (s: string) => s;
   const checkFolderOverwrite = vi.fn(async (..._args: unknown[]) => ({ action: options.folderAction ?? 'merge_overwrite', applyToAll: false }));
@@ -336,7 +340,7 @@ export function fixture(options: Options = {}) {
     getActiveLocalState: (id: 'local' | 'local2' = 'local') => panels[id],
     focusedLocalPanelId: 'local',
     sessions: [{ id: 'A', connectionParams: liveConnectionParams }], activeSessionId: 'A', connectionParams: { protocol },
-    liveConnectionParams, aeroVaultOverlaySession: vaultSession, aeroVaultSessionRef: { current: vaultSession }, withOverlayBusyLock: async <T,>(sessionId: string, run: () => Promise<T>) => { await invoke('aerovault_overlay_busy_acquire', { sessionId }); try { return await run(); } finally { await invoke('aerovault_overlay_busy_release', { sessionId }); } }, isConnected: true, isSameConnection, isTargetChangedRefusal, savedProfileIdOf, isOAuthProvider, isFourSharedProvider, connectionNumberOf, ACCOUNT_KEY_OPTIONS, oauthLoginCount, oauthLoginKey, savedAccountStamp,
+    liveConnectionParams, aeroVaultOverlaySession: vaultSession, aeroVaultSessionRef: { current: vaultSession }, withOverlayBusyLock: async <T,>(sessionId: string, run: () => Promise<T>) => { await invoke('aerovault_overlay_busy_acquire', { sessionId }); try { return await run(); } finally { await invoke('aerovault_overlay_busy_release', { sessionId }); } }, isConnected: true, isSameConnection, isTargetChangedRefusal, serverCopySource, isServerCopyStoppedError, takeServerCopyLogOwner, sanitizeTransferErrorText, isCryptOverlayActive: () => false, savedProfileIdOf, isOAuthProvider, isFourSharedProvider, connectionNumberOf, ACCOUNT_KEY_OPTIONS, oauthLoginCount, oauthLoginKey, savedAccountStamp,
     currentRemotePath: REMOTE, currentLocalPath: LOCAL, localFiles, localFiles2, sortedLocalFiles: localFiles, sortedLocalFiles2: localFiles2, remoteFiles,
     selectedRemoteFiles: new Set<string>(), setSelectedRemoteFiles: vi.fn(),
     humanLog, pendingFileLogIds: { current: new Map() }, pendingFileTargetPaths: { current: new Map() }, batchCancelledRef, unlockCount, unlocksSettled, stopCountRef, deleteGesturesRef, isDeletionCancelled, cancelLevelRef,

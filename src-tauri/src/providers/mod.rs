@@ -30,6 +30,7 @@ pub mod bulk;
 pub mod checksum_matrix;
 pub mod cloudinary;
 pub mod content_check;
+pub mod copy_stop;
 pub mod directory;
 pub mod drime_cloud;
 pub mod dropbox;
@@ -79,6 +80,7 @@ pub mod s3_delta_baseline;
 pub mod s3_delta_plan;
 pub mod scp;
 pub mod served_file;
+pub mod server_copy_progress;
 pub mod sftp;
 #[cfg(test)]
 mod share_link_capability_guard;
@@ -128,6 +130,7 @@ pub(crate) use proton_sign_in_hint;
 /// [`proton_sign_in_hint!`] for texts built at run time.
 pub const PROTON_SIGN_IN_HINT: &str = proton_sign_in_hint!();
 
+pub use server_copy_progress::{NoopServerCopyObserver, ServerCopyJob, ServerCopyObserver};
 pub use types::*;
 // GAP-A01: retry infrastructure ready: integration into providers deferred to v2.5.0
 pub use azure::AzureProvider;
@@ -4298,6 +4301,53 @@ pub trait StorageProvider: Send + Sync {
     /// `TransferCapabilities::server_side_copy` slot.
     async fn server_side_copy(&mut self, from: &str, to: &str) -> Result<(), ProviderError> {
         self.server_copy(from, to).await
+    }
+
+    /// [`Self::server_side_copy`] that reports its progress to `observer`
+    /// and stops between objects when `observer` asks it to, with
+    /// [`ProviderError::Cancelled`].
+    ///
+    /// The default runs the copy as one opaque operation and reports nothing:
+    /// right for a provider whose copy is one server request (WebDAV `COPY`,
+    /// Dropbox `copy_v2`). A provider that copies a folder object by object in
+    /// our code overrides it (S3).
+    async fn server_side_copy_observed(
+        &mut self,
+        from: &str,
+        to: &str,
+        observer: &dyn ServerCopyObserver,
+    ) -> Result<(), ProviderError> {
+        // A Stop pressed while the copy waited (its preflight, a job slot,
+        // the provider lock) ends it before the one request is sent.
+        if observer.should_stop() {
+            return Err(ProviderError::Cancelled);
+        }
+        self.server_side_copy(from, to).await
+    }
+
+    /// The values this session sent its server that a diagnostic must not
+    /// show: a path can hold any text, one of them included. `None` when one
+    /// of them is no longer known, so no text can be checked for it. Read once
+    /// when a copy starts, for the messages composed outside the provider.
+    fn session_values(&self) -> Option<Vec<String>> {
+        Some(Vec::new())
+    }
+
+    /// [`Self::server_side_copy_observed`] up to the point where only a job
+    /// the server accepted is left to wait for: that job is returned, for the
+    /// caller to wait on without holding this provider. `None` means the copy
+    /// is complete.
+    ///
+    /// The default runs the whole copy. A provider whose copy goes on after
+    /// the server's answer overrides it (OneDrive, Azure).
+    async fn start_server_side_copy(
+        &mut self,
+        from: &str,
+        to: &str,
+        observer: &dyn ServerCopyObserver,
+    ) -> Result<Option<Box<dyn ServerCopyJob>>, ProviderError> {
+        self.server_side_copy_observed(from, to, observer).await?;
+        Ok(None)
     }
 
     /// Check if provider supports share links
@@ -9490,6 +9540,10 @@ mod http_timeout_class_tests {
     /// why. A best-effort cleanup or discovery logs and gives up; a probe
     /// falls back to the path that reports its own failure.
     const ARM_OUTSIDE: &[(&str, &str)] = &[
+        // A failed read of a copy monitor, a timeout included, is one of the
+        // unreadable reads the wait allows; the wait's own end says whether
+        // the copy finished, not the request's error.
+        ("onedrive.rs", "wait_for_copy_monitor"),
         // Logs and moves on; the upload it follows has already succeeded.
         ("onedrive.rs", "purge_old_versions"),
         // Optional discovery: the listing goes on without team folders.

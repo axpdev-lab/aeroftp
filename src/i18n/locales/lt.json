@@ -709,6 +709,8 @@
             "pasteFromAnotherServer": "Neįklijuota: šie failai buvo iškirpti arba nukopijuoti serveryje, paskyroje ar šifruotame sluoksnyje, kuris dabar neaktyvus. Grįžkite į jo skirtuką ir įklijuokite dar kartą.",
             "resumeConnectConfirm_one": "Prisijungti prie „{name}“ ir tęsti {count} perdavimą?",
             "resumeConnectConfirm_many": "Prisijungti prie „{name}“ ir tęsti perdavimus ({count})?",
+            "badgeServerCopy": "KOPIJA SERVERYJE",
+            "serverCopyObjectsProgress": "Objektai: {done}/{total}",
             "resumeEndedByUnlock": "Kol buvo tęsiami perdavimai, programa buvo atrakinta arba buvo perjungta paskyra. Likusieji nepradėti. Tęskite juos dar kartą."
         },
         "settings": {
@@ -1671,7 +1673,8 @@
             "saveOnAnotherServer": "Neišsaugota: šis failas buvo atidarytas iš serverio, paskyros ar šifruoto sluoksnio, kuris dabar neaktyvus. Grįžkite į jo skirtuką ir išsaugokite dar kartą.",
             "openedOnAnotherServer": "Neatidaryta: skaitant failą serveris pasikeitė. Atidarykite jį iš naujo.",
             "remoteTargetChanged": "Nieko nepakeista: serveris, paskyra ar šifruotas sluoksnis pasikeitė nuo veiksmo pradžios arba dar jungiasi iš naujo. Bandykite dar kartą dabartiniu ryšiu.",
-            "connectEarlierNotStopped": "Ankstesnio prisijungimo bandymo nepavyko sustabdyti ir jis vis dar vykdomas, todėl šis prisijungimas nebuvo pradėtas. Bandykite dar kartą, kai jis baigsis."
+            "connectEarlierNotStopped": "Ankstesnio prisijungimo bandymo nepavyko sustabdyti ir jis vis dar vykdomas, todėl šis prisijungimas nebuvo pradėtas. Bandykite dar kartą, kai jis baigsis.",
+            "copyStopped": "Kopijavimas sustabdytas"
         },
         "about": {
             "tagline": "Daugiau nei FTP. Pilnas kūrėjų įrankių rinkinys.",
@@ -1984,7 +1987,9 @@
             "download_details": "({size} per {seconds} s)",
             "transfer_details": "({size} per {time})",
             "download_error_reason": "[Vietinis] Nepavyko atsisiųsti {filename}: {reason}",
-            "upload_error_reason": "[Nuotolinis] Nepavyko įkelti {filename}: {reason}"
+            "upload_error_reason": "[Nuotolinis] Nepavyko įkelti {filename}: {reason}",
+            "servercopy_start": "[Nuotolinė kopija] Kopijuojama {source} į {dest}",
+            "servercopy_progress": "[Nuotolinė kopija] Kopijuojama {source} į {dest} (objektai: {done}/{total})"
         },
         "protocol": {
             "selectProtocol": "Pasirinkti protokolą...",
@@ -4722,8 +4727,8 @@
             "deleteFile": "Ištrinti \"{name}\"?",
             "newFolder": "Naujas aplankas",
             "selectFilesToUpload": "Pasirinkite failus įkėlimui",
-            "deleteOneFile": "Ar ištrinti failą „{name}\"?",
-            "deleteOneFolder": "Ar ištrinti aplanką „{name}\"?",
+            "deleteOneFile": "Ar ištrinti failą „{name}“?",
+            "deleteOneFolder": "Ar ištrinti aplanką „{name}“?",
             "deleteFiles": "Ar ištrinti failus ({count})?",
             "deleteFolders": "Ar ištrinti aplankus ({count})?",
             "deleteFilesAndFolders": "Ar ištrinti failus ({files}) ir aplankus ({folders})?"

@@ -202,6 +202,8 @@ fn error_with_note(error: ProviderError, note: &str) -> ProviderError {
         ProviderError::ReadOnly(m) => ProviderError::ReadOnly(format!("{m}; {note}")),
         ProviderError::Unknown(m) => ProviderError::Unknown(format!("{m}; {note}")),
         ProviderError::Other(m) => ProviderError::Other(format!("{m}; {note}")),
+        ProviderError::PartialCopy(m) => ProviderError::PartialCopy(format!("{m}; {note}")),
+        ProviderError::CopyRefused(m) => ProviderError::CopyRefused(format!("{m}; {note}")),
         ProviderError::IoError(e) => {
             ProviderError::IoError(std::io::Error::new(e.kind(), format!("{e}; {note}")))
         }
@@ -674,9 +676,9 @@ impl PCloudProvider {
                 ProviderError::NetworkError(format!("Failed to build request: {}", e.without_url()))
             })?;
 
-        send_with_retry(&self.client, request, &config)
-            .await
-            .map_http_err(|e| ProviderError::NetworkError(e.without_url().to_string()))
+        let sent = send_with_retry(&self.client, request, &config).await;
+        super::copy_stop::refusal_kept(&sent)?;
+        sent.map_http_err(|e| ProviderError::NetworkError(e.without_url().to_string()))
     }
 
     /// Send GET with access_token as query param (no Authorization header).
@@ -870,9 +872,10 @@ impl PCloudProvider {
         staging_path: &str,
         error: ProviderError,
     ) -> ProviderError {
-        match self
-            .delete_folder_by_id("deletefolderrecursive", staging_id)
-            .await
+        match super::copy_stop::finish_anyway(
+            self.delete_folder_by_id("deletefolderrecursive", staging_id),
+        )
+        .await
         {
             Ok(()) => error,
             Err(_) => error_with_note(
@@ -2095,8 +2098,10 @@ impl StorageProvider for PCloudProvider {
             let (to_parent, _) = to_root.rsplit_once('/').unwrap_or(("", to_root));
             let suffix = uuid::Uuid::new_v4().simple().to_string();
             let staging_path = format!("{to_parent}/.aeroftp-copy-{}", &suffix[..16]);
+            super::copy_stop::stop_if_requested()?;
             let staging_id = self.create_folder_returning_id(&staging_path).await?;
             let copy = async {
+                super::copy_stop::stop_if_requested()?;
                 let url = format!(
                     "{}/copyfolder?folderid={}&tofolderid={}&copycontentonly=1&noover=1",
                     self.api_base(),
@@ -2114,6 +2119,19 @@ impl StorageProvider for PCloudProvider {
                 Self::check_response(&resp)
             }
             .await;
+            if matches!(copy, Err(ProviderError::Cancelled)) {
+                let removed = super::copy_stop::finish_anyway(
+                    self.delete_folder_by_id("deletefolderrecursive", staging_id),
+                )
+                .await;
+                return Err(match removed {
+                    Ok(()) => ProviderError::Cancelled,
+                    Err(_) => ProviderError::PartialCopy(format!(
+                        "The copy was stopped, but removing its unfinished folder at \
+                         '{staging_path}' failed: it may remain"
+                    )),
+                });
+            }
             if let Err(error) = copy {
                 // copyfolder does not move the staging folder, so staging_id
                 // still names our own folder even when the copy's outcome is
@@ -2122,7 +2140,12 @@ impl StorageProvider for PCloudProvider {
                     .remove_staging_or_note(staging_id, &staging_path, error)
                     .await);
             }
-            return match self.rename_folder_by_id(staging_id, to_root).await {
+            // The copy is made: a Stop does not keep it from getting its name.
+            return match super::copy_stop::finish_anyway(
+                self.rename_folder_by_id(staging_id, to_root),
+            )
+            .await
+            {
                 Ok(()) => Ok(()),
                 Err(PublishError::Refused(error)) => Err(self
                     .remove_staging_or_note(staging_id, &staging_path, error)
@@ -2139,6 +2162,7 @@ impl StorageProvider for PCloudProvider {
             urlencoding::encode(&from_resolved),
             urlencoding::encode(&to_resolved)
         );
+        super::copy_stop::stop_if_requested()?;
         let resp: PCloudResponse = self
             .get_after_refusal(&url, &auth)
             .await?
@@ -4921,5 +4945,192 @@ mod tests {
             !logged.contains("delete failed"),
             "provider-supplied cleanup text must stay out of the warning: {logged:?}"
         );
+    }
+
+    /// A pCloud double holding the folders `/src` and `/dest` and the file
+    /// `/a.txt`, whose first folder rename is refused with 429.
+    async fn stop_double() -> (
+        PCloudProvider,
+        std::sync::Arc<crate::providers::copy_stop::fixture::Seen>,
+    ) {
+        use crate::providers::copy_stop::fixture;
+        let (base, seen) = fixture::serve(|request, nth| {
+            let request = urlencoding::decode(request).unwrap().to_string();
+            let is = |endpoint: &str| request.contains(&format!("/{endpoint}?"));
+            let at = |path: &str| {
+                request.contains(&format!("path={path} "))
+                    || request.contains(&format!("path={path}&"))
+            };
+            let folder = |id: u32| {
+                format!(
+                    r#"{{"result":0,"metadata":{{"name":"x","isfolder":true,"folderid":{id}}}}}"#
+                )
+            };
+            if is("stat") && at("/a.txt") {
+                return fixture::reply(
+                    200,
+                    r#"{"result":0,"metadata":{"name":"a.txt","isfolder":false,"fileid":7}}"#,
+                );
+            }
+            if is("listfolder") && at("/src") {
+                return fixture::reply(200, folder(1));
+            }
+            if is("listfolder") && at("/dest") {
+                return fixture::reply(200, folder(2));
+            }
+            if is("stat") || is("listfolder") {
+                return fixture::reply(
+                    200,
+                    r#"{"result":2055,"error":"File or folder not found."}"#,
+                );
+            }
+            if is("createfolder") {
+                return fixture::reply(200, folder(3));
+            }
+            if is("renamefolder") && nth == 1 {
+                return fixture::reply(429, "");
+            }
+            fixture::reply(200, r#"{"result":0}"#)
+        })
+        .await;
+        let mut provider = fixture_connected();
+        provider.api_base_override = Some(base);
+        (provider, seen)
+    }
+
+    /// A Stop during the lookups of a file or a folder copy writes nothing.
+    #[tokio::test]
+    async fn a_stop_during_the_lookup_sends_no_copy() {
+        use crate::providers::copy_stop::stoppable;
+        let (mut provider, seen) = stop_double().await;
+        for (from, to) in [("/a.txt", "/b.txt"), ("/src", "/dest/src")] {
+            seen.stop_on(Some("/stat"));
+            let outcome = stoppable(seen.as_ref(), provider.server_side_copy(from, to)).await;
+            assert!(
+                matches!(outcome, Err(ProviderError::Cancelled)),
+                "{outcome:?}"
+            );
+            for write in ["/copyfile", "/createfolder", "/copyfolder"] {
+                assert_eq!(seen.count(write), 0, "{from}: {write}");
+            }
+        }
+    }
+
+    /// A Stop between the staging folder and the copy into it removes the
+    /// staging folder; one during that copy still gives it its name.
+    #[tokio::test]
+    async fn a_stop_leaves_no_staging_folder() {
+        use crate::providers::copy_stop::stoppable;
+        let (mut provider, seen) = stop_double().await;
+        seen.stop_on(Some("/createfolder"));
+        let outcome = stoppable(
+            seen.as_ref(),
+            provider.server_side_copy("/src", "/dest/src"),
+        )
+        .await;
+        assert!(
+            matches!(outcome, Err(ProviderError::Cancelled)),
+            "{outcome:?}"
+        );
+        assert_eq!(seen.count("/copyfolder"), 0);
+        assert_eq!(seen.count("/deletefolderrecursive?folderid=3"), 1);
+
+        seen.stop_on(Some("/copyfolder"));
+        stoppable(
+            seen.as_ref(),
+            provider.server_side_copy("/src", "/dest/src"),
+        )
+        .await
+        .expect("a whole copy");
+        assert_eq!(seen.count("/renamefolder"), 2);
+        assert_eq!(seen.count("/deletefolderrecursive"), 0);
+    }
+
+    /// A copy pCloud refuses still loses its staging folder after a Stop,
+    /// also when the removal is refused at first, and keeps its own error.
+    #[tokio::test]
+    async fn a_stop_during_a_failed_copy_still_removes_the_staging_folder() {
+        use crate::providers::copy_stop::{fixture, stoppable};
+        let (base, seen) = fixture::serve(|request, nth| {
+            let folder = |id: u32| {
+                format!(
+                    r#"{{"result":0,"metadata":{{"name":"x","isfolder":true,"folderid":{id}}}}}"#
+                )
+            };
+            let request = urlencoding::decode(request).unwrap().to_string();
+            if request.contains("/listfolder?") && !request.contains("/dest/src") {
+                return fixture::reply(200, folder(1));
+            }
+            if request.contains("/createfolder?") {
+                return fixture::reply(200, folder(3));
+            }
+            if request.contains("/copyfolder?") {
+                return fixture::reply(200, r#"{"result":2008,"error":"User is over quota."}"#);
+            }
+            if request.contains("/deletefolderrecursive?") {
+                return fixture::reply(if nth == 1 { 429 } else { 200 }, r#"{"result":0}"#);
+            }
+            fixture::reply(
+                200,
+                r#"{"result":2055,"error":"File or folder not found."}"#,
+            )
+        })
+        .await;
+        let mut provider = fixture_connected();
+        provider.api_base_override = Some(base);
+        seen.stop_on(Some("/copyfolder?"));
+        let copy = provider.server_side_copy("/src", "/dest/src");
+        let error = stoppable(seen.as_ref(), copy).await.unwrap_err();
+        assert!(error.to_string().contains("over quota"), "{error:?}");
+        assert_eq!(seen.count("/deletefolderrecursive?folderid=3"), 2);
+    }
+
+    /// A Stop while a refused copy waits to be sent again removes the staging
+    /// folder, also when the removal is refused at first, and says so when
+    /// the folder may remain.
+    #[tokio::test]
+    async fn a_stop_during_a_refused_copy_removes_the_staging_folder_or_says_it_remains() {
+        use crate::providers::copy_stop::{fixture, stoppable};
+        for removable in [true, false] {
+            let (base, seen) = fixture::serve(move |request, nth| {
+                let folder = |id: u32| {
+                    format!(
+                        r#"{{"result":0,"metadata":{{"name":"x","isfolder":true,"folderid":{id}}}}}"#
+                    )
+                };
+                let request = urlencoding::decode(request).unwrap().to_string();
+                if request.contains("/listfolder?") && !request.contains("/dest/src") {
+                    return fixture::reply(200, folder(1));
+                }
+                if request.contains("/createfolder?") {
+                    return fixture::reply(200, folder(3));
+                }
+                if request.contains("/copyfolder?") {
+                    return fixture::reply(429, "");
+                }
+                if request.contains("/deletefolderrecursive?") && removable {
+                    return fixture::reply(if nth == 1 { 429 } else { 200 }, r#"{"result":0}"#);
+                }
+                fixture::reply(
+                    200,
+                    r#"{"result":2055,"error":"File or folder not found."}"#,
+                )
+            })
+            .await;
+            let mut provider = fixture_connected();
+            provider.api_base_override = Some(base);
+            seen.stop_on(Some("/copyfolder?"));
+            let copy = provider.server_side_copy("/src", "/dest/src");
+            let error = stoppable(seen.as_ref(), copy).await.unwrap_err();
+            let as_expected = match &error {
+                ProviderError::Cancelled => removable,
+                ProviderError::PartialCopy(message) => !removable && message.contains("may remain"),
+                _ => false,
+            };
+            assert!(as_expected, "removable {removable}: {error:?}");
+            assert_eq!(seen.count("/copyfolder?"), 1);
+            let removals = seen.count("/deletefolderrecursive?folderid=3");
+            assert_eq!(removals, if removable { 2 } else { 1 });
+        }
     }
 }

@@ -709,6 +709,8 @@
             "pasteFromAnotherServer": "Não colado: estes ficheiros foram cortados ou copiados num servidor, conta ou sobreposição cifrada que não está ativa agora. Volte ao separador dele e cole novamente.",
             "resumeConnectConfirm_one": "Ligar a \"{name}\" e retomar {count} transferência?",
             "resumeConnectConfirm_many": "Ligar a \"{name}\" e retomar {count} transferências?",
+            "badgeServerCopy": "CÓPIA NO SERVIDOR",
+            "serverCopyObjectsProgress": "Objetos: {done}/{total}",
             "resumeEndedByUnlock": "O aplicativo foi desbloqueado ou a conta foi trocada enquanto as transferências eram retomadas. As restantes não foram iniciadas. Retome-as novamente."
         },
         "settings": {
@@ -1671,7 +1673,8 @@
             "saveOnAnotherServer": "Não guardado: este ficheiro foi aberto a partir de um servidor, conta ou sobreposição cifrada que não está ativa agora. Volte ao separador dele e guarde novamente.",
             "openedOnAnotherServer": "Não aberto: o servidor mudou durante a leitura do ficheiro. Abra-o novamente.",
             "remoteTargetChanged": "Nada foi alterado: o servidor, a conta ou a camada cifrada mudou desde que a ação começou, ou ainda está a reconectar. Tente novamente na ligação atual.",
-            "connectEarlierNotStopped": "Não foi possível parar uma tentativa de ligação anterior e ela ainda está em execução, por isso esta ligação não foi iniciada. Tente novamente quando terminar."
+            "connectEarlierNotStopped": "Não foi possível parar uma tentativa de ligação anterior e ela ainda está em execução, por isso esta ligação não foi iniciada. Tente novamente quando terminar.",
+            "copyStopped": "Cópia interrompida"
         },
         "about": {
             "tagline": "Mais que FTP. Um kit de ferramentas completo para desenvolvedores.",
@@ -1984,7 +1987,9 @@
             "download_details": "({size} em {seconds} s)",
             "transfer_details": "({size} em {time})",
             "download_error_reason": "Falha ao transferir {filename}: {reason}",
-            "upload_error_reason": "Falha ao enviar {filename}: {reason}"
+            "upload_error_reason": "Falha ao enviar {filename}: {reason}",
+            "servercopy_start": "[Cópia remota] A copiar {source} para {dest}",
+            "servercopy_progress": "[Cópia remota] A copiar {source} para {dest} (objetos: {done}/{total})"
         },
         "protocol": {
             "selectProtocol": "Selecionar protocolo...",

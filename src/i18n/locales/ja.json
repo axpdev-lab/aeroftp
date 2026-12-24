@@ -709,6 +709,8 @@
             "pasteFromAnotherServer": "貼り付けられませんでした: これらのファイルは、現在アクティブではないサーバー、アカウント、または暗号化オーバーレイで切り取りまたはコピーされました。そのタブに戻ってから、もう一度貼り付けてください。",
             "resumeConnectConfirm_one": "「{name}」に接続して {count} 件の転送を再開しますか？",
             "resumeConnectConfirm_many": "「{name}」に接続して {count} 件の転送を再開しますか？",
+            "badgeServerCopy": "サーバーコピー",
+            "serverCopyObjectsProgress": "オブジェクト：{done}/{total}",
             "resumeEndedByUnlock": "転送の再開中に、アプリのロックが解除されたか、アカウントが切り替えられました。残りの転送は開始されませんでした。もう一度再開してください。"
         },
         "settings": {
@@ -1671,7 +1673,8 @@
             "saveOnAnotherServer": "保存されませんでした: このファイルは、現在アクティブではないサーバー、アカウント、または暗号化オーバーレイから開かれました。そのタブに戻ってから、もう一度保存してください。",
             "openedOnAnotherServer": "開けませんでした：ファイルの読み取り中にサーバーが変更されました。もう一度開いてください。",
             "remoteTargetChanged": "変更はありませんでした: 操作の開始後にサーバー、アカウント、または暗号化オーバーレイが変更されたか、まだ再接続中です。現在の接続でもう一度お試しください。",
-            "connectEarlierNotStopped": "以前の接続試行を停止できず、まだ実行中のため、今回の接続は開始されませんでした。終了してからもう一度お試しください。"
+            "connectEarlierNotStopped": "以前の接続試行を停止できず、まだ実行中のため、今回の接続は開始されませんでした。終了してからもう一度お試しください。",
+            "copyStopped": "コピーを停止しました"
         },
         "about": {
             "tagline": "FTPを超えて。完全な開発者ツールキット。",
@@ -1984,7 +1987,9 @@
             "download_details": "({size}、{seconds}秒)",
             "transfer_details": "({time}で{size})",
             "download_error_reason": "{filename} のダウンロードに失敗しました: {reason}",
-            "upload_error_reason": "{filename} のアップロードに失敗しました: {reason}"
+            "upload_error_reason": "{filename} のアップロードに失敗しました: {reason}",
+            "servercopy_start": "[リモートコピー] {source} を {dest} にコピー中",
+            "servercopy_progress": "[リモートコピー] {source} を {dest} にコピー中（オブジェクト：{done}/{total}）"
         },
         "protocol": {
             "selectProtocol": "プロトコルを選択...",

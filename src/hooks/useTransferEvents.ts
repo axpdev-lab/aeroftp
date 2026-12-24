@@ -12,6 +12,7 @@ import { createDeferredRefresh } from '../utils/deferredRefresh';
 import { rowForFileStart } from '../components/transferQueueActions';
 import { emptySpeedProfile, recordProgress, type SpeedProfile } from '../utils/speedProfile';
 import { currentTransferRun } from '../utils/transferRun';
+import { noteServerCopyLogOwner } from '../utils/serverCopySource';
 import type { TransferToastLane, TransferToastState } from '../components/Transfer';
 import type { ActivityLogContextValue } from './useActivityLog';
 import type { useHumanizedLog } from './useHumanizedLog';
@@ -201,6 +202,16 @@ export function useTransferEvents(options: UseTransferEventsOptions) {
   // Tracks whether a streaming scan is still discovering directories (don't dismiss toast on file_start)
   const streamingScanActive = useRef(false);
   const activeToastBatchId = useRef<string | null>(null);
+  // The running server copy that owns the floating card (#1633), apart from
+  // the ordinary transfer state above: a download that starts or ends while
+  // the copy runs does not take the card from it.
+  const serverCopyCard = useRef<TransferProgress | null>(null);
+  // Every running server copy's last card, oldest first: when the copy that
+  // owns the card ends, the latest one still running gets it, and its Stop.
+  const serverCopyCards = useRef<Map<string, TransferProgress>>(new Map());
+  // transfer_id -> what a running server copy's Activity Log entry shows, so
+  // a change of its object count updates that entry.
+  const serverCopyLogs = useRef<Map<string, { source: string; dest: string; done: number; total: number }>>(new Map());
   const toastRun = useRef<{ transferId: string; run: string } | null>(null);
   const toastSummaryRef = useRef<TransferProgress | null>(null);
   const toastLaneAssignments = useRef<Map<string, number>>(new Map());
@@ -221,6 +232,16 @@ export function useTransferEvents(options: UseTransferEventsOptions) {
   const toastBatchBytesRef = useRef<{ total: number; completed: number } | null>(null);
 
   useEffect(() => {
+    // An ordinary transfer's card and active state, held back while a server
+    // copy owns the card: its own refs keep running, and the copy's terminal
+    // event hands the card back.
+    const dispatchToast = (state: TransferToastState | null) => {
+      if (!serverCopyCard.current) dispatchTransferToast(state);
+    };
+    const setActiveTransferUnlessCopying = (transfer: TransferProgress | null) => {
+      if (!serverCopyCard.current) optRef.current.setActiveTransfer(transfer);
+    };
+
     const joinPath = (base: string, name: string): string => {
       if (!base) return name;
       return `${base.replace(/[\\/]$/, '')}/${name}`;
@@ -385,7 +406,7 @@ export function useTransferEvents(options: UseTransferEventsOptions) {
 
     const emitToastState = () => {
       if (!toastSummaryRef.current) {
-        dispatchTransferToast(null);
+        dispatchToast(null);
         return;
       }
 
@@ -405,7 +426,7 @@ export function useTransferEvents(options: UseTransferEventsOptions) {
         maxChannels: optRef.current.maxChannels,
         speedProfile: toastSpeedProfile.current,
       };
-      dispatchTransferToast(toastState);
+      dispatchToast(toastState);
     };
 
     const resetToastSpeedProfile = () => {
@@ -518,8 +539,8 @@ export function useTransferEvents(options: UseTransferEventsOptions) {
       toastBatchBytesRef.current = null;
       optRef.current.onBatchProgress?.(null);
       optRef.current.onTransferStart?.();
-      optRef.current.setActiveTransfer(batchSummary);
-      dispatchTransferToast({ summary: batchSummary });
+      setActiveTransferUnlessCopying(batchSummary);
+      dispatchToast({ summary: batchSummary });
     });
 
     // Real aggregate bytes for the active folder/batch toast. Stored unkeyed
@@ -539,7 +560,8 @@ export function useTransferEvents(options: UseTransferEventsOptions) {
     });
 
     const unlisten = listen<TransferEvent>('transfer_event', (event) => {
-      const { t, activityLog, humanLog, transferQueue, notify, setActiveTransfer } = optRef.current;
+      const { t, activityLog, humanLog, transferQueue, notify } = optRef.current;
+      const setActiveTransfer = setActiveTransferUnlessCopying;
       const data = event.payload;
       window.dispatchEvent(new CustomEvent<TransferEvent>(TRANSFER_EVENT_BRIDGE, { detail: data }));
 
@@ -584,6 +606,127 @@ export function useTransferEvents(options: UseTransferEventsOptions) {
             transferIdToLogId.current.delete(data.transfer_id);
           }
           transferIdToBoundTarget.current.delete(data.transfer_id);
+        }
+        return;
+      }
+
+      // A server-side copy (#1633) shows the floating card: objects copied of
+      // objects planned when the provider walks them (S3 folders), otherwise
+      // an indeterminate card from start to end. A progress of total 0 means
+      // the count was withdrawn (the copy went on through this computer).
+      // The card stays the copy's until its terminal event: another
+      // transfer's events update their own state but do not take the card.
+      if (data.direction === 'server-copy') {
+        const showCard = (summary: TransferProgress) => {
+          serverCopyCard.current = summary;
+          serverCopyCards.current.set(summary.transfer_id, summary);
+          optRef.current.setActiveTransfer(summary);
+          dispatchTransferToast({ summary });
+        };
+        if (data.event_type === 'start') {
+          // From here the copy's own events write and close its Activity Log
+          // entry: the paste reports the outcome as a toast only. A start that
+          // arrives after the paste reported the end opens nothing.
+          if (!noteServerCopyLogOwner(data.transfer_id)) return;
+          optRef.current.onTransferStart?.();
+          // The backend sends `<from> -> <to>` with `path` = `<from>`: the
+          // destination is what follows that exact prefix, so a " -> " inside
+          // either name stays part of the name.
+          const from = data.path || data.filename;
+          const prefix = `${from} -> `;
+          const to = data.message?.startsWith(prefix) ? data.message.slice(prefix.length) : '';
+          // As every writer of the Activity Log does: a name can hold a
+          // signed URL's credential parameters.
+          const source = redactCredentialParams(from);
+          const dest = redactCredentialParams(to);
+          const logId = humanLog.logRaw(
+            'activity.servercopy_start',
+            'INFO',
+            { source, dest },
+            'running',
+          );
+          transferIdToLogId.current.set(data.transfer_id, logId);
+          serverCopyLogs.current.set(data.transfer_id, { source, dest, done: 0, total: 0 });
+          showCard({
+            transfer_id: data.transfer_id,
+            filename: data.filename,
+            transferred: 0,
+            total: 0,
+            percentage: 0,
+            speed_bps: 0,
+            eta_seconds: 0,
+            direction: 'server-copy',
+            path: data.path || data.filename,
+          });
+        } else if (data.event_type === 'progress' && data.progress) {
+          // Each running copy's entry carries its own count, whichever copy
+          // owns the card: two pastes can run at once. A copy with no live
+          // entry has already ended (or never started), so its late progress
+          // changes neither its closed entry nor the card.
+          const logId = transferIdToLogId.current.get(data.transfer_id);
+          const entry = serverCopyLogs.current.get(data.transfer_id);
+          if (!logId || !entry) return;
+          const counted = (data.progress.total_files ?? 0) > 0;
+          // The entry loses its count when the count is withdrawn.
+          const done = counted ? data.progress.transferred : 0;
+          const total = counted ? (data.progress.total_files ?? 0) : 0;
+          if (entry.done !== done || entry.total !== total) {
+            entry.done = done;
+            entry.total = total;
+            activityLog.updateEntry(logId, {
+              message: total > 0
+                ? t('activity.servercopy_progress', { source: entry.source, dest: entry.dest, done, total })
+                : t('activity.servercopy_start', { source: entry.source, dest: entry.dest }),
+            });
+          }
+          const summary: TransferProgress = {
+            ...data.progress,
+            direction: 'server-copy',
+            total_files: counted ? data.progress.total_files : undefined,
+            transferred: counted ? data.progress.transferred : 0,
+            total: counted ? data.progress.total : 0,
+            percentage: counted ? data.progress.percentage : 0,
+            path: serverCopyCards.current.get(data.transfer_id)?.path || data.progress.path || data.path,
+          };
+          // Only the copy that owns the card updates it; the others keep
+          // their count for when they get it back.
+          if (serverCopyCard.current?.transfer_id === data.transfer_id) showCard(summary);
+          else serverCopyCards.current.set(data.transfer_id, summary);
+        } else if (data.event_type === 'complete' || data.event_type === 'cancelled' || data.event_type === 'error') {
+          const logId = transferIdToLogId.current.get(data.transfer_id);
+          if (logId) {
+            // The outcome replaces the text of the running entry, so it says
+            // which copy it is. The message of a stop names both paths itself.
+            const entry = serverCopyLogs.current.get(data.transfer_id);
+            const outcome = sanitizeTransferErrorText(data.message || '');
+            const named = entry && data.event_type !== 'cancelled';
+            activityLog.updateEntry(logId, {
+              // A Stop the user asked for is not a failure.
+              status: data.event_type === 'complete' ? 'success' : data.event_type,
+              message: named ? `${entry.source} -> ${entry.dest}: ${outcome}` : outcome,
+              // The paste leaves the outcome to this entry: cleared or evicted
+              // meanwhile, it is written anew.
+            }, 'INFO');
+            transferIdToLogId.current.delete(data.transfer_id);
+          }
+          serverCopyLogs.current.delete(data.transfer_id);
+          serverCopyCards.current.delete(data.transfer_id);
+          if (serverCopyCard.current?.transfer_id === data.transfer_id) {
+            serverCopyCard.current = null;
+            const running = [...serverCopyCards.current.values()].pop();
+            if (running) {
+              showCard(running);
+              return;
+            }
+            // An ordinary transfer that is still running gets the card back.
+            if (toastSummaryRef.current) {
+              optRef.current.setActiveTransfer(toastSummaryRef.current);
+              emitToastState();
+            } else {
+              optRef.current.setActiveTransfer(null);
+              dispatchTransferToast(null);
+            }
+          }
         }
         return;
       }
@@ -675,7 +818,7 @@ export function useTransferEvents(options: UseTransferEventsOptions) {
         optRef.current.onBatchProgress?.(null);
         if (toastSummaryRef.current) {
           setActiveTransfer(toastSummaryRef.current);
-          dispatchTransferToast({ summary: toastSummaryRef.current });
+          dispatchToast({ summary: toastSummaryRef.current });
           emitToastState();
         }
 
@@ -1048,7 +1191,7 @@ export function useTransferEvents(options: UseTransferEventsOptions) {
         if (clearToastTimer.current) clearTimeout(clearToastTimer.current);
         clearToastTimer.current = setTimeout(() => {
           setActiveTransfer(null);
-          dispatchTransferToast(null);
+          dispatchToast(null);
           activeToastBatchId.current = null;
           toastSummaryRef.current = null;
           toastLaneAssignments.current.clear();
@@ -1115,7 +1258,7 @@ export function useTransferEvents(options: UseTransferEventsOptions) {
         optRef.current.onTransferComplete?.({ direction: data.direction, bytes });
       } else if (data.event_type === 'error') {
         setActiveTransfer(null);
-        dispatchTransferToast(null);
+        dispatchToast(null);
         activeToastBatchId.current = null;
         toastSummaryRef.current = null;
         toastLaneAssignments.current.clear();
@@ -1219,7 +1362,7 @@ export function useTransferEvents(options: UseTransferEventsOptions) {
         streamingScanActive.current = false;
         optRef.current.onScanningUpdate?.({ active: false, folderName: '', message: '', operation: 'download' });
         setActiveTransfer(null);
-        dispatchTransferToast(null);
+        dispatchToast(null);
         activeToastBatchId.current = null;
         toastSummaryRef.current = null;
         toastLaneAssignments.current.clear();

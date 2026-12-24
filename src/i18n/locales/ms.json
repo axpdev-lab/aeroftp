@@ -709,6 +709,8 @@
             "pasteFromAnotherServer": "Tidak ditampal: fail ini dipotong atau disalin pada pelayan, akaun atau tindanan disulitkan yang tidak aktif sekarang. Kembali ke tabnya, kemudian tampal semula.",
             "resumeConnectConfirm_one": "Sambung ke \"{name}\" dan sambung semula {count} pemindahan?",
             "resumeConnectConfirm_many": "Sambung ke \"{name}\" dan sambung semula {count} pemindahan?",
+            "badgeServerCopy": "SALINAN PELAYAN",
+            "serverCopyObjectsProgress": "Objek: {done}/{total}",
             "resumeEndedByUnlock": "Aplikasi telah dibuka kuncinya atau akaun telah ditukar semasa pemindahan sedang disambung semula. Pemindahan yang selebihnya tidak dimulakan. Sambung semula sekali lagi."
         },
         "settings": {
@@ -1671,7 +1673,8 @@
             "saveOnAnotherServer": "Tidak disimpan: fail ini dibuka daripada pelayan, akaun atau tindanan disulitkan yang tidak aktif sekarang. Kembali ke tabnya, kemudian simpan semula.",
             "openedOnAnotherServer": "Tidak dibuka: pelayan berubah semasa fail dibaca. Buka semula.",
             "remoteTargetChanged": "Tiada apa yang diubah: pelayan, akaun atau lapisan tersulit telah berubah sejak tindakan bermula, atau masih menyambung semula. Cuba lagi pada sambungan semasa.",
-            "connectEarlierNotStopped": "Percubaan sambungan sebelumnya tidak dapat dihentikan dan masih berjalan, jadi sambungan ini tidak dimulakan. Cuba lagi selepas ia tamat."
+            "connectEarlierNotStopped": "Percubaan sambungan sebelumnya tidak dapat dihentikan dan masih berjalan, jadi sambungan ini tidak dimulakan. Cuba lagi selepas ia tamat.",
+            "copyStopped": "Penyalinan dihentikan"
         },
         "about": {
             "tagline": "Lebih daripada FTP. Kit alat lengkap untuk pembangun.",
@@ -1984,7 +1987,9 @@
             "download_details": "({size} dalam {seconds} saat)",
             "transfer_details": "({size} dalam {time})",
             "download_error_reason": "Gagal memuat turun {filename}: {reason}",
-            "upload_error_reason": "Gagal memuat naik {filename}: {reason}"
+            "upload_error_reason": "Gagal memuat naik {filename}: {reason}",
+            "servercopy_start": "[Salinan jauh] Menyalin {source} ke {dest}",
+            "servercopy_progress": "[Salinan jauh] Menyalin {source} ke {dest} (objek: {done}/{total})"
         },
         "protocol": {
             "selectProtocol": "Pilih protokol...",

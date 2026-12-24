@@ -202,9 +202,17 @@ pub struct SwiftProvider {
     config: SwiftConfig,
     client: Client,
     auth: Option<SwiftAuth>,
+    /// The tokens and storage URLs of the logins this session renewed: a remote
+    /// name can still repeat one, so they stay out of what is shown.
+    retired: Vec<(SecretString, String)>,
     container: String,
     current_path: String,
     connected: bool,
+}
+
+/// The error of a server-side copy answered with a failure `status`.
+fn copy_status_error(status: StatusCode) -> ProviderError {
+    ProviderError::ServerError(format!("Server copy failed: HTTP {status}"))
 }
 
 impl SwiftProvider {
@@ -232,6 +240,7 @@ impl SwiftProvider {
             config,
             client,
             auth: None,
+            retired: Vec::new(),
             container: String::new(),
             current_path: "/".to_string(),
             connected: false,
@@ -301,11 +310,11 @@ impl SwiftProvider {
     /// Every token-bearing request must stay on the origin selected by the
     /// authenticated storage endpoint. This also re-runs after a 401 refresh,
     /// because a refreshed catalog is allowed to move the endpoint.
-    fn validate_request_target(&self, target: &str) -> Result<(), ProviderError> {
+    fn validate_request_target(&self, raw_target: &str) -> Result<(), ProviderError> {
         let storage = reqwest::Url::parse(self.storage_url()?).map_err(|e| {
             ProviderError::AuthenticationFailed(format!("Invalid Swift storage URL: {e}"))
         })?;
-        let target = reqwest::Url::parse(target)
+        let target = reqwest::Url::parse(raw_target)
             .map_err(|e| ProviderError::InvalidPath(format!("Invalid Swift request URL: {e}")))?;
         let same_origin = storage.scheme() == target.scheme()
             && storage.host_str() == target.host_str()
@@ -316,7 +325,9 @@ impl SwiftProvider {
                     .into(),
             ));
         }
-        Ok(())
+        // An object name with a `.` or `..` segment is addressed by a URL
+        // the parser rewrites: the request would reach another object.
+        super::s3::refuse_rewritten_path(raw_target, &target)
     }
 
     /// Authenticate against OpenStack Swift.
@@ -487,6 +498,7 @@ impl SwiftProvider {
                 let storage_url = self.validate_storage_endpoint(&storage_url)?;
 
                 info!("Swift TempAuth OK: storage: {}", storage_url);
+                self.retire_auth();
                 self.auth = Some(SwiftAuth {
                     token: SecretString::from(token),
                     storage_url,
@@ -712,6 +724,7 @@ impl SwiftProvider {
                 let storage_url = self.validate_storage_endpoint(storage_url_str)?;
 
                 info!("Swift Keystone v2 OK: storage: {}", storage_url);
+                self.retire_auth();
                 self.auth = Some(SwiftAuth {
                     token: SecretString::from(token),
                     storage_url,
@@ -959,6 +972,354 @@ impl SwiftProvider {
         Ok(())
     }
 
+    /// One server-side copy: a PUT on `to` with `X-Copy-From` naming `from`.
+    /// It replaces whatever `to` holds, and never carries `If-None-Match: *`:
+    /// Swift evaluates a copy's conditional headers on the source, so every
+    /// copy would answer 304 (see `copy_then_delete`).
+    /// Answers the status, whatever it is: see [`copy_status_error`].
+    async fn copy_object(&mut self, from: &str, to: &str) -> Result<StatusCode, ProviderError> {
+        let dest_url = self.object_url(to)?;
+        let headers = vec![
+            ("X-Copy-From".to_string(), self.object_reference(from)),
+            ("Content-Length".to_string(), "0".to_string()),
+        ];
+        let resp = self
+            .swift_request(Method::PUT, &dest_url, Some(vec![]), &headers)
+            .await?;
+        Ok(resp.status())
+    }
+
+    /// `text` with this session's token and storage URL withheld. A remote
+    /// name can hold any bytes, a reflected token included, and copy
+    /// diagnostics reach the Activity Log and the webview.
+    fn withhold_session(&self, text: &str) -> String {
+        let (text, secrets) = self.text_and_secrets(text);
+        super::server_copy_progress::diagnostic_without(&text, &secrets)
+    }
+
+    /// End the current login, keeping what [`Self::withhold_session`] needs.
+    fn retire_auth(&mut self) {
+        let Some(auth) = self.auth.take() else {
+            return;
+        };
+        let known = self.retired.iter().any(|(token, storage_url)| {
+            token.expose_secret() == auth.token.expose_secret() && *storage_url == auth.storage_url
+        });
+        if !known {
+            self.retired.push((auth.token, auth.storage_url));
+        }
+    }
+
+    /// Every (token, storage URL) this session used, the current one first.
+    fn logins(&self) -> impl Iterator<Item = (&str, &str)> {
+        let current = self
+            .auth
+            .iter()
+            .map(|auth| (&auth.token, &auth.storage_url));
+        let retired = self.retired.iter().map(|(token, url)| (token, url));
+        current
+            .chain(retired)
+            .map(|(token, url)| (token.expose_secret(), url.as_str()))
+    }
+
+    /// `text` with the storage URLs withheld, and the tokens still to withhold.
+    fn text_and_secrets(&self, text: &str) -> (String, Vec<String>) {
+        let mut text = text.to_string();
+        let mut secrets = Vec::new();
+        for (token, storage_url) in self.logins() {
+            if !storage_url.is_empty() {
+                text = text.replace(storage_url, "[storage]");
+            }
+            secrets.push(token.to_string());
+        }
+        (text, secrets)
+    }
+
+    /// Logs a stopped folder copy. `from` can repeat a session value, so the
+    /// line is withheld too; it is returned so that a test can read it.
+    fn log_stopped_copy(&self, from: &str, copied: usize, total: usize) -> String {
+        let line = self.withhold_session(&format!(
+            "Server copy of {from} stopped after {copied} of {total} objects"
+        ));
+        info!("{line}");
+        line
+    }
+
+    /// [`Self::withhold_session`] over the text an error carries.
+    fn withhold_session_in(&self, error: ProviderError) -> ProviderError {
+        use ProviderError::*;
+        match error {
+            ServerError(m) => ServerError(self.withhold_session(&m)),
+            Other(m) => Other(self.withhold_session(&m)),
+            InvalidPath(m) => InvalidPath(self.withhold_session(&m)),
+            ParseError(m) => ParseError(self.withhold_session(&m)),
+            NotFound(m) => NotFound(self.withhold_session(&m)),
+            AlreadyExists(m) => AlreadyExists(self.withhold_session(&m)),
+            PartialCopy(m) => {
+                let (m, secrets) = self.text_and_secrets(&m);
+                PartialCopy(super::server_copy_progress::partial_copy_without(
+                    &m, &secrets,
+                ))
+            }
+            ConnectionFailed(m) => ConnectionFailed(self.withhold_session(&m)),
+            NetworkError(m) => NetworkError(self.withhold_session(&m)),
+            TransferFailed(m) => TransferFailed(self.withhold_session(&m)),
+            other => other,
+        }
+    }
+
+    /// Whether the object `name` exists: a HEAD that succeeds. A 404 is
+    /// "no"; any other answer is an error, not a guess.
+    async fn object_exists(&mut self, name: &str) -> Result<bool, ProviderError> {
+        let url = self.object_url(name)?;
+        let head = self.swift_request(Method::HEAD, &url, None, &[]).await?;
+        match head.status() {
+            status if status.is_success() => Ok(true),
+            StatusCode::NOT_FOUND => Ok(false),
+            status => Err(ProviderError::ServerError(format!(
+                "Checking {} failed: HTTP {status}",
+                self.withhold_session(name)
+            ))),
+        }
+    }
+
+    /// Whether anything is at `to`: an object of that name, its folder
+    /// marker, or an object under `to/`. A folder copy onto it would merge
+    /// the two and overwrite what they share. A server that ignores the
+    /// listing prefix answers names outside it, which are not counted.
+    async fn destination_is_occupied(&mut self, to: &str) -> Result<bool, ProviderError> {
+        if self.object_exists(to).await? || self.object_exists(&format!("{to}/")).await? {
+            return Ok(true);
+        }
+        let url = format!(
+            "{}/{}?format=json&prefix={}/&limit=1",
+            self.storage_url()?,
+            self.container,
+            urlencoding::encode(to)
+        );
+        let resp = self.swift_request(Method::GET, &url, None, &[]).await?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(ProviderError::ServerError(format!(
+                "Listing {}/ failed: HTTP {status}",
+                self.withhold_session(to)
+            )));
+        }
+        let body = resp.bytes().await.map_http_err(|e| {
+            ProviderError::ServerError(format!(
+                "Listing {}/ failed: {e}",
+                self.withhold_session(to)
+            ))
+        })?;
+        if status == StatusCode::NO_CONTENT || body.iter().all(u8::is_ascii_whitespace) {
+            return Ok(false);
+        }
+        let entries: Vec<ObjectEntry> = serde_json::from_slice(&body).map_err(|e| {
+            ProviderError::ParseError(format!("Listing {}/: {e}", self.withhold_session(to)))
+        })?;
+        let prefix = format!("{to}/");
+        Ok(entries
+            .iter()
+            .filter_map(|entry| entry.name.as_deref())
+            .any(|name| name.starts_with(&prefix)))
+    }
+
+    /// Copy one object, or every object of a folder. Its errors still hold the
+    /// remote names as they are: the caller withholds the session's values.
+    async fn copy_unwithheld(
+        &mut self,
+        from: &str,
+        to: &str,
+        observer: &dyn super::ServerCopyObserver,
+    ) -> Result<(), ProviderError> {
+        // A trailing slash names the folder. Without it, an object of exactly
+        // that name is the file even when a folder shares the name.
+        let names_a_folder = from.len() > 1 && from.ends_with('/');
+        let from_clean = Self::normalize_path(from);
+        let to_clean = Self::normalize_path(to);
+        if !from_clean.is_empty()
+            && (names_a_folder
+                || (!self.object_exists(&from_clean).await?
+                    && self.is_a_folder(&from_clean).await?))
+        {
+            return self
+                .copy_folder_objects(&from_clean, &to_clean, observer)
+                .await;
+        }
+        observer.planned(1, None);
+        if observer.should_stop() {
+            return Err(ProviderError::Cancelled);
+        }
+        let status = self.copy_object(&from_clean, &to_clean).await?;
+        if !status.is_success() {
+            return Err(copy_status_error(status));
+        }
+        observer.object_done(&self.withhold_session(&from_clean), None);
+        Ok(())
+    }
+
+    /// Every object name under `prefix/`, all listing pages, in listing
+    /// order. A page must end past the marker, and every name must be under
+    /// the prefix, as for the recursive delete.
+    async fn names_under(&mut self, prefix: &str) -> Result<Vec<String>, ProviderError> {
+        let base = format!("{}/{}", self.storage_url()?, self.container);
+        let mut names = Vec::new();
+        // A server can repeat a row it already sent, the marker's above all:
+        // copied twice, an object would look like someone else's.
+        let mut seen = std::collections::HashSet::new();
+        let mut marker = String::new();
+        loop {
+            let mut url = format!(
+                "{base}?format=json&prefix={}/&limit=10000",
+                urlencoding::encode(prefix)
+            );
+            if !marker.is_empty() {
+                url.push_str(&format!("&marker={}", urlencoding::encode(&marker)));
+            }
+            let resp = self.swift_request(Method::GET, &url, None, &[]).await?;
+            let status = resp.status();
+            if !status.is_success() {
+                return Err(ProviderError::ServerError(format!(
+                    "Listing {prefix}/ failed: HTTP {status}"
+                )));
+            }
+            let body = resp.bytes().await.map_http_err(|e| {
+                ProviderError::ServerError(format!("Listing {prefix}/ failed: {e}"))
+            })?;
+            if status == StatusCode::NO_CONTENT || body.iter().all(u8::is_ascii_whitespace) {
+                break;
+            }
+            let entries: Vec<ObjectEntry> = serde_json::from_slice(&body)
+                .map_err(|e| ProviderError::ParseError(format!("Listing {prefix}/: {e}")))?;
+            if entries.is_empty() {
+                break;
+            }
+            let page = crate::sync_core::keys_under_prefix(
+                &format!("{prefix}/"),
+                entries.into_iter().filter_map(|entry| entry.name).collect(),
+                "copy",
+            )?;
+            let last = page.last().cloned().unwrap_or_default();
+            if last.as_str() <= marker.as_str() {
+                return Err(ProviderError::ServerError(format!(
+                    "Listing {prefix}/ did not move past {marker}: the copy was not started"
+                )));
+            }
+            names.extend(page.into_iter().filter(|name| seen.insert(name.clone())));
+            marker = last;
+        }
+        Ok(names)
+    }
+
+    /// Copy every object under `from/` to the same name under `to/`, one PUT
+    /// each, after listing them all. Counted for the observer, and stopped
+    /// between objects; a stop or a failure leaves `from` unchanged and says
+    /// how many objects were copied.
+    async fn copy_folder_objects(
+        &mut self,
+        from: &str,
+        to: &str,
+        observer: &dyn super::ServerCopyObserver,
+    ) -> Result<(), ProviderError> {
+        if to == from || to.starts_with(&format!("{from}/")) {
+            return Err(ProviderError::InvalidPath(self.withhold_session(&format!(
+                "Cannot copy {from} into itself ({to})"
+            ))));
+        }
+        if self
+            .destination_is_occupied(to)
+            .await
+            .map_err(|e| self.withhold_session_in(e))?
+        {
+            return Err(ProviderError::AlreadyExists(self.withhold_session(&format!(
+                "{to} already exists, and copying a folder into it would merge the two: nothing was copied"
+            ))));
+        }
+        let mut names = self
+            .names_under(from)
+            .await
+            .map_err(|e| self.withhold_session_in(e))?;
+        if names.is_empty() {
+            // A folder whose marker answers while its listing is still empty
+            // (an eventually consistent listing) is copied as that marker, so
+            // the destination folder exists.
+            let marker = format!("{from}/");
+            if self.object_exists(&marker).await? {
+                names.push(marker);
+            } else {
+                return Err(ProviderError::NotFound(self.withhold_session(from)));
+            }
+        }
+        // A `.` or `..` segment in a name is removed by URL parsing, so the
+        // copy's PUT would write outside `to` (`d/../keep` copied to `e`
+        // lands on `keep`). Every target is checked before the first copy.
+        for name in &names {
+            let target = self.object_url(&format!("{to}/{}", &name[from.len() + 1..]))?;
+            self.validate_request_target(&target)
+                .map_err(|e| self.withhold_session_in(e))?;
+        }
+        let total = names.len();
+        observer.planned(total as u64, None);
+        for (copied, name) in names.iter().enumerate() {
+            if observer.should_stop() {
+                self.log_stopped_copy(from, copied, total);
+                return Err(ProviderError::Cancelled);
+            }
+            let rest = &name[from.len() + 1..];
+            let target = format!("{to}/{rest}");
+            // The emptiness check above does not reserve the destination, and
+            // Swift has no conditional copy (see `copy_object`): each target
+            // is looked at right before its own copy, so an object another
+            // writer put there during the walk is left untouched. Only a
+            // write landing between this look and the PUT is not seen.
+            let (may_be_written, outcome) = match self.object_exists(&target).await {
+                // A Stop pressed during the look ends the walk before this
+                // object is asked for.
+                Ok(false) if observer.should_stop() => {
+                    self.log_stopped_copy(from, copied, total);
+                    return Err(ProviderError::Cancelled);
+                }
+                Ok(false) => match self.copy_object(name, &target).await {
+                    Ok(status) if status.is_success() => (true, Ok(())),
+                    Ok(status) => (
+                        !super::server_copy_progress::write_was_refused(status.as_u16()),
+                        Err(copy_status_error(status)),
+                    ),
+                    Err(error) => (true, Err(error)),
+                },
+                Ok(true) => (
+                    false,
+                    Err(ProviderError::AlreadyExists(format!(
+                        "{target} appeared at the destination while copying, written by someone else, and was left untouched"
+                    ))),
+                ),
+                Err(error) => (false, Err(error)),
+            };
+            // A Stop while a refused request waited is a stop, not a failed
+            // object: the refused write was not sent again.
+            if matches!(outcome, Err(ProviderError::Cancelled)) {
+                self.log_stopped_copy(from, copied, total);
+                return Err(ProviderError::Cancelled);
+            }
+            if let Err(error) = outcome {
+                // Nothing was written when the first object was never sent,
+                // or was refused for certain: the error stands as it is, so a
+                // server that cannot copy (HTTP 501) still lets the copy go
+                // on another way. Any other failure (a 503, a lost answer)
+                // leaves the destination changed, or may have: never retried
+                // another way.
+                if copied == 0 && !may_be_written {
+                    return Err(self.withhold_session_in(error));
+                }
+                return Err(self.withhold_session_in(ProviderError::PartialCopy(format!(
+                    "Copied {copied} of {total} objects of {from} to {to}, then {name} failed: {error}. {from} is unchanged; {to} holds the objects copied so far and possibly objects written there by others, so check it before removing anything or copying again"
+                ))));
+            }
+            observer.object_done(&self.withhold_session(name), None);
+        }
+        Ok(())
+    }
+
     /// Whether a folder is at `name`: Swift has no folders, only objects
     /// named under `name/`. The directory marker `mkdir` writes (`name/`) is
     /// looked at first, with a HEAD: an object reads back right after its
@@ -1135,21 +1496,25 @@ impl SwiftProvider {
             || self.build_request(&method, url, token, extra_headers, make_body),
             &HttpRetryConfig::default(),
         )
-        .await
-        .map_http_err(|e| ProviderError::ConnectionFailed(format!("Request failed: {e}")))?;
+        .await;
+        super::copy_stop::refusal_kept(&resp)?;
+        let resp =
+            resp.map_http_err(|e| ProviderError::ConnectionFailed(format!("Request failed: {e}")))?;
 
         if resp.status() == StatusCode::UNAUTHORIZED {
             // Re-auth and retry once
             self.authenticate().await?;
+            super::copy_stop::stop_if_requested()?;
             self.validate_request_target(url)?;
             let token = self.token()?;
-            send_with_retry_replayable(
+            let sent = send_with_retry_replayable(
                 &self.client,
                 || self.build_request(&method, url, token, extra_headers, make_body),
                 &HttpRetryConfig::default(),
             )
-            .await
-            .map_http_err(|e| ProviderError::ConnectionFailed(format!("Retry failed: {e}")))
+            .await;
+            super::copy_stop::refusal_kept(&sent)?;
+            sent.map_http_err(|e| ProviderError::ConnectionFailed(format!("Retry failed: {e}")))
         } else {
             Ok(resp)
         }
@@ -1278,9 +1643,15 @@ impl SwiftProvider {
             .map_err(|e| ProviderError::ServerError(format!("Manifest JSON failed: {e}")))?;
 
         let headers = vec![("Content-Type".to_string(), "application/json".to_string())];
-        let resp = self
-            .swift_request(Method::PUT, &manifest_url, Some(manifest_json), &headers)
-            .await?;
+        // Every segment is stored: the manifest that makes them a file is not
+        // held back by a Stop, which would leave them as hidden leftovers.
+        let resp = super::copy_stop::finish_anyway(self.swift_request(
+            Method::PUT,
+            &manifest_url,
+            Some(manifest_json),
+            &headers,
+        ))
+        .await?;
         if !resp.status().is_success() {
             return Err(ProviderError::ServerError(format!(
                 "SLO manifest upload failed: HTTP {}",
@@ -1328,7 +1699,7 @@ impl StorageProvider for SwiftProvider {
     }
 
     async fn disconnect(&mut self) -> Result<(), ProviderError> {
-        self.auth = None;
+        self.retire_auth();
         self.connected = false;
         Ok(())
     }
@@ -2020,6 +2391,13 @@ impl StorageProvider for SwiftProvider {
         true
     }
 
+    fn session_values(&self) -> Option<Vec<String>> {
+        let values = self
+            .logins()
+            .flat_map(|(token, url)| [url.to_string(), token.to_string()]);
+        Some(values.collect())
+    }
+
     fn supports_server_side_copy(&self) -> bool {
         true
     }
@@ -2032,27 +2410,23 @@ impl StorageProvider for SwiftProvider {
     }
 
     async fn server_side_copy(&mut self, from: &str, to: &str) -> Result<(), ProviderError> {
-        let from_clean = Self::normalize_path(from);
-        let to_clean = Self::normalize_path(to);
-        let dest_url = self.object_url(&to_clean)?;
-        let copy_from = self.object_reference(&from_clean);
+        self.server_side_copy_observed(from, to, &super::NoopServerCopyObserver)
+            .await
+    }
 
-        let headers = vec![
-            ("X-Copy-From".to_string(), copy_from),
-            ("Content-Length".to_string(), "0".to_string()),
-        ];
-
-        let resp = self
-            .swift_request(Method::PUT, &dest_url, Some(vec![]), &headers)
-            .await?;
-        if resp.status() == StatusCode::CREATED || resp.status().is_success() {
-            Ok(())
-        } else {
-            Err(ProviderError::ServerError(format!(
-                "Server copy failed: HTTP {}",
-                resp.status()
-            )))
-        }
+    /// A folder is a prefix: its objects are copied one `X-Copy-From` PUT
+    /// each, counted and stoppable between objects. One PUT on the folder's
+    /// own name copied only its marker object (or failed 404) and reported
+    /// the folder copied, the defect #1633 fixed on S3.
+    async fn server_side_copy_observed(
+        &mut self,
+        from: &str,
+        to: &str,
+        observer: &dyn super::ServerCopyObserver,
+    ) -> Result<(), ProviderError> {
+        self.copy_unwithheld(from, to, observer)
+            .await
+            .map_err(|e| self.withhold_session_in(e))
     }
 
     /// HEAD {storage_url} -> X-Account-Bytes-Used + X-Account-Meta-Quota-Bytes.
@@ -2144,7 +2518,7 @@ mod tests {
         let (base, server, received) = serve_logged(vec![route]).await;
         let mut p = cleartext_opted_in_provider();
         p.auth = Some(SwiftAuth {
-            token: SecretString::from("t".to_string()),
+            token: SecretString::from("test-token".to_string()),
             storage_url: format!("{base}/v1/AUTH_a"),
             obtained_at: Instant::now(),
         });
@@ -2243,6 +2617,22 @@ mod tests {
                     let from_absent = copy_from
                         .as_deref()
                         .is_some_and(|source| absent.contains(&source));
+                    // A source named NOCOPY is one this server cannot copy;
+                    // BUSY answers 503, DROP closes without an answer.
+                    let unavailable = copy_from
+                        .as_deref()
+                        .is_some_and(|source| source.contains("BUSY"));
+                    let drops = copy_from
+                        .as_deref()
+                        .is_some_and(|source| source.contains("DROP"));
+                    let cannot_copy = copy_from
+                        .as_deref()
+                        .is_some_and(|source| source.contains("NOCOPY"));
+                    // Swift's copy middleware sends the client's conditional
+                    // headers to the GET of the source, which exists: a copy
+                    // with `If-None-Match: *` always answers 304.
+                    let conditional_copy =
+                        copy_from.is_some() && req.headers().contains_key("if-none-match");
                     let body = axum::body::to_bytes(req.into_body(), 1 << 20)
                         .await
                         .unwrap();
@@ -2250,10 +2640,16 @@ mod tests {
                     seen.lock()
                         .unwrap()
                         .push((method.clone(), path.clone(), copy_from, body));
+                    if drops {
+                        panic!("the server took the copy and dropped its answer");
+                    }
                     let status = match method.as_str() {
                         "HEAD" if existing.contains(&path.as_str()) => 200,
                         "HEAD" => 404,
                         "PUT" if from_absent => 404,
+                        "PUT" if cannot_copy => 501,
+                        "PUT" if unavailable => 503,
+                        "PUT" if conditional_copy => 304,
                         "PUT" => 201,
                         "DELETE" => 204,
                         _ => 200,
@@ -2286,7 +2682,7 @@ mod tests {
         tokio::spawn(async move { axum::serve(listener, app).await.ok() });
         let mut p = cleartext_opted_in_provider();
         p.auth = Some(SwiftAuth {
-            token: SecretString::from("t".to_string()),
+            token: SecretString::from("test-token".to_string()),
             storage_url: format!("http://{addr}/v1/AUTH_a"),
             obtained_at: Instant::now(),
         });
@@ -2435,6 +2831,433 @@ mod tests {
             .any(|r| r.0 == "PUT" || r.0 == "DELETE"));
     }
 
+    /// Records what a server copy reports, and stops once `stop_after`
+    /// objects are done.
+    #[derive(Default)]
+    struct CopyRecorder {
+        planned: std::sync::Mutex<Vec<u64>>,
+        done: std::sync::Mutex<Vec<String>>,
+        stop_after: Option<usize>,
+    }
+
+    impl crate::providers::ServerCopyObserver for CopyRecorder {
+        fn planned(&self, objects: u64, _bytes: Option<u64>) {
+            self.planned.lock().unwrap().push(objects);
+        }
+        fn object_done(&self, key: &str, _bytes: Option<u64>) {
+            self.done.lock().unwrap().push(key.to_string());
+        }
+        fn should_stop(&self) -> bool {
+            self.stop_after
+                .is_some_and(|after| self.done.lock().unwrap().len() >= after)
+        }
+    }
+
+    fn folder_listing() -> serde_json::Value {
+        serde_json::json!([
+            { "name": "d/", "bytes": 0 },
+            { "name": "d/a.txt", "bytes": 1 },
+            { "name": "d/sub/b.txt", "bytes": 2 },
+        ])
+    }
+
+    fn copies(log: &StorageLog) -> Vec<(String, Option<String>)> {
+        log.lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.0 == "PUT")
+            .map(|r| (r.1.clone(), r.2.clone()))
+            .collect()
+    }
+
+    /// CodeRabbit on #1752: a Stop pressed while the last target is looked
+    /// at sends no copy for it, and the walk ends as stopped, not copied.
+    #[tokio::test]
+    async fn a_stop_during_the_look_at_a_target_copies_nothing_more() {
+        struct StopAtHead(StorageLog, &'static str);
+        impl crate::providers::ServerCopyObserver for StopAtHead {
+            fn planned(&self, _: u64, _: Option<u64>) {}
+            fn object_done(&self, _: &str, _: Option<u64>) {}
+            fn should_stop(&self) -> bool {
+                let log = self.0.lock().unwrap();
+                log.iter().any(|r| r.0 == "HEAD" && r.1 == self.1)
+            }
+        }
+        let last = "/v1/AUTH_a/my%20box/e/sub/b.txt";
+        let (mut p, log) = provider_on_storage(&["/v1/AUTH_a/my%20box/d/"], folder_listing()).await;
+        let observer = StopAtHead(StorageLog::clone(&log), last);
+        let outcome = p.server_side_copy_observed("/d", "/e", &observer).await;
+        assert!(
+            matches!(outcome, Err(ProviderError::Cancelled)),
+            "{outcome:?}"
+        );
+        let copies = copies(&log);
+        assert_eq!(copies.len(), 2, "{copies:?}");
+        assert!(copies.iter().all(|copy| copy.0 != last), "{copies:?}");
+    }
+
+    /// #1633 follow-up: a folder is a prefix, so its copy is one PUT per
+    /// object, counted; one PUT on the folder's name copied only its marker.
+    #[tokio::test]
+    async fn a_folder_copy_copies_every_object_under_it_and_counts_them() {
+        let (mut p, log) = provider_on_storage(&["/v1/AUTH_a/my%20box/d/"], folder_listing()).await;
+        let recorder = CopyRecorder::default();
+        p.server_side_copy_observed("/d", "/e", &recorder)
+            .await
+            .expect("copy");
+        assert_eq!(
+            copies(&log),
+            vec![
+                (
+                    "/v1/AUTH_a/my%20box/e/".to_string(),
+                    Some("/my%20box/d/".to_string())
+                ),
+                (
+                    "/v1/AUTH_a/my%20box/e/a.txt".to_string(),
+                    Some("/my%20box/d/a.txt".to_string())
+                ),
+                (
+                    "/v1/AUTH_a/my%20box/e/sub/b.txt".to_string(),
+                    Some("/my%20box/d/sub/b.txt".to_string())
+                ),
+            ]
+        );
+        assert_eq!(*recorder.planned.lock().unwrap(), vec![3]);
+        assert_eq!(
+            *recorder.done.lock().unwrap(),
+            vec!["d/", "d/a.txt", "d/sub/b.txt"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stop_halts_a_folder_copy_between_objects() {
+        let (mut p, log) = provider_on_storage(&["/v1/AUTH_a/my%20box/d/"], folder_listing()).await;
+        let recorder = CopyRecorder {
+            stop_after: Some(1),
+            ..Default::default()
+        };
+        let outcome = p.server_side_copy_observed("/d", "/e", &recorder).await;
+        assert!(
+            matches!(outcome, Err(ProviderError::Cancelled)),
+            "{outcome:?}"
+        );
+        assert_eq!(copies(&log).len(), 1);
+        assert!(!log.lock().unwrap().iter().any(|r| r.0 == "DELETE"));
+    }
+
+    #[tokio::test]
+    async fn a_folder_is_not_copied_into_itself() {
+        let (mut p, log) = provider_on_storage(&["/v1/AUTH_a/my%20box/d/"], folder_listing()).await;
+        let outcome = p.server_side_copy("/d", "/d/inner").await;
+        assert!(
+            matches!(outcome, Err(ProviderError::InvalidPath(_))),
+            "{outcome:?}"
+        );
+        assert!(copies(&log).is_empty());
+    }
+
+    /// Quick F10: a listed name with a `..` segment would be copied through
+    /// a PUT URL the parser rewrites, onto an object outside the
+    /// destination. The copy is refused before any object is copied.
+    #[tokio::test]
+    async fn a_folder_copy_refuses_a_name_that_would_land_outside_its_destination() {
+        let listing = serde_json::json!([
+            { "name": "d/a.txt", "bytes": 1 },
+            { "name": "d/../keep", "bytes": 1 },
+        ]);
+        let (mut p, log) = provider_on_storage(&["/v1/AUTH_a/my%20box/d/"], listing).await;
+        let outcome = p.server_side_copy("/d", "/e").await;
+        assert!(
+            matches!(outcome, Err(ProviderError::InvalidPath(_))),
+            "{outcome:?}"
+        );
+        assert!(copies(&log).is_empty());
+    }
+
+    /// CodeRabbit on #1752: an object and a folder that share a name. Without
+    /// a slash the object is copied; with it, the folder.
+    #[tokio::test]
+    async fn an_object_beside_a_same_named_folder_is_copied_as_the_file() {
+        let existing: &[&str] = &["/v1/AUTH_a/my%20box/d", "/v1/AUTH_a/my%20box/d/"];
+        let (mut p, log) = provider_on_storage(existing, folder_listing()).await;
+        p.server_side_copy("/d", "/e").await.expect("file copy");
+        assert_eq!(
+            copies(&log),
+            vec![(
+                "/v1/AUTH_a/my%20box/e".to_string(),
+                Some("/my%20box/d".to_string())
+            )]
+        );
+        let (mut p, log) = provider_on_storage(existing, folder_listing()).await;
+        p.server_side_copy("/d/", "/e").await.expect("folder copy");
+        assert_eq!(copies(&log).len(), 3, "{:?}", copies(&log));
+    }
+
+    /// CodeRabbit on #1752: a folder whose marker answers while its listing
+    /// is still empty is copied as its marker.
+    #[tokio::test]
+    async fn a_folder_with_an_empty_listing_is_copied_as_its_marker() {
+        let (mut p, log) =
+            provider_on_storage(&["/v1/AUTH_a/my%20box/d/"], serde_json::json!([])).await;
+        p.server_side_copy("/d", "/e").await.expect("marker copy");
+        assert_eq!(
+            copies(&log),
+            vec![(
+                "/v1/AUTH_a/my%20box/e/".to_string(),
+                Some("/my%20box/d/".to_string())
+            )]
+        );
+    }
+
+    /// CodeRabbit on #1752: a folder copy onto an occupied destination is
+    /// refused before any object is copied, whether the destination is an
+    /// object or holds objects under it.
+    #[tokio::test]
+    async fn a_folder_copy_onto_an_occupied_destination_copies_nothing() {
+        let (mut p, log) = provider_on_storage(
+            &["/v1/AUTH_a/my%20box/d/", "/v1/AUTH_a/my%20box/e"],
+            folder_listing(),
+        )
+        .await;
+        let outcome = p.server_side_copy("/d", "/e").await;
+        assert!(
+            matches!(outcome, Err(ProviderError::AlreadyExists(_))),
+            "{outcome:?}"
+        );
+        assert!(copies(&log).is_empty());
+
+        let listing = serde_json::json!([
+            { "name": "d/a.txt", "bytes": 1 },
+            { "name": "e/kept.txt", "bytes": 1 },
+        ]);
+        let (mut p, log) = provider_on_storage(&["/v1/AUTH_a/my%20box/d/"], listing).await;
+        let outcome = p.server_side_copy("/d/", "/e").await;
+        assert!(
+            matches!(outcome, Err(ProviderError::AlreadyExists(_))),
+            "{outcome:?}"
+        );
+        assert!(copies(&log).is_empty());
+    }
+
+    /// CodeRabbit on #1752: a failure after some objects were copied is a
+    /// partial copy (never retried another way), and a session token a
+    /// remote name reflects is withheld from its message.
+    #[tokio::test]
+    async fn a_failed_folder_copy_is_partial_and_withholds_the_session_token() {
+        let listing = serde_json::json!([
+            { "name": "d/a.txt", "bytes": 1 },
+            { "name": "d/tok-SECRET-123456", "bytes": 1 },
+        ]);
+        let (mut p, _) = provider_on_storage_without(
+            &["/v1/AUTH_a/my%20box/d/"],
+            listing,
+            &["/my%20box/d/tok-SECRET-123456"],
+        )
+        .await;
+        p.auth.as_mut().unwrap().token = SecretString::from("tok-SECRET-123456".to_string());
+        let outcome = p.server_side_copy("/d", "/e").await;
+        let Err(ProviderError::PartialCopy(message)) = outcome else {
+            panic!("{outcome:?}");
+        };
+        assert!(message.contains("Copied 1 of 2"), "{message}");
+        assert!(!message.contains("tok-SECRET-123456"), "{message}");
+        assert!(!crate::copy_fallback::should_attempt_copy_fallback(
+            &ProviderError::PartialCopy(message)
+        ));
+    }
+
+    /// The look that tells a file from a folder names the source too: a
+    /// session token that name reflects is withheld from its error.
+    #[tokio::test]
+    async fn a_failed_look_at_the_source_withholds_the_session_token() {
+        use crate::providers::copy_stop::fixture;
+        let (base, seen) = fixture::serve(|request, _| {
+            let marker = request.starts_with("HEAD /v1/AUTH_a/c/d/tok-SECRET-123456/ ");
+            fixture::reply(if marker { 403 } else { 404 }, "")
+        })
+        .await;
+        let mut provider = cleartext_opted_in_provider();
+        provider.auth = Some(SwiftAuth {
+            token: SecretString::from("tok-SECRET-123456".to_string()),
+            storage_url: format!("{base}/v1/AUTH_a"),
+            obtained_at: Instant::now(),
+        });
+        provider.container = "c".to_string();
+        let copy = provider.server_side_copy_observed("/d/tok-SECRET-123456", "/e", seen.as_ref());
+        let error = copy.await.unwrap_err().to_string();
+        assert!(error.contains("Looking at d/[REDACTED]/"), "{error}");
+        assert!(!error.contains("tok-SECRET-123456"), "{error}");
+        assert_eq!(seen.count("PUT"), 0);
+    }
+
+    /// The names told to the observer are what a message may show: a session
+    /// token one of them reflects is withheld, for a file and in a folder.
+    #[tokio::test]
+    async fn a_copied_name_that_reflects_the_session_token_is_withheld() {
+        let listing = serde_json::json!([{ "name": "d/tok-SECRET-123456", "bytes": 1 }]);
+        for (existing, from) in [
+            (&["/v1/AUTH_a/my%20box/d/"][..], "/d"),
+            (
+                &["/v1/AUTH_a/my%20box/d/tok-SECRET-123456"][..],
+                "/d/tok-SECRET-123456",
+            ),
+        ] {
+            let (mut p, _) = provider_on_storage(existing, listing.clone()).await;
+            p.auth.as_mut().unwrap().token = SecretString::from("tok-SECRET-123456".to_string());
+            let recorder = CopyRecorder::default();
+            p.server_side_copy_observed(from, "/e", &recorder)
+                .await
+                .unwrap_or_else(|error| panic!("{from}: {error:?}"));
+            assert_eq!(*recorder.done.lock().unwrap(), vec!["d/[REDACTED]"]);
+        }
+    }
+
+    /// CodeRabbit on #1752: TempAuth and Keystone take a token of any length.
+    /// One too short to cut out of a word withholds the text that holds it,
+    /// and a partial copy still says to check the destination.
+    #[tokio::test]
+    async fn a_short_session_token_is_withheld_too() {
+        for token in ["q7Z", "q7Z/x9W"] {
+            let encoded = urlencoding::encode(token).into_owned();
+            let mut p = cleartext_opted_in_provider();
+            p.auth = Some(SwiftAuth {
+                token: SecretString::from(token.to_string()),
+                storage_url: "https://s.example/v1/AUTH_a".to_string(),
+                obtained_at: Instant::now(),
+            });
+            for held in [token, encoded.as_str()] {
+                let text = format!("Looking at d/a{held}b/ failed");
+                let other = p.withhold_session_in(ProviderError::Other(text.clone()));
+                let ProviderError::Other(shown) = other else {
+                    panic!("{other:?}");
+                };
+                assert!(!shown.contains(held), "{shown}");
+                assert!(shown.contains("withheld"), "{shown}");
+                let partial = p.withhold_session_in(ProviderError::PartialCopy(text));
+                let ProviderError::PartialCopy(shown) = partial else {
+                    panic!("{partial:?}");
+                };
+                assert!(!shown.contains(held), "{shown}");
+                assert!(shown.contains("check the destination"), "{shown}");
+            }
+            let kept = p.withhold_session("Looking at d/plain/ failed");
+            assert_eq!(kept, "Looking at d/plain/ failed");
+        }
+    }
+
+    /// The same through a real folder copy: the name of the object that
+    /// failed reflects a short token.
+    #[tokio::test]
+    async fn a_failed_folder_copy_withholds_a_short_session_token() {
+        let listing = serde_json::json!([
+            { "name": "d/a.txt", "bytes": 1 },
+            { "name": "d/q7Z", "bytes": 1 },
+        ]);
+        let (mut p, _) =
+            provider_on_storage_without(&["/v1/AUTH_a/my%20box/d/"], listing, &["/my%20box/d/q7Z"])
+                .await;
+        p.auth.as_mut().unwrap().token = SecretString::from("q7Z".to_string());
+        let outcome = p.server_side_copy("/d", "/e").await;
+        let Err(ProviderError::PartialCopy(message)) = outcome else {
+            panic!("{outcome:?}");
+        };
+        assert!(!message.contains("q7Z"), "{message}");
+        assert!(message.contains("check the destination"), "{message}");
+    }
+
+    /// CodeRabbit on #1752: a server that refuses the first object (HTTP
+    /// 501) wrote nothing, so the refusal stands as it is and the copy can
+    /// go on another way; a refusal after an object was copied is partial.
+    #[tokio::test]
+    async fn a_refused_first_object_keeps_the_fallback_open() {
+        let listing = serde_json::json!([
+            { "name": "d/NOCOPY-a.txt", "bytes": 1 },
+            { "name": "d/b.txt", "bytes": 1 },
+        ]);
+        let (mut p, log) = provider_on_storage(&["/v1/AUTH_a/my%20box/d/"], listing).await;
+        let error = p.server_side_copy("/d", "/e").await.unwrap_err();
+        assert!(
+            matches!(error, ProviderError::ServerError(ref m) if m.contains("501")),
+            "{error:?}"
+        );
+        assert!(crate::copy_fallback::should_attempt_copy_fallback(&error));
+        let puts = log.lock().unwrap().iter().filter(|r| r.0 == "PUT").count();
+        assert_eq!(puts, 1);
+        let listing = serde_json::json!([
+            { "name": "d/a.txt", "bytes": 1 },
+            { "name": "d/NOCOPY-b.txt", "bytes": 1 },
+        ]);
+        let (mut p, _) = provider_on_storage(&["/v1/AUTH_a/my%20box/d/"], listing).await;
+        let error = p.server_side_copy("/d", "/e").await.unwrap_err();
+        assert!(matches!(error, ProviderError::PartialCopy(_)), "{error:?}");
+        assert!(!crate::copy_fallback::should_attempt_copy_fallback(&error));
+    }
+
+    /// CodeRabbit on #1752: a first object answered with a 503, or not
+    /// answered at all, may have been written: `copied == 0` alone does not
+    /// open the fallback, and the message says to check the destination.
+    #[tokio::test]
+    async fn a_first_object_that_may_be_written_is_a_partial_copy() {
+        for name in ["d/BUSY.txt", "d/DROP.txt"] {
+            let listing = serde_json::json!([{ "name": name, "bytes": 1 }]);
+            let (mut p, _) = provider_on_storage(&["/v1/AUTH_a/my%20box/d/"], listing).await;
+            let error = p.server_side_copy("/d", "/e").await.unwrap_err();
+            assert!(
+                matches!(error, ProviderError::PartialCopy(ref m) if m.contains("Copied 0 of 1")),
+                "{name}: {error:?}"
+            );
+            assert!(!crate::copy_fallback::should_attempt_copy_fallback(&error));
+        }
+    }
+
+    /// CodeRabbit on #1752: the emptiness check does not reserve the
+    /// destination, so each target is looked at right before its copy: an
+    /// object another writer put there meanwhile is left untouched, and the
+    /// message does not ask to remove the destination wholesale. The look is
+    /// a HEAD, not `If-None-Match: *`, which fails every copy on Swift.
+    #[tokio::test]
+    async fn a_folder_copy_never_overwrites_an_object_that_appeared_meanwhile() {
+        let listing = serde_json::json!([
+            { "name": "d/a.txt", "bytes": 1 },
+            { "name": "d/b.txt", "bytes": 1 },
+        ]);
+        let (mut p, log) = provider_on_storage(
+            &["/v1/AUTH_a/my%20box/d/", "/v1/AUTH_a/my%20box/e/b.txt"],
+            listing.clone(),
+        )
+        .await;
+        let outcome = p.server_side_copy("/d", "/e").await;
+        let Err(ProviderError::PartialCopy(message)) = outcome else {
+            panic!("{outcome:?}");
+        };
+        assert!(message.contains("Copied 1 of 2"), "{message}");
+        assert!(message.contains("left untouched"), "{message}");
+        assert!(!message.contains("remove e"), "{message}");
+        assert!(
+            message.contains("check it before removing anything"),
+            "{message}"
+        );
+        let puts: Vec<String> = log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.0 == "PUT")
+            .map(|r| r.1.clone())
+            .collect();
+        assert_eq!(puts, vec!["/v1/AUTH_a/my%20box/e/a.txt"]);
+        let (mut p, log) = provider_on_storage(
+            &["/v1/AUTH_a/my%20box/d/", "/v1/AUTH_a/my%20box/e/a.txt"],
+            listing,
+        )
+        .await;
+        let error = p.server_side_copy("/d", "/e").await.unwrap_err();
+        assert!(
+            matches!(error, ProviderError::AlreadyExists(ref m) if m.contains("left untouched")),
+            "{error:?}"
+        );
+        assert!(log.lock().unwrap().iter().all(|r| r.0 != "PUT"));
+    }
+
     #[tokio::test]
     async fn server_side_copy_sends_an_encoded_source() {
         let (mut p, log) = provider_on_storage(&[], serde_json::json!([])).await;
@@ -2540,7 +3363,7 @@ mod tests {
         tokio::spawn(async move { axum::serve(listener, app).await.ok() });
         let mut p = cleartext_opted_in_provider();
         p.auth = Some(SwiftAuth {
-            token: SecretString::from("t".to_string()),
+            token: SecretString::from("test-token".to_string()),
             storage_url: format!("http://{addr}/v1/AUTH_a"),
             obtained_at: Instant::now(),
         });
@@ -2638,7 +3461,7 @@ mod tests {
         tokio::spawn(async move { axum::serve(listener, app).await.ok() });
         let mut p = cleartext_opted_in_provider();
         p.auth = Some(SwiftAuth {
-            token: SecretString::from("t".to_string()),
+            token: SecretString::from("test-token".to_string()),
             storage_url: format!("http://{addr}/v1/AUTH_a"),
             obtained_at: Instant::now(),
         });
@@ -2770,7 +3593,7 @@ mod tests {
         tokio::spawn(async move { axum::serve(listener, app).await.ok() });
         let mut p = cleartext_opted_in_provider();
         p.auth = Some(SwiftAuth {
-            token: SecretString::from("t".to_string()),
+            token: SecretString::from("test-token".to_string()),
             storage_url: format!("http://{addr}/v1/AUTH_a"),
             obtained_at: Instant::now(),
         });
@@ -2853,7 +3676,7 @@ mod tests {
         tokio::spawn(async move { axum::serve(listener, app).await.ok() });
         let mut p = cleartext_opted_in_provider();
         p.auth = Some(SwiftAuth {
-            token: SecretString::from("t".to_string()),
+            token: SecretString::from("test-token".to_string()),
             storage_url: format!("http://{addr}/v1/AUTH_a"),
             obtained_at: Instant::now(),
         });
@@ -2903,7 +3726,7 @@ mod tests {
         tokio::spawn(async move { axum::serve(listener, app).await.ok() });
         let mut p = cleartext_opted_in_provider();
         p.auth = Some(SwiftAuth {
-            token: SecretString::from("t".to_string()),
+            token: SecretString::from("test-token".to_string()),
             storage_url: format!("http://{addr}/v1/AUTH_a"),
             obtained_at: Instant::now(),
         });
@@ -2943,7 +3766,7 @@ mod tests {
         tokio::spawn(async move { axum::serve(listener, app).await.ok() });
         let mut p = cleartext_opted_in_provider();
         p.auth = Some(SwiftAuth {
-            token: SecretString::from("t".to_string()),
+            token: SecretString::from("test-token".to_string()),
             storage_url: format!("http://{addr}/v1/AUTH_a"),
             obtained_at: Instant::now(),
         });
@@ -3022,7 +3845,7 @@ mod tests {
         tokio::spawn(async move { axum::serve(listener, app).await.ok() });
         let mut p = cleartext_opted_in_provider();
         p.auth = Some(SwiftAuth {
-            token: SecretString::from("t".to_string()),
+            token: SecretString::from("test-token".to_string()),
             storage_url: format!("http://{addr}/v1/AUTH_a"),
             obtained_at: Instant::now(),
         });
@@ -3092,7 +3915,7 @@ mod tests {
         tokio::spawn(async move { axum::serve(listener, app).await.ok() });
         let mut p = cleartext_opted_in_provider();
         p.auth = Some(SwiftAuth {
-            token: SecretString::from("t".to_string()),
+            token: SecretString::from("test-token".to_string()),
             storage_url: format!("http://{addr}/v1/AUTH_a"),
             obtained_at: Instant::now(),
         });
@@ -3149,7 +3972,7 @@ mod tests {
             tokio::spawn(async move { axum::serve(listener, app).await.ok() });
             let mut p = cleartext_opted_in_provider();
             p.auth = Some(SwiftAuth {
-                token: SecretString::from("t".to_string()),
+                token: SecretString::from("test-token".to_string()),
                 storage_url: format!("http://{addr}/v1/AUTH_a"),
                 obtained_at: Instant::now(),
             });
@@ -3297,7 +4120,7 @@ mod tests {
     #[test]
     fn swift_auth_is_valid_within_ttl() {
         let auth = SwiftAuth {
-            token: SecretString::from("t".to_string()),
+            token: SecretString::from("test-token".to_string()),
             storage_url: "https://obj.example.com/v1/AUTH_a".to_string(),
             obtained_at: Instant::now(),
         };
@@ -3474,7 +4297,7 @@ mod tests {
     fn token_bearing_requests_stay_on_authenticated_storage_origin() {
         let mut p = test_provider();
         p.auth = Some(SwiftAuth {
-            token: SecretString::from("t".to_string()),
+            token: SecretString::from("test-token".to_string()),
             storage_url: "https://objects.example.net/v1/AUTH_a".to_string(),
             obtained_at: Instant::now(),
         });
@@ -3646,5 +4469,312 @@ mod tests {
             url.starts_with("http://swiftproxy.acs.ai.net:8080/"),
             "got {url}"
         );
+    }
+
+    /// A Stop pressed during the login that follows a 401 does not send the
+    /// copy again; without one it is sent again.
+    #[tokio::test]
+    async fn a_stop_during_a_new_login_sends_no_copy() {
+        use crate::providers::copy_stop::{fixture, stoppable};
+        for (stop_on, sent) in [(None, 2), (Some("/auth/v1.0"), 1)] {
+            let base = std::sync::Arc::new(std::sync::OnceLock::<String>::new());
+            let storage = std::sync::Arc::clone(&base);
+            let (origin, seen) = fixture::serve(move |request, nth| {
+                if request.contains("/auth/v1.0") {
+                    let mut answer = fixture::reply(200, "");
+                    let url = format!("{}/v1/AUTH_a", storage.get().unwrap());
+                    let headers = answer.headers_mut();
+                    headers.insert("x-storage-url", url.parse().unwrap());
+                    headers.insert("x-auth-token", "new".parse().unwrap());
+                    return answer;
+                }
+                if request.starts_with("PUT") || request.starts_with("COPY") {
+                    return fixture::reply(if nth == 1 { 401 } else { 201 }, "");
+                }
+                if request.starts_with("HEAD") {
+                    return fixture::reply(200, "");
+                }
+                fixture::reply(200, "[]")
+            })
+            .await;
+            base.set(origin.clone()).unwrap();
+            let mut provider = cleartext_opted_in_provider();
+            provider.config.auth_url = origin.clone();
+            provider.auth = Some(SwiftAuth {
+                token: SecretString::from("old".to_string()),
+                storage_url: format!("{origin}/v1/AUTH_a"),
+                obtained_at: Instant::now(),
+            });
+            provider.container = "c".to_string();
+            seen.stop_on(stop_on);
+            let copy = provider.server_side_copy("/a.txt", "/b.txt");
+            let outcome = stoppable(seen.as_ref(), copy).await;
+            assert_eq!(
+                seen.count("PUT ") + seen.count("COPY "),
+                sent,
+                "{outcome:?}"
+            );
+            assert_eq!(
+                matches!(outcome, Err(ProviderError::Cancelled)),
+                sent == 1,
+                "{outcome:?}"
+            );
+        }
+    }
+
+    /// A Stop while a refused object of a folder waits to be sent again ends
+    /// the walk as stopped, not as a partial copy, on the first object and on
+    /// a later one, and the object is not sent again.
+    #[tokio::test]
+    async fn a_stop_during_a_refused_object_of_a_folder_is_a_stop() {
+        use crate::providers::copy_stop::{fixture, stoppable};
+        for (refused, sent) in [
+            ("PUT /v1/AUTH_a/c/e/a.txt", 1),
+            ("PUT /v1/AUTH_a/c/e/b.txt", 2),
+        ] {
+            let (base, seen) = fixture::serve(move |request, _| {
+                if request.starts_with("HEAD") {
+                    return fixture::reply(404, "");
+                }
+                if request.starts_with("PUT") {
+                    return fixture::reply(if request.contains(refused) { 429 } else { 201 }, "");
+                }
+                let source = request.contains("prefix=d") && !request.contains("marker=");
+                fixture::reply(
+                    200,
+                    if source {
+                        r#"[{"name":"d/a.txt","bytes":1},{"name":"d/b.txt","bytes":1}]"#
+                    } else {
+                        "[]"
+                    },
+                )
+            })
+            .await;
+            let mut provider = cleartext_opted_in_provider();
+            provider.auth = Some(SwiftAuth {
+                token: SecretString::from("test-token".to_string()),
+                storage_url: format!("{base}/v1/AUTH_a"),
+                obtained_at: Instant::now(),
+            });
+            provider.container = "c".to_string();
+            seen.stop_on(Some(refused));
+            let copy = provider.server_side_copy_observed("/d", "/e", seen.as_ref());
+            let outcome = stoppable(seen.as_ref(), copy).await;
+            assert!(
+                matches!(outcome, Err(ProviderError::Cancelled)),
+                "{outcome:?}"
+            );
+            assert_eq!(seen.count("PUT"), sent);
+        }
+    }
+
+    /// Once every segment is stored, a Stop does not keep back the manifest
+    /// that makes them a file, also when it is refused at first.
+    #[tokio::test]
+    async fn a_stop_after_the_segments_still_writes_the_manifest() {
+        use crate::providers::copy_stop::{fixture, stoppable};
+        let (base, seen) = fixture::serve(|request, nth| {
+            let refused = request.contains("multipart-manifest=put") && nth == 1;
+            fixture::reply(if refused { 429 } else { 201 }, "")
+        })
+        .await;
+        {
+            let mut provider = cleartext_opted_in_provider();
+            provider.auth = Some(SwiftAuth {
+                token: SecretString::from("test-token".to_string()),
+                storage_url: format!("{base}/v1/AUTH_a"),
+                obtained_at: Instant::now(),
+            });
+            provider.container = "c".to_string();
+            let local = tempfile::NamedTempFile::new().unwrap();
+            std::fs::write(local.path(), b"x").unwrap();
+            seen.stop_on(Some("multipart-manifest=put"));
+            let upload = provider.upload_slo(local.path().to_str().unwrap(), "/big.bin", None);
+            stoppable(seen.as_ref(), upload).await.expect("uploaded");
+            assert_eq!(seen.count("multipart-manifest=put"), 2);
+        }
+    }
+
+    /// The same when the object is refused after a renewed login: the walk
+    /// ends as stopped, although an object was already copied.
+    #[tokio::test]
+    async fn a_stop_during_an_object_refused_after_a_new_login_is_a_stop() {
+        use crate::providers::copy_stop::{fixture, stoppable};
+        use std::sync::{Arc, OnceLock};
+        let shared = Arc::new(OnceLock::<(String, Arc<fixture::Seen>)>::new());
+        let server = Arc::clone(&shared);
+        let (origin, seen) = fixture::serve(move |request, nth| {
+            let (origin, seen) = server.get().unwrap();
+            if request.contains("/auth/v1.0") {
+                let mut answer = fixture::reply(200, "");
+                let headers = answer.headers_mut();
+                headers.insert(
+                    "x-storage-url",
+                    format!("{origin}/v1/AUTH_a").parse().unwrap(),
+                );
+                headers.insert("x-auth-token", "new".parse().unwrap());
+                return answer;
+            }
+            if request.starts_with("PUT /v1/AUTH_a/c/e/b.txt") {
+                if nth == 1 {
+                    return fixture::reply(401, "");
+                }
+                seen.press_stop();
+                return fixture::reply(429, "");
+            }
+            if request.starts_with("PUT") {
+                return fixture::reply(201, "");
+            }
+            if request.starts_with("HEAD") {
+                return fixture::reply(404, "");
+            }
+            let source = request.contains("prefix=d") && !request.contains("marker=");
+            fixture::reply(
+                200,
+                if source {
+                    r#"[{"name":"d/a.txt","bytes":1},{"name":"d/b.txt","bytes":1}]"#
+                } else {
+                    "[]"
+                },
+            )
+        })
+        .await;
+        assert!(shared.set((origin.clone(), Arc::clone(&seen))).is_ok());
+        let mut provider = cleartext_opted_in_provider();
+        provider.config.auth_url = origin.clone();
+        provider.auth = Some(SwiftAuth {
+            token: SecretString::from("old".to_string()),
+            storage_url: format!("{origin}/v1/AUTH_a"),
+            obtained_at: Instant::now(),
+        });
+        provider.container = "c".to_string();
+        let copy = provider.server_side_copy_observed("/d", "/e", seen.as_ref());
+        let outcome = stoppable(seen.as_ref(), copy).await;
+        assert!(
+            matches!(outcome, Err(ProviderError::Cancelled)),
+            "{outcome:?}"
+        );
+        assert_eq!(seen.count("PUT /v1/AUTH_a/c/e/b.txt"), 2);
+    }
+
+    /// CodeRabbit on #1752: the token of a login renewed during the session is
+    /// still withheld, from what is shown, from the values an event checks and
+    /// from the log of a stopped copy.
+    #[tokio::test]
+    async fn a_retired_session_token_stays_withheld() {
+        let mut provider = cleartext_opted_in_provider();
+        for token in ["tok-OLD-123456", "tok-OLD-123456", "tok-NEW-123456"] {
+            provider.retire_auth();
+            provider.auth = Some(SwiftAuth {
+                token: SecretString::from(token.to_string()),
+                storage_url: format!("http://h/{token}"),
+                obtained_at: Instant::now(),
+            });
+        }
+        assert_eq!(provider.retired.len(), 1);
+        for token in ["tok-OLD-123456", "tok-NEW-123456"] {
+            let shown = provider.withhold_session(&format!("d/{token} failed"));
+            assert_eq!(shown, "d/[REDACTED] failed");
+            let line = provider.log_stopped_copy(&format!("d/{token}"), 1, 2);
+            assert!(!line.contains(token), "{line}");
+            let values = provider.session_values().unwrap();
+            assert!(values.contains(&token.to_string()));
+        }
+        provider.disconnect().await.unwrap();
+        let shown = provider.withhold_session("d/tok-NEW-123456");
+        assert_eq!(shown, "d/[REDACTED]");
+    }
+
+    /// A new login during a copy retires the old token by itself.
+    #[tokio::test]
+    async fn a_renewed_login_retires_the_token_before_it() {
+        use crate::providers::copy_stop::fixture;
+        let (origin, _) = fixture::serve(|_, _| {
+            let mut answer = fixture::reply(200, "");
+            let headers = answer.headers_mut();
+            headers.insert("x-storage-url", "http://127.0.0.1/v1/a".parse().unwrap());
+            headers.insert("x-auth-token", "tok-NEW-123456".parse().unwrap());
+            answer
+        })
+        .await;
+        let mut provider = cleartext_opted_in_provider();
+        provider.auth = Some(SwiftAuth {
+            token: SecretString::from("tok-OLD-123456".to_string()),
+            storage_url: format!("{origin}/v1/AUTH_a"),
+            obtained_at: Instant::now(),
+        });
+        provider.auth_tempauth_v1(&origin).await.expect("login");
+        assert_eq!(
+            provider.withhold_session("tok-OLD-123456 tok-NEW-123456"),
+            "[REDACTED] [REDACTED]"
+        );
+    }
+
+    /// The same for a Keystone login (CodeRabbit on #1752).
+    #[tokio::test]
+    async fn a_renewed_keystone_login_retires_the_token_before_it() {
+        use crate::providers::copy_stop::fixture;
+        let (origin, _) = fixture::serve(|_, _| {
+            fixture::reply(
+                200,
+                r#"{"access":{"token":{"id":"tok-NEW-123456"},"serviceCatalog":[{"type":"object-store","endpoints":[{"publicURL":"http://127.0.0.1/v1/AUTH_a"}]}]}}"#,
+            )
+        })
+        .await;
+        let mut provider = cleartext_opted_in_provider();
+        provider.auth = Some(SwiftAuth {
+            token: SecretString::from("tok-OLD-123456".to_string()),
+            storage_url: format!("{origin}/v1/AUTH_a"),
+            obtained_at: Instant::now(),
+        });
+        provider.auth_keystone_v2(&origin).await.expect("login");
+        assert_eq!(
+            provider.withhold_session("tok-OLD-123456 tok-NEW-123456"),
+            "[REDACTED] [REDACTED]"
+        );
+        let values = provider.session_values().expect("session values");
+        for token in ["tok-OLD-123456", "tok-NEW-123456"] {
+            assert!(values.iter().any(|value| value == token), "{token}");
+        }
+    }
+
+    /// CodeRabbit on #1752: a page that repeats the row of its marker does not
+    /// make the copy meet its own object and stop there.
+    #[tokio::test]
+    async fn a_repeated_listing_row_is_copied_once() {
+        use crate::providers::copy_stop::fixture;
+        let (base, seen) = fixture::serve(|request, nth| {
+            if request.starts_with("HEAD") {
+                // The look before each write: there once it was written.
+                let written = nth > 1 && request.contains("/c/e/");
+                return fixture::reply(if written { 200 } else { 404 }, "");
+            }
+            if request.starts_with("PUT") {
+                return fixture::reply(201, "");
+            }
+            let page = if !request.contains("prefix=d") || request.contains("marker=d%2Fc") {
+                "[]"
+            } else if request.contains("marker=d%2Fb") {
+                r#"[{"name":"d/b","bytes":1},{"name":"d/c","bytes":1}]"#
+            } else {
+                r#"[{"name":"d/a","bytes":1},{"name":"d/b","bytes":1}]"#
+            };
+            fixture::reply(200, page)
+        })
+        .await;
+        let mut provider = cleartext_opted_in_provider();
+        provider.auth = Some(SwiftAuth {
+            token: SecretString::from("test-token".to_string()),
+            storage_url: format!("{base}/v1/AUTH_a"),
+            obtained_at: Instant::now(),
+        });
+        provider.container = "c".to_string();
+        provider
+            .server_side_copy_observed("/d", "/e", seen.as_ref())
+            .await
+            .expect("copied");
+        for name in ["a", "b", "c"] {
+            assert_eq!(seen.count(&format!("PUT /v1/AUTH_a/c/e/{name}")), 1);
+        }
     }
 }

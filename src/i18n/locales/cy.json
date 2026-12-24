@@ -709,6 +709,8 @@
             "pasteFromAnotherServer": "Heb ludo: cafodd y ffeiliau hyn eu torri neu eu copïo ar weinydd, cyfrif neu droshaen amgryptiedig nad yw'n weithredol nawr. Ewch yn ôl i'w dab, yna gludwch eto.",
             "resumeConnectConfirm_one": "Cysylltu â \"{name}\" ac ailgychwyn {count} trosglwyddiad?",
             "resumeConnectConfirm_many": "Cysylltu â \"{name}\" ac ailgychwyn {count} o drosglwyddiadau?",
+            "badgeServerCopy": "COPI GWEINYDD",
+            "serverCopyObjectsProgress": "Gwrthrychau: {done}/{total}",
             "resumeEndedByUnlock": "Cafodd yr ap ei ddatgloi neu cafodd y cyfrif ei newid wrth i'r trosglwyddiadau gael eu hailddechrau. Ni chychwynnwyd y rhai sy'n weddill. Ailddechreuwch nhw eto."
         },
         "settings": {
@@ -1671,7 +1673,8 @@
             "saveOnAnotherServer": "Heb gadw: agorwyd y ffeil hon o weinydd, cyfrif neu droshaen amgryptiedig nad yw'n weithredol nawr. Ewch yn ôl i'w dab, yna cadwch eto.",
             "openedOnAnotherServer": "Heb ei agor: newidiodd y gweinydd tra oedd y ffeil yn cael ei darllen. Agorwch hi eto.",
             "remoteTargetChanged": "Ni newidiwyd dim: mae'r gweinydd, y cyfrif neu'r troshaen wedi'i amgryptio wedi newid ers i'r weithred ddechrau, neu mae'n dal i ailgysylltu. Ceisiwch eto ar y cysylltiad cyfredol.",
-            "connectEarlierNotStopped": "Nid oedd modd atal ymgais cysylltu gynharach ac mae'n dal i redeg, felly ni ddechreuwyd y cysylltiad hwn. Ceisiwch eto pan fydd wedi gorffen."
+            "connectEarlierNotStopped": "Nid oedd modd atal ymgais cysylltu gynharach ac mae'n dal i redeg, felly ni ddechreuwyd y cysylltiad hwn. Ceisiwch eto pan fydd wedi gorffen.",
+            "copyStopped": "Copïo wedi'i atal"
         },
         "about": {
             "tagline": "Mwy na FTP. Pecyn datblygu cyflawn.",
@@ -1984,7 +1987,9 @@
             "download_details": "({size} mewn {seconds}e)",
             "transfer_details": "({size} mewn {time})",
             "download_error_reason": "[Lleol] Methodd lawrlwytho {filename}: {reason}",
-            "upload_error_reason": "[Pell] Methodd uwchlwytho {filename}: {reason}"
+            "upload_error_reason": "[Pell] Methodd uwchlwytho {filename}: {reason}",
+            "servercopy_start": "[Copi pell] Yn copïo {source} i {dest}",
+            "servercopy_progress": "[Copi pell] Yn copïo {source} i {dest} (gwrthrychau: {done}/{total})"
         },
         "protocol": {
             "selectProtocol": "Dewis protocol...",
