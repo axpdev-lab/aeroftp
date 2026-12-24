@@ -7,6 +7,8 @@ import app from '../App.tsx?raw';
 import { GuiError } from '../gui/errors';
 import { QueuedTargetChangedError } from './queuedTarget';
 import { isTargetChangedRefusal } from './targetChanged';
+import { normCryptScope } from './cryptScope';
+import { refusalFor } from './overlayRefusal';
 
 // The production functions behind AeroAgent's gui_run, on a backend that
 // checks a target only when the command names one, as the Rust side does.
@@ -75,6 +77,12 @@ function scope(server: ReturnType<typeof backend>, more: Record<string, unknown>
 }
 type Navigate = (path: string, protocol?: string, plain?: boolean, target?: number, moved?: (target: number) => void) => Promise<string | null>;
 type Disconnect = (reason?: string, target?: number) => Promise<boolean>;
+
+/** The navigation, with the production function that puts a tab's overlay back. */
+async function navigation(names: Record<string, unknown>): Promise<Navigate> {
+    const all = { getEnabledProfileOverlay: async () => ({ kind: 'aerocrypt', anchor: '/enc' }), normCryptScope, refusalFor, overlayRefusalRef: { current: null }, ...names };
+    return load<Navigate>('changeRemoteDirectory', { ...all, reopenTabOverlay: await load('reopenTabOverlay', all) });
+}
 
 /** The server has no such folder; everything else answers. */
 const missing = (server: ReturnType<typeof backend>, gone: string) => async (command: string, args?: { path?: string }) => {
@@ -196,7 +204,7 @@ describe('a gui_run of AeroAgent on a connection that is no longer the one of it
 
         it('follows the target its own step moved', async () => {
             const server = backend();
-            const navigate = await load<Navigate>('changeRemoteDirectory', scope(server, leaving));
+            const navigate = await navigation(scope(server, leaving));
             const moved = vi.fn();
             expect(await navigate('/a', undefined, false, 4, moved)).toBe('/a');
             expect(moved).toHaveBeenCalledExactlyOnceWith(5);
@@ -206,7 +214,7 @@ describe('a gui_run of AeroAgent on a connection that is no longer the one of it
         it('puts the overlay back when the folder does not exist, and stays on its connection', async () => {
             const server = backend();
             const unlock = vi.fn(async (_id: string, _current: () => boolean, generation?: number) => { server.open.epoch += 2; return { vaultId: 'v', prefix: 'aerocrypt_provider', generation, guiTarget: server.open.epoch }; });
-            const navigate = await load<Navigate>('changeRemoteDirectory', scope(server, {
+            const navigate = await navigation(scope(server, {
                 ...leaving, sessions: [{ id: 's', savedServerId: 'p' }], activeSessionId: 's', invoke: missing(server, '/gone'), maybeAutoUnlockProfileOverlay: unlock }));
             const moved = vi.fn();
             expect(await navigate('/gone', undefined, false, 4, moved)).toBeNull();
@@ -218,7 +226,7 @@ describe('a gui_run of AeroAgent on a connection that is no longer the one of it
 
         it('does not go on with an overlay somebody put there right after its own step', async () => {
             const server = backend();
-            const navigate = await load<Navigate>('changeRemoteDirectory', scope(server, {
+            const navigate = await navigation(scope(server, {
                 ...leaving, invoke: async (command: string, args?: object) => {
                     const answer = await server.invoke(command, args);
                     // The same connection, another overlay on it.
@@ -232,7 +240,7 @@ describe('a gui_run of AeroAgent on a connection that is no longer the one of it
 
         it('stays on the target it left when the overlay does not come back', async () => {
             const server = backend();
-            const navigate = await load<Navigate>('changeRemoteDirectory', scope(server, { ...leaving, sessions: [{ id: 's', savedServerId: 'p' }], activeSessionId: 's',
+            const navigate = await navigation(scope(server, { ...leaving, sessions: [{ id: 's', savedServerId: 'p' }], activeSessionId: 's',
                 invoke: missing(server, '/gone'), maybeAutoUnlockProfileOverlay: async () => null }));
             const moved = vi.fn();
             expect(await navigate('/gone', undefined, false, 4, moved)).toBeNull();
@@ -243,7 +251,7 @@ describe('a gui_run of AeroAgent on a connection that is no longer the one of it
         it('follows the target of an overlay that came back and could not be placed', async () => {
             const server = backend();
             const unlock = async (_id: string, _current: () => boolean, _generation?: number, targetLeft?: (left: number) => void) => { server.open.epoch += 2; targetLeft?.(server.open.epoch); return null; };
-            const navigate = await load<Navigate>('changeRemoteDirectory', scope(server, { ...leaving, sessions: [{ id: 's', savedServerId: 'p' }], activeSessionId: 's',
+            const navigate = await navigation(scope(server, { ...leaving, sessions: [{ id: 's', savedServerId: 'p' }], activeSessionId: 's',
                 invoke: missing(server, '/gone'), maybeAutoUnlockProfileOverlay: unlock }));
             const moved = vi.fn();
             expect(await navigate('/gone', undefined, false, 4, moved)).toBeNull();
@@ -252,9 +260,57 @@ describe('a gui_run of AeroAgent on a connection that is no longer the one of it
             expect(server.done).toEqual(['provider_clear_crypt_overlay', 'provider_change_dir']);
         });
 
+        describe('when the overlay does not come back', () => {
+            /** A tab on `/enc`, asked for a folder that does not exist, with what the page shows afterwards. */
+            async function afterFailure(tab: { savedServerId?: string }, bound: object | null, unlock: () => Promise<object | null>, reason?: object) {
+                const server = backend();
+                const page = {
+                    aeroCrypt: 'open' as string | null, rclone: null as string | null, owner: {} as object | null, decrypting: false, pending: 'p' as string | null, locked: null as object | null,
+                    session: { id: 's', cryptOverlayKind: 'aerocrypt', ...tab },
+                };
+                const lockSessionCryptOverlay = vi.fn();
+                const maybeAutoUnlockProfileOverlay = vi.fn(async () => { page.decrypting = true; return unlock(); });
+                const navigate = await navigation(scope(server, {
+                    ...leaving, sessions: [page.session], activeSessionId: 's', invoke: missing(server, '/gone'), maybeAutoUnlockProfileOverlay, lockSessionCryptOverlay,
+                    getEnabledProfileOverlay: async () => bound, overlayRefusalRef: { current: reason ?? null },
+                    setAeroCryptVaultId: (id: string | null) => { page.aeroCrypt = id; }, setRcloneCryptVaultId: (id: string | null) => { page.rclone = id; },
+                    setCryptOverlayOwner: (owner: object | null) => { page.owner = owner; }, setOverlayDecrypting: (on: boolean) => { page.decrypting = on; },
+                    setPendingOverlayUnlock: (id: string | null) => { page.pending = id; }, setLockedOverlayProfile: (locked: object | null) => { page.locked = locked; },
+                }));
+                expect(await navigate('/gone')).toBeNull();
+                return { page, lockSessionCryptOverlay, maybeAutoUnlockProfileOverlay };
+            }
+            const shut = { aeroCrypt: null, rclone: null, owner: null, decrypting: false, pending: null };
+
+            it('shows it locked, with the banner, and not as open', async () => {
+                const { page, lockSessionCryptOverlay, maybeAutoUnlockProfileOverlay } = await afterFailure({ savedServerId: 'p' }, { kind: 'aerocrypt', anchor: '/enc' }, async () => null);
+                expect(maybeAutoUnlockProfileOverlay).toHaveBeenCalledOnce();
+                expect(page).toMatchObject({ ...shut, locked: { savedServerId: 'p', kind: 'aerocrypt' } });
+                expect(lockSessionCryptOverlay).toHaveBeenCalledExactlyOnceWith({ sessionId: 's' });
+            });
+
+            it.each([
+                ['in another folder', { kind: 'aerocrypt', anchor: '/other' }], ['of another kind', { kind: 'rclone-crypt', anchor: '/enc' }], ['no longer there', null],
+            ])('does not open the one of the profile in its place (%s)', async (_, bound) => {
+                const { page, maybeAutoUnlockProfileOverlay } = await afterFailure({ savedServerId: 'p' }, bound, async () => ({ vaultId: 'v', prefix: 'aerocrypt_provider' }));
+                expect(maybeAutoUnlockProfileOverlay).not.toHaveBeenCalled();
+                expect(page).toMatchObject({ ...shut, locked: { kind: 'aerocrypt', adHocScope: '/enc' } });
+            });
+
+            it('says the same on a tab with no saved profile', async () => {
+                const { page } = await afterFailure({}, null, async () => null);
+                expect(page).toMatchObject({ ...shut, locked: { kind: 'aerocrypt', adHocScope: '/enc' } });
+            });
+
+            it('stops saying it is decrypting once it is back', async () => {
+                const { page } = await afterFailure({ savedServerId: 'p' }, { kind: 'aerocrypt', anchor: '/enc/' }, async () => ({ vaultId: 'v', prefix: 'aerocrypt_provider' }));
+                expect(page).toMatchObject({ aeroCrypt: 'open', decrypting: false, locked: null });
+            });
+        });
+
         it('takes no overlay off another connection', async () => {
             const server = backend();
-            const navigate = await load<Navigate>('changeRemoteDirectory', scope(server, leaving));
+            const navigate = await navigation(scope(server, leaving));
             server.replaced();
             expect(await navigate('/a', undefined, false, 4)).toBeNull();
             expect(server.done).toEqual([]);
@@ -262,7 +318,7 @@ describe('a gui_run of AeroAgent on a connection that is no longer the one of it
 
         it('stops when the connection is replaced right after its own step', async () => {
             const server = backend();
-            const navigate = await load<Navigate>('changeRemoteDirectory', scope(server, {
+            const navigate = await navigation(scope(server, {
                 ...leaving, invoke: async (command: string, args?: object) => {
                     const answer = await server.invoke(command, args);
                     if (command === 'provider_clear_crypt_overlay') server.replaced();
@@ -283,17 +339,28 @@ describe('a gui_run of AeroAgent on a connection that is no longer the one of it
         it('puts the overlay on the connection of the turn, and follows the target that moved', async () => {
             const server = backend();
             const unlock = vi.fn(async (_id: string, _current: () => boolean, generation?: number) => { server.open.epoch += 2; return { vaultId: 'v', prefix: 'aerocrypt_provider', generation, guiTarget: server.open.epoch }; });
-            const navigate = await load<Navigate>('changeRemoteDirectory', scope(server, { ...entering, maybeAutoUnlockProfileOverlay: unlock }));
+            const navigate = await navigation(scope(server, { ...entering, maybeAutoUnlockProfileOverlay: unlock }));
             const moved = vi.fn();
             expect(await navigate('/enc', undefined, false, 4, moved)).toBe('/enc');
             expect(unlock).toHaveBeenCalledExactlyOnceWith('p', expect.any(Function), 1, expect.any(Function));
             expect(moved).toHaveBeenCalledExactlyOnceWith(6);
         });
 
+        it('does not open the overlay of the profile over another one of the tab', async () => {
+            const server = backend();
+            const unlock = vi.fn();
+            const setLockedOverlayProfile = vi.fn();
+            const navigate = await navigation(scope(server, { ...entering, maybeAutoUnlockProfileOverlay: unlock, setLockedOverlayProfile, getEnabledProfileOverlay: async () => ({ kind: 'aerocrypt', anchor: '/other' }) }));
+            expect(await navigate('/enc')).toBeNull();
+            expect(unlock).not.toHaveBeenCalled();
+            expect(server.done).toEqual([]);
+            expect(setLockedOverlayProfile).toHaveBeenCalledExactlyOnceWith({ savedServerId: 'p', kind: 'aerocrypt', adHocScope: '/enc' });
+        });
+
         it('takes the overlay off again when the folder cannot be entered, and stays on its connection', async () => {
             const server = backend();
             const unlock = async (_id: string, _current: () => boolean, generation?: number) => { server.open.epoch += 2; return { vaultId: 'v', prefix: 'aerocrypt_provider', generation, guiTarget: server.open.epoch }; };
-            const navigate = await load<Navigate>('changeRemoteDirectory', scope(server, { ...entering, invoke: missing(server, '/enc/gone'), maybeAutoUnlockProfileOverlay: unlock }));
+            const navigate = await navigation(scope(server, { ...entering, invoke: missing(server, '/enc/gone'), maybeAutoUnlockProfileOverlay: unlock }));
             const moved = vi.fn();
             expect(await navigate('/enc/gone', undefined, false, 4, moved)).toBeNull();
             expect(server.done).toEqual(['provider_clear_crypt_overlay', 'provider_change_dir']);
@@ -304,7 +371,7 @@ describe('a gui_run of AeroAgent on a connection that is no longer the one of it
         it('does not go on with an overlay somebody put there right after its own step', async () => {
             const server = backend();
             const unlock = async (_id: string, _current: () => boolean, generation?: number) => { const guiTarget = ++server.open.epoch; server.open.epoch += 1; return { vaultId: 'v', prefix: 'aerocrypt_provider', generation, guiTarget }; };
-            const navigate = await load<Navigate>('changeRemoteDirectory', scope(server, { ...entering, maybeAutoUnlockProfileOverlay: unlock }));
+            const navigate = await navigation(scope(server, { ...entering, maybeAutoUnlockProfileOverlay: unlock }));
             expect(await navigate('/enc', undefined, false, 4)).toBeNull();
             expect(server.done).toEqual([]);
         });
@@ -313,7 +380,7 @@ describe('a gui_run of AeroAgent on a connection that is no longer the one of it
             const server = backend();
             const unlock = async (_id: string, _current: () => boolean, generation?: number) => { server.open.epoch += 2; return { vaultId: 'v', prefix: 'aerocrypt_provider', generation, guiTarget: server.open.epoch }; };
             const page = { setAeroCryptVaultId: vi.fn(), setRcloneCryptVaultId: vi.fn(), setCryptOverlayOwner: vi.fn(), setSessions: vi.fn(), aeroCryptVaultId: null, rcloneCryptVaultId: null, cryptOverlayOwner: null };
-            const navigate = await load<Navigate>('changeRemoteDirectory', scope(server, { ...entering, ...page, maybeAutoUnlockProfileOverlay: unlock,
+            const navigate = await navigation(scope(server, { ...entering, ...page, maybeAutoUnlockProfileOverlay: unlock,
                 invoke: async (command: string, args?: object) => { if (command === 'provider_change_dir') throw 'the server timed out'; return server.invoke(command, args); } }));
             const moved = vi.fn();
             expect(await navigate('/enc/gone', undefined, false, 4, moved)).toBeNull();
@@ -329,7 +396,7 @@ describe('a gui_run of AeroAgent on a connection that is no longer the one of it
             const unlock = async (_id: string, _current: () => boolean, _generation?: number, targetLeft?: (left: number) => void) => { server.open.epoch += 2; targetLeft?.(server.open.epoch); return null; };
             const names = scope(server, { ...entering, connectionOwner: '1:1', isConnected: true, GuiError, TURN_CONNECTION_GONE: 'gone', maybeAutoUnlockProfileOverlay: unlock });
             const moved = vi.fn();
-            const navigate = await load<Navigate>('changeRemoteDirectory', names);
+            const navigate = await navigation(names);
             const turnHoldsConnection = await load('turnHoldsConnection', names);
             const run = await handler<(...args: unknown[]) => Promise<unknown>>('navigate', { ...names, changeRemoteDirectory: navigate, turnHoldsConnection, turnFailure: await load('turnFailure', { ...names, turnHoldsConnection }) });
             expect(await run('remote', '/enc', 4, moved).then(() => 'done', (error: GuiError) => error.code)).toBe('action_failed');
@@ -340,7 +407,7 @@ describe('a gui_run of AeroAgent on a connection that is no longer the one of it
         it('opens nothing on a connection that came in during it', async () => {
             const server = backend();
             const unlock = async (_id: string, _current: () => boolean, generation?: number) => { const guiTarget = ++server.open.epoch; server.replaced(); return { vaultId: 'v', prefix: 'aerocrypt_provider', generation, guiTarget }; };
-            const navigate = await load<Navigate>('changeRemoteDirectory', scope(server, { ...entering, maybeAutoUnlockProfileOverlay: unlock }));
+            const navigate = await navigation(scope(server, { ...entering, maybeAutoUnlockProfileOverlay: unlock }));
             expect(await navigate('/enc', undefined, false, 4)).toBeNull();
             expect(server.done).toEqual([]);
         });

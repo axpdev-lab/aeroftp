@@ -203,6 +203,16 @@ it('opens the locked prompt at the binding folder under the login folder', async
     expect(await promptScope(new Error('no session'))).toEqual({ scope: '~/docs', savedServerId: 'S' });
 });
 
+it('opens the locked prompt at the folder of an overlay the profile does not open', async () => {
+    const openAdHocCryptUnlock = vi.fn();
+    const getEnabledProfileOverlay = vi.fn();
+    const deps = { getEnabledProfileOverlay, isLoginRelativeScope, overlayAnchor, setShowAeroCryptUnlock: vi.fn(), setShowRcloneCryptUnlock: vi.fn(), openAdHocCryptUnlock };
+    const open = new Function(...Object.keys(deps), `${prompt}; return openLockedOverlayUnlockPrompt;`)(...Object.values(deps));
+    await open({ savedServerId: 'S', kind: 'aerocrypt', adHocScope: '/enc' });
+    expect(openAdHocCryptUnlock).toHaveBeenCalledExactlyOnceWith('aerocrypt', '/enc');
+    expect(getEnabledProfileOverlay).not.toHaveBeenCalled();
+});
+
 it('re-derives the binding vault after a cache miss when it is the session one', async () => {
     const run = async (loginFolder: string | Error, sessionScope: string) => {
         const { invoke, getEnabledProfileOverlay } = overlayOf(loginFolder);

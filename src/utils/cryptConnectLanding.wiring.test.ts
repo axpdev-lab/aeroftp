@@ -120,14 +120,28 @@ describe('crypt overlay connect landing (#1211)', () => {
     });
 });
 
+/** The entry of a navigation into the scope, with the production function that puts the overlay back. */
+function scopeEntry(end: string): string {
+    const slice = (from: string, to: string) => {
+        const start = app.indexOf(from);
+        const stop = app.indexOf(to, start);
+        if (start < 0 || stop < 0) throw new Error(`scope-entry block not found in App.tsx: ${from}`);
+        return app.slice(start, stop + to.length);
+    };
+    return 'let reactivatedOverlayForNav = false; let reactivatedOverlayGeneration; let navGeneration; let guiTarget; let targetLeft;\n'
+        + slice('  const reopenTabOverlay = async (', '\n  };\n')
+        + slice('const overlayKind = activeSession?.cryptOverlayKind', ': null);\n')
+        + slice('const reactivated = await reopenTabOverlay(activeSession,', end);
+}
+const ENTERED = 'reactivatedOverlayForNav = true;';
+/** The profile's binding opens the overlay the tab is on. */
+const ofProfile = (kind: string | null) => ({ activeBoundRemoteScope: '/Crypt', normCryptScope, getEnabledProfileOverlay: async () => ({ kind: kind ?? 'aerocrypt', anchor: '/Crypt' }) });
+
 describe('crypt overlay scope-entry recovery', () => {
     async function enterScope(kind: string | null, reactivated: boolean, refusalProfile = 'srv_1') {
-        const start = app.indexOf('const reactivated = await maybeAutoUnlockProfileOverlay(activeSession.savedServerId,');
-        const marker = 'reactivatedOverlayForNav = true;';
-        const end = app.indexOf(marker, start);
-        if (start < 0 || end < 0) throw new Error('scope-entry unlock block not found in App.tsx');
         const setLockedOverlayProfile = vi.fn();
-        const run = execute('let reactivatedOverlayForNav = false; let reactivatedOverlayGeneration; let navGeneration; let guiTarget; let targetLeft;\n' + app.slice(start, end + marker.length), {
+        const run = execute(scopeEntry(ENTERED), {
+            ...ofProfile(kind),
             activeSession: { savedServerId: 'srv_1', cryptOverlayKind: kind },
             navId: 7, remoteNavCounter: { current: 7 },
             overlayBinding: { vaultId: 'live_vault', prefix: 'aerocrypt_provider' },
@@ -160,12 +174,10 @@ describe('crypt overlay scope-entry recovery', () => {
 
 
     it.each(['aerocrypt', 'rclone-crypt'])('clears stale %s state so the real banner gate opens after a failed return', async (kind) => {
-        const start = app.indexOf('const reactivated = await maybeAutoUnlockProfileOverlay(activeSession.savedServerId,');
-        const end = app.indexOf('reactivatedOverlayForNav = true;', start);
         const lockStart = app.indexOf('const lockSessionCryptOverlay = (');
         const lockEnd = app.indexOf('// Tab is no longer an overlay tab', lockStart);
         const gate = app.match(/\{(lockedOverlayProfile && isConnected && [^\n]+) && \(/)?.[1];
-        if (start < 0 || end < 0 || lockStart < 0 || lockEnd < 0 || !gate) throw new Error('recovery or banner block missing');
+        if (lockStart < 0 || lockEnd < 0 || !gate) throw new Error('recovery or banner block missing');
         const activeSession = { id: 'tab_1', savedServerId: 'srv_1', cryptOverlayKind: kind, cryptOverlayScope: '/Crypt', cryptOverlay: { vaultId: 'stale', kind } };
         let sessions = [activeSession, { ...activeSession, id: 'tab_other', savedServerId: 'srv_other' }];
         let aeroCryptVaultId: string | null = kind === 'aerocrypt' ? 'stale' : null;
@@ -177,8 +189,8 @@ describe('crypt overlay scope-entry recovery', () => {
             setSessions: (update: (prev: typeof sessions) => typeof sessions) => { sessions = update(sessions); },
             sessionMatches: (session: typeof activeSession, match: { sessionId: string }) => session.id === match.sessionId,
         }, 'return lockSessionCryptOverlay;');
-        await expect(execute('let navGeneration; let guiTarget; let targetLeft;\n' + app.slice(start, end), {
-            activeSession, overlayBinding: null, navId: 7, remoteNavCounter: { current: 7 },
+        await expect(execute(scopeEntry(ENTERED), {
+            ...ofProfile(kind), activeSession, overlayBinding: null, navId: 7, remoteNavCounter: { current: 7 },
             maybeAutoUnlockProfileOverlay: async () => null,
             setOverlayDecrypting: vi.fn(), setPendingOverlayUnlock: vi.fn(),
             setAeroCryptVaultId: (id: string | null) => { aeroCryptVaultId = id; },
@@ -575,12 +587,9 @@ describe('OAuth landing probe recovers the current provider directory', () => {
 
 describe('scope-entry unlock result belongs to its navigation', () => {
     it.each([false, true])('discards an old unlock result (%s) after switching sessions', async (activated) => {
-        const start = app.indexOf('const reactivated = await maybeAutoUnlockProfileOverlay(activeSession.savedServerId,');
-        const marker = 'reactivatedOverlayForNav = true;';
-        const end = app.indexOf(marker, start) + marker.length;
         const switchStart = app.indexOf('// Set active session immediately', app.indexOf('const switchSession = async'));
         const switchEnd = app.indexOf('quotaVersionRef.current++;', switchStart);
-        if (start < 0 || end <= start || switchStart < 0 || switchEnd < 0) throw new Error('navigation ownership blocks missing');
+        if (switchStart < 0 || switchEnd < 0) throw new Error('navigation ownership blocks missing');
         const remoteNavCounter = { current: 7 };
         const remoteNavInFlightRef = { current: 7 };
         const setters = {
@@ -590,8 +599,8 @@ describe('scope-entry unlock result belongs to its navigation', () => {
         };
         let finishUnlock!: (value: boolean) => void;
         const unlock = new Promise<boolean>((resolve) => { finishUnlock = resolve; });
-        const pending = execute('let reactivatedOverlayForNav = false; let reactivatedOverlayGeneration; let navGeneration; let guiTarget; let targetLeft;\n' + app.slice(start, end), {
-            activeSession: { id: 'old_tab', savedServerId: 'old_profile', cryptOverlayKind: 'aerocrypt' },
+        const pending = execute(scopeEntry(ENTERED), {
+            ...ofProfile('aerocrypt'), activeSession: { id: 'old_tab', savedServerId: 'old_profile', cryptOverlayKind: 'aerocrypt' },
             overlayBinding: null, navId: 7, remoteNavCounter,
             maybeAutoUnlockProfileOverlay: () => unlock,
             overlayReloadedVaultRef: { current: 'new_tab_vault' },

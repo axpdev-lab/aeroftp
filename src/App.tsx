@@ -1573,8 +1573,11 @@ const App: React.FC = () => {
   // marker, etc.). Distinct from a plain server: surface a locked affordance so the
   // user can unlock in-panel instead of staring at raw ciphertext with no recovery.
   const [lockedOverlayProfile, setLockedOverlayProfile] = useState<{
-    savedServerId: string;
+    savedServerId?: string;
     kind: 'rclone-crypt' | 'aerocrypt';
+    /** The folder of an overlay the profile's binding does not open (one opened
+     *  from the dialog): it is unlocked there, not as the profile's. */
+    adHocScope?: string;
     /** Why the backend refused it, when it said (rclone-crypt: how to answer). */
     reason?: string;
   } | null>(null);
@@ -5054,9 +5057,14 @@ const App: React.FC = () => {
   // The ad-hoc dialogs open at a folder; this one unlocks the saved profile's
   // binding, so the folder (and every intent) is the binding's, as on connect.
   const openLockedOverlayUnlockPrompt = async (locked: {
-    savedServerId: string;
+    savedServerId?: string;
     kind: 'rclone-crypt' | 'aerocrypt';
+    adHocScope?: string;
   }) => {
+    if (locked.adHocScope !== undefined) {
+      openAdHocCryptUnlock(locked.kind, locked.adHocScope);
+      return;
+    }
     const bound = await getEnabledProfileOverlay(locked.savedServerId);
     const target: CryptUnlockTarget = {
       scope: isLoginRelativeScope(bound?.anchor) ? bound!.anchor! : overlayAnchor(bound?.anchor),
@@ -7517,6 +7525,44 @@ const App: React.FC = () => {
     }
     return null;
   });
+
+  // Puts back the overlay a tab had, for a navigation that enters its folder or
+  // goes back there. The profile's binding opens only the overlay it describes:
+  // over one opened from the dialog, in another folder or of another kind, it
+  // would open another vault, and the folder on screen would be written in the
+  // clear. Null when the overlay is not back: the tab then shows it locked, with
+  // the banner, and no longer as open.
+  const reopenTabOverlay = async (
+    session: { id: string; savedServerId?: string },
+    kind: 'rclone-crypt' | 'aerocrypt' | null,
+    scope: string,
+    isCurrent: () => boolean,
+    heldGeneration: number | undefined,
+    targetLeft: (guiTarget: number) => void,
+  ): Promise<Awaited<ReturnType<typeof maybeAutoUnlockProfileOverlay>>> => {
+    const savedServerId = session.savedServerId;
+    const bound = await getEnabledProfileOverlay(savedServerId);
+    const ofProfile = !!bound && bound.kind === kind && normCryptScope(bound.anchor) === normCryptScope(scope);
+    const back = ofProfile ? await maybeAutoUnlockProfileOverlay(savedServerId, isCurrent, heldGeneration, targetLeft) : null;
+    // A newer navigation, or another tab, has the page.
+    if (!isCurrent()) return back;
+    setOverlayDecrypting(false);
+    setPendingOverlayUnlock(null);
+    if (back) return back;
+    // A failed return must not leave the old live binding masking the
+    // manual-unlock banner. Keep the session's capability and scope.
+    setAeroCryptVaultId(null);
+    setRcloneCryptVaultId(null);
+    overlayReloadedVaultRef.current = null;
+    setCryptOverlayOwner(null);
+    lockSessionCryptOverlay({ sessionId: session.id });
+    if (kind) {
+      setLockedOverlayProfile(ofProfile && savedServerId
+        ? { savedServerId, kind, reason: refusalFor(overlayRefusalRef.current, savedServerId) }
+        : { savedServerId, kind, adHocScope: scope });
+    }
+    return null;
+  };
 
   // P3.3 (phase 1): once a profile with an overlay binding has connected (state
   // settled), unlock it. maybeAutoUnlockProfileOverlay() calls setAeroCryptVaultId,
@@ -11915,6 +11961,9 @@ const App: React.FC = () => {
       const crossingOut = !!overlayBinding && currentInScope && !targetInScope;
       const crossingIn = overlayCapable && !currentInScope && targetInScope;
       const providerNavPath = (crossingOut || crossingIn) ? targetDisplay : path;
+      const overlayKind = activeSession?.cryptOverlayKind ?? (overlayBinding
+        ? overlayBinding.prefix === 'aerocrypt_provider' ? 'aerocrypt' : 'rclone-crypt'
+        : null);
       // A folder that cannot be entered leaves the page where it was: the
       // overlay and the backend's folder go back there too, and the turn that
       // asked goes on with the target this leaves.
@@ -11936,10 +11985,10 @@ const App: React.FC = () => {
             } : s)));
           }
         } else {
-          const back = await maybeAutoUnlockProfileOverlay(activeSession?.savedServerId, current, generation, targetLeft);
+          const back = activeSession ? await reopenTabOverlay(activeSession, overlayKind, activeBoundRemoteScope, current, generation, targetLeft) : null;
           navigationOverlayLogId = back?.openingLogId ?? null;
           left = back?.guiTarget ?? navTarget;
-          if (back) { setOverlayDecrypting(false); settleNavigationOverlayLog('success'); }
+          if (back) settleNavigationOverlayLog('success');
         }
         if (!current()) return;
         // Before the folder: the overlay is back also when it cannot be listed,
@@ -11981,32 +12030,13 @@ const App: React.FC = () => {
           if (!activeSession?.savedServerId) {
             throw new Error('Re-open the crypt overlay to enter its encrypted scope.');
           }
-          const reactivated = await maybeAutoUnlockProfileOverlay(activeSession.savedServerId, () => navId === remoteNavCounter.current, navGeneration, targetLeft);
+          const reactivated = await reopenTabOverlay(activeSession, overlayKind, activeBoundRemoteScope, () => navId === remoteNavCounter.current, navGeneration, targetLeft);
           navigationOverlayLogId = reactivated?.openingLogId ?? null;
           if (navId !== remoteNavCounter.current) {
             settleNavigationOverlayLog('error');
             return null;
           }
-          setOverlayDecrypting(false);
-          setPendingOverlayUnlock(null);
           if (!reactivated) {
-            const kind = activeSession.cryptOverlayKind ?? (overlayBinding
-              ? overlayBinding.prefix === 'aerocrypt_provider' ? 'aerocrypt' : 'rclone-crypt'
-              : null);
-            // A failed return must not leave the old live binding masking the
-            // manual-unlock banner. Keep the session's capability and scope.
-            setAeroCryptVaultId(null);
-            setRcloneCryptVaultId(null);
-            overlayReloadedVaultRef.current = null;
-            setCryptOverlayOwner(null);
-            lockSessionCryptOverlay({ sessionId: activeSession.id });
-            if (kind) {
-              setLockedOverlayProfile({
-                savedServerId: activeSession.savedServerId,
-                kind,
-                reason: refusalFor(overlayRefusalRef.current, activeSession.savedServerId),
-              });
-            }
             throw new Error('Failed to re-apply crypt overlay for this scope.');
           }
           reactivatedOverlayGeneration = reactivated.generation;

@@ -3439,6 +3439,11 @@ fn import_keystore_with_store(
                     } else {
                         bytes
                     };
+                    if prepared_partition.is_some() {
+                        // Before the change too: what was asked of the accounts
+                        // in use is not approved while they are replaced.
+                        crate::ai_approval_window::refuse_all_waiting();
+                    }
                     match atomic_write_synced(&target, &bytes) {
                         Ok(_) => {
                             let _ = std::fs::remove_file(cfg.join(format!("{name}-wal")));
@@ -5253,6 +5258,62 @@ mod tests {
         assert_eq!(result.user_partitions_rekeyed, 0, "this machine's own key");
         let expected = vec![profile("srv_a", "Lab"), profile("srv_b", "lab (1)")];
         assert_eq!(my_servers(&same_machine, &restored_cfg), expected);
+    }
+
+    /// What was asked of the accounts in use is refused before they are
+    /// replaced, not only after: a restore that stops at the write has refused
+    /// it already, so an approval given in the middle comes too late.
+    #[test]
+    fn a_restore_of_the_accounts_refuses_what_waits_before_it_writes_them() {
+        if !crate::provider_commands::isolated_account_fixture::in_isolated_child(
+            "keystore_export::tests::a_restore_of_the_accounts_refuses_what_waits_before_it_writes_them",
+        ) {
+            return;
+        }
+        let _guard = crate::user_partitions::test_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let store = throwaway_store(dir.path(), "vault.db");
+        let source_cfg = dir.path().join("source");
+        partition_with(&store, &source_cfg, &[profile("srv_a", "Lab")]);
+        let mut payload = ExportPayload::default();
+        payload.sqlite_dumps.insert(
+            "user_partitions.db".to_string(),
+            snapshot_sqlite_db(&source_cfg.join("user_partitions.db"))
+                .unwrap()
+                .unwrap(),
+        );
+        let backup = dir.path().join("accounts.aeroftp-keystore");
+        seal_backup(&backup, PASSWORD_736, &payload);
+        // A folder with something in it, where the file has to go: everything
+        // is prepared, and the write itself fails.
+        let cfg = dir.path().join("config");
+        std::fs::create_dir_all(cfg.join("user_partitions.db").join("taken")).unwrap();
+
+        let asked = crate::ai_approval_window::selection();
+        let mut waiting = crate::ai_approval_window::Waiting::for_test();
+        let result = import_keystore_with_store(
+            &store,
+            PASSWORD_736,
+            &backup,
+            "overwrite",
+            ImportSections::default(),
+            Some(&cfg),
+            None,
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(result.sqlite_dbs_failed, ["user_partitions.db"]);
+        assert_eq!(
+            result.security_reset_failed, 0,
+            "it stopped before the write"
+        );
+        assert!(!waiting.is_waiting(), "the window waits on");
+        assert_ne!(
+            asked,
+            crate::ai_approval_window::selection(),
+            "what was asked before can still be approved"
+        );
     }
 
     /// R7-4: the names are put right in a copy brought to this build's

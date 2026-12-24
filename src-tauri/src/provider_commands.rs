@@ -3812,11 +3812,13 @@ where
         expected_generation
             .is_none_or(|expected| state.connection_generation.load(Ordering::SeqCst) == expected)
     };
-    // Another connection's: not even its storage reads are cancelled.
+    // Another connection's: not even its storage reads are cancelled. The
+    // target first: an older generation as well must not turn its refusal into
+    // an answer that reads as done.
+    state.ensure_gui_target(expected_gui_target)?;
     if !owns_the_slot() {
         return Ok(());
     }
-    state.ensure_gui_target(expected_gui_target)?;
     // #958: a stalled storage read holds the provider lock this teardown
     // needs, so cancel it before waiting for anything.
     state.cancel_storage_reads();
@@ -3824,10 +3826,10 @@ where
     let _connection_change = state.transfer_owner_write(Duration::from_secs(30)).await?;
     // A connect installs under this same guard: checked again now that none
     // can land before the teardown below.
+    state.ensure_gui_target(expected_gui_target)?;
     if !owns_the_slot() {
         return Ok(());
     }
-    state.ensure_gui_target(expected_gui_target)?;
     // Issue #233: wait for any in-flight DAG transfer to drain before
     // mutating the provider slot. Without this, an active download/upload
     // sees the box yanked and surfaces a spurious `NotConnected` instead
@@ -37539,6 +37541,7 @@ mod connect_install_cancel_tests {
     async fn a_disconnect_or_an_overlay_clear_for_another_gui_target_is_refused() {
         let state = ProviderState::new();
         let turn = state.gui_target_epoch.load(Ordering::SeqCst);
+        let generation = state.connection_generation.load(Ordering::SeqCst);
         let (a, a_gone) = tagged("A");
         install_connected_provider(&state, Box::new(a), Some("A".into()), None)
             .await
@@ -37549,6 +37552,10 @@ mod connect_install_cancel_tests {
             provider_disconnect_inner(&state, None, Some(turn), |_| async {})
                 .await
                 .unwrap_err(),
+            // With a generation that is gone as well: refused, not skipped.
+            provider_disconnect_inner(&state, Some(generation), Some(turn), |_| async {})
+                .await
+                .expect_err("an older generation hid the refusal"),
             clear_crypt_overlay_inner(&state, false, Some(turn))
                 .await
                 .unwrap_err(),
@@ -37562,6 +37569,40 @@ mod connect_install_cancel_tests {
             .await
             .unwrap();
         assert!(a_gone.load(Ordering::SeqCst));
+    }
+
+    /// The same when the connection is replaced while the disconnect waits for
+    /// a transfer: the target and the generation it names are both gone then.
+    #[tokio::test]
+    async fn a_disconnect_overtaken_while_it_waits_is_refused_by_its_gui_target() {
+        let state = ProviderState::new();
+        let (a, a_gone) = tagged("A");
+        install_connected_provider(&state, Box::new(a), Some("A".into()), None)
+            .await
+            .unwrap();
+        let target = state.gui_target_epoch.load(Ordering::SeqCst);
+        let generation = state.connection_generation.load(Ordering::SeqCst);
+        let transfer = state.transfer_owner_gate.read().await;
+        let mut gone = Box::pin(provider_disconnect_inner(
+            &state,
+            Some(generation),
+            Some(target),
+            |_| async {},
+        ));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut gone)
+                .await
+                .is_err(),
+            "the disconnect did not wait for the transfer"
+        );
+        state.connection_generation.fetch_add(1, Ordering::SeqCst);
+        state.advance_gui_target();
+        drop(transfer);
+        let error = gone
+            .await
+            .expect_err("the generation that is gone hid the refusal");
+        assert!(error.contains(CONNECTION_CHANGED_MARKER), "{error}");
+        assert!(!a_gone.load(Ordering::SeqCst), "it was disconnected");
     }
 
     /// A tool of AeroAgent holds the connection while it runs, for longer than

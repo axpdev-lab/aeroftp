@@ -998,12 +998,15 @@ fn with_gui_account_snapshot_in<T>(
 /// [`GuiAccountSnapshot::selection_key`] of the account in use, `None` while
 /// it is locked.
 pub(crate) fn unlocked_selection_key() -> Result<Option<String>, String> {
-    let conn = open_or_init_cli()?;
-    let status = user_unlock_status(&conn)?;
+    let mut conn = open_or_init_cli()?;
+    // One view of the database for both: an account another process selects
+    // between them is not named as unlocked because the one before it was.
+    let view = conn.transaction().map_err(|e| e.to_string())?;
+    let status = user_unlock_status(&view)?;
     if status.active_user_id.is_some() && !status.is_unlocked {
         return Ok(None);
     }
-    Ok(Some(gui_account_snapshot_from(&conn)?.selection_key()))
+    Ok(Some(gui_account_snapshot_from(&view)?.selection_key()))
 }
 
 fn gui_account_snapshot_from(conn: &Connection) -> Result<GuiAccountSnapshot, String> {
@@ -28163,6 +28166,50 @@ mod tests {
             "id": "srv_bare", "options": {"rcloneCryptPassword": "crypt-one"}
         })]);
         assert!(bare[0].get("options").is_none());
+    }
+
+    /// Another process selects a locked account while this one reads whether
+    /// the account in use is open: the answer is not the locked one's key.
+    #[test]
+    fn a_locked_account_selected_during_the_read_is_not_named_as_unlocked() {
+        use crate::provider_commands::owner_after_unlock_tests::{open_first_account, root};
+        if !crate::provider_commands::isolated_account_fixture::in_isolated_child(
+            "user_partitions::tests::a_locked_account_selected_during_the_read_is_not_named_as_unlocked",
+        ) {
+            return;
+        }
+        let _guard = test_lock();
+        let (mut conn, first) = open_first_account();
+        let locked = create_user(&mut conn, &root(), "Second", None, None, Some("pass"))
+            .unwrap()
+            .id;
+        set_active_user(&conn, first).unwrap();
+        assert!(
+            unlocked_selection_key().unwrap().is_some(),
+            "the first account is not open"
+        );
+
+        // The read waits here for the session, with the account already read.
+        let session = USER_SESSION.lock().unwrap();
+        let read = std::thread::spawn(unlocked_selection_key);
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        assert!(!read.is_finished(), "the read did not wait for the session");
+        // As the CLI selects it: only the row.
+        conn.execute(
+            "UPDATE global_state SET value = ?1, updated_at = updated_at + 1 WHERE key = ?2",
+            params![locked.to_string(), ACTIVE_USER_KEY],
+        )
+        .unwrap();
+        drop(session);
+
+        let answer = read.join().unwrap().unwrap();
+        let now = gui_account_snapshot().unwrap();
+        assert_eq!(now.user, Some(locked), "the locked account is not selected");
+        assert_ne!(
+            answer,
+            Some(now.selection_key()),
+            "a locked account was named as unlocked"
+        );
     }
 
     /// A migrated FTP profile can still carry `password` in the open at the
