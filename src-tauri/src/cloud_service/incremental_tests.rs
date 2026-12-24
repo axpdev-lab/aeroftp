@@ -5,7 +5,8 @@
 //! call, and the local side in a temporary folder. The baseline is passed in
 //! and read back, never saved, so most tests do not touch the data folder. One
 //! that reaches it (a full plan reads the saved index, KeepBoth records its
-//! transfer) runs in `with_isolated_index`: other tests move that folder.
+//! transfer, the status a pass ends with follows the saved config) runs in
+//! `with_isolated_index`: other tests move that folder.
 
 use super::*;
 use crate::cloud_config::ConflictStrategy;
@@ -716,40 +717,43 @@ async fn failed_watcher_mutations_retire_only_the_touched_metadata_observation()
 }
 
 /// A probe failure after stat must finish the pass and report its normal error state.
-#[tokio::test]
-async fn a_failed_update_source_probe_disables_deletes_and_completes_the_pass() {
-    let fixture = tempfile::tempdir().unwrap();
-    let root = fixture.path().join("source");
-    std::fs::create_dir(&root).unwrap();
-    std::fs::write(root.join("new"), b"source").unwrap();
-    let mut config = pair(&root);
-    config.update_only = true;
-    config.sync_direction = CompareDirection::LocalToRemote;
-    let prepared = work(prep(&config, &empty_index(&config), &["new"]));
-    let mut remote = MemRemote::new();
-    let source = root.clone();
-    let retired = fixture.path().join("retired");
-    remote.state().on_stat = Some(Box::new(move || {
-        std::fs::rename(&source, retired).unwrap();
-        std::fs::write(source, b"not a directory").unwrap();
-    }));
-    let svc = CloudService::new();
-    svc.init(config.clone()).await;
-    let (run, _) = svc
-        .execute_incremental(&mut remote, prepared, None)
-        .await
-        .expect("probe error is an operation result, not an aborted pass");
-    let (result, _) = done(run);
-    assert!(result
-        .errors
-        .iter()
-        .any(|error| error.contains("cannot inspect local source")));
-    assert_eq!(result.deleted, 0);
-    assert!(remote.state().deletes.is_empty());
-    assert!(matches!(
-        *svc.status.read().await,
-        CloudSyncStatus::Error { .. }
-    ));
+#[test]
+fn a_failed_update_source_probe_disables_deletes_and_completes_the_pass() {
+    with_isolated_index(async {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("source");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("new"), b"source").unwrap();
+        let mut config = pair(&root);
+        config.update_only = true;
+        config.sync_direction = CompareDirection::LocalToRemote;
+        crate::cloud_config::save_cloud_config(&config).unwrap();
+        let prepared = work(prep(&config, &empty_index(&config), &["new"]));
+        let mut remote = MemRemote::new();
+        let source = root.clone();
+        let retired = fixture.path().join("retired");
+        remote.state().on_stat = Some(Box::new(move || {
+            std::fs::rename(&source, retired).unwrap();
+            std::fs::write(source, b"not a directory").unwrap();
+        }));
+        let svc = CloudService::new();
+        svc.init(config.clone()).await;
+        let (run, _) = svc
+            .execute_incremental(&mut remote, prepared, None)
+            .await
+            .expect("probe error is an operation result, not an aborted pass");
+        let (result, _) = done(run);
+        assert!(result
+            .errors
+            .iter()
+            .any(|error| error.contains("cannot inspect local source")));
+        assert_eq!(result.deleted, 0);
+        assert!(remote.state().deletes.is_empty());
+        assert!(matches!(
+            *svc.status.read().await,
+            CloudSyncStatus::Error { .. }
+        ));
+    });
 }
 
 /// The class defect: a watcher event used to run a full sync that listed the

@@ -876,6 +876,18 @@ impl CloudService {
         }
     }
 
+    /// Set the status a cycle ends with. A pause or a Disable that came while
+    /// it ran is what the user asked since, and the file has it: it stays on
+    /// screen, whatever the outcome.
+    async fn set_end_status(&self, outcome: CloudSyncStatus) {
+        let status = match crate::cloud_config::load_cloud_config_strict() {
+            Ok(now) if !now.enabled => CloudSyncStatus::NotConfigured,
+            Ok(now) if now.paused => CloudSyncStatus::Paused,
+            _ => outcome,
+        };
+        self.set_status(status).await;
+    }
+
     /// Emit `cloud-reauth-required` when a provider error signals a revoked or
     /// invalid OAuth token (4shared OAuth 1.0a cannot be refreshed silently).
     ///
@@ -3204,7 +3216,10 @@ impl CloudService {
                 // here it would no longer name that server, and a cycle that
                 // stops now would cost AeroSync its history. Nor an index
                 // rebuilt without the history that is stored (of another
-                // profile or `dav` folder). A clean cycle replaces those.
+                // profile or `dav` folder). Those are replaced after the
+                // transfers: by a clean cycle, and by one with errors when it
+                // has something of its own to record (`save_unsettled_into`),
+                // where what is withheld stays withheld.
                 let saved = if prior.target_identity.is_some() || !prior.is_the_stored_history() {
                     crate::sync::sync_index_is_as_read(prior)
                 } else {
@@ -3440,9 +3455,20 @@ impl CloudService {
         // Scan both sides, build the index-aware comparison set, and apply the
         // mass-delete safety gate (shared with the `--dry-run` preview so both
         // derive from byte-identical inputs).
-        let plan = self
+        let plan = match self
             .build_sync_plan_with_provider(provider, &config, true)
-            .await?;
+            .await
+        {
+            Ok(plan) => plan,
+            Err(message) => {
+                // Or the panel shows a scan that never ends.
+                self.set_end_status(CloudSyncStatus::Error {
+                    message: message.clone(),
+                })
+                .await;
+                return Err(message);
+            }
+        };
         let comparisons = &plan.comparisons;
 
         let total_files = comparisons.len() as u32;
@@ -3539,17 +3565,17 @@ impl CloudService {
 
         // Update status
         if result.conflicts > 0 {
-            self.set_status(CloudSyncStatus::HasConflicts {
+            self.set_end_status(CloudSyncStatus::HasConflicts {
                 count: result.conflicts,
             })
             .await;
         } else if !result.errors.is_empty() {
-            self.set_status(CloudSyncStatus::Error {
+            self.set_end_status(CloudSyncStatus::Error {
                 message: format!("{} errors during sync", result.errors.len()),
             })
             .await;
         } else {
-            self.set_status(CloudSyncStatus::Idle {
+            self.set_end_status(CloudSyncStatus::Idle {
                 last_sync: Some(Utc::now()),
                 next_sync: None,
             })
@@ -15048,6 +15074,86 @@ pub(crate) mod baseline_tests {
         });
     }
 
+    /// A watcher pass ends by saving the baseline it was planned on. When
+    /// another run published the index of the folders since, the pass is
+    /// refused with the rescan answer before any provider call, and the newer
+    /// index stays. Two passes in a row with nobody in between both run. With
+    /// no index at all, intents of a stopped run included, there is no pass to
+    /// plan, so none can meet an index that appeared since.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_plan_is_refused_over_an_index_published_since_it_was_made() {
+        with_scratch_index(async {
+            let local = tempfile::tempdir().unwrap();
+            let root = local.path().to_string_lossy().into_owned();
+            let config = aerocloud_config(local.path(), "/docs", "srv_a");
+            let prepare = |name: &str| {
+                std::fs::write(local.path().join(name), b"a").unwrap();
+                let changes = LocalChanges {
+                    paths: vec![local.path().join(name)],
+                    renames: Vec::new(),
+                };
+                prepare_incremental(&config, &changes, IncrementalHints { compare_size: true })
+                    .unwrap()
+            };
+            let plan = |name: &str| match prepare(name) {
+                IncrementalPrep::Work { plan, .. } => plan,
+                _ => panic!("{name}: expected a work plan"),
+            };
+            let none = |name: &str| matches!(prepare(name), IncrementalPrep::FullScanOnly(_));
+            assert!(none("one.txt"), "no index");
+            crate::sync::begin_sync_intents(&root, "/docs", &["one.txt".into()]).unwrap();
+            assert!(none("one.txt"), "intents and no index");
+
+            let mut provider = MemoryProvider::default();
+            let run = |plan, mut provider: MemoryProvider| {
+                let config = config.clone();
+                async move {
+                    let svc = CloudService::new();
+                    svc.init(config).await;
+                    let outcome = svc
+                        .perform_incremental_sync_with_provider(&mut provider, plan, None)
+                        .await;
+                    (outcome.map(|_| ()), provider)
+                }
+            };
+            let first = full_cycle(&mut provider, config.clone()).await;
+            assert!(first.errors.is_empty(), "{:?}", first.errors);
+            for name in ["two.txt", "three.txt"] {
+                let outcome;
+                (outcome, provider) = run(plan(name), provider).await;
+                assert!(outcome.is_ok(), "{name}, nobody in between: {outcome:?}");
+                assert!(provider.stored.contains_key(&format!("/docs/{name}")));
+            }
+
+            let late = plan("four.txt");
+            let mut other = crate::sync::load_sync_index_for_profile(
+                &root,
+                "/docs",
+                config.server_profile_id.as_deref(),
+            )
+            .unwrap()
+            .unwrap();
+            other.files.get_mut("two.txt").unwrap().size = 99;
+            other.last_sync = Utc::now();
+            crate::sync::save_sync_index(&other).unwrap();
+            let file = crate::sync::sync_index_dir()
+                .unwrap()
+                .join(crate::sync::index_filename(&root, "/docs"));
+            let published = std::fs::read(&file).unwrap();
+            provider.stat_calls.clear();
+            let (outcome, provider) = run(late, provider).await;
+            assert!(
+                std::fs::read(&file).unwrap() == published,
+                "the newer index was replaced"
+            );
+            let err = outcome.expect_err("the pass ran on an older baseline");
+            assert!(err.contains("discard plan"), "{err}");
+            assert!(provider.stat_calls.is_empty());
+            assert!(!provider.stored.contains_key("/docs/four.txt"));
+        });
+    }
+
     /// A hand-set absolute remote folder outside the overlay anchor is
     /// refused the same way: nothing uploads cleartext beside the vault.
     #[test]
@@ -19097,6 +19203,57 @@ pub(crate) mod baseline_tests {
         });
     }
 
+    /// A cycle that stops in its scan shows the error, not a scan that never
+    /// ends. A pause or a Disable that came during the scan is what the user
+    /// asked since: a cycle leaves it on screen, whether it stops or goes to
+    /// its end.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_cycle_ends_on_its_outcome_unless_aerocloud_was_paused_or_disabled() {
+        with_scratch_index(async {
+            let mut wrong = Vec::new();
+            for stops in [true, false] {
+                for (meanwhile, shown) in [
+                    ("nothing", if stops { "error" } else { "idle" }),
+                    ("a pause", "paused"),
+                    ("a Disable", "not_configured"),
+                ] {
+                    let local = tempfile::tempdir().unwrap();
+                    let mut provider = MemoryProvider::default();
+                    synced_in_setup(&mut provider, local.path(), Some("one"), &["keep.txt"]).await;
+                    let two = setup_config(local.path(), Some("two"));
+                    crate::cloud_config::save_cloud_config(&two).unwrap();
+                    let root = local.path().to_string_lossy().into_owned();
+                    let mut svc = CloudService::new();
+                    svc.before_takeover = Some(Arc::new(move || {
+                        crate::cloud_config::with_cloud_config_mut(|now| {
+                            now.paused = meanwhile == "a pause";
+                            now.enabled = meanwhile != "a Disable";
+                            Ok(())
+                        })
+                        .unwrap();
+                        if stops {
+                            // Another run publishes: this one stops.
+                            let index = SyncIndex::new(root.clone(), GONE_REMOTE.into());
+                            crate::sync::save_sync_index(&index).unwrap();
+                        }
+                    }));
+                    svc.init(two).await;
+                    let done = svc.perform_full_sync_with_provider(&mut provider).await;
+                    assert_eq!(done.is_err(), stops, "the premise: {done:?}");
+                    let status = serde_json::to_value(svc.get_status().await).unwrap();
+                    if status["type"] != shown {
+                        wrong.push(format!("stops {stops}, {meanwhile}: {status}"));
+                    }
+                    if stops && shown == "error" {
+                        assert_eq!(status["message"], crate::sync::INDEX_CHANGED);
+                    }
+                }
+            }
+            assert!(wrong.is_empty(), "{wrong:#?}");
+        });
+    }
+
     /// The index as the file stores it.
     #[cfg(target_os = "linux")]
     fn stored_index(root: &str) -> serde_json::Value {
@@ -19271,6 +19428,69 @@ pub(crate) mod baseline_tests {
                 }
             }
             assert!(wrong.is_empty(), "{wrong:#?}");
+        });
+    }
+
+    /// The index is AeroSync's, a file was deleted here since, and the first
+    /// cycle of a new setup is not clean: the deleted file cannot be brought
+    /// back, and another one kept changing while it uploaded. That cycle
+    /// records the second in the index, and takes it over with it. After a
+    /// restart the deleted file still comes back, on no word of the older
+    /// history, and a file that was seen equal on both sides has its
+    /// authority: its deletion is a deletion.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_cycle_with_errors_takes_over_the_index_of_aerosync_and_keeps_what_is_withheld() {
+        with_scratch_index(async {
+            let local = tempfile::tempdir().unwrap();
+            let mut provider = MemoryProvider::default();
+            let names = ["busy.txt", "off.txt", "same.txt"];
+            synced_in_setup(&mut provider, local.path(), None, &names).await;
+            let root = local.path().to_string_lossy().into_owned();
+            let page = crate::sync::load_sync_index(&root, GONE_REMOTE)
+                .unwrap()
+                .unwrap();
+            crate::sync::remove_sync_index(&root, GONE_REMOTE);
+            crate::sync::save_sync_index_from_page(&page, &[], &[], "target", None).unwrap();
+            assert!(!stored_index(&root)["target_identity"].is_null());
+            std::fs::remove_file(local.path().join("off.txt")).unwrap();
+
+            let there = |name: &str| format!("{GONE_REMOTE}/{name}");
+            provider.fail_download_path = Some(there("off.txt"));
+            let mut svc = CloudService::new();
+            let unsettled = svc.unsettled.clone();
+            svc.before_takeover = Some(Arc::new(move || {
+                unsettled.lock().unwrap().push("busy.txt".into());
+            }));
+            svc.init(setup_config(local.path(), Some("two"))).await;
+            let first = svc
+                .perform_full_sync_with_provider(&mut provider)
+                .await
+                .unwrap();
+            assert!(!first.errors.is_empty(), "the premise: not a clean cycle");
+            let taken = stored_index(&root);
+            assert_eq!(
+                taken["setup_id"], "two",
+                "taken over by a cycle with errors"
+            );
+            assert!(taken["target_identity"].is_null(), "no longer AeroSync's");
+            assert!(taken["files"].get("off.txt").is_none(), "withheld");
+
+            // A restart: only what the file holds is known.
+            provider.fail_download_path = None;
+            std::fs::remove_file(local.path().join("same.txt")).unwrap();
+            full_cycle(&mut provider, setup_config(local.path(), Some("two"))).await;
+            assert_eq!(
+                std::fs::read(local.path().join("off.txt")).unwrap(),
+                b"off.txt",
+                "the deleted file comes back"
+            );
+            assert!(provider.stored.contains_key(&there("off.txt")));
+            assert!(
+                !provider.stored.contains_key(&there("same.txt")),
+                "the file seen equal keeps its authority"
+            );
+            assert!(!local.path().join("same.txt").exists());
         });
     }
 

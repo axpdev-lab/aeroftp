@@ -1012,6 +1012,14 @@ impl CloudService {
                 "AeroCloud local root changed after watcher preparation; discard plan".into(),
             );
         }
+        // The pass ends by saving the baseline it was planned on. When another
+        // run (AeroSync, the CLI) published the index of these folders since,
+        // that save would put the older one back over it, and what the pass
+        // decides would come from it. One that cannot be read is not known to
+        // be the same.
+        if !crate::sync::sync_index_is_as_read(&plan.index).unwrap_or(false) {
+            return Err("The AeroCloud index changed after watcher preparation; discard plan and run a full scan".into());
+        }
         let start = std::time::Instant::now();
         let IncrementalPlan {
             renames,
@@ -1348,12 +1356,12 @@ impl CloudService {
             result.errors.push(Self::unsettled_message(&config, &path));
         }
         if result.conflicts > 0 {
-            self.set_status(CloudSyncStatus::HasConflicts {
+            self.set_end_status(CloudSyncStatus::HasConflicts {
                 count: result.conflicts,
             })
             .await;
         } else if !result.errors.is_empty() {
-            self.set_status(CloudSyncStatus::Error {
+            self.set_end_status(CloudSyncStatus::Error {
                 message: format!("{} errors during sync", result.errors.len()),
             })
             .await;
@@ -1361,7 +1369,7 @@ impl CloudService {
             // The status says when files last synced. The config's
             // `last_sync` is not moved: it dates the last full scan, and
             // the countdown to the next one is read from it.
-            self.set_status(CloudSyncStatus::Idle {
+            self.set_end_status(CloudSyncStatus::Idle {
                 last_sync: Some(Utc::now()),
                 next_sync: None,
             })
