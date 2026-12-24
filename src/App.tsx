@@ -291,6 +291,7 @@ import { copyText } from './utils/clipboard';
 import { nativeMenuLabels } from './utils/nativeMenuLabels';
 import { openUrl } from './utils/openUrl';
 import { openOnGitLab } from './utils/gitlabWeb';
+import { githubLinks } from './utils/githubWeb';
 import { connectionViaLabel } from './utils/connectionViaLabel';
 import { getCredentialWithRetry } from './utils/profileVaultSecrets';
 import { loadFourSharedCredentials } from './utils/fourSharedCredentials';
@@ -19381,7 +19382,8 @@ const App: React.FC = () => {
     // GitHub: View on GitHub, Copy Raw URL, File History
     if (currentProtocol === 'github' && currentServer) {
       const [ghOwner, ghRepo] = (currentServer || '').split('/');
-      if (ghOwner && ghRepo) {
+      const links = githubLinks(`${ghOwner}/${ghRepo}`, file, inOpenCryptFolder(file.path));
+      if (ghOwner && ghRepo && links) {
         // Resolve branch asynchronously in each action via github_get_info
         const getGhBranch = async (): Promise<string> => {
           try {
@@ -19396,9 +19398,7 @@ const App: React.FC = () => {
           label: t('github.viewOnGithub') || 'View on GitHub',
           icon: <ExternalLink size={14} />,
           action: async () => {
-            const ghBranch = await getGhBranch();
-            const filePath = file.path.replace(/^\//, '');
-            void openUrl(`https://github.com/${ghOwner}/${ghRepo}/blob/${ghBranch}/${filePath}`);
+            void openUrl(links(await getGhBranch()).view);
           },
           divider: true,
         });
@@ -19406,9 +19406,7 @@ const App: React.FC = () => {
           label: t('github.copyRawUrl') || 'Copy Raw URL',
           icon: <Link2 size={14} />,
           action: async () => {
-            const ghBranch = await getGhBranch();
-            const filePath = file.path.replace(/^\//, '');
-            const url = `https://raw.githubusercontent.com/${ghOwner}/${ghRepo}/${ghBranch}/${filePath}`;
+            const url = links(await getGhBranch()).raw;
             try {
               await copyText(url);
               notify.success(t('github.rawUrlCopied'));
@@ -19421,9 +19419,7 @@ const App: React.FC = () => {
           label: t('github.fileHistory') || 'File History',
           icon: <History size={14} />,
           action: async () => {
-            const ghBranch = await getGhBranch();
-            const filePath = file.path.replace(/^\//, '');
-            void openUrl(`https://github.com/${ghOwner}/${ghRepo}/commits/${ghBranch}/${filePath}`);
+            void openUrl(links(await getGhBranch()).history);
           },
         });
       }
