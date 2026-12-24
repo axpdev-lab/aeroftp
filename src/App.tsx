@@ -405,6 +405,9 @@ import { BatchRenameDialog, BatchRenameFile, type BatchRenameSibling } from './c
 import { CyberToolsModal } from './components/CyberToolsModal';
 import { nativeDropOwnerAt } from './utils/nativeDropOwner';
 import { useLockNow } from './hooks/useLockNow';
+import type { LockScope } from './utils/lockNow';
+import { LEAVE_ACCOUNT_EVENT, type LeaveAccountDetail } from './components/UserDropdown';
+import { GuardedCloseConfirm } from './components/GuardedCloseConfirm';
 import { LockNowError } from './components/LockNowError';
 import { LockScreen } from './components/LockScreen';
 import { AccountLockScreen } from './components/AccountLockScreen';
@@ -2647,8 +2650,33 @@ const App: React.FC = () => {
     };
   }, [masterPasswordSet, isAppLocked]);
 
+  /** A switch or a lock from the menu lets another account in, and that closes
+   *  the editors of this one: unsaved edits are asked about first. The lock
+   *  shortcut and the automatic lock lock at once and ask nothing: who comes
+   *  back to the same account finds the edits still there. */
+  const [leaveQuestion, setLeaveQuestion] = useState<{ answer: (leave: boolean) => void } | null>(null);
+  const mayLeaveAccount = useLatestCallback((): Promise<boolean> => {
+    if (!previewDirtyRef.current && !devToolsDirtyRef.current) return Promise.resolve(true);
+    leaveQuestion?.answer(false);
+    return new Promise(resolve => {
+      setLeaveQuestion({ answer: leave => { setLeaveQuestion(null); resolve(leave); } });
+    });
+  });
+  const lockFromWindow = useLatestCallback(async (scope: LockScope) => await mayLeaveAccount() && lockNow.lock(scope));
+  const windowLocked = isAppLocked || !vaultBootComplete || accountLockState !== 'ready';
+  useEffect(() => {
+    const onLeave = (event: Event) => {
+      (event as CustomEvent<LeaveAccountDetail>).detail.answer = mayLeaveAccount();
+    };
+    window.addEventListener(LEAVE_ACCOUNT_EVENT, onLeave);
+    return () => window.removeEventListener(LEAVE_ACCOUNT_EVENT, onLeave);
+  }, [mayLeaveAccount]);
+  // Locked while the question was open: it is not asked again after the unlock.
+  const dropLeaveQuestion = useLatestCallback(() => leaveQuestion?.answer(false));
+  useEffect(() => { if (windowLocked) dropLeaveQuestion(); }, [windowLocked, dropLeaveQuestion]);
+
   const lockControllerInterrupt = useRef<() => void>(() => {});
-  const lockNow = useLockNow({ interruptController: () => lockControllerInterrupt.current(), vaultConfigured: masterPasswordSet, locked: isAppLocked || !vaultBootComplete || accountLockState !== 'ready', onVaultLocked: () => setIsAppLocked(true) });
+  const lockNow = useLockNow({ interruptController: () => lockControllerInterrupt.current(), vaultConfigured: masterPasswordSet, locked: windowLocked, onVaultLocked: () => setIsAppLocked(true) });
 
   // === Core hooks (must be before keyboard shortcuts) ===
   const { theme, setTheme, isDark } = useTheme();
@@ -13504,8 +13532,11 @@ const App: React.FC = () => {
     gitHubSyncWarning?.resolve('cancel');
     hostKeyDialog.resolve?.(false);
     folderOverwriteDialog.resolve?.({ action: 'cancel', applyToAll: false });
+    overwriteDialog.resolve?.({ action: 'cancel', applyToAll: false });
+    leaveQuestion?.answer(false);
     setHostKeyDialog({ visible: false, info: null, host: '', port: 22, resolve: null });
     setFolderOverwriteDialog(prev => ({ ...prev, isOpen: false, resolve: null }));
+    setOverwriteDialog(prev => ({ ...prev, isOpen: false, resolve: null }));
 
     allSessions.forEach(session => forgetSiteSession(session.id));
     fileClipboardRef.current = null;
@@ -13513,6 +13544,8 @@ const App: React.FC = () => {
     overlayUnlockInFlightRef.current = false;
     devToolsDirtyRef.current = false;
     closeAeroSyncForTornDownSession();
+    closeUniversalPreview();
+    contextMenu.hide();
     dispatchTransferToast(null);
     setAllSessions([]);
     setConnectionParams({ server: '', username: '', password: '' });
@@ -21822,6 +21855,9 @@ const App: React.FC = () => {
 
   return (
     <>
+      {leaveQuestion && !windowLocked && (
+        <GuardedCloseConfirm kind="dirty" onKeep={() => leaveQuestion.answer(false)} onConfirm={() => leaveQuestion.answer(true)} />
+      )}
       {lockNow.error && !isAppLocked && accountLockState !== 'needed' && <LockNowError error={lockNow.error} onClose={lockNow.dismissError} />}
       {/* Lock Screen - shown when app is locked with master password */}
       {isAppLocked && (masterPasswordSet || autoKeyringTotpRequired) && (
@@ -21928,8 +21964,8 @@ const App: React.FC = () => {
           onShowMountManager={() => setShowMountManager({})}
           onUsersChanged={() => setServersRefreshKey(k => k + 1)}
           masterPasswordSet={masterPasswordSet}
-          onLockApp={() => { void lockNow.lock('vault'); }}
-          onLockAccount={() => lockNow.lock('account')}
+          onLockApp={() => { void lockFromWindow('vault'); }}
+          onLockAccount={() => lockFromWindow('account')}
           lockBusy={lockNow.busy}
           onSetupMasterPassword={() => setShowMasterPasswordSetup(true)}
           onRefresh={() => { if (isConnected) loadRemoteFiles(); loadLocalFiles(currentLocalPath); }}

@@ -36,6 +36,17 @@ interface UserDropdownProps {
     lockBusy: boolean;
 }
 
+/** Sent before a switch the user asks for. The window that holds unsaved edits
+ *  sets `answer`, false to stay in the account. */
+export const LEAVE_ACCOUNT_EVENT = 'aeroftp-leave-account';
+export interface LeaveAccountDetail { answer?: Promise<boolean> }
+
+const mayLeaveAccount = (): Promise<boolean> => {
+    const detail: LeaveAccountDetail = {};
+    window.dispatchEvent(new CustomEvent(LEAVE_ACCOUNT_EVENT, { detail }));
+    return detail.answer ?? Promise.resolve(true);
+};
+
 const notifyProfilesChanged = (onUsersChanged?: () => void) => {
     try {
         window.dispatchEvent(new CustomEvent(PROFILES_CHANGED_EVENT, { detail: { accountChanged: true } }));
@@ -125,6 +136,7 @@ export const UserDropdown: React.FC<UserDropdownProps> = ({ onUsersChanged, onLo
 
     const handleSwitch = async (user: UserMetadata) => {
         if (user.isActive && !activeLocked) return;
+        if (!user.isActive && !await mayLeaveAccount()) return;
         setError('');
         if (user.hasPassphrase) {
             setPendingUnlockUser(user);

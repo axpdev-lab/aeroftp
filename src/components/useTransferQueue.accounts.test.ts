@@ -2,14 +2,19 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
-import { act, createElement } from 'react';
+import { act, createElement, useEffect, useRef, useState } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { transformWithOxc } from 'vite';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import app from '../App.tsx?raw';
+import { useLatestCallback } from '../hooks/useLatestCallback';
+import { useLockNow } from '../hooks/useLockNow';
 import { useTransferEvents } from '../hooks/useTransferEvents';
+import type { LockScope } from '../utils/lockNow';
 import { buildJournalEntries, type JournalDescriptorFields } from '../utils/transferQueueJournal';
+import { GuardedCloseConfirm } from './GuardedCloseConfirm';
 import { useTransferQueue } from './TransferQueue';
+import { LEAVE_ACCOUNT_EVENT, UserDropdown } from './UserDropdown';
 
 const listeners = vi.hoisted(() => new Map<string, (event: { payload: unknown }) => void>());
 vi.mock('@tauri-apps/api/event', () => ({
@@ -18,6 +23,10 @@ vi.mock('@tauri-apps/api/event', () => ({
         return Promise.resolve(() => undefined);
     },
 }));
+
+const bridge = vi.hoisted(() => ({ invoke: vi.fn() }));
+vi.mock('@tauri-apps/api/core', async original => ({ ...await original<object>(), invoke: bridge.invoke }));
+vi.mock('../i18n', async original => ({ ...await original<object>(), useTranslation: () => (key: string) => key }));
 
 type Queue = ReturnType<typeof useTransferQueue>;
 const ANNA = 1;
@@ -219,8 +228,10 @@ function block(start: string, end: string) {
     if (a < 0 || b < 0) throw new Error(`Missing block: ${start}`);
     return app.slice(a, b);
 }
+const build = async (source: string, result: string, names: string[]) =>
+    new Function(...names, `${(await transformWithOxc(source, 'queue-account.ts')).code}; return ${result};`);
 const compile = async (source: string, result: string, context: Record<string, unknown>) =>
-    new Function(...Object.keys(context), `${(await transformWithOxc(source, 'queue-account.ts')).code}; return ${result};`)(...Object.values(context));
+    (await build(source, result, Object.keys(context)))(...Object.values(context));
 
 describe('App', () => {
     it('starts a row for the account that queued it alone', async () => {
@@ -316,6 +327,7 @@ describe('App', () => {
             }),
             backendReplacementSeqRef: { current: 4 }, remoteConnectPhaseVersionRef: { current: 1 }, remoteConnectPhaseRef: { current: 'connect' },
             providerCapsVersionRef: { current: 0 }, fileClipboardRef: { current: {} }, overlayReloadedVaultRef: { current: 'v' },
+            closeUniversalPreview: vi.fn(), contextMenu: { hide: vi.fn() }, leaveQuestion: null, overwriteDialog: { resolve: vi.fn() },
             overlayUnlockInFlightRef: { current: true }, devToolsDirtyRef: { current: true }, INITIAL_SCANNING_STATE: {},
             supersedeOlderConnects: vi.fn(), takeOverActiveSession: vi.fn(), forgetSiteSession: vi.fn(), closeAeroSyncForTornDownSession: vi.fn(),
             dispatchTransferToast: vi.fn(), activityLog: { clear: vi.fn() }, logger: { warn: vi.fn() }, aeroVaultOverlaySession: null,
@@ -347,6 +359,8 @@ describe('App', () => {
         expect(context.setConnectionParams).toHaveBeenCalledWith({ server: '', username: '', password: '' });
         expect((context.activityLog as { clear: () => void }).clear).toHaveBeenCalledOnce();
         expect(context.setDevToolsMount).toHaveBeenCalledOnce();
+        expect(context.closeUniversalPreview, 'a file of Anna open in the preview').toHaveBeenCalledOnce();
+        expect((context.overwriteDialog as { resolve: () => void }).resolve).toHaveBeenCalledWith({ action: 'cancel', applyToAll: false });
         // The page went first, and only the connection of then is ended, asked
         // again when a running transfer held it.
         expect(backend.calls).toEqual(['provider_disconnect 7 tabs:0', 'provider_disconnect 7 tabs:0', 'disconnect_ftp 3 tabs:0']);
@@ -370,6 +384,73 @@ describe('App', () => {
         });
         expect(await switchTo('of Bruno')).toBe(true);
         expect(await switchTo('of Anna')).toBe(false);
+    });
+
+    it('asks before a switch or a menu lock that would lose unsaved edits, and never delays the lock shortcut', async () => {
+        const asked = (command: string) => bridge.invoke.mock.calls.filter(([name]) => name === command).length;
+        bridge.invoke.mockReset().mockImplementation(async (command: string) => {
+            if (command === 'user_partitions_list_users') return [{ id: ANNA, name: 'Anna', isActive: true, sortOrder: 0 }, { id: BRUNO, name: 'Bruno', sortOrder: 1 }];
+            if (command.startsWith('user_partitions_unlock')) return { activeUserId: ANNA, isUnlocked: true };
+        });
+        const unsaved = { current: true };
+        const context: Record<string, unknown> = {
+            useState, useEffect, useRef, useLatestCallback, useLockNow, LEAVE_ACCOUNT_EVENT,
+            previewDirtyRef: { current: false }, devToolsDirtyRef: unsaved,
+            isAppLocked: false, vaultBootComplete: true, accountLockState: 'ready', masterPasswordSet: false, setIsAppLocked: vi.fn(),
+        };
+        const use = await build(block('  const [leaveQuestion, setLeaveQuestion]', '  // === Core hooks (must be'), '{ leaveQuestion, lockFromWindow }', Object.keys(context));
+        const App = () => {
+            const { leaveQuestion, lockFromWindow } = use(...Object.values(context));
+            return createElement('div', null,
+                createElement(UserDropdown, { lockBusy: false, onLockAccount: () => lockFromWindow('account' satisfies LockScope) }),
+                leaveQuestion && createElement(GuardedCloseConfirm, { kind: 'dirty', onKeep: () => leaveQuestion.answer(false), onConfirm: () => leaveQuestion.answer(true) }));
+        };
+        const host = document.body.appendChild(document.createElement('div'));
+        const window_ = createRoot(host);
+        const press = (text: string) => act(async () => {
+            const button = [...host.querySelectorAll('button')].find(one => one.textContent?.includes(text));
+            if (!button) throw new Error(`setup: no button ${text}`);
+            button.click();
+        });
+        const shortcut = () => act(async () => {
+            window.dispatchEvent(new KeyboardEvent('keydown', { code: 'KeyK', key: 'K', ctrlKey: true, altKey: true, shiftKey: true, cancelable: true }));
+        });
+        try {
+            await act(async () => window_.render(createElement(App)));
+            await press('Anna');
+            await press('manageUsers.dropdown.lock');
+            expect(asked('user_partitions_lock_session'), 'the menu asks first').toBe(0);
+            await press('modalGuard.keepEditing');
+            expect(asked('user_partitions_lock_session'), 'Keep editing locks nothing').toBe(0);
+            await press('Bruno');
+            expect(asked('user_partitions_unlock_user'), 'a switch asks first').toBe(0);
+            await press('modalGuard.keepEditing');
+            expect(asked('user_partitions_lock_session') + asked('user_partitions_unlock_user')).toBe(0);
+
+            await press('Bruno');
+            await press('modalGuard.discardAndClose');
+            expect(asked('user_partitions_unlock_user')).toBe(1);
+            await press('Anna');
+            await press('Bruno');
+            expect(host.textContent, 'setup: the question is open').toContain('modalGuard.dirtyBody');
+            await shortcut();
+            expect(asked('user_partitions_lock_session'), 'the shortcut locks at once').toBe(1);
+            context.accountLockState = 'needed';
+            await act(async () => window_.render(createElement(App)));
+            context.accountLockState = 'ready';
+            await act(async () => window_.render(createElement(App)));
+            expect(host.textContent, 'not asked again after the unlock').not.toContain('modalGuard.dirtyBody');
+
+            unsaved.current = false;
+            await press('Bruno');
+            expect(host.textContent).not.toContain('modalGuard.dirtyBody');
+            expect(asked('user_partitions_unlock_user'), 'nothing to lose, nothing to ask').toBe(2);
+        } finally {
+            await act(async () => window_.unmount());
+            host.remove();
+        }
+        expect(app).toContain("onLockApp={() => { void lockFromWindow('vault'); }}");
+        expect(app).toContain("onLockAccount={() => lockFromWindow('account')}");
     });
 
     it('mounts the terminals anew for the next account, which ends their sessions', () => {
