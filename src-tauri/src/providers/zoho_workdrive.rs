@@ -590,8 +590,6 @@ fn log_preview(text: &str, max: usize) -> &str {
     &text[..text.floor_char_boundary(max)]
 }
 
-const ZOHO_WORKDRIVE_FALLBACK_QUOTA_BYTES: u64 = 5 * 1024 * 1024 * 1024;
-
 /// Error reported when neither a team nor a personal privatespace can be found.
 /// Personal accounts have no team, so "create a team" is never the only answer:
 /// an empty result almost always means the wrong region or WorkDrive not enabled.
@@ -2268,8 +2266,8 @@ impl ZohoWorkdriveProvider {
     }
 
     /// Storage quota for a personal account (no team unit): `/teams/{id}` does
-    /// not exist there, so quota is read from the user record and falls back to
-    /// the free WorkDrive quota when Zoho omits the fields.
+    /// not exist there, so quota is read from the user record. Fields Zoho
+    /// leaves out stay 0: the plan behind the account is not known here.
     async fn personal_storage_info(&mut self) -> Result<StorageInfo, ProviderError> {
         let url = format!("{}/users/me", self.api_base());
         let resp = self
@@ -2280,28 +2278,22 @@ impl ZohoWorkdriveProvider {
             .await
             .map_http_err(|e| ProviderError::ConnectionFailed(e.without_url().to_string()))?;
 
-        let mut used = 0u64;
-        let mut total = 0u64;
-        if resp.status().is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            if let Ok(raw) = serde_json::from_str::<serde_json::Value>(&body) {
-                used = find_byte_amount_by_keys(&raw, ZOHO_USED_QUOTA_KEYS).unwrap_or(0);
-                total = find_byte_amount_by_keys(&raw, ZOHO_TOTAL_QUOTA_KEYS).unwrap_or(0);
-            }
-        } else {
-            debug!(
-                "Zoho WorkDrive personal storage_info /users/me failed ({})",
+        // A failed request says nothing of the quota: an error, not zeros.
+        if !resp.status().is_success() {
+            return Err(ProviderError::Other(format!(
+                "Storage info failed: {}",
                 resp.status()
-            );
+            )));
         }
-
-        if total == 0 {
-            debug!(
-                "Zoho WorkDrive personal storage_info: no quota in /users/me, using 5 GB fallback"
-            );
-            total = ZOHO_WORKDRIVE_FALLBACK_QUOTA_BYTES;
-        }
-        if used > total {
+        let body = resp.text().await.map_http_err(|e| {
+            ProviderError::Other(format!("Read user response: {}", e.without_url()))
+        })?;
+        let raw: serde_json::Value = serde_json::from_str(&body).map_err(|e| {
+            ProviderError::Other(format!("Parse error: {}", super::json_parse_error(&e)))
+        })?;
+        let used = find_byte_amount_by_keys(&raw, ZOHO_USED_QUOTA_KEYS).unwrap_or(0);
+        let mut total = find_byte_amount_by_keys(&raw, ZOHO_TOTAL_QUOTA_KEYS).unwrap_or(0);
+        if total > 0 && used > total {
             total = used;
         }
 
@@ -5280,13 +5272,7 @@ impl StorageProvider for ZohoWorkdriveProvider {
                 }
             }
         }
-        if total == 0 {
-            debug!(
-                "Zoho WorkDrive storage_info response did not include quota; using 5 GB fallback"
-            );
-            total = ZOHO_WORKDRIVE_FALLBACK_QUOTA_BYTES;
-        }
-        if used > total {
+        if total > 0 && used > total {
             total = used;
         }
         let free = total.saturating_sub(used);
@@ -8951,6 +8937,59 @@ mod tests {
             find_byte_amount_by_keys(&json!({"x": 1}), ZOHO_TOTAL_QUOTA_KEYS),
             None
         );
+    }
+
+    /// The quota read for a team (`T`) or a personal account against a double
+    /// that answers every request with `status` and `attributes`.
+    async fn quota_against(
+        team: bool,
+        status: u16,
+        attributes: serde_json::Value,
+    ) -> Result<(u64, u64, u64), ProviderError> {
+        let app = axum::Router::new().fallback(axum::routing::any(
+            move |uri: axum::http::Uri| async move {
+                let record = serde_json::json!({ "id": "T", "attributes": attributes });
+                let data = if uri.path().ends_with("/teams") {
+                    serde_json::json!([record])
+                } else {
+                    record
+                };
+                (
+                    axum::http::StatusCode::from_u16(status).unwrap(),
+                    serde_json::json!({ "data": data }).to_string(),
+                )
+            },
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.ok() });
+        let mut provider = ZohoWorkdriveProvider::new(config("com"));
+        provider.endpoint_override = Some(format!("http://{addr}"));
+        provider.test_access_token = Some("test-token".into());
+        provider.connected = true;
+        provider.team_id = team.then(|| "T".to_string());
+        let info = provider.storage_info().await?;
+        Ok((info.used, info.total, info.free))
+    }
+
+    /// An answer without a quota was given a total of 5 GB, for a team and
+    /// for a personal account, and so was a personal account whose request
+    /// had failed.
+    #[tokio::test]
+    async fn a_quota_zoho_leaves_out_is_not_invented() {
+        for team in [true, false] {
+            let read = |status, attributes| quota_against(team, status, attributes);
+            let used_only = read(200, serde_json::json!({ "storage_used": 26 })).await;
+            assert_eq!(used_only.unwrap(), (26, 0, 0), "team: {team}");
+            let both = read(
+                200,
+                serde_json::json!({ "storage_used": 26, "storage_quota": 100 }),
+            )
+            .await;
+            assert_eq!(both.unwrap(), (26, 100, 74), "team: {team}");
+            let failed = read(503, serde_json::json!({})).await;
+            assert!(failed.is_err(), "team: {team}: {failed:?}");
+        }
     }
 
     /// A WorkDrive file can carry several external links, and the Manage

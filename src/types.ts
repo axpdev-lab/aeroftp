@@ -4,6 +4,16 @@
 import { canonicalPresetId } from './providers/connectionManifest';
 import { maskCredential } from './utils/maskCredential';
 
+/**
+ * What the server said about its quota the last time it was asked, cached on
+ * the profile. `unsupported` is an answer: this server has no quota to give.
+ * A failed request is not an answer and never writes this.
+ */
+export interface QuotaAnswer {
+  state: "reported" | "unsupported";
+  checked_at: string;
+}
+
 // Remote file from FTP server
 export interface RemoteFile {
   name: string;
@@ -262,11 +272,17 @@ export const isNativeApiProtocol = (protocol?: string | null): boolean => {
   return !!protocol && NATIVE_API_PROTOCOLS.has(protocol);
 };
 
+const NATIVE_API_WITHOUT_QUOTA: ReadonlySet<string> = new Set(["azure", "immich", "github", "gitlab"]);
+
 // True when the backend reports its own real storage quota, so the
 // manual total-storage override and the recursive used-storage scan are
 // pointless noise and must be hidden in the connection form.
 //
-//  - Native-API providers always report quota from their account API.
+//  - Native-API providers report quota from their account API, except the
+//    ones in NATIVE_API_WITHOUT_QUOTA: nothing to read there, so the manual
+//    cap is the only total they can have.
+//  - Swift is a protocol, not a service: only Blomp is known to send its
+//    quota. Any other server may leave it out, so it keeps the cap.
 //  - Koofr and OpenDrive are special even over WebDAV: their DAV servers
 //    return 0 for the RFC 4331 quota properties, so the backend fetches
 //    the real quota from the provider REST API instead (webdav.rs
@@ -294,7 +310,10 @@ export const providerServesQuota = (
   // MTP portable devices report real storage free/total from the device; the
   // manual cap and used-scan checkbox are noise on that form (live-test LT7).
   if (protocol === "mtp") return true;
-  if (isNativeApiProtocol(protocol)) return true;
+  if (protocol === "swift") {
+    return server ? server.toLowerCase().includes("authenticate.blomp.com") : providerId === "blomp";
+  }
+  if (isNativeApiProtocol(protocol)) return !NATIVE_API_WITHOUT_QUOTA.has(protocol as string);
   if (protocol === "webdav") {
     const host = (server || "").toLowerCase();
     if (providerId === "megacmd" || providerId === "megacmd-webdav") return true;
@@ -334,8 +353,6 @@ export const supportsStorageQuota = (type: ProviderType): boolean => {
     "koofr",
     "opendrive",
     "yandexdisk",
-    "github",
-    "gitlab",
     "swift",
     "cloudinary",
     "backblaze",
@@ -894,6 +911,9 @@ export interface ServerProfile {
     // (#270 c.17207733). Undefined when unknown/unsupported.
     versioningBytes?: number;
   };
+  // What the server said about its quota the last time it was asked: without
+  // it, "never asked" and "has none" look alike once `lastQuota` is empty.
+  lastQuotaStatus?: QuotaAnswer;
   // What the bucket said about its own default server-side encryption, cached
   // after a successful connection so the card can draw without a live
   // connection, exactly as `lastQuota` is. Native B2 only: it is the one road

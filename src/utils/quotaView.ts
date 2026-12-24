@@ -3,19 +3,7 @@
 
 import { effectiveManualCap, profileHasQuota, resolveEffectiveQuota, type ServerProfile } from '../types';
 
-/**
- * What the server said about its quota the last time it was asked, cached on
- * the profile. `unsupported` is an answer: this server has no quota to give.
- * A failed request is not an answer and never writes this field.
- */
-export interface QuotaAnswer {
-    state: 'reported' | 'unsupported';
-    checked_at: string;
-}
-
-type QuotaProfile = Pick<ServerProfile, 'protocol' | 'providerId' | 'host' | 'options' | 'lastQuota'> & {
-    lastQuotaStatus?: QuotaAnswer;
-};
+type QuotaProfile = Pick<ServerProfile, 'protocol' | 'providerId' | 'host' | 'options' | 'lastQuota' | 'lastQuotaStatus'>;
 
 /** What My Servers can honestly say about the space of one profile. */
 export type QuotaView =
@@ -53,4 +41,67 @@ export function quotaView(profile: QuotaProfile): QuotaView {
     if (used > 0) return total > 0 ? { kind: 'full', used, total } : { kind: 'used', used };
     if (total > 0) return { kind: 'cap', total };
     return !profile.lastQuotaStatus && !cached && profileHasQuota(profile) ? { kind: 'ask' } : { kind: 'none' };
+}
+
+/** A figure to cache: read from the server's API, or measured by a scan. */
+export interface QuotaFigure {
+    used: number;
+    total: number;
+    usedSource?: 'api' | 'scan';
+    used_at?: string;
+    fileCount?: number;
+    versioningBytes?: number;
+}
+
+/**
+ * `server` with a new quota figure, or with the answer that it has none.
+ *
+ * `unsupported` replaces a figure an earlier read left behind (a total the
+ * server never sent would otherwise stay on the card for ever). A scan stays:
+ * AeroFTP measured it, and no server answer makes it wrong.
+ */
+export function withQuotaAnswer(server: ServerProfile, answer: QuotaFigure | 'unsupported', now: string): ServerProfile {
+    const prev = server.lastQuota;
+    const manual = effectiveManualCap(
+        server.options?.manualTotalBytes, server.protocol, server.providerId, server.host, server.options,
+    );
+    if (answer === 'unsupported') {
+        const { total, totalSource } = resolveEffectiveQuota(0, 0, manual);
+        return {
+            ...server,
+            lastQuota: prev?.usedSource === 'scan'
+                ? { ...prev, total, totalSource: totalSource === 'none' ? undefined : totalSource }
+                : undefined,
+            lastQuotaStatus: { state: 'unsupported', checked_at: now },
+        };
+    }
+    // Single effective-quota rule (item 4a): the manual total wins, then the
+    // API's.
+    const eff = resolveEffectiveQuota(answer.used, answer.total, manual);
+    // Never let an API quota read downgrade a recursive-scan baseline. SFTP
+    // statfs reports whole-disk used (not the user's allotment) and many
+    // quota WebDAV servers return used=0: reconnecting after an explicit scan
+    // would clobber the accurate figure. `total` is still refreshed.
+    const keepScanUsed = answer.usedSource === 'api'
+        && prev?.usedSource === 'scan'
+        && prev.used > 0
+        && eff.used < prev.used;
+    return {
+        ...server,
+        lastQuota: {
+            used: keepScanUsed ? prev.used : eff.used,
+            total: eff.total,
+            fetched_at: now,
+            totalSource: eff.totalSource === 'none' ? undefined : eff.totalSource,
+            usedSource: keepScanUsed ? 'scan' : (answer.usedSource ?? prev?.usedSource),
+            used_at: keepScanUsed ? prev.used_at : (answer.used_at ?? prev?.used_at),
+            fileCount: keepScanUsed ? prev.fileCount : (answer.fileCount ?? prev?.fileCount),
+            // Only an API read has them; a scan does not measure versions.
+            versioningBytes: answer.versioningBytes ?? prev?.versioningBytes,
+        },
+        // A scan is our own measure: it says nothing of the server's answer.
+        lastQuotaStatus: answer.usedSource === 'api'
+            ? { state: 'reported', checked_at: now }
+            : server.lastQuotaStatus,
+    };
 }

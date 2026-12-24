@@ -6427,6 +6427,9 @@ struct CliStorageResult {
     total: u64,
     free: u64,
     used_percent: f64,
+    /// Whether `total` is a limit. False when nobody gave one: `total`, `free`
+    /// and `used_percent` are then 0 without meaning a full or empty disk.
+    quota_known: bool,
     /// "api" when the cap came from the provider, "manual" when it came
     /// from the profile's manualTotalBytes override (item 4a). Omitted when
     /// there is no cap at all, keeping the JSON shape back-compatible.
@@ -51999,7 +52002,7 @@ async fn cmd_df(url: &str, scan: bool, full: bool, cli: &Cli, format: OutputForm
                             );
                         } else {
                             println!(
-                                "  Total: unmetered (set a manual cap in the profile to show %)"
+                                "  Total: not reported (set a manual cap in the profile to show %)"
                             );
                         }
                         eprintln!("  Scope: {} ({})", scope, root);
@@ -52016,6 +52019,7 @@ async fn cmd_df(url: &str, scan: bool, full: bool, cli: &Cli, format: OutputForm
                             "used": used,
                             "total": eff_total,
                             "used_percent": pct,
+                            "quota_known": eff_total > 0,
                             "total_source": total_source,
                             "scan_method": s.method,
                             "scan_files": s.file_count,
@@ -52093,7 +52097,9 @@ async fn cmd_df(url: &str, scan: bool, full: bool, cli: &Cli, format: OutputForm
                         // and no manual override is set. Print the figure and a
                         // hint instead of a misleading 0% bar.
                         println!("  Used:  {}", format_size(info.used));
-                        println!("  Total: unmetered (set a manual cap in the profile to show %)");
+                        println!(
+                            "  Total: not reported (set a manual cap in the profile to show %)"
+                        );
                     }
                     // Bytes held by retained file versions (MEGAcmd), when the
                     // provider reports it. Mirrors the GUI quota bar's versioning
@@ -52109,6 +52115,7 @@ async fn cmd_df(url: &str, scan: bool, full: bool, cli: &Cli, format: OutputForm
                         total: eff_total,
                         free: eff_free,
                         used_percent: pct,
+                        quota_known: eff_total > 0,
                         total_source,
                         versioning_bytes: info.versioning_bytes,
                     });
@@ -54196,7 +54203,7 @@ async fn cmd_about(url: &str, cli: &Cli, format: OutputFormat) -> i32 {
                 } else if info.used > 0 {
                     // Provider with usage but no quota cap (B2, Cloudinary, etc.)
                     eprintln!("Used:      {}", format_size(info.used));
-                    eprintln!("Total:     unmetered (no quota cap reported)");
+                    eprintln!("Total:     not reported");
                 }
                 if let Some(vb) = info.versioning_bytes {
                     eprintln!("Versions:  {}", format_size(vb));
@@ -54214,6 +54221,7 @@ async fn cmd_about(url: &str, cli: &Cli, format: OutputFormat) -> i32 {
                 result["used"] = serde_json::json!(info.used);
                 result["total"] = serde_json::json!(info.total);
                 result["free"] = serde_json::json!(info.free);
+                result["quota_known"] = serde_json::json!(info.total > 0);
                 result["used_percent"] = serde_json::json!(if info.total > 0 {
                     (info.used as f64 / info.total as f64) * 100.0
                 } else {
@@ -67282,7 +67290,9 @@ mod fuse_mount {
                 p.storage_info().await.ok()
             });
 
-            if let Some(info) = result {
+            // A total of 0 is a server that reports no limit: a mount of zero
+            // blocks reads as a full disk, and copies into it are refused.
+            if let Some(info) = result.filter(|info| info.total > 0) {
                 let total_blocks = info.total / BLOCK_SIZE as u64;
                 let free_blocks = info.free / BLOCK_SIZE as u64;
                 reply.statfs(

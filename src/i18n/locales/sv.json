@@ -1562,7 +1562,6 @@
             "update": "Uppdatering",
             "insecureConnectionUnencrypted": "Denna anslutning är inte krypterad. Inloggningsuppgifter skickas som vanlig text.",
             "secureConnectionTitle": "Krypterad anslutning via {protocol}",
-            "usedNoCap": "använt (ingen kvotgräns)",
             "usedScanAction": "Beräkna använd lagring",
             "usedScanHint": "Skannar trädet rekursivt för att beräkna använt utrymme. Tillsammans med en manuell totalsumma visas använt/totalt/%. Körs på begäran eller när den sparade profilen har automatisk skanning aktiverad.",
             "usedScanRunning": "Skannar använd lagring...",

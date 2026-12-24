@@ -1562,7 +1562,6 @@
             "update": "Frissítés",
             "insecureConnectionUnencrypted": "Ez a kapcsolat nem titkosított. A hitelesítő adatok egyszerű szövegként kerülnek elküldésre.",
             "secureConnectionTitle": "Titkosított kapcsolat {protocol} protokollon",
-            "usedNoCap": "használt (nincs kvótakorlát)",
             "usedScanAction": "Használt tárhely kiszámítása",
             "usedScanHint": "A fa rekurzív vizsgálata a használt hely kiszámításához. Kézi összértékkel kombinálva a használt/teljes/%-ot mutatja. Igény szerint fut, vagy amikor a mentett profilnál be van kapcsolva az automatikus vizsgálat.",
             "usedScanRunning": "Használt tárhely vizsgálata...",

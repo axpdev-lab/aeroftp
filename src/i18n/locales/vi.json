@@ -1562,7 +1562,6 @@
             "update": "Cập nhật",
             "insecureConnectionUnencrypted": "Kết nối này không được mã hóa. Thông tin đăng nhập được gửi dưới dạng văn bản thuần.",
             "secureConnectionTitle": "Kết nối được mã hóa qua {protocol}",
-            "usedNoCap": "đã dùng (không có giới hạn quota)",
             "usedScanAction": "Tính dung lượng đã dùng",
             "usedScanHint": "Quét cây đệ quy để tính dung lượng đã dùng. Kết hợp với tổng nhập thủ công sẽ hiển thị đã dùng/tổng/%. Chạy khi được yêu cầu hoặc khi hồ sơ đã lưu đã bật quét tự động.",
             "usedScanRunning": "Đang quét dung lượng đã dùng...",

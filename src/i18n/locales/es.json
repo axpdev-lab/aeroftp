@@ -1562,7 +1562,6 @@
             "update": "Actualización",
             "insecureConnectionUnencrypted": "Esta conexión no está cifrada. Las credenciales se envían en texto plano.",
             "secureConnectionTitle": "Conexión cifrada vía {protocol}",
-            "usedNoCap": "usado (sin límite de cuota)",
             "usedScanAction": "Calcular el almacenamiento usado",
             "usedScanHint": "Escanear el árbol de forma recursiva para calcular el espacio usado. Combinado con un total manual muestra usado/total/%. Se ejecuta bajo demanda o cuando el perfil guardado tiene el escaneo automático activado.",
             "usedScanRunning": "Escaneando el almacenamiento usado...",

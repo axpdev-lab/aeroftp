@@ -1562,7 +1562,6 @@
             "update": "Aktualizace",
             "insecureConnectionUnencrypted": "Toto připojení není šifrované. Přihlašovací údaje jsou odesílány jako prostý text.",
             "secureConnectionTitle": "Šifrované připojení přes {protocol}",
-            "usedNoCap": "využito (bez limitu kvóty)",
             "usedScanAction": "Vypočítat využité úložiště",
             "usedScanHint": "Rekurzivně prohledat strom pro výpočet využitého místa. V kombinaci s ručně zadaným celkem zobrazuje využité/celkem/%. Spustí se na vyžádání nebo když má uložený profil zapnuté automatické prohledávání.",
             "usedScanRunning": "Prohledávání využitého úložiště...",

@@ -1562,7 +1562,6 @@
             "update": "Actualizare",
             "insecureConnectionUnencrypted": "Această conexiune nu este criptată. Datele de autentificare sunt trimise ca text simplu.",
             "secureConnectionTitle": "Conexiune criptată prin {protocol}",
-            "usedNoCap": "utilizat (fără limită de cotă)",
             "usedScanAction": "Calculați spațiul folosit",
             "usedScanHint": "Scanează recursiv arborele pentru a calcula spațiul folosit. Combinat cu un total manual, afișează folosit/total/%. Rulează la cerere sau când profilul salvat are scanarea automată activată.",
             "usedScanRunning": "Se scanează spațiul folosit...",

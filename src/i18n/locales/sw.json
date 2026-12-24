@@ -1562,7 +1562,6 @@
             "update": "Sasisho",
             "insecureConnectionUnencrypted": "Muunganisho huu haujasimbwa. Vitambulisho vinatumwa kama maandishi wazi.",
             "secureConnectionTitle": "Muunganisho uliosimbwa kupitia {protocol}",
-            "usedNoCap": "imetumika (bila kikomo cha quota)",
             "usedScanAction": "Kokotoa hifadhi iliyotumika",
             "usedScanHint": "Changanua mti kwa kujirudia ili kukokotoa nafasi iliyotumika. Ikiunganishwa na jumla iliyowekwa mwenyewe inaonyesha iliyotumika/jumla/%. Hufanya kazi inapohitajika au wakati uchanganuzi wa kiotomatiki umewashwa kwenye wasifu uliohifadhiwa.",
             "usedScanRunning": "Inachanganua hifadhi iliyotumika...",

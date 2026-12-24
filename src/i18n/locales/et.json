@@ -1562,7 +1562,6 @@
             "update": "Uuendus",
             "insecureConnectionUnencrypted": "See ühendus ei ole krüpteeritud. Sisselogimisandmed saadetakse lihttekstina.",
             "secureConnectionTitle": "Krüpteeritud ühendus {protocol} kaudu",
-            "usedNoCap": "kasutatud (kvoodipiiranguta)",
             "usedScanAction": "Arvuta kasutatud salvestusruum",
             "usedScanHint": "Skanni puud rekursiivselt kasutatud ruumi arvutamiseks. Koos käsitsi sisestatud kogusummaga kuvab see kasutatud/kokku/%. Käivitub nõudmisel või siis, kui salvestatud profiilil on automaatne skannimine lubatud.",
             "usedScanRunning": "Kasutatud salvestusruumi skannimine...",

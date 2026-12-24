@@ -2,7 +2,8 @@
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
 import { describe, expect, it } from 'vitest';
-import { quotaView } from './quotaView';
+import { effectiveManualCap, type ServerProfile } from '../types';
+import { quotaView, withQuotaAnswer } from './quotaView';
 
 const at = '2026-12-24T10:00:00Z';
 const unsupported = { state: 'unsupported' as const, checked_at: at };
@@ -45,5 +46,57 @@ describe('quotaView', () => {
 
     it('never calls zero a measured figure', () => {
         expect(quotaView({ ...dav, lastQuota: { used: 0, total: 100, fetched_at: at, usedSource: 'api' } })).toEqual({ kind: 'cap', total: 100 });
+    });
+});
+
+describe('withQuotaAnswer', () => {
+    const now = '2026-12-24T12:00:00.000Z';
+    const api = { used: 0, total: 42_949_672_960, fetched_at: 'old', totalSource: 'api', usedSource: 'api' } as const;
+    const server = (fields: Partial<ServerProfile>): ServerProfile =>
+        ({ id: 's', name: 's', host: 'swift.example.com', port: 443, username: 'u', protocol: 'swift', ...fields });
+
+    it('replaces a total the server never sent, and the card shows nothing', () => {
+        const saved = withQuotaAnswer(server({ lastQuota: api }), 'unsupported', now);
+        expect(saved.lastQuota).toBeUndefined();
+        expect(saved.lastQuotaStatus).toEqual({ state: 'unsupported', checked_at: now });
+        expect(quotaView(saved)).toEqual({ kind: 'none' });
+    });
+    it('keeps a scan, with the manual total or none', () => {
+        const scan = { ...api, used: 700, usedSource: 'scan', used_at: 'then', fileCount: 3 } as const;
+        const saved = withQuotaAnswer(server({ lastQuota: scan }), 'unsupported', now);
+        expect(saved.lastQuota).toMatchObject({ used: 700, total: 0, usedSource: 'scan', used_at: 'then', fileCount: 3 });
+        expect(saved.lastQuota?.totalSource).toBeUndefined();
+        const capped = withQuotaAnswer(server({ lastQuota: scan, options: { manualTotalBytes: 1000 } }), 'unsupported', now);
+        expect(quotaView(capped)).toEqual({ kind: 'full', used: 700, total: 1000 });
+    });
+    it('a server that answers again is reported, a scan alone is not an answer', () => {
+        const none = withQuotaAnswer(server({}), 'unsupported', now);
+        const back = withQuotaAnswer(none, { used: 23, total: 100, usedSource: 'api' }, now);
+        expect(back.lastQuotaStatus).toEqual({ state: 'reported', checked_at: now });
+        expect(quotaView(back)).toEqual({ kind: 'full', used: 23, total: 100 });
+        const scanned = withQuotaAnswer(none, { used: 23, total: 0, usedSource: 'scan' }, now);
+        expect(scanned.lastQuotaStatus?.state).toBe('unsupported');
+        expect(quotaView(scanned)).toEqual({ kind: 'used', used: 23 });
+    });
+    it('an API read does not lower a scanned figure', () => {
+        const scan = { ...api, used: 700, usedSource: 'scan' } as const;
+        const saved = withQuotaAnswer(server({ lastQuota: scan }), { used: 5, total: 900, usedSource: 'api' }, now);
+        expect(saved.lastQuota).toMatchObject({ used: 700, total: 900, usedSource: 'scan' });
+    });
+});
+
+describe('the manual total', () => {
+    const cap = (protocol: string, host?: string, providerId?: string) =>
+        effectiveManualCap(1000, protocol, providerId, host);
+    it('counts where no quota can be read', () => {
+        for (const protocol of ['azure', 'immich', 'github', 'gitlab']) expect(cap(protocol), protocol).toBe(1000);
+        expect(cap('swift', 'https://keystone.example.com:5000/v3')).toBe(1000);
+        expect(cap('swift', 'https://keystone.example.com', 'blomp')).toBe(1000);
+        expect(cap('swift')).toBe(1000);
+    });
+    it('is ignored where the service reports its own', () => {
+        expect(cap('swift', 'https://authenticate.blomp.com')).toBeUndefined();
+        expect(cap('swift', undefined, 'blomp')).toBeUndefined();
+        expect(cap('dropbox')).toBeUndefined();
     });
 });

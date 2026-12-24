@@ -9,7 +9,7 @@ import { usedScanRoot } from './protonPaths';
 import { connectEndpoint, liveProfileScanRoot, providerRootsAtInitialPath, sameEndpoint, scanCaptureAfterReconnect, scanCaptureOf, type ScanCapture } from './legacyStartFolder';
 import { profileHoldsAccount, profileOwnsConnection, quotaScanRoot, quotaTabOf, resolveQuotaOwner, scanMeasuresProfileStart } from './quotaOwner';
 import { ConnectScope } from '../gui/connectScope';
-import { isFourSharedProvider, isOAuthProvider, isSshProtocol, usesProviderApi } from '../types';
+import { effectiveManualCap, isFourSharedProvider, isOAuthProvider, isSshProtocol, resolveEffectiveQuota, usesProviderApi } from '../types';
 import { isConnectCancelledError } from './connectCancel';
 import { probeAliveArgs } from './probeAliveArgs';
 
@@ -63,6 +63,12 @@ function fixture(mode: Mode, options: {
   reportsUsage?: boolean;
   /** `provider_storage_info` rejects, as it does for a key that cannot read the stats. */
   storageInfoFails?: boolean;
+  /** The message `provider_storage_info` rejects with instead of the default one. */
+  storageInfoError?: string;
+  /** The manual total saved on the profile. */
+  manualTotalBytes?: number;
+  /** Whether the profile opted in to the first scan (default true). */
+  autoScan?: boolean;
   /** The figure the saved profile already holds from an earlier scan. */
   lastQuota?: { used: number; total: number; usedSource: string };
   /** The saved profile's preset, account name, server URL and crypt binding. */
@@ -89,7 +95,7 @@ function fixture(mode: Mode, options: {
     providerId: options.providerId, username: options.username, host: options.host,
     aeroCryptOverlay: options.cryptBound ? { enabled: true, kind: 'rclone-crypt' } : undefined,
     jianguoyunDavFolder: options.davFolder, port: options.port,
-    options: { autoScanUsedOnConnect: true }, lastQuota: options.lastQuota };
+    options: { autoScanUsedOnConnect: options.autoScan ?? true, manualTotalBytes: options.manualTotalBytes }, lastQuota: options.lastQuota };
   const params = { protocol, savedServerId: 'A', username: options.username,
     ...(options.livePort === undefined ? {} : { server: options.host, port: options.livePort }),
     providerId: mode === 'InfiniCloud' ? 'infinicloud' : options.providerId,
@@ -103,6 +109,7 @@ function fixture(mode: Mode, options: {
     commands.push({ command, backend });
     if (command === 'provider_scan_used') scanArgs.push(args);
     if (command === 'provider_storage_info') {
+      if (options.storageInfoError) throw options.storageInfoError;
       if (options.storageInfoFails) throw new Error('not supported');
       return mode === 'usable quota' ? { used: 5, total: 100, free: 95 } : { used: 0, total: 0, free: 0 };
     }
@@ -143,8 +150,7 @@ function fixture(mode: Mode, options: {
     resolveLiveProfile: () => profile, persistQuotaToProfile: persist,
     connectionSupportsStorageQuota: () => mode !== 'no quota API',
     s3PresetReportsUsage: () => options.reportsUsage ?? false,
-    effectiveManualCap: () => undefined,
-    resolveEffectiveQuota: (used: number, total: number) => ({ used, total }),
+    effectiveManualCap, resolveEffectiveQuota,
     isMegaCmdQuotaProfile: () => false, setStorageQuota: display,
     scanInFlightRef: { current: false }, usedScanStatus: null, storageQuota: null,
     currentRemotePath: '/A', resolveUsernameTemplate: (path: string) => path,
@@ -787,5 +793,47 @@ describe('scanMeasuresProfileStart on long paths', () => {
     expect(scanMeasuresProfileStart(profileOf('/photos') as never, tab, '/photos///', false)).toBe(true);
     expect(scanMeasuresProfileStart(profileOf('/photos') as never, tab, '/photos//x', false)).toBe(false);
     expect(scanMeasuresProfileStart(profileOf('') as never, tab, '///', false)).toBe(true);
+  });
+});
+
+/** What the server says about its quota decides what is saved and what the
+ *  status bar may still show of an earlier figure. */
+describe('App quota: the answer of the server', () => {
+  const NONE = 'Failed to get storage info: Operation not supported: storage_info';
+  const api = { used: 0, total: 42_949_672_960, usedSource: 'api' };
+  const scan = { used: 700, total: 42_949_672_960, usedSource: 'scan' };
+  const read = async (mode: Mode, options: Parameters<typeof fixture>[1]) => {
+    const f = fixture(mode, { holdFirstProfileRead: false, autoScan: false, ...options });
+    await f.runtime.fetchQuota('webdav');
+    await settle();
+    return { shown: f.quota.current, saved: f.persist.mock.calls.map(([id, answer]) => [id, answer]) };
+  };
+  // Refused with "not supported", or answered with neither used nor total.
+  const ways: Array<[string, Mode, string | undefined]> = [
+    ['a refusal', 'usable quota', NONE],
+    ['an answer without figures', 'empty quota', undefined],
+  ];
+  it.each(ways)('%s is saved, and an earlier API figure is not shown again', async (_way, mode, storageInfoError) => {
+    expect(await read(mode, { storageInfoError, lastQuota: api }))
+      .toEqual({ shown: null, saved: [['A', 'unsupported']] });
+  });
+  it.each(ways)('after %s a scan and a manual total are still shown', async (_way, mode, storageInfoError) => {
+    const scanned = await read(mode, { storageInfoError, lastQuota: scan });
+    expect(scanned.shown).toMatchObject({ used: 700, total: 0 });
+    const capped = await read(mode, { storageInfoError, lastQuota: scan, manualTotalBytes: 1000 });
+    expect(capped.shown).toMatchObject({ used: 700, total: 1000, free: 300 });
+    const cap = await read(mode, { storageInfoError, lastQuota: api, manualTotalBytes: 1000 });
+    expect(cap.shown).toMatchObject({ used: 0, total: 1000 });
+  });
+  it.each([
+    'Failed to get storage info: Authentication failed: Invalid credentials',
+    'Failed to get storage info: Server error: Quota request failed: HTTP 503 Service Unavailable',
+    'Storage metadata request timed out after 30s',
+  ])('a failure saves nothing: %s', async storageInfoError => {
+    expect((await read('usable quota', { storageInfoError, lastQuota: api })).saved).toEqual([]);
+  });
+  it('a figure is saved as one', async () => {
+    expect((await read('usable quota', {})).saved)
+      .toEqual([['A', expect.objectContaining({ used: 5, total: 100, usedSource: 'api' })]]);
   });
 });

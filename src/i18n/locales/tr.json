@@ -1562,7 +1562,6 @@
             "update": "Güncelleme",
             "insecureConnectionUnencrypted": "Bu bağlantı şifrelenmemiştir. Kimlik bilgileri düz metin olarak gönderilmektedir.",
             "secureConnectionTitle": "{protocol} üzerinden şifreli bağlantı",
-            "usedNoCap": "kullanılan (kota sınırı yok)",
             "usedScanAction": "Kullanılan depolamayı hesapla",
             "usedScanHint": "Kullanılan alanı hesaplamak için ağacı özyinelemeli tarar. Manuel bir toplamla birlikte kullanılan/toplam/% gösterir. İstendiğinde veya kayıtlı profilde otomatik tarama etkin olduğunda çalışır.",
             "usedScanRunning": "Kullanılan depolama taranıyor...",

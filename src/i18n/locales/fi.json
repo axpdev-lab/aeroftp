@@ -1562,7 +1562,6 @@
             "update": "Päivitys",
             "insecureConnectionUnencrypted": "Tämä yhteys ei ole salattu. Tunnistetiedot lähetetään selkokielisenä tekstinä.",
             "secureConnectionTitle": "Salattu yhteys {protocol} kautta",
-            "usedNoCap": "käytetty (ei kiintiörajaa)",
             "usedScanAction": "Laske käytetty tallennustila",
             "usedScanHint": "Skannaa puu rekursiivisesti käytetyn tilan laskemiseksi. Manuaalisen kokonaisarvon kanssa se näyttää käytetty/yhteensä/%. Suoritetaan pyydettäessä tai kun tallennetussa profiilissa on automaattinen skannaus käytössä.",
             "usedScanRunning": "Skannataan käytettyä tallennustilaa...",

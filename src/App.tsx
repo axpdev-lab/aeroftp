@@ -527,6 +527,7 @@ import { syncRunQueueBridge } from './utils/syncRunQueueBridge';
 import { buildRemoteSyncInput, buildMirrorSyncInput } from './utils/presetToSyncRun';
 import { adaptFileComparisons } from './utils/recursiveCompare';
 import { usedScanRoot } from './utils/protonPaths';
+import { withQuotaAnswer, type QuotaFigure } from './utils/quotaView';
 import { profileHoldsAccount, profileMatchesConnection, profileOwnsConnection, quotaScanRoot, quotaTabOf, resolveQuotaOwner, scanMeasuresProfileStart, type QuotaOwner, type QuotaTab } from './utils/quotaOwner';
 import { compareOutcome, describeScanIncompleteError, isCompareCancelled, isScanIncompleteError } from './utils/scanCompleteness';
 import { useCancelStaleCompare } from './hooks/useCancelStaleCompare';
@@ -4018,14 +4019,7 @@ const App: React.FC = () => {
   // round-trip on every render.
   const persistQuotaToProfile = async (
     profileId: string | undefined,
-    quota: {
-      used: number;
-      total: number;
-      usedSource?: 'api' | 'scan';
-      used_at?: string;
-      fileCount?: number;
-      versioningBytes?: number;
-    },
+    answer: QuotaFigure | 'unsupported',
     /** Whether the figure still describes the profile as stored now: an edit
      *  of its endpoint, account or start folder while the read or scan ran
      *  leaves the stored figure as it was (review on #1712). */
@@ -4035,46 +4029,7 @@ const App: React.FC = () => {
     try {
       await mergeSavedServerProfile(profileId, server => {
         if (stillOwns && !stillOwns(server)) return server;
-        // Single effective-quota rule (item 4a): the API total wins; when
-        // it is 0 (B2, no-quota S3/WebDAV/FTP) fall back to the profile's
-        // manual override so the cached My Servers bar still renders.
-        const eff = resolveEffectiveQuota(
-          quota.used,
-          quota.total,
-          server.options?.manualTotalBytes,
-        );
-        const prev = server.lastQuota;
-        // Never let an API quota read downgrade a recursive-scan baseline.
-        // SFTP statfs reports whole-disk used (not the user's allotment)
-        // and many quota WebDAV servers return used=0; both pass the
-        // apiHasData guard. Without this, reconnecting after an explicit
-        // "Calculate used storage" scan + manual cap would clobber the
-        // accurate scanned `used` with the whole-disk figure or 0,
-        // regressing the headline item 4a/4b promise. Keep the scan
-        // figures for `used`; still refresh `total` (cap can legitimately
-        // come from API/manual).
-        const keepScanUsed =
-          quota.usedSource === 'api' &&
-          prev?.usedSource === 'scan' &&
-          typeof prev.used === 'number' &&
-          prev.used > 0 &&
-          eff.used < prev.used;
-        return {
-          ...server,
-          lastQuota: {
-            used: keepScanUsed ? prev.used : eff.used,
-            total: eff.total,
-            fetched_at: new Date().toISOString(),
-            totalSource: eff.totalSource === 'none' ? undefined : eff.totalSource,
-            usedSource: keepScanUsed ? 'scan' : (quota.usedSource ?? prev?.usedSource),
-            used_at: keepScanUsed ? prev.used_at : (quota.used_at ?? prev?.used_at),
-            fileCount: keepScanUsed ? prev.fileCount : (quota.fileCount ?? prev?.fileCount),
-            // Versioning bytes only ever come from the API quota read; a
-            // recursive scan does not measure them, so preserve the prior
-            // value rather than clobbering it with undefined on a scan merge.
-            versioningBytes: quota.versioningBytes ?? prev?.versioningBytes,
-          },
-        };
+        return withQuotaAnswer(server, answer, new Date().toISOString());
       });
       // Refresh the My Servers panel so the card reflects the new quota
       // without requiring a full app reload.
@@ -4257,6 +4212,9 @@ const App: React.FC = () => {
     // behaves as a backend without a quota, with the cached scan, the manual
     // cap and the opt-in first scan below, instead of an empty bar.
     let usageUnavailable = false;
+    // The server's own answer that it has no quota, which is saved. Any other
+    // failure (offline, timeout, expired session) changes nothing saved.
+    let notReported = false;
     if (asksBackendForUsage) {
       try {
         const info = await invoke<{ used: number; total: number; free: number; versioningBytes?: number }>('provider_storage_info');
@@ -4298,16 +4256,17 @@ const App: React.FC = () => {
         // all answer 0/0; SFTP statfs can too). Persisting that 0 wiped
         // the cached scan on every reconnect (card "zeroed", StatusBar
         // flashed to 0 B). When the API has no usable figure, treat it
-        // like a no-quota backend: seed from the cached scan / manual
-        // cap and DON'T persist (never downgrade a 'scan' used to 0).
+        // like a no-quota backend: seed from the cached scan / manual cap,
+        // and save the answer in place of a figure an earlier read left.
         const apiHasData = info.used > 0 || info.total > 0;
         if (!apiHasData) {
-          const q = prof?.lastQuota;
+          void persistQuotaToProfile(profileId, 'unsupported', server => profileHoldsAccount(server, liveCp));
+          const q = prof?.lastQuota?.usedSource === 'scan' ? prof.lastQuota : undefined;
           const autoScan = !!(prof?.options?.autoScanUsedOnConnect || opts?.autoScanUsedOnConnect);
-          const hasScanBaseline = !!q && (q.usedSource === 'scan' || q.used > 0);
+          const hasScanBaseline = !!q;
           if (version === quotaVersionRef.current) {
-            if (q && (q.used > 0 || q.total > 0)) {
-              const cached = resolveEffectiveQuota(q.used, q.total, manualTotal);
+            if (q && q.used > 0) {
+              const cached = resolveEffectiveQuota(q.used, 0, manualTotal);
               setStorageQuota({
                 used: cached.used,
                 total: cached.total,
@@ -4343,7 +4302,7 @@ const App: React.FC = () => {
         }
       } catch (e) {
         console.warn('[StorageQuota] Failed to fetch:', e);
-        const notReported = String(e).includes('Operation not supported');
+        notReported = String(e).includes('Operation not supported');
         if (notReported || (s3PresetReportsUsage(protocol, pid) && !connectionSupportsStorageQuota(protocol as ProviderType, opts))) {
           usageUnavailable = true;
         } else if (version === quotaVersionRef.current) {
@@ -4368,9 +4327,14 @@ const App: React.FC = () => {
         // opt-in (review on #1712).
         const owner = resolveQuotaOwner(all, tab);
         const prof = owner.owns ? owner.profile : undefined;
+        if (notReported) {
+          void persistQuotaToProfile(owner.profile && profileHoldsAccount(owner.profile, liveCp) ? owner.profile.id : undefined,
+            'unsupported', server => profileHoldsAccount(server, liveCp));
+        }
         // An unsaved connection has no cache; its cap and opt-in are the form's.
         {
-          const q = prof?.lastQuota;
+          // A figure the server no longer stands behind is not shown again.
+          const q = notReported && prof?.lastQuota?.usedSource !== 'scan' ? undefined : prof?.lastQuota;
           // The saved profile is the source of truth for the manual cap
           // and the opt-in (the form persists them there), not the live
           // session options which may be stale after edit+reconnect.
@@ -4392,7 +4356,7 @@ const App: React.FC = () => {
             ? q.usedSource === 'scan'
             : (q.usedSource === 'scan' || q.used > 0));
           if (q && hasFigure) {
-            const eff = resolveEffectiveQuota(q.used, q.total, manualTotal);
+            const eff = resolveEffectiveQuota(q.used, notReported ? 0 : q.total, manualTotal);
             if (version === quotaVersionRef.current) {
               setStorageQuota({
                 used: eff.used,

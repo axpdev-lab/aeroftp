@@ -1562,7 +1562,6 @@
             "update": "Atnaujinimas",
             "insecureConnectionUnencrypted": "Šis ryšys nėra šifruotas. Prisijungimo duomenys siunčiami paprastu tekstu.",
             "secureConnectionTitle": "Šifruotas ryšys per {protocol}",
-            "usedNoCap": "panaudota (be kvotos limito)",
             "usedScanAction": "Apskaičiuoti naudojamą saugyklą",
             "usedScanHint": "Rekursyviai nuskaityti medį, kad būtų apskaičiuota naudojama vieta. Kartu su rankiniu bendru dydžiu rodo naudojama/bendra/%. Vykdoma pagal poreikį arba kai išsaugotame profilyje įjungtas automatinis nuskaitymas.",
             "usedScanRunning": "Nuskaitoma naudojama saugykla...",

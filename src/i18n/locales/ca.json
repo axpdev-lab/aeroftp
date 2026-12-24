@@ -1562,7 +1562,6 @@
             "update": "Actualització",
             "insecureConnectionUnencrypted": "Aquesta connexió no està xifrada. Les credencials s'envien en text pla.",
             "secureConnectionTitle": "Connexió xifrada via {protocol}",
-            "usedNoCap": "utilitzat (sense límit de quota)",
             "usedScanAction": "Calcular l'emmagatzematge utilitzat",
             "usedScanHint": "Escaneja l'arbre recursivament per calcular l'espai utilitzat. Combinat amb un total manual mostra utilitzat/total/%. S'executa a demanda o quan el perfil desat té l'escaneig automàtic activat.",
             "usedScanRunning": "Escanejant l'emmagatzematge utilitzat...",

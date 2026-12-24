@@ -1562,7 +1562,6 @@
             "update": "Ažuriranje",
             "insecureConnectionUnencrypted": "Ova veza nije šifrirana. Vjerodajnice se šalju kao obični tekst.",
             "secureConnectionTitle": "Šifrirana veza putem {protocol}",
-            "usedNoCap": "iskorišteno (bez ograničenja kvote)",
             "usedScanAction": "Izračunaj iskorištenu pohranu",
             "usedScanHint": "Rekurzivno skeniraj stablo za izračun iskorištenog prostora. U kombinaciji s ručno unesenim ukupnim iznosom prikazuje iskorišteno/ukupno/%. Pokreće se na zahtjev ili kada spremljeni profil ima uključeno automatsko skeniranje.",
             "usedScanRunning": "Skeniranje iskorištene pohrane...",

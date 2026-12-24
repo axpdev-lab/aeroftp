@@ -1562,7 +1562,6 @@
             "update": "アップデート",
             "insecureConnectionUnencrypted": "この接続は暗号化されていません。資格情報がプレーンテキストで送信されます。",
             "secureConnectionTitle": "{protocol} による暗号化接続",
-            "usedNoCap": "使用済み (クォータ上限なし)",
             "usedScanAction": "使用ストレージを計算",
             "usedScanHint": "ツリーを再帰的にスキャンして使用容量を計算します。手動の合計値と組み合わせると使用/合計/%を表示します。必要に応じて、または保存済みプロファイルで自動スキャンが有効なときに実行されます。",
             "usedScanRunning": "使用ストレージをスキャン中...",

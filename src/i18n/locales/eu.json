@@ -1562,7 +1562,6 @@
             "update": "Eguneraketa",
             "insecureConnectionUnencrypted": "Konexio hau ez dago enkriptatuta. Kredentzialak testu arrunt gisa bidaltzen dira.",
             "secureConnectionTitle": "Konexio enkriptatua {protocol} bidez",
-            "usedNoCap": "erabilita (kuota mugarik gabe)",
             "usedScanAction": "Kalkulatu erabilitako biltegiratzea",
             "usedScanHint": "Eskaneatu zuhaitza modu errekurtsiboan erabilitako espazioa kalkulatzeko. Eskuzko guztizko batekin konbinatuta erabilia/guztira/% erakusten du. Eskariaren arabera exekutatzen da edo gordetako profilak eskaneatze automatikoa gaituta duenean.",
             "usedScanRunning": "Erabilitako biltegiratzea eskaneatzen...",

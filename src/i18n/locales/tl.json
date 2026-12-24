@@ -1562,7 +1562,6 @@
             "update": "Update",
             "insecureConnectionUnencrypted": "Ang koneksyon na ito ay hindi naka-encrypt. Ang mga kredensyal ay ipinapadala bilang plain text.",
             "secureConnectionTitle": "Naka-encrypt na koneksyon sa pamamagitan ng {protocol}",
-            "usedNoCap": "ginamit (walang limitasyon ng quota)",
             "usedScanAction": "Kalkulahin ang nagamit na storage",
             "usedScanHint": "Paulit-ulit na ini-scan ang tree para kalkulahin ang nagamit na espasyo. Kasama ang manu-manong kabuuan, ipinapakita ang nagamit/kabuuan/%. Tatakbo kapag hiniling o kapag pinagana ang awtomatikong pag-scan sa naka-save na profile.",
             "usedScanRunning": "Sina-scan ang nagamit na storage...",

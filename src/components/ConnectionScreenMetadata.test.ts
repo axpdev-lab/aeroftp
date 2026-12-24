@@ -23,6 +23,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ConnectionParams, ProviderType, ServerProfile } from '../types';
 import type { QuotaTab } from '../utils/quotaOwner';
+import { withQuotaAnswer } from '../utils/quotaView';
 
 const mocks = vi.hoisted(() => ({ invoke: vi.fn(), log: vi.fn(), t: (key: string) => key }));
 vi.mock('@tauri-apps/api/core', () => ({ invoke: mocks.invoke }));
@@ -2092,7 +2093,7 @@ describe('The used-storage scan of a WebDAV tab after a tab switch', () => {
             serverHost, resolveUsernameTemplate, usedScanRoot, liveProfileScanRoot, sameEndpoint, connectEndpoint,
             quotaTabOf, resolveQuotaOwner, quotaScanRoot, scanMeasuresProfileStart, profileOwnsConnection, profileHoldsAccount, profileMatchesConnection,
             effectiveManualCap: () => undefined, s3PresetReportsUsage: () => false,
-            resolveEffectiveQuota: (used: number, total: number) => ({ used, total }),
+            resolveEffectiveQuota: (used: number, total: number) => ({ used, total }), withQuotaAnswer,
             shouldPersistUsedScan: () => true, usedScanBoundKey: () => null, formatBytes: String,
             listen: async () => () => undefined,
             activityLog: { log: vi.fn(() => 'scan-log'), updateEntry: vi.fn() }, t: (key: string) => key,
@@ -2289,6 +2290,10 @@ describe('The used-storage scan of a WebDAV tab after a tab switch', () => {
         expect(atStart.persistedOn).toEqual(['P']);
     });
 
+    // What an answer without figures leaves on the account's profile: that the
+    // server has none, and no figure.
+    const noQuota = { lastQuota: undefined, lastQuotaStatus: { state: 'unsupported', checked_at: expect.any(String) } };
+
     // The switch reads the quota at once, in the render that still shows the
     // outgoing tab: neither that tab's session (its id, its capture) nor its
     // folder may name what the incoming one scans (review on #1712, R7J 3).
@@ -2314,7 +2319,8 @@ describe('The used-storage scan of a WebDAV tab after a tab switch', () => {
         // The account quota the server reported is P's: same endpoint, same
         // user. Nothing else lands on P.
         expect(quick.apiWrites).toEqual(quota === 'usable' ? ['P'] : []);
-        if (quota !== 'usable') expect(quick.store.get('P')).toEqual(savedProfile);
+        if (quota === 'none') expect(quick.store.get('P')).toEqual(savedProfile);
+        if (quota === 'empty') expect(quick.store.get('P')).toEqual({ ...savedProfile, ...noQuota });
         expect(quick.notify.error).not.toHaveBeenCalled();
     });
 
@@ -2330,7 +2336,7 @@ describe('The used-storage scan of a WebDAV tab after a tab switch', () => {
         const reconnect = await switchThenScan({ liveSlot: false, saved: true, outgoing: 'Q', quota: 'empty' });
         expect(reconnect.scanArgs).toEqual([{ path: '/photos/2026' }]);
         expect(reconnect.persistedOn).toEqual([]);
-        expect(reconnect.store.get('P')).toEqual(savedProfile);
+        expect(reconnect.store.get('P')).toEqual({ ...savedProfile, ...noQuota });
         expect(reconnect.store.get('Q')).toEqual(qProfile);
         // A live slot reuse stands in P's start through its own capture.
         const reuse = await switchThenScan({ liveSlot: true, saved: true, outgoing: 'Q', quota: 'empty' });
@@ -2525,7 +2531,7 @@ describe('Where a used-storage figure is saved', () => {
                 // App's own cap rules, so a manual cap a profile lends shows.
                 effectiveManualCap, s3PresetReportsUsage: () => false,
                 connectionSupportsStorageQuota: () => !!options.usage,
-                resolveEffectiveQuota,
+                resolveEffectiveQuota, withQuotaAnswer,
                 shouldPersistUsedScan: () => true, usedScanBoundKey: () => null, formatBytes: String,
                 listen: async () => () => undefined, notify: { info: vi.fn(), success: vi.fn(), error: vi.fn() },
                 activityLog: { log: vi.fn(() => 'scan-log'), updateEntry: vi.fn() }, t: (key: string) => key,
@@ -3126,7 +3132,7 @@ describe('The quota refresh an upload schedules', () => {
                     shown.push(typeof next === 'function' ? (next as (prev: unknown) => unknown)(shown[shown.length - 1] ?? null) : next);
                 },
                 quotaTabOf, resolveQuotaOwner, quotaScanRoot, scanMeasuresProfileStart, profileOwnsConnection, profileHoldsAccount, profileMatchesConnection, usedScanRoot,
-                effectiveManualCap, resolveEffectiveQuota, s3PresetReportsUsage: () => false, connectionSupportsStorageQuota: () => true,
+                effectiveManualCap, resolveEffectiveQuota, withQuotaAnswer, s3PresetReportsUsage: () => false, connectionSupportsStorageQuota: () => true,
                 shouldPersistUsedScan: () => true, usedScanBoundKey: () => null, formatBytes: String,
                 listen: async () => () => undefined, notify: { info: vi.fn(), success: vi.fn(), error: vi.fn() },
                 activityLog: { log: vi.fn(() => 'scan-log'), updateEntry: vi.fn() }, t: (key: string) => key,

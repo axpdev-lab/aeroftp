@@ -1562,7 +1562,6 @@
             "update": "Aktualizacja",
             "insecureConnectionUnencrypted": "To połączenie nie jest szyfrowane. Dane logowania są wysyłane jako zwykły tekst.",
             "secureConnectionTitle": "Szyfrowane połączenie przez {protocol}",
-            "usedNoCap": "wykorzystane (bez limitu)",
             "usedScanAction": "Oblicz zajęte miejsce",
             "usedScanHint": "Rekurencyjnie przeskanuj drzewo, aby obliczyć zajęte miejsce. W połączeniu z ręczną pojemnością całkowitą pokazuje zajęte/łącznie/%. Uruchamia się na żądanie albo gdy zapisany profil ma włączone automatyczne skanowanie.",
             "usedScanRunning": "Skanowanie zajętego miejsca...",

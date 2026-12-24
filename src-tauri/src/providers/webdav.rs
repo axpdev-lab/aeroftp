@@ -1064,44 +1064,6 @@ mod webdav_methods {
     }
 }
 
-/// The used and total space a PROPFIND answered. A server that knows neither
-/// property (RFC 4331 is optional) reports no quota at all: reading that as
-/// 0 bytes used without a cap showed an empty, unlimited account.
-fn quota_from_props(props: &HashMap<String, String>) -> Result<super::StorageInfo, ProviderError> {
-    let used = props
-        .get("quota-used-bytes")
-        .and_then(|s| s.parse::<u64>().ok());
-    // Nextcloud / ownCloud convention: `quota-available-bytes` can be negative.
-    //   -1 = unknown, -2 = unlimited (legacy), -3 = unlimited.
-    // Parse as i64 so we can detect the sentinel, then surface "unlimited" by
-    // returning total=0 / free=0, which the frontend StatusBar already renders
-    // as "used (no cap)". Without this, u64::parse rejects negative values,
-    // free falls back to 0, total collapses to `used`, and the UI shows
-    // "59.7 MB / 59.7 MB" (100% full) for accounts that are actually unlimited.
-    let free_raw = props
-        .get("quota-available-bytes")
-        .and_then(|s| s.parse::<i64>().ok());
-    if used.is_none() && free_raw.is_none() {
-        return Err(ProviderError::NotSupported("storage_info".to_string()));
-    }
-    let used = used.unwrap_or(0);
-    let (free, total) = match free_raw {
-        Some(v) if v < 0 => (0u64, 0u64),
-        Some(v) => {
-            let f = v as u64;
-            (f, used.saturating_add(f))
-        }
-        None => (0u64, 0u64),
-    };
-
-    Ok(super::StorageInfo {
-        used,
-        total,
-        free,
-        versioning_bytes: None,
-    })
-}
-
 /// Whether a connect would open `https://api.dosya.dev/webdav/` itself. Dosya
 /// answers that root with an empty listing (it used to be a 400) and every
 /// write there with 404, so a profile without its workspace looked connected
@@ -8073,14 +8035,12 @@ impl StorageProvider for WebDavProvider {
             .await
             .map_err(send_error)?;
 
-        if !response.status().is_success() && response.status() != StatusCode::MULTI_STATUS {
-            return Err(ProviderError::NotSupported("storage_info".to_string()));
+        if !response.status().is_success() {
+            return Err(quota_refusal(response.status()));
         }
 
         let xml = response.text().await.map_http_err(body_read_error)?;
-
-        let props = self.extract_xml_properties(&xml, &self.current_path)?;
-        quota_from_props(&props)
+        quota_from_props(&self.extract_xml_properties(&xml, &self.current_path)?)
     }
 
     // File versioning for the local MEGAcmd WebDAV bridge (#270) and for
@@ -9171,9 +9131,46 @@ fn webdav_request_body_ceiling(url: &str) -> Option<u64> {
     (host == "dosya.dev" || host.ends_with(".dosya.dev")).then_some(95 * 1024 * 1024)
 }
 
+/// What a refused quota question means. `NotSupported` is remembered as "this
+/// server has no quota", so only a server that will not answer the question
+/// says it: a session to renew or a server out of service says nothing of the
+/// quota.
+fn quota_refusal(status: StatusCode) -> ProviderError {
+    match status.as_u16() {
+        401 => ProviderError::AuthenticationFailed("Invalid credentials".to_string()),
+        404 => ProviderError::NotFound("storage_info".to_string()),
+        501 => ProviderError::NotSupported("storage_info".to_string()),
+        408 | 429 | 500..=599 => {
+            ProviderError::ServerError(format!("Quota request failed: HTTP {status}"))
+        }
+        _ => ProviderError::NotSupported("storage_info".to_string()),
+    }
+}
+
+/// The RFC 4331 quota among the properties of a `PROPFIND` answer. Without a
+/// readable `quota-used-bytes` the server reports no quota, even beside an
+/// available figure: used bytes of 0 would be ours, not the server's.
+fn quota_from_props(props: &HashMap<String, String>) -> Result<super::StorageInfo, ProviderError> {
+    let used = props
+        .get("quota-used-bytes")
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .ok_or_else(|| ProviderError::NotSupported("storage_info".to_string()))?;
+    // Nextcloud and ownCloud answer a negative number for a space without a
+    // figure: -1 not computed, -2 unknown, -3 unlimited. That is no free space
+    // and no limit to add up, so the total stays 0, as when it is not sent.
+    let free = props
+        .get("quota-available-bytes")
+        .and_then(|s| s.trim().parse::<u64>().ok());
+    Ok(super::StorageInfo {
+        used,
+        total: free.map_or(0, |free| used.saturating_add(free)),
+        free: free.unwrap_or(0),
+        versioning_bytes: None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
-
     #[test]
     fn a_server_without_quota_properties_reports_no_quota() {
         let read = |props: &[(&str, &str)]| {
@@ -9186,15 +9183,46 @@ mod tests {
             .map(|info| (info.used, info.total, info.free))
         };
         let (used, free) = ("quota-used-bytes", "quota-available-bytes");
-        assert!(matches!(read(&[]), Err(ProviderError::NotSupported(_))));
-        // Listed under a 404 propstat, the properties come back empty.
-        assert!(matches!(
-            read(&[(used, ""), (free, "")]),
-            Err(ProviderError::NotSupported(_))
-        ));
+        for none in [
+            &[][..],
+            // Listed under a 404 propstat, the properties come back empty.
+            &[(used, ""), (free, "")],
+            // The free space alone, as a figure or as "no figure".
+            &[(free, "7")],
+            &[(free, "-3")],
+        ] {
+            assert!(
+                matches!(read(none), Err(ProviderError::NotSupported(_))),
+                "{none:?}"
+            );
+        }
         assert_eq!(read(&[(used, "5"), (free, "7")]).unwrap(), (5, 12, 7));
-        assert_eq!(read(&[(used, "5"), (free, "-3")]).unwrap(), (5, 0, 0));
+        assert_eq!(read(&[(used, "5"), (free, "0")]).unwrap(), (5, 5, 0));
+        for no_figure in ["-1", "-2", "-3"] {
+            assert_eq!(read(&[(used, "5"), (free, no_figure)]).unwrap(), (5, 0, 0));
+        }
         assert_eq!(read(&[(used, "0")]).unwrap(), (0, 0, 0));
+    }
+
+    /// "No quota" is remembered on the profile, so an expired session or a
+    /// server out of service must not read as one.
+    #[test]
+    fn only_a_refused_question_means_no_quota() {
+        let kind = |code: u16| quota_refusal(StatusCode::from_u16(code).unwrap());
+        for code in [400, 403, 405, 501] {
+            assert!(
+                matches!(kind(code), ProviderError::NotSupported(_)),
+                "{code}"
+            );
+        }
+        assert!(matches!(kind(401), ProviderError::AuthenticationFailed(_)));
+        assert!(matches!(kind(404), ProviderError::NotFound(_)));
+        for code in [408, 429, 500, 502, 503] {
+            assert!(
+                matches!(kind(code), ProviderError::ServerError(_)),
+                "{code}"
+            );
+        }
     }
 
     #[test]

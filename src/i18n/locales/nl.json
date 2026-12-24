@@ -1562,7 +1562,6 @@
             "update": "Update",
             "insecureConnectionUnencrypted": "Deze verbinding is niet versleuteld. Inloggegevens worden als platte tekst verzonden.",
             "secureConnectionTitle": "Versleutelde verbinding via {protocol}",
-            "usedNoCap": "gebruikt (geen quotalimiet)",
             "usedScanAction": "Gebruikte opslag berekenen",
             "usedScanHint": "Scan de boom recursief om de gebruikte ruimte te berekenen. Gecombineerd met een handmatig totaal toont het gebruikt/totaal/%. Wordt op verzoek uitgevoerd of wanneer automatisch scannen voor het opgeslagen profiel is ingeschakeld.",
             "usedScanRunning": "Gebruikte opslag scannen...",

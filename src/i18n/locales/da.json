@@ -1562,7 +1562,6 @@
             "update": "Opdatering",
             "insecureConnectionUnencrypted": "Denne forbindelse er ikke krypteret. Loginoplysninger sendes som almindelig tekst.",
             "secureConnectionTitle": "Krypteret forbindelse via {protocol}",
-            "usedNoCap": "brugt (ingen kvotegrænse)",
             "usedScanAction": "Beregn brugt lagerplads",
             "usedScanHint": "Scan træet rekursivt for at beregne brugt plads. Kombineret med et manuelt samlet tal viser det brugt/samlet/%. Kører efter behov eller når den gemte profil har automatisk scanning aktiveret.",
             "usedScanRunning": "Scanner brugt lagerplads...",

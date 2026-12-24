@@ -1562,7 +1562,6 @@
             "update": "Uppfærsla",
             "insecureConnectionUnencrypted": "Þessi tenging er ekki dulkóðuð. Innskráningarupplýsingar eru sendar sem ódulkóðaður texti.",
             "secureConnectionTitle": "Dulkóðuð tenging í gegnum {protocol}",
-            "usedNoCap": "notað (engin kvótatakmörkun)",
             "usedScanAction": "Reikna notaða geymslu",
             "usedScanHint": "Skanna tréð endurkvæmt til að reikna notað pláss. Sameinað handvirkri heildartölu sýnir það notað/heild/%. Keyrir eftir þörfum eða þegar sjálfvirk skönnun er virk á vistaða sniðinu.",
             "usedScanRunning": "Skanna notaða geymslu...",

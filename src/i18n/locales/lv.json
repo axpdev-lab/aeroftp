@@ -1562,7 +1562,6 @@
             "update": "Atjauninājums",
             "insecureConnectionUnencrypted": "Šis savienojums nav šifrēts. Akreditācijas dati tiek sūtīti vienkāršā tekstā.",
             "secureConnectionTitle": "Šifrēts savienojums caur {protocol}",
-            "usedNoCap": "izmantots (bez kvotas ierobežojuma)",
             "usedScanAction": "Aprēķināt izmantoto krātuvi",
             "usedScanHint": "Rekursīvi skenēt koku, lai aprēķinātu izmantoto vietu. Kopā ar manuālo kopapjomu rāda izmantots/kopā/%. Tiek izpildīts pēc pieprasījuma vai kad saglabātajam profilam ir ieslēgta automātiskā skenēšana.",
             "usedScanRunning": "Notiek izmantotās krātuves skenēšana...",

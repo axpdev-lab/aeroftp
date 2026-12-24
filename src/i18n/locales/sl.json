@@ -1562,7 +1562,6 @@
             "update": "Posodobitev",
             "insecureConnectionUnencrypted": "Ta povezava ni šifrirana. Poverilnice se pošiljajo kot navadno besedilo.",
             "secureConnectionTitle": "Šifrirana povezava prek {protocol}",
-            "usedNoCap": "porabljeno (brez omejitve kvote)",
             "usedScanAction": "Izračunaj porabljeno shrambo",
             "usedScanHint": "Rekurzivno preišče drevo za izračun porabljenega prostora. V kombinaciji z ročno skupno vrednostjo prikaže porabljeno/skupaj/%. Zažene se na zahtevo ali ko ima shranjeni profil omogočeno samodejno preiskovanje.",
             "usedScanRunning": "Pregledovanje porabljene shrambe...",

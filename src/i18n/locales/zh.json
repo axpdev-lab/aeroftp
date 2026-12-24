@@ -1562,7 +1562,6 @@
             "update": "更新",
             "insecureConnectionUnencrypted": "此连接未加密。凭据以纯文本形式发送。",
             "secureConnectionTitle": "通过 {protocol} 加密连接",
-            "usedNoCap": "已使用（无配额上限）",
             "usedScanAction": "计算已用存储",
             "usedScanHint": "递归扫描目录树以计算已用空间。与手动设置的总量结合后会显示已用/总量/%。按需运行，或当已保存的配置文件启用自动扫描时运行。",
             "usedScanRunning": "正在扫描已用存储...",

@@ -1562,7 +1562,6 @@
             "update": "Oppdatering",
             "insecureConnectionUnencrypted": "Denne tilkoblingen er ikke kryptert. Påloggingsopplysninger sendes som ren tekst.",
             "secureConnectionTitle": "Kryptert tilkobling via {protocol}",
-            "usedNoCap": "brukt (ingen kvotegrense)",
             "usedScanAction": "Beregn brukt lagring",
             "usedScanHint": "Skann treet rekursivt for å beregne brukt plass. Kombinert med et manuelt totaltall viser det brukt/total/%. Kjøres ved behov eller når den lagrede profilen har automatisk skanning aktivert.",
             "usedScanRunning": "Skanner brukt lagring...",

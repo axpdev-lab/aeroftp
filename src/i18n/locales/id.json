@@ -1562,7 +1562,6 @@
             "update": "Pembaruan",
             "insecureConnectionUnencrypted": "Koneksi ini tidak terenkripsi. Kredensial dikirim dalam teks biasa.",
             "secureConnectionTitle": "Koneksi terenkripsi melalui {protocol}",
-            "usedNoCap": "terpakai (tanpa batas kuota)",
             "usedScanAction": "Hitung penyimpanan terpakai",
             "usedScanHint": "Pindai pohon secara rekursif untuk menghitung ruang terpakai. Digabungkan dengan total manual, menampilkan terpakai/total/%. Berjalan sesuai permintaan atau saat pemindaian otomatis diaktifkan pada profil yang disimpan.",
             "usedScanRunning": "Memindai penyimpanan terpakai...",

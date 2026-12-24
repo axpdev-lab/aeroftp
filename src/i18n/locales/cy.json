@@ -1562,7 +1562,6 @@
             "update": "Diweddariad",
             "insecureConnectionUnencrypted": "Nid yw'r cysylltiad hwn wedi'i amgryptio. Mae manylion mewngofnodi yn cael eu hanfon fel testun plaen.",
             "secureConnectionTitle": "Cysylltiad wedi'i amgryptio trwy {protocol}",
-            "usedNoCap": "wedi'i ddefnyddio (dim terfyn cwota)",
             "usedScanAction": "Cyfrifo'r storfa a ddefnyddiwyd",
             "usedScanHint": "Sganio'r goeden yn ailadroddus i gyfrifo'r gofod a ddefnyddiwyd. Wedi'i gyfuno â chyfanswm â llaw mae'n dangos a ddefnyddiwyd/cyfanswm/%. Yn rhedeg ar alw neu pan fydd sganio awtomatig wedi'i alluogi ar y proffil a gadwyd.",
             "usedScanRunning": "Sganio'r storfa a ddefnyddiwyd...",

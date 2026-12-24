@@ -1562,7 +1562,6 @@
             "update": "Aktualizácia",
             "insecureConnectionUnencrypted": "Toto pripojenie nie je šifrované. Prihlasovacie údaje sa odosielajú ako obyčajný text.",
             "secureConnectionTitle": "Šifrované pripojenie cez {protocol}",
-            "usedNoCap": "použité (bez limitu kvóty)",
             "usedScanAction": "Vypočítať využité úložisko",
             "usedScanHint": "Rekurzívne prehľadá strom na výpočet využitého miesta. V kombinácii s ručným celkovým objemom zobrazí využité/celkovo/%. Spustí sa na požiadanie alebo keď má uložený profil zapnuté automatické prehľadávanie.",
             "usedScanRunning": "Prehľadávanie využitého úložiska...",

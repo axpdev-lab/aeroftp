@@ -1562,7 +1562,6 @@
             "update": "Mise à jour",
             "insecureConnectionUnencrypted": "Cette connexion n'est pas chiffrée. Les identifiants sont envoyés en clair.",
             "secureConnectionTitle": "Connexion chiffrée via {protocol}",
-            "usedNoCap": "utilisé (sans limite de quota)",
             "usedScanAction": "Calculer le stockage utilisé",
             "usedScanHint": "Analyser l'arborescence de façon récursive pour calculer l'espace utilisé. Combiné à un total manuel, il affiche utilisé/total/%. S'exécute à la demande ou lorsque le profil enregistré a l'analyse automatique activée.",
             "usedScanRunning": "Analyse du stockage utilisé...",

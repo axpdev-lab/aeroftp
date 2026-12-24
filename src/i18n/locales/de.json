@@ -1562,7 +1562,6 @@
             "update": "Aktualisierung",
             "insecureConnectionUnencrypted": "Diese Verbindung ist nicht verschlüsselt. Anmeldedaten werden im Klartext gesendet.",
             "secureConnectionTitle": "Verschlüsselte Verbindung über {protocol}",
-            "usedNoCap": "belegt (kein Kontingentlimit)",
             "usedScanAction": "Belegten Speicher berechnen",
             "usedScanHint": "Den Baum rekursiv scannen, um den belegten Speicher zu berechnen. Zusammen mit einem manuellen Gesamtwert zeigt es belegt/gesamt/%. Wird bei Bedarf ausgeführt oder wenn für das gespeicherte Profil automatisches Scannen aktiviert ist.",
             "usedScanRunning": "Belegter Speicher wird gescannt...",

@@ -1562,7 +1562,6 @@
             "update": "Kemas Kini",
             "insecureConnectionUnencrypted": "Sambungan ini tidak disulitkan. Kelayakan dihantar dalam teks biasa.",
             "secureConnectionTitle": "Sambungan disulitkan melalui {protocol}",
-            "usedNoCap": "digunakan (tiada had kuota)",
             "usedScanAction": "Kira storan digunakan",
             "usedScanHint": "Imbas pepohon secara rekursif untuk mengira ruang digunakan. Digabungkan dengan jumlah manual, ia memaparkan digunakan/jumlah/%. Berjalan atas permintaan atau apabila imbasan automatik diaktifkan pada profil tersimpan.",
             "usedScanRunning": "Mengimbas storan digunakan...",

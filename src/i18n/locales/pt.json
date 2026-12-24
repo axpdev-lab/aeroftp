@@ -1562,7 +1562,6 @@
             "update": "Atualização",
             "insecureConnectionUnencrypted": "Esta conexão não está criptografada. As credenciais são enviadas em texto simples.",
             "secureConnectionTitle": "Conexão criptografada via {protocol}",
-            "usedNoCap": "usado (sem limite de cota)",
             "usedScanAction": "Calcular armazenamento usado",
             "usedScanHint": "Verifica a árvore recursivamente para calcular o espaço usado. Combinado com um total manual, mostra usado/total/%. Executa sob demanda ou quando o perfil salvo tem a verificação automática ativada.",
             "usedScanRunning": "Verificando armazenamento usado...",
