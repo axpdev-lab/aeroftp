@@ -67290,34 +67290,31 @@ mod fuse_mount {
                 p.storage_info().await.ok()
             });
 
-            // A total of 0 is a server that reports no limit: a mount of zero
-            // blocks reads as a full disk, and copies into it are refused.
-            if let Some(info) = result.filter(|info| info.total > 0) {
-                let total_blocks = info.total / BLOCK_SIZE as u64;
-                let free_blocks = info.free / BLOCK_SIZE as u64;
-                reply.statfs(
-                    total_blocks, // blocks
-                    free_blocks,  // bfree
-                    free_blocks,  // bavail
-                    0,            // files
-                    0,            // ffree
-                    BLOCK_SIZE,   // bsize
-                    255,          // namelen
-                    BLOCK_SIZE,   // frsize
-                );
-            } else {
-                // Default: report large filesystem
-                reply.statfs(
-                    u64::MAX / 512,
-                    u64::MAX / 1024,
-                    u64::MAX / 1024,
-                    0,
-                    0,
-                    BLOCK_SIZE,
-                    255,
-                    BLOCK_SIZE,
-                );
-            }
+            let (blocks, free) = statfs_blocks(result);
+            reply.statfs(
+                blocks,     // blocks
+                free,       // bfree
+                free,       // bavail
+                0,          // files
+                0,          // ffree
+                BLOCK_SIZE, // bsize
+                255,        // namelen
+                BLOCK_SIZE, // frsize
+            );
+        }
+    }
+
+    /// The blocks and free blocks a mount reports for what the server said of
+    /// its quota. Without a limit (a total of 0) it is a large filesystem, as
+    /// when the read failed: a mount of zero blocks reads as a full disk, and
+    /// a copy into it is refused.
+    fn statfs_blocks(quota: Option<ftp_client_gui_lib::providers::StorageInfo>) -> (u64, u64) {
+        match quota.filter(|info| info.total > 0) {
+            Some(info) => (
+                info.total / BLOCK_SIZE as u64,
+                info.free / BLOCK_SIZE as u64,
+            ),
+            None => (u64::MAX / 512, u64::MAX / 1024),
         }
     }
 
@@ -67815,6 +67812,24 @@ mod fuse_mount {
                 assert!(!write_buffer_ready(Err(error), &tmp));
                 assert!(!tmp.exists(), "nothing is left to upload on flush");
             }
+        }
+
+        #[test]
+        fn a_mount_without_a_quota_limit_is_not_a_full_disk() {
+            let quota = |used, total, free| {
+                Some(ftp_client_gui_lib::providers::StorageInfo {
+                    used,
+                    total,
+                    free,
+                    versioning_bytes: None,
+                })
+            };
+            let (blocks, free) = statfs_blocks(quota(26, 0, 0));
+            assert!(blocks > 0 && free > 0, "{blocks} {free}");
+            assert_eq!((blocks, free), statfs_blocks(None));
+            // A real limit keeps its figures, a full account included.
+            assert_eq!(statfs_blocks(quota(1024, 4096, 3072)), (8, 6));
+            assert_eq!(statfs_blocks(quota(4096, 4096, 0)), (8, 0));
         }
     }
 }

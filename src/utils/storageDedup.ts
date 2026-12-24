@@ -28,6 +28,7 @@ import {
 import { canonicalPresetId, getConnectionPreset } from '../providers/connectionManifest';
 import { withoutTrailingDots } from '../providers/s3HostMap';
 import { connectTlsMode, isRelaxedValue, presetOwnsProfileAddress } from './profileSecurity';
+import { quotaView } from './quotaView';
 import { asciiLower, rustTrim } from './rustText';
 import { splitInlineHostPort } from './launchUrlProfile';
 import { isLocalOrFilenHost, readServerField } from './legacyStartFolder';
@@ -972,9 +973,11 @@ export const aggregateByDedupKey = (servers: ServerProfile[]): DedupAggregate =>
         }
         bucket.classes.add(cls);
 
-        const quota = server.lastQuota;
-        if (quota && quota.total > 0 && typeof quota.used === 'number') {
-            bucket.used = Math.max(bucket.used ?? 0, quota.used);
+        // The same reading as the row above the footer: a manual total wins,
+        // and a figure the server took back does not count.
+        const quota = server.lastQuota ? quotaView(server) : undefined;
+        if (quota?.kind === 'full' || quota?.kind === 'cap') {
+            bucket.used = Math.max(bucket.used ?? 0, quota.kind === 'full' ? quota.used : 0);
             bucket.total = Math.max(bucket.total ?? 0, quota.total);
         }
     }

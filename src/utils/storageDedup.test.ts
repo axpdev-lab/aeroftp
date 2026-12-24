@@ -1430,3 +1430,25 @@ describe('hosted Nextcloud keys (src/shared/hosted-nextcloud-dedup-cases.json)',
         }
     });
 });
+
+// The footer read the cached total alone, while the row above it read the
+// manual one: a Swift server given an invented 40 GB counted them for ever.
+describe('the footer total', () => {
+    const GB = 1024 ** 3;
+    const swift = (extra: Partial<ServerProfile>): ServerProfile => ({
+        ...make({ id: 's', protocol: 'swift', host: 'https://keystone.example.com', used: GB, total: 40 * GB }), ...extra,
+    });
+    const sum = (server: ServerProfile) => {
+        const { totalUsed, totalTotal, dedupedQuotaCount } = aggregateByDedupKey([server]);
+        return [totalUsed, totalTotal, dedupedQuotaCount];
+    };
+    it('counts the manual total in place of the cached one', () => {
+        expect(sum(swift({ options: { manualTotalBytes: 100 * GB } }))).toEqual([GB, 100 * GB, 1]);
+    });
+    it('drops a figure the server took back', () => {
+        expect(sum(swift({ lastQuotaStatus: { state: 'unsupported', checked_at: 'now' } }))).toEqual([0, 0, 0]);
+    });
+    it('leaves out used space without a limit', () => {
+        expect(sum(swift({ lastQuota: { used: GB, total: 0, fetched_at: 'now' } }))).toEqual([0, 0, 0]);
+    });
+});
