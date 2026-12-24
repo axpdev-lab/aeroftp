@@ -146,7 +146,7 @@ impl Stage {
             false
         } else {
             match file.try_lock() {
-                Ok(()) => match still_names(&path, &file)? {
+                Ok(()) => match crate::upload_resume::path_names(&path, &file)? {
                     // Locked after its last user removed it, it guards nothing.
                     Some(false) => return Ok(Taken::Gone),
                     Some(true) => true,
@@ -231,22 +231,6 @@ fn open_lock(path: &Path, create: bool) -> std::io::Result<File> {
     options.open(path)
 }
 
-/// Whether `path` still names the lock file `file`, or `None` where the volume
-/// does not identify its files, as some of Windows.
-fn still_names(path: &Path, file: &File) -> std::io::Result<Option<bool>> {
-    #[cfg(test)]
-    if NO_FILE_ID_HERE.get() {
-        return Ok(None);
-    }
-    let named = match open_lock(path, false) {
-        Ok(named) => named,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Some(false)),
-        Err(e) => return Err(e),
-    };
-    let id = crate::transfer_dag::held_file_id;
-    Ok(id(&named).zip(id(file)).map(|(named, held)| named == held))
-}
-
 /// Whether a lock asked for without waiting can wait all the same, for as long
 /// as a server does not answer: NFS. There the folder is used without a lock.
 fn lock_may_wait(dir: &Path) -> bool {
@@ -276,8 +260,6 @@ fn lock_may_wait(dir: &Path) -> bool {
 thread_local! {
     /// The volume of this test thread is one of [`lock_may_wait`].
     static NO_LOCK_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// The volume of this test thread does not identify its files.
-    static NO_FILE_ID_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Remove from a folder found by the scan of a cycle what a crash left, and

@@ -2,6 +2,7 @@
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
 use super::*;
+use crate::upload_resume::{VolumeIs, NO_FILE_ID_HERE};
 
 /// The folder `Stage::open` gives when nobody else uses it.
 fn open(parent: &Path) -> Stage {
@@ -225,22 +226,6 @@ fn a_folder_without_the_lock_file_is_not_aeroclouds() {
     assert!(!stage.exists());
 }
 
-/// A volume of this test thread that is `flag`, until this is dropped.
-struct VolumeIs(&'static std::thread::LocalKey<std::cell::Cell<bool>>);
-
-impl VolumeIs {
-    fn new(flag: &'static std::thread::LocalKey<std::cell::Cell<bool>>) -> Self {
-        flag.set(true);
-        Self(flag)
-    }
-}
-
-impl Drop for VolumeIs {
-    fn drop(&mut self) {
-        self.0.set(false);
-    }
-}
-
 /// Where the volume has no lock to ask without waiting, the folder is used all
 /// the same, and nothing found in it is removed: it may be in use.
 #[test]
@@ -261,20 +246,6 @@ fn without_file_ids_the_folder_is_used_and_nothing_is_removed() {
     std::fs::create_dir(dir.path().join(NAME)).unwrap();
     let _other = in_use_elsewhere(dir.path());
     assert!(Stage::open(dir.path()).unwrap().is_none(), "given away");
-}
-
-/// A lock file its last user removed, or that another made anew, is not the one
-/// the path names: its lock is no longer the folder's.
-#[test]
-fn a_lock_file_made_anew_is_another_one() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join(LOCK);
-    let first = open_lock(&path, true).unwrap();
-    assert_eq!(still_names(&path, &first).unwrap(), Some(true), "its own");
-    std::fs::rename(&path, dir.path().join("moved")).unwrap();
-    assert_eq!(still_names(&path, &first).unwrap(), Some(false), "gone");
-    let _second = open_lock(&path, true).unwrap();
-    assert_eq!(still_names(&path, &first).unwrap(), Some(false), "anew");
 }
 
 fn used_and_nothing_removed() {
