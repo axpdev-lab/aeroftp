@@ -2635,7 +2635,8 @@
             "intervalHoursOne": "{count} klukkustund",
             "intervalHoursMany": "{count} klukkustundir",
             "resumeNeedsCompare": "Ekki er hægt að halda þessari rofnu samstillingu áfram á öruggan hátt. Berðu saman aftur áður en þú samstillir.",
-            "planStaleAfterBatch": "Önnur skráaaðgerð lauk eftir að þessi áætlun var reiknuð. Berðu saman aftur áður en þú samstillir."
+            "planStaleAfterBatch": "Önnur skráaaðgerð lauk eftir að þessi áætlun var reiknuð. Berðu saman aftur áður en þú samstillir.",
+            "leftOut": "Ekki samstillt, látið óbreytt báðum megin: {count}. Hvert atriði er tákntengill eða slóð sem ekki tókst að lesa."
         },
         "ui": {
             "syncing": "Samstillir...",

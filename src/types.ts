@@ -1187,6 +1187,8 @@ export interface CompareReport {
   differences: FileComparison[];
   summary: CompareSummary;
   modify_window: ModifyWindow;
+  /** Links and unreadable paths no row covers; absent when there are none. */
+  left_out?: string[];
 }
 
 export type ConflictStrategy =

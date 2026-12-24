@@ -488,6 +488,21 @@ pub struct SkippedLink {
     pub is_dir: Option<bool>,
 }
 
+impl SkippedLink {
+    /// The link at `path` on this disk, named `rel_path` in the scan. Its
+    /// target is not asked what it is: it can sit on a mount that does not
+    /// answer, and the scan would wait for it.
+    pub(crate) fn on_disk(path: &Path, rel_path: String) -> Self {
+        Self {
+            rel_path,
+            link_target: std::fs::read_link(path)
+                .ok()
+                .map(|target| target.to_string_lossy().into_owned()),
+            is_dir: None,
+        }
+    }
+}
+
 /// A path a scan could not see, so what sits at or under it is unknown.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct UnseenPath {
@@ -827,6 +842,36 @@ impl ScanBound {
                 .cloned(),
         );
         links
+    }
+
+    /// What the user is told was not synced: every link and every path a scan
+    /// could not read, once, sorted, with whether it stands for a directory.
+    /// `local` is the walk of the local side, whose links nothing on the remote
+    /// sits under bound nothing and are named here all the same. What sits
+    /// under a named path is not repeated. A download's stage folder is ours,
+    /// not the user's, and is not named.
+    pub fn left_out(&self, local: &ScanBoundaries) -> Vec<(String, Option<bool>)> {
+        let mut paths: Vec<(String, Option<bool>)> = self
+            .links
+            .iter()
+            .map(|link| (link.rel_path.clone(), link.is_dir))
+            .chain(
+                self.unseen
+                    .iter()
+                    .filter(|path| path.reason != "download_stage")
+                    .map(|path| (path.rel_path.clone(), path.is_dir)),
+            )
+            .chain(
+                local
+                    .links
+                    .iter()
+                    .filter(|link| !self.covers(&link.rel_path))
+                    .map(|link| (link.rel_path.clone(), link.is_dir)),
+            )
+            .collect();
+        paths.sort();
+        paths.dedup_by(|a, b| a.0 == b.0);
+        paths
     }
 
     fn add_link(&mut self, link: SkippedLink) {
@@ -3695,6 +3740,46 @@ pub(crate) mod tests {
         assert!(!bound.covers("a/linkx.txt"));
         assert!(!bound.covers("a"));
         assert!(!bound.covers("b/a/link/x.txt"));
+    }
+
+    /// Requested 275: what the user is told was not synced is every link and
+    /// every unread path of either side, once, and a local link with nothing
+    /// on the remote under it too, which bounds nothing.
+    #[test]
+    fn left_out_names_the_links_and_unread_paths_of_both_sides_once() {
+        let unread = |rel: &str, reason: &'static str| UnseenPath {
+            rel_path: rel.to_string(),
+            reason,
+            is_dir: Some(true),
+        };
+        let bound = ScanBound::for_sync(
+            "/nonexistent-local-root",
+            std::iter::empty(),
+            std::iter::empty(),
+            &ScanBoundaries::default(),
+            ScanBoundaries {
+                links: vec![link("remote-link"), link("both")],
+                unseen: vec![
+                    unread("locked", "unreadable"),
+                    unread(".aeroftp-fallback-dl-x", "download_stage"),
+                ],
+                ..ScanBoundaries::default()
+            },
+        );
+        let local = ScanBoundaries {
+            links: vec![link("only-local"), link("both"), link("locked/inside")],
+            ..ScanBoundaries::default()
+        };
+        let named = |paths: Vec<(String, Option<bool>)>| -> Vec<String> {
+            paths.into_iter().map(|(path, _)| path).collect()
+        };
+        assert_eq!(
+            named(bound.left_out(&local)),
+            ["both", "locked", "only-local", "remote-link"]
+        );
+        assert!(ScanBound::default()
+            .left_out(&ScanBoundaries::default())
+            .is_empty());
     }
 
     /// CodeRabbit on #1666 (review 6431368305): a local download stage

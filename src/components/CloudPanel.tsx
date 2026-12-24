@@ -177,6 +177,8 @@ const CloudDashboard: React.FC<{
     status: CloudSyncStatus;
     /** Paused, with the transfers of the running cycle still ending. */
     stopping?: boolean;
+    /** The last scan left something out: no green check, nor "Synced". */
+    leftOut?: boolean;
     onSyncNow: () => void;
     onPause: () => void;
     /** A Pause, Resume or Disable is in flight: the three wait for it. */
@@ -187,7 +189,7 @@ const CloudDashboard: React.FC<{
     onSettings: () => void;
     onManagePairs: () => void;
     settingsDisabled?: boolean;
-}> = ({ config, status, stopping, onSyncNow, onPause, onResume, onDisable, onOpenFolder, onSettings, onManagePairs, settingsDisabled, lifecycleBusy }) => {
+}> = ({ config, status, leftOut, stopping, onSyncNow, onPause, onResume, onDisable, onOpenFolder, onSettings, onManagePairs, settingsDisabled, lifecycleBusy }) => {
     const t = useTranslation();
     const caveatFor = useAeroCloudCaveat();
     const [countdown, setCountdown] = useState<string>('');
@@ -245,7 +247,7 @@ const CloudDashboard: React.FC<{
             case 'paused': return <Pause size={24} />;
             case 'has_conflicts': return <AlertCircle size={24} />;
             case 'error': return <X size={24} />;
-            default: return <Check size={24} />;
+            default: return leftOut ? <AlertCircle size={24} /> : <Check size={24} />;
         }
     };
 
@@ -256,14 +258,14 @@ const CloudDashboard: React.FC<{
             case 'paused': return t('cloud.paused');
             case 'has_conflicts': return t('cloud.conflictsCount', { count: status.count ?? 0 });
             case 'error': return status.message || t('cloud.error');
-            default: return `${t('cloud.synced')} ${formatLastSync(config.last_sync)}`;
+            default: return `${leftOut ? `${t('cloud.lastSync')}:` : t('cloud.synced')} ${formatLastSync(config.last_sync)}`;
         }
     };
 
     return (
         <div className="cloud-dashboard">
             <div className="dashboard-header">
-                <div className={`status-indicator status-${status.type}`}>
+                <div className={`status-indicator status-${status.type === 'idle' && leftOut ? 'has_conflicts' : status.type}`}>
                     {getStatusIcon()}
                 </div>
                 <div className="status-info">
@@ -539,7 +541,7 @@ export const CloudPanel: React.FC<CloudPanelProps> = ({ isOpen, onClose, onOpenS
         if (result.review_scope !== undefined) {
             const scope = result.review_scope;
             setReviewByScope(previous => {
-                const incoming = (result.skipped_details ?? []).filter(entry => entry.needs_review);
+                const incoming = (result.skipped_details ?? []).filter(entry => entry.needs_review || entry.left_out);
                 const kept = result.review_inventory_complete ? [] : (previous[scope] ?? []);
                 const byPath = new Map(kept.map(entry => [entry.path, entry]));
                 incoming.forEach(entry => byPath.set(entry.path, entry));
@@ -1197,6 +1199,7 @@ export const CloudPanel: React.FC<CloudPanelProps> = ({ isOpen, onClose, onOpenS
                 <CloudDashboard
                     config={config}
                     status={status}
+                    leftOut={reviewFiles.some(entry => entry.left_out)}
                     stopping={isStopping}
                     onSyncNow={handleSyncNow}
                     onPause={handlePause}

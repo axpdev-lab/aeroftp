@@ -2635,7 +2635,8 @@
             "intervalHoursOne": "{count} hora",
             "intervalHoursMany": "{count} horas",
             "resumeNeedsCompare": "Esta sincronização interrompida não pode ser retomada em segurança. Faça uma nova comparação antes de sincronizar.",
-            "planStaleAfterBatch": "Outra operação de ficheiros terminou depois de este plano ser calculado. Faça uma nova comparação antes de sincronizar."
+            "planStaleAfterBatch": "Outra operação de ficheiros terminou depois de este plano ser calculado. Faça uma nova comparação antes de sincronizar.",
+            "leftOut": "Não sincronizados, deixados como estão nos dois lados: {count}. Cada item é um link simbólico ou um caminho que não foi possível ler."
         },
         "ui": {
             "syncing": "Sincronizando...",

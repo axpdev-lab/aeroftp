@@ -114,6 +114,8 @@ interface ConnectedRemoteRunOptions {
    * value when the launch is asked for.
    */
   planBatchGeneration?: number;
+  /** What that comparison left out (`CompareResult.leftOut`), for the result. */
+  leftOut?: string[];
   /**
    * E1, E3, P1, and #1561's target binding: the connection the plan's
    * comparison was taken on, captured by `openAeroSync`
@@ -177,6 +179,8 @@ interface LocalLocalRunOptions {
   maniac?: boolean;
   /** As in `ConnectedRemoteRunOptions`. */
   planBatchGeneration?: number;
+  /** What that comparison left out (`CompareResult.leftOut`), for the result. */
+  leftOut?: string[];
   /** The folders the plan was compared on: the left one (source) and the
    *  right one (destination). The run acts on these, never on the panels'
    *  folders at launch, which may have moved since. */
@@ -1466,6 +1470,7 @@ const App: React.FC = () => {
   const [remoteSyncResult, setRemoteSyncResult] = useState<{
     report: SyncRunReport;
     localLocal: boolean;
+    leftOut?: string[];
   } | null>(null);
   const remoteSyncRunningRef = useRef(false);
   const syncPreflightPendingRef = useRef<symbol | null>(null);
@@ -14833,7 +14838,7 @@ const App: React.FC = () => {
               progressId: scanProgressId,
             });
             // Both sides are local: local_info = left, remote_info = right.
-            resolved = adaptFileComparisons(report.differences, true, report.summary, report.modify_window);
+            resolved = adaptFileComparisons(report.differences, true, report.summary, report.modify_window, report.left_out);
           } catch (err) {
             // Stopped from the dialog, which already shows it as stopped.
             if (isCompareCancelled(err)) return;
@@ -14982,7 +14987,7 @@ const App: React.FC = () => {
             isProviderConn ? 'provider_compare_directories' : 'compare_directories',
             compareArgs,
           );
-          resolved = adaptFileComparisons(report.differences, leftLocal, report.summary, report.modify_window);
+          resolved = adaptFileComparisons(report.differences, leftLocal, report.summary, report.modify_window, report.left_out);
         } catch (err) {
           // Stopped from the dialog, which already shows it as stopped.
           if (isCompareCancelled(err)) return;
@@ -15133,6 +15138,10 @@ const App: React.FC = () => {
       && runDirs.local.length === 0
       && !opts.resumeJournal;
     if (nothingToRun) {
+      if (opts.leftOut?.length) {
+        notify.warning(t('aerosync.title'), t('syncPanel.leftOut', { count: opts.leftOut.length }));
+        return;
+      }
       notify.info(
         t('syncPresets.nothingToDo') || 'Nothing to sync',
         t('syncPresets.allSkipped') || 'No actionable entries for this preset.',
@@ -15284,7 +15293,7 @@ const App: React.FC = () => {
             { invoke, deltaStats, resumeJournal: opts.resumeJournal, writeIndex: true,
               remoteTarget: { epoch, assertCurrent: checkTarget, ownerBinding } },
           ));
-          setRemoteSyncResult({ report, localLocal: false });
+          setRemoteSyncResult({ report, localLocal: false, leftOut: opts.leftOut });
           if (!report.cancelled && (report.uploaded > 0 || report.downloaded > 0 || report.deleted > 0)) {
             const refreshController = new AbortController();
             syncRefreshAbortRef.current = refreshController;
@@ -15464,6 +15473,10 @@ const App: React.FC = () => {
       && runDirs.local.length === 0
       && !opts.resumeJournal;
     if (nothingToRun) {
+      if (opts.leftOut?.length) {
+        notify.warning(t('aerosync.title'), t('syncPanel.leftOut', { count: opts.leftOut.length }));
+        return;
+      }
       notify.info(
         t('syncPresets.nothingToDo') || 'Nothing to sync',
         t('syncPresets.allSkipped') || 'No actionable entries for this preset.',
@@ -15523,7 +15536,7 @@ const App: React.FC = () => {
           },
           { invoke, resumeJournal: opts.resumeJournal, writeIndex: true },
         ));
-        setRemoteSyncResult({ report, localLocal: true });
+        setRemoteSyncResult({ report, localLocal: true, leftOut: opts.leftOut });
         if (report.uploaded > 0 || report.downloaded > 0 || report.deleted > 0) {
           await loadLocalFiles(currentLocalPath);
           await loadLocalFiles2(currentLocalPath2);
@@ -15559,6 +15572,7 @@ const App: React.FC = () => {
         direction: 'local_to_remote',
         verifyPolicy: 'size_only',
         planBatchGeneration: context.batchGeneration,
+        leftOut: context.compareResult?.leftOut,
         roots: comparedLocalRoots(context),
       });
       return;
@@ -15577,6 +15591,7 @@ const App: React.FC = () => {
         verifyPolicy: 'size_only',
         profileId: context.activeProfileId,
         planBatchGeneration: context.batchGeneration,
+        leftOut: context.compareResult?.leftOut,
         requestedConnection,
       });
     }
@@ -15602,6 +15617,7 @@ const App: React.FC = () => {
         direction: 'remote_to_local',
         verifyPolicy: 'size_only',
         planBatchGeneration: context.batchGeneration,
+        leftOut: context.compareResult?.leftOut,
         roots: comparedLocalRoots(context),
       });
       return;
@@ -15619,6 +15635,7 @@ const App: React.FC = () => {
         verifyPolicy: 'size_only',
         profileId: context.activeProfileId,
         planBatchGeneration: context.batchGeneration,
+        leftOut: context.compareResult?.leftOut,
         requestedConnection,
       });
     }
@@ -15752,6 +15769,7 @@ const App: React.FC = () => {
         versionedBackup: runtime.versionedBackup,
         maniac: runtime.speedMode === 'maniac',
         planBatchGeneration: context.batchGeneration,
+        leftOut: context.compareResult?.leftOut,
         roots: comparedLocalRoots(context),
       });
       return;
@@ -15789,6 +15807,7 @@ const App: React.FC = () => {
           // P3: thread EC (only populated for backup preset from Plan tab)
           errorCorrection: runtime.errorCorrection,
           planBatchGeneration: context.batchGeneration,
+          leftOut: context.compareResult?.leftOut,
           requestedConnection,
         });
       };
@@ -22153,6 +22172,7 @@ const App: React.FC = () => {
         <RemoteSyncResultDialog
           report={remoteSyncResult?.report ?? null}
           localLocal={remoteSyncResult?.localLocal ?? false}
+          leftOut={remoteSyncResult?.leftOut}
           onClose={() => setRemoteSyncResult(null)}
         />
 

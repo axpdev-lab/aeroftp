@@ -12611,7 +12611,7 @@ pub async fn provider_compare_directories(
     // Get local files (reuse the same logic from lib.rs).
     // Pass the AppHandle so the scan emits throttled progress events -
     // otherwise large trees (e.g. a home directory) look like a stall.
-    let (mut local_files, local_scan) = crate::get_local_files_recursive_checked(
+    let (mut local_files, local_scan, local_seen) = crate::get_local_files_recursive_checked(
         &local_path,
         &local_path,
         &options.exclude_patterns,
@@ -12943,7 +12943,8 @@ pub async fn provider_compare_directories(
     )
     .ok()
     .flatten();
-    let report = classify_with_summary(local_files, remote_files, &options, index.as_ref());
+    let report = classify_with_summary(local_files, remote_files, &options, index.as_ref())
+        .with_left_out(bound.left_out(&local_seen), &options);
     info!(
         "Provider compare complete: {} differences out of {} examined (index: {})",
         // A row for a folder on both sides is not a difference to the window.

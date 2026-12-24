@@ -10,7 +10,7 @@
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, RwLock};
@@ -66,6 +66,9 @@ struct SyncStateTracker {
     access_order: VecDeque<PathBuf>,
     /// Registered sync root directories
     sync_roots: Vec<PathBuf>,
+    /// What the last full scan of each root left out: links, unreadable
+    /// paths. Outside `states`, whose every entry a cycle marks as synced.
+    left_out: HashMap<PathBuf, HashSet<PathBuf>>,
     /// Max tracked files before LRU eviction
     max_entries: usize,
 }
@@ -76,6 +79,7 @@ impl SyncStateTracker {
             states: HashMap::new(),
             access_order: VecDeque::new(),
             sync_roots: Vec::new(),
+            left_out: HashMap::new(),
             max_entries: 100_000,
         }
     }
@@ -118,8 +122,30 @@ impl SyncStateTracker {
         }
     }
 
+    /// The status a file manager shows. A path left out is `IGNORE`, and a
+    /// folder that holds one has no emblem where it would have the green one.
+    fn status_of(&mut self, path: &Path) -> &'static str {
+        let status = match self.get_state(path) {
+            Some(state) => state.to_status_str(),
+            None if self.is_in_sync_root(path) => "OK",
+            None => return "NOP",
+        };
+        if status != SyncBadgeState::Synced.to_status_str() {
+            return status;
+        }
+        let left_out = || self.left_out.values().flatten();
+        if left_out().any(|left| path.starts_with(left)) {
+            SyncBadgeState::Ignored.to_status_str()
+        } else if left_out().any(|left| left.starts_with(path)) {
+            "NOP"
+        } else {
+            status
+        }
+    }
+
     /// Clear all tracked states
     fn clear_all(&mut self) {
+        self.left_out.clear();
         self.states.clear();
         self.access_order.clear();
     }
@@ -279,13 +305,7 @@ where
 
         let status = {
             let mut tracker = BADGE_TRACKER.write().unwrap_or_else(|p| p.into_inner());
-            if let Some(state) = tracker.get_state(&path) {
-                state.to_status_str().to_string()
-            } else if tracker.is_in_sync_root(&path) {
-                "OK".to_string()
-            } else {
-                "NOP".to_string()
-            }
+            tracker.status_of(&path).to_string()
         };
 
         let safe_path = path_str.replace(['\n', '\r'], "");
@@ -655,6 +675,17 @@ pub async fn update_directory_state(dir: &Path, state: SyncBadgeState) {
     notify_update(dir).await;
 }
 
+/// Replace what the last full scan of `root` left out, as paths relative to it.
+pub fn set_left_out<'a>(root: &Path, paths: impl Iterator<Item = &'a str>) {
+    let paths: HashSet<PathBuf> = paths.map(|path| root.join(path)).collect();
+    let mut tracker = BADGE_TRACKER.write().unwrap_or_else(|p| p.into_inner());
+    if paths.is_empty() {
+        tracker.left_out.remove(root);
+    } else {
+        tracker.left_out.insert(root.to_path_buf(), paths);
+    }
+}
+
 /// Register a sync root directory
 pub async fn register_sync_root(path: PathBuf) {
     {
@@ -768,7 +799,12 @@ async fn notify_update(path: &Path) {
     }
     if let Some(state) = {
         let mut tracker = BADGE_TRACKER.write().unwrap_or_else(|p| p.into_inner());
-        tracker.get_state(path)
+        // No check mark on a folder that holds something left out.
+        let green = tracker.status_of(path) == SyncBadgeState::Synced.to_status_str();
+        tracker.get_state(path).map(|state| match state {
+            SyncBadgeState::Synced if !green => SyncBadgeState::Ignored,
+            state => state,
+        })
     } {
         if let Err(e) = crate::cloud_filter_badge::set_cloud_sync_state(path, state) {
             warn!("Cloud Filter badge update failed for {:?}: {}", path, e);
@@ -1091,4 +1127,36 @@ pub async fn restart_file_manager_cmd() -> Result<String, String> {
 #[tauri::command]
 pub async fn restart_file_manager_cmd() -> Result<String, String> {
     Err("File manager restart not supported on this platform".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Requested 275: every path of a sync folder without a state of its own
+    /// read `OK`, a link that was never copied and the folder around it too.
+    #[test]
+    fn no_green_emblem_on_what_was_left_out_nor_on_the_folder_around_it() {
+        let root = PathBuf::from("/cloud");
+        let mut tracker = SyncStateTracker::new();
+        tracker.add_sync_root(root.clone());
+        assert_eq!(tracker.status_of(&root), "OK", "setup: nothing left out");
+        tracker
+            .left_out
+            .insert(root.clone(), HashSet::from([root.join("album/link")]));
+        for (path, status) in [
+            ("", "NOP"),
+            ("album", "NOP"),
+            ("album/link", "IGNORE"),
+            ("album/link/inside.txt", "IGNORE"),
+            ("album/photo.jpg", "OK"),
+            ("album/link-2", "OK"),
+        ] {
+            assert_eq!(tracker.status_of(&root.join(path)), status, "{path:?}");
+        }
+        // A state that is not the green one says more: it stays.
+        tracker.set_state(root.clone(), SyncBadgeState::Error);
+        assert_eq!(tracker.status_of(&root), "ERROR");
+        assert_eq!(tracker.status_of(Path::new("/elsewhere")), "NOP");
+    }
 }

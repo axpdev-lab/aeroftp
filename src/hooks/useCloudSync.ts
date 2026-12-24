@@ -327,6 +327,7 @@ export function useCloudSync(options: UseCloudSyncOptions) {
       uploaded: number;
       downloaded: number;
       errors: string[];
+      skipped_details?: { left_out?: boolean }[];
       file_details?: { path: string; direction: string; size: number }[];
     }>('cloud_sync_complete', (event) => {
       const { activityLog: al, t: tr } = callbacksRef.current;
@@ -334,9 +335,11 @@ export function useCloudSync(options: UseCloudSyncOptions) {
       const hasErrors = result.errors.length > 0;
       const syncedFiles = Array.isArray(result.file_details) ? result.file_details : [];
       const details = undefined;
-      const msg = hasErrors
+      const outcome = hasErrors
         ? tr('cloud.syncError', { count: result.errors.length.toString() })
         : tr('cloud.syncComplete', { uploaded: result.uploaded.toString(), downloaded: result.downloaded.toString() });
+      const leftOut = (result.skipped_details ?? []).filter(entry => entry.left_out).length;
+      const msg = leftOut > 0 ? `${outcome}. ${tr('syncPanel.leftOut', { count: leftOut.toString() })}` : outcome;
 
       if (cloudSyncLogId) {
         al.updateEntry(cloudSyncLogId, {

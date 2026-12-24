@@ -2635,7 +2635,8 @@
             "intervalHoursOne": "{count} valanda",
             "intervalHoursMany": "{count} val.",
             "resumeNeedsCompare": "Šio nutraukto sinchronizavimo saugiai tęsti negalima. Prieš sinchronizuodami atlikite naują palyginimą.",
-            "planStaleAfterBatch": "Apskaičiavus šį planą, baigėsi kita failų operacija. Prieš sinchronizuodami atlikite naują palyginimą."
+            "planStaleAfterBatch": "Apskaičiavus šį planą, baigėsi kita failų operacija. Prieš sinchronizuodami atlikite naują palyginimą.",
+            "leftOut": "Nesinchronizuota, palikta nepakeista abiejose pusėse: {count}. Kiekvienas elementas yra simbolinė nuoroda arba kelias, kurio nepavyko nuskaityti."
         },
         "ui": {
             "syncing": "Sinchronizuojama...",

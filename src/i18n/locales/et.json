@@ -2635,7 +2635,8 @@
             "intervalHoursOne": "{count} tund",
             "intervalHoursMany": "{count} tundi",
             "resumeNeedsCompare": "Seda katkestatud sünkroonimist ei saa turvaliselt jätkata. Enne sünkroonimist võrdle uuesti.",
-            "planStaleAfterBatch": "Pärast selle plaani arvutamist lõppes mõni muu failitoiming. Enne sünkroonimist võrdle uuesti."
+            "planStaleAfterBatch": "Pärast selle plaani arvutamist lõppes mõni muu failitoiming. Enne sünkroonimist võrdle uuesti.",
+            "leftOut": "Sünkroonimata, mõlemal poolel muutmata jäetud: {count}. Iga kirje on sümbolviit või tee, mida ei õnnestunud lugeda."
         },
         "ui": {
             "syncing": "Sünkroniseerimine...",

@@ -16977,6 +16977,7 @@ fn aerocloud_print_sync_result(
                 "reason": e.reason,
                 "isDir": e.is_dir,
                 "needsReview": e.needs_review,
+                "leftOut": e.left_out,
             })).collect::<Vec<_>>(),
             "conflicts": r.conflicts,
             "errors": r.errors,

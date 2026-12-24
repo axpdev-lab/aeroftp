@@ -1114,6 +1114,7 @@ impl CloudService {
                     reason: "this path has an ambiguous or occupied remote spelling; it waits for the next full scan".to_string(),
                     is_dir: local.as_ref().is_some_and(|info| info.is_dir),
                     needs_review: false,
+                    left_out: false,
                 });
                 continue;
             };
@@ -1155,7 +1156,10 @@ impl CloudService {
                 locals.insert(key.clone(), info.clone());
             }
         }
-        Self::bound_local_scan_paths(&local_str, &mut locals, &mut remotes);
+        let bound = Self::bound_local_scan_paths(&local_str, &mut locals, &mut remotes);
+        let left_out = SkippedEntry::left_out_of(&bound, &Default::default());
+        result.skipped += left_out.len() as u32;
+        result.skipped_details.extend(left_out);
 
         // The options the full plan compares with (`build_sync_plan_with_provider`).
         let options = CompareOptions {
@@ -1243,6 +1247,7 @@ impl CloudService {
                 reason: "the remote copy is gone; deletes from the remote side wait for the next full scan".to_string(),
                 is_dir: c.is_dir,
                 needs_review: false,
+                left_out: false,
             });
         }
 

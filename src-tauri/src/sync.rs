@@ -154,6 +154,43 @@ pub struct CompareReport {
     /// left after a deletion would read as edited against the older one.
     #[serde(skip)]
     pub mirrored: Vec<FileComparison>,
+    /// Paths no row covers because a scan did not follow or read them (see
+    /// [`crate::sync_core::ScanBound::left_out`]): links, unreadable paths.
+    /// They stay as they are on both sides. With one here the pair cannot be
+    /// called identical, whatever the rows say.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left_out: Vec<String>,
+}
+
+impl CompareReport {
+    /// Name the paths the scans left out, except the ones these options leave
+    /// out anyway: the user asked for those.
+    pub fn with_left_out(
+        mut self,
+        paths: impl IntoIterator<Item = (String, Option<bool>)>,
+        options: &CompareOptions,
+    ) -> Self {
+        let excludes = options.excludes_or_everything();
+        let backup_dir = options.parsed_backup_dir().ok().flatten();
+        self.left_out = paths
+            .into_iter()
+            .filter(|(path, is_dir)| {
+                // A link of unknown type is left out by a rule for either.
+                let kinds: &[bool] = match is_dir {
+                    Some(true) => &[true],
+                    Some(false) => &[false],
+                    None => &[false, true],
+                };
+                !kinds.iter().any(|&is_dir| {
+                    options.leaves_out(&excludes, backup_dir.as_ref(), path, path, is_dir)
+                })
+            })
+            .map(|(path, _)| path)
+            .collect();
+        self.left_out.sort();
+        self.left_out.dedup();
+        self
+    }
 }
 
 fn default_error_correction_pct() -> u32 {
@@ -6227,6 +6264,7 @@ pub fn classify_with_summary(
         summary,
         modify_window: options.modify_window,
         mirrored,
+        left_out: Vec::new(),
     }
 }
 
@@ -10499,6 +10537,36 @@ mod narrow_tests {
             assert_eq!(out, !compared.contains(*path), "{path}");
         }
         assert_eq!(compared.len(), 2);
+    }
+
+    /// Requested 275: the report names what the scans left out, but not what
+    /// the user's own settings leave out, whichever type a link stands for.
+    #[test]
+    fn a_report_names_what_was_left_out_except_what_the_settings_exclude() {
+        let options = CompareOptions {
+            exclude_patterns: vec!["cache".into(), "*.log".into()],
+            backup_dir: Some("backup".into()),
+            ..CompareOptions::default()
+        };
+        let left_out = [
+            ("photos", None),
+            ("cache", None),
+            ("debug.log", None),
+            ("backup", Some(true)),
+            ("album/link", Some(false)),
+        ]
+        .map(|(path, is_dir)| (path.to_string(), is_dir));
+        let report = classify_with_summary(HashMap::new(), HashMap::new(), &options, None)
+            .with_left_out(left_out, &options);
+        assert_eq!(report.left_out, ["album/link", "photos"]);
+        assert!(report.differences.is_empty(), "never a difference");
+        let sent = serde_json::to_value(&report).unwrap();
+        assert_eq!(sent["left_out"][0], "album/link");
+        let clean = classify_with_summary(HashMap::new(), HashMap::new(), &options, None);
+        assert!(serde_json::to_value(&clean)
+            .unwrap()
+            .get("left_out")
+            .is_none());
     }
 
     #[test]

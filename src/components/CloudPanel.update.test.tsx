@@ -92,6 +92,28 @@ describe('AeroCloud Update settings and cycle reporting', () => {
         expect(host.textContent).toContain('cloud.conflictsCount');
         expect(host.querySelector('[role="alert"]')?.textContent).toContain('blocked 20 deletes');
     });
+    it('shows no green check nor "Synced" while the last scan left something out', async () => {
+        await mount([]);
+        const idle = async (left_out: boolean) => {
+            await React.act(async () => mocks.listeners.get('cloud_sync_complete')!({ payload: {
+                errors: [], uploaded: 0, downloaded: 0, skipped: 0, deleted: 0, conflicts: 0,
+                review_scope: 'pair', review_inventory_complete: true,
+                skipped_details: left_out ? [{ path: 'album/link', is_dir: false, reason: '', left_out }] : [],
+            } }));
+            await React.act(async () => mocks.listeners.get('cloud_status_change')!({ payload: { type: 'idle' } }));
+            return {
+                icon: host.querySelector('.status-indicator')!.className,
+                text: host.querySelector('.status-text')!.textContent,
+            };
+        };
+        const clean = await idle(false);
+        expect(clean.icon).toContain('status-idle');
+        expect(clean.text).toContain('cloud.synced');
+        const partial = await idle(true);
+        expect(partial.icon).not.toContain('status-idle');
+        expect(partial.text).not.toContain('cloud.synced');
+        expect(host.textContent).toContain('album/link');
+    });
     it('keeps per-pair warnings across partial watcher events and retires only a complete inventory', async () => {
         await mount([]);
         const complete = async (scope: string | undefined, entries: string[], inventory: boolean) => {
@@ -1205,6 +1227,31 @@ describe('the AeroCloud identity is set by one function per source', () => {
     const answer = (index: number, config: unknown) => React.act(async () => { reads[index](config); await Promise.resolve(); await Promise.resolve(); });
     const status = (value: string) => React.act(async () => mocks.listeners.get('cloud-sync-status')!({ payload: { status: value, message: '' } }));
     const at = (folder: string, more: Record<string, unknown> = {}) => ({ enabled: true, server_profile_id: 'srv_a', local_folder: '/l', remote_folder: folder, ...more });
+
+    it('says in the activity history how much a cycle left out', async () => {
+        const log = vi.fn();
+        const History = () => {
+            useCloudSync({
+                activityLog: { log, updateEntry: vi.fn() } as never,
+                humanLog: { logRaw: vi.fn() } as never,
+                t: (key: string, args?: Record<string, unknown>) => `${key} ${Object.values(args ?? {}).join(' ')}`,
+                checkForUpdate: vi.fn(),
+                isAppLocked: true,
+            });
+            return null;
+        };
+        (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
+        mocks.invoke.mockResolvedValue(null);
+        host = document.createElement('div'); document.body.append(host); root = createRoot(host);
+        await React.act(async () => root!.render(<History />));
+        const cycle = async (skipped_details: unknown[]) => {
+            log.mockClear();
+            await React.act(async () => mocks.listeners.get('cloud_sync_complete')!({ payload: { uploaded: 1, downloaded: 0, errors: [], skipped_details } }));
+            return log.mock.calls[0][1];
+        };
+        expect(await cycle([{ left_out: false }])).toBe('cloud.syncComplete 1 0');
+        expect(await cycle([{ left_out: true }, { left_out: true }])).toBe('cloud.syncComplete 1 0. syncPanel.leftOut 2');
+    });
 
     it('writes the settings baseline and its ref in one call, at every write', () => {
         // The post-sync refresh reads the ref after an await: a baseline

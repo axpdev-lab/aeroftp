@@ -24526,7 +24526,7 @@ async fn compare_directories(
     if cancel.is_cancelled() {
         return Err(COMPARE_CANCELLED.to_string());
     }
-    let (local_files, local_scan) =
+    let (local_files, local_scan, local_seen) =
         local_result.map_err(|e| format!("Failed to scan local directory: {}", e))?;
     let (remote_files, remote_scan) = remote_result?;
 
@@ -24577,8 +24577,8 @@ async fn compare_directories(
     let report = classify_walked_pair(
         &local_path,
         None,
-        local_files,
-        remote_files,
+        (local_files, local_seen),
+        (remote_files, Default::default()),
         &options,
         index.as_ref(),
     );
@@ -24593,6 +24593,9 @@ async fn compare_directories(
     Ok(report)
 }
 
+/// One side of a pair: its rows, and what its walk did not follow.
+type WalkedSide = (HashMap<String, FileInfo>, crate::sync_core::ScanBoundaries);
+
 /// Classify a pair whose local side (or both sides, when `right_root` is a
 /// local directory too) came from the walker above.
 ///
@@ -24600,30 +24603,35 @@ async fn compare_directories(
 /// link is absent from its side while the twin is still on the other one. The
 /// rows are bounded first, with the same bound the provider compare applies:
 /// a path under a local link is left out on both sides, and classifies as
-/// nothing instead of as a file that one side deleted.
+/// nothing instead of as a file that one side deleted. The report names those
+/// paths, and the links with no twin on the other side.
 fn classify_walked_pair(
     left_root: &str,
     right_root: Option<&str>,
-    mut left_files: HashMap<String, FileInfo>,
-    mut right_files: HashMap<String, FileInfo>,
+    (mut left_files, left_seen): WalkedSide,
+    (mut right_files, right_seen): WalkedSide,
     options: &CompareOptions,
     index: Option<&SyncIndex>,
 ) -> CompareReport {
-    provider_commands::bound_compare_rows(
+    let mut left_out = provider_commands::bound_compare_rows(
         left_root,
         &mut left_files,
         &mut right_files,
         crate::sync_core::ScanBoundaries::default(),
-    );
+    )
+    .left_out(&left_seen);
     if let Some(right_root) = right_root {
-        provider_commands::bound_compare_rows(
-            right_root,
-            &mut right_files,
-            &mut left_files,
-            crate::sync_core::ScanBoundaries::default(),
+        left_out.extend(
+            provider_commands::bound_compare_rows(
+                right_root,
+                &mut right_files,
+                &mut left_files,
+                crate::sync_core::ScanBoundaries::default(),
+            )
+            .left_out(&right_seen),
         );
     }
-    classify_with_summary(left_files, right_files, options, index)
+    classify_with_summary(left_files, right_files, options, index).with_left_out(left_out, options)
 }
 
 /// GAP-10: recursive comparison of two local directories.
@@ -24717,9 +24725,9 @@ async fn compare_local_directories(
     if cancel.is_cancelled() {
         return Err(COMPARE_CANCELLED.to_string());
     }
-    let (left_files, left_scan) =
+    let (left_files, left_scan, left_seen) =
         left_result.map_err(|e| format!("Failed to scan left directory: {}", e))?;
-    let (right_files, right_scan) =
+    let (right_files, right_scan, right_seen) =
         right_result.map_err(|e| format!("Failed to scan right directory: {}", e))?;
 
     // CLAUDE-AV-B3-13: a dual-local pair deletes in BOTH directions, so an
@@ -24746,8 +24754,8 @@ async fn compare_local_directories(
     let report = classify_walked_pair(
         &left_path,
         Some(&right_path),
-        left_files,
-        right_files,
+        (left_files, left_seen),
+        (right_files, right_seen),
         &options,
         index.as_ref(),
     );
@@ -24881,7 +24889,7 @@ pub async fn get_local_files_recursive_with_progress(
         None,
     )
     .await
-    .map(|(files, _)| files)
+    .map(|(files, _, _)| files)
 }
 
 /// Like [`get_local_files_recursive_with_progress`] but also reports
@@ -24891,6 +24899,9 @@ pub async fn get_local_files_recursive_with_progress(
 ///
 /// The walker used to swallow every traversal failure and answer `Ok(map)`, so a
 /// half-read tree was reported as a clean, complete one. CLAUDE-AV-B3-13.
+///
+/// The third element names the links the walk did not follow: they are in no
+/// row, and a compare must say so instead of calling the pair identical.
 pub async fn get_local_files_recursive_checked(
     base_path: &str,
     _current_path: &str,
@@ -24903,6 +24914,7 @@ pub async fn get_local_files_recursive_checked(
     (
         HashMap<String, FileInfo>,
         crate::sync_core::ScanCompleteness,
+        crate::sync_core::ScanBoundaries,
     ),
     String,
 > {
@@ -24910,6 +24922,7 @@ pub async fn get_local_files_recursive_checked(
     let excludes = crate::sync::compile_excludes(exclude_patterns)?;
     let mut files = HashMap::new();
     let mut completeness = crate::sync_core::ScanCompleteness::default();
+    let mut boundaries = crate::sync_core::ScanBoundaries::default();
     let base = PathBuf::from(base_path);
 
     // CLAUDE-AV-B3-13: an absent root is NOT an empty tree. For a compare that
@@ -24922,7 +24935,7 @@ pub async fn get_local_files_recursive_checked(
     // when the path really did go away underneath us.
     if !base.exists() {
         completeness.list_errors += 1;
-        return Ok((files, completeness));
+        return Ok((files, completeness, boundaries));
     }
 
     // Use a stack for iterative traversal instead of recursion
@@ -24946,7 +24959,7 @@ pub async fn get_local_files_recursive_checked(
                 // the scan as incomplete so delete propagation refuses it: a
                 // cancelled scan used to produce a full-looking delete plan.
                 completeness.truncated = true;
-                return Ok((files, completeness));
+                return Ok((files, completeness, boundaries));
             }
         }
 
@@ -25025,6 +25038,12 @@ pub async fn get_local_files_recursive_checked(
                 .map(|m| m.file_type().is_symlink())
                 .unwrap_or(false)
             {
+                boundaries
+                    .links
+                    .push(crate::sync_core::scan::SkippedLink::on_disk(
+                        &path,
+                        relative_path,
+                    ));
                 continue;
             }
 
@@ -25100,7 +25119,7 @@ pub async fn get_local_files_recursive_checked(
         );
     }
 
-    Ok((files, completeness))
+    Ok((files, completeness, boundaries))
 }
 
 /// Payload shape for the local arm of `sync_scan_progress`. Shared by the
@@ -29514,6 +29533,20 @@ fn stop_ended_event() -> (serde_json::Value, Option<tray_badge::TrayBadgeState>)
     )
 }
 
+/// The tray tooltip after a cycle: what moved, and how much was left out.
+fn cycle_end_message(result: &cloud_service::SyncOperationResult) -> String {
+    let moved = format!("Synced: ↑{} ↓{}", result.uploaded, result.downloaded);
+    match result
+        .skipped_details
+        .iter()
+        .filter(|entry| entry.left_out)
+        .count()
+    {
+        0 => moved,
+        left_out => format!("{moved}, {left_out} left out"),
+    }
+}
+
 /// Report a visible background cycle: log, badges, tray, events. `stopped`:
 /// the worker was asked to stop while it ran.
 async fn finish_background_cycle(
@@ -29571,7 +29604,7 @@ async fn finish_background_cycle(
             "cloud-sync-status",
             serde_json::json!({
                 "status": status,
-                "message": format!("Synced: ↑{} ↓{}", result.uploaded, result.downloaded)
+                "message": cycle_end_message(result),
             }),
         );
         let _ = app.emit("cloud_sync_complete", result);
@@ -33611,6 +33644,25 @@ mod background_sync_quit_guard_tests {
             std::fs::write(cloud_pairs::get_pairs_path(), b"{").unwrap();
             assert!(!cloud_pairs::pair_setup_is_on(&running), "not readable");
         });
+    }
+
+    /// Requested 275: the tooltip does not say "Synced" alone when the cycle
+    /// left something out. An ordinary skip is not one of those.
+    #[test]
+    fn the_tray_tooltip_counts_what_was_left_out() {
+        let entry = |left_out: bool| cloud_service::SkippedEntry {
+            path: "link".into(),
+            reason: String::new(),
+            is_dir: false,
+            needs_review: false,
+            left_out,
+        };
+        let mut result = empty_sync_result();
+        result.uploaded = 2;
+        result.skipped_details = vec![entry(false)];
+        assert_eq!(cycle_end_message(&result), "Synced: ↑2 ↓0");
+        result.skipped_details.extend([entry(true), entry(true)]);
+        assert_eq!(cycle_end_message(&result), "Synced: ↑2 ↓0, 2 left out");
     }
 
     /// A cycle that ends after a Pause or a Disable does not put `active` back
@@ -45842,6 +45894,7 @@ mod scan_completeness_gate_tests {
         let right_root = right.path().to_str().unwrap();
         let options = CompareOptions::default();
         let paths = |report: CompareReport| -> Vec<String> {
+            assert_eq!(report.left_out, ["dir", "file.txt"], "not named");
             report
                 .differences
                 .into_iter()
@@ -45850,26 +45903,26 @@ mod scan_completeness_gate_tests {
         };
 
         // Remote pair: the right side stands for a server listing.
-        let (left_files, _) = scan(left_root).await;
-        let (right_files, _) = scan(right_root).await;
+        let (left_files, _, left_seen) = scan(left_root).await;
+        let (right_files, _, right_seen) = scan(right_root).await;
         let rows = paths(classify_walked_pair(
             left_root,
             None,
-            left_files,
-            right_files,
+            (left_files, left_seen),
+            (right_files, right_seen),
             &options,
             None,
         ));
         assert_eq!(rows, vec!["only-right.txt".to_string()], "remote pair");
 
         // Dual-local pair, with the links on the RIGHT this time.
-        let (left_files, _) = scan(right_root).await;
-        let (right_files, _) = scan(left_root).await;
+        let (left_files, _, left_seen) = scan(right_root).await;
+        let (right_files, _, right_seen) = scan(left_root).await;
         let rows = paths(classify_walked_pair(
             right_root,
             Some(left_root),
-            left_files,
-            right_files,
+            (left_files, left_seen),
+            (right_files, right_seen),
             &options,
             None,
         ));
@@ -45881,6 +45934,7 @@ mod scan_completeness_gate_tests {
     ) -> (
         HashMap<String, FileInfo>,
         crate::sync_core::ScanCompleteness,
+        crate::sync_core::ScanBoundaries,
     ) {
         get_local_files_recursive_checked(root, root, &[], false, None, None, None)
             .await
@@ -45898,7 +45952,7 @@ mod scan_completeness_gate_tests {
         std::fs::write(stage.join("file.bin"), b"staged").unwrap();
         std::fs::write(stage.join("nested").join("deep.bin"), b"staged").unwrap();
         std::fs::write(dir.path().join("sub").join("file.bin"), b"published").unwrap();
-        let (files, completeness) = scan(dir.path().to_str().unwrap()).await;
+        let (files, completeness, _) = scan(dir.path().to_str().unwrap()).await;
         assert!(completeness.is_complete());
         assert!(files.contains_key("sub/file.bin"), "{:?}", files.keys());
         assert!(
@@ -45946,19 +46000,19 @@ mod scan_completeness_gate_tests {
         for (rel, bytes) in entries {
             assert_eq!(std::fs::read(&flat[rel]).unwrap(), bytes.as_bytes());
         }
-        let (files, complete) = scan(root_str).await;
+        let (files, complete, _) = scan(root_str).await;
         assert!(complete.is_complete());
         assert_eq!(files.values().filter(|e| !e.is_dir).count(), 4);
         for (rel, bytes) in entries {
             assert_eq!(std::fs::read(&files[rel].path).unwrap(), bytes.as_bytes());
         }
         for local_right in [None, Some(root_str)] {
-            let (right, _) = scan(root_str).await;
+            let (right, _, _) = scan(root_str).await;
             let report = classify_walked_pair(
                 root_str,
                 local_right,
-                files.clone(),
-                right,
+                (files.clone(), Default::default()),
+                (right, Default::default()),
                 &CompareOptions::default(),
                 None,
             );
@@ -46010,7 +46064,7 @@ mod scan_completeness_gate_tests {
         std::fs::create_dir(dir.path().join("sub")).expect("mkdir");
         std::fs::write(dir.path().join("sub/b.txt"), b"b").expect("write b");
 
-        let (files, scan) = scan(dir.path().to_str().unwrap()).await;
+        let (files, scan, _) = scan(dir.path().to_str().unwrap()).await;
 
         assert!(scan.is_complete(), "a readable tree is a complete scan");
         assert!(files.contains_key("a.txt"));
@@ -46028,7 +46082,7 @@ mod scan_completeness_gate_tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let gone = dir.path().join("never-existed");
 
-        let (files, scan) = scan(gone.to_str().unwrap()).await;
+        let (files, scan, _) = scan(gone.to_str().unwrap()).await;
 
         assert!(files.is_empty());
         assert!(!scan.is_complete(), "an absent root is not an empty tree");
@@ -46043,7 +46097,7 @@ mod scan_completeness_gate_tests {
         let not_a_dir = dir.path().join("file.txt");
         std::fs::write(&not_a_dir, b"x").expect("write");
 
-        let (files, scan) = scan(not_a_dir.to_str().unwrap()).await;
+        let (files, scan, _) = scan(not_a_dir.to_str().unwrap()).await;
 
         assert!(files.is_empty());
         assert_eq!(scan.list_errors, 1, "the failed listing must be counted");
@@ -46059,7 +46113,7 @@ mod scan_completeness_gate_tests {
         std::fs::write(dir.path().join("a.txt"), b"a").expect("write");
         let cancel = std::sync::atomic::AtomicBool::new(true);
 
-        let (_files, scan) = get_local_files_recursive_checked(
+        let (_files, scan, _) = get_local_files_recursive_checked(
             dir.path().to_str().unwrap(),
             dir.path().to_str().unwrap(),
             &[],
@@ -46116,7 +46170,7 @@ mod scan_completeness_gate_tests {
             .expect("chmod 0400");
         let blocked = std::fs::symlink_metadata(locked.join("link")).is_err();
 
-        let (_files, scan) = scan(dir.path().to_str().unwrap()).await;
+        let (_files, scan, _) = scan(dir.path().to_str().unwrap()).await;
 
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700))
             .expect("restore the mode");
@@ -46142,7 +46196,7 @@ mod scan_completeness_gate_tests {
         std::fs::create_dir(dir.path().join("sub")).expect("mkdir");
         std::fs::write(dir.path().join("sub/b.txt"), b"world!").expect("write b");
 
-        let (files, _scan) = scan(dir.path().to_str().unwrap()).await;
+        let (files, _scan, _) = scan(dir.path().to_str().unwrap()).await;
         let files_found = files.len();
         let dirs_found = files.values().filter(|f| f.is_dir).count();
         let bytes_found: u64 = files.values().filter(|f| !f.is_dir).map(|f| f.size).sum();
