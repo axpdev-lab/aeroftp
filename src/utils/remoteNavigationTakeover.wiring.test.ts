@@ -4,7 +4,8 @@
 import { transformWithOxc } from 'vite';
 import { describe, expect, it, vi } from 'vitest';
 import app from '../App.tsx?raw';
-import { normCryptScope } from './cryptScope';
+import { isWithinCryptScope, resolveBoundCryptScope } from './cryptScope';
+import { isOverlayOfProfile } from './profileOverlayUnlock';
 
 /** The production takeover helper, run with the same refs and setters as the slice that calls it. */
 const RELEASE = app.slice(app.indexOf('  const releaseRemoteNavigation = useLatestCallback('), app.indexOf('  /** Puts the active session tab aside'));
@@ -26,8 +27,8 @@ function between(start: string, end: string, from = 0): string {
 }
 
 /** The production function that puts a tab's overlay back, and what it asks the profile. */
-const REOPEN = between('  const reopenTabOverlay = async (', '  // P3.3 (phase 1)');
-const ofProfile = { overlayKind: 'aerocrypt', activeBoundRemoteScope: '/Crypt', normCryptScope, getEnabledProfileOverlay: async () => ({ kind: 'aerocrypt', anchor: '/Crypt' }) };
+const REOPEN = between('  const showTabOverlayLocked = (', '  // P3.3 (phase 1)');
+const ofProfile = { isOverlayOfProfile, overlayKind: 'aerocrypt', activeBoundRemoteScope: '/Crypt', getEnabledProfileOverlay: async () => ({ kind: 'aerocrypt', anchor: '/Crypt' }) };
 
 function context() {
     const state = { loading: true, decrypting: true, reason: 'old /Crypt listing' as string | null };
@@ -101,6 +102,7 @@ it('switching to a plain target resets abandoned overlay decryption', async () =
     await run(app.slice(start + '      } else {'.length, end).replace(/}\s*$/, ''), {
         ...ctx, setRcloneCryptVaultId: vi.fn(), setAeroCryptVaultId: vi.fn(), setCryptOverlayOwner: vi.fn(),
         connectScope: { step: (fn: () => Promise<unknown>) => fn() }, invoke: vi.fn().mockResolvedValue(undefined),
+        targetSession: { remotePath: '/' }, isWithinCryptScope, resolveBoundCryptScope,
     });
     expect(state.decrypting).toBe(false);
 });

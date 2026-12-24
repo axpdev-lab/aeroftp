@@ -11,10 +11,10 @@
 import { transformWithOxc } from 'vite';
 import { describe, expect, it, vi } from 'vitest';
 import app from '../App.tsx?raw';
-import { connectLandsOutsideOverlay, isLoginRelativeScope, isWithinCryptScope, placeRemotePath, placeUnderLoginFolder, profileOverlayScope, normCryptScope, normLandingPath, resolveUsernameTemplate } from './cryptScope';
+import { connectLandsOutsideOverlay, isLoginRelativeScope, isWithinCryptScope, placeRemotePath, placeUnderLoginFolder, profileOverlayScope, normCryptScope, normLandingPath, resolveBoundCryptScope, resolveUsernameTemplate } from './cryptScope';
 import { loginRelativeForm } from './overlayScope';
 import { refusalFor } from './overlayRefusal';
-import { assertOverlayActivationCurrent } from './profileOverlayUnlock';
+import { assertOverlayActivationCurrent, isOverlayOfProfile } from './profileOverlayUnlock';
 import { profileStartAndScope } from './legacyStartFolder';
 
 /** The production takeover helper, run with the same refs and setters as the slice that calls it. */
@@ -129,13 +129,14 @@ function scopeEntry(end: string): string {
         return app.slice(start, stop + to.length);
     };
     return 'let reactivatedOverlayForNav = false; let reactivatedOverlayGeneration; let navGeneration; let guiTarget; let targetLeft;\n'
+        + slice('  const showTabOverlayLocked = (', '\n  };\n')
         + slice('  const reopenTabOverlay = async (', '\n  };\n')
         + slice('const overlayKind = activeSession?.cryptOverlayKind', ': null);\n')
         + slice('const reactivated = await reopenTabOverlay(activeSession,', end);
 }
 const ENTERED = 'reactivatedOverlayForNav = true;';
 /** The profile's binding opens the overlay the tab is on. */
-const ofProfile = (kind: string | null) => ({ activeBoundRemoteScope: '/Crypt', normCryptScope, getEnabledProfileOverlay: async () => ({ kind: kind ?? 'aerocrypt', anchor: '/Crypt' }) });
+const ofProfile = (kind: string | null) => ({ activeBoundRemoteScope: '/Crypt', isOverlayOfProfile, getEnabledProfileOverlay: async () => ({ kind: kind ?? 'aerocrypt', anchor: '/Crypt' }) });
 
 describe('crypt overlay scope-entry recovery', () => {
     async function enterScope(kind: string | null, reactivated: boolean, refusalProfile = 'srv_1') {
@@ -175,7 +176,7 @@ describe('crypt overlay scope-entry recovery', () => {
 
     it.each(['aerocrypt', 'rclone-crypt'])('clears stale %s state so the real banner gate opens after a failed return', async (kind) => {
         const lockStart = app.indexOf('const lockSessionCryptOverlay = (');
-        const lockEnd = app.indexOf('// Tab is no longer an overlay tab', lockStart);
+        const lockEnd = app.indexOf('  const cryptOverlaySentinel = ', lockStart);
         const gate = app.match(/\{(lockedOverlayProfile && isConnected && [^\n]+) && \(/)?.[1];
         if (lockStart < 0 || lockEnd < 0 || !gate) throw new Error('recovery or banner block missing');
         const activeSession = { id: 'tab_1', savedServerId: 'srv_1', cryptOverlayKind: kind, cryptOverlayScope: '/Crypt', cryptOverlay: { vaultId: 'stale', kind } };
@@ -616,5 +617,213 @@ describe('scope-entry unlock result belongs to its navigation', () => {
         expect(remoteNavCounter.current).toBe(8);
         expect(remoteNavInFlightRef.current).toBe(0);
         for (const setter of Object.values(setters)) expect(setter).not.toHaveBeenCalled();
+    });
+});
+
+/** A production block of App.tsx, `end` left out. */
+function part(start: string, end: string): string {
+    const from = app.indexOf(start);
+    const to = app.indexOf(end, from);
+    if (from < 0 || to < 0) throw new Error(`block not found in App.tsx: ${start}`);
+    return app.slice(from, to);
+}
+type Kind = 'aerocrypt' | 'rclone-crypt';
+interface Tab { id: string; savedServerId?: string; status: string; remotePath: string; cryptOverlay?: { kind: Kind; vaultId: string; remoteScope: string } | null; cryptOverlayKind?: Kind | null; cryptOverlayScope?: string | null }
+const MARKS = part('  const sessionMatches = (', '  const applyProviderCryptOverlay = ');
+const onOverlay = (kind: Kind, folder: string) => ({ cryptOverlay: { kind, vaultId: 'v', remoteScope: folder }, cryptOverlayKind: kind, cryptOverlayScope: folder });
+
+describe('a tab switch and the overlay the tab had', () => {
+    /** The tab is reconnected (nothing armed, nothing wrapped) and the switch puts its overlay back. */
+    async function comeBack(tab: Partial<Tab>, opts: { bound?: { kind: Kind; anchor: string } | null; unlocks?: boolean; overtaken?: boolean; armFails?: boolean } = {}) {
+        const target: Tab = { id: 'tab', savedServerId: 'p', status: 'connecting', remotePath: '/B/docs', ...tab };
+        const page = { tabs: [target], aeroCrypt: null as string | null, rclone: null as string | null, locked: null as object | null, decrypting: false };
+        const backend = { capable: false, wrapped: null as string | null, applied: [] as string[] };
+        const phase = { current: 4 };
+        const invoke = vi.fn(async (command: string, args?: { full?: boolean }) => {
+            if (command === 'provider_clear_crypt_overlay') { backend.wrapped = null; if (args?.full) backend.capable = false; }
+            if (command === 'provider_arm_crypt_capability') { if (opts.armFails) throw new Error('busy'); backend.capable = true; }
+            return { files: [], current_path: target.remotePath };
+        });
+        const bound = opts.bound === undefined ? { kind: 'aerocrypt' as Kind, anchor: '/A' } : opts.bound;
+        const maybeAutoUnlockProfileOverlay = vi.fn(async (_profile: string, isCurrent?: () => boolean) => {
+            if (opts.overtaken) phase.current++;
+            if (opts.unlocks === false || (isCurrent && !isCurrent())) return null;
+            backend.applied.push(bound!.anchor); backend.wrapped = bound!.anchor; backend.capable = true;
+            return { vaultId: 'v' };
+        });
+        const failed = await execute(`${MARKS}\n${part('  const showTabOverlayLocked = (', '  // Puts back the overlay a tab had')}\nlet response;\n${part('      const targetOverlay = targetSession.cryptOverlay;', '      // Another invoke replaced the backend after this switch')}`, {
+            targetSession: target, sessionId: target.id, phaseVersion: 4, remoteConnectPhaseVersionRef: phase, invoke, maybeAutoUnlockProfileOverlay,
+            normCryptScope, isWithinCryptScope, resolveBoundCryptScope, isOverlayOfProfile, refusalFor, getEnabledProfileOverlay: async (profile?: string) => (profile ? bound : null),
+            connectScope: { step: (run: () => Promise<unknown>) => run(), assert: () => {} }, listWithSpinner: (run: () => Promise<unknown>) => run(), isListingCancelled: () => false,
+            overlayLogIdRef: { current: null }, overlayRefusalRef: { current: null }, logger: { warn: vi.fn() }, humanLog: { updateEntry: vi.fn() }, t: (key: string) => key,
+            setSessions: (update: (tabs: Tab[]) => Tab[]) => { page.tabs = update(page.tabs); }, setCryptOverlayOwner: vi.fn(), setPendingOverlayUnlock: vi.fn(),
+            setAeroCryptVaultId: (id: string | null) => { page.aeroCrypt = id; }, setRcloneCryptVaultId: (id: string | null) => { page.rclone = id; },
+            setOverlayDecrypting: (on: boolean) => { page.decrypting = on; }, setLockedOverlayProfile: (locked: object | null) => { page.locked = locked; },
+        }, '').then(() => null, (error: unknown) => String(error));
+        return { page, backend, invoke, failed, tab: page.tabs[0], maybeAutoUnlockProfileOverlay };
+    }
+
+    it.each([
+        ['in another folder', 'aerocrypt', { kind: 'aerocrypt', anchor: '/A' }], ['of another kind', 'rclone-crypt', { kind: 'aerocrypt', anchor: '/B' }], ['no longer in the profile', 'aerocrypt', null],
+    ] as [string, Kind, { kind: Kind; anchor: string } | null][])('leaves an overlay %s locked, and does not open the one of the profile', async (_, kind, bound) => {
+        const { page, backend, tab, failed } = await comeBack(onOverlay(kind, '/B'), { bound });
+        expect(failed).toBeNull();
+        expect(backend.applied).toEqual([]);
+        expect(page).toMatchObject({ aeroCrypt: null, rclone: null, decrypting: false, locked: { savedServerId: 'p', kind, adHocScope: '/B' } });
+        expect(tab).toMatchObject({ cryptOverlay: null, cryptOverlayKind: kind, cryptOverlayScope: '/B' });
+        // The folder on screen is the encrypted one: nothing is written in it.
+        expect(backend).toMatchObject({ capable: true, wrapped: null });
+    });
+
+    it('leaves the overlay of a tab with no saved profile locked too', async () => {
+        const { page, backend, tab } = await comeBack({ ...onOverlay('aerocrypt', '/B'), savedServerId: undefined });
+        expect(page.locked).toEqual({ savedServerId: undefined, kind: 'aerocrypt', adHocScope: '/B' });
+        expect(tab).toMatchObject({ cryptOverlay: null, cryptOverlayKind: 'aerocrypt' });
+        expect(backend).toMatchObject({ applied: [], capable: true });
+    });
+
+    it('opens the one of the profile when it is the one of the tab', async () => {
+        const { page, backend, tab } = await comeBack({ ...onOverlay('aerocrypt', '/A'), remotePath: '/A/docs' });
+        expect(backend).toMatchObject({ applied: ['/A'], wrapped: '/A' });
+        expect(page).toMatchObject({ aeroCrypt: 'provider-overlay:aerocrypt:p', locked: null });
+        expect(tab.cryptOverlay?.remoteScope).toBe('/A');
+    });
+
+    it('keeps the profile banner when its overlay did not unlock', async () => {
+        const { page, backend } = await comeBack({ ...onOverlay('aerocrypt', '/A'), remotePath: '/A/docs' }, { unlocks: false });
+        expect(page.locked).toEqual({ savedServerId: 'p', kind: 'aerocrypt', reason: undefined });
+        expect(backend).toMatchObject({ capable: true, wrapped: null });
+    });
+
+    it('does not end connected when the backend cannot refuse the writes', async () => {
+        const { failed } = await comeBack(onOverlay('aerocrypt', '/B'), { armFails: true });
+        expect(String(failed)).toContain('busy');
+    });
+
+    it('touches nothing of the switch that overtook it', async () => {
+        const { page, backend, invoke, failed } = await comeBack({ ...onOverlay('aerocrypt', '/A'), remotePath: '/A/docs' }, { overtaken: true });
+        expect(backend.applied).toEqual([]);
+        expect(page.locked).toBeNull();
+        expect(String(failed)).toContain('did not re-apply');
+        expect(invoke).not.toHaveBeenCalled();
+    });
+
+    it.each([['/B/docs', true], ['/plain', false]])('a tab left locked refuses the writes again in its folder only (%s)', async (remotePath, capable) => {
+        const { backend } = await comeBack({ ...onOverlay('aerocrypt', '/B'), cryptOverlay: null, remotePath });
+        expect(backend).toMatchObject({ applied: [], capable });
+    });
+});
+
+describe('a new connection of a profile that has another tab', () => {
+    it('leaves the overlay of the tab put aside as it was', async () => {
+        const aside: Tab = { id: 'aside', savedServerId: 'p', status: 'cached', remotePath: '/B', ...onOverlay('aerocrypt', '/B') };
+        let tabs: Tab[] = [aside, { id: 'new', savedServerId: 'p', status: 'connected', remotePath: '/A' }];
+        const marks = await execute<{ mark: (m: object, k: Kind, s: string) => void; bind: (m: object, v: string, k: Kind, s: string) => void }>(MARKS, {
+            normCryptScope, setSessions: (update: (prev: Tab[]) => Tab[]) => { tabs = update(tabs); },
+        }, 'return { mark: markSessionOverlayKind, bind: bindSessionCryptOverlay };');
+        marks.mark({ savedServerId: 'p' }, 'rclone-crypt', '/A');
+        marks.bind({ savedServerId: 'p' }, 'v2', 'rclone-crypt', '/A');
+        expect(tabs[0]).toEqual(aside);
+        expect(tabs[1]).toMatchObject({ cryptOverlayKind: 'rclone-crypt', cryptOverlay: { vaultId: 'v2', remoteScope: '/A' } });
+    });
+});
+
+describe('the unlock after a connect', () => {
+    const PHASE_1 = part('  useEffect(() => {\n    if (!isConnected || !pendingOverlayUnlock', '  // Once the decrypted reload of the overlay effect below');
+
+    /** What the window holds when the effect runs; `during` moves it while the key is derived. */
+    interface Live { connection: number; phase: number; active: string | null }
+    async function afterConnect(active: { id: string; savedServerId?: string }, during?: (live: Live, inFlight: { current: number | false }) => void, stillRunning: number | false = false) {
+        const live: Live = { connection: 4, phase: 9, active: active.id };
+        const shown = { setLockedOverlayProfile: vi.fn(), setPendingOverlayUnlock: vi.fn(), setAeroCryptVaultId: vi.fn(), setRcloneCryptVaultId: vi.fn(), setCryptOverlayOwner: vi.fn(), setOverlayDecrypting: vi.fn() };
+        const setOverlayUnlockRetry = vi.fn();
+        const applied: string[] = [];
+        const inFlight: { current: number | false } = { current: stillRunning };
+        const maybeAutoUnlockProfileOverlay = vi.fn(async (profile: string, isCurrent?: () => boolean) => {
+            during?.(live, inFlight);
+            if (!isCurrent || isCurrent()) applied.push(profile);
+            return null;
+        });
+        await execute(PHASE_1, {
+            useEffect: (effect: () => void) => { effect(); }, isConnected: true, pendingOverlayUnlock: 'p', aeroCryptVaultId: null, rcloneCryptVaultId: null,
+            overlayUnlockInFlightRef: inFlight, sessions: [active], activeSessionId: active.id, maybeAutoUnlockProfileOverlay,
+            quotaConnectionRef: { get current() { return live.connection; } }, remoteConnectPhaseVersionRef: { get current() { return live.phase; } }, latestActiveSessionId: () => live.active,
+            connectListingLogIdRef: { current: null }, overlaySuppressedRef: { current: false }, loadSavedServerProfiles: async () => [], overlayUnlockRetry: 0, setOverlayUnlockRetry, ...shown,
+        }, '');
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        return { applied, shown, inFlight, setOverlayUnlockRetry };
+    }
+
+    it('opens the overlay of the tab that asked for it', async () => {
+        const { applied, shown, inFlight } = await afterConnect({ id: 'new', savedServerId: 'p' });
+        expect(applied).toEqual(['p']);
+        expect(shown.setPendingOverlayUnlock).toHaveBeenCalledWith(null);
+        expect(inFlight.current).toBe(false);
+    });
+
+    it('opens nothing on a tab of another server', async () => {
+        const { applied } = await afterConnect({ id: 'other', savedServerId: 'q' });
+        expect(applied).toEqual([]);
+    });
+
+    it.each([
+        ['a switch took the connection', (live: Live) => { live.connection++; live.active = 'other'; }],
+        ['AeroCloud, which has no tab, has the page', (live: Live) => { live.active = null; }],
+    ])('opens nothing, and says nothing, once %s', async (_, during) => {
+        const { applied, shown, setOverlayUnlockRetry } = await afterConnect({ id: 'new', savedServerId: 'p' }, during);
+        expect(applied).toEqual([]);
+        expect(setOverlayUnlockRetry).not.toHaveBeenCalled();
+        for (const setter of Object.values(shown)) expect(setter).not.toHaveBeenCalled();
+    });
+
+    it('still opens it when another connect began and was refused before it took the connection', async () => {
+        const { applied, shown } = await afterConnect({ id: 'new', savedServerId: 'p' }, (live) => { live.phase++; });
+        expect(applied).toEqual(['p']);
+        expect(shown.setPendingOverlayUnlock).toHaveBeenCalledWith(null);
+    });
+
+    it('tries again when a connect found the tab already open and kept it', async () => {
+        const { applied, setOverlayUnlockRetry } = await afterConnect({ id: 'new', savedServerId: 'p' }, (live) => { live.connection++; });
+        expect(applied).toEqual([]);
+        expect(setOverlayUnlockRetry).toHaveBeenCalledOnce();
+        expect(PHASE_1).toMatch(/rcloneCryptVaultId, overlayUnlockRetry\]\);/);
+    });
+
+    it('is not held back by the unlock of a connection left behind, nor doubled on its own', async () => {
+        expect((await afterConnect({ id: 'new', savedServerId: 'p' }, undefined, 3)).applied).toEqual(['p']);
+        expect((await afterConnect({ id: 'new', savedServerId: 'p' }, undefined, 4)).applied).toEqual([]);
+    });
+
+    it('leaves the mark of the unlock that took over', async () => {
+        const { inFlight } = await afterConnect({ id: 'new', savedServerId: 'p' }, (live, running) => { live.connection++; running.current = live.connection; });
+        expect(inFlight.current).toBe(5);
+    });
+
+    it('is not waited for any more, nor its banner shown, on the tab switched to', async () => {
+        const shown = { setPendingOverlayUnlock: vi.fn(), setLockedOverlayProfile: vi.fn() };
+        const from = app.indexOf("    remoteConnectPhaseRef.current = 'switch';");
+        await execute(app.slice(from, app.indexOf('    const listWithSpinner =', from)), { remoteConnectPhaseRef: { current: false }, ...shown }, '');
+        for (const setter of Object.values(shown)) expect(setter).toHaveBeenCalledExactlyOnceWith(null);
+    });
+
+    it('nor on the connection that takes the place of a tab put aside', async () => {
+        const shown = { setPendingOverlayUnlock: vi.fn(), setLockedOverlayProfile: vi.fn() };
+        const from = app.indexOf('    // A quota fetch or scan of the parked session must not land on');
+        const names = ['dropQuotaRefresh', 'setStorageQuota', 'setActiveSessionId', 'setIsSyncNavigation', 'setSyncBasePaths', 'setAeroVaultOverlaySession', 'setIsConnected'];
+        await execute(app.slice(from, app.indexOf('\n  });', from)), { quotaVersionRef: { current: 0 }, quotaConnectionRef: { current: 0 }, ...Object.fromEntries(names.map((name) => [name, vi.fn()])), ...shown }, '');
+        for (const setter of Object.values(shown)) expect(setter).toHaveBeenCalledExactlyOnceWith(null);
+    });
+});
+
+describe('the Cancel of a remote navigation', () => {
+    it.each([[7, 1], [0, 0]])('stops the decrypting state of a navigation it ends (latch %i)', async (latch, times) => {
+        const setOverlayDecrypting = vi.fn();
+        const cancel = await execute<() => Promise<void>>(part('  const cancelRemoteNavigation = () => {', '  // `localOnly` leaves Navigation Sync'), {
+            remoteConnectPhaseRef: { current: false }, remoteConnectPhaseVersionRef: { current: 1 }, remoteNavCounter: { current: 7 }, remoteNavInFlightRef: { current: latch },
+            connectAbortEpochRef: { current: 0 }, setRemoteListLoading: vi.fn(), setRemoteListReason: vi.fn(), setOverlayDecrypting, invoke: vi.fn(async () => undefined), logger: { debug: vi.fn() },
+        }, 'return cancelRemoteNavigation;');
+        await cancel();
+        expect(setOverlayDecrypting).toHaveBeenCalledTimes(times);
+        if (times) expect(setOverlayDecrypting).toHaveBeenCalledWith(false);
     });
 });

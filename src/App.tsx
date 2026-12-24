@@ -51,7 +51,7 @@ import {
   SyncDirection, VerifyPolicy, DeltaTransferStats,
   CompareReport, RetryPolicy, SyncJournal, OpenRequest
 } from './types';
-import { assertOverlayActivationCurrent, profileOverlayApplyParams } from './utils/profileOverlayUnlock';
+import { assertOverlayActivationCurrent, isOverlayOfProfile, profileOverlayApplyParams } from './utils/profileOverlayUnlock';
 import { cryptUnlockTargetKey, overlayAnchor, type CryptUnlockTarget } from './utils/cryptUnlockTarget';
 import type { OverlayActivationOwnership, ProviderCryptOverlayApply, ProviderCryptOverlayKind } from './utils/profileOverlayUnlock';
 import { bannerAnchorFolder, bannerOverlayParams } from './utils/rcloneCryptBanner';
@@ -1610,7 +1610,11 @@ const App: React.FC = () => {
   const overlayReloadedVaultRef = useRef<string | null>(null);
   // Serializes the auto-unlock so activeSessionId churn during the long Argon2id
   // window can't launch a second unlock (which would double the decrypted reload).
-  const overlayUnlockInFlightRef = useRef(false);
+  // Holds the connection (`quotaConnectionRef`) the unlock runs on: one left
+  // behind does not hold back the unlock of the connection that took over.
+  const overlayUnlockInFlightRef = useRef<number | false>(false);
+  // Moved when an unlock was left behind and its tab was not: it is tried again.
+  const [overlayUnlockRetry, setOverlayUnlockRetry] = useState(0);
   // Activity-log entry id for the live "Opening encrypted overlay" -> green
   // "Encrypted overlay unlocked" phase, finalized by the phase-2 reload effect.
   const overlayLogIdRef = useRef<string | null>(null);
@@ -5134,6 +5138,7 @@ const App: React.FC = () => {
         // connection. Read when the attempt starts, it tells whether
         // anything else decided the overlay while this attempt was waiting.
         let startEpoch: number | null = null;
+        const connection = quotaConnectionRef.current;
         try {
           startEpoch = await invoke<number>('provider_gui_overlay_epoch');
           const rearm = await invoke<{ scope: string; kind: 'rclone-crypt' | 'aerocrypt'; guiOverlayEpoch: number }>(
@@ -5170,10 +5175,9 @@ const App: React.FC = () => {
           // profile's binding re-derives only the vault it describes: an overlay
           // this tab opened from the dialog in another folder goes back to the
           // dialog there, or the re-derive would open the binding's vault instead.
-          const bound = await getEnabledProfileOverlay(savedId);
-          const sameVault = !!bound
-            && bound.kind === kind
-            && normCryptScope(bound.anchor) === normCryptScope(sess.cryptOverlayScope);
+          const sameVault = isOverlayOfProfile(await getEnabledProfileOverlay(savedId), kind, sess.cryptOverlayScope);
+          // Another tab, or another connection, has the page.
+          if (connection !== quotaConnectionRef.current) return;
           if (!sameVault) {
             openAdHocCryptUnlock(kind, sess.cryptOverlayScope ?? currentRemotePath);
             return;
@@ -5742,6 +5746,9 @@ const App: React.FC = () => {
     quotaConnectionRef.current++;
     dropQuotaRefresh();
     setStorageQuota(null);
+    // An unlock waited for, or a banner, is of the tab left behind.
+    setPendingOverlayUnlock(null);
+    setLockedOverlayProfile(null);
     setActiveSessionId(null);
     setIsSyncNavigation(false);
     setSyncBasePaths(null);
@@ -7001,9 +7008,12 @@ const App: React.FC = () => {
   // vault-id mirror only ever reflects one tab). The owning session is matched by
   // saved profile id (auto-unlock, where activeSessionId is not settled yet) or
   // by an explicit session id (ad-hoc modal on the current tab).
+  // A profile can have another tab, put aside (Quick Connect and a 2FA retry open
+  // a new one): what happens on this connection says nothing of the overlay that
+  // tab had.
   const sessionMatches = (s: FtpSession, match: { savedServerId?: string; sessionId?: string }) =>
     (match.sessionId != null && s.id === match.sessionId) ||
-    (match.savedServerId != null && s.savedServerId === match.savedServerId);
+    (match.savedServerId != null && s.savedServerId === match.savedServerId && s.status !== 'cached');
   // Mark the tab's persistent overlay CAPABILITY (kind) without a live vault yet:
   // used at decrypt-start so the badge shows immediately (grey) while unlocking.
   // `remoteScope` is optional because not every caller knows the binding's anchor
@@ -7051,12 +7061,6 @@ const App: React.FC = () => {
   const lockSessionCryptOverlay = (match: { savedServerId?: string; sessionId?: string }) => {
     setSessions((prev) => prev.map((s) =>
       sessionMatches(s, match) ? { ...s, cryptOverlay: null } : s,
-    ));
-  };
-  // Tab is no longer an overlay tab (disconnect / switch-away): drop everything.
-  const clearSessionCryptOverlay = (match: { savedServerId?: string; sessionId?: string }) => {
-    setSessions((prev) => prev.map((s) =>
-      sessionMatches(s, match) ? { ...s, cryptOverlay: null, cryptOverlayKind: null, cryptOverlayScope: null } : s,
     ));
   };
 
@@ -7526,6 +7530,27 @@ const App: React.FC = () => {
     return null;
   });
 
+  // The overlay of a tab that is not back: the page shows it locked, with the
+  // banner that unlocks it, and no longer as open. A stale live binding would mask
+  // the banner. The tab keeps the kind and the folder.
+  const showTabOverlayLocked = (
+    session: { id: string; savedServerId?: string },
+    kind: 'rclone-crypt' | 'aerocrypt' | null,
+    scope: string,
+    ofProfile: boolean,
+  ) => {
+    const savedServerId = session.savedServerId;
+    setAeroCryptVaultId(null);
+    setRcloneCryptVaultId(null);
+    setCryptOverlayOwner(null);
+    lockSessionCryptOverlay({ sessionId: session.id });
+    if (kind) {
+      setLockedOverlayProfile(ofProfile && savedServerId
+        ? { savedServerId, kind, reason: refusalFor(overlayRefusalRef.current, savedServerId) }
+        : { savedServerId, kind, adHocScope: scope });
+    }
+  };
+
   // Puts back the overlay a tab had, for a navigation that enters its folder or
   // goes back there. The profile's binding opens only the overlay it describes:
   // over one opened from the dialog, in another folder or of another kind, it
@@ -7541,26 +7566,15 @@ const App: React.FC = () => {
     targetLeft: (guiTarget: number) => void,
   ): Promise<Awaited<ReturnType<typeof maybeAutoUnlockProfileOverlay>>> => {
     const savedServerId = session.savedServerId;
-    const bound = await getEnabledProfileOverlay(savedServerId);
-    const ofProfile = !!bound && bound.kind === kind && normCryptScope(bound.anchor) === normCryptScope(scope);
+    const ofProfile = isOverlayOfProfile(await getEnabledProfileOverlay(savedServerId), kind, scope);
     const back = ofProfile ? await maybeAutoUnlockProfileOverlay(savedServerId, isCurrent, heldGeneration, targetLeft) : null;
     // A newer navigation, or another tab, has the page.
     if (!isCurrent()) return back;
     setOverlayDecrypting(false);
     setPendingOverlayUnlock(null);
     if (back) return back;
-    // A failed return must not leave the old live binding masking the
-    // manual-unlock banner. Keep the session's capability and scope.
-    setAeroCryptVaultId(null);
-    setRcloneCryptVaultId(null);
     overlayReloadedVaultRef.current = null;
-    setCryptOverlayOwner(null);
-    lockSessionCryptOverlay({ sessionId: session.id });
-    if (kind) {
-      setLockedOverlayProfile(ofProfile && savedServerId
-        ? { savedServerId, kind, reason: refusalFor(overlayRefusalRef.current, savedServerId) }
-        : { savedServerId, kind, adHocScope: scope });
-    }
+    showTabOverlayLocked(session, kind, scope, ofProfile);
     return null;
   };
 
@@ -7575,9 +7589,16 @@ const App: React.FC = () => {
     // runs (no vault set yet, so the vault guard above can't block re-entry),
     // which would fire a second unlock -> a second vault -> a second decrypted
     // reload (the "double Loaded N items"). The in-flight ref serializes it.
-    if (overlayUnlockInFlightRef.current) return;
+    const connection = quotaConnectionRef.current;
+    if (overlayUnlockInFlightRef.current === connection) return;
     const savedId = pendingOverlayUnlock;
-    overlayUnlockInFlightRef.current = true;
+    // The unlock is of the tab that asked for it: another one has an overlay of
+    // its own, or none. A connect that only began, and is refused before it puts
+    // the tab aside, leaves the tab its connection and its unlock.
+    if (sessions.find((s) => s.id === activeSessionId)?.savedServerId !== savedId) return;
+    const tabId = activeSessionId;
+    const isCurrent = () => connection === quotaConnectionRef.current && latestActiveSessionId() === tabId;
+    overlayUnlockInFlightRef.current = connection;
     // pendingOverlayUnlock fires for EVERY saved-server connect, not just overlay
     // ones, so the overlay owner and the decryption animation must NOT be armed
     // here. maybeAutoUnlockProfileOverlay arms them (setCryptOverlayOwner +
@@ -7589,13 +7610,15 @@ const App: React.FC = () => {
     void (async () => {
       let activated = false;
       try {
-        activated = !!(await maybeAutoUnlockProfileOverlay(savedId));
+        activated = !!(await maybeAutoUnlockProfileOverlay(savedId, isCurrent));
       } finally {
         // Once a vault is set the vault guard blocks re-entry, so it is safe to
         // release here; on a no-op/failure we also stop waiting.
-        overlayUnlockInFlightRef.current = false;
+        if (overlayUnlockInFlightRef.current === connection) overlayUnlockInFlightRef.current = false;
+        // A connect that found the tab already open keeps it, on a new count.
+        if (!isCurrent() && latestActiveSessionId() === tabId) setOverlayUnlockRetry((n) => n + 1);
       }
-      if (!cancelled && !activated) {
+      if (!cancelled && !activated && isCurrent()) {
         // No overlay (or unlock failed): undo anything maybeAutoUnlock armed AND
         // drop the global vault-id mirror left by a previously-active overlay tab,
         // so this plain server is fully excluded from the crypt path, animation,
@@ -7646,7 +7669,7 @@ const App: React.FC = () => {
     })();
     return () => { cancelled = true; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isConnected, activeSessionId, pendingOverlayUnlock, aeroCryptVaultId, rcloneCryptVaultId]);
+  }, [isConnected, activeSessionId, pendingOverlayUnlock, aeroCryptVaultId, rcloneCryptVaultId, overlayUnlockRetry]);
 
   // Once the decrypted reload of the overlay effect below has landed (or not):
   // its log lines are settled with the language of then.
@@ -10619,6 +10642,9 @@ const App: React.FC = () => {
     const phaseVersion = ++remoteConnectPhaseVersionRef.current;
     supersedeOlderConnects(phaseVersion);
     remoteConnectPhaseRef.current = 'switch';
+    // An unlock waited for, or a banner, is of the tab left behind.
+    setPendingOverlayUnlock(null);
+    setLockedOverlayProfile(null);
     const listWithSpinner = <T,>(fn: () => Promise<T>): Promise<T> =>
       withRemoteListSpinner(fn, listingReason(targetSession.remotePath));
 
@@ -10890,11 +10916,18 @@ const App: React.FC = () => {
         const restoreInsideScope = isWithinCryptScope(targetOverlay.remoteScope ?? '', restorePath);
         if (restoreInsideScope) {
           let recovered = false;
+          let ofProfile = false;
+          const isCurrent = () => phaseVersion === remoteConnectPhaseVersionRef.current;
           try {
-            if (!targetSession.savedServerId) {
-              throw new Error('Ad-hoc crypt overlay needs the unlock modal after reconnect.');
+            // As in reopenTabOverlay: the profile's binding opens only the
+            // overlay it describes, not one opened from the dialog elsewhere.
+            ofProfile = isOverlayOfProfile(
+              await connectScope.step(() => getEnabledProfileOverlay(targetSession.savedServerId)),
+              targetOverlay.kind, targetOverlay.remoteScope);
+            if (!ofProfile) {
+              throw new Error('An overlay opened from the dialog needs it again after a reconnect.');
             }
-            const reapplied = await connectScope.step(() => maybeAutoUnlockProfileOverlay(targetSession.savedServerId));
+            const reapplied = await connectScope.step(() => maybeAutoUnlockProfileOverlay(targetSession.savedServerId, isCurrent));
             if (!reapplied) {
               throw new Error('Stored crypt overlay credentials did not re-apply.');
             }
@@ -10915,29 +10948,19 @@ const App: React.FC = () => {
             // A cancelled listing is not a failed overlay re-apply: rethrow so
             // the switch unwinds instead of tearing the overlay binding down.
             if (isListingCancelled(overlayErr)) throw overlayErr;
+            // A newer connect or switch has the page and the connection.
+            if (!isCurrent()) throw overlayErr;
             logger.warn('[switchSession] overlay re-apply failed:', overlayErr);
           } finally {
             setOverlayDecrypting(false);
             setPendingOverlayUnlock(null);
           }
           if (!recovered) {
-            setRcloneCryptVaultId(null);
-            setAeroCryptVaultId(null);
-            setCryptOverlayOwner(null);
-            // LT2b: keep the capability badge + locked affordance so the user
-            // can recover with a password prompt after a failed re-apply.
-            if (targetSession.savedServerId && targetOverlay.kind) {
-              markSessionOverlayKind({ sessionId }, targetOverlay.kind, targetOverlay.remoteScope ?? null);
-              setLockedOverlayProfile({
-                savedServerId: targetSession.savedServerId,
-                kind: targetOverlay.kind,
-                reason: refusalFor(overlayRefusalRef.current, targetSession.savedServerId),
-              });
-              lockSessionCryptOverlay({ sessionId });
-            } else {
-              clearSessionCryptOverlay({ sessionId });
-            }
+            showTabOverlayLocked(targetSession, targetOverlay.kind, targetOverlay.remoteScope ?? '', ofProfile);
             await connectScope.step(() => invoke('provider_clear_crypt_overlay', { full: true }).catch(() => undefined));
+            // The folder on screen is the encrypted one: as after a lock, the
+            // backend refuses to write in it until the overlay is open.
+            await connectScope.step(() => invoke('provider_arm_crypt_capability'));
           }
         } else {
           await connectScope.step(() => invoke('provider_clear_crypt_overlay', { full: false }).catch(() => undefined));
@@ -10951,6 +10974,11 @@ const App: React.FC = () => {
         setCryptOverlayOwner(null);
         setOverlayDecrypting(false);
         await connectScope.step(() => invoke('provider_clear_crypt_overlay', { full: true }).catch(() => undefined));
+        // A tab left with its overlay locked comes back as it was: in its folder
+        // the backend refuses to write.
+        if (targetSession.cryptOverlayKind && isWithinCryptScope(resolveBoundCryptScope(targetSession), targetSession.remotePath || '/')) {
+          await connectScope.step(() => invoke('provider_arm_crypt_capability'));
+        }
       }
 
       // Another invoke replaced the backend after this switch's own connect
@@ -12295,6 +12323,8 @@ const App: React.FC = () => {
     const kind = remoteConnectPhaseRef.current;
     const phaseVersion = remoteConnectPhaseVersionRef.current;
     const navVersion = ++remoteNavCounter.current;
+    // The navigation cancelled may have been opening an overlay.
+    if (remoteNavInFlightRef.current) setOverlayDecrypting(false);
     remoteNavInFlightRef.current = 0;
     // Synchronously, before any await: the connect/switch flow must observe the
     // abort on its very next resumption, not once the backend round trip returns.

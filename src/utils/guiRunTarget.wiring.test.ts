@@ -7,7 +7,7 @@ import app from '../App.tsx?raw';
 import { GuiError } from '../gui/errors';
 import { QueuedTargetChangedError } from './queuedTarget';
 import { isTargetChangedRefusal } from './targetChanged';
-import { normCryptScope } from './cryptScope';
+import { isOverlayOfProfile } from './profileOverlayUnlock';
 import { refusalFor } from './overlayRefusal';
 
 // The production functions behind AeroAgent's gui_run, on a backend that
@@ -15,7 +15,7 @@ import { refusalFor } from './overlayRefusal';
 
 /** Everything the function names and the test does not is a silent stand-in. */
 async function load<T>(name: string, scope: Record<string, unknown>): Promise<T> {
-    const plain = app.indexOf(`  const ${name} = async`);
+    const plain = app.search(new RegExp(`  const ${name} = (async|\\()`));
     const start = plain < 0 ? app.indexOf(`  const ${name} = useLatestCallback(async`) : plain;
     const stop = app.indexOf(plain < 0 ? '\n  });\n' : '\n  };\n', start);
     if (start < 0 || stop < 0) throw new Error(`App.tsx has no ${name}`);
@@ -80,8 +80,9 @@ type Disconnect = (reason?: string, target?: number) => Promise<boolean>;
 
 /** The navigation, with the production function that puts a tab's overlay back. */
 async function navigation(names: Record<string, unknown>): Promise<Navigate> {
-    const all = { getEnabledProfileOverlay: async () => ({ kind: 'aerocrypt', anchor: '/enc' }), normCryptScope, refusalFor, overlayRefusalRef: { current: null }, ...names };
-    return load<Navigate>('changeRemoteDirectory', { ...all, reopenTabOverlay: await load('reopenTabOverlay', all) });
+    const all = { getEnabledProfileOverlay: async () => ({ kind: 'aerocrypt', anchor: '/enc' }), isOverlayOfProfile, refusalFor, overlayRefusalRef: { current: null }, ...names };
+    const showTabOverlayLocked = await load('showTabOverlayLocked', all);
+    return load<Navigate>('changeRemoteDirectory', { ...all, reopenTabOverlay: await load('reopenTabOverlay', { ...all, showTabOverlayLocked }) });
 }
 
 /** The server has no such folder; everything else answers. */
