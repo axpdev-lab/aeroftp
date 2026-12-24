@@ -48585,8 +48585,8 @@ async fn cmd_keystore_import(
         }
         if outcome.requires_restart {
             eprintln!(
-                "Restart AeroFTP before reopening AeroAgent/AeroFile: live SQLite \
-                 connections in the GUI process still reference the old DB files."
+                "Restart AeroFTP before reopening AeroAgent/AeroFile: a running app still \
+                 shows what it loaded before the import."
             );
         }
     }

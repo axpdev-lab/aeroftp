@@ -1178,6 +1178,7 @@ mod master_password;
 pub mod mc_import;
 pub mod mcp;
 mod mount_manager;
+mod sqlite_publish;
 #[cfg(windows)]
 pub use mount_manager::unmap_windows_drive;
 pub use mount_manager::{
