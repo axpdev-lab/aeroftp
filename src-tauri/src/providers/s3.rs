@@ -1243,6 +1243,16 @@ struct CopyFailure {
     code: Option<String>,
 }
 
+/// What a 2xx answer to a copy proves.
+#[derive(Debug, PartialEq)]
+enum CopyDone {
+    /// The whole result came: the copy is made.
+    Confirmed,
+    /// An empty, cut, unreadable or other body, and what is wrong with it:
+    /// only the destination can tell whether the copy is there.
+    Unconfirmed(String),
+}
+
 impl CopyFailure {
     /// A failure before or without a server answer.
     fn without_answer(error: ProviderError) -> Self {
@@ -1407,14 +1417,63 @@ enum SourceValidation {
     /// An empty folder marker, written at the destination as a marker.
     EmptyMarker(String),
     /// An object downloaded and uploaded again under the new key.
-    Transferred(String),
+    Transferred(TaggedSource),
     /// An object copied by CopyObject (single or in parts). Its delete is
     /// checked by a fresh HEAD or listing and sent without `If-Match`, which
     /// some S3-compatible servers refuse (see `move_objects`).
-    Copied(String),
+    Copied(TaggedSource),
     /// The same copy on a server that names no single strong ETag: what it
     /// named instead stands in for the tag, for the source and its copy.
     CopiedUntagged(ObjectFacts),
+}
+
+/// The ETag a copied source had, and its size when the server names one: what
+/// its copy is checked against before the source is deleted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TaggedSource {
+    etag: String,
+    size: Option<u64>,
+}
+
+/// Whether the HEAD of a destination shows the copy, asked `elapsed` ago, of
+/// `source`, an object of `size` bytes. The same strong ETag is the same
+/// content, and another MD5 is another content. Any other ETag (a copy made in
+/// parts, or encrypted again) needs a `Last-Modified` no older than the copy,
+/// read against the `Date` of the same answer, so the clock of this computer
+/// does not matter. Both dates are whole seconds, hence the margin.
+fn shows_a_new_copy(
+    destination: &reqwest::header::HeaderMap,
+    size: u64,
+    source: Option<&RemoteEntry>,
+    elapsed: std::time::Duration,
+) -> bool {
+    let facts = ObjectFacts::of_head(destination);
+    if facts.size != Some(size) {
+        return false;
+    }
+    let named = |tag: &str| source.and_then(|source| source.metadata.get(tag));
+    if let Some(now) = single_etag_quoted(destination) {
+        let now = now.trim_matches('"');
+        if named("etag").is_some_and(|etag| etag == now) {
+            return true;
+        }
+        let now_md5 = etag_to_md5(now, response_declares_opaque_etag(destination));
+        if now_md5.is_some() && named("md5").is_some() && now_md5.as_ref() != named("md5") {
+            return false;
+        }
+    }
+    let now = destination
+        .get(reqwest::header::DATE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| DateTime::parse_from_rfc2822(v.trim()).ok())
+        .map(|at| at.timestamp());
+    let (Some(now), Some(modified)) = (now, facts.modified) else {
+        return false;
+    };
+    let longest = i64::try_from(elapsed.as_secs())
+        .unwrap_or(i64::MAX)
+        .saturating_add(2);
+    (-1..=longest).contains(&now.saturating_sub(modified))
 }
 
 /// What a HEAD or a listing names of an object besides its ETag. A fact the
@@ -1474,10 +1533,13 @@ impl SourceValidation {
     /// server that keeps folders as directories moves it whenever anything
     /// inside changes.
     fn of_copied(key: &str, headers: &reqwest::header::HeaderMap) -> Self {
-        if let Some(etag) = single_etag_quoted(headers) {
-            return Self::Copied(etag);
-        }
         let mut facts = ObjectFacts::of_head(headers);
+        if let Some(etag) = single_etag_quoted(headers) {
+            return Self::Copied(TaggedSource {
+                etag,
+                size: facts.size,
+            });
+        }
         if key.ends_with('/') {
             facts.modified = None;
         }
@@ -1486,8 +1548,18 @@ impl SourceValidation {
 
     fn etag(&self) -> Option<&str> {
         match self {
-            Self::EmptyMarker(etag) | Self::Transferred(etag) | Self::Copied(etag) => Some(etag),
+            Self::EmptyMarker(etag) => Some(etag),
+            Self::Transferred(source) | Self::Copied(source) => Some(&source.etag),
             Self::CopiedUntagged(_) => None,
+        }
+    }
+
+    /// The size the source had, when the server named one.
+    fn size(&self) -> Option<u64> {
+        match self {
+            Self::EmptyMarker(_) => Some(0),
+            Self::Transferred(source) | Self::Copied(source) => source.size,
+            Self::CopiedUntagged(facts) => facts.size,
         }
     }
 
@@ -3387,18 +3459,16 @@ impl S3Provider {
             .await
     }
 
-    /// Whether the copy of `from` has the size its source had, on a server
-    /// that names no strong ETag: a shorter copy would otherwise become the
-    /// only one. `copied` is the size named for the copy, `None` when the
-    /// server names none.
+    /// Whether the copy of `from` has the size its source had: a shorter copy
+    /// would otherwise become the only one. `copied` is the size named for
+    /// the copy, `None` when the server names none.
     fn check_copy_size(&self, from: &str, copied: Option<u64>) -> Result<(), ProviderError> {
         let key = from.trim_start_matches('/');
-        let Some(SourceValidation::CopiedUntagged(source)) =
-            self.marker_source_validations.get(key)
-        else {
-            return Ok(());
-        };
-        match (source.size, copied) {
+        let source = self
+            .marker_source_validations
+            .get(key)
+            .and_then(SourceValidation::size);
+        match (source, copied) {
             (Some(size), Some(copied)) if size != copied => Err(ProviderError::Other(format!(
                 "the copy of {} does not have the size of its source ({copied} bytes, the source \
                  {size}), so the source was not deleted: check the copy and remove it before \
@@ -3410,9 +3480,9 @@ impl S3Provider {
     }
 
     /// [`Self::check_copy_size`] for a folder rename, before any original is
-    /// deleted: one listing of the destination answers for every key, and a
-    /// copy it does not show with the size expected is read by HEAD.
-    async fn check_untagged_copies(
+    /// deleted: one listing of the destination answers for every copied key,
+    /// and a copy it does not show with the size expected is read by HEAD.
+    async fn check_folder_copies(
         &self,
         keys: &[String],
         prefix: &str,
@@ -3420,15 +3490,14 @@ impl S3Provider {
     ) -> Result<(), ProviderError> {
         let mut copies = Vec::new();
         for key in keys {
-            match self.marker_source_validations.get(key) {
-                // An empty marker holds nothing to lose, and some servers
-                // never show the copy of one.
-                Some(SourceValidation::CopiedUntagged(source))
-                    if !key.ends_with('/') || source.size != Some(0) =>
-                {
-                    copies.push((key, key.replacen(prefix, to_prefix, 1), source.size));
-                }
-                _ => {}
+            let size = self
+                .marker_source_validations
+                .get(key)
+                .and_then(SourceValidation::size);
+            // An empty marker holds nothing to lose, and some servers never
+            // show the copy of one.
+            if !(key.ends_with('/') && size == Some(0)) {
+                copies.push((key, key.replacen(prefix, to_prefix, 1), size));
             }
         }
         if copies.is_empty() {
@@ -3878,8 +3947,13 @@ impl S3Provider {
                 copied.size
             )));
         }
-        self.marker_source_validations
-            .insert(from_key.clone(), SourceValidation::Transferred(etag));
+        self.marker_source_validations.insert(
+            from_key.clone(),
+            SourceValidation::Transferred(TaggedSource {
+                etag,
+                size: Some(source_size),
+            }),
+        );
         self.log_copied_key(&from_key, to.trim_start_matches('/'));
         Ok(())
     }
@@ -4205,12 +4279,27 @@ impl S3Provider {
             }
         };
 
+        let started = std::time::Instant::now();
         if !self.copy_via_multipart(source_size) {
             return match self
                 .copy_object_single_detailed(from_key, to_key, false)
                 .await
             {
-                Ok(()) => {
+                Ok(done) => {
+                    // The copy of an empty marker is not looked for: it holds
+                    // nothing to lose, and some servers never show it.
+                    if let CopyDone::Unconfirmed(why) = done {
+                        if !(is_marker && source_size == 0) {
+                            self.confirm_copy_made(
+                                to_key,
+                                source_size,
+                                Some(&source_meta),
+                                started,
+                                &why,
+                            )
+                            .await?;
+                        }
+                    }
                     record_copy(self);
                     Ok(())
                 }
@@ -4320,6 +4409,56 @@ impl S3Provider {
             }
             other => other,
         }
+    }
+
+    /// Settle a copy whose 2xx answer does not say that it was made
+    /// ([`CopyDone::Unconfirmed`]): some servers answer an empty body to a
+    /// copy that is there. The destination is read, and it counts as the copy
+    /// only when [`shows_a_new_copy`] says so: an object that was already
+    /// there proves nothing. Anything else is an error, so a rename never
+    /// deletes its source on it. `started` is the moment before the copy was
+    /// asked, `size` is that of the source, and `source` its HEAD when its
+    /// ETag can be that of the copy (a copy made in parts gets another).
+    async fn confirm_copy_made(
+        &self,
+        to_key: &str,
+        size: u64,
+        source: Option<&RemoteEntry>,
+        started: std::time::Instant,
+        why: &str,
+    ) -> Result<(), ProviderError> {
+        let mut seen = String::new();
+        for attempt in 0..5 {
+            if attempt > 0 {
+                let pause = std::time::Duration::from_millis(75 << (attempt - 1));
+                if super::copy_stop::stopped_during(pause).await {
+                    break;
+                }
+            }
+            let response = match self.s3_request(Method::HEAD, to_key, None, None).await {
+                Ok(response) => response,
+                Err(e) => {
+                    seen = format!(
+                        "it could not be read ({})",
+                        listed_key_cause_text(&e, &self.sent_secrets())
+                    );
+                    break;
+                }
+            };
+            if response.status() != StatusCode::OK {
+                seen = format!("reading it answered HTTP {}", response.status());
+                continue;
+            }
+            if shows_a_new_copy(response.headers(), size, source, started.elapsed()) {
+                return Ok(());
+            }
+            seen = "the object there is not known to be the new copy".to_string();
+        }
+        Err(super::applied_unconfirmed(format!(
+            "the server answered that the copy to {} was done, but {why}, and {seen}: the source \
+             was not deleted, check the destination before trying again",
+            listed_key_text(to_key, &self.sent_secrets())
+        )))
     }
 
     /// Server-side copy of a folder, which on S3 is the keys under `from/`:
@@ -4744,10 +4883,19 @@ impl S3Provider {
                     .insert(from_key.to_string(), copied);
             }
         };
-        if let Err(rename_failure) = self
+        let renamed = match self
             .copy_object_single_detailed(from_key, to_key, true)
             .await
         {
+            Ok(CopyDone::Confirmed) => Ok(()),
+            // Neither made nor refused: the plain copy below settles it, or
+            // finds the source gone because the rename was done.
+            Ok(CopyDone::Unconfirmed(why)) => {
+                Err(CopyFailure::without_answer(ProviderError::Other(why)))
+            }
+            Err(failure) => Err(failure),
+        };
+        if let Err(rename_failure) = renamed {
             debug!(
                 "[S3] Tigris rename copy failed, trying a plain copy: {}",
                 rename_failure.error
@@ -5037,10 +5185,11 @@ impl S3Provider {
             // batch, the others (another ETag, none, or not shown) are read
             // again by HEAD, each right before its own delete, after the
             // batch. A version written during the copy is kept. On a server
-            // without strong ETags the size and the date take their place,
-            // and the copies are checked first, by their size.
+            // without strong ETags the size and the date take their place.
+            // Before all of this every copy is checked to be there, with the
+            // size of its source.
             if !to_delete.is_empty() {
-                self.check_untagged_copies(&to_delete, &prefix, &to_prefix)
+                self.check_folder_copies(&to_delete, &prefix, &to_prefix)
                     .await
                     .map_err(|e| {
                         let sent = self.sent_secrets();
@@ -5180,7 +5329,8 @@ impl S3Provider {
                 .map_err(|e| {
                     ProviderError::Other(format!(
                         "rename copied {copied} objects to {shown_to}, but deleting the validated \
-                         source {shown} failed, so the rename is incomplete: {e}"
+                         source {shown} failed, so the rename is incomplete and originals may \
+                         remain under both names: {e}"
                     ))
                 })?;
         }
@@ -5265,8 +5415,14 @@ impl S3Provider {
             }
         }
 
-        self.delete_validated_source(from_key, &SourceValidation::Transferred(etag))
-            .await?;
+        self.delete_validated_source(
+            from_key,
+            &SourceValidation::Transferred(TaggedSource {
+                etag,
+                size: u64::try_from(source_bytes.len()).ok(),
+            }),
+        )
+        .await?;
         self.log_renamed_file("FileLu safe path", from, to);
         Ok(())
     }
@@ -6862,6 +7018,20 @@ impl S3Provider {
         upload_id: &str,
         parts: &[(u32, String)],
     ) -> Result<Option<String>, S3DeltaError> {
+        self.complete_multipart_upload_answered(key, upload_id, parts)
+            .await
+            .map(|(etag, _)| etag)
+    }
+
+    /// CompleteMultipartUpload, with the ETag its answer names and whether
+    /// that answer is whole: a server-side copy, whose source a rename then
+    /// deletes, looks for its object when it is not.
+    async fn complete_multipart_upload_answered(
+        &self,
+        key: &str,
+        upload_id: &str,
+        parts: &[(u32, String)],
+    ) -> Result<(Option<String>, CopyDone), S3DeltaError> {
         // Build XML body
         let mut xml = String::from("<CompleteMultipartUpload>");
         for (part_number, etag) in parts {
@@ -6887,7 +7057,16 @@ impl S3Provider {
             .get(reqwest::header::RETRY_AFTER)
             .and_then(|v| v.to_str().ok())
             .map(String::from);
-        let body = response.text().await.unwrap_or_default();
+        let (body, unread) = match response.text().await {
+            Ok(body) => (body, None),
+            Err(e) => (
+                String::new(),
+                Some(format!(
+                    "the completion answer could not be read ({})",
+                    e.without_url()
+                )),
+            ),
+        };
 
         if !status.is_success() {
             return Err(self.delta_response_error(
@@ -6899,7 +7078,11 @@ impl S3Provider {
         }
 
         // UPLOAD-07: AWS S3 can return HTTP 200 but include an <Error> in the XML body
-        if body.to_ascii_lowercase().contains("<error>") {
+        let answer =
+            finished_answer_error(&body, "CompleteMultipartUploadResult", &self.sent_secrets());
+        if matches!(answer, Some(CopyAnswer::Failed(_)))
+            || body.to_ascii_lowercase().contains("<error>")
+        {
             return Err(self.delta_response_error(
                 DeltaOperation::Complete,
                 status,
@@ -6908,7 +7091,11 @@ impl S3Provider {
             ));
         }
 
-        Ok(self.extract_xml_tag(&body, "ETag"))
+        let done = match answer {
+            Some(CopyAnswer::Unknown(why)) => CopyDone::Unconfirmed(unread.unwrap_or(why)),
+            _ => CopyDone::Confirmed,
+        };
+        Ok((self.extract_xml_tag(&body, "ETag"), done))
     }
 
     /// Upload a file using S3 multipart upload with streaming (no full-file buffering).
@@ -6922,6 +7109,8 @@ impl S3Provider {
         carried: Option<&HashMap<String, String>>,
     ) -> Result<(), ProviderError> {
         use tokio::io::AsyncReadExt;
+
+        let started = std::time::Instant::now();
 
         // Each acknowledged part moves the bar; 100 percent waits for
         // CompleteMultipartUpload (see `UploadProgress`).
@@ -7041,10 +7230,20 @@ impl S3Provider {
             parts.sort_by_key(|(pn, _)| *pn);
         }
 
-        let etag = match self
-            .complete_multipart_upload_internal(key, &upload_id, &parts)
+        let completed = match self
+            .complete_multipart_upload_answered(key, &upload_id, &parts)
             .await
         {
+            // The upload that ends a rename by transfer: its source is
+            // deleted next, so an answer that is not whole is settled first.
+            Ok((etag, CopyDone::Unconfirmed(why))) if carried.is_some() => self
+                .confirm_copy_made(key, total_size, None, started, &why)
+                .await
+                .map(|()| etag),
+            Ok((etag, _)) => Ok(etag),
+            Err(e) => Err(e.into_provider_error()),
+        };
+        let etag = match completed {
             Ok(etag) => etag,
             Err(e) => {
                 abort_guard.abort_now().await;
@@ -7131,6 +7330,7 @@ impl S3Provider {
     ) -> Result<(), ProviderError> {
         self.copy_object_single_detailed(from_key, to_key, tigris_rename)
             .await
+            .map(|_| ())
             .map_err(|failure| failure.error)
     }
 
@@ -7155,7 +7355,7 @@ impl S3Provider {
         from_key: &str,
         to_key: &str,
         tigris_rename: bool,
-    ) -> Result<(), CopyFailure> {
+    ) -> Result<CopyDone, CopyFailure> {
         self.ensure_fresh_credentials()
             .await
             .map_err(CopyFailure::without_answer)?;
@@ -7201,13 +7401,27 @@ impl S3Provider {
             .get(reqwest::header::RETRY_AFTER)
             .and_then(|v| v.to_str().ok())
             .map(String::from);
-        let body = response.text().await.unwrap_or_default();
+        // A body that cannot be read is not an empty one: after a 2xx it
+        // leaves the copy unconfirmed.
+        let (body, unread) = match response.text().await {
+            Ok(body) => (body, None),
+            Err(e) => (
+                String::new(),
+                Some(format!(
+                    "the copy answer could not be read ({})",
+                    e.without_url()
+                )),
+            ),
+        };
 
         match status {
             StatusCode::OK | StatusCode::CREATED | StatusCode::NO_CONTENT => {
                 // S3-compatible providers may return HTTP 200 with an XML <Error> payload.
                 // Treat this as a failed copy to avoid deleting the source during rename.
-                if body.to_ascii_lowercase().contains("<error>") {
+                let answer = copy_answer_error(&body, &self.sent_secrets());
+                if matches!(answer, Some(CopyAnswer::Failed(_)))
+                    || body.to_ascii_lowercase().contains("<error>")
+                {
                     let err_code = body
                         .split("<Code>")
                         .nth(1)
@@ -7226,8 +7440,11 @@ impl S3Provider {
                     });
                 }
 
+                if let Some(CopyAnswer::Unknown(why)) = answer {
+                    return Ok(CopyDone::Unconfirmed(unread.unwrap_or(why)));
+                }
                 self.log_copied_key(from_key, to_key);
-                Ok(())
+                Ok(CopyDone::Confirmed)
             }
             _ => {
                 let code = body
@@ -7278,6 +7495,7 @@ impl S3Provider {
         source_mtime: Option<String>,
         observer: &dyn ServerCopyObserver,
     ) -> Result<(), ProviderError> {
+        let started = std::time::Instant::now();
         let copy_source = self.copy_source(from_key);
 
         let max_parts = self
@@ -7360,10 +7578,19 @@ impl S3Provider {
 
         parts.sort_by_key(|(pn, _)| *pn);
 
-        if let Err(e) = self
-            .complete_multipart_upload_internal(to_key, &upload_id, &parts)
+        let completed = match self
+            .complete_multipart_upload_answered(to_key, &upload_id, &parts)
             .await
         {
+            Ok((_, CopyDone::Confirmed)) => Ok(()),
+            // An object made in parts never has the ETag of its source.
+            Ok((_, CopyDone::Unconfirmed(why))) => {
+                self.confirm_copy_made(to_key, source_size, None, started, &why)
+                    .await
+            }
+            Err(e) => Err(e.into_provider_error()),
+        };
+        if let Err(e) = completed {
             self.abort_copy_upload(to_key, &upload_id, observer).await;
             return Err(e);
         }
@@ -12085,6 +12312,11 @@ enum CopyAnswer {
 /// ([`CopyAnswer::Failed`]), and an empty, cut or other body is a copy not
 /// known to have completed or failed ([`CopyAnswer::Unknown`]).
 fn copy_answer_error(body: &str, sent: &SentSecrets) -> Option<CopyAnswer> {
+    finished_answer_error(body, "CopyObjectResult", sent)
+}
+
+/// [`copy_answer_error`] for the operation whose result has the root `result`.
+fn finished_answer_error(body: &str, result: &str, sent: &SentSecrets) -> Option<CopyAnswer> {
     let mut reader = Reader::from_str(body);
     let mut buf = Vec::new();
     let mut depth = 0u32;
@@ -12149,7 +12381,7 @@ fn copy_answer_error(body: &str, sent: &SentSecrets) -> Option<CopyAnswer> {
         buf.clear();
     }
     match root.as_deref() {
-        Some("CopyObjectResult") if closed && depth == 0 => None,
+        Some(root) if root == result && closed && depth == 0 => None,
         Some("Error") => {
             let shown = |text: &str, fallback: &str| {
                 let text = text.trim();
@@ -12165,12 +12397,12 @@ fn copy_answer_error(body: &str, sent: &SentSecrets) -> Option<CopyAnswer> {
                 shown(&message, "the copy did not complete")
             )))
         }
-        Some("CopyObjectResult") => Some(CopyAnswer::Unknown(
+        Some(root) if root == result => Some(CopyAnswer::Unknown(
             "the copy answer ended before its result closed".into(),
         )),
-        Some(_) => Some(CopyAnswer::Unknown(
-            "the copy answer is not a CopyObjectResult".into(),
-        )),
+        Some(_) => Some(CopyAnswer::Unknown(format!(
+            "the copy answer is not a {result}"
+        ))),
         None => Some(CopyAnswer::Unknown("the copy answer was empty".into())),
     }
 }
@@ -15204,8 +15436,9 @@ mod tests {
             assert_eq!(deletes.load(Ordering::SeqCst), 1);
             assert_eq!(
                 reads.load(Ordering::SeqCst),
-                if directory { 5 } else { 6 },
-                "one readiness poll plus classification (files) and copy metadata HEAD"
+                if directory { 6 } else { 7 },
+                "one readiness poll plus classification (files), copy metadata HEAD, and the \
+                 check before the delete"
             );
             assert_eq!(
                 discoveries.load(Ordering::SeqCst),
@@ -16201,6 +16434,7 @@ mod tests {
                             reply(403, String::new())
                         }
                         ("DELETE", _) => reply(204, String::new()),
+                        ("PUT", _) => reply(200, "<CopyObjectResult/>".to_string()),
                         _ => reply(200, String::new()),
                     }
                 }
@@ -16456,6 +16690,9 @@ mod tests {
                             } else {
                                 reply(204, String::new())
                             }
+                        }
+                        ("PUT", _) if copy_source.is_some() => {
+                            reply(200, "<CopyObjectResult/>".to_string())
                         }
                         _ => reply(200, String::new()),
                     }
@@ -19053,8 +19290,12 @@ mod tests {
                                 } else {
                                     "200 OK"
                                 };
+                                let body = match copy_source {
+                                    Some(_) => "<CopyObjectResult/>".to_string(),
+                                    None => String::new(),
+                                };
                                 let out = stream.get_mut();
-                                out.write_all(answer(status, String::new(), "").as_bytes())
+                                out.write_all(answer(status, body, "").as_bytes())
                                     .await
                                     .unwrap();
                             }
@@ -19486,11 +19727,17 @@ mod tests {
         })
         .await;
         provider
-            .delete_validated_source("src.txt", &SourceValidation::Copied("\"abc\"".into()))
+            .delete_validated_source(
+                "src.txt",
+                &SourceValidation::Copied(tagged("\"abc\"".into())),
+            )
             .await
             .expect("delete");
         let changed = provider
-            .delete_validated_source("src.txt", &SourceValidation::Copied("\"old\"".into()))
+            .delete_validated_source(
+                "src.txt",
+                &SourceValidation::Copied(tagged("\"old\"".into())),
+            )
             .await;
         assert!(changed.is_err(), "{changed:?}");
         let log = log.lock().unwrap().clone();
@@ -19504,7 +19751,7 @@ mod tests {
     #[tokio::test]
     async fn a_server_without_conditional_deletes_still_finishes_a_rename() {
         for validation in [
-            SourceValidation::Transferred("\"abc\"".into()),
+            SourceValidation::Transferred(tagged("\"abc\"".into())),
             SourceValidation::EmptyMarker("\"abc\"".into()),
         ] {
             let mut late = LateWrite::on_put("", "", b"");
@@ -19523,7 +19770,7 @@ mod tests {
             assert!(changed.is_err(), "another tag keeps it: {changed:?}");
             let now = match validation {
                 SourceValidation::EmptyMarker(_) => SourceValidation::EmptyMarker(etag),
-                _ => SourceValidation::Transferred(etag),
+                _ => SourceValidation::Transferred(tagged(etag)),
             };
             provider
                 .delete_validated_source("src", &now)
@@ -20663,6 +20910,8 @@ mod tests {
         untagged: Option<Untagged>,
         /// CopyObject answers 200 and stores only the first half.
         short_copy: bool,
+        /// What CopyObject answers with its 200, in place of a whole result.
+        copy_answer: Option<CopyReply>,
     }
 
     /// Whether a server without strong ETags names a `Last-Modified`. When
@@ -20671,6 +20920,14 @@ mod tests {
     enum Untagged {
         Dated,
         Undated,
+    }
+
+    /// A 200 to CopyObject: whether the copy was made, and the body.
+    #[derive(Clone, Copy, Debug)]
+    struct CopyReply {
+        made: bool,
+        /// `None`: the connection ends in the middle of the body.
+        body: Option<&'static str>,
     }
 
     #[derive(Clone, Copy)]
@@ -20701,6 +20958,7 @@ mod tests {
                 on_delete_write: None,
                 untagged: None,
                 short_copy: false,
+                copy_answer: None,
             }
         }
     }
@@ -20796,6 +21054,33 @@ mod tests {
                                 .unwrap();
                         };
                         let tag = etag(&data);
+                        if let Some(answer) = late.copy_answer {
+                            if answer.made {
+                                objects.insert(key.clone(), data);
+                            }
+                            return reply(200)
+                                .body(match answer.body {
+                                    Some(body) => axum::body::Body::from(body),
+                                    // The pause sends the 200 and the first bytes
+                                    // before the connection ends.
+                                    None => axum::body::Body::from_stream(futures_util::stream::unfold(
+                                        0,
+                                        |step| async move {
+                                            if step == 1 {
+                                                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                                            }
+                                            Some((
+                                                match step {
+                                                    0 => Ok(axum::body::Bytes::from_static(b"<CopyObjectResult>")),
+                                                    _ => Err(std::io::Error::other("cut")),
+                                                },
+                                                step + 1,
+                                            ))
+                                        },
+                                    )),
+                                })
+                                .unwrap();
+                        }
                         let kept = if late.short_copy { data.len() / 2 } else { data.len() };
                         objects.insert(key.clone(), data[..kept].to_vec());
                         if late.upload == key {
@@ -21181,6 +21466,7 @@ mod tests {
             refuse_conditional_delete: false,
             refuse_copy_of: None,
             on_delete_write: None,
+            ..LateWrite::on_put("", "", b"")
         }))
         .await;
         let mut provider = no_copy_provider(&endpoint, &objects, &[("src.txt", b"v1v1")]).await;
@@ -21229,6 +21515,7 @@ mod tests {
             refuse_conditional_delete: false,
             refuse_copy_of: None,
             on_delete_write: None,
+            ..LateWrite::on_put("", "", b"")
         }))
         .await;
         let mut provider = no_copy_provider(&endpoint, &objects, &[("src.txt", b"v1v1")]).await;
@@ -21260,6 +21547,7 @@ mod tests {
             refuse_conditional_delete: false,
             refuse_copy_of: None,
             on_delete_write: None,
+            ..LateWrite::on_put("", "", b"")
         }))
         .await;
         let mut provider = no_copy_provider(&endpoint, &objects, &[("src.txt", b"v1v1")]).await;
@@ -21305,6 +21593,7 @@ mod tests {
             refuse_conditional_delete: false,
             refuse_copy_of: None,
             on_delete_write: None,
+            ..LateWrite::on_put("", "", b"")
         }))
         .await;
         let mut provider = no_copy_provider(
@@ -21349,6 +21638,7 @@ mod tests {
             refuse_conditional_delete: false,
             refuse_copy_of: None,
             on_delete_write: None,
+            ..LateWrite::on_put("", "", b"")
         }))
         .await;
         let mut provider = no_copy_provider(&endpoint, &objects, &[("src.txt", b"v1v1")]).await;
@@ -21391,6 +21681,7 @@ mod tests {
             refuse_conditional_delete: false,
             refuse_copy_of: None,
             on_delete_write: None,
+            ..LateWrite::on_put("", "", b"")
         }))
         .await;
         let mut provider = no_copy_provider(&endpoint, &objects, &[("src.txt", b"v1v1")]).await;
@@ -21440,6 +21731,7 @@ mod tests {
             refuse_conditional_delete: false,
             refuse_copy_of: None,
             on_delete_write: None,
+            ..LateWrite::on_put("", "", b"")
         }))
         .await;
         let mut provider = no_copy_provider(
@@ -21586,6 +21878,283 @@ mod tests {
         assert!(message.contains("src/d/one.txt"), "{message}");
         assert!(message.contains("the rename is incomplete"), "{message}");
         assert!(message.contains("changed after it was copied"), "{message}");
+    }
+
+    fn tagged(etag: String) -> TaggedSource {
+        TaggedSource { etag, size: None }
+    }
+
+    /// The bodies of a 200 that do not say that a copy was made.
+    const UNCONFIRMED_COPIES: [Option<&str>; 4] = [
+        Some(""),
+        Some("<CopyObjectResult><ETag>"),
+        Some("<html>proxy</html>"),
+        None,
+    ];
+
+    /// A 200 with an empty, cut or unreadable body is not a copy that was
+    /// made: with nothing written at the destination, no original is deleted.
+    /// A file, a folder, a replace over a file of the same size, by the plain
+    /// copy and by a Tigris rename.
+    #[tokio::test]
+    async fn a_copy_answered_without_a_result_and_not_made_deletes_nothing() {
+        for body in UNCONFIRMED_COPIES {
+            for tigris in [false, true] {
+                for (from, to, source, replace) in [
+                    ("/src.txt", "/dst.txt", "src.txt", false),
+                    ("/src/d", "/moved", "src/d/one.txt", false),
+                    ("/src.txt", "/dst.txt", "src.txt", true),
+                ] {
+                    let case = format!("{body:?}, {from}, replace {replace}, tigris {tigris}");
+                    let (endpoint, objects, _refused, server) =
+                        spawn_no_copy_s3_with(Some(LateWrite {
+                            copy_answer: Some(CopyReply { made: false, body }),
+                            ..copying("", "", b"")
+                        }))
+                        .await;
+                    let mut provider =
+                        no_copy_provider(&endpoint, &objects, &[(source, b"new!")]).await;
+                    if replace {
+                        objects
+                            .lock()
+                            .unwrap()
+                            .insert("dst.txt".into(), b"old!".to_vec());
+                    }
+                    provider.force_tigris = tigris;
+                    let before = objects.lock().unwrap().clone();
+                    let moved = if replace {
+                        provider.replace(from, to).await
+                    } else {
+                        provider.rename(from, to).await
+                    };
+                    server.abort();
+                    assert_eq!(*objects.lock().unwrap(), before, "{case}: nothing changed");
+                    let message = moved.expect_err(&case).to_string();
+                    assert!(message.contains("was not deleted"), "{case}: {message}");
+                }
+            }
+        }
+    }
+
+    /// Some servers answer an empty body to a copy they made: the copy is
+    /// looked for and found, and the rename completes.
+    #[tokio::test]
+    async fn a_copy_answered_without_a_result_completes_once_it_is_seen() {
+        for body in UNCONFIRMED_COPIES {
+            let (endpoint, objects, _refused, server) = spawn_no_copy_s3_with(Some(LateWrite {
+                copy_answer: Some(CopyReply { made: true, body }),
+                ..copying("", "", b"")
+            }))
+            .await;
+            let mut provider = no_copy_provider(
+                &endpoint,
+                &objects,
+                &[
+                    ("src.txt", b"file"),
+                    ("new.txt", b"new!"),
+                    ("live.txt", b"old!"),
+                    ("src/d/", b""),
+                    ("src/d/one.txt", b"one"),
+                ],
+            )
+            .await;
+            let file = provider.rename("/src.txt", "/dst.txt").await;
+            let replaced = provider.replace("/new.txt", "/live.txt").await;
+            let folder = provider.rename("/src/d", "/moved").await;
+            server.abort();
+            assert!(file.is_ok(), "{body:?}: {file:?}");
+            assert!(replaced.is_ok(), "{body:?}: {replaced:?}");
+            assert!(folder.is_ok(), "{body:?}: {folder:?}");
+            let store = objects.lock().unwrap().clone();
+            assert_eq!(
+                store.keys().map(String::as_str).collect::<Vec<_>>(),
+                ["dst.txt", "live.txt", "moved/", "moved/one.txt"],
+                "{body:?}"
+            );
+            assert_eq!(store["live.txt"], b"new!");
+        }
+    }
+
+    /// A folder rename looks at every copy before it deletes an original,
+    /// on a server with strong ETags too: one that says it copied a key and
+    /// did not keeps the whole folder.
+    #[tokio::test]
+    async fn a_folder_rename_deletes_nothing_when_a_copy_is_not_there() {
+        let (endpoint, objects, _refused, server) = spawn_no_copy_s3_with(Some(LateWrite {
+            copy_answer: Some(CopyReply {
+                made: false,
+                body: Some("<CopyObjectResult><ETag>&quot;e&quot;</ETag></CopyObjectResult>"),
+            }),
+            ..copying("", "", b"")
+        }))
+        .await;
+        let mut provider = no_copy_provider(
+            &endpoint,
+            &objects,
+            &[("src/d/one.txt", b"one"), ("src/d/two.txt", b"two")],
+        )
+        .await;
+        let before = objects.lock().unwrap().clone();
+        let renamed = provider.rename("/src/d", "/moved").await;
+        server.abort();
+        assert_eq!(*objects.lock().unwrap(), before);
+        let message = renamed.unwrap_err().to_string();
+        assert!(message.contains("could not be confirmed"), "{message}");
+    }
+
+    /// What proves that an object is the copy just made: its size with the
+    /// ETag of the source, or with a date of now when the ETag cannot tell.
+    #[test]
+    fn only_the_new_copy_is_taken_for_the_copy() {
+        const A: &str = "\"0cc175b9c0f1b6a831c399e269772661\"";
+        const B: &str = "\"92eb5ffee6ae2fec3ad71c777531578f\"";
+        const OLD: &str = "Sun, 20 Dec 2026 09:59:00 GMT";
+        const NEW: &str = "Sun, 20 Dec 2026 10:00:03 GMT";
+        const NOW: &str = "Sun, 20 Dec 2026 10:00:04 GMT";
+        let mut source = RemoteEntry::file("src.txt".into(), "/src.txt".into(), 4);
+        source
+            .metadata
+            .insert("etag".into(), A.trim_matches('"').into());
+        source
+            .metadata
+            .insert("md5".into(), A.trim_matches('"').into());
+        let cases: [(&str, &[(&str, &str)], bool); 9] = [
+            (
+                "same ETag, old date",
+                &[("etag", A), ("last-modified", OLD), ("date", NOW)],
+                true,
+            ),
+            ("same ETag, no dates", &[("etag", A)], true),
+            (
+                "another MD5, new date",
+                &[("etag", B), ("last-modified", NEW), ("date", NOW)],
+                false,
+            ),
+            (
+                "made in parts, new date",
+                &[("etag", "\"x-2\""), ("last-modified", NEW), ("date", NOW)],
+                true,
+            ),
+            (
+                "made in parts, old date",
+                &[("etag", "\"x-2\""), ("last-modified", OLD), ("date", NOW)],
+                false,
+            ),
+            (
+                "a date after now",
+                &[("last-modified", NOW), ("date", OLD)],
+                false,
+            ),
+            (
+                "no ETag, new date",
+                &[("last-modified", NEW), ("date", NOW)],
+                true,
+            ),
+            ("no ETag, no server time", &[("last-modified", NEW)], false),
+            ("nothing named", &[], false),
+        ];
+        for (case, fields, expected) in cases {
+            for (length, sized) in [("4", true), ("5", false)] {
+                let mut headers = reqwest::header::HeaderMap::new();
+                headers.insert("content-length", length.parse().unwrap());
+                for (name, value) in fields {
+                    headers.insert(
+                        reqwest::header::HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                        value.parse().unwrap(),
+                    );
+                }
+                let shown = shows_a_new_copy(
+                    &headers,
+                    4,
+                    Some(&source),
+                    std::time::Duration::from_millis(900),
+                );
+                assert_eq!(shown, expected && sized, "{case}, {length} bytes");
+            }
+        }
+    }
+
+    /// A copy made in parts and the upload of a rename by transfer end with
+    /// CompleteMultipartUpload: an empty 200 there counts only when the
+    /// object is seen and is new, and otherwise the upload is aborted.
+    #[tokio::test]
+    async fn a_multipart_copy_completed_without_a_result_must_be_seen() {
+        const SIZE: u64 = 6 << 30;
+        for (result, new, done) in [
+            ("", true, true),
+            ("", false, false),
+            ("<CompleteMultipartUploadResult/>", false, true),
+        ] {
+            let aborts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let seen = Arc::clone(&aborts);
+            let app = axum::Router::new().fallback(axum::routing::any(
+                move |req: axum::extract::Request| {
+                    let seen = Arc::clone(&seen);
+                    async move {
+                        let query = req.uri().query().unwrap_or("").to_string();
+                        let big = req.uri().path().ends_with("/big");
+                        let method = req.method().clone();
+                        let reply = axum::http::Response::builder();
+                        if method == Method::HEAD {
+                            let modified = if new {
+                                Utc::now().to_rfc2822().replace("+0000", "GMT")
+                            } else {
+                                "Sun, 20 Dec 2026 09:59:00 GMT".to_string()
+                            };
+                            return reply
+                                .header("content-length", if big { SIZE } else { 4 })
+                                .header("last-modified", modified)
+                                .header("etag", "\"x-1\"")
+                                .body(axum::body::Body::empty())
+                                .unwrap();
+                        }
+                        if method == Method::DELETE {
+                            seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        }
+                        let body = match method.as_str() {
+                            "POST" if query.starts_with("uploads") => {
+                                "<InitiateMultipartUploadResult><UploadId>u1</UploadId></InitiateMultipartUploadResult>"
+                            }
+                            "POST" => result,
+                            "PUT" => "<CopyPartResult><ETag>\"part\"</ETag></CopyPartResult>",
+                            _ => "",
+                        };
+                        reply
+                            .header("etag", "\"part\"")
+                            .body(axum::body::Body::from(body))
+                            .unwrap()
+                    }
+                },
+            ));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let endpoint = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let mut provider = make_provider(Some(&endpoint));
+            provider.connected = true;
+            let case = format!("{result:?}, new {new}");
+            let copied = provider
+                .server_side_copy_multipart(
+                    "source",
+                    "big",
+                    SIZE,
+                    None,
+                    None,
+                    &NoopServerCopyObserver,
+                )
+                .await;
+            assert_eq!(copied.is_ok(), done, "{case}: {copied:?}");
+            let local = tempfile::NamedTempFile::new().unwrap();
+            std::fs::write(local.path(), b"data").unwrap();
+            let path = local.path().to_str().unwrap();
+            let carried = HashMap::new();
+            let moved = provider
+                .upload_multipart_streaming("small", path, 4, None, Some(&carried))
+                .await;
+            assert_eq!(moved.is_ok(), done, "{case}: {moved:?}");
+            server.abort();
+            let aborts = aborts.load(std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(aborts, if done { 0 } else { 2 }, "{case}");
+        }
     }
 
     /// [`copying`] on a server whose ETags are weak.
@@ -21956,8 +22525,8 @@ mod tests {
     #[test]
     fn a_delete_answered_408_or_429_is_unconfirmed() {
         for validation in [
-            SourceValidation::Copied("\"e\"".into()),
-            SourceValidation::Transferred("\"e\"".into()),
+            SourceValidation::Copied(tagged("\"e\"".into())),
+            SourceValidation::Transferred(tagged("\"e\"".into())),
         ] {
             for status in [
                 StatusCode::REQUEST_TIMEOUT,
@@ -22045,6 +22614,7 @@ mod tests {
             refuse_conditional_delete: false,
             refuse_copy_of: None,
             on_delete_write: None,
+            ..LateWrite::on_put("", "", b"")
         }))
         .await;
         let mut provider = no_copy_provider(&endpoint, &objects, &[("src.txt", b"v1v1")]).await;
@@ -22093,6 +22663,7 @@ mod tests {
             refuse_conditional_delete: false,
             refuse_copy_of: None,
             on_delete_write: None,
+            ..LateWrite::on_put("", "", b"")
         }))
         .await;
         let mut provider = no_copy_provider(&endpoint, &objects, &[("src.txt", b"v1v1")]).await;
