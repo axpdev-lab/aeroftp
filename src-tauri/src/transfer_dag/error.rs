@@ -232,6 +232,8 @@ impl TransferError {
             // The destination already changed: never retried, whatever its
             // text says (it names the cause of the object that failed).
             ProviderError::PartialCopy(_) => TransferErrorKind::RemoteIo,
+            // Its text quotes the server too, and never makes it retryable.
+            ProviderError::CopyRefused(_) => TransferErrorKind::RemoteIo,
             ProviderError::IoError(_) => TransferErrorKind::LocalIo,
             ProviderError::ConnectionLost(_) => TransferErrorKind::ConnectionReset,
             ProviderError::NetworkError(s) => classify_network_message(s),
@@ -267,6 +269,10 @@ impl TransferError {
         if matches!(err, ProviderError::PartialCopy(_)) {
             te.retry = RetryDirective::Never;
             te.idempotent = false;
+        }
+        // Nothing was written, but the server refuses the same request again.
+        if matches!(err, ProviderError::CopyRefused(_)) {
+            te.retry = RetryDirective::Never;
         }
         te
     }
@@ -595,6 +601,9 @@ mod tests {
         assert_eq!(partial.kind, TransferErrorKind::RemoteIo);
         assert_eq!(partial.retry, RetryDirective::Never);
         assert!(!partial.idempotent);
+        let refused = TransferError::from_provider(&ProviderError::CopyRefused(text.clone()));
+        assert_eq!(refused.kind, TransferErrorKind::RemoteIo);
+        assert_eq!(refused.retry, RetryDirective::Never);
         let ordinary = TransferError::from_provider(&ProviderError::ParseError("bad xml".into()));
         assert_eq!(ordinary.kind, TransferErrorKind::RemoteIo);
         assert_eq!(ordinary.retry, RetryDirective::BackoffDefault);

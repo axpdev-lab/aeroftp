@@ -239,7 +239,9 @@ impl Clone for AzureProvider {
 
 /// A folder copy that failed at `name` after `copied` of its `total`
 /// objects (folder markers included). A first write (always a marker) that
-/// was refused for certain wrote nothing, and the refusal stands as it is.
+/// was refused for certain wrote nothing, and ends the copy as
+/// [`ProviderError::CopyRefused`]: the other way, file by file, writes
+/// without the condition and could overwrite another writer's blob.
 /// Any other failure left the destination changed, or may have: a partial
 /// copy, never retried another way, whose message never asks to remove the destination
 /// wholesale, which can hold objects another writer put there.
@@ -252,13 +254,31 @@ fn partial_blob_copy(
     error: ProviderError,
 ) -> ProviderError {
     if copied == 0 {
-        if let ProviderError::ServerError(_) | ProviderError::AlreadyExists(_) = error {
-            return error;
+        match error {
+            ProviderError::AlreadyExists(_) => return error,
+            ProviderError::ServerError(why) => {
+                return ProviderError::CopyRefused(format!(
+                    "Nothing was copied, {source} is unchanged: the service refused the first write of the folder copy, which is sent so that it never overwrites anything at {target} ({why}). If the service does not support such writes, download the folder and upload it again instead"
+                ))
+            }
+            _ => {}
         }
     }
     ProviderError::PartialCopy(format!(
         "Copied {copied} of {total} objects of {source} to {target} (folder markers included), then {name} failed: {error}. {source} is unchanged; {target} holds the objects copied so far and possibly objects written there by others, so check it before removing anything or copying again"
     ))
+}
+
+/// The error of a folder copy that failed before its first write. One whose
+/// text would send the folder file by file, with writes that can overwrite,
+/// is a [`ProviderError::CopyRefused`] instead.
+fn folder_read_error(source: &str, error: ProviderError) -> ProviderError {
+    if crate::copy_fallback::should_attempt_copy_fallback(&error) {
+        return ProviderError::CopyRefused(format!(
+            "Nothing was copied, {source} is unchanged: the source or the destination could not be read ({error})"
+        ));
+    }
+    error
 }
 
 /// The error of a failed write of a folder copy, sent with `If-None-Match:
@@ -1704,7 +1724,7 @@ impl AzureProvider {
     ) -> Result<(), ProviderError> {
         self.copy_folder_blobs_unwithheld(from, to, observer)
             .await
-            .map_err(|e| self.withhold_session_in(e))
+            .map_err(|e| self.withhold_session_in(folder_read_error(from, e)))
     }
 
     /// `text` with this session's SAS token, its signature alone, and the
@@ -1747,6 +1767,7 @@ impl AzureProvider {
                 &m,
                 &self.session_secrets(),
             )),
+            CopyRefused(m) => CopyRefused(self.withhold_session(&m)),
             ConnectionFailed(m) => ConnectionFailed(self.withhold_session(&m)),
             NetworkError(m) => NetworkError(self.withhold_session(&m)),
             TransferFailed(m) => TransferFailed(self.withhold_session(&m)),
@@ -2970,7 +2991,21 @@ impl StorageProvider for AzureProvider {
                 self.copy_folder_blobs(from, to, observer).await?;
                 Ok(None)
             }
-            Err(error) => Err(self.withhold_session_in(error)),
+            Err(error) => {
+                // A folder, or what cannot be told from one, is not sent file
+                // by file by the text of this error; a file is as it was. Any
+                // other error is answered at once, with no listing.
+                let error = if crate::copy_fallback::should_attempt_copy_fallback(&error) {
+                    let blob = self.resolve_blob_path(from);
+                    match self.is_a_folder(blob.trim_end_matches('/')).await {
+                        Ok(false) => error,
+                        _ => folder_read_error(from, error),
+                    }
+                } else {
+                    error
+                };
+                Err(self.withhold_session_in(error))
+            }
         }
     }
 
@@ -4047,8 +4082,20 @@ mod tests {
                                 .last()
                                 .is_some_and(|put| put.0.contains("NOCONDITION"))
                             {
-                                // A service that cannot do conditional writes.
-                                reply(501, String::new())
+                                // A service that cannot do conditional writes,
+                                // by the status and the words the name asks for.
+                                let put = seen.lock().unwrap().last().unwrap().0.clone();
+                                let status = match &put {
+                                    put if put.contains("_400") => 400,
+                                    put if put.contains("_405") => 405,
+                                    _ => 501,
+                                };
+                                let words = if put.contains("_WORDS") {
+                                    "Condition headers are not supported."
+                                } else {
+                                    ""
+                                };
+                                reply(status, words.to_string())
                             } else if only_if_absent && occupied {
                                 let mut refused = reply(409, String::new());
                                 refused.headers_mut().insert(
@@ -4066,6 +4113,11 @@ mod tests {
                         "HEAD" if existing.contains(&path.as_str()) => {
                             let full = path.trim_end_matches('/').ends_with("_FULL");
                             reply(200, if full { "full" } else { "" }.to_string())
+                        }
+                        // The read of a blob: a copy made by the server has none.
+                        "GET" => {
+                            seen.lock().unwrap().push((format!("GET {path}"), None));
+                            reply(404, String::new())
                         }
                         _ => reply(404, String::new()),
                     }
@@ -4486,7 +4538,7 @@ mod tests {
                 let fallback = crate::copy_fallback::should_attempt_copy_fallback(&error);
                 let kind = match error {
                     ProviderError::AlreadyExists(_) => "exists",
-                    ProviderError::ServerError(_) => "refused",
+                    ProviderError::CopyRefused(_) => "refused",
                     ProviderError::PartialCopy(_) => "partial",
                     _ => "other",
                 };
@@ -4497,8 +4549,7 @@ mod tests {
                     "{text}"
                 );
                 assert!(expected == "exists" || text.contains(code), "{text}");
-                // Only a service that cannot copy leaves another way open.
-                assert_eq!(fallback, status == 501, "{text}");
+                assert!(!fallback, "{text}");
             }
         }
     }
@@ -4571,47 +4622,189 @@ mod tests {
         assert!(!crate::copy_fallback::should_attempt_copy_fallback(&error));
     }
 
-    /// CodeRabbit on #1752: a folder with no blob of its own whose native
-    /// copy is refused at the first write is copied file by file, not
-    /// downloaded as one blob that does not exist.
-    #[tokio::test]
-    async fn a_refused_prefix_only_folder_is_copied_file_by_file() {
-        let (provider, puts) = provider_on_copy_storage(
-            FOLDER,
-            &["/mycontainer/d/a.txt", "/mycontainer/d/sub/b.txt"],
-            None,
-        )
-        .await;
+    /// Copies the folder or file `from` onto `to` as the application does.
+    async fn copied_by_the_pipeline(
+        provider: AzureProvider,
+        from: &str,
+        to: &str,
+    ) -> Result<crate::transfer_dag_single_file::CopyDagOutcome, ProviderError> {
         let handle =
             crate::transfer_dag_single_file::CopyProviderHandle::required(std::sync::Arc::new(
                 tokio::sync::Mutex::new(Box::new(provider) as Box<dyn StorageProvider>),
             ));
-        let outcome = crate::transfer_dag_single_file::execute_copy_dag(
+        crate::transfer_dag_single_file::execute_copy_dag(
             handle,
-            "/d".to_string(),
-            "/NOCONDITION".to_string(),
+            from.to_string(),
+            to.to_string(),
             std::sync::Arc::new(crate::transfer_dag::NoopDagObserver),
         )
         .await
-        .expect("file-by-file copy");
-        // Greptile on #1752: every file was copied by the server, and the
-        // copy said it had all gone through this computer.
-        assert_eq!(
-            outcome.decision,
-            crate::transfer_dag_single_file::CopyDecision::ServerSide
-        );
+    }
+
+    /// Greptile on #1752: every write of a folder copy is sent only where
+    /// nothing is. Where the service refuses such a write, the folder went
+    /// file by file with writes that overwrite a blob put there meanwhile.
+    /// The refusal now ends the copy at its one request, whatever its status
+    /// and words, for a folder with its marker (`/d/`) and for one that is
+    /// only a prefix (`/d`), which is not downloaded as a blob either.
+    #[tokio::test]
+    async fn a_folder_copy_refused_at_its_first_write_is_not_tried_another_way() {
+        for from in ["/d", "/d/"] {
+            for (to, status) in [
+                ("/NOCONDITION", 501),
+                ("/NOCONDITION_WORDS", 501),
+                ("/NOCONDITION_400_WORDS", 400),
+                ("/NOCONDITION_405_WORDS", 405),
+            ] {
+                let (provider, puts) = provider_on_copy_storage(
+                    FOLDER,
+                    &[
+                        "/mycontainer/d/",
+                        "/mycontainer/d/a.txt",
+                        "/mycontainer/d/sub/b.txt",
+                    ],
+                    None,
+                )
+                .await;
+                let outcome = copied_by_the_pipeline(provider, from, to).await;
+                let puts = puts.lock().unwrap().clone();
+                assert_eq!(
+                    puts,
+                    [(format!("/mycontainer{to}/"), None)],
+                    "{from} {to}: {outcome:?}"
+                );
+                let Err(error @ ProviderError::CopyRefused(_)) = outcome else {
+                    panic!("{from} {to}: {outcome:?}");
+                };
+                let text = error.to_string();
+                assert!(text.contains("Nothing was copied"), "{text}");
+                assert!(text.contains(&format!("HTTP {status}")), "{text}");
+                assert!(text.contains("download the folder"), "{text}");
+            }
+        }
+    }
+
+    /// A copy whose first read fails asks whether the source is a folder only
+    /// when the answer matters: an error that opens no other way is returned
+    /// after its one request.
+    #[tokio::test]
+    async fn a_failed_first_read_lists_only_when_another_way_is_open() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        for (status, requests) in [(403, 1), (405, 2)] {
+            let seen: std::sync::Arc<AtomicUsize> = Default::default();
+            let count = std::sync::Arc::clone(&seen);
+            let app = axum::Router::new().fallback(axum::routing::any(move || {
+                count.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    axum::response::Response::builder()
+                        .status(status)
+                        .body(axum::body::Body::empty())
+                        .unwrap()
+                }
+            }));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move { axum::serve(listener, app).await.ok() });
+            let mut config = test_config();
+            config.endpoint = Some(format!("http://{addr}"));
+            let mut provider = AzureProvider::new(config);
+            provider.connected = true;
+            let outcome = provider
+                .start_server_side_copy("/d", "/e", &crate::providers::NoopServerCopyObserver)
+                .await;
+            assert_eq!(seen.load(Ordering::SeqCst), requests, "{status}");
+            let refused = matches!(outcome, Err(ProviderError::CopyRefused(_)));
+            assert_eq!(refused, status == 405, "{status}");
+        }
+    }
+
+    /// The copy of one file is as it was: it carries no condition.
+    #[tokio::test]
+    async fn a_file_copy_asks_no_condition() {
+        let (provider, puts) =
+            provider_on_copy_storage(FOLDER, &["/mycontainer/d/a.txt"], None).await;
+        copied_by_the_pipeline(provider, "/d/a.txt", "/NOCONDITION.txt")
+            .await
+            .expect("file copy");
         let puts = puts.lock().unwrap().clone();
-        for (target, source) in [
-            ("/mycontainer/NOCONDITION/a.txt", "/mycontainer/d/a.txt"),
-            (
-                "/mycontainer/NOCONDITION/sub/b.txt",
-                "/mycontainer/d/sub/b.txt",
-            ),
-        ] {
+        assert_eq!(puts.len(), 1, "{puts:?}");
+        assert_eq!(puts[0].0, "/mycontainer/NOCONDITION.txt");
+    }
+
+    /// Greptile on #1752: a folder copy whose reads fail before any write is
+    /// not tried another way either, though the failure's text ("Method Not
+    /// Allowed") is one that sends a file through this computer.
+    #[tokio::test]
+    async fn a_folder_copy_that_cannot_read_is_not_tried_another_way() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        // Which read is refused: the folder's own, once it was seen to be a
+        // folder, or the listing of its blobs.
+        for refused in ["stat", "list"] {
+            let puts: Arc<AtomicUsize> = Arc::default();
+            let seen: Arc<AtomicUsize> = Arc::default();
+            let app = {
+                let (puts, seen) = (Arc::clone(&puts), Arc::clone(&seen));
+                axum::Router::new().fallback(axum::routing::any(
+                    move |req: axum::extract::Request| {
+                        let (puts, seen) = (Arc::clone(&puts), Arc::clone(&seen));
+                        async move {
+                            let query = req.uri().query().unwrap_or("").to_string();
+                            let of_source = query.contains("prefix=d%2F");
+                            let (status, body) = match (req.method().as_str(), req.uri().path()) {
+                                ("HEAD", "/mycontainer/d")
+                                    if refused == "stat"
+                                        && seen.fetch_add(1, Ordering::SeqCst) == 1 =>
+                                {
+                                    (405, "")
+                                }
+                                ("HEAD", "/mycontainer/d" | "/mycontainer/d/a.txt") => (200, ""),
+                                ("GET", "/mycontainer")
+                                    if refused == "list"
+                                        && of_source
+                                        && seen.fetch_add(1, Ordering::SeqCst) == 0 =>
+                                {
+                                    (405, "Method Not Allowed")
+                                }
+                                ("GET", "/mycontainer") if of_source => (
+                                    200,
+                                    "<EnumerationResults><Blobs><Blob><Name>d/a.txt</Name></Blob></Blobs></EnumerationResults>",
+                                ),
+                                ("GET", "/mycontainer") => (
+                                    200,
+                                    "<EnumerationResults><Blobs></Blobs></EnumerationResults>",
+                                ),
+                                ("PUT", _) => {
+                                    puts.fetch_add(1, Ordering::SeqCst);
+                                    (201, "")
+                                }
+                                _ => (404, ""),
+                            };
+                            axum::response::Response::builder()
+                                .status(status)
+                                .header("x-ms-copy-status", "success")
+                                .header(
+                                    "x-ms-meta-hdi_isfolder",
+                                    if req.uri().path().ends_with("/d") { "true" } else { "false" },
+                                )
+                                .body(axum::body::Body::from(body))
+                                .unwrap()
+                        }
+                    },
+                ))
+            };
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move { axum::serve(listener, app).await.ok() });
+            let mut config = test_config();
+            config.endpoint = Some(format!("http://{addr}"));
+            let mut provider = AzureProvider::new(config);
+            provider.connected = true;
+            let outcome = copied_by_the_pipeline(provider, "/d", "/e").await;
+            assert_eq!(puts.load(Ordering::SeqCst), 0, "{refused}: {outcome:?}");
             assert!(
-                puts.iter().any(|(path, from)| path == target
-                    && from.as_deref().is_some_and(|from| from.ends_with(source))),
-                "{target}: {puts:?}"
+                matches!(outcome, Err(ProviderError::CopyRefused(ref why)) if why.contains("Nothing was copied")),
+                "{refused}: {outcome:?}"
             );
         }
     }
@@ -4882,44 +5075,6 @@ mod tests {
                 "{existing:?}"
             );
         }
-    }
-
-    /// Greptile on #1752: on a service without conditional writes the folder
-    /// is copied file by file, and a blob another writer put at the
-    /// destination after the check was overwritten.
-    #[tokio::test]
-    async fn a_file_by_file_copy_leaves_a_blob_that_appeared_meanwhile() {
-        let (provider, puts) = provider_on_copy_storage(
-            FOLDER,
-            &[
-                "/mycontainer/d/a.txt",
-                "/mycontainer/d/sub/b.txt",
-                "/mycontainer/NOCONDITION/a.txt",
-            ],
-            None,
-        )
-        .await;
-        let handle =
-            crate::transfer_dag_single_file::CopyProviderHandle::required(std::sync::Arc::new(
-                tokio::sync::Mutex::new(Box::new(provider) as Box<dyn StorageProvider>),
-            ));
-        let outcome = crate::transfer_dag_single_file::execute_copy_dag(
-            handle,
-            "/d".to_string(),
-            "/NOCONDITION".to_string(),
-            std::sync::Arc::new(crate::transfer_dag::NoopDagObserver),
-        )
-        .await;
-        assert!(
-            matches!(outcome, Err(ProviderError::AlreadyExists(ref why)) if why.contains("/NOCONDITION/a.txt appeared")),
-            "{outcome:?}"
-        );
-        let puts = puts.lock().unwrap().clone();
-        assert!(
-            puts.iter()
-                .all(|(path, _)| path != "/mycontainer/NOCONDITION/a.txt"),
-            "{puts:?}"
-        );
     }
 
     /// CodeRabbit on #1752: a copy Azure left pending does not keep the

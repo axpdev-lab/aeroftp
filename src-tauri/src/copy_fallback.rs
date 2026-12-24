@@ -57,6 +57,8 @@ pub enum CopyOutcome {
 /// - `NotFound`, `AlreadyExists`, `DirectoryNotEmpty`, `InvalidPath`:
 ///   semantic errors about the requested paths; download+upload would
 ///   reproduce them.
+/// - `PartialCopy`, `CopyRefused`: the provider says that no other way may be
+///   tried, whatever words of the server its text quotes.
 /// - `Cancelled`: user-initiated, never override.
 /// - `Timeout`, `NetworkError`, `ConnectionLost`: transient transport
 ///   errors; the caller's own retry policy handles them.
@@ -249,6 +251,15 @@ mod tests {
         assert!(!should_attempt_copy_fallback(&ProviderError::InvalidPath(
             "bad".into()
         )));
+    }
+
+    /// Greptile on #1752: the type decides, not the server's words in it.
+    #[test]
+    fn no_fallback_on_a_refused_copy_whatever_it_quotes() {
+        for text in ["HTTP 501", "not supported", "Method Not Allowed"] {
+            let refused = ProviderError::CopyRefused(text.into());
+            assert!(!should_attempt_copy_fallback(&refused), "{text}");
+        }
     }
 
     #[test]

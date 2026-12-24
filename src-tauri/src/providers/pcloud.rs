@@ -203,6 +203,7 @@ fn error_with_note(error: ProviderError, note: &str) -> ProviderError {
         ProviderError::Unknown(m) => ProviderError::Unknown(format!("{m}; {note}")),
         ProviderError::Other(m) => ProviderError::Other(format!("{m}; {note}")),
         ProviderError::PartialCopy(m) => ProviderError::PartialCopy(format!("{m}; {note}")),
+        ProviderError::CopyRefused(m) => ProviderError::CopyRefused(format!("{m}; {note}")),
         ProviderError::IoError(e) => {
             ProviderError::IoError(std::io::Error::new(e.kind(), format!("{e}; {note}")))
         }

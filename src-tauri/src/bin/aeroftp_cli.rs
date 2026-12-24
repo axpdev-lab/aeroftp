@@ -8100,7 +8100,7 @@ fn provider_error_to_exit_code(err: &ProviderError) -> i32 {
         | ProviderError::QuotaExceeded(_)
         | ProviderError::RestrictedChar { .. } => 5,
         ProviderError::AuthenticationFailed(_) | ProviderError::HostKeyRejected(_) => 6,
-        ProviderError::NotSupported(_) => 7,
+        ProviderError::NotSupported(_) | ProviderError::CopyRefused(_) => 7,
         ProviderError::Timeout => 8,
         ProviderError::AlreadyExists(_) | ProviderError::DirectoryNotEmpty(_) => 9,
         ProviderError::ParseError(_)
@@ -35872,7 +35872,9 @@ fn provider_error_to_status_code(error: &ProviderError) -> StatusCode {
         ProviderError::NotFound(_) => StatusCode::NOT_FOUND,
         ProviderError::PermissionDenied(_) => StatusCode::FORBIDDEN,
         ProviderError::AuthenticationFailed(_) => StatusCode::UNAUTHORIZED,
-        ProviderError::NotSupported(_) => StatusCode::NOT_IMPLEMENTED,
+        ProviderError::NotSupported(_) | ProviderError::CopyRefused(_) => {
+            StatusCode::NOT_IMPLEMENTED
+        }
         ProviderError::Timeout => StatusCode::GATEWAY_TIMEOUT,
         ProviderError::Cancelled => StatusCode::REQUEST_TIMEOUT,
         ProviderError::InvalidPath(_)

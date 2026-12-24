@@ -3254,6 +3254,14 @@ pub enum ProviderError {
     #[error("{0}")]
     PartialCopy(String),
 
+    /// A copy that stopped before it wrote anything, and that must not be
+    /// tried another way: the other way could overwrite what this one was
+    /// refused for protecting. A type of its own, because a server's text
+    /// ("not supported") would otherwise pick that other way. Never retried:
+    /// the same request meets the same refusal.
+    #[error("{0}")]
+    CopyRefused(String),
+
     #[error("Timeout")]
     Timeout,
 

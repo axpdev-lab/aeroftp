@@ -803,6 +803,7 @@ fn with_partial_copy_note(error: ProviderError, note: &str) -> ProviderError {
         E::Unknown(m) => E::Unknown(add(m)),
         E::Other(m) => E::Other(add(m)),
         E::PartialCopy(m) => E::PartialCopy(add(m)),
+        E::CopyRefused(m) => E::CopyRefused(add(m)),
         other @ (E::TargetChanged
         | E::NotConnected
         | E::Cancelled
@@ -3427,6 +3428,8 @@ mod tests {
         copies_as_job: std::sync::atomic::AtomicBool,
         /// Sources the server refuses to copy, every time.
         refused_copies: StdMutex<Vec<String>>,
+        /// A file another writer creates once the copy has made a folder.
+        appears_on_mkdir: StdMutex<Option<(String, Vec<u8>)>>,
     }
 
     impl CopyMockState {
@@ -3634,6 +3637,9 @@ mod tests {
                 .lock()
                 .expect("copy mock dirs poisoned")
                 .insert(path.to_string());
+            if let Some((file, data)) = self.state.appears_on_mkdir.lock().unwrap().take() {
+                self.state.files.lock().unwrap().insert(file, data);
+            }
             Ok(())
         }
 
@@ -4240,6 +4246,33 @@ mod tests {
             };
             assert_eq!(outcome.decision, expected);
             assert_eq!(state.download_calls.load(Ordering::SeqCst), relayed);
+        }
+    }
+
+    /// Greptile on #1752: a file another writer puts at the destination after
+    /// the emptiness check is left untouched when the copy reaches it, with
+    /// or without a native copy.
+    #[tokio::test]
+    async fn a_file_by_file_copy_leaves_a_file_that_appeared_meanwhile() {
+        for native in [true, false] {
+            let refusal = native.then(|| ProviderError::NotSupported("folder".into()));
+            let (provider, state) = DagCopyMockProvider::new(native, refusal, 0);
+            seed_tree(&state);
+            *state.appears_on_mkdir.lock().unwrap() =
+                Some(("/dst/a.txt".to_string(), b"theirs".to_vec()));
+            let outcome = execute_copy_dag(
+                copy_handle(provider),
+                "/src".to_string(),
+                "/dst".to_string(),
+                Arc::new(CollectingDagObserver::default()) as Arc<dyn DagObserver>,
+            )
+            .await;
+            assert!(
+                matches!(outcome, Err(ProviderError::AlreadyExists(ref why)) if why.contains("/dst/a.txt appeared")),
+                "{outcome:?}"
+            );
+            let files = state.files.lock().unwrap();
+            assert_eq!(files["/dst/a.txt"], b"theirs");
         }
     }
 
