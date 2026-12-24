@@ -242,7 +242,7 @@ describe('a gui_run of AeroAgent on a connection that is no longer the one of it
 
         it('follows the target of an overlay that came back and could not be placed', async () => {
             const server = backend();
-            const unlock = async (_id: string, _current: () => boolean, _generation?: number, takenOff?: (left: number) => void) => { server.open.epoch += 2; takenOff?.(server.open.epoch); return null; };
+            const unlock = async (_id: string, _current: () => boolean, _generation?: number, targetLeft?: (left: number) => void) => { server.open.epoch += 2; targetLeft?.(server.open.epoch); return null; };
             const navigate = await load<Navigate>('changeRemoteDirectory', scope(server, { ...leaving, sessions: [{ id: 's', savedServerId: 'p' }], activeSessionId: 's',
                 invoke: missing(server, '/gone'), maybeAutoUnlockProfileOverlay: unlock }));
             const moved = vi.fn();
@@ -326,7 +326,7 @@ describe('a gui_run of AeroAgent on a connection that is no longer the one of it
 
         it('stays on its connection when the overlay was applied and could not be placed', async () => {
             const server = backend();
-            const unlock = async (_id: string, _current: () => boolean, _generation?: number, takenOff?: (left: number) => void) => { server.open.epoch += 2; takenOff?.(server.open.epoch); return null; };
+            const unlock = async (_id: string, _current: () => boolean, _generation?: number, targetLeft?: (left: number) => void) => { server.open.epoch += 2; targetLeft?.(server.open.epoch); return null; };
             const names = scope(server, { ...entering, connectionOwner: '1:1', isConnected: true, GuiError, TURN_CONNECTION_GONE: 'gone', maybeAutoUnlockProfileOverlay: unlock });
             const moved = vi.fn();
             const navigate = await load<Navigate>('changeRemoteDirectory', names);

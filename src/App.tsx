@@ -7198,7 +7198,7 @@ const App: React.FC = () => {
           notify.error(t('common.error'), String(cleanupError));
           return null;
         });
-        if (typeof left === 'number') ownership.takenOff?.(left);
+        if (typeof left === 'number') ownership.targetLeft?.(left);
       }
       throw error;
     }
@@ -7405,13 +7405,13 @@ const App: React.FC = () => {
   // list through it immediately without waiting for async state to settle.
   // `heldGeneration`: the connection the caller checked and works on. Without
   // it an attempt with `isCurrent` holds the one open when it starts.
-  // `takenOff`: told the target an attempt left that applied the overlay and
-  // then failed. It is the same connection, and the caller goes on with it.
+  // `targetLeft`: told the target an attempt left that did not get to the
+  // overlay. It is the same connection, and the caller goes on with it.
   const maybeAutoUnlockProfileOverlay = useLatestCallback(async (
     savedServerId?: string,
     isCurrent?: () => boolean,
     heldGeneration?: number,
-    takenOff?: (guiTarget: number) => void,
+    targetLeft?: (guiTarget: number) => void,
   ): Promise<{ vaultId: string; prefix: 'rclone_crypt_provider' | 'aerocrypt_provider'; generation?: number; guiTarget?: number; openingLogId?: string | null } | null> => {
     if (!savedServerId || (isCurrent && !isCurrent())) return null;
     let ownership: OverlayActivationOwnership | undefined;
@@ -7425,7 +7425,7 @@ const App: React.FC = () => {
       }
     };
     try {
-      ownership = isCurrent ? { isCurrent, generation: heldGeneration ?? await invoke<number>('provider_connection_generation'), activationId: makeConnectToken(), takenOff } : undefined;
+      ownership = isCurrent ? { isCurrent, generation: heldGeneration ?? await invoke<number>('provider_connection_generation'), activationId: makeConnectToken(), targetLeft } : undefined;
       assertOverlayActivationCurrent(ownership);
       const profiles = await loadSavedServerProfiles();
       assertOverlayActivationCurrent(ownership);
@@ -7469,7 +7469,8 @@ const App: React.FC = () => {
       const overlayScope = profileOverlayScope(profile);
 
       try {
-        await invoke('provider_arm_crypt_capability', ownership ? { expectedGeneration: ownership.generation } : undefined);
+        const armed = await invoke<number>('provider_arm_crypt_capability', ownership ? { expectedGeneration: ownership.generation } : undefined);
+        ownership?.targetLeft?.(armed);
         assertOverlayActivationCurrent(ownership);
         const salt = binding.kind === 'rclone-crypt'
           ? await invoke<string>('get_credential', { account: `aerocrypt_overlay_salt_${savedServerId}` }).catch(() => '')
@@ -11935,7 +11936,7 @@ const App: React.FC = () => {
             } : s)));
           }
         } else {
-          const back = await maybeAutoUnlockProfileOverlay(activeSession?.savedServerId, current, generation, takenOff);
+          const back = await maybeAutoUnlockProfileOverlay(activeSession?.savedServerId, current, generation, targetLeft);
           navigationOverlayLogId = back?.openingLogId ?? null;
           left = back?.guiTarget ?? navTarget;
           if (back) { setOverlayDecrypting(false); settleNavigationOverlayLog('success'); }
@@ -11950,9 +11951,9 @@ const App: React.FC = () => {
       let reactivatedOverlayGeneration: number | undefined;
       let navTarget = guiTarget;
       let navGeneration: number | undefined;
-      // An overlay that was applied and could not be placed is off again, on
-      // the target that left: the turn is still on its connection.
-      const takenOff = (left: number) => {
+      // An overlay that did not unlock, or could not be placed, is off, on the
+      // target the attempt left: the turn is still on its connection.
+      const targetLeft = (left: number) => {
         if (guiTarget === undefined) return;
         navTarget = left;
         targetMoved?.(left);
@@ -11980,7 +11981,7 @@ const App: React.FC = () => {
           if (!activeSession?.savedServerId) {
             throw new Error('Re-open the crypt overlay to enter its encrypted scope.');
           }
-          const reactivated = await maybeAutoUnlockProfileOverlay(activeSession.savedServerId, () => navId === remoteNavCounter.current, navGeneration, takenOff);
+          const reactivated = await maybeAutoUnlockProfileOverlay(activeSession.savedServerId, () => navId === remoteNavCounter.current, navGeneration, targetLeft);
           navigationOverlayLogId = reactivated?.openingLogId ?? null;
           if (navId !== remoteNavCounter.current) {
             settleNavigationOverlayLog('error');

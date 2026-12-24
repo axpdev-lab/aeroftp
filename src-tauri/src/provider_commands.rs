@@ -3871,24 +3871,25 @@ where
 /// If the unlock succeeds, `provider_apply_crypt_overlay` marks the session
 /// wrapped. If it fails, the raw-write guard remains active and refuses direct
 /// writes into the still-raw encrypted store until disconnect or retry.
+/// Answers the GUI target it left, for a page whose attempt then goes no further.
 #[tauri::command]
 pub async fn provider_arm_crypt_capability(
     state: State<'_, ProviderState>,
     expected_generation: Option<u64>,
-) -> Result<(), String> {
+) -> Result<u64, String> {
     provider_arm_crypt_capability_inner(&state, expected_generation).await
 }
 
 async fn provider_arm_crypt_capability_inner(
     state: &ProviderState,
     expected_generation: Option<u64>,
-) -> Result<(), String> {
+) -> Result<u64, String> {
     let _change = state.transfer_owner_write(Duration::from_secs(30)).await?;
     let _guard = state.provider.lock().await;
     ensure_overlay_connection_generation(state, expected_generation)?;
     state.advance_gui_target();
     state.arm_crypt_capability();
-    Ok(())
+    Ok(state.gui_target_epoch.load(Ordering::SeqCst))
 }
 
 /// Must be called while holding the provider lock, including publication of
@@ -4216,6 +4217,9 @@ async fn provider_apply_crypt_overlay_inner(
                 // secrets) so a support session can tell a wrong password from a
                 // config gap from a missing profile id.
                 warn!("crypt overlay unlock failed (kind={}): {}", binding.kind, e);
+                // The target moved, and an overlay there was is off: what is
+                // open now is what this attempt left, for its own cleanup.
+                state.set_overlay_activation_id(params.activation_id);
                 return Err(e);
             }
         }
@@ -4425,9 +4429,13 @@ async fn discard_crypt_activation_with_wait(
         return Ok(None);
     }
     state.advance_gui_target();
-    let _ = crate::crypt_overlay_provider::clear_overlay_in_place(&mut guard);
     state.overlay_wrapped.store(false, Ordering::SeqCst);
-    state.clear_overlay_key_cache();
+    if crate::crypt_overlay_provider::clear_overlay_in_place(&mut guard) {
+        state.clear_overlay_key_cache();
+    } else {
+        // An attempt that failed to unlock: the cached keys are not its own.
+        state.set_overlay_activation_id(None);
+    }
     // Read under the gate, as the clear does.
     Ok(Some(state.gui_target_epoch.load(Ordering::SeqCst)))
 }
@@ -25789,9 +25797,11 @@ mod tests {
         for change in ["arm", "unlock", "view-only lock", "clear"] {
             let gated = epoch();
             match change {
-                "arm" => provider_arm_crypt_capability_inner(&state, None)
-                    .await
-                    .unwrap(),
+                "arm" => {
+                    provider_arm_crypt_capability_inner(&state, None)
+                        .await
+                        .unwrap();
+                }
                 "unlock" => {
                     // The target moves before the vault work, whatever it
                     // answers.
@@ -34009,9 +34019,11 @@ mod overlay_activation_generation_tests {
     #[tokio::test]
     async fn matching_generation_can_arm_and_legacy_callers_remain_supported() {
         let state = ProviderState::new();
-        provider_arm_crypt_capability_inner(&state, Some(0))
+        let armed = provider_arm_crypt_capability_inner(&state, Some(0))
             .await
             .unwrap();
+        // It answers the target it left, for an attempt that stops here.
+        assert_eq!(armed, state.gui_target_epoch.load(Ordering::SeqCst));
         assert!(state.active_crypt_overlay.load(Ordering::SeqCst));
         state.active_crypt_overlay.store(false, Ordering::SeqCst);
         provider_arm_crypt_capability_inner(&state, None)
@@ -34126,6 +34138,33 @@ mod overlay_activation_discard_tests {
             .expect("the cleanup says which target it left");
         assert_ne!(left, before);
         assert_eq!(left, state.gui_target_epoch.load(Ordering::SeqCst));
+    }
+
+    /// An overlay that does not unlock, as with a wrong password, has moved
+    /// the target too: the cleanup of the attempt answers where it is, and
+    /// leaves the keys cached for the overlay before it.
+    #[tokio::test]
+    async fn an_attempt_that_failed_to_unlock_answers_the_target_it_left() {
+        let state = installed("old").await;
+        let before = state.gui_target_epoch.load(Ordering::SeqCst);
+        // The provider is not connected, so nothing can be unlocked on it.
+        let attempt: ApplyCryptOverlayParams = serde_json::from_value(serde_json::json!({
+            "kind": "aerocrypt", "password": "synthetic-test-only", "remoteScope": "/Crypt",
+            "expectedGeneration": 0, "activationId": "new", "openOnly": true
+        }))
+        .unwrap();
+        provider_apply_crypt_overlay_inner(&state, attempt)
+            .await
+            .expect_err("setup: the overlay was unlocked");
+        let failed = state.gui_target_epoch.load(Ordering::SeqCst);
+        assert_ne!(failed, before, "setup: the attempt never got to the target");
+        let left = discard_crypt_activation_inner(&state, 0, "new")
+            .await
+            .unwrap()
+            .expect("the failed attempt has no target to give");
+        assert_eq!(left, state.gui_target_epoch.load(Ordering::SeqCst));
+        assert!(!state.overlay_wrapped.load(Ordering::SeqCst));
+        assert!(state.cached_overlay_for_rearm().is_some());
     }
 
     #[tokio::test]

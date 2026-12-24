@@ -127,7 +127,7 @@ describe('crypt overlay scope-entry recovery', () => {
         const end = app.indexOf(marker, start);
         if (start < 0 || end < 0) throw new Error('scope-entry unlock block not found in App.tsx');
         const setLockedOverlayProfile = vi.fn();
-        const run = execute('let reactivatedOverlayForNav = false; let reactivatedOverlayGeneration; let navGeneration; let guiTarget; let takenOff;\n' + app.slice(start, end + marker.length), {
+        const run = execute('let reactivatedOverlayForNav = false; let reactivatedOverlayGeneration; let navGeneration; let guiTarget; let targetLeft;\n' + app.slice(start, end + marker.length), {
             activeSession: { savedServerId: 'srv_1', cryptOverlayKind: kind },
             navId: 7, remoteNavCounter: { current: 7 },
             overlayBinding: { vaultId: 'live_vault', prefix: 'aerocrypt_provider' },
@@ -177,7 +177,7 @@ describe('crypt overlay scope-entry recovery', () => {
             setSessions: (update: (prev: typeof sessions) => typeof sessions) => { sessions = update(sessions); },
             sessionMatches: (session: typeof activeSession, match: { sessionId: string }) => session.id === match.sessionId,
         }, 'return lockSessionCryptOverlay;');
-        await expect(execute('let navGeneration; let guiTarget; let takenOff;\n' + app.slice(start, end), {
+        await expect(execute('let navGeneration; let guiTarget; let targetLeft;\n' + app.slice(start, end), {
             activeSession, overlayBinding: null, navId: 7, remoteNavCounter: { current: 7 },
             maybeAutoUnlockProfileOverlay: async () => null,
             setOverlayDecrypting: vi.fn(), setPendingOverlayUnlock: vi.fn(),
@@ -590,7 +590,7 @@ describe('scope-entry unlock result belongs to its navigation', () => {
         };
         let finishUnlock!: (value: boolean) => void;
         const unlock = new Promise<boolean>((resolve) => { finishUnlock = resolve; });
-        const pending = execute('let reactivatedOverlayForNav = false; let reactivatedOverlayGeneration; let navGeneration; let guiTarget; let takenOff;\n' + app.slice(start, end), {
+        const pending = execute('let reactivatedOverlayForNav = false; let reactivatedOverlayGeneration; let navGeneration; let guiTarget; let targetLeft;\n' + app.slice(start, end), {
             activeSession: { id: 'old_tab', savedServerId: 'old_profile', cryptOverlayKind: 'aerocrypt' },
             overlayBinding: null, navId: 7, remoteNavCounter,
             maybeAutoUnlockProfileOverlay: () => unlock,

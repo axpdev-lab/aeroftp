@@ -27,8 +27,8 @@ function signal<T>() {
   return { promise, resolve };
 }
 
-async function activation(hold?: string, setup?: 'generation-error' | 'missing-uuid' | 'uuid-error' | 'cd-error', heldGeneration?: number) {
-  const takenOff = vi.fn();
+async function activation(hold?: string, setup?: 'generation-error' | 'missing-uuid' | 'uuid-error' | 'cd-error' | 'unlock-error' | 'keyfile-error', heldGeneration?: number) {
+  const targetLeft = vi.fn();
   let current = true;
   const reached = signal<void>();
   const released = signal<void>();
@@ -59,9 +59,12 @@ async function activation(hold?: string, setup?: 'generation-error' | 'missing-u
           if (setup === 'generation-error') throw new Error('synthetic generation IPC failure');
           return 42;
         case 'get_credential': return stage(args.account.includes('keyfile') ? 'keyfile' : args.account.includes('_salt_') ? 'salt' : 'password', 'synthetic-factor');
-        case 'provider_arm_crypt_capability': return stage('arm', undefined);
+        case 'provider_arm_crypt_capability': return stage('arm', 5);
         case 'provider_apply_crypt_overlay':
+          // Refused before it gets to the connection: nothing is of this attempt.
+          if (setup === 'keyfile-error') throw 'cannot read the file';
           installedId = args.params.activationId ?? 'legacy';
+          if (setup === 'unlock-error') throw 'wrong password';
           return stage('apply', { scope: '/Crypt', warning: 'synthetic notice', markerRestored: false });
         case 'provider_clear_crypt_overlay':
           if (args.expectedGeneration === 42 && args.activationId === installedId) { installedId = null; return 7; }
@@ -84,13 +87,13 @@ async function activation(hold?: string, setup?: 'generation-error' | 'missing-u
     notify: { warning: () => effects.push('notice'), error: () => effects.push('error') },
     logger: { debug: () => effects.push('debug') },
     t: (key: string) => key, overlayWarningTitleKey: () => 'notice',
-    isCurrent: () => current, takenOff,
+    isCurrent: () => current, targetLeft,
     // Outside React, a function from useLatestCallback is the function itself.
     useLatestCallback: <F,>(fn: F) => fn,
   };
   const { code } = await transformWithOxc(source, 'overlay-ownership.ts');
-  const run: Promise<unknown> = new Function(...Object.keys(context), `return (async () => { ${code}\n return maybeAutoUnlockProfileOverlay('old_profile', isCurrent, ${heldGeneration}, takenOff); })();`)(...Object.values(context));
-  return { takenOff, logRef: context.overlayLogIdRef, run, calls, effects, reached, released, leave: () => { current = false; }, installed: () => installedId, replace: () => { installedId = 'newer'; } };
+  const run: Promise<unknown> = new Function(...Object.keys(context), `return (async () => { ${code}\n return maybeAutoUnlockProfileOverlay('old_profile', isCurrent, ${heldGeneration}, targetLeft); })();`)(...Object.values(context));
+  return { targetLeft, logRef: context.overlayLogIdRef, run, calls, effects, reached, released, leave: () => { current = false; }, installed: () => installedId, replace: () => { installedId = 'newer'; } };
 }
 
 describe('overlay activation owns every asynchronous boundary', () => {
@@ -118,11 +121,13 @@ describe('overlay activation owns every asynchronous boundary', () => {
     } else expect(cleanup).toEqual([]);
   });
 
-  it('tells its caller the target it left when the overlay was applied and could not be placed', async () => {
-    const op = await activation(undefined, 'cd-error');
+  it.each([
+    ['was applied and could not be placed', 'cd-error', 7], ['did not unlock', 'unlock-error', 7], ['was refused before the connection', 'keyfile-error', 5],
+  ] as const)('tells its caller the target it left when the overlay %s', async (_, setup, left) => {
+    const op = await activation(undefined, setup);
     await expect(op.run).resolves.toBeNull();
     expect(op.installed()).toBeNull();
-    expect(op.takenOff).toHaveBeenCalledExactlyOnceWith(7);
+    expect(op.targetLeft).toHaveBeenLastCalledWith(left);
   });
 
   it('does not discard a newer activation on the same connection', async () => {
@@ -133,7 +138,7 @@ describe('overlay activation owns every asynchronous boundary', () => {
     op.released.resolve();
     await expect(op.run).resolves.toBeNull();
     expect(op.installed()).toBe('newer');
-    expect(op.takenOff).not.toHaveBeenCalled();
+    expect(op.targetLeft).toHaveBeenCalledExactlyOnceWith(5);
   });
 
   it('carries the captured connection generation through every owned mutation', async () => {
