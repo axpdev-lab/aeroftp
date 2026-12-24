@@ -3445,6 +3445,8 @@ fn import_keystore_with_store(
                             let _ = std::fs::remove_file(cfg.join(format!("{name}-shm")));
                             sqlite_dbs_restored += 1;
                             if let Some((rekey, reset)) = prepared_partition {
+                                // The accounts are the backup's from here on.
+                                crate::ai_approval_window::refuse_all_waiting();
                                 partition_in_restore = true;
                                 user_partitions_rekeyed = rekey.rekeyed;
                                 user_partitions_unreadable = rekey.unreadable;

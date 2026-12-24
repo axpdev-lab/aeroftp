@@ -1532,6 +1532,7 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
             identityChanged: t('ai.error.toolIdentityChanged'),
         });
         assertCurrent();
+        const turnId = options.turnScope ?? chatRequestsRef.current.turnId() ?? undefined;
         if (entry.source.kind === 'discovery') {
             const exposure = toolExposureRef.current;
             if (!exposure || exposure.scope !== activeTurnRef.current) throw new Error(t('ai.error.toolDiscoveryExpired'));
@@ -1590,6 +1591,7 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
                         requestId: preparation.requestId,
                         rememberForSession: !!options.rememberForSession && preparation.allowSessionGrant,
                         skipNativeDialog,
+                        turnId,
                     });
 
                     if (!grant.approved || !grant.grantId) {
@@ -1609,7 +1611,7 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
                     source: entry.source,
                     args,
                     sessionId: activeConversationId || undefined,
-                    turnId: options.turnScope ?? chatRequestsRef.current.turnId() ?? undefined,
+                    turnId,
                     skipNativeDialog: !!options.panelApproved && (mode === 'expert' || mode === 'extreme'),
                     assertCurrent,
                     serialize: runSerializedBackendApproval,
@@ -1628,7 +1630,6 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
 
         if (!isBuiltIn) throw new Error('Tool is not a backend operation');
 
-        const turnId = options.turnScope ?? chatRequestsRef.current.turnId() ?? undefined;
         const invokeBuiltInTool = async (approvalGrantId?: string): Promise<unknown> => {
             assertCurrent();
             dispatchAIStatus('tool-execution');
@@ -1696,6 +1697,7 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
                 requestId: preparation.requestId,
                 rememberForSession: !!options.rememberForSession && preparation.allowSessionGrant,
                 skipNativeDialog,
+                turnId,
             });
 
             if (!grant.approved || !grant.grantId) {

@@ -733,6 +733,7 @@ pub(crate) fn clear_user_session() {
 /// Partition lock and user switch keep the vault cache, so MCP OAuth freshness
 /// checks alone would not see them: cancel every pending and in-flight attempt.
 fn invalidate_session_consumers() {
+    crate::ai_approval_window::refuse_all_waiting();
     crate::mcp_client_oauth::lifecycle::shared().invalidate_all();
     crate::mcp_client_install::invalidate_all();
 }
@@ -992,6 +993,17 @@ fn with_gui_account_snapshot_in<T>(
     // No await inside publish: session, active-account row and publication
     // are one critical section, including other desktop/CLI processes.
     publish()
+}
+
+/// [`GuiAccountSnapshot::selection_key`] of the account in use, `None` while
+/// it is locked.
+pub(crate) fn unlocked_selection_key() -> Result<Option<String>, String> {
+    let conn = open_or_init_cli()?;
+    let status = user_unlock_status(&conn)?;
+    if status.active_user_id.is_some() && !status.is_unlocked {
+        return Ok(None);
+    }
+    Ok(Some(gui_account_snapshot_from(&conn)?.selection_key()))
 }
 
 fn gui_account_snapshot_from(conn: &Connection) -> Result<GuiAccountSnapshot, String> {
@@ -11477,7 +11489,9 @@ fn unlock_user_inner(
     };
 
     if promote_to_active {
-        set_active_user_row(conn, user_id)?;
+        let selected = set_active_user_row(conn, user_id);
+        crate::ai_approval_window::refuse_all_waiting();
+        selected?;
     }
     let security_reset =
         if security_reset_pending(conn, user_id)? || security_reset_blocked(conn, user_id) {
@@ -11851,7 +11865,10 @@ pub fn set_active_user(conn: &Connection, user_id: i64) -> Result<(), String> {
     // A switch must not land between an import's account check and its writes.
     let _lock = ProfileListLock::acquire(conn)?;
     clear_user_session();
-    set_active_user_row(conn, user_id)
+    let selected = set_active_user_row(conn, user_id);
+    // A request made since the session was cleared read the old account.
+    crate::ai_approval_window::refuse_all_waiting();
+    selected
 }
 
 pub fn is_admin_user(conn: &Connection, user_id: i64) -> Result<bool, String> {
@@ -12207,6 +12224,9 @@ pub fn delete_user(conn: &mut Connection, user_id: i64) -> Result<(), String> {
     }
     tx.commit()
         .map_err(|e| format!("Commit delete user: {e}"))?;
+    if active_before_delete == Some(user_id) {
+        crate::ai_approval_window::refuse_all_waiting();
+    }
     Ok(())
 }
 

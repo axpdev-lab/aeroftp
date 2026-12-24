@@ -216,5 +216,15 @@ pub(crate) fn approval_session(session_id: Option<&str>) -> Result<String, Strin
     ))
 }
 
+/// Whether a request of [`approval_session`] can still be put to the user:
+/// the account it was made under is the one in use, and is not locked. Read
+/// from the database, so a change made by another process counts too.
+pub(crate) fn approval_can_be_asked(session_key: &str) -> Result<bool, String> {
+    let now =
+        crate::credential_store::off_async_worker(crate::user_partitions::unlocked_selection_key)?;
+    let made_under = session_key.rsplit_once('\u{0}').map(|(_, account)| account);
+    Ok(now.is_some() && now.as_deref() == made_under)
+}
+
 #[cfg(test)]
 mod tests;

@@ -226,6 +226,133 @@ fn what_an_account_allowed_for_the_chat_ends_with_it() {
     assert!(!allowed(), "it came back with the first account");
 }
 
+/// Every way the account in use changes or is locked refuses the approval
+/// windows that wait, and leaves the requests made before without one.
+#[test]
+fn a_change_of_account_or_a_lock_refuses_the_waiting_approvals() {
+    if !in_isolated_child(
+        "ai_tool_owner::tests::a_change_of_account_or_a_lock_refuses_the_waiting_approvals",
+    ) {
+        return;
+    }
+    let _session = partitions::test_lock();
+    let (mut conn, first) = open_first_account();
+    let second = second_account(&mut conn, first);
+    let mut survived = Vec::new();
+    let mut after = |what: &str, change: &mut dyn FnMut()| {
+        let asked = crate::ai_approval_window::selection();
+        let mut waiting = crate::ai_approval_window::Waiting::for_test();
+        change();
+        if waiting.is_waiting() {
+            survived.push(format!("{what}: the window"));
+        }
+        if asked == crate::ai_approval_window::selection() {
+            survived.push(format!("{what}: the request"));
+        }
+    };
+    after("the lock of the app", &mut CredentialStore::lock);
+    CredentialStore::unlock_with_master(MASTER, None).unwrap();
+    let store = CredentialStore::from_cache().unwrap();
+    after("the lock of the account", &mut || {
+        block_on(partitions::user_partitions_lock_session()).unwrap();
+    });
+    after("another account from the menu", &mut || {
+        partitions::unlock_user_and_renew(&store, &conn, second, None, None).unwrap();
+    });
+    after("another account made the active one", &mut || {
+        partitions::set_active_user(&conn, first).unwrap();
+    });
+    partitions::set_active_user(&conn, second).unwrap();
+    after("the deletion of the account in use", &mut || {
+        partitions::delete_user(&mut conn, second).unwrap();
+    });
+    assert!(survived.is_empty(), "left after {survived:#?}");
+}
+
+/// A request comes back to be shown under the account it was made for, or not
+/// at all: not while that account is locked, nor after another one, which
+/// another process may have selected without this one hearing of it.
+#[test]
+fn a_request_is_put_only_to_the_account_it_was_made_under() {
+    if !in_isolated_child(
+        "ai_tool_owner::tests::a_request_is_put_only_to_the_account_it_was_made_under",
+    ) {
+        return;
+    }
+    let _session = partitions::test_lock();
+    let (mut conn, first) = open_first_account();
+    let second = partitions::create_user(&mut conn, &root(), "Second", None, None, Some("pass"))
+        .unwrap()
+        .id;
+    partitions::set_active_user(&conn, first).unwrap();
+    let asked = approval_session(Some("chat")).unwrap();
+    assert!(approval_can_be_asked(&asked).unwrap());
+    assert!(
+        !approval_can_be_asked("chat").unwrap(),
+        "it names no account"
+    );
+
+    // As the CLI selects it: only the row.
+    conn.execute(
+        "UPDATE global_state SET value = ?1, updated_at = updated_at + 1 WHERE key = 'active_user_id'",
+        [second.to_string()],
+    )
+    .unwrap();
+    assert!(!approval_can_be_asked(&asked).unwrap());
+
+    partitions::unlock_user(&conn, &root(), second, Some("pass")).unwrap();
+    let asked = approval_session(Some("chat")).unwrap();
+    assert!(approval_can_be_asked(&asked).unwrap());
+    partitions::clear_user_session();
+    assert!(!approval_can_be_asked(&asked).unwrap(), "it is locked");
+}
+
+/// Approved once, a moment before the account changed: the call that comes
+/// after is another account's, and coming back does not bring it back.
+#[test]
+fn an_approval_given_once_does_not_outlive_its_account() {
+    if !in_isolated_child(
+        "ai_tool_owner::tests::an_approval_given_once_does_not_outlive_its_account",
+    ) {
+        return;
+    }
+    let _session = partitions::test_lock();
+    let (mut conn, first) = open_first_account();
+    let second = second_account(&mut conn, first);
+    let given = || {
+        let session = approval_session(Some("chat")).unwrap();
+        block_on(crate::ai_tools::insert_grant_once_for_test(
+            &session,
+            "local_write",
+            "call",
+        ))
+    };
+    let used = |grant: &str| {
+        let session = approval_session(Some("chat")).unwrap();
+        block_on(crate::ai_tools::ensure_ai_tool_approval(
+            Some(&session),
+            "local_write",
+            "call",
+            "chat-scope",
+            Some(grant),
+        ))
+        .is_ok()
+    };
+    assert!(used(&given()));
+    let (grant, kept) = (given(), given());
+    partitions::unlock_user(&conn, &root(), second, None).unwrap();
+    assert!(!used(&grant), "the second account used it");
+    partitions::unlock_user(&conn, &root(), first, None).unwrap();
+    assert!(!used(&kept), "it came back with the first account");
+
+    // The same account after a lock: a plugin call names no turn, so nothing
+    // else would stop it.
+    let given_before_the_lock = given();
+    CredentialStore::lock();
+    CredentialStore::unlock_with_master(MASTER, None).unwrap();
+    assert!(!used(&given_before_the_lock), "it outlived the lock");
+}
+
 /// A delegated worker reads the key again before each step. Without a check of
 /// its own it stopped at the lock and went on after the unlock.
 #[test]

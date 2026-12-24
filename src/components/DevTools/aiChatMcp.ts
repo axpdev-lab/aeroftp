@@ -95,6 +95,7 @@ export async function runMcpTool(invoke: Invoke, context: McpToolCallContext): P
             requestId: preparation.requestId,
             rememberForSession: false,
             skipNativeDialog: context.skipNativeDialog,
+            turnId: context.turnId,
         });
         if (!grant.approved || !grant.grantId) throw new Error(context.notApproved);
         context.assertCurrent();

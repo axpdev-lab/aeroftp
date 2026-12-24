@@ -74,7 +74,7 @@ describe('MCP tool call', () => {
             expectedRevision: 'r'.repeat(64), expectedSchemaRevision: 'a'.repeat(64), sessionId: 'chat-1' };
         expect(invoke.mock.calls).toEqual([
             ['mcp_client_tool_prepare', { call }],
-            ['grant_ai_tool_approval', { requestId: 'req', rememberForSession: false, skipNativeDialog: true }],
+            ['grant_ai_tool_approval', { requestId: 'req', rememberForSession: false, skipNativeDialog: true, turnId: 'turn-1' }],
             ['mcp_client_tool_call', { call: { ...call, approvalGrantId: 'grant' }, turnId: 'turn-1' }],
         ]);
     });
