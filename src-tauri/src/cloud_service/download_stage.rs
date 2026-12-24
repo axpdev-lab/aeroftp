@@ -64,12 +64,14 @@ impl Stage {
     /// crash left in it: AeroCloud runs one download, or one group, at a time.
     pub(super) fn open(parent: &Path) -> std::io::Result<Self> {
         let dir = parent.join(NAME);
-        let mut builder = std::fs::DirBuilder::new();
+        let builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
-        {
+        let builder = {
             use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
+            let mut private = builder;
+            private.mode(0o700);
+            private
+        };
         match builder.create(&dir) {
             Err(e) if e.kind() == ErrorKind::AlreadyExists => {
                 // Never written through a link, which could lead anywhere.
