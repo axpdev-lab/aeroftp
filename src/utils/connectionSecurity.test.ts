@@ -4,6 +4,7 @@
 import { readdirSync, readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { connectionManifest } from '../providers/connectionManifest';
+import { providerSupportsCryptOverlay } from '../types';
 import { CERT_OPTION_PROTOCOLS, connectionSecurity } from './connectionSecurity';
 import { CONNECTION_SECURITY_CASES } from './connectionSecurityCases';
 
@@ -53,7 +54,7 @@ describe('connectionSecurity', () => {
 
     it('says why a connection is not encrypted', () => {
         const title = (source: Parameters<typeof connectionSecurity>[0]) => {
-            const answer = connectionSecurity(source);
+            const answer = connectionSecurity(source, true);
             return answer && 'titleKey' in answer ? answer.titleKey : undefined;
         };
         expect(title({ protocol: 'webdav', server: 'http://dav.example.test' })).toBe('statusBar.insecureConnectionUnencrypted');
@@ -62,5 +63,18 @@ describe('connectionSecurity', () => {
             .toBe('settings.importSecurityCleartextStorage');
         expect(title({ protocol: 'ftp', server: 'x', options: { tlsMode: 'explicit_if_available' } }))
             .toBe('protocol.encryptionExplicitIfAvailable');
+    });
+
+    // FTP without TLS is in the table: it keeps its own text and gets no advice.
+    it.each(CONNECTION_SECURITY_CASES)('advises an overlay only for files in clear: $name', ({ source, icon }) => {
+        const title = (overlayOn: boolean) => {
+            const answer = connectionSecurity(source, overlayOn);
+            return answer && 'titleKey' in answer ? answer.titleKey : undefined;
+        };
+        const advised = title(false) === 'statusBar.filesInClear';
+        expect(advised).toBe(icon === 'triangle-alert');
+        if (advised) expect(providerSupportsCryptOverlay(source.protocol)).toBe(true);
+        expect(title(true)).not.toBe('statusBar.filesInClear');
+        if (!advised) expect(title(true)).toBe(title(false));
     });
 });

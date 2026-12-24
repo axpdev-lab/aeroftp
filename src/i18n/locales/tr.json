@@ -1558,6 +1558,7 @@
             "aerofile": "AeroFile",
             "aeroagentTitle": "AeroAgent - AI Asistanı",
             "aeroagent": "AeroAgent",
+            "filesInClear": "Bu hizmet dosyaları şifrelemeden aktarır. Gizli kalmaları için bir AeroCrypt veya Rclone Crypt katmanı açın: içerik, yüklenmeden önce bilgisayarınızda şifrelenir. Katman, erişim belirtecini korumaz.",
             "insecureConnectionTitle": "Sertifika doğrulama devre dışı",
             "update": "Güncelleme",
             "insecureConnectionUnencrypted": "Bu bağlantı şifrelenmemiştir. Kimlik bilgileri düz metin olarak gönderilmektedir.",

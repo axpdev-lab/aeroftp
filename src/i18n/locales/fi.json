@@ -1558,6 +1558,7 @@
             "aerofile": "AeroFile",
             "aeroagentTitle": "AeroAgent - Tekoälyavustaja",
             "aeroagent": "AeroAgent",
+            "filesInClear": "Tämä palvelu siirtää tiedostot salaamattomina. Pidä ne yksityisinä ottamalla käyttöön AeroCrypt- tai Rclone Crypt -overlay: sisältö salataan tietokoneellasi ennen lähetystä. Overlay ei suojaa käyttöoikeustunnusta.",
             "insecureConnectionTitle": "Varmennetarkistus on poistettu käytöstä",
             "update": "Päivitys",
             "insecureConnectionUnencrypted": "Tämä yhteys ei ole salattu. Tunnistetiedot lähetetään selkokielisenä tekstinä.",

@@ -1558,6 +1558,7 @@
             "aerofile": "AeroFile",
             "aeroagentTitle": "AeroAgent - AI সহকারী",
             "aeroagent": "AeroAgent",
+            "filesInClear": "এই পরিষেবা ফাইলগুলি এনক্রিপশন ছাড়াই পাঠায়। সেগুলি গোপন রাখতে একটি AeroCrypt বা Rclone Crypt ওভারলে চালু করুন: আপলোডের আগে বিষয়বস্তু আপনার কম্পিউটারেই এনক্রিপ্ট হয়। ওভারলে অ্যাক্সেস টোকেনকে সুরক্ষিত করে না।",
             "insecureConnectionTitle": "সার্টিফিকেট যাচাইকরণ নিষ্ক্রিয়",
             "update": "আপডেট",
             "insecureConnectionUnencrypted": "এই সংযোগটি এনক্রিপ্ট করা নেই। শংসাপত্রগুলি সাধারণ পাঠ্যে পাঠানো হয়।",

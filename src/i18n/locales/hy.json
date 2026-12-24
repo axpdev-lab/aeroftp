@@ -1558,6 +1558,7 @@
             "aeroagentTitle": "AeroAgent - AI Օգնական",
             "aeroagent": "AeroAgent",
             "activityLog": "Գործունեության մատյան",
+            "filesInClear": "Այս ծառայությունը ֆայլերը փոխանցում է չգաղտնագրված։ Դրանք գաղտնի պահելու համար միացրեք AeroCrypt կամ Rclone Crypt ծածկույթ. բովանդակությունը գաղտնագրվում է ձեր համակարգչում՝ նախքան վերբեռնումը։ Ծածկույթը չի պաշտպանում մուտքի նշանը։",
             "insecureConnectionTitle": "Վկայագրի ստուգումն անջատված է",
             "update": "Թարմացնել",
             "secureConnectionTitle": "Գաղտնագրված կապ {protocol}-ով",

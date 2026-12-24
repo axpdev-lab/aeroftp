@@ -1558,6 +1558,7 @@
             "aerofile": "AeroFile",
             "aeroagentTitle": "AeroAgent - Assistant IA",
             "aeroagent": "AeroAgent",
+            "filesInClear": "Ce service transfère les fichiers sans chiffrement. Pour préserver leur confidentialité, activez un overlay AeroCrypt ou Rclone Crypt : le contenu est chiffré sur votre ordinateur avant l'envoi. L'overlay ne protège pas le jeton d'accès.",
             "insecureConnectionTitle": "La vérification des certificats est désactivée",
             "update": "Mise à jour",
             "insecureConnectionUnencrypted": "Cette connexion n'est pas chiffrée. Les identifiants sont envoyés en clair.",

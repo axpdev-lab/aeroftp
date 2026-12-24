@@ -1558,6 +1558,7 @@
             "aerofile": "AeroFile",
             "aeroagentTitle": "AeroAgent - Trợ lý AI",
             "aeroagent": "AeroAgent",
+            "filesInClear": "Dịch vụ này truyền tệp không mã hóa. Để giữ riêng tư, hãy bật một overlay AeroCrypt hoặc Rclone Crypt: nội dung được mã hóa trên máy tính của bạn trước khi tải lên. Overlay không bảo vệ mã thông báo truy cập.",
             "insecureConnectionTitle": "Xác minh chứng chỉ đã bị tắt",
             "update": "Cập nhật",
             "insecureConnectionUnencrypted": "Kết nối này không được mã hóa. Thông tin đăng nhập được gửi dưới dạng văn bản thuần.",

@@ -1558,6 +1558,7 @@
             "aerofile": "AeroFile",
             "aeroagentTitle": "AeroAgent - AI-assistent",
             "aeroagent": "AeroAgent",
+            "filesInClear": "Denne tjenesten overfører filer ukryptert. Slå på et AeroCrypt- eller Rclone Crypt-overlay for å holde dem private: innholdet krypteres på datamaskinen din før opplasting. Overlayet beskytter ikke tilgangstokenet.",
             "insecureConnectionTitle": "Sertifikatverifisering er deaktivert",
             "update": "Oppdatering",
             "insecureConnectionUnencrypted": "Denne tilkoblingen er ikke kryptert. Påloggingsopplysninger sendes som ren tekst.",

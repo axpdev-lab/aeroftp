@@ -1558,6 +1558,7 @@
             "aeroagentTitle": "AeroAgent - Asistente IA",
             "aeroagent": "AeroAgent",
             "activityLog": "Rexistro de actividade",
+            "filesInClear": "Este servizo transfire os ficheiros sen cifrar. Para mantelos privados, activa un overlay AeroCrypt ou Rclone Crypt: o contido cífrase no teu computador antes de subilo. O overlay non protexe o testemuño de acceso.",
             "insecureConnectionTitle": "A verificación de certificados está desactivada",
             "update": "Actualización",
             "insecureConnectionUnencrypted": "Esta conexión non está cifrada. As credenciais envíanse en texto plano.",

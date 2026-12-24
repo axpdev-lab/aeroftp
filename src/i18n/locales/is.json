@@ -1558,6 +1558,7 @@
             "aerofile": "AeroFile",
             "aeroagentTitle": "AeroAgent - AI aðstoðarmaður",
             "aeroagent": "AeroAgent",
+            "filesInClear": "Þessi þjónusta flytur skrár ódulkóðaðar. Til að halda þeim leyndum skaltu kveikja á AeroCrypt- eða Rclone Crypt-yfirlagi: innihaldið er dulkóðað í tölvunni þinni áður en því er hlaðið upp. Yfirlagið verndar ekki aðgangstókann.",
             "insecureConnectionTitle": "Vottorðssannprófun er óvirk",
             "update": "Uppfærsla",
             "insecureConnectionUnencrypted": "Þessi tenging er ekki dulkóðuð. Innskráningarupplýsingar eru sendar sem ódulkóðaður texti.",

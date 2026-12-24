@@ -131,8 +131,10 @@ const allowsCleartextStorage = (source: DestinationSource): boolean =>
  * How the connection `source` opens is protected, for the status bar, the
  * server cards and the connection form. Undefined when there is nothing to
  * say: an unknown protocol, or one with no network connection.
+ * Files in clear come with the advice to turn on a crypt overlay, unless
+ * `overlayOn` says that the connection has one.
  */
-export function connectionSecurity(source: DestinationSource): ConnectionSecurity | undefined {
+export function connectionSecurity(source: DestinationSource, overlayOn = false): ConnectionSecurity | undefined {
     const written = source.protocol?.trim().toLowerCase();
     const token = written ? connectionProtocol(written)?.token : undefined;
     if (!written || !token || NO_TRANSPORT.has(token)) return undefined;
@@ -149,9 +151,12 @@ export function connectionSecurity(source: DestinationSource): ConnectionSecurit
         ? { level: 'local' }
         : answer;
     // Swift's storage has an address of its own, given by the login.
-    return token === 'swift' && link.level !== 'insecure' && allowsCleartextStorage(target)
+    const shown = token === 'swift' && link.level !== 'insecure' && allowsCleartextStorage(target)
         ? filesInClear('settings.importSecurityCleartextStorage')
         : link;
+    return !overlayOn && 'icon' in shown && shown.icon === TriangleAlert
+        ? { ...shown, titleKey: 'statusBar.filesInClear' }
+        : shown;
 }
 
 /** How the link to `address` is protected, wherever it is. */

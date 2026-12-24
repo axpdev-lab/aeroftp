@@ -1558,6 +1558,7 @@
             "aerofile": "AeroFile",
             "aeroagentTitle": "AeroAgent - Pembantu AI",
             "aeroagent": "AeroAgent",
+            "filesInClear": "Perkhidmatan ini menghantar fail tanpa penyulitan. Untuk mengekalkan privasinya, hidupkan overlay AeroCrypt atau Rclone Crypt: kandungan disulitkan pada komputer anda sebelum dimuat naik. Overlay tidak melindungi token akses.",
             "insecureConnectionTitle": "Pengesahan sijil dilumpuhkan",
             "update": "Kemas Kini",
             "insecureConnectionUnencrypted": "Sambungan ini tidak disulitkan. Kelayakan dihantar dalam teks biasa.",

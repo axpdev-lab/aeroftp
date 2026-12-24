@@ -1558,6 +1558,7 @@
             "aerofile": "AeroFile",
             "aeroagentTitle": "AeroAgent - Msaidizi wa AI",
             "aeroagent": "AeroAgent",
+            "filesInClear": "Huduma hii hutuma faili bila kusimbwa. Ili ziendelee kuwa za faragha, washa overlay ya AeroCrypt au Rclone Crypt: maudhui husimbwa kwenye kompyuta yako kabla ya kupakiwa. Overlay hailindi tokeni ya ufikiaji.",
             "insecureConnectionTitle": "Uthibitishaji wa cheti umezimwa",
             "update": "Sasisho",
             "insecureConnectionUnencrypted": "Muunganisho huu haujasimbwa. Vitambulisho vinatumwa kama maandishi wazi.",

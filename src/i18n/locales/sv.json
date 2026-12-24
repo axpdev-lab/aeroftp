@@ -1551,6 +1551,7 @@
             "syncing": "Synkroniserar...",
             "syncFiles": "Synkronisera filer",
             "devTools": "AeroTools",
+            "filesInClear": "Den här tjänsten överför filer okrypterade. Slå på ett AeroCrypt- eller Rclone Crypt-overlay för att hålla dem privata: innehållet krypteras på din dator före uppladdning. Overlayet skyddar inte åtkomsttoken.",
             "insecureConnectionTitle": "Certifikatverifiering är inaktiverad",
             "updateAvailable": "Uppdatering tillgänglig",
             "transferQueue": "Överföringskö",

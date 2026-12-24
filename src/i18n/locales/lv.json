@@ -1558,6 +1558,7 @@
             "aerofile": "AeroFile",
             "aeroagentTitle": "AeroAgent - AI asistents",
             "aeroagent": "AeroAgent",
+            "filesInClear": "Šis pakalpojums pārsūta failus nešifrētus. Lai tie paliktu privāti, ieslēdziet AeroCrypt vai Rclone Crypt pārklājumu: saturs tiek šifrēts jūsu datorā pirms augšupielādes. Pārklājums neaizsargā piekļuves marķieri.",
             "insecureConnectionTitle": "Sertifikātu pārbaude ir atspējota",
             "update": "Atjauninājums",
             "insecureConnectionUnencrypted": "Šis savienojums nav šifrēts. Akreditācijas dati tiek sūtīti vienkāršā tekstā.",

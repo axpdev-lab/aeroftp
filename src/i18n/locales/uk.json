@@ -1558,6 +1558,7 @@
             "aerofile": "AeroFile",
             "aeroagentTitle": "AeroAgent - ШІ-асистент",
             "aeroagent": "AeroAgent",
+            "filesInClear": "Цей сервіс передає файли незашифрованими. Щоб зберегти їхню конфіденційність, увімкніть overlay AeroCrypt або Rclone Crypt: вміст шифрується на вашому комп'ютері перед завантаженням. Overlay не захищає токен доступу.",
             "insecureConnectionTitle": "Перевірка сертифікатів вимкнена",
             "update": "Оновлення",
             "insecureConnectionUnencrypted": "Це з'єднання не зашифроване. Облікові дані надсилаються відкритим текстом.",

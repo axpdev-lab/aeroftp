@@ -1558,6 +1558,7 @@
             "aerofile": "AeroFile",
             "aeroagentTitle": "AeroAgent - Asistent AI",
             "aeroagent": "AeroAgent",
+            "filesInClear": "Acest serviciu transferă fișierele necriptate. Pentru a le păstra private, activați un overlay AeroCrypt sau Rclone Crypt: conținutul este criptat pe computerul dvs. înainte de încărcare. Overlay-ul nu protejează tokenul de acces.",
             "insecureConnectionTitle": "Verificarea certificatului este dezactivată",
             "update": "Actualizare",
             "insecureConnectionUnencrypted": "Această conexiune nu este criptată. Datele de autentificare sunt trimise ca text simplu.",

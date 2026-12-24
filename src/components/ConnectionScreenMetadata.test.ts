@@ -291,6 +291,19 @@ describe('4shared and Swift share the modern QuickConnect columns', () => {
         expect(container.querySelector<HTMLInputElement>('input[placeholder="connection.swiftAuthUrl"]')!.disabled).toBe(false);
     });
 
+    it.each([
+        ['Blomp', { protocol: 'swift', providerId: 'blomp', host: 'https://authenticate.blomp.com' }, 1],
+        ['Blomp with an overlay on', { protocol: 'swift', providerId: 'blomp', host: 'https://authenticate.blomp.com', aeroCryptOverlay: { enabled: true, kind: 'aerocrypt' } }, 0],
+        ['Swift that accepts cleartext storage', { protocol: 'swift', host: 'https://keystone.example.test', options: { allowCleartextStorage: true } }, 1],
+        ['Swift over HTTPS', { protocol: 'swift', host: 'https://keystone.example.test' }, 0],
+        ['FTP without TLS', { protocol: 'ftp', host: 'ftp.example.test', options: { tlsMode: 'none' } }, 0],
+    ] as Array<[string, Partial<ServerProfile>, number]>)('advises an overlay in the form of %s: %#', async (_name, extra, shown) => {
+        profiles = [{ id: 'edited', name: 'Account', port: 443, username: 'user', password: 'fixture-password', options: {}, ...extra } as ServerProfile];
+        await renderEditor();
+        expect(container.querySelector<HTMLInputElement>('input[type="password"]')).not.toBeNull();
+        expect((container.textContent ?? '').split('statusBar.filesInClear').length - 1).toBe(shown);
+    });
+
     it.each<ProviderType>(['fourshared', 'swift'])('%s hydrates the actual profile name beside its icon in the right column', async protocol => {
         await openEditor(protocol);
         const columns = container.querySelector('[class~="md:grid-cols-2"]')!;

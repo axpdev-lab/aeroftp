@@ -1558,6 +1558,7 @@
             "aerofile": "AeroFile",
             "aeroagentTitle": "AeroAgent - Cynorthwyydd AI",
             "aeroagent": "AeroAgent",
+            "filesInClear": "Mae'r gwasanaeth hwn yn anfon ffeiliau heb eu hamgryptio. I'w cadw'n breifat, trowch droshaen AeroCrypt neu Rclone Crypt ymlaen: caiff y cynnwys ei amgryptio ar eich cyfrifiadur cyn ei uwchlwytho. Nid yw'r droshaen yn diogelu'r tocyn mynediad.",
             "insecureConnectionTitle": "Mae dilysu tystysgrifau wedi'i analluogi",
             "update": "Diweddariad",
             "insecureConnectionUnencrypted": "Nid yw'r cysylltiad hwn wedi'i amgryptio. Mae manylion mewngofnodi yn cael eu hanfon fel testun plaen.",

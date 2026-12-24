@@ -1558,6 +1558,7 @@
             "aerofile": "AeroFile",
             "aeroagentTitle": "AeroAgent - AI 어시스턴트",
             "aeroagent": "AeroAgent",
+            "filesInClear": "이 서비스는 파일을 암호화하지 않고 전송합니다. 파일을 비공개로 유지하려면 AeroCrypt 또는 Rclone Crypt 오버레이를 켜세요. 콘텐츠는 업로드 전에 사용자의 컴퓨터에서 암호화됩니다. 오버레이는 액세스 토큰을 보호하지 않습니다.",
             "insecureConnectionTitle": "인증서 검증이 비활성화됨",
             "update": "업데이트",
             "insecureConnectionUnencrypted": "이 연결은 암호화되지 않았습니다. 자격 증명이 일반 텍스트로 전송됩니다.",

@@ -1089,6 +1089,10 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
     // runtime context-menu entries in App.tsx). Media-only and repo APIs are
     // excluded: an encrypted overlay there is confusing and corrupts uploads.
     const overlayEligible = providerSupportsCryptOverlay(protocol);
+    // The Swift form says that the files travel in clear before a connect does.
+    const swiftSecurity = protocol === 'swift'
+        ? connectionSecurity({ ...connectionParams, protocol, providerId: selectedProviderId ?? connectionParams.providerId }, aeroCryptEnabled)
+        : undefined;
     // C-EDIT-GUARD: kind + credential fields are read-only when editing a profile
     // that already carries an overlay binding (its remote holds keyed blobs).
     const overlayFieldsLocked = overlayBindingLocked && !!editingProfileId;
@@ -6207,6 +6211,12 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
                                                     </label>
                                                 )}
                                             </div>}
+                                            {swiftSecurity?.level === 'warning' && swiftSecurity.titleKey === 'statusBar.filesInClear' && (
+                                                <p className="mt-2 flex items-start gap-1.5 text-xs text-amber-600 dark:text-amber-400">
+                                                    <swiftSecurity.icon size={14} className="mt-0.5 shrink-0" />
+                                                    <span>{t(swiftSecurity.titleKey)}</span>
+                                                </p>
+                                            )}
                                         </div>
                                     </div>
                                     {renderRightColumn({

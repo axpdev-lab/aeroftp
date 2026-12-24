@@ -39,8 +39,8 @@ const titles = () => [...host.querySelectorAll('[title]')].map(e => e.getAttribu
 // The prop as App passes it, evaluated: the bar must get the live connection.
 const from = app.indexOf('security={') + 'security={'.length;
 const { code } = await transformWithOxc(`const result = ${app.slice(from, app.indexOf('}\n', from))};`, 'security-prop.ts');
-const securityProp = (liveConnectionParams: unknown, isConnected = true) =>
-    new Function('isConnected', 'liveConnectionParams', 'connectionSecurity', `${code}\nreturn result;`)(isConnected, liveConnectionParams, connectionSecurity);
+const securityProp = (liveConnectionParams: unknown, isConnected = true, overlayVaultLit = false) =>
+    new Function('isConnected', 'liveConnectionParams', 'overlayVaultLit', 'connectionSecurity', `${code}\nreturn result;`)(isConnected, liveConnectionParams, overlayVaultLit, connectionSecurity);
 
 describe('the status bar', () => {
     const bar = (security: unknown) => render(h(StatusBar, { isConnected: true, security } as unknown as ComponentProps<typeof StatusBar>));
@@ -58,6 +58,15 @@ describe('the status bar', () => {
             expect(alerts[0].getAttribute('aria-label')).toBe(alerts[0].getAttribute('title'));
         }
         expect(icons()).toEqual(icon ? [icon] : []);
+    });
+
+    it('advises an overlay until one is on', async () => {
+        const blomp = { protocol: 'swift', providerId: 'blomp', server: 'https://authenticate.blomp.com' };
+        await bar(securityProp(blomp));
+        expect(titles()).toContain('statusBar.filesInClear');
+        await bar(securityProp(blomp, true, true));
+        expect(titles()).toContain('settings.importSecurityCleartextStorage');
+        expect(titles()).not.toContain('statusBar.filesInClear');
     });
 
     it('claims nothing before a connection', () => {

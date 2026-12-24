@@ -1558,6 +1558,7 @@
             "aerofile": "AeroFile",
             "aeroagentTitle": "AeroAgent - Pomočnik z umetno inteligenco",
             "aeroagent": "AeroAgent",
+            "filesInClear": "Ta storitev prenaša datoteke nešifrirane. Da ostanejo zasebne, vklopite prekriv AeroCrypt ali Rclone Crypt: vsebina se šifrira v vašem računalniku pred nalaganjem. Prekriv ne ščiti dostopnega žetona.",
             "insecureConnectionTitle": "Preverjanje potrdila je onemogočeno",
             "update": "Posodobitev",
             "insecureConnectionUnencrypted": "Ta povezava ni šifrirana. Poverilnice se pošiljajo kot navadno besedilo.",

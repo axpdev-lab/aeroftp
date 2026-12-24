@@ -25642,7 +25642,7 @@ const App: React.FC = () => {
                 protocol={getActiveProviderProtocol()}
               />
             ) : undefined}
-            security={isConnected ? connectionSecurity(liveConnectionParams) : undefined}
+            security={isConnected ? connectionSecurity(liveConnectionParams, overlayVaultLit) : undefined}
             serverInfo={isConnected ? (() => {
               // Protocol of the live connection
               const activeSession = sessions.find(s => s.id === activeSessionId);

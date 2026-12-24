@@ -1558,6 +1558,7 @@
             "aeroagentTitle": "AeroAgent - AI सहायक",
             "aeroagent": "AeroAgent",
             "activityLog": "गतिविधि लॉग",
+            "filesInClear": "यह सेवा फ़ाइलों को बिना एन्क्रिप्शन के भेजती है। उन्हें निजी रखने के लिए AeroCrypt या Rclone Crypt ओवरले चालू करें: अपलोड से पहले सामग्री आपके कंप्यूटर पर एन्क्रिप्ट होती है। ओवरले एक्सेस टोकन की सुरक्षा नहीं करता।",
             "insecureConnectionTitle": "प्रमाणपत्र सत्यापन अक्षम है",
             "update": "अपडेट",
             "insecureConnectionUnencrypted": "यह कनेक्शन एन्क्रिप्टेड नहीं है। क्रेडेंशियल सादे पाठ में भेजे जाते हैं।",

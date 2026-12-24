@@ -2084,6 +2084,7 @@
             "aerofile": "AeroFile",
             "aeroagentTitle": "AeroAgent - Assistente AI",
             "aeroagent": "AeroAgent",
+            "filesInClear": "Questo servizio trasferisce i file in chiaro. Per tenerli privati, attiva un overlay AeroCrypt o Rclone Crypt: i contenuti vengono cifrati sul tuo computer prima del caricamento. L'overlay non protegge il token di accesso.",
             "insecureConnectionTitle": "La verifica dei certificati è disattivata",
             "update": "Aggiornamento",
             "secureConnectionTitle": "Connessione cifrata via {protocol}",

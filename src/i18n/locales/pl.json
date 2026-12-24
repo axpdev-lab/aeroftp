@@ -1558,6 +1558,7 @@
             "aerofile": "AeroFile",
             "aeroagentTitle": "AeroAgent - Asystent AI",
             "aeroagent": "AeroAgent",
+            "filesInClear": "Ta usługa przesyła pliki bez szyfrowania. Aby zachować ich prywatność, włącz nakładkę AeroCrypt lub Rclone Crypt: zawartość jest szyfrowana na Twoim komputerze przed wysłaniem. Nakładka nie chroni tokenu dostępu.",
             "insecureConnectionTitle": "Weryfikacja certyfikatów jest wyłączona",
             "update": "Aktualizacja",
             "insecureConnectionUnencrypted": "To połączenie nie jest szyfrowane. Dane logowania są wysyłane jako zwykły tekst.",

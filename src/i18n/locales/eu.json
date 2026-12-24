@@ -1558,6 +1558,7 @@
             "aeroagentTitle": "AeroAgent - AI Laguntzailea",
             "aeroagent": "AeroAgent",
             "activityLog": "Jarduera erregistroa",
+            "filesInClear": "Zerbitzu honek fitxategiak zifratu gabe transferitzen ditu. Pribatu mantentzeko, aktibatu AeroCrypt edo Rclone Crypt gainjartze bat: edukia zure ordenagailuan zifratzen da igo aurretik. Gainjartzeak ez du sarbide-tokena babesten.",
             "insecureConnectionTitle": "Ziurtagirien egiaztapena desgaituta dago",
             "update": "Eguneraketa",
             "insecureConnectionUnencrypted": "Konexio hau ez dago enkriptatuta. Kredentzialak testu arrunt gisa bidaltzen dira.",

@@ -1558,6 +1558,7 @@
             "aerofile": "AeroFile",
             "aeroagentTitle": "AeroAgent - ជំនួយការ AI",
             "aeroagent": "AeroAgent",
+            "filesInClear": "សេវាកម្មនេះផ្ញើឯកសារដោយមិនបានអ៊ិនគ្រីប។ ដើម្បីរក្សាភាពឯកជន សូមបើក overlay AeroCrypt ឬ Rclone Crypt៖ ខ្លឹមសារត្រូវបានអ៊ិនគ្រីបនៅលើកុំព្យូទ័ររបស់អ្នកមុនពេលផ្ទុកឡើង។ Overlay មិនការពារថូខឹនចូលប្រើទេ។",
             "insecureConnectionTitle": "ការផ្ទៀងផ្ទាត់វិញ្ញាបនបត្រត្រូវបានបិទ",
             "update": "ការធ្វើបច្ចុប្បន្នភាព",
             "insecureConnectionUnencrypted": "ការតភ្ជាប់នេះមិនត្រូវបានអ៊ិនគ្រីបទេ។ ព័ត៌មានសម្ងាត់ត្រូវបានផ្ញើជាអត្ថបទធម្មតា។",

@@ -1558,6 +1558,7 @@
             "aerofile": "AeroFile",
             "aeroagentTitle": "AeroAgent - Asisten AI",
             "aeroagent": "AeroAgent",
+            "filesInClear": "Layanan ini mengirim berkas tanpa enkripsi. Agar tetap privat, aktifkan overlay AeroCrypt atau Rclone Crypt: isi berkas dienkripsi di komputer Anda sebelum diunggah. Overlay tidak melindungi token akses.",
             "insecureConnectionTitle": "Verifikasi sertifikat dinonaktifkan",
             "update": "Pembaruan",
             "insecureConnectionUnencrypted": "Koneksi ini tidak terenkripsi. Kredensial dikirim dalam teks biasa.",

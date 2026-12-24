@@ -1558,6 +1558,7 @@
             "aerofile": "AeroFile",
             "aeroagentTitle": "AeroAgent - AI-assistent",
             "aeroagent": "AeroAgent",
+            "filesInClear": "Deze dienst verstuurt bestanden onversleuteld. Zet een AeroCrypt- of Rclone Crypt-overlay aan om ze privé te houden: de inhoud wordt vóór het uploaden op uw computer versleuteld. De overlay beschermt het toegangstoken niet.",
             "insecureConnectionTitle": "Certificaatverificatie is uitgeschakeld",
             "update": "Update",
             "insecureConnectionUnencrypted": "Deze verbinding is niet versleuteld. Inloggegevens worden als platte tekst verzonden.",

@@ -1558,6 +1558,7 @@
             "aerofile": "AeroFile",
             "aeroagentTitle": "AeroAgent - AIアシスタント",
             "aeroagent": "AeroAgent",
+            "filesInClear": "このサービスはファイルを暗号化せずに転送します。内容を非公開に保つには、AeroCrypt または Rclone Crypt のオーバーレイを有効にしてください。内容はアップロード前にお使いのコンピューターで暗号化されます。オーバーレイはアクセストークンを保護しません。",
             "insecureConnectionTitle": "証明書検証が無効です",
             "update": "アップデート",
             "insecureConnectionUnencrypted": "この接続は暗号化されていません。資格情報がプレーンテキストで送信されます。",

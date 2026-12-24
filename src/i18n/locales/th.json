@@ -1558,6 +1558,7 @@
             "aerofile": "AeroFile",
             "aeroagentTitle": "AeroAgent - ผู้ช่วย AI",
             "aeroagent": "AeroAgent",
+            "filesInClear": "บริการนี้ส่งไฟล์โดยไม่เข้ารหัส หากต้องการให้ไฟล์เป็นส่วนตัว ให้เปิดโอเวอร์เลย์ AeroCrypt หรือ Rclone Crypt: เนื้อหาจะถูกเข้ารหัสบนคอมพิวเตอร์ของคุณก่อนอัปโหลด โอเวอร์เลย์ไม่ได้ปกป้องโทเค็นการเข้าถึง",
             "insecureConnectionTitle": "การตรวจสอบใบรับรองถูกปิด",
             "update": "อัปเดต",
             "insecureConnectionUnencrypted": "การเชื่อมต่อนี้ไม่ได้เข้ารหัส ข้อมูลรับรองจะถูกส่งเป็นข้อความธรรมดา",

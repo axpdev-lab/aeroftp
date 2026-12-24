@@ -1558,6 +1558,7 @@
             "aerofile": "AeroFile",
             "aeroagentTitle": "AeroAgent - Assistent d'IA",
             "aeroagent": "AeroAgent",
+            "filesInClear": "Aquest servei transfereix els fitxers sense xifrar. Per mantenir-los privats, activeu un overlay AeroCrypt o Rclone Crypt: el contingut es xifra a l'ordinador abans de pujar-lo. L'overlay no protegeix el testimoni d'accés.",
             "insecureConnectionTitle": "La verificació de certificats està desactivada",
             "update": "Actualització",
             "insecureConnectionUnencrypted": "Aquesta connexió no està xifrada. Les credencials s'envien en text pla.",

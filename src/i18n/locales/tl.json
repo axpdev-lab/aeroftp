@@ -1558,6 +1558,7 @@
             "aerofile": "AeroFile",
             "aeroagentTitle": "AeroAgent - AI Assistant",
             "aeroagent": "AeroAgent",
+            "filesInClear": "Ipinapadala ng serbisyong ito ang mga file nang hindi naka-encrypt. Para mapanatiling pribado ang mga ito, i-on ang AeroCrypt o Rclone Crypt overlay: ine-encrypt ang nilalaman sa iyong computer bago i-upload. Hindi pinoprotektahan ng overlay ang access token.",
             "insecureConnectionTitle": "Naka-disable ang pag-verify ng certificate",
             "update": "Update",
             "insecureConnectionUnencrypted": "Ang koneksyon na ito ay hindi naka-encrypt. Ang mga kredensyal ay ipinapadala bilang plain text.",

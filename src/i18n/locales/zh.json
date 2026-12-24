@@ -1558,6 +1558,7 @@
             "aerofile": "AeroFile",
             "aeroagentTitle": "AeroAgent - AI 助手",
             "aeroagent": "AeroAgent",
+            "filesInClear": "此服务以未加密方式传输文件。若要保护隐私，请启用 AeroCrypt 或 Rclone Crypt 叠加层：内容会在上传前于您的计算机上加密。叠加层不保护访问令牌。",
             "insecureConnectionTitle": "证书验证已禁用",
             "update": "更新",
             "insecureConnectionUnencrypted": "此连接未加密。凭据以纯文本形式发送。",

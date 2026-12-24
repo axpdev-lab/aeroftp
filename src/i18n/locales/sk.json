@@ -1558,6 +1558,7 @@
             "aerofile": "AeroFile",
             "aeroagentTitle": "AeroAgent - AI asistent",
             "aeroagent": "AeroAgent",
+            "filesInClear": "Táto služba prenáša súbory nezašifrované. Ak ich chcete uchovať v súkromí, zapnite overlay AeroCrypt alebo Rclone Crypt: obsah sa zašifruje vo vašom počítači ešte pred nahratím. Overlay nechráni prístupový token.",
             "insecureConnectionTitle": "Overovanie certifikátu je vypnuté",
             "update": "Aktualizácia",
             "insecureConnectionUnencrypted": "Toto pripojenie nie je šifrované. Prihlasovacie údaje sa odosielajú ako obyčajný text.",

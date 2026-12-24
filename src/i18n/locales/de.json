@@ -1558,6 +1558,7 @@
             "aerofile": "AeroFile",
             "aeroagentTitle": "AeroAgent - KI-Assistent",
             "aeroagent": "AeroAgent",
+            "filesInClear": "Dieser Dienst überträgt Dateien unverschlüsselt. Um sie privat zu halten, aktivieren Sie ein AeroCrypt- oder Rclone-Crypt-Overlay: Die Inhalte werden vor dem Hochladen auf Ihrem Computer verschlüsselt. Das Overlay schützt das Zugriffstoken nicht.",
             "insecureConnectionTitle": "Zertifikatsüberprüfung ist deaktiviert",
             "update": "Aktualisierung",
             "insecureConnectionUnencrypted": "Diese Verbindung ist nicht verschlüsselt. Anmeldedaten werden im Klartext gesendet.",

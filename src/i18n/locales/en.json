@@ -4392,6 +4392,7 @@
             "transferQueue": "Transfer Queue",
             "update": "Update",
             "updateAvailable": "Update Available",
+            "filesInClear": "This service sends files unencrypted. To keep them private, turn on an AeroCrypt or Rclone Crypt overlay: contents are encrypted on your computer before upload. The overlay does not protect the access token.",
             "insecureConnectionTitle": "Certificate verification is disabled",
             "insecureConnectionUnencrypted": "This connection is not encrypted. Credentials are sent in plain text.",
             "secureConnectionTitle": "Encrypted connection via {protocol}",

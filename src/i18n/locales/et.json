@@ -1558,6 +1558,7 @@
             "aerofile": "AeroFile",
             "aeroagentTitle": "AeroAgent - AI assistent",
             "aeroagent": "AeroAgent",
+            "filesInClear": "See teenus edastab faile krüptimata. Nende privaatsena hoidmiseks lülitage sisse AeroCrypti või Rclone Crypti overlay: sisu krüptitakse teie arvutis enne üleslaadimist. Overlay ei kaitse juurdepääsuluba.",
             "insecureConnectionTitle": "Sertifikaatide kontroll on keelatud",
             "update": "Uuendus",
             "insecureConnectionUnencrypted": "See ühendus ei ole krüpteeritud. Sisselogimisandmed saadetakse lihttekstina.",

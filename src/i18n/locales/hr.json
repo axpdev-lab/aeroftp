@@ -1558,6 +1558,7 @@
             "aeroagentTitle": "AeroAgent - AI Pomoćnik",
             "aeroagent": "AeroAgent",
             "activityLog": "Dnevnik aktivnosti",
+            "filesInClear": "Ova usluga prenosi datoteke nešifrirane. Da bi ostale privatne, uključite sloj AeroCrypt ili Rclone Crypt: sadržaj se šifrira na vašem računalu prije prijenosa. Sloj ne štiti pristupni token.",
             "insecureConnectionTitle": "Provjera certifikata je onemogućena",
             "update": "Ažuriranje",
             "insecureConnectionUnencrypted": "Ova veza nije šifrirana. Vjerodajnice se šalju kao obični tekst.",
