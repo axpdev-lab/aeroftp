@@ -30,7 +30,8 @@ interface RcloneCryptUnlockProps {
         /** The folder to open: the dialog's own, or the one its Create just made. */
         scope: string;
     }) => Promise<void>;
-    onLocked?: () => void;
+    /** Closes the overlay; false when it is still open (App has shown why). */
+    onLocked?: () => Promise<boolean>;
     activeVaultId?: string | null;
     /** Absolute folder the overlay is opened at, `/` for the remote root. */
     scope: string;
@@ -230,11 +231,15 @@ export const RcloneCryptUnlock: React.FC<RcloneCryptUnlockProps> = ({ onClose, o
     };
 
     const handleLock = async () => {
-        if (!vaultInfo) return;
+        if (!vaultInfo || loading) return;
+        setLoading(true);
+        const locked = await (onLocked?.() ?? true);
+        setLoading(false);
+        // Still open: the dialog stays as it is.
+        if (!locked) return;
         // The overlay itself is cleared by onLocked; this drops the tools' copy.
         await releaseToolVault();
         clearSensitiveState();
-        onLocked?.();
     };
 
     const handleDecryptName = async () => {
@@ -519,7 +524,8 @@ export const RcloneCryptUnlock: React.FC<RcloneCryptUnlockProps> = ({ onClose, o
 
                             <button
                                 onClick={handleLock}
-                                className="w-full flex items-center justify-center gap-2 px-4 py-2 border border-red-300 dark:border-red-700 text-red-600 dark:text-red-400 rounded hover:bg-red-50 dark:hover:bg-red-900/30"
+                                disabled={loading}
+                                className="w-full disabled:opacity-50 flex items-center justify-center gap-2 px-4 py-2 border border-red-300 dark:border-red-700 text-red-600 dark:text-red-400 rounded hover:bg-red-50 dark:hover:bg-red-900/30"
                             >
                                 <Lock className="w-4 h-4" />
                                 {t('aerocrypt.lock')}

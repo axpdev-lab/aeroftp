@@ -5102,24 +5102,11 @@ const App: React.FC = () => {
     if (!kind || overlayBadgeDecrypting) return;
     // ACTIVE -> lock (drop the live vault, keep the badge, show raw names).
     if (rcloneCryptVaultId || aeroCryptVaultId) {
-      setAeroCryptVaultId(null);
-      setRcloneCryptVaultId(null);
-      setCryptOverlayOwner(null);
-      lockSessionCryptOverlay({ sessionId: activeSessionId ?? undefined });
-      // Toggling the overlay OFF is a real state change the user should see in
-      // the Activity Log (it was previously silent: only unlock/failure logged).
-      humanLog.logRaw('activity.overlay_locked', 'CONNECT', {}, 'success');
-      void (async () => {
-        try {
-          // View-only lock: unwrap to raw names but KEEP the derived key cached
-          // on this connection, so toggling back ON re-arms instantly (no KDF).
-          // The key is still zeroized on disconnect / tab switch, and the badge
-          // menu's explicit "Lock vault" wipes it now (provider_clear... full).
-          await invoke('provider_lock_crypt_overlay');
-        } finally {
-          await loadRemoteFiles(undefined, true);
-        }
-      })();
+      // View-only lock: unwrap to raw names but KEEP the derived key cached
+      // on this connection, so toggling back ON re-arms instantly (no KDF).
+      // The key is still zeroized on disconnect / tab switch, and the badge
+      // menu's explicit "Lock vault" wipes it now (provider_clear... full).
+      void lockCryptOverlay('provider_lock_crypt_overlay');
       return;
     }
     // LT2b: auto-unlock already failed (or no stored factor). Re-running the
@@ -5203,29 +5190,44 @@ const App: React.FC = () => {
     openAdHocCryptUnlock(kind, sess?.cryptOverlayScope ?? currentRemotePath);
   };
 
-  // Wipes the keys of the overlay on this connection and leaves its folder
-  // closed, in one step: the backend refuses the writes in it, not elsewhere.
-  const lockCryptOverlay = () => invoke('provider_clear_crypt_overlay', { full: true, lockedScope: activeBoundRemoteScope })
-    .catch((error) => notify.error(t('common.error'), String(error)));
-
-  // Explicit HARD lock (badge menu): unwrap AND wipe the cached key from memory
-  // now, so the next unlock re-derives from the password/keyfile. This is the
-  // real security lock; the plain toggle above is a fast view lock that keeps the
-  // key cached for the connection. Mirrors the toggle-OFF UI effect otherwise.
-  const hardLockActiveCryptOverlay = () => {
+  // Closes the overlay of this connection with `command`. The badge, the tab
+  // and the Activity Log say it is locked once the backend has done it: it can
+  // give up after a wait, with the keys still in memory. False then, with the
+  // error shown and the badge as it was.
+  const cryptLockInFlightRef = useRef(false);
+  const lockCryptOverlay = async (command: string, args: Record<string, unknown> = {}): Promise<boolean> => {
+    if (cryptLockInFlightRef.current) return false;
+    cryptLockInFlightRef.current = true;
+    const sessionId = activeSessionId;
+    const connection = quotaConnectionRef.current;
+    const isCurrent = () => connection === quotaConnectionRef.current && latestActiveSessionId() === sessionId;
+    try {
+      // The wait can outlast this connection: the next one is not locked.
+      const expectedGuiTarget = await captureGuiTarget(() => {
+        if (!isCurrent()) throw new QueuedTargetChangedError(t('toast.remoteTargetChanged'));
+      });
+      await invoke(command, { ...args, expectedGuiTarget });
+    } catch (error) {
+      notify.error(t('common.error'), String(error));
+      return false;
+    } finally {
+      cryptLockInFlightRef.current = false;
+    }
+    lockSessionCryptOverlay({ sessionId: sessionId ?? undefined });
+    humanLog.logRaw('activity.overlay_locked', 'CONNECT', {}, 'success');
+    if (!isCurrent()) return true;
     setAeroCryptVaultId(null);
     setRcloneCryptVaultId(null);
     setCryptOverlayOwner(null);
-    lockSessionCryptOverlay({ sessionId: activeSessionId ?? undefined });
-    humanLog.logRaw('activity.overlay_locked', 'CONNECT', {}, 'success');
-    void (async () => {
-      try {
-        await lockCryptOverlay();
-      } finally {
-        await loadRemoteFiles(undefined, true);
-      }
-    })();
+    await loadRemoteFiles(undefined, true);
+    return true;
   };
+
+  // Explicit HARD lock (badge menu, unlock dialogs): wipes the keys of the
+  // overlay on this connection and leaves its folder closed, in one step: the
+  // backend refuses the writes in it, not elsewhere. The next unlock re-derives
+  // from the password/keyfile; the plain toggle above keeps the key cached.
+  const hardLockActiveCryptOverlay = () => lockCryptOverlay('provider_clear_crypt_overlay', { full: true, lockedScope: activeBoundRemoteScope });
 
   // Right-click the crypt overlay badge: a small menu to toggle the overlay
   // on/off and, for native AeroCrypt, view/save its recovery kit any time.
@@ -5253,7 +5255,7 @@ const App: React.FC = () => {
       items.push({
         label: t('aerocrypt.hardLock'),
         icon: <Lock size={14} />,
-        action: () => hardLockActiveCryptOverlay(),
+        action: () => void hardLockActiveCryptOverlay(),
         divider: true,
       });
       if (kind === 'aerocrypt') {
@@ -7017,6 +7019,9 @@ const App: React.FC = () => {
   // provider_* now; this only says whether the active session owns an unlocked
   // overlay and the displayed path is inside its bound plaintext scope.
   const isCryptOverlayActive = (): boolean => overlayVaultLit && overlayInScope;
+  // A folder whose files the open overlay encrypts. GitHub's and GitLab's one
+  // commit for many files goes past it, so there they go one at a time.
+  const inOpenCryptFolder = (path: string): boolean => !!rawActiveCryptOverlay() && isWithinCryptScope(activeBoundRemoteScope, path);
 
   // Per-session overlay binding. Each connected tab remembers its own overlay so
   // switching/reconnecting to it restores ITS decrypted view (the single global
@@ -9580,7 +9585,9 @@ const App: React.FC = () => {
         setCryptOverlayOwner({ savedServerId: overlaySavedId, sessionId: null });
         markSessionOverlayKind({ savedServerId: overlaySavedId }, overlayHint.kind, overlayHint.anchor);
         if (overlayHint.opensOutside) {
-          void closeOverlayFolder(overlayHint.anchor, () => connectPhase === remoteConnectPhaseVersionRef.current);
+          await closeOverlayFolder(overlayHint.anchor, () => connectPhase === remoteConnectPhaseVersionRef.current);
+          // Left, or replaced, while the folder was closing.
+          if (connectPhase !== remoteConnectPhaseVersionRef.current || connectEpoch !== connectAbortEpochRef.current) return;
           // The Remote Path is above the island. Show that plaintext folder
           // now. Decrypting starts when the user enters the Overlays Path.
           const listedPath = (oauthResponse as (FileListResponse & { display_current_path?: string }) | null)?.display_current_path || oauthResponse?.current_path || oauthInitialPath;
@@ -10072,7 +10079,11 @@ const App: React.FC = () => {
           overlayReloadedVaultRef.current = null;
           setCryptOverlayOwner({ savedServerId: overlaySavedId, sessionId: null });
           markSessionOverlayKind({ savedServerId: overlaySavedId }, overlayHint.kind, overlayHint.anchor);
-          if (overlayHint.opensOutside) void closeOverlayFolder(overlayHint.anchor, () => connectPhase === remoteConnectPhaseVersionRef.current);
+          if (overlayHint.opensOutside) {
+            await closeOverlayFolder(overlayHint.anchor, () => connectPhase === remoteConnectPhaseVersionRef.current);
+            // Left, or replaced, while the folder was closing.
+            if (connectPhase !== remoteConnectPhaseVersionRef.current || connectEpoch !== connectAbortEpochRef.current) return;
+          }
         }
         // The folder the tab shows: an overlay that does not open outside its
         // island lands on its anchor, any other connect on the folder listed.
@@ -17001,7 +17012,7 @@ const App: React.FC = () => {
         catch (error) { for (const item of queueItems) transferQueue.failTransfer(item.id, String(error)); return; }
 
         // GitHub atomic batch upload: commit all non-dir files in a single commit
-        if (isGitHubRepoMode && batchCommitMessage && queueItems.filter(i => !i.file.is_dir).length >= 1) {
+        if (isGitHubRepoMode && batchCommitMessage && !inOpenCryptFolder(remoteDir) && queueItems.filter(i => !i.file.is_dir).length >= 1) {
           const nonDirItems = queueItems.filter(i => !i.file.is_dir);
           const totalSize = nonDirItems.reduce((sum, i) => sum + (i.file.size || 0), 0);
           const MAX_BATCH_SIZE = 50 * 1024 * 1024; // 50 MB GraphQL limit
@@ -17917,7 +17928,7 @@ const App: React.FC = () => {
         } catch (err) {
           notify.error(t('toast.deleteFail'), String(err));
         }
-      } else if (isGitHubRepoMode && batchCommitMessage) {
+      } else if (isGitHubRepoMode && batchCommitMessage && !inOpenCryptFolder(currentRemotePath)) {
         const resolvedFiles = names
           .map(name => remoteFiles.find(f => f.name === name))
           .filter(Boolean) as RemoteFile[];
@@ -22881,15 +22892,7 @@ const App: React.FC = () => {
               passwordForm: details.passwordForm,
               saltForm: details.saltForm,
             })}
-            onLocked={() => {
-              setRcloneCryptVaultId(null);
-              setCryptOverlayOwner(null);
-              lockSessionCryptOverlay({ sessionId: activeSessionId ?? undefined });
-              void (async () => {
-                await lockCryptOverlay();
-                await loadRemoteFiles(undefined, true);
-              })();
-            }}
+            onLocked={hardLockActiveCryptOverlay}
           />
         )}
         {showAeroCryptUnlock && (
@@ -22909,15 +22912,7 @@ const App: React.FC = () => {
               keyfilePath: details.keyfilePath || null,
               useDefaultSalt: details.useDefaultSalt || null,
             })}
-            onLocked={() => {
-              setAeroCryptVaultId(null);
-              setCryptOverlayOwner(null);
-              lockSessionCryptOverlay({ sessionId: activeSessionId ?? undefined });
-              void (async () => {
-                await lockCryptOverlay();
-                await loadRemoteFiles(undefined, true);
-              })();
-            }}
+            onLocked={hardLockActiveCryptOverlay}
           />
         )}
         {badgeRecoveryKit && (

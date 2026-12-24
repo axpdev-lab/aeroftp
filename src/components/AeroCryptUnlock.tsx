@@ -45,7 +45,8 @@ interface AeroCryptUnlockProps {
         /** Open a default-salt vault that has no marker in this folder. */
         useDefaultSalt?: boolean;
     }) => Promise<void>;
-    onLocked?: () => void;
+    /** Closes the overlay; false when it is still open (App has shown why). */
+    onLocked?: () => Promise<boolean>;
     activeVaultId?: string | null;
     /** Saved profile id, only when the dialog unlocks that profile's binding. Enables offline kit + keystore backfill. */
     profileId?: string | null;
@@ -616,10 +617,15 @@ export const AeroCryptUnlock: React.FC<AeroCryptUnlockProps> = ({
     };
 
     const handleLock = async () => {
+        if (loading) return;
         // Every overlay this dialog opens lives in the provider decorator (no
         // standalone key copy is made any more): onLocked clears it.
+        setLoading(true);
+        const locked = await (onLocked?.() ?? true);
+        setLoading(false);
+        // Still open: the dialog stays as it is.
+        if (!locked) return;
         clearSensitiveState();
-        onLocked?.();
     };
 
     return (
@@ -970,7 +976,8 @@ export const AeroCryptUnlock: React.FC<AeroCryptUnlockProps> = ({
 
                             <button
                                 onClick={handleLock}
-                                className="w-full flex items-center justify-center gap-2 px-4 py-2 border border-red-300 dark:border-red-700 text-red-600 dark:text-red-400 rounded hover:bg-red-50 dark:hover:bg-red-900/30"
+                                disabled={loading}
+                                className="w-full disabled:opacity-50 flex items-center justify-center gap-2 px-4 py-2 border border-red-300 dark:border-red-700 text-red-600 dark:text-red-400 rounded hover:bg-red-50 dark:hover:bg-red-900/30"
                             >
                                 <Lock className="w-4 h-4" />
                                 {t('aerocryptNative.lock')}

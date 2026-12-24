@@ -1341,19 +1341,8 @@ impl ProviderState {
         if !crypt_capable || wrapped {
             return Ok(());
         }
-        if !paths.is_empty() {
-            let anchors: Vec<_> = [self.cached_overlay_scope(), self.closed_overlay_scope()]
-                .into_iter()
-                .flatten()
-                .collect();
-            let outside = |path: &str| {
-                anchors.iter().all(|(scope, roots)| {
-                    Self::path_is_outside_crypt_scope_in_every_spelling(scope, roots, path)
-                })
-            };
-            if !anchors.is_empty() && paths.iter().all(|path| outside(path)) {
-                return Ok(());
-            }
+        if self.provably_outside_crypt_folder(paths) {
+            return Ok(());
         }
         Err(format!(
             "{op} is blocked: this session has a crypt overlay that is currently locked or \
@@ -1361,6 +1350,46 @@ impl ProviderState {
              into the encrypted store. Re-enter the encrypted scope (or unlock the overlay) \
              before writing."
         ))
+    }
+
+    /// For a command that writes content on the provider under the overlay (it
+    /// takes [`crate::crypt_overlay_provider::concrete_provider_mut`]): an open
+    /// overlay encrypts nothing of it, so its folder is refused open as well as
+    /// closed.
+    pub fn guard_write_past_overlay(&self, op: &str, paths: &[&str]) -> Result<(), String> {
+        self.guard_no_raw_crypt_write_outside(op, paths)?;
+        self.guard_names_past_overlay(op, paths)
+    }
+
+    /// [`Self::guard_write_past_overlay`] for a command that only names files
+    /// there (a delete). With the overlay closed the page shows the server's
+    /// own names, and they are the right ones; open, it shows the clear ones,
+    /// which name nothing in the encrypted folder, or another file.
+    pub fn guard_names_past_overlay(&self, op: &str, paths: &[&str]) -> Result<(), String> {
+        let open = self.active_crypt_overlay.load(Ordering::SeqCst)
+            && self.overlay_wrapped.load(Ordering::SeqCst);
+        if !open || self.provably_outside_crypt_folder(paths) {
+            return Ok(());
+        }
+        Err(format!(
+            "{op} is blocked: it goes to the server without encryption, and the destination is \
+             in the encrypted folder that is open"
+        ))
+    }
+
+    /// Every one of `paths` is outside the folder of the overlay of this
+    /// connection, open or closed. False with no path or no known folder.
+    fn provably_outside_crypt_folder(&self, paths: &[&str]) -> bool {
+        let anchors: Vec<_> = [self.cached_overlay_scope(), self.closed_overlay_scope()]
+            .into_iter()
+            .flatten()
+            .collect();
+        let outside = |path: &str| {
+            anchors.iter().all(|(scope, roots)| {
+                Self::path_is_outside_crypt_scope_in_every_spelling(scope, roots, path)
+            })
+        };
+        !anchors.is_empty() && !paths.is_empty() && paths.iter().all(|path| outside(path))
     }
 
     /// True only when `path` is PROVABLY disjoint from the encrypted anchor
@@ -4713,9 +4742,14 @@ async fn clear_crypt_overlay_with_wait(
 /// connection). The crypt capability stays armed while the raw view is visible,
 /// so write guards continue to prevent plaintext injection. Idempotent.
 #[tauri::command]
-pub async fn provider_lock_crypt_overlay(state: State<'_, ProviderState>) -> Result<bool, String> {
+pub async fn provider_lock_crypt_overlay(
+    state: State<'_, ProviderState>,
+    expected_gui_target: Option<u64>,
+) -> Result<bool, String> {
     let removed = {
         let _overlay_change = state.transfer_owner_write(Duration::from_secs(30)).await?;
+        // The wait can outlast the connection the lock was asked for.
+        state.ensure_gui_target(expected_gui_target)?;
         let mut guard = state.provider.lock().await;
         state.advance_gui_target();
         let removed = crate::crypt_overlay_provider::clear_overlay_in_place(&mut guard);
@@ -13730,6 +13764,17 @@ pub async fn zoho_delete_share_link(
         .map_err(|e| format!("Failed to delete share link: {}", e))
 }
 
+/// `name` in `folder`, for the guards. No folder is the one the session is in,
+/// which may be the encrypted one: the bare name is a relative path, and they
+/// refuse it as such.
+fn path_in_folder(folder: &str, name: &str) -> String {
+    if folder.is_empty() {
+        name.to_string()
+    } else {
+        format!("{}/{name}", folder.trim_end_matches('/'))
+    }
+}
+
 /// Create a native Zoho document (MCP parity: createNativeDocument)
 /// doc_type: "writer"/"zw", "sheet"/"zs", "show"/"presentation"/"zp"
 #[tauri::command]
@@ -13753,8 +13798,7 @@ pub async fn zoho_create_native_document(
         .downcast_mut::<crate::providers::zoho_workdrive::ZohoWorkdriveProvider>()
         .ok_or_else(|| "Failed to access Zoho WorkDrive provider".to_string())?;
 
-    let document = format!("{}/{name}", folder_path.trim_end_matches('/'));
-    state.guard_no_raw_crypt_write_outside("Create document", &[&document])?;
+    state.guard_write_past_overlay("Create document", &[&path_in_folder(&folder_path, &name)])?;
     zoho.create_native_document(&name, &doc_type, &folder_path)
         .await
         .map_err(|e| format!("Failed to create native document: {}", e))
@@ -15079,7 +15123,10 @@ pub async fn filelu_remote_url_upload(
         .as_any_mut()
         .downcast_mut::<crate::providers::filelu::FileLuProvider>()
         .ok_or_else(|| "FileLu downcast failed".to_string())?;
-    state.guard_no_raw_crypt_write_outside("Upload", &[&dest_path])?;
+    // `dest_path` is the folder; the file goes in it under the name in the URL.
+    let name = remote_url.split(['?', '#']).next().unwrap_or_default();
+    let name = name.rsplit('/').next().unwrap_or_default();
+    state.guard_write_past_overlay("Upload", &[&path_in_folder(&dest_path, name)])?;
     fl.remote_url_upload(&remote_url, &dest_path)
         .await
         .map_err(|e| e.to_string())
@@ -15938,12 +15985,12 @@ pub async fn gitlab_batch_upload(
             .get("remotePath")
             .and_then(|v| v.as_str())
             .ok_or("Each file must have a 'remotePath'")?;
+        let clean_path = remote_path.trim_start_matches('/');
+        state.guard_write_past_overlay("Upload", &[&format!("/{clean_path}")])?;
         let data = tokio::fs::read(local_path)
             .await
             .map_err(|e| format!("Failed to read {}: {}", local_path, e))?;
         let content_b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &data);
-        let clean_path = remote_path.trim_start_matches('/');
-        state.guard_no_raw_crypt_write_outside("Upload", &[&format!("/{clean_path}")])?;
         // Check if file exists to determine create vs update
         let action = if gitlab.exists(clean_path).await.unwrap_or(false) {
             "update"
@@ -15990,6 +16037,10 @@ pub async fn gitlab_batch_delete(
         .downcast_mut::<crate::providers::gitlab::GitLabProvider>()
         .ok_or_else(|| "Failed to access GitLab provider".to_string())?;
 
+    for path in &paths {
+        let path = format!("/{}", path.trim_start_matches('/'));
+        state.guard_names_past_overlay("Delete", &[&path])?;
+    }
     let actions: Vec<serde_json::Value> = paths
         .iter()
         .map(|p| {
@@ -17044,7 +17095,7 @@ pub async fn github_batch_upload(
     let provider = provider_guard
         .as_mut()
         .ok_or_else(|| "Not connected to any provider".to_string())?;
-    if !is_plain_github_provider(provider.as_mut()) {
+    if provider.provider_type() != ProviderType::GitHub {
         return Err("This operation is only available for GitHub".to_string());
     }
     let github = crate::crypt_overlay_provider::concrete_provider_mut(&mut **provider)
@@ -17062,11 +17113,11 @@ pub async fn github_batch_upload(
             .get("remotePath")
             .and_then(|v| v.as_str())
             .ok_or("Each file must have a 'remotePath'")?;
+        let clean_path = remote_path.trim_start_matches('/');
+        state.guard_write_past_overlay("Upload", &[&format!("/{clean_path}")])?;
         let data = tokio::fs::read(local_path)
             .await
             .map_err(|e| format!("Failed to read {}: {}", local_path, e))?;
-        let clean_path = remote_path.trim_start_matches('/');
-        state.guard_no_raw_crypt_write_outside("Upload", &[&format!("/{clean_path}")])?;
         additions.push((clean_path.to_string(), data));
     }
 
@@ -17094,7 +17145,7 @@ pub async fn github_batch_delete(
     let provider = provider_guard
         .as_mut()
         .ok_or_else(|| "Not connected to any provider".to_string())?;
-    if !is_plain_github_provider(provider.as_mut()) {
+    if provider.provider_type() != ProviderType::GitHub {
         return Err("This operation is only available for GitHub".to_string());
     }
     let github = crate::crypt_overlay_provider::concrete_provider_mut(&mut **provider)
@@ -17102,6 +17153,10 @@ pub async fn github_batch_delete(
         .downcast_mut::<crate::providers::github::GitHubProvider>()
         .ok_or_else(|| "Failed to access GitHub provider".to_string())?;
 
+    for path in &paths {
+        let path = format!("/{}", path.trim_start_matches('/'));
+        state.guard_names_past_overlay("Delete", &[&path])?;
+    }
     let deletions: Vec<String> = paths
         .iter()
         .map(|p| p.trim_start_matches('/').to_string())
@@ -26108,7 +26163,9 @@ mod tests {
                         provider_apply_crypt_overlay_inner(&state, unlock.take().unwrap()).await;
                 }
                 "view-only lock" => {
-                    provider_lock_crypt_overlay(app.state()).await.unwrap();
+                    provider_lock_crypt_overlay(app.state(), None)
+                        .await
+                        .unwrap();
                 }
                 _ => {
                     clear_crypt_overlay_with_wait(&state, true, None, Duration::from_secs(1), None)
@@ -34663,6 +34720,8 @@ mod closed_overlay_folder_tests {
         let ask = ".guard_no_raw_crypt_write_outside(";
         let agent_ask = "Self::guard_raw_write(app, ";
         let tools_ask = "guard_no_raw_crypt_write(&state, ";
+        let past = ".guard_write_past_overlay(";
+        let names = ".guard_names_past_overlay(";
         for (source, road, guard, write) in [
             (
                 commands,
@@ -34699,26 +34758,38 @@ mod closed_overlay_folder_tests {
             (
                 commands,
                 "pub async fn zoho_create_native_document(",
-                ask,
+                past,
                 ".create_native_document(",
             ),
             (
                 commands,
                 "pub async fn filelu_remote_url_upload(",
-                ask,
+                past,
                 ".remote_url_upload(",
             ),
             (
                 commands,
                 "pub async fn gitlab_batch_upload(",
-                ask,
-                "actions.push(",
+                past,
+                ".exists(",
             ),
             (
                 commands,
                 "pub async fn github_batch_upload(",
-                ask,
-                "additions.push(",
+                past,
+                "tokio::fs::read(",
+            ),
+            (
+                commands,
+                "pub async fn gitlab_batch_delete(",
+                names,
+                ".commit_actions_pub(",
+            ),
+            (
+                commands,
+                "pub async fn github_batch_delete(",
+                names,
+                ".batch_upload(",
             ),
             (
                 include_str!("provider_bulk_commands.rs"),
@@ -34790,6 +34861,235 @@ mod closed_overlay_folder_tests {
                 "{road} writes without asking"
             );
         }
+    }
+
+    /// The view-only lock waits for the transfers: one asked for a connection
+    /// that is gone by then does not lock the next.
+    #[tokio::test]
+    async fn a_view_lock_asked_for_another_connection_locks_nothing() {
+        use tauri::Manager;
+        let (_server, state) = session().await;
+        unlock(&state).await;
+        let target = state.gui_target_epoch.load(Ordering::SeqCst);
+        let app = tauri::test::mock_app();
+        app.manage(state);
+        let state = app.state::<ProviderState>();
+        let error = provider_lock_crypt_overlay(app.state(), Some(target + 1))
+            .await
+            .unwrap_err();
+        assert!(error.contains(CONNECTION_CHANGED_MARKER), "{error}");
+        assert!(
+            state.overlay_wrapped.load(Ordering::SeqCst),
+            "it was locked"
+        );
+        provider_lock_crypt_overlay(app.state(), Some(target))
+            .await
+            .unwrap();
+        assert!(!state.overlay_wrapped.load(Ordering::SeqCst));
+    }
+
+    /// A command that takes the provider under the overlay says how it spares
+    /// the encrypted folder, or is on the list of those that put neither
+    /// content nor names among the files. A new one is on neither, and fails
+    /// here until somebody has looked.
+    #[test]
+    fn every_command_that_goes_past_the_overlay_is_looked_at() {
+        // Lists, trash, versions, notes, comments, tags, releases, settings
+        // and sharing of a file that is there; and `filelu_clone_file`, a copy
+        // of what the server holds, under its name there.
+        let looked_at = "
+            azure_list_deleted_blobs azure_set_blob_tier azure_undelete_blob b2_list_hidden
+            b2_permanent_delete b2_restore_hidden box_add_collaboration box_add_comment
+            box_delete_comment box_list_collaborations box_list_comments box_list_folder_locks
+            box_list_trash box_lock_folder box_permanent_delete box_remove_collaboration
+            box_remove_watermark box_restore_from_trash box_set_tags box_set_watermark
+            box_trash_files box_unlock_folder dropbox_account_type dropbox_list_trash
+            dropbox_permanent_delete dropbox_restore_from_trash filelu_clone_file
+            filelu_list_deleted filelu_permanent_delete filelu_restore_file
+            filelu_set_file_password filelu_set_file_privacy filelu_set_folder_password
+            filelu_set_folder_settings filen_get_auth_version filen_notes_archive
+            filen_notes_change_type filen_notes_create filen_notes_delete filen_notes_edit_content
+            filen_notes_edit_title filen_notes_get_content filen_notes_history
+            filen_notes_history_restore filen_notes_list filen_notes_restore filen_notes_tag_note
+            filen_notes_tags_create filen_notes_tags_delete filen_notes_tags_list
+            filen_notes_tags_rename filen_notes_toggle_favorite filen_notes_toggle_pinned
+            filen_notes_trash filen_notes_untag_note gitlab_create_merge_request
+            gitlab_create_release gitlab_delete_release gitlab_delete_release_asset
+            gitlab_download_release_asset gitlab_get_info gitlab_get_web_url gitlab_list_branches
+            gitlab_list_release_assets gitlab_list_releases gitlab_read_file
+            gitlab_upload_release_asset google_drive_add_comment google_drive_delete_comment
+            google_drive_list_comments google_drive_list_trash google_drive_permanent_delete
+            google_drive_restore_from_trash google_drive_set_starred internxt_list_trash
+            jottacloud_empty_trash jottacloud_list_trash jottacloud_permanent_delete
+            jottacloud_restore_from_trash kdrive_empty_trash kdrive_list_trash
+            kdrive_permanently_delete_trash kdrive_restore_from_trash mega_list_trash
+            mega_permanent_delete mega_restore_from_trash onedrive_list_trash
+            onedrive_permanent_delete onedrive_restore_from_trash opendrive_empty_trash
+            opendrive_list_trash opendrive_permanent_delete opendrive_restore_from_trash
+            pcloud_empty_trash pcloud_list_trash pcloud_permanently_delete_trash
+            pcloud_restore_from_trash provider_bucket_encryption s3_change_storage_class
+            s3_delete_object_tags s3_empty_trash s3_get_object_tags s3_glacier_restore
+            s3_list_trash s3_restore_from_trash s3_set_object_tags yandex_empty_trash
+            yandex_list_trash yandex_permanent_delete yandex_restore_from_trash
+            zoho_delete_share_link zoho_get_file_share_links zoho_list_trash zoho_permanent_delete
+            zoho_restore_from_trash
+        ";
+        let looked_at: std::collections::HashSet<_> = looked_at.split_whitespace().collect();
+        let (commands, _) = include_str!("provider_commands.rs")
+            .split_once("\nmod tests {")
+            .unwrap();
+        let mut found = 0;
+        for item in commands
+            .split("\n}\n")
+            .filter(|item| item.contains("concrete_provider_mut("))
+        {
+            let head = item
+                .lines()
+                .rfind(|line| line.contains("fn ") && !line.starts_with([' ', '/']))
+                .unwrap_or_else(|| panic!("not in a function: {item}"));
+            let name = head.split_once("fn ").unwrap().1;
+            let name = name.split(['(', '<']).next().unwrap();
+            found += 1;
+            let spares = [
+                "guard_write_past_overlay(",
+                "guard_names_past_overlay(",
+                // The name on the server, encrypted.
+                "physical_write_path(",
+                // Refused, or done otherwise, with an overlay on it.
+                "is_plain_github_provider(",
+            ];
+            assert!(
+                looked_at.contains(name) || spares.iter().any(|spare| item.contains(spare)),
+                "{name} goes past the overlay and does not spare the encrypted folder"
+            );
+        }
+        assert!(found > 100, "setup: only {found} commands were read");
+    }
+
+    /// The commands that write on the provider under the overlay, run with the
+    /// overlay open: in its folder they are refused before they do anything,
+    /// outside they go on, to an error that is not the refusal.
+    #[tokio::test]
+    async fn a_command_that_goes_past_an_open_overlay_does_not_write_in_its_folder() {
+        use crate::crypt_overlay_provider::{CryptOverlayProvider, OverlayKeys};
+        use tauri::Manager;
+        async fn opened<P: StorageProvider + 'static>(
+            provider: P,
+        ) -> tauri::App<tauri::test::MockRuntime> {
+            let keys = OverlayKeys::AeroCrypt {
+                master_key: [7; 32],
+                config: crate::aerocrypt::overlay::OverlayConfig::v3_bootstrap([9; 32]),
+            };
+            let state = ProviderState::new();
+            *state.provider.lock().await = Some(Box::new(CryptOverlayProvider::new(
+                Box::new(provider),
+                keys.clone(),
+                IN,
+            )));
+            state.store_overlay_key_cache(keys, IN.to_string(), "aerocrypt".to_string());
+            state.active_crypt_overlay.store(true, Ordering::SeqCst);
+            state.overlay_wrapped.store(true, Ordering::SeqCst);
+            assert!(
+                state
+                    .guard_no_raw_crypt_write_outside("Upload", &["/Docs/Vault/x.txt"])
+                    .is_ok(),
+                "setup: the overlay is not open"
+            );
+            let app = tauri::test::mock_app();
+            app.manage(state);
+            app
+        }
+        let refused = |error: String| error.contains("without encryption");
+
+        let app = opened(crate::providers::filelu::FileLuProvider::new(
+            crate::providers::types::FileLuConfig {
+                api_key: secrecy::SecretString::from("synthetic".to_string()),
+                initial_path: None,
+            },
+        ))
+        .await;
+        for (dest, inside) in [
+            ("/Docs/Vault/sub", true),
+            (IN, true),
+            ("", true),
+            ("/Docs", false),
+            ("/", false),
+        ] {
+            // Not connected: past the guard it ends there, without a request.
+            let url = "https://example.invalid/x".to_string();
+            let error = filelu_remote_url_upload(app.state(), url, dest.into())
+                .await
+                .unwrap_err();
+            assert_eq!(refused(error), inside, "FileLu, {dest}");
+        }
+
+        let app = opened(
+            crate::providers::zoho_workdrive::ZohoWorkdriveProvider::new(
+                crate::providers::zoho_workdrive::ZohoWorkdriveConfig::new("id", "secret", "us"),
+            ),
+        )
+        .await;
+        for (folder, inside) in [(IN, true), ("", true), ("/Plain", false), ("/", false)] {
+            // Not a type of document: past the guard it ends there.
+            let error =
+                zoho_create_native_document(app.state(), "x".into(), "none".into(), folder.into())
+                    .await
+                    .unwrap_err();
+            assert_eq!(refused(error), inside, "Zoho, {folder:?}");
+        }
+
+        let gitlab = opened(
+            crate::providers::gitlab::GitLabProvider::new(crate::providers::gitlab::GitLabConfig {
+                token: "synthetic".into(),
+                api_base: "http://127.0.0.1:9/api/v4".into(),
+                project_path: "o%2Fr".into(),
+                branch: "main".into(),
+                initial_path: None,
+                accept_invalid_certs: false,
+            })
+            .unwrap(),
+        )
+        .await;
+        let (github, _) =
+            crate::providers::github::GitHubProvider::on_main_and_on_its_working_branch_for_test();
+        let github = opened(github).await;
+        for (remote, inside) in [
+            ("/Docs/Vault/x.txt", true),
+            ("Docs/Vault/x.txt", true),
+            ("/Plain/x.txt", false),
+        ] {
+            // No such local file: past the guard it ends there.
+            let files = vec![serde_json::json!({ "localPath": "", "remotePath": remote })];
+            let error = gitlab_batch_upload(gitlab.state(), files.clone(), "m".into(), None)
+                .await
+                .unwrap_err();
+            assert_eq!(refused(error), inside, "GitLab, {remote}");
+            let error = github_batch_upload(github.state(), files, "m".into(), None)
+                .await
+                .unwrap_err();
+            assert_eq!(refused(error), inside, "GitHub, {remote}");
+            if inside {
+                let paths = vec!["/Plain/x.txt".to_string(), remote.to_string()];
+                let error = gitlab_batch_delete(gitlab.state(), paths.clone(), "m".into(), None)
+                    .await
+                    .unwrap_err();
+                assert!(refused(error), "GitLab delete, {remote}");
+                let error = github_batch_delete(github.state(), paths, "m".into(), None)
+                    .await
+                    .unwrap_err();
+                assert!(refused(error), "GitHub delete, {remote}");
+            }
+        }
+        // Closed, the page shows the server's own names, and a delete of them
+        // is the one asked for.
+        let state = github.state::<ProviderState>();
+        state.overlay_wrapped.store(false, Ordering::SeqCst);
+        assert!(state
+            .guard_names_past_overlay("Delete", &["/Docs/Vault/x.txt"])
+            .is_ok());
+        assert!(state
+            .guard_write_past_overlay("Upload", &["/Docs/Vault/x.txt"])
+            .is_err());
     }
 }
 

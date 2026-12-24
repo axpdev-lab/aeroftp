@@ -4,6 +4,9 @@
 import { transformWithOxc } from 'vite';
 import { describe, expect, it, vi } from 'vitest';
 import app from '../App.tsx?raw';
+import { LOCAL, REMOTE, fixture, local } from '../components/appTransfers.testkit';
+import aeroDialog from '../components/AeroCryptUnlock.tsx?raw';
+import rcloneDialog from '../components/RcloneCryptUnlock.tsx?raw';
 import { isWithinCryptScope, knownCryptScope, resolveBoundCryptScope } from './cryptScope';
 
 // The backend remembers where a closed encrypted folder is and refuses the
@@ -44,26 +47,141 @@ function backend(closed: string | null = null) {
 const SETTLE = 'await new Promise((done) => setTimeout(done, 0));';
 const shut = ['/B', '/B/docs/x', '/plain/x'];
 
-describe('a lock that wipes the keys', () => {
-    const LOCK = part('  const lockCryptOverlay = () => ', '  // Right-click the crypt overlay badge');
-    const names = (invoke: unknown, notify: object = {}) => ({ invoke, notify, activeBoundRemoteScope: '/B', humanLog: { logRaw: vi.fn() }, t: (key: string) => key });
+const APP_LOCK = part('  const cryptLockInFlightRef = ', '  // Right-click the crypt overlay badge');
+const TOGGLE = part('  const toggleActiveCryptOverlay = () => {', '    // LT2b: auto-unlock already failed');
+
+describe('a lock of the open overlay', () => {
     const dialogs = [0, 1].map((n) => {
-        const first = app.indexOf('            onLocked={() => {');
-        const at = n ? app.indexOf('            onLocked={() => {', first + 1) : first;
-        return `const press = ${part('onLocked={', '\n            }}\n', at).slice('onLocked={'.length)}\n};`;
+        const first = app.indexOf('            onLocked={');
+        const at = n ? app.indexOf('            onLocked={', first + 1) : first;
+        return `const press = ${part('onLocked={', '}\n', at).slice('onLocked={'.length)};`;
     });
-    it.each([
-        ['the badge menu', 'const press = hardLockActiveCryptOverlay;'], ['the rclone crypt dialog', dialogs[0]], ['the AeroCrypt dialog', dialogs[1]],
-    ])('from %s leaves the folder closed and the others writable, in one step', async (_, press) => {
-        const { state, invoke } = backend();
-        await run(`${LOCK}\n${press}`, `press(); ${SETTLE}`, { ...names(invoke), setTimeout });
-        expect(shut.map(state.refuses)).toEqual([true, true, false]);
-        expect(invoke.mock.calls).toEqual([['provider_clear_crypt_overlay', { full: true, lockedScope: '/B' }]]);
-    });
-    it('says it when the backend could not', async () => {
+    const wipes = [
+        ['the badge menu', part('action: () => void hardLock', ',\n').replace('action:', 'const press =')],
+        ['the rclone crypt dialog', dialogs[0]],
+        ['the AeroCrypt dialog', dialogs[1]],
+    ];
+    const all = [...wipes, ['the overlay toggle', `${TOGGLE} };\nconst press = toggleActiveCryptOverlay;`]];
+
+    /** The page with the overlay of tab `a` open, and a lock whose answer the test gives. */
+    function page(answer: () => Promise<unknown> = async () => 5) {
+        const { state, invoke: known } = backend();
+        const live = { tab: 'a', locks: [] as unknown[][] };
+        const invoke = vi.fn(async (command: string, args?: { lockedScope?: string }) => {
+            if (command === 'provider_gui_target_epoch') return 4;
+            live.locks.push([command, args]);
+            await answer();
+            return known(command, args);
+        });
+        const shown = { setAeroCryptVaultId: vi.fn(), setRcloneCryptVaultId: vi.fn(), setCryptOverlayOwner: vi.fn(), loadRemoteFiles: vi.fn(async () => undefined) };
+        const lockSessionCryptOverlay = vi.fn();
+        const logRaw = vi.fn();
         const notify = { error: vi.fn() };
-        await run(LOCK, 'await lockCryptOverlay();', names(async () => { throw 'still in progress'; }, notify));
-        expect(notify.error).toHaveBeenCalledExactlyOnceWith('common.error', 'still in progress');
+        const scope = {
+            invoke, notify, ...shown, lockSessionCryptOverlay, humanLog: { logRaw }, t: (key: string) => key, setTimeout,
+            activeBoundRemoteScope: '/B', activeSessionId: 'a', latestActiveSessionId: () => live.tab, sessions: [{ id: 'a', cryptOverlayKind: 'aerocrypt' }],
+            aeroCryptVaultId: 'v', quotaConnectionRef: { current: 1 }, useRef: <T,>(current: T) => ({ current }), overlayBadgeDecrypting: false,
+            captureGuiTarget: async (check: () => void) => { check(); return invoke('provider_gui_target_epoch'); }, QueuedTargetChangedError: Error,
+        };
+        const says = () => [shown.setAeroCryptVaultId, shown.setRcloneCryptVaultId, shown.setCryptOverlayOwner, lockSessionCryptOverlay, logRaw].map((fn) => fn.mock.calls.length);
+        return { state, scope, live, shown, says, notify, lockSessionCryptOverlay };
+    }
+    const press = (source: string, on: ReturnType<typeof page>, then = SETTLE) => run(`${APP_LOCK}\n${source}`, `const answer = press(); ${then}\nreturn answer;`, on.scope);
+
+    it.each(wipes)('from %s leaves the folder closed and the others writable, in one step', async (_, source) => {
+        const on = page();
+        await press(source, on);
+        expect(shut.map(on.state.refuses)).toEqual([true, true, false]);
+        expect(on.live.locks).toEqual([['provider_clear_crypt_overlay', { full: true, lockedScope: '/B', expectedGuiTarget: 4 }]]);
+    });
+    it('from the toggle keeps the keys', async () => {
+        const on = page();
+        await press(all[3][1], on);
+        expect(on.live.locks).toEqual([['provider_lock_crypt_overlay', { expectedGuiTarget: 4 }]]);
+    });
+    it.each(all)('from %s says it is locked once the backend has done it', async (_, source) => {
+        let done = () => {};
+        const on = page(() => new Promise<void>((resolve) => { done = resolve; }));
+        const pressed = press(source, on, '');
+        await vi.waitFor(() => expect(on.live.locks).toHaveLength(1));
+        expect(on.says()).toEqual([0, 0, 0, 0, 0]);
+        done();
+        await pressed;
+        await vi.waitFor(() => expect(on.shown.loadRemoteFiles).toHaveBeenCalledOnce());
+        expect(on.says()).toEqual([1, 1, 1, 1, 1]);
+        expect(on.notify.error).not.toHaveBeenCalled();
+    });
+    it.each(all)('from %s that the backend gives up on leaves it open, and shows why', async (_, source) => {
+        const on = page(async () => { throw 'still in progress'; });
+        await press(source, on);
+        expect(on.says()).toEqual([0, 0, 0, 0, 0]);
+        expect(on.notify.error).toHaveBeenCalledExactlyOnceWith('common.error', 'still in progress');
+    });
+    it('pressed twice asks once', async () => {
+        const on = page();
+        await press('const press = () => { void hardLockActiveCryptOverlay(); return hardLockActiveCryptOverlay(); };', on);
+        expect(on.live.locks).toHaveLength(1);
+    });
+    it('that ends on another tab locks its own, and leaves what is shown', async () => {
+        const on = page(async () => { on.live.tab = 'b'; });
+        await press(wipes[0][1], on);
+        expect(on.lockSessionCryptOverlay).toHaveBeenCalledExactlyOnceWith({ sessionId: 'a' });
+        expect(on.says()).toEqual([0, 0, 0, 1, 1]);
+        expect(on.shown.loadRemoteFiles).not.toHaveBeenCalled();
+    });
+
+    it.each([['rclone crypt', rcloneDialog], ['AeroCrypt', aeroDialog]])('keeps the %s dialog as it is until the overlay is locked', async (_, source) => {
+        const from = source.indexOf('    const handleLock = async () => {');
+        const handleLock = source.slice(from, source.indexOf('\n    };\n', from));
+        for (const locked of [false, true]) {
+            const clearSensitiveState = vi.fn();
+            const releaseToolVault = vi.fn();
+            const onLocked = vi.fn(async () => { expect(clearSensitiveState).not.toHaveBeenCalled(); return locked; });
+            await run(`${handleLock}\n};`, 'await handleLock();', { vaultInfo: {}, loading: false, onLocked, clearSensitiveState, releaseToolVault, setLoading: vi.fn() });
+            expect(onLocked).toHaveBeenCalledOnce();
+            expect(clearSensitiveState).toHaveBeenCalledTimes(locked ? 1 : 0);
+            if (!locked) expect(releaseToolVault).not.toHaveBeenCalled();
+        }
+    });
+});
+
+describe('many files at once on GitHub or GitLab with the overlay open', () => {
+    // Their one commit writes on the server past the overlay: in its folder
+    // the files go one at a time, through it.
+    const files = [local('a.txt'), local('b.txt')];
+    it.each([
+        ['github', REMOTE, ['provider_upload_file', 'provider_upload_file']],
+        ['gitlab', REMOTE, ['provider_upload_file', 'provider_upload_file']],
+        ['github', '/elsewhere', ['github_batch_upload']],
+        ['gitlab', '/elsewhere', ['gitlab_batch_upload']],
+        ['github', undefined, ['github_batch_upload']],
+    ] as const)('%s, encrypted folder %s: the upload', async (protocol, openCryptFolder, sent) => {
+        const f = fixture({ protocol, openCryptFolder, folders: { [LOCAL]: files } });
+        await f.drop(files, false, REMOTE, 'local');
+        expect(f.invoke.mock.calls.map(([command]) => command).filter((command) => command.includes('upload'))).toEqual(sent);
+        expect(f.written()).toEqual([`${REMOTE}/a.txt`, `${REMOTE}/b.txt`]);
+        expect(f.notify.error).not.toHaveBeenCalled();
+    });
+
+    const DELETE = part('  const deleteMultipleRemoteFiles = withBatchLatch(', '\n  // Moving local items to the trash');
+    const IN_FOLDER = part('  const inOpenCryptFolder = ', '\n\n');
+    it.each([
+        ['github', '/B', ['provider_delete_file', 'provider_delete_dir']],
+        ['gitlab', '/B', ['provider_delete_file', 'provider_delete_dir']],
+        ['github', '/elsewhere', ['github_batch_delete', 'provider_delete_dir']],
+        ['gitlab', '/elsewhere', ['gitlab_batch_delete', 'provider_delete_dir']],
+        ['github', null, ['github_batch_delete', 'provider_delete_dir']],
+    ])('%s, encrypted folder %s: the delete', async (protocol, open, sent) => {
+        const invoke = vi.fn(async (_command: string, _args?: unknown): Promise<unknown> => undefined);
+        const remoteFiles = [{ name: 'a.txt', path: '/B/a.txt', is_dir: false }, { name: 'sub', path: '/B/sub', is_dir: true }];
+        await run(`${IN_FOLDER}\n${DELETE}`, 'await deleteMultipleRemoteFiles();', {
+            invoke, remoteFiles, confirmBeforeDelete: false, currentRemotePath: '/B', selectedRemoteFiles: new Set(['a.txt', 'sub']), liveConnectionParams: { protocol },
+            isWithinCryptScope, activeBoundRemoteScope: open, rawActiveCryptOverlay: () => (open === null ? null : { vaultId: 'v' }),
+            withBatchLatch: <T,>(fn: T) => fn, remoteActionGuard: () => () => undefined, usesProviderApi: () => true, requestGitHubBatchCommitMessage: async () => 'm', resolveGuiTarget: async () => 4,
+            stopCountRef: { current: 0 }, batchCancelledRef: { current: false }, cancelLevelRef: { current: 0 }, deleteGesturesRef: { current: [] },
+            aeroVaultOverlaySession: null, humanLog: { logStart: () => 'log', updateEntry: vi.fn() }, notify: { error: vi.fn(), success: vi.fn() }, QueuedTargetChangedError: Error,
+        });
+        expect(invoke.mock.calls.map(([command]) => command).filter((command) => command.includes('delete'))).toEqual(sent);
     });
 });
 
@@ -77,15 +195,38 @@ describe('a connection that opens outside the encrypted folder of its profile', 
         ['a saved provider with a sign-in page', `${part(VAULTS, 'const listedPath = ', at[2])} }`],
         ['a saved server', `{ ${part(VAULTS, 'if (overlayHint && overlaySavedId && !overlayHint.opensOutside) {', at[3])}`],
     ];
-    const connect = async (block: string, opensOutside: boolean) => {
-        const { state, invoke } = backend();
-        const hint = { kind: 'aerocrypt', anchor: '/B', opensOutside, loginFolder: null };
-        await run(`${CLOSE}\n${block}`, SETTLE, {
-            invoke, knownCryptScope, overlayHint: hint, savedOverlayHint: hint, overlaySavedId: 'p', savedOverlaySavedId: 'p', overlayReloadedVaultRef: {}, overlaySuppressedRef: {}, setTimeout,
-            connectPhase: 3, remoteConnectPhaseVersionRef: { current: 3 }, connectScope: { step: (work: () => Promise<unknown>) => work() },
+    const connect = async (block: string, opensOutside: boolean, closing: (phase: { current: number }) => Promise<void> = async () => {}) => {
+        const { state, invoke: known } = backend();
+        const phase = { current: 3 };
+        const invoke = vi.fn(async (command: string, args?: { lockedScope?: string }) => {
+            if (command === 'provider_arm_crypt_capability') await closing(phase);
+            return known(command, args);
         });
-        return { state, invoke };
+        const goesOn = vi.fn();
+        const hint = { kind: 'aerocrypt', anchor: '/B', opensOutside, loginFolder: null };
+        await run(`${CLOSE}\n${block}`, `goesOn(); ${SETTLE}`, {
+            goesOn, connectEpoch: 1, connectAbortEpochRef: { current: 1 }, invoke, knownCryptScope, overlayHint: hint, savedOverlayHint: hint, overlaySavedId: 'p', savedOverlaySavedId: 'p', overlayReloadedVaultRef: {}, overlaySuppressedRef: {}, setTimeout,
+            connectPhase: 3, remoteConnectPhaseVersionRef: phase, connectScope: { step: (work: () => Promise<unknown>) => work() },
+        });
+        return { state, invoke, goesOn };
     };
+    it.each(connects)('goes on once that folder is closed (%s)', async (_, block) => {
+        let closed = () => {};
+        const closing = vi.fn(() => new Promise<void>((resolve) => { closed = resolve; }));
+        const over = vi.fn();
+        const connecting = connect(block, true, closing).then(over);
+        await vi.waitFor(() => expect(closing).toHaveBeenCalledOnce());
+        await new Promise((done) => setTimeout(done, 5));
+        expect(over).not.toHaveBeenCalled();
+        closed();
+        await connecting;
+        expect(over.mock.calls[0][0].goesOn).toHaveBeenCalledOnce();
+    });
+    // The saved ones have it from their `connectScope.step`.
+    it.each(connects.slice(0, 2))('stops there when another connection took its place meanwhile (%s)', async (_, block) => {
+        const { goesOn } = await connect(block, true, async (phase) => { phase.current++; });
+        expect(goesOn).not.toHaveBeenCalled();
+    });
     it.each(connects)('closes that folder until it is entered (%s)', async (_, block) => {
         const { state, invoke } = await connect(block, true);
         expect(shut.map(state.refuses)).toEqual([true, true, false]);
