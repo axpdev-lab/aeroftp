@@ -17122,7 +17122,7 @@ async fn cmd_aerocloud_sync(cli: &Cli, dry_run: bool, format: OutputFormat) -> i
     // Delegate the connect->wrap->sync to the single shared helper
     // (cloud_service::sync_one_config). This removes the duplication with
     // perform_background_sync_inner and prepares for multi-pair.
-    let result = cloud_service::sync_one_config(config, Some(&store), None, dry_run).await;
+    let result = cloud_service::sync_one_config(config, Some(&store), None, dry_run, None).await;
 
     match result {
         Ok(r) => {
@@ -17658,7 +17658,8 @@ async fn cmd_aerocloud_pair(cli: &Cli, command: &PairCommands, format: OutputFor
                 }
                 // also carry last_sync? already in to_
                 // sync
-                match cloud_service::sync_one_config(cfg, Some(&store), None, *dry_run).await {
+                match cloud_service::sync_one_config(cfg, Some(&store), None, *dry_run, None).await
+                {
                     Ok(r) => {
                         let err_count = r.errors.len();
                         // aggregate

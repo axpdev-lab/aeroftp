@@ -28495,13 +28495,7 @@ async fn pause_aerocloud(app: AppHandle) -> Result<CloudConfig, String> {
     // stop_background_sync left the tray on its idle icon; paused has its own.
     tray_badge::update_tray_badge(&app, tray_badge::TrayBadgeState::Paused);
 
-    let _ = app.emit(
-        "cloud-sync-status",
-        serde_json::json!({
-            "status": "paused",
-            "message": "AeroCloud paused"
-        }),
-    );
+    emit_stop_status(&app, "paused", "AeroCloud paused");
 
     info!("AeroCloud paused");
     Ok(config)
@@ -28633,13 +28627,7 @@ async fn disable_aerocloud(app: AppHandle) -> Result<(), String> {
     end_setup().map_err(refused)?;
     tray_badge::set_tray_cloud_actions_enabled(&app, false);
 
-    let _ = app.emit(
-        "cloud-sync-status",
-        serde_json::json!({
-            "status": "disabled",
-            "message": "AeroCloud disabled"
-        }),
-    );
+    emit_stop_status(&app, "disabled", "AeroCloud disabled");
 
     info!("AeroCloud disabled and configuration reset");
     Ok(())
@@ -28891,7 +28879,12 @@ async fn trigger_cloud_sync(
     app: AppHandle,
     _state: tauri::State<'_, AppState>,
 ) -> Result<String, String> {
+    // Before the config is read: a stop between the two counts.
+    let stopped = stopped_after_now();
     let config = cloud_config::load_cloud_config();
+    let running = config.clone();
+    let stop: cloud_service::StopSignal =
+        Arc::new(move || stopped() || !main_setup_is_on(&running));
 
     info!("AeroCloud: manual sync started");
     info!(
@@ -28920,7 +28913,8 @@ async fn trigger_cloud_sync(
     // "Sync now" is a full scan, which `sync_one_config` records for the
     // background scheduler under the key of the folder it opened.
     let result =
-        cloud_service::sync_one_config(cfg, store.as_ref(), Some(app.clone()), false).await;
+        cloud_service::sync_one_config(cfg, store.as_ref(), Some(app.clone()), false, Some(stop))
+            .await;
 
     match result {
         Ok(result) => {
@@ -29037,6 +29031,38 @@ static BACKGROUND_SYNC_STOP_EPOCH: std::sync::atomic::AtomicU64 =
 fn note_background_sync_stop() -> u64 {
     BACKGROUND_SYNC_STOP_EPOCH.fetch_add(1, Ordering::SeqCst) + 1
 }
+
+/// Whether AeroCloud was stopped (Stop, Pause, Disable) after this call, for a
+/// "Sync now": it runs outside the background worker, whose token does not
+/// cover it.
+fn stopped_after_now() -> impl Fn() -> bool + Send + Sync {
+    let epoch = BACKGROUND_SYNC_STOP_EPOCH.load(Ordering::SeqCst);
+    move || BACKGROUND_SYNC_STOP_EPOCH.load(Ordering::SeqCst) != epoch
+}
+
+/// Whether the main configuration is still on, in the setup `running` was read
+/// from. One that cannot be read does not say so.
+fn main_setup_is_on(running: &CloudConfig) -> bool {
+    cloud_config::load_cloud_config_strict().is_ok_and(|now| {
+        now.enabled && now.setup_id == running.setup_id && now.local_folder == running.local_folder
+    })
+}
+
+/// [`main_setup_is_on`] for a configuration of [`enabled_cloud_configs`]: the
+/// folder pair it is, when there are pairs. Turning one off stops no worker, so
+/// a cycle that runs asks here.
+fn pair_setup_is_on(running: &CloudConfig) -> bool {
+    match cloud_pairs::load_cloud_pairs_config_strict() {
+        Ok(list) if list.pairs.is_empty() => main_setup_is_on(running),
+        Ok(list) => list.pairs.iter().any(|now| {
+            now.enabled
+                && now.setup_id == running.setup_id
+                && now.local_path == running.local_folder
+        }),
+        Err(_) => false,
+    }
+}
+
 /// Epoch seconds of last completed sync (shared between manual + background)
 static LAST_SYNC_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -29205,11 +29231,67 @@ fn mark_scheduled_tick_done() {
     }
 }
 
-/// Report a visible background cycle: log, badges, tray, events.
+/// The `cloud-sync-status` a cycle ends with, and its tray icon. A pause or a
+/// Disable that came while it ran is on file and stays on screen, and a stopped
+/// worker is not `active`.
+fn cycle_end_status(stopped: bool, failed: bool) -> (&'static str, tray_badge::TrayBadgeState) {
+    match settled_stop_status() {
+        Some(settled) => settled,
+        None if failed => ("error", tray_badge::TrayBadgeState::Error),
+        None if stopped => ("idle", tray_badge::TrayBadgeState::Default),
+        None => ("active", tray_badge::TrayBadgeState::Default),
+    }
+}
+
+/// What a Pause or a Disable on file shows. `None` when AeroCloud is on, or
+/// when the file does not say.
+fn settled_stop_status() -> Option<(&'static str, tray_badge::TrayBadgeState)> {
+    let config = cloud_config::load_cloud_config_strict().ok()?;
+    if !config.enabled {
+        let pairs = cloud_pairs::load_cloud_pairs_config_strict().ok()?;
+        return (!pairs.pairs.iter().any(|pair| pair.enabled))
+            .then_some(("disabled", tray_badge::TrayBadgeState::Default));
+    }
+    config
+        .paused
+        .then_some(("paused", tray_badge::TrayBadgeState::Paused))
+}
+
+/// Emit the status of a Pause or a Disable. The cycle it stopped may still be
+/// finishing its transfers: the event says so (`finishing`), and is sent again
+/// without it once they are done.
+fn emit_stop_status(app: &AppHandle, status: &'static str, message: &'static str) {
+    let finishing = SYNC_IN_PROGRESS.load(Ordering::SeqCst);
+    let _ = app.emit(
+        "cloud-sync-status",
+        serde_json::json!({ "status": status, "message": message, "finishing": finishing }),
+    );
+    if !finishing {
+        return;
+    }
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        while SYNC_IN_PROGRESS.load(Ordering::SeqCst) {
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+        // Resumed or set up again meanwhile: that event is the current one.
+        if let Some((status, badge)) = settled_stop_status() {
+            tray_badge::update_tray_badge(&app, badge);
+            let _ = app.emit(
+                "cloud-sync-status",
+                serde_json::json!({ "status": status, "message": "AeroCloud stopped" }),
+            );
+        }
+    });
+}
+
+/// Report a visible background cycle: log, badges, tray, events. `stopped`:
+/// the worker was asked to stop while it ran.
 async fn finish_background_cycle(
     app: Option<&AppHandle>,
     config: &cloud_config::CloudConfig,
     result: &cloud_service::SyncOperationResult,
+    stopped: bool,
 ) {
     if !result.errors.is_empty() {
         warn!(
@@ -29250,19 +29332,13 @@ async fn finish_background_cycle(
     }
 
     if let Some(app) = app {
-        tray_badge::update_tray_badge(
-            app,
-            if result.errors.is_empty() {
-                tray_badge::TrayBadgeState::Default
-            } else {
-                tray_badge::TrayBadgeState::Error
-            },
-        );
+        let (status, badge) = cycle_end_status(stopped, !result.errors.is_empty());
+        tray_badge::update_tray_badge(app, badge);
 
         let _ = app.emit(
             "cloud-sync-status",
             serde_json::json!({
-                "status": if result.errors.is_empty() { "active" } else { "error" },
+                "status": status,
                 "message": format!("Synced: ↑{} ↓{}", result.uploaded, result.downloaded)
             }),
         );
@@ -29638,6 +29714,22 @@ async fn background_sync_worker(app: Option<AppHandle>) {
 
                 for (cfg, run) in &mut runs {
                     let key = pair_key(cfg);
+                    let stop: cloud_service::StopSignal = {
+                        let (token, running) = (stop_token.clone(), cfg.clone());
+                        Arc::new(move || token.is_cancelled() || !pair_setup_is_on(&running))
+                    };
+                    // Stopped, or this pair turned off, during the pair before:
+                    // it does not start. Its changes stay in the backlog, and
+                    // its scan in the ledger for the next start.
+                    if !matches!(run, PairRun::Settled | PairRun::Idle) && stop() {
+                        if matches!(run, PairRun::Full) && stop_token.is_cancelled() {
+                            ledger().request_full_scan(
+                                &key,
+                                "AeroCloud was stopped before its full scan",
+                            );
+                        }
+                        *run = PairRun::Idle;
+                    }
                     let started = tokio::time::Instant::now().into_std();
                     let outcome = match std::mem::replace(run, PairRun::Settled) {
                         PairRun::Full => {
@@ -29645,6 +29737,7 @@ async fn background_sync_worker(app: Option<AppHandle>) {
                                 cfg.clone(),
                                 store.as_ref(),
                                 app.clone(),
+                                Some(stop.clone()),
                             )
                             .await;
                             // A full scan answers the floor whatever its outcome:
@@ -29682,6 +29775,7 @@ async fn background_sync_worker(app: Option<AppHandle>) {
                                 app.clone(),
                                 plan,
                                 full_scan_allowed,
+                                Some(stop.clone()),
                             )
                             .await;
                             match &outcome {
@@ -29775,7 +29869,8 @@ async fn background_sync_worker(app: Option<AppHandle>) {
                 backlog.retry(retry_paths, tokio::time::Instant::now().into_std());
 
                 if visible {
-                    finish_background_cycle(app.as_ref(), &config, &agg).await;
+                    let stopped = stop_token.is_cancelled();
+                    finish_background_cycle(app.as_ref(), &config, &agg, stopped).await;
                     last_sync_completed = tokio::time::Instant::now();
                 }
             }
@@ -32804,6 +32899,213 @@ mod background_sync_quit_guard_tests {
             retry_stop.cancel();
             worker.await.unwrap();
         });
+    }
+
+    /// AeroCloud stopped while the first of two pairs uploads: the second does
+    /// not start, and its scan waits for the next start. Stop, Pause and
+    /// Disable all stop the worker through `stop_background_sync_worker`, and
+    /// differ in what they save after it.
+    #[test]
+    fn a_stop_during_a_pair_does_not_start_the_next_one() {
+        use cloud_scan_schedule::{ledger, pair_key};
+        use cloud_service::baseline_tests::{
+            aerocloud_config, open_test_vault, scripted_ftp_server, seed_ftp_profile,
+            with_isolated_index,
+        };
+
+        with_isolated_index(async {
+            let _serial = TEST_SERIALIZE.lock().await;
+            let last_sync = LAST_SYNC_EPOCH.load(Ordering::SeqCst);
+            for after_the_stop in ["stop", "pause", "disable", "pair off"] {
+                as_at_startup().await;
+                let ftp = scripted_ftp_server("/").await;
+                ftp.control.hold_upload_reply.store(true, Ordering::SeqCst);
+                let (_vault_dir, store, _vault) = open_test_vault();
+                seed_ftp_profile(&store, "srv_stop", ftp.port, None);
+                let dir = tempfile::tempdir().unwrap();
+                let mut config = aerocloud_config(dir.path(), "/first", "srv_stop");
+                config.sync_on_startup = true;
+                config.sync_on_change = false;
+                config.setup_id = Some("one".into());
+                cloud_config::with_cloud_config_mut(|c| {
+                    *c = config.clone();
+                    Ok(())
+                })
+                .unwrap();
+                cloud_pairs::with_cloud_pairs_mut(|list| {
+                    list.pairs = ["first", "second"]
+                        .map(|name| {
+                            let local = dir.path().join(name);
+                            std::fs::create_dir(&local).unwrap();
+                            std::fs::write(local.join(format!("{name}.txt")), name).unwrap();
+                            let mut pair = cloud_pairs::new_cloud_path_pair(
+                                name.into(),
+                                name.into(),
+                                local,
+                                format!("/{name}"),
+                                "nas".into(),
+                            );
+                            pair.protocol_type = "ftp".into();
+                            pair.connection_params = serde_json::json!({});
+                            pair
+                        })
+                        .into();
+                    Ok(())
+                })
+                .unwrap();
+                let second = pair_key(&enabled_cloud_configs()[1]);
+
+                admit_background_sync_worker(|| tokio::spawn(background_sync_worker(None)))
+                    .await
+                    .unwrap();
+                tokio::time::timeout(Duration::from_secs(10), ftp.control.uploaded.notified())
+                    .await
+                    .expect("the first pair uploads");
+                if after_the_stop == "pair off" {
+                    // No stop at all: the worker finds the second pair off.
+                    cloud_pairs::with_cloud_pairs_mut(|list| {
+                        list.pairs[1].enabled = false;
+                        Ok(())
+                    })
+                    .unwrap();
+                    ftp.control.release_upload_reply.notify_one();
+                    while SYNC_IN_PROGRESS.load(Ordering::SeqCst) {
+                        tokio::task::yield_now().await;
+                    }
+                }
+                let (state, _) = tokio::join!(
+                    stop_background_sync_worker(Duration::from_secs(10)),
+                    async {
+                        while !background_sync_cancel_token().is_cancelled() {
+                            tokio::task::yield_now().await;
+                        }
+                        ftp.control.release_upload_reply.notify_one();
+                    }
+                );
+                assert_eq!(state.0, StopWorkerState::Stopped, "{after_the_stop}");
+                match after_the_stop {
+                    "pause" => cloud_config::with_cloud_config_mut(|c| {
+                        c.paused = true;
+                        Ok(())
+                    })
+                    .unwrap(),
+                    "disable" => end_setup().unwrap(),
+                    _ => {}
+                }
+                let same_setup = cloud_config::load_cloud_config().setup_id == config.setup_id;
+                assert_eq!(same_setup, after_the_stop != "disable", "{after_the_stop}");
+
+                let received = ftp.control.received.lock().unwrap();
+                let names: Vec<&str> = received.iter().map(|(cmd, _)| cmd.as_str()).collect();
+                assert_eq!(names.len(), 1, "{after_the_stop}: {names:?}");
+                assert!(names[0].ends_with("first.txt"), "{names:?}");
+                assert!(
+                    after_the_stop == "pair off"
+                        || ledger()
+                            .pending_full_scan_due(&second, tokio::time::Instant::now().into_std()),
+                    "{after_the_stop}: the second pair's scan is not lost"
+                );
+            }
+            as_at_startup().await;
+            LAST_SYNC_EPOCH.store(last_sync, Ordering::SeqCst);
+        });
+    }
+
+    /// A cycle runs on the setup it started with: a pair turned off, turned on
+    /// again (a new setup), moved or removed since is not it, and neither is a
+    /// configuration turned off or damaged.
+    #[test]
+    fn a_running_setup_is_on_until_it_is_changed() {
+        cloud_service::baseline_tests::with_isolated_index(async {
+            let main = |enabled: bool| CloudConfig {
+                enabled,
+                local_folder: "/l".into(),
+                setup_id: Some("main".into()),
+                ..Default::default()
+            };
+            let save_main = |config: CloudConfig| cloud_config::save_cloud_config(&config).unwrap();
+            save_main(main(true));
+            let running = enabled_cloud_configs().remove(0);
+            assert!(main_setup_is_on(&running) && pair_setup_is_on(&running));
+            save_main(CloudConfig {
+                paused: true,
+                ..main(true)
+            });
+            assert!(pair_setup_is_on(&running), "a pause is no new setup");
+            save_main(main(false));
+            assert!(!main_setup_is_on(&running) && !pair_setup_is_on(&running));
+
+            let edit = |edit: &dyn Fn(&mut Vec<cloud_pairs::CloudPathPair>)| {
+                cloud_pairs::with_cloud_pairs_mut(|list| {
+                    edit(&mut list.pairs);
+                    Ok(())
+                })
+                .unwrap()
+            };
+            let pair = cloud_pairs::CloudPathPair {
+                enabled: true,
+                setup_id: Some("one".into()),
+                ..cloud_pairs::CloudPathPair::from_legacy(&main(true))
+            };
+            edit(&|pairs| pairs.push(pair.clone()));
+            let running = enabled_cloud_configs().remove(0);
+            assert!(pair_setup_is_on(&running));
+            edit(&|pairs| pairs[0].enabled = false);
+            assert!(!pair_setup_is_on(&running), "off");
+            edit(&|pairs| pairs[0].enabled = true);
+            assert!(!pair_setup_is_on(&running), "on again");
+            edit(&|pairs| *pairs = vec![pair.clone()]);
+            assert!(pair_setup_is_on(&running));
+            edit(&|pairs| pairs[0].local_path = "/moved".into());
+            assert!(!pair_setup_is_on(&running), "moved");
+            edit(&|pairs| *pairs = vec![pair.clone()]);
+            std::fs::write(cloud_pairs::get_pairs_path(), b"{").unwrap();
+            assert!(!pair_setup_is_on(&running), "not readable");
+        });
+    }
+
+    /// A cycle that ends after a Pause or a Disable does not put `active` back
+    /// on screen, nor the normal tray icon.
+    #[test]
+    fn a_cycle_that_ends_after_a_stop_keeps_the_stop_on_screen() {
+        use tray_badge::TrayBadgeState as Tray;
+        cloud_service::baseline_tests::with_isolated_index(async {
+            let save = |enabled: bool, paused: bool| {
+                cloud_config::save_cloud_config(&CloudConfig {
+                    enabled,
+                    paused,
+                    ..Default::default()
+                })
+                .unwrap()
+            };
+            let is = |stopped: bool, failed: bool, status: &str, icon: Tray| {
+                let (got, badge) = cycle_end_status(stopped, failed);
+                assert_eq!((got, badge as u8), (status, icon as u8));
+            };
+            save(true, false);
+            is(false, false, "active", Tray::Default);
+            is(true, false, "idle", Tray::Default);
+            is(true, true, "error", Tray::Error);
+            save(true, true);
+            is(true, false, "paused", Tray::Paused);
+            is(true, true, "paused", Tray::Paused);
+            save(false, false);
+            is(true, false, "disabled", Tray::Default);
+        });
+    }
+
+    /// "Sync now" runs outside the worker: a stop ends its deletes as well,
+    /// also when no worker runs, and only a stop that comes after it began.
+    #[tokio::test]
+    async fn a_stop_reaches_a_manual_sync() {
+        let _serial = TEST_SERIALIZE.lock().await;
+        as_at_startup().await;
+        stop_background_sync_worker(Duration::from_millis(10)).await;
+        let stopped = stopped_after_now();
+        assert!(!stopped());
+        stop_background_sync_worker(Duration::from_millis(10)).await;
+        assert!(stopped());
+        as_at_startup().await;
     }
 
     /// Greptile P1 7Aom0X: native/tray Quit delegates to the frontend's

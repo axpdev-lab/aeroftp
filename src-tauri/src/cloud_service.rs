@@ -399,6 +399,11 @@ pub struct FileConflict {
 
 type KeepBothFenceTokenMap = Arc<std::sync::Mutex<HashMap<String, Vec<(String, String)>>>>;
 
+/// Whether the user stopped AeroCloud (Stop, Pause or Disable), or turned off
+/// the folder pair, after a cycle began. `None` for a run nothing in the app
+/// can stop, as the CLI's.
+pub type StopSignal = Arc<dyn Fn() -> bool + Send + Sync>;
+
 /// Cloud Sync Service state
 pub struct CloudService {
     config: Arc<RwLock<CloudConfig>>,
@@ -416,6 +421,8 @@ pub struct CloudService {
     cloud_receipts: Arc<std::sync::Mutex<HashMap<String, CloudTransferReceipt>>>,
     // Outer None is allowed only for anonymous test/injected providers; a real unresolved account fails closed.
     connection_identity: Option<Option<String>>,
+    /// Read before every delete ([`Self::withhold_delete_after_stop`]).
+    stop: Option<StopSignal>,
     /// Where an old-preset Jianguoyun profile opened for this run
     /// ([`crate::sync::DavFolderTarget`]): the baseline is read only when it
     /// was made in that folder, and the one this run publishes records it.
@@ -570,6 +577,7 @@ impl CloudService {
             app_handle: None,
             landed: Arc::default(),
             uploads_ended: Arc::default(),
+            stop: None,
             withheld_updates: Arc::default(),
             cloud_receipts: Arc::default(),
             connection_identity: None,
@@ -1750,6 +1758,11 @@ impl CloudService {
     /// floor keeps tiny folders from tripping on a legitimate "delete most of a
     /// 3-file folder".
     ///
+    /// Half of the entries `with_authority`: the others
+    /// ([`SyncIndex::history_only_keys`]) can cause no delete, and counted they
+    /// would let every file that can be deleted go. The floor stays on the whole
+    /// baseline, the size of the folder.
+    ///
     /// `scan_incomplete` is the only signal that does not reason about counts: a
     /// scanner that swallowed a listing error returns a map that LOOKS complete,
     /// so the files it could not see are indistinguishable from files the user
@@ -1757,6 +1770,7 @@ impl CloudService {
     /// unconditional trip. (CLAUDE-AV-B3-11)
     fn delete_safety_trips(
         prior_count: usize,
+        with_authority: usize,
         local_empty: bool,
         remote_empty: bool,
         pending_deletes: usize,
@@ -1771,7 +1785,16 @@ impl CloudService {
         if local_empty || remote_empty {
             return true;
         }
-        prior_count >= MASS_DELETE_FLOOR && pending_deletes * 2 > prior_count
+        prior_count >= MASS_DELETE_FLOOR && pending_deletes * 2 > with_authority
+    }
+
+    /// The entries of the baseline that can cause a delete.
+    fn count_with_authority(index: &SyncIndex) -> usize {
+        index
+            .files
+            .keys()
+            .filter(|key| !index.history_only_keys.contains(*key))
+            .count()
     }
 
     /// Bound deletion of proven, unchanged Cloud destinations against the
@@ -3387,8 +3410,11 @@ impl CloudService {
             tracing::warn!("{}", reason);
             update_policy.allow_orphan_deletes = false;
         }
+        // Counted here: the takeover above gives entries their authority back.
+        let with_authority = index.as_ref().map_or(0, Self::count_with_authority);
         if Self::delete_safety_trips(
             prior_count,
+            with_authority,
             local_len == 0,
             remote_len == 0,
             pending_deletes,
@@ -3396,9 +3422,10 @@ impl CloudService {
         ) {
             update_policy.allow_orphan_deletes = false;
             tracing::warn!(
-                "AeroCloud safety gate (provider): {} pending deletes vs {} baselined (L:{} R:{}, local scan complete: {}, remote scan complete: {}). Disabling delete propagation this cycle to prevent accidental wipe.",
+                "AeroCloud safety gate (provider): {} pending deletes vs {} baselined, {} of them able to delete (L:{} R:{}, local scan complete: {}, remote scan complete: {}). Disabling delete propagation this cycle to prevent accidental wipe.",
                 pending_deletes,
                 prior_count,
+                with_authority,
                 local_len,
                 remote_len,
                 local_complete,
@@ -4398,6 +4425,21 @@ impl CloudService {
         false
     }
 
+    /// True, and the delete withheld, when AeroCloud was stopped after this
+    /// cycle began ([`StopSignal`]): a file deleted once AeroCloud reads as
+    /// stopped is the user's own, on that side alone. Its baseline entry stays, so the next
+    /// cycle decides again. Read right before the delete, after any wait.
+    fn withhold_delete_after_stop(&self, comparison: &FileComparison) -> bool {
+        let stopped = self.stop.as_ref().is_some_and(|stopped| stopped());
+        if stopped {
+            self.withhold_update(
+                comparison,
+                "AeroCloud was stopped before this delete; kept for the next cycle",
+            );
+        }
+        stopped
+    }
+
     /// A changed destination requires a visible manual decision, including runtime-only changes.
     fn withhold_review_update(&self, row: &FileComparison, reason: &str) -> bool {
         if let Ok(mut rows) = self.withheld_updates.lock() {
@@ -5029,6 +5071,9 @@ impl CloudService {
                         return Ok(SyncAction::Skip);
                     }
                 }
+                if self.withhold_delete_after_stop(comparison) {
+                    return Ok(SyncAction::Skip);
+                }
                 self.revoke_cloud_receipt(comparison);
                 provider
                     .delete(&remote_path)
@@ -5080,6 +5125,9 @@ impl CloudService {
                         return Ok(SyncAction::Skip);
                     }
                 }
+                if self.withhold_delete_after_stop(comparison) {
+                    return Ok(SyncAction::Skip);
+                }
                 let local_path = config.local_folder.join(local_rel);
                 let unchecked = |e: String| format!("Delete propagation (local) failed: {e}");
                 if local_path
@@ -5108,6 +5156,10 @@ impl CloudService {
                                 "Changed after the scan; kept for the next cycle",
                             );
                         }
+                        return Ok(SyncAction::Skip);
+                    }
+                    // Archiving takes time: AeroCloud may be stopped by now.
+                    if self.withhold_delete_after_stop(comparison) {
                         return Ok(SyncAction::Skip);
                     }
                     self.revoke_cloud_receipt(comparison);
@@ -5153,6 +5205,7 @@ pub async fn sync_one_config(
     store: Option<&credential_store::CredentialStore>,
     app: Option<AppHandle>,
     dry_run: bool,
+    stop: Option<StopSignal>,
 ) -> Result<SyncOperationResult, String> {
     let mut config = config;
     let opened = open_aerocloud_connection(&mut config, store, !dry_run).await?;
@@ -5166,7 +5219,7 @@ pub async fn sync_one_config(
         crate::cloud_scan_schedule::ledger()
             .record_full_scan(&opened.scheduler_key(&config), std::time::Instant::now());
     }
-    sync_opened_config(config, opened, app, dry_run).await
+    sync_opened_config(config, opened, app, dry_run, stop).await
 }
 
 async fn sync_opened_config(
@@ -5174,6 +5227,7 @@ async fn sync_opened_config(
     opened: ConnectedCloudProvider,
     app: Option<AppHandle>,
     dry_run: bool,
+    stop: Option<StopSignal>,
 ) -> Result<SyncOperationResult, String> {
     let scheduler_key = opened.scheduler_key(&config);
     let mut provider = opened.provider;
@@ -5189,6 +5243,7 @@ async fn sync_opened_config(
     // (used by both preview and perform) centralizes ensure_remote.
 
     let mut svc = CloudService::new();
+    svc.stop = stop;
     svc.connection_identity = Some(opened.identity);
     svc.dav_folder = opened.dav_folder.clone();
     if let Some(handle) = app {
@@ -6035,6 +6090,7 @@ pub async fn run_pair_full_cycle(
     config: CloudConfig,
     store: Option<&credential_store::CredentialStore>,
     app: Option<AppHandle>,
+    stop: Option<StopSignal>,
 ) -> Result<PairCycleReport, PairCycleError> {
     let mut config = config;
     let opened = match open_aerocloud_connection(&mut config, store, true).await {
@@ -6050,6 +6106,7 @@ pub async fn run_pair_full_cycle(
     let mut provider = opened.provider;
     let traits = ProviderScanTraits::of(&*provider);
     let mut svc = CloudService::new();
+    svc.stop = stop;
     svc.connection_identity = Some(opened.identity);
     svc.dav_folder = opened.dav_folder.clone();
     if let Some(handle) = app {
@@ -12043,21 +12100,25 @@ pub(crate) mod baseline_tests {
     #[test]
     fn safety_trips_on_empty_side_and_mass_delete_but_not_normal() {
         // Whole side empty with a prior baseline -> trip.
-        assert!(CloudService::delete_safety_trips(20, true, false, 0, false));
+        assert!(CloudService::delete_safety_trips(
+            20, 20, true, false, 0, false
+        ));
         // More than half of a >= floor baseline pending delete -> trip.
         assert!(CloudService::delete_safety_trips(
-            20, false, false, 11, false
+            20, 20, false, false, 11, false
         ));
         // A few deletes out of many -> no trip.
         assert!(!CloudService::delete_safety_trips(
-            20, false, false, 3, false
+            20, 20, false, false, 3, false
         ));
         // Tiny folder below the floor deleting most -> no trip (deliberate).
         assert!(!CloudService::delete_safety_trips(
-            3, false, false, 3, false
+            3, 3, false, false, 3, false
         ));
         // No prior baseline (first sync) -> never trip.
-        assert!(!CloudService::delete_safety_trips(0, true, true, 0, false));
+        assert!(!CloudService::delete_safety_trips(
+            0, 0, true, true, 0, false
+        ));
     }
 
     #[test]
@@ -12066,17 +12127,27 @@ pub(crate) mod baseline_tests {
         // could not see are indistinguishable from files the user deleted. Trip
         // even when the counts look perfectly benign (a single delete out of a
         // healthy baseline, neither side empty). (CLAUDE-AV-B3-11)
-        assert!(CloudService::delete_safety_trips(20, false, false, 1, true));
+        assert!(CloudService::delete_safety_trips(
+            20, 20, false, false, 1, true
+        ));
         // Same shape WITHOUT the incomplete flag stays a normal, allowed delete:
         // proves the trip comes from completeness, not from the counts.
         assert!(!CloudService::delete_safety_trips(
-            20, false, false, 1, false
+            20, 20, false, false, 1, false
         ));
         // Below the mass-delete floor too: the floor must not excuse a blind scan.
-        assert!(CloudService::delete_safety_trips(3, false, false, 1, true));
+        assert!(CloudService::delete_safety_trips(
+            3, 3, false, false, 1, true
+        ));
+        // Nor does a baseline that is mostly withheld, whatever it can delete.
+        assert!(CloudService::delete_safety_trips(
+            40, 2, false, false, 1, true
+        ));
         // No prior baseline still wins: nothing was ever baselined, so there is
         // nothing to delete and nothing to protect.
-        assert!(!CloudService::delete_safety_trips(0, false, false, 0, true));
+        assert!(!CloudService::delete_safety_trips(
+            0, 0, false, false, 0, true
+        ));
     }
 
     /// Codex L2 3536: the full AeroCloud scan, and the probe that looks for a
@@ -12283,6 +12354,7 @@ pub(crate) mod baseline_tests {
         let remote_complete = true;
         assert!(!CloudService::delete_safety_trips(
             20,
+            20,
             false,
             false,
             1,
@@ -12377,6 +12449,7 @@ pub(crate) mod baseline_tests {
         let local_complete = complete;
         let remote_complete = true;
         assert!(CloudService::delete_safety_trips(
+            20,
             20,
             false,
             false,
@@ -12690,7 +12763,7 @@ pub(crate) mod baseline_tests {
                 saved_folder: None,
                 dav_folder: None,
             };
-            sync_opened_config(config, opened, None, true)
+            sync_opened_config(config, opened, None, true, None)
                 .await
                 .unwrap();
             let five_minutes = Duration::from_secs(5 * 60);
@@ -13235,7 +13308,7 @@ pub(crate) mod baseline_tests {
                 let local = tempfile::tempdir().unwrap();
                 std::fs::write(local.path().join("note.txt"), b"hello").unwrap();
                 let config = aerocloud_config(local.path(), remote, "srv_saved");
-                let report = run_pair_full_cycle(config, Some(&store), None)
+                let report = run_pair_full_cycle(config, Some(&store), None, None)
                     .await
                     .unwrap();
                 assert!(
@@ -13255,7 +13328,7 @@ pub(crate) mod baseline_tests {
             let local = tempfile::tempdir().unwrap();
             std::fs::write(local.path().join("note.txt"), b"hello").unwrap();
             let config = aerocloud_config(local.path(), "/srv/../x", "srv_saved");
-            let err = match run_pair_full_cycle(config, Some(&store), None).await {
+            let err = match run_pair_full_cycle(config, Some(&store), None, None).await {
                 Err(err) => err.message,
                 Ok(report) => report.result.errors.join("; "),
             };
@@ -13639,7 +13712,7 @@ pub(crate) mod baseline_tests {
             })
             .unwrap();
 
-            let report = run_pair_full_cycle(config, Some(&store), None)
+            let report = run_pair_full_cycle(config, Some(&store), None, None)
                 .await
                 .unwrap();
             assert!(
@@ -13680,7 +13753,7 @@ pub(crate) mod baseline_tests {
             })
             .unwrap();
 
-            let report = run_pair_full_cycle(config, Some(&store), None)
+            let report = run_pair_full_cycle(config, Some(&store), None, None)
                 .await
                 .unwrap();
             assert!(
@@ -13726,7 +13799,7 @@ pub(crate) mod baseline_tests {
             })
             .unwrap();
 
-            let report = run_pair_full_cycle(config, Some(&store), None)
+            let report = run_pair_full_cycle(config, Some(&store), None, None)
                 .await
                 .unwrap();
             assert!(
@@ -13775,7 +13848,7 @@ pub(crate) mod baseline_tests {
             let config_bytes = std::fs::read(cloud_config::get_config_path()).unwrap();
             let pairs_bytes = std::fs::read(cloud_pairs::get_pairs_path()).unwrap();
 
-            sync_one_config(config, Some(&store), None, true)
+            sync_one_config(config, Some(&store), None, true, None)
                 .await
                 .unwrap();
 
@@ -14623,7 +14696,7 @@ pub(crate) mod baseline_tests {
             // The absolute value the first connect persisted under /home/u.
             let config = aerocloud_config(local.path(), "/home/u/docs", "srv_move");
 
-            let err = run_pair_full_cycle(config, Some(&store), None)
+            let err = run_pair_full_cycle(config, Some(&store), None, None)
                 .await
                 .unwrap_err();
             // The refusal says why, and names neither folder: a path may
@@ -14817,7 +14890,7 @@ pub(crate) mod baseline_tests {
                 Ok(())
             })
             .unwrap();
-            let report = run_pair_full_cycle(config, Some(&store), None)
+            let report = run_pair_full_cycle(config, Some(&store), None, None)
                 .await
                 .unwrap_or_else(|e| panic!("full scan: {}", e.message));
             assert!(
@@ -14847,9 +14920,10 @@ pub(crate) mod baseline_tests {
                 }
                 IncrementalPrep::FullScanOnly(reason) => panic!("expected a work plan: {reason}"),
             };
-            let report = run_pair_incremental_cycle(reloaded, Some(&store), None, plan, false)
-                .await
-                .unwrap_or_else(|e| panic!("the pass was refused: {}", e.message));
+            let report =
+                run_pair_incremental_cycle(reloaded, Some(&store), None, plan, false, None)
+                    .await
+                    .unwrap_or_else(|e| panic!("the pass was refused: {}", e.message));
             assert!(!report.ran_full_scan);
             let log = ftp.log.lock().unwrap().join("\n");
             assert!(
@@ -14945,7 +15019,7 @@ pub(crate) mod baseline_tests {
             let read_by = crate::cloud_scan_schedule::pair_key(&cloud_config::load_cloud_config());
             crate::cloud_scan_schedule::ledger().request_full_scan(&read_by, "a discarded plan");
             crate::user_partitions::NO_FILE_LOCKS_IN_TEST.set(true);
-            let failed = run_pair_full_cycle(config, Some(&store), None).await;
+            let failed = run_pair_full_cycle(config, Some(&store), None, None).await;
             crate::user_partitions::NO_FILE_LOCKS_IN_TEST.set(false);
             let failed = failed.expect_err("an invalid compression level connected");
             assert_eq!(cloud_config::load_cloud_config().remote_folder, "~/docs");
@@ -14987,7 +15061,7 @@ pub(crate) mod baseline_tests {
             .unwrap();
 
             crate::user_partitions::NO_FILE_LOCKS_IN_TEST.set(true);
-            let held = run_pair_full_cycle(config.clone(), Some(&store), None).await;
+            let held = run_pair_full_cycle(config.clone(), Some(&store), None, None).await;
             let held = held.expect_err("a held folder synced").message;
             assert!(held.contains("AeroCloud sync held"), "{held}");
             assert!(
@@ -15010,7 +15084,7 @@ pub(crate) mod baseline_tests {
                 },
             )
             .unwrap();
-            let after = run_pair_full_cycle(config, Some(&store), None).await;
+            let after = run_pair_full_cycle(config, Some(&store), None, None).await;
             crate::user_partitions::NO_FILE_LOCKS_IN_TEST.set(false);
             let after = after
                 .expect_err("an invalid compression level synced")
@@ -15258,7 +15332,7 @@ pub(crate) mod baseline_tests {
             std::fs::write(local.path().join("note.txt"), b"hello").unwrap();
             let config = aerocloud_config(local.path(), "/altrove", "srv_elsewhere");
 
-            let err = run_pair_full_cycle(config, Some(&store), None)
+            let err = run_pair_full_cycle(config, Some(&store), None, None)
                 .await
                 .unwrap_err();
             // The refusal says why, and names neither folder: a path may
@@ -15300,7 +15374,7 @@ pub(crate) mod baseline_tests {
                 .request_full_scan(&tilde_key, "the watcher lost events");
             let start = std::time::Instant::now();
 
-            sync_one_config(config.clone(), Some(&store), None, false)
+            sync_one_config(config.clone(), Some(&store), None, false, None)
                 .await
                 .unwrap_or_else(|e| panic!("{e}"));
 
@@ -15395,9 +15469,10 @@ pub(crate) mod baseline_tests {
                 }
             };
 
-            let err = run_pair_incremental_cycle(config.clone(), Some(&store), None, plan, false)
-                .await
-                .unwrap_err();
+            let err =
+                run_pair_incremental_cycle(config.clone(), Some(&store), None, plan, false, None)
+                    .await
+                    .unwrap_err();
             assert!(
                 err.message.contains("configuration changed"),
                 "the stale plan must be refused: {}",
@@ -15438,7 +15513,7 @@ pub(crate) mod baseline_tests {
 
             // The next cycle is the full scan the worker asked for, on the
             // placed absolute folder.
-            let report = run_pair_full_cycle(config, Some(&store), None)
+            let report = run_pair_full_cycle(config, Some(&store), None, None)
                 .await
                 .unwrap();
             assert!(
@@ -15496,10 +15571,16 @@ pub(crate) mod baseline_tests {
                     IncrementalPrep::Work { plan, .. } => plan,
                     _ => panic!("{name}: expected a work plan"),
                 };
-                let report =
-                    run_pair_incremental_cycle(stored.clone(), Some(&store), None, plan, false)
-                        .await
-                        .unwrap_or_else(|e| panic!("{name}: {}", e.message));
+                let report = run_pair_incremental_cycle(
+                    stored.clone(),
+                    Some(&store),
+                    None,
+                    plan,
+                    false,
+                    None,
+                )
+                .await
+                .unwrap_or_else(|e| panic!("{name}: {}", e.message));
                 assert!(!report.ran_full_scan, "{name}");
                 assert_eq!(report.placed_key, placed_key, "{name}");
             }
@@ -15550,7 +15631,7 @@ pub(crate) mod baseline_tests {
                 Ok(())
             })
             .unwrap();
-            run_pair_full_cycle(config.clone(), Some(&store), None)
+            run_pair_full_cycle(config.clone(), Some(&store), None, None)
                 .await
                 .unwrap_or_else(|e| panic!("full scan: {}", e.message));
             let prepare = |name: &str| {
@@ -15588,7 +15669,7 @@ pub(crate) mod baseline_tests {
             // The same profile on the same server: the pass runs.
             let plan = prepare("same.txt");
             let report =
-                run_pair_incremental_cycle(config.clone(), Some(&store), None, plan, false)
+                run_pair_incremental_cycle(config.clone(), Some(&store), None, plan, false, None)
                     .await
                     .unwrap_or_else(|e| panic!("unchanged: {}", e.message));
             assert!(!report.ran_full_scan);
@@ -15603,9 +15684,10 @@ pub(crate) mod baseline_tests {
             let plan = prepare("host.txt");
             save_profile("srv_a", other.port);
             let before = ftp.log.lock().unwrap().len();
-            let err = run_pair_incremental_cycle(config.clone(), Some(&store), None, plan, false)
-                .await
-                .unwrap_err();
+            let err =
+                run_pair_incremental_cycle(config.clone(), Some(&store), None, plan, false, None)
+                    .await
+                    .unwrap_err();
             assert!(
                 err.message.contains("another profile or endpoint"),
                 "{}",
@@ -15629,9 +15711,10 @@ pub(crate) mod baseline_tests {
             let plan = prepare("who.txt");
             save_profile("srv_b", ftp.port);
             let before = ftp.log.lock().unwrap().len();
-            let err = run_pair_incremental_cycle(config.clone(), Some(&store), None, plan, false)
-                .await
-                .unwrap_err();
+            let err =
+                run_pair_incremental_cycle(config.clone(), Some(&store), None, plan, false, None)
+                    .await
+                    .unwrap_err();
             assert!(
                 err.message.contains("another profile or endpoint"),
                 "{}",
@@ -15663,7 +15746,7 @@ pub(crate) mod baseline_tests {
     ) {
         let configs = crate::enabled_cloud_configs();
         assert_eq!(configs.len(), 1, "one enabled config");
-        run_pair_full_cycle(configs[0].clone(), Some(store), None)
+        run_pair_full_cycle(configs[0].clone(), Some(store), None, None)
             .await
             .unwrap_or_else(|e| panic!("full scan: {}", e.message));
         for name in ["first.txt", "second.txt"] {
@@ -15684,7 +15767,7 @@ pub(crate) mod baseline_tests {
                 IncrementalPrep::Work { plan, .. } => plan,
                 _ => panic!("{name}: expected a work plan"),
             };
-            let report = run_pair_incremental_cycle(config, Some(store), None, plan, false)
+            let report = run_pair_incremental_cycle(config, Some(store), None, plan, false, None)
                 .await
                 .unwrap_or_else(|e| panic!("{name}: the pass was refused: {}", e.message));
             assert!(!report.ran_full_scan, "{name}: a pass, not a full scan");
@@ -15876,7 +15959,7 @@ pub(crate) mod baseline_tests {
             .unwrap();
             let configs = crate::enabled_cloud_configs();
             assert_eq!(configs[0].protocol_type, "sftp", "the stored protocol");
-            let err = run_pair_full_cycle(configs[0].clone(), Some(&store), None)
+            let err = run_pair_full_cycle(configs[0].clone(), Some(&store), None, None)
                 .await
                 .unwrap_err();
             assert!(!err.needs_full_scan, "{}", err.message);
@@ -16728,9 +16811,15 @@ pub(crate) mod baseline_tests {
                     IncrementalPrep::Work { plan, .. } => plan,
                     _ => panic!("{recorded:?}: expected a work plan"),
                 };
-                let outcome =
-                    run_pair_incremental_cycle(config.clone(), Some(&store), None, plan, false)
-                        .await;
+                let outcome = run_pair_incremental_cycle(
+                    config.clone(),
+                    Some(&store),
+                    None,
+                    plan,
+                    false,
+                    None,
+                )
+                .await;
                 let saved = crate::sync::load_sync_index_for_profile(
                     &local.path().to_string_lossy(),
                     "/docs",
@@ -17050,7 +17139,7 @@ pub(crate) mod baseline_tests {
             })
             .unwrap();
             let cycle = || async {
-                let report = run_pair_full_cycle(config.clone(), Some(&store), None)
+                let report = run_pair_full_cycle(config.clone(), Some(&store), None, None)
                     .await
                     .unwrap_or_else(|e| panic!("{} {:?}", e.message, dav.log.lock().unwrap()));
                 assert!(
@@ -18320,6 +18409,114 @@ pub(crate) mod baseline_tests {
         let svc = CloudService::new();
         svc.init(config).await;
         svc.perform_full_sync_with_provider(provider).await.unwrap()
+    }
+
+    /// Most of the baseline is withheld, and most of what can still delete is
+    /// gone on this computer: the gate measures the deletes against those files
+    /// alone, not against the ones that can cause none.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn withheld_files_do_not_hide_a_mass_deletion_from_the_gate() {
+        with_scratch_index(async {
+            let local = tempfile::tempdir().unwrap();
+            let mut provider = MemoryProvider::default();
+            let own: Vec<String> = (0..10).map(|i| format!("own{i}.txt")).collect();
+            let held: Vec<String> = (0..30).map(|i| format!("held{i:02}.txt")).collect();
+            let names: Vec<&str> = own.iter().chain(&held).map(String::as_str).collect();
+            synced_in_setup(&mut provider, local.path(), Some("one"), &names).await;
+
+            // The withheld ones are on this side only, and stay withheld.
+            let root = local.path().to_string_lossy().into_owned();
+            let mut index = crate::sync::load_sync_index(&root, GONE_REMOTE)
+                .unwrap()
+                .unwrap();
+            index.withheld_keys = held.iter().cloned().collect();
+            crate::sync::save_sync_index(&index).unwrap();
+            for name in &held {
+                provider.stored.remove(&format!("{GONE_REMOTE}/{name}"));
+            }
+            for name in &own[..8] {
+                std::fs::remove_file(local.path().join(name)).unwrap();
+            }
+
+            let cycle = full_cycle(&mut provider, setup_config(local.path(), Some("one"))).await;
+            assert_eq!(cycle.deleted, 0);
+            for name in &names {
+                let there = format!("{GONE_REMOTE}/{name}");
+                assert!(provider.stored.contains_key(&there), "{there}");
+                assert!(local.path().join(name).exists(), "{name}");
+            }
+        });
+    }
+
+    /// AeroCloud stopped after the scan read a deletion, while an earlier file
+    /// uploads or while the local copy is archived: the copy on the other side
+    /// stays, and so does its baseline entry, so the next cycle of the same
+    /// setup still deletes it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_stop_after_the_scan_holds_the_deletes_back() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        with_scratch_index(async {
+            for (deleted_locally, while_archiving) in [(true, false), (false, false), (false, true)]
+            {
+                let case = format!("locally: {deleted_locally}, archiving: {while_archiving}");
+                let local = tempfile::tempdir().unwrap();
+                let mut provider = MemoryProvider::default();
+                let config = setup_config(local.path(), Some("one"));
+                synced_in_setup(
+                    &mut provider,
+                    local.path(),
+                    Some("one"),
+                    &["keep.txt", "off.txt"],
+                )
+                .await;
+                let here = local.path().join("off.txt");
+                let there = format!("{GONE_REMOTE}/off.txt");
+                if deleted_locally {
+                    std::fs::remove_file(&here).unwrap();
+                } else {
+                    provider.stored.remove(&there).unwrap();
+                }
+                std::fs::write(local.path().join("a-new.txt"), b"new").unwrap();
+
+                let stopped = Arc::new(AtomicBool::new(false));
+                let stop: Arc<dyn Fn() + Send + Sync> = {
+                    let stopped = stopped.clone();
+                    Arc::new(move || stopped.store(true, Ordering::SeqCst))
+                };
+                let mut svc = CloudService::new();
+                svc.stop = Some({
+                    let stopped = stopped.clone();
+                    Arc::new(move || stopped.load(Ordering::SeqCst))
+                });
+                if while_archiving {
+                    svc.after_local_archive = Some(stop);
+                } else {
+                    provider.on_after_upload = Some(stop);
+                }
+                svc.init(config.clone()).await;
+                let cycle = svc
+                    .perform_full_sync_with_provider(&mut provider)
+                    .await
+                    .unwrap();
+                provider.on_after_upload = None;
+                assert!(stopped.load(Ordering::SeqCst), "{case}");
+                assert!(cycle.errors.is_empty(), "{case}: {:?}", cycle.errors);
+                assert_eq!((cycle.uploaded, cycle.deleted), (1, 0), "{case}");
+                assert_eq!(here.exists(), !deleted_locally, "{case}");
+                assert_eq!(
+                    provider.stored.contains_key(&there),
+                    deleted_locally,
+                    "{case}"
+                );
+
+                let next = full_cycle(&mut provider, config).await;
+                assert!(next.errors.is_empty(), "{case}: {:?}", next.errors);
+                assert_eq!(next.deleted, 1, "{case}");
+                assert!(!here.exists() && !provider.stored.contains_key(&there));
+            }
+        });
     }
 
     /// The reported case: AeroCloud disabled, a file deleted on one side,

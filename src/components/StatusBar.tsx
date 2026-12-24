@@ -49,6 +49,8 @@ interface StatusBarProps {
     cloudEnabled?: boolean;
     cloudPaused?: boolean;
     cloudSyncing?: boolean;
+    /** Paused or disabled, with the running transfers still ending. */
+    cloudStopping?: boolean;
     transferQueueActive?: boolean;
     transferQueueCount?: number;
     transferToastActive?: boolean;
@@ -100,6 +102,7 @@ export const StatusBar: React.FC<StatusBarProps> = ({
     cloudEnabled = false,
     cloudPaused = false,
     cloudSyncing = false,
+    cloudStopping = false,
     transferQueueActive = false,
     transferQueueCount = 0,
     transferToastActive = false,
@@ -487,10 +490,10 @@ export const StatusBar: React.FC<StatusBarProps> = ({
                                     ? 'bg-cyan-100 dark:bg-cyan-900/40 text-cyan-600 dark:text-cyan-400'
                                     : 'hover:bg-gray-200 dark:hover:bg-gray-700'
                             }`}
-                        title={cloudPaused ? t('cloud.paused') : t('statusbar.aerocloudTitle')}
+                        title={cloudStopping ? t('aerosync.sync.stopping') : cloudPaused ? t('cloud.paused') : t('statusbar.aerocloudTitle')}
                     >
                         <Cloud size={12} className={cloudSyncing ? 'animate-pulse' : ''} />
-                        <span data-statusbar-label="launcher">{cloudSyncing ? t('statusBar.syncing') : cloudEnabled && cloudPaused ? t('cloud.paused') : t('cloud.title')}</span>
+                        <span data-statusbar-label="launcher">{cloudStopping ? t('aerosync.sync.stopping') : cloudSyncing ? t('statusBar.syncing') : cloudEnabled && cloudPaused ? t('cloud.paused') : t('cloud.title')}</span>
                         {cloudSyncing && <span className="w-1.5 h-1.5 rounded-full bg-cyan-500 animate-ping" />}
                     </button>
                 )}

@@ -2732,7 +2732,7 @@ const App: React.FC = () => {
   // AeroCloud state + event listeners (extracted hook)
   const {
     showCloudPanel, setShowCloudPanel,
-    cloudSyncing, isCloudActive,
+    cloudSyncing, cloudStopping, isCloudActive,
     isCloudPaused,
     cloudServerName,
     cloudLastSync,
@@ -25533,6 +25533,7 @@ const App: React.FC = () => {
             cloudEnabled={isCloudActive}
             cloudPaused={isCloudPaused}
             cloudSyncing={cloudSyncing}
+            cloudStopping={cloudStopping}
             transferQueueActive={transferQueue.hasActiveTransfers}
             transferQueueCount={transferQueue.items.length}
             onToggleTransferQueue={transferQueue.toggle}

@@ -15,6 +15,7 @@ import {
 import { invoke } from '@tauri-apps/api/core';
 import { Checkbox } from '../ui/Checkbox';
 import { useTranslation } from '../../i18n';
+import { useTauriListener } from '../../hooks/useTauriListener';
 import { SyncScheduler } from '../SyncScheduler';
 import { WatcherStatus } from '../WatcherStatus';
 import { saveCloudSettings } from '../../hooks/useCloudSync';
@@ -90,6 +91,9 @@ export const SettingsAeroCloudTab: React.FC<SettingsAeroCloudTabProps> = ({
   const [badgeFeedback, setBadgeFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
   const [excludeText, setExcludeText] = useState('');
   const [syncing, setSyncing] = useState(false);
+  // Paused, with the transfers of the running cycle still ending.
+  const [stopping, setStopping] = useState(false);
+  useTauriListener<{ finishing?: boolean }>('cloud-sync-status', (event) => setStopping(event.payload.finishing === true));
 
   // A configuration that exists but cannot be read (the strict load refuses
   // a file that does not parse) is shown as a failure with a retry, never as
@@ -234,7 +238,8 @@ export const SettingsAeroCloudTab: React.FC<SettingsAeroCloudTabProps> = ({
   }
 
   const isPaused = Boolean(config.paused);
-  const syncStateLabel = status?.type === 'syncing' ? t('cloud.syncing') || 'Syncing...'
+  const syncStateLabel = stopping ? t('aerosync.sync.stopping')
+    : status?.type === 'syncing' ? t('cloud.syncing') || 'Syncing...'
     : isPaused || status?.type === 'paused' ? t('cloud.paused') || 'Paused'
     : status?.type === 'error' ? t('cloud.error') || 'Error'
     : t('cloud.idle') || 'Idle';

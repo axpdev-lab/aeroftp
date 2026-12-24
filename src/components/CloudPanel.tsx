@@ -175,6 +175,8 @@ interface CloudPanelProps {
 const CloudDashboard: React.FC<{
     config: CloudConfig;
     status: CloudSyncStatus;
+    /** Paused, with the transfers of the running cycle still ending. */
+    stopping?: boolean;
     onSyncNow: () => void;
     onPause: () => void;
     /** A Pause, Resume or Disable is in flight: the three wait for it. */
@@ -185,7 +187,7 @@ const CloudDashboard: React.FC<{
     onSettings: () => void;
     onManagePairs: () => void;
     settingsDisabled?: boolean;
-}> = ({ config, status, onSyncNow, onPause, onResume, onDisable, onOpenFolder, onSettings, onManagePairs, settingsDisabled, lifecycleBusy }) => {
+}> = ({ config, status, stopping, onSyncNow, onPause, onResume, onDisable, onOpenFolder, onSettings, onManagePairs, settingsDisabled, lifecycleBusy }) => {
     const t = useTranslation();
     const caveatFor = useAeroCloudCaveat();
     const [countdown, setCountdown] = useState<string>('');
@@ -248,6 +250,7 @@ const CloudDashboard: React.FC<{
     };
 
     const getStatusText = () => {
+        if (stopping) return t('aerosync.sync.stopping');
         switch (status.type) {
             case 'syncing':
                 return `${t('cloud.syncing')}: ${status.current_file || t('cloud.starting')} (${status.progress?.toFixed(0) || 0}%)`;
@@ -505,6 +508,7 @@ export const CloudPanel: React.FC<CloudPanelProps> = ({ isOpen, onClose, onOpenS
     const {
         isRunning: isBackgroundSyncRunning,
         startBackgroundSync,
+        isStopping,
     } = useTraySync();
 
     // Load config on mount
@@ -1192,6 +1196,7 @@ export const CloudPanel: React.FC<CloudPanelProps> = ({ isOpen, onClose, onOpenS
                 <CloudDashboard
                     config={config}
                     status={status}
+                    stopping={isStopping}
                     onSyncNow={handleSyncNow}
                     onPause={handlePause}
                     onResume={handleResume}

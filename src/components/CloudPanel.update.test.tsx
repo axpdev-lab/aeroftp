@@ -12,6 +12,7 @@ import appSource from '../App.tsx?raw';
 import liveConnectionSource from '../utils/liveConnection.ts?raw';
 import settingsTabSource from './settings/SettingsAeroCloudTab.tsx?raw';
 import { useCloudSync } from '../hooks/useCloudSync';
+import { StatusBar } from './StatusBar';
 import { SettingsAeroCloudTab } from './settings/SettingsAeroCloudTab';
 
 const mocks = vi.hoisted(() => ({
@@ -19,6 +20,7 @@ const mocks = vi.hoisted(() => ({
     listeners: new Map<string, (event: { payload: unknown }) => void>(),
     setupResult: null as unknown,
     startBackgroundSync: async () => {},
+    isStopping: false,
     closePairsEditor: null as null | (() => void),
     profiles: async () => [] as unknown[],
 }));
@@ -28,9 +30,9 @@ vi.mock('../hooks/useTauriListener', () => ({
     useTauriListener: (name: string, callback: (event: { payload: unknown }) => void) => { mocks.listeners.set(name, callback); },
     createTauriListener: (name: string, callback: (event: { payload: unknown }) => void) => { mocks.listeners.set(name, callback); return () => {}; },
 }));
-vi.mock('../hooks/useTraySync', () => ({ useTraySync: () => ({ isRunning: false, startBackgroundSync: () => mocks.startBackgroundSync() }) }));
+vi.mock('../hooks/useTraySync', () => ({ useTraySync: () => ({ isRunning: false, isStopping: mocks.isStopping, startBackgroundSync: () => mocks.startBackgroundSync() }) }));
 vi.mock('../utils/serverProfileStore', () => ({ loadSavedServerProfiles: () => mocks.profiles() }));
-vi.mock('../i18n', () => ({ useTranslation: () => (key: string) => key }));
+vi.mock('../i18n', () => ({ useTranslation: () => (key: string) => key, useI18n: () => ({ t: (key: string) => key, language: 'en' }) }));
 vi.mock('./AeroCloudProtocols', () => ({ AeroCloudMaturityBadge: () => null, useAeroCloudCaveat: () => () => null }));
 vi.mock('./SyncScheduler', () => ({ SyncScheduler: () => null }));
 vi.mock('./WatcherStatus', () => ({ WatcherStatus: () => null }));
@@ -47,7 +49,7 @@ let host: HTMLDivElement;
 afterEach(async () => {
     if (root) await React.act(async () => root!.unmount());
     host?.remove(); root = undefined; mocks.listeners.clear(); mocks.invoke.mockReset();
-    mocks.startBackgroundSync = async () => {}; mocks.closePairsEditor = null; mocks.profiles = async () => [];
+    mocks.startBackgroundSync = async () => {}; mocks.isStopping = false; mocks.closePairsEditor = null; mocks.profiles = async () => [];
 });
 
 async function mount(pairs: unknown[] | null, onClose: () => void = vi.fn(), configReadable: () => boolean = () => true) {
@@ -1231,6 +1233,21 @@ describe('the AeroCloud identity is set by one function per source', () => {
         expect(cloudSyncSource).not.toMatch(/^\s*set(IsCloud|Cloud)\w+,$/mu);
     });
 
+    it('says a pause is still stopping until the running transfers end', async () => {
+        await mountProbe();
+        await answer(0, at('/r'));
+        const event = (payload: Record<string, unknown>) => React.act(async () => mocks.listeners.get('cloud-sync-status')!({ payload: { message: '', ...payload } }));
+        await event({ status: 'paused', finishing: true });
+        expect([seen!.isCloudPaused, seen!.cloudStopping]).toEqual([true, true]);
+        // The end repeats the status, also right after it.
+        await event({ status: 'paused' });
+        expect([seen!.isCloudPaused, seen!.cloudStopping]).toEqual([true, false]);
+        await event({ status: 'disabled', finishing: true });
+        expect([seen!.isCloudActive, seen!.cloudStopping]).toEqual([false, true]);
+        await event({ status: 'active' });
+        expect(seen!.cloudStopping).toBe(false);
+    });
+
     it('drops a read that started before a pause', async () => {
         await mountProbe();
         await answer(0, at('/r'));
@@ -1951,5 +1968,44 @@ describe('every AeroCloud settings save carries the configuration it was edited 
         expect(host.querySelectorAll('button').length, 'a button while the read is pending').toBe(0);
         await React.act(async () => { answer({ enabled: true, local_folder: '/local', remote_folder: '/docs', server_profile: 'nas', sync_interval_secs: 300, exclude_patterns: [] }); await Promise.resolve(); });
         expect(host.querySelectorAll('button').length).toBeGreaterThan(0);
+    });
+});
+
+describe('a pause while the running transfers still end', () => {
+    const STOPPING = 'aerosync.sync.stopping';
+    const show = async (element: React.ReactElement) => {
+        (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
+        host = document.createElement('div'); document.body.append(host); root = createRoot(host);
+        await React.act(async () => root!.render(element));
+        await React.act(async () => { await Promise.resolve(); await Promise.resolve(); await Promise.resolve(); });
+    };
+
+    it('is not shown as paused by the status bar', async () => {
+        const bar = (stopping: boolean) => <StatusBar {...{ isConnected: false, cloudEnabled: true, cloudPaused: true, cloudStopping: stopping, onToggleCloud: () => {} } as unknown as React.ComponentProps<typeof StatusBar>} />;
+        mocks.invoke.mockResolvedValue(null);
+        await show(bar(true));
+        expect(host.textContent).toContain(STOPPING);
+        expect(host.textContent).not.toContain('cloud.paused');
+        await React.act(async () => root!.render(bar(false)));
+        expect(host.textContent).toContain('cloud.paused');
+        expect(host.textContent).not.toContain(STOPPING);
+    });
+
+    it('is not shown as paused by the AeroCloud panel', async () => {
+        mocks.isStopping = true;
+        await mount([]);
+        expect(host.querySelector('.status-text')!.textContent).toContain(STOPPING);
+    });
+
+    it('is not shown as paused by the settings tab', async () => {
+        const config = { enabled: true, paused: true, cloud_name: 'c', server_profile: 'p', local_folder: '/l', remote_folder: '/r', sync_interval_secs: 3600, exclude_patterns: [] };
+        mocks.invoke.mockImplementation(async (command: string) => command === 'get_cloud_config' ? config : command === 'get_cloud_status' ? { type: 'paused' } : null);
+        await show(<SettingsAeroCloudTab onClose={() => {}} />);
+        expect(host.textContent).toContain('cloud.paused');
+        const event = (finishing: boolean) => React.act(async () => mocks.listeners.get('cloud-sync-status')!({ payload: { status: 'paused', message: '', finishing } }));
+        await event(true);
+        expect(host.textContent).toContain(STOPPING);
+        await event(false);
+        expect(host.textContent).not.toContain(STOPPING);
     });
 });
