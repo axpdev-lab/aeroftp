@@ -522,22 +522,6 @@ impl GitLabProvider {
         Ok(())
     }
 
-    /// Read a file's content as UTF-8 string from the repo root (for CHANGELOG import).
-    /// Always reads relative to root, regardless of current_path.
-    pub async fn read_file_content(&mut self, path: &str) -> Result<String, ProviderError> {
-        let clean = normalise_path(path);
-        let encoded = encode_file_path(&clean);
-        let url = format!(
-            "{}/repository/files/{}/raw?ref={}",
-            self.project_api(),
-            encoded,
-            urlencoding::encode(self.active_branch()),
-        );
-        let bytes = self.client.get_raw_bytes(&url).await?;
-        String::from_utf8(bytes)
-            .map_err(|e| ProviderError::Other(format!("File is not valid UTF-8: {}", e)))
-    }
-
     // ── Merge Requests ─────────────────────────────────────────────
 
     /// Create a merge request (or return existing one).

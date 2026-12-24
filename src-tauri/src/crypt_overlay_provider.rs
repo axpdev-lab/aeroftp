@@ -2692,18 +2692,6 @@ pub(crate) fn overlay_breadcrumb_labels(
         .unwrap_or_default()
 }
 
-/// Peel a live provider box down to the concrete transport, past any crypt
-/// overlay decorator, so provider-specific operations (trash/restore/empty and
-/// every other command that must `downcast_mut::<ConcreteProvider>()`) can reach
-/// the real backend when Crypt is on.
-///
-/// When Crypt is off (no overlay) this is a no-op returning the provider itself,
-/// so it is safe to apply unconditionally at every downcast site, including
-/// providers that never carry a crypt scope.
-///
-/// Note the overlay's `as_any_mut()` deliberately returns the decorator itself
-/// (an honest downcast target), so a raw `downcast_mut::<ConcreteProvider>()` on
-/// a wrapped box yields `None`; callers must peel first via this helper.
 /// Map the plaintext target before a provider-specific raw operation peels the
 /// decorator. Mixed-mode paths outside the anchor remain literal. A `cd` into
 /// the anchor still waiting for the server's answer is settled first, as
@@ -2724,6 +2712,33 @@ pub(crate) async fn physical_write_path(
     }
 }
 
+/// [`physical_write_path`] of an item that is there and may be a file or a
+/// folder, for the commands that are not told which.
+pub(crate) async fn physical_existing_path(
+    provider: &mut dyn StorageProvider,
+    path: &str,
+) -> Result<String, ProviderError> {
+    match provider.as_any_mut().downcast_mut::<CryptOverlayProvider>() {
+        Some(overlay) => {
+            overlay.settle_scope_alias().await?;
+            Ok(overlay.map_existing(path, AccessKind::Write).await?.0)
+        }
+        None => Ok(path.to_string()),
+    }
+}
+
+/// Peel a live provider box down to the concrete transport, past any crypt
+/// overlay decorator, so provider-specific operations (trash/restore/empty and
+/// every other command that must `downcast_mut::<ConcreteProvider>()`) can reach
+/// the real backend when Crypt is on.
+///
+/// When Crypt is off (no overlay) this is a no-op returning the provider itself,
+/// so it is safe to apply unconditionally at every downcast site, including
+/// providers that never carry a crypt scope.
+///
+/// Note the overlay's `as_any_mut()` deliberately returns the decorator itself
+/// (an honest downcast target), so a raw `downcast_mut::<ConcreteProvider>()` on
+/// a wrapped box yields `None`; callers must peel first via this helper.
 pub fn concrete_provider_mut(provider: &mut dyn StorageProvider) -> &mut dyn StorageProvider {
     if provider.as_any_mut().is::<CryptOverlayProvider>() {
         provider
@@ -5612,6 +5627,32 @@ pub(crate) mod tests {
             assert!(wire.starts_with("/home/u/docs/"), "{label}: {wire}");
             assert_eq!(p.scope_alias.as_deref(), Some("/srv/docs"), "{label}");
         }
+    }
+
+    /// A command that is not told whether its target is a file or a folder
+    /// finds the form that is on the server: with rclone names left as they
+    /// are only a file has the suffix.
+    #[tokio::test]
+    async fn a_raw_command_on_an_item_of_unknown_kind_finds_its_form() {
+        let mut mem = MemProvider::new();
+        mem.seed_raw_file("/Vault/a.bin", b"x");
+        mem.seed_raw_dir("/Vault/d");
+        let keys = rclone_keys(FilenameEncryption::Off, true, ".bin");
+        let mut overlay = CryptOverlayProvider::new(Box::new(mem), keys, "/Vault");
+        for (path, wire) in [
+            ("/Vault/a", "/Vault/a.bin"),
+            ("/Vault/d", "/Vault/d"),
+            ("/Plain/d", "/Plain/d"),
+        ] {
+            let found = physical_existing_path(&mut overlay, path).await.unwrap();
+            assert_eq!(found, wire);
+        }
+        assert!(physical_existing_path(&mut overlay, "/Vault/../d")
+            .await
+            .is_err());
+        let mut raw = MemProvider::new();
+        let found = physical_existing_path(&mut raw, "/Vault/a").await.unwrap();
+        assert_eq!(found, "/Vault/a");
     }
 
     /// EF-01 Mixed mode (Option B, owner-signed): a Write to a target that is

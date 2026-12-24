@@ -13737,6 +13737,9 @@ pub async fn zoho_get_file_share_links(
         return Err("This operation is only available for Zoho WorkDrive".to_string());
     }
 
+    let path = crate::crypt_overlay_provider::physical_existing_path(&mut **provider, &path)
+        .await
+        .map_err(|e| e.to_string())?;
     let zoho = crate::crypt_overlay_provider::concrete_provider_mut(&mut **provider)
         .as_any_mut()
         .downcast_mut::<crate::providers::zoho_workdrive::ZohoWorkdriveProvider>()
@@ -14583,11 +14586,19 @@ pub async fn box_trash_files(
     if provider.provider_type() != ProviderType::Box {
         return Err("Only available for Box".to_string());
     }
+    let mut on_server = Vec::with_capacity(paths.len());
+    for path in &paths {
+        on_server.push(
+            crate::crypt_overlay_provider::physical_existing_path(&mut **provider, path)
+                .await
+                .map_err(|e| e.to_string())?,
+        );
+    }
     let bx = crate::crypt_overlay_provider::concrete_provider_mut(&mut **provider)
         .as_any_mut()
         .downcast_mut::<crate::providers::box_provider::BoxProvider>()
         .ok_or_else(|| "Box downcast failed".to_string())?;
-    bx.trash_files(&paths)
+    bx.trash_files(&on_server)
         .await
         .map_err(|e| format!("Trash failed: {}", e))
 }
@@ -14645,6 +14656,9 @@ pub async fn box_list_comments(
     if provider.provider_type() != ProviderType::Box {
         return Err("Only available for Box".to_string());
     }
+    let path = crate::crypt_overlay_provider::physical_write_path(&mut **provider, &path, false)
+        .await
+        .map_err(|e| e.to_string())?;
     let bx = crate::crypt_overlay_provider::concrete_provider_mut(&mut **provider)
         .as_any_mut()
         .downcast_mut::<crate::providers::box_provider::BoxProvider>()
@@ -14670,6 +14684,9 @@ pub async fn box_add_comment(
     if provider.provider_type() != ProviderType::Box {
         return Err("Only available for Box".to_string());
     }
+    let path = crate::crypt_overlay_provider::physical_write_path(&mut **provider, &path, false)
+        .await
+        .map_err(|e| e.to_string())?;
     let bx = crate::crypt_overlay_provider::concrete_provider_mut(&mut **provider)
         .as_any_mut()
         .downcast_mut::<crate::providers::box_provider::BoxProvider>()
@@ -14712,6 +14729,9 @@ pub async fn box_add_collaboration(
     if provider.provider_type() != ProviderType::Box {
         return Err("Only available for Box".to_string());
     }
+    let path = crate::crypt_overlay_provider::physical_existing_path(&mut **provider, &path)
+        .await
+        .map_err(|e| e.to_string())?;
     let bx = crate::crypt_overlay_provider::concrete_provider_mut(&mut **provider)
         .as_any_mut()
         .downcast_mut::<crate::providers::box_provider::BoxProvider>()
@@ -14752,6 +14772,9 @@ pub async fn box_set_watermark(
     if provider.provider_type() != ProviderType::Box {
         return Err("Only available for Box".to_string());
     }
+    let path = crate::crypt_overlay_provider::physical_write_path(&mut **provider, &path, false)
+        .await
+        .map_err(|e| e.to_string())?;
     let bx = crate::crypt_overlay_provider::concrete_provider_mut(&mut **provider)
         .as_any_mut()
         .downcast_mut::<crate::providers::box_provider::BoxProvider>()
@@ -14772,6 +14795,9 @@ pub async fn box_remove_watermark(
     if provider.provider_type() != ProviderType::Box {
         return Err("Only available for Box".to_string());
     }
+    let path = crate::crypt_overlay_provider::physical_write_path(&mut **provider, &path, false)
+        .await
+        .map_err(|e| e.to_string())?;
     let bx = crate::crypt_overlay_provider::concrete_provider_mut(&mut **provider)
         .as_any_mut()
         .downcast_mut::<crate::providers::box_provider::BoxProvider>()
@@ -14793,6 +14819,9 @@ pub async fn box_set_tags(
     if provider.provider_type() != ProviderType::Box {
         return Err("Only available for Box".to_string());
     }
+    let path = crate::crypt_overlay_provider::physical_existing_path(&mut **provider, &path)
+        .await
+        .map_err(|e| e.to_string())?;
     let bx = crate::crypt_overlay_provider::concrete_provider_mut(&mut **provider)
         .as_any_mut()
         .downcast_mut::<crate::providers::box_provider::BoxProvider>()
@@ -14810,6 +14839,9 @@ pub async fn box_lock_folder(state: State<'_, ProviderState>, path: String) -> R
     if provider.provider_type() != ProviderType::Box {
         return Err("Only available for Box".to_string());
     }
+    let path = crate::crypt_overlay_provider::physical_write_path(&mut **provider, &path, true)
+        .await
+        .map_err(|e| e.to_string())?;
     let bx = crate::crypt_overlay_provider::concrete_provider_mut(&mut **provider)
         .as_any_mut()
         .downcast_mut::<crate::providers::box_provider::BoxProvider>()
@@ -14850,6 +14882,9 @@ pub async fn box_list_collaborations(
     if provider.provider_type() != ProviderType::Box {
         return Err("Only available for Box".to_string());
     }
+    let path = crate::crypt_overlay_provider::physical_existing_path(&mut **provider, &path)
+        .await
+        .map_err(|e| e.to_string())?;
     let bx = crate::crypt_overlay_provider::concrete_provider_mut(&mut **provider)
         .as_any_mut()
         .downcast_mut::<crate::providers::box_provider::BoxProvider>()
@@ -14874,6 +14909,9 @@ pub async fn box_list_folder_locks(
     if provider.provider_type() != ProviderType::Box {
         return Err("Only available for Box".to_string());
     }
+    let path = crate::crypt_overlay_provider::physical_write_path(&mut **provider, &path, true)
+        .await
+        .map_err(|e| e.to_string())?;
     let bx = crate::crypt_overlay_provider::concrete_provider_mut(&mut **provider)
         .as_any_mut()
         .downcast_mut::<crate::providers::box_provider::BoxProvider>()
@@ -14965,6 +15003,9 @@ pub async fn filelu_set_file_password(
     if provider.provider_type() != ProviderType::FileLu {
         return Err("Only available for FileLu".to_string());
     }
+    let path = crate::crypt_overlay_provider::physical_write_path(&mut **provider, &path, false)
+        .await
+        .map_err(|e| e.to_string())?;
     let fl = crate::crypt_overlay_provider::concrete_provider_mut(&mut **provider)
         .as_any_mut()
         .downcast_mut::<crate::providers::filelu::FileLuProvider>()
@@ -14988,6 +15029,9 @@ pub async fn filelu_set_file_privacy(
     if provider.provider_type() != ProviderType::FileLu {
         return Err("Only available for FileLu".to_string());
     }
+    let path = crate::crypt_overlay_provider::physical_write_path(&mut **provider, &path, false)
+        .await
+        .map_err(|e| e.to_string())?;
     let fl = crate::crypt_overlay_provider::concrete_provider_mut(&mut **provider)
         .as_any_mut()
         .downcast_mut::<crate::providers::filelu::FileLuProvider>()
@@ -15010,11 +15054,27 @@ pub async fn filelu_clone_file(
     if provider.provider_type() != ProviderType::FileLu {
         return Err("Only available for FileLu".to_string());
     }
+    // The copy is renamed on the server: its names are encrypted here too.
+    let (folder, name) = path.split_at(path.rfind('/').map_or(0, |slash| slash + 1));
+    let mut names = Vec::new();
+    for copy in crate::providers::filelu::FileLuProvider::clone_names(name) {
+        let copy = format!("{folder}{copy}");
+        let copy =
+            crate::crypt_overlay_provider::physical_write_path(&mut **provider, &copy, false)
+                .await
+                .map_err(|e| e.to_string())?;
+        names.push(copy.rsplit('/').next().unwrap_or(&copy).to_string());
+    }
+    let path = crate::crypt_overlay_provider::physical_write_path(&mut **provider, &path, false)
+        .await
+        .map_err(|e| e.to_string())?;
     let fl = crate::crypt_overlay_provider::concrete_provider_mut(&mut **provider)
         .as_any_mut()
         .downcast_mut::<crate::providers::filelu::FileLuProvider>()
         .ok_or_else(|| "FileLu downcast failed".to_string())?;
-    fl.clone_file(&path).await.map_err(|e| e.to_string())
+    fl.clone_file(&path, &names)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 /// Set or unset a FileLu folder password (requires folder sharing enabled).
@@ -15031,6 +15091,9 @@ pub async fn filelu_set_folder_password(
     if provider.provider_type() != ProviderType::FileLu {
         return Err("Only available for FileLu".to_string());
     }
+    let path = crate::crypt_overlay_provider::physical_write_path(&mut **provider, &path, true)
+        .await
+        .map_err(|e| e.to_string())?;
     let fl = crate::crypt_overlay_provider::concrete_provider_mut(&mut **provider)
         .as_any_mut()
         .downcast_mut::<crate::providers::filelu::FileLuProvider>()
@@ -15055,6 +15118,9 @@ pub async fn filelu_set_folder_settings(
     if provider.provider_type() != ProviderType::FileLu {
         return Err("Only available for FileLu".to_string());
     }
+    let path = crate::crypt_overlay_provider::physical_write_path(&mut **provider, &path, true)
+        .await
+        .map_err(|e| e.to_string())?;
     let fl = crate::crypt_overlay_provider::concrete_provider_mut(&mut **provider)
         .as_any_mut()
         .downcast_mut::<crate::providers::filelu::FileLuProvider>()
@@ -15160,12 +15226,20 @@ pub async fn google_drive_set_starred(
     if provider.provider_type() != ProviderType::GoogleDrive {
         return Err("Only available for Google Drive".to_string());
     }
+    let mut on_server = Vec::with_capacity(paths.len());
+    for path in &paths {
+        on_server.push(
+            crate::crypt_overlay_provider::physical_existing_path(&mut **provider, path)
+                .await
+                .map_err(|e| e.to_string())?,
+        );
+    }
     let gd = crate::crypt_overlay_provider::concrete_provider_mut(&mut **provider)
         .as_any_mut()
         .downcast_mut::<crate::providers::google_drive::GoogleDriveProvider>()
         .ok_or_else(|| "Google Drive downcast failed".to_string())?;
-    for path in &paths {
-        gd.set_starred(path, starred)
+    for (path, on_server) in paths.iter().zip(&on_server) {
+        gd.set_starred(on_server, starred)
             .await
             .map_err(|e| format!("Star failed for {}: {}", path, e))?;
     }
@@ -15183,6 +15257,9 @@ pub async fn google_drive_list_comments(
     if provider.provider_type() != ProviderType::GoogleDrive {
         return Err("Only available for Google Drive".to_string());
     }
+    let path = crate::crypt_overlay_provider::physical_write_path(&mut **provider, &path, false)
+        .await
+        .map_err(|e| e.to_string())?;
     let gd = crate::crypt_overlay_provider::concrete_provider_mut(&mut **provider)
         .as_any_mut()
         .downcast_mut::<crate::providers::google_drive::GoogleDriveProvider>()
@@ -15202,6 +15279,9 @@ pub async fn google_drive_add_comment(
     if provider.provider_type() != ProviderType::GoogleDrive {
         return Err("Only available for Google Drive".to_string());
     }
+    let path = crate::crypt_overlay_provider::physical_write_path(&mut **provider, &path, false)
+        .await
+        .map_err(|e| e.to_string())?;
     let gd = crate::crypt_overlay_provider::concrete_provider_mut(&mut **provider)
         .as_any_mut()
         .downcast_mut::<crate::providers::google_drive::GoogleDriveProvider>()
@@ -15223,6 +15303,9 @@ pub async fn google_drive_delete_comment(
     if provider.provider_type() != ProviderType::GoogleDrive {
         return Err("Only available for Google Drive".to_string());
     }
+    let path = crate::crypt_overlay_provider::physical_write_path(&mut **provider, &path, false)
+        .await
+        .map_err(|e| e.to_string())?;
     let gd = crate::crypt_overlay_provider::concrete_provider_mut(&mut **provider)
         .as_any_mut()
         .downcast_mut::<crate::providers::google_drive::GoogleDriveProvider>()
@@ -15245,6 +15328,9 @@ pub async fn dropbox_list_trash(
     if provider.provider_type() != ProviderType::Dropbox {
         return Err("Only available for Dropbox".to_string());
     }
+    let path = crate::crypt_overlay_provider::physical_write_path(&mut **provider, &path, true)
+        .await
+        .map_err(|e| e.to_string())?;
     let db = crate::crypt_overlay_provider::concrete_provider_mut(&mut **provider)
         .as_any_mut()
         .downcast_mut::<crate::providers::dropbox::DropboxProvider>()
@@ -16286,15 +16372,13 @@ pub async fn gitlab_read_file(
     if provider.provider_type() != ProviderType::GitLab {
         return Err("This operation is only available for GitLab".to_string());
     }
-    let gitlab = crate::crypt_overlay_provider::concrete_provider_mut(&mut **provider)
-        .as_any_mut()
-        .downcast_mut::<crate::providers::gitlab::GitLabProvider>()
-        .ok_or_else(|| "Failed to access GitLab provider".to_string())?;
-
-    gitlab
-        .read_file_content(&path)
+    // From the root of the repository, whatever folder the session is in, and
+    // through the overlay when one is open.
+    let bytes = provider
+        .download_to_bytes(&format!("/{}", path.trim_start_matches('/')))
         .await
-        .map_err(|e| format!("Failed to read file: {}", e))
+        .map_err(|e| format!("Failed to read file: {}", e))?;
+    String::from_utf8(bytes).map_err(|e| format!("File is not valid UTF-8: {}", e))
 }
 
 /// Download a release asset via authenticated backend (works for private repos)
@@ -16365,6 +16449,9 @@ pub async fn gitlab_get_web_url(
     if provider.provider_type() != ProviderType::GitLab {
         return Err("This operation is only available for GitLab".to_string());
     }
+    let path = crate::crypt_overlay_provider::physical_write_path(&mut **provider, &path, is_dir)
+        .await
+        .map_err(|e| e.to_string())?;
     let gitlab = crate::crypt_overlay_provider::concrete_provider_mut(&mut **provider)
         .as_any_mut()
         .downcast_mut::<crate::providers::gitlab::GitLabProvider>()
@@ -19156,6 +19243,9 @@ pub async fn s3_change_storage_class(
     if provider.provider_type() != ProviderType::S3 {
         return Err("Only available for S3".into());
     }
+    let path = crate::crypt_overlay_provider::physical_write_path(&mut **provider, &path, false)
+        .await
+        .map_err(|e| e.to_string())?;
     let s3 = crate::crypt_overlay_provider::concrete_provider_mut(&mut **provider)
         .as_any_mut()
         .downcast_mut::<crate::providers::s3::S3Provider>()
@@ -19178,6 +19268,9 @@ pub async fn s3_glacier_restore(
     if provider.provider_type() != ProviderType::S3 {
         return Err("Only available for S3".into());
     }
+    let path = crate::crypt_overlay_provider::physical_write_path(&mut **provider, &path, false)
+        .await
+        .map_err(|e| e.to_string())?;
     let s3 = crate::crypt_overlay_provider::concrete_provider_mut(&mut **provider)
         .as_any_mut()
         .downcast_mut::<crate::providers::s3::S3Provider>()
@@ -19198,6 +19291,9 @@ pub async fn s3_get_object_tags(
     if provider.provider_type() != ProviderType::S3 {
         return Err("Only available for S3".into());
     }
+    let path = crate::crypt_overlay_provider::physical_write_path(&mut **provider, &path, false)
+        .await
+        .map_err(|e| e.to_string())?;
     let s3 = crate::crypt_overlay_provider::concrete_provider_mut(&mut **provider)
         .as_any_mut()
         .downcast_mut::<crate::providers::s3::S3Provider>()
@@ -19217,6 +19313,9 @@ pub async fn s3_set_object_tags(
     if provider.provider_type() != ProviderType::S3 {
         return Err("Only available for S3".into());
     }
+    let path = crate::crypt_overlay_provider::physical_write_path(&mut **provider, &path, false)
+        .await
+        .map_err(|e| e.to_string())?;
     let s3 = crate::crypt_overlay_provider::concrete_provider_mut(&mut **provider)
         .as_any_mut()
         .downcast_mut::<crate::providers::s3::S3Provider>()
@@ -19237,6 +19336,9 @@ pub async fn s3_delete_object_tags(
     if provider.provider_type() != ProviderType::S3 {
         return Err("Only available for S3".into());
     }
+    let path = crate::crypt_overlay_provider::physical_write_path(&mut **provider, &path, false)
+        .await
+        .map_err(|e| e.to_string())?;
     let s3 = crate::crypt_overlay_provider::concrete_provider_mut(&mut **provider)
         .as_any_mut()
         .downcast_mut::<crate::providers::s3::S3Provider>()
@@ -19259,6 +19361,23 @@ pub struct S3EmptyTrashSummary {
     pub dry_run: bool,
 }
 
+/// The trash `prefix` as the server has it: a folder of the open encrypted one
+/// is encrypted. None, and `/`, stay the whole bucket.
+async fn trash_prefix_on_server(
+    provider: &mut dyn StorageProvider,
+    prefix: String,
+) -> Result<String, String> {
+    if prefix.trim_matches('/').is_empty() {
+        return Ok(prefix);
+    }
+    let folder = format!("/{}", prefix.trim_start_matches('/'));
+    let folder = crate::crypt_overlay_provider::physical_write_path(provider, &folder, true)
+        .await
+        .map_err(|e| e.to_string())?;
+    let end = if prefix.ends_with('/') { "/" } else { "" };
+    Ok(format!("{}{end}", folder.trim_end_matches('/')))
+}
+
 /// Browse the S3 soft-delete trash: every version and delete marker under
 /// `prefix`. With `include_noncurrent` false, only delete markers and each key's
 /// current version are returned (the classic trash view); true also lists older
@@ -19275,6 +19394,7 @@ pub async fn s3_list_trash(
     if provider.provider_type() != ProviderType::S3 {
         return Err("Trash browse is only available for S3".into());
     }
+    let prefix = trash_prefix_on_server(&mut **provider, prefix).await?;
     let mut entries = crate::crypt_overlay_provider::concrete_provider_mut(&mut **provider)
         .list_object_versions(&prefix, include_noncurrent)
         .await
@@ -19335,6 +19455,7 @@ pub async fn s3_empty_trash(
     if provider.provider_type() != ProviderType::S3 {
         return Err("Empty trash is only available for S3".into());
     }
+    let prefix = trash_prefix_on_server(&mut **provider, prefix).await?;
     let (count, bytes) = crate::crypt_overlay_provider::concrete_provider_mut(&mut **provider)
         .empty_object_versions(&prefix, include_noncurrent, dry_run)
         .await
@@ -19360,6 +19481,9 @@ pub async fn azure_set_blob_tier(
     if provider.provider_type() != ProviderType::Azure {
         return Err("Only available for Azure".into());
     }
+    let path = crate::crypt_overlay_provider::physical_write_path(&mut **provider, &path, false)
+        .await
+        .map_err(|e| e.to_string())?;
     let azure = crate::crypt_overlay_provider::concrete_provider_mut(&mut **provider)
         .as_any_mut()
         .downcast_mut::<crate::providers::azure::AzureProvider>()
@@ -19611,11 +19735,19 @@ pub async fn b2_list_hidden(
     if provider.provider_type() != ProviderType::Backblaze {
         return Err("Only available for Backblaze B2".to_string());
     }
+    let path = crate::crypt_overlay_provider::physical_write_path(&mut **provider, &path, true)
+        .await
+        .map_err(|e| e.to_string())?;
     let b2 = crate::crypt_overlay_provider::concrete_provider_mut(&mut **provider)
         .as_any_mut()
         .downcast_mut::<crate::providers::B2Provider>()
         .ok_or_else(|| "B2 downcast failed".to_string())?;
-    b2.list_hidden_files(&path).await.map_err(|e| e.to_string())
+    let mut entries = b2
+        .list_hidden_files(&path)
+        .await
+        .map_err(|e| e.to_string())?;
+    crate::crypt_overlay_provider::decode_overlay_trash_names(&mut **provider, &mut entries);
+    Ok(entries)
 }
 
 /// Restore a soft-deleted B2 file by removing its hide marker. The previous
@@ -34908,44 +35040,37 @@ mod closed_overlay_folder_tests {
     /// here until somebody has looked.
     #[test]
     fn every_command_that_goes_past_the_overlay_is_looked_at() {
-        // Lists, trash, versions, notes, comments, tags, releases, settings
-        // and sharing of a file that is there; and `filelu_clone_file`, a copy
-        // of what the server holds, under its name there.
+        // Lists, trash, versions, notes, releases and settings: they name no
+        // item as the page shows it (the next test).
         let looked_at = "
-            azure_list_deleted_blobs azure_set_blob_tier azure_undelete_blob b2_list_hidden
-            b2_permanent_delete b2_restore_hidden box_add_collaboration box_add_comment
-            box_delete_comment box_list_collaborations box_list_comments box_list_folder_locks
-            box_list_trash box_lock_folder box_permanent_delete box_remove_collaboration
-            box_remove_watermark box_restore_from_trash box_set_tags box_set_watermark
-            box_trash_files box_unlock_folder dropbox_account_type dropbox_list_trash
-            dropbox_permanent_delete dropbox_restore_from_trash filelu_clone_file
+            azure_list_deleted_blobs azure_undelete_blob b2_permanent_delete
+            b2_restore_hidden box_delete_comment box_list_trash box_permanent_delete
+            box_remove_collaboration box_restore_from_trash box_unlock_folder
+            dropbox_account_type dropbox_permanent_delete dropbox_restore_from_trash
             filelu_list_deleted filelu_permanent_delete filelu_restore_file
-            filelu_set_file_password filelu_set_file_privacy filelu_set_folder_password
-            filelu_set_folder_settings filen_get_auth_version filen_notes_archive
-            filen_notes_change_type filen_notes_create filen_notes_delete filen_notes_edit_content
+            filen_get_auth_version filen_notes_archive filen_notes_change_type
+            filen_notes_create filen_notes_delete filen_notes_edit_content
             filen_notes_edit_title filen_notes_get_content filen_notes_history
-            filen_notes_history_restore filen_notes_list filen_notes_restore filen_notes_tag_note
-            filen_notes_tags_create filen_notes_tags_delete filen_notes_tags_list
-            filen_notes_tags_rename filen_notes_toggle_favorite filen_notes_toggle_pinned
-            filen_notes_trash filen_notes_untag_note gitlab_create_merge_request
-            gitlab_create_release gitlab_delete_release gitlab_delete_release_asset
-            gitlab_download_release_asset gitlab_get_info gitlab_get_web_url gitlab_list_branches
-            gitlab_list_release_assets gitlab_list_releases gitlab_read_file
-            gitlab_upload_release_asset google_drive_add_comment google_drive_delete_comment
-            google_drive_list_comments google_drive_list_trash google_drive_permanent_delete
-            google_drive_restore_from_trash google_drive_set_starred internxt_list_trash
-            jottacloud_empty_trash jottacloud_list_trash jottacloud_permanent_delete
-            jottacloud_restore_from_trash kdrive_empty_trash kdrive_list_trash
-            kdrive_permanently_delete_trash kdrive_restore_from_trash mega_list_trash
-            mega_permanent_delete mega_restore_from_trash onedrive_list_trash
-            onedrive_permanent_delete onedrive_restore_from_trash opendrive_empty_trash
-            opendrive_list_trash opendrive_permanent_delete opendrive_restore_from_trash
-            pcloud_empty_trash pcloud_list_trash pcloud_permanently_delete_trash
-            pcloud_restore_from_trash provider_bucket_encryption s3_change_storage_class
-            s3_delete_object_tags s3_empty_trash s3_get_object_tags s3_glacier_restore
-            s3_list_trash s3_restore_from_trash s3_set_object_tags yandex_empty_trash
+            filen_notes_history_restore filen_notes_list filen_notes_restore
+            filen_notes_tag_note filen_notes_tags_create filen_notes_tags_delete
+            filen_notes_tags_list filen_notes_tags_rename filen_notes_toggle_favorite
+            filen_notes_toggle_pinned filen_notes_trash filen_notes_untag_note
+            gitlab_create_merge_request gitlab_create_release gitlab_delete_release
+            gitlab_delete_release_asset gitlab_download_release_asset gitlab_get_info
+            gitlab_list_branches gitlab_list_release_assets gitlab_list_releases
+            gitlab_upload_release_asset google_drive_list_trash
+            google_drive_permanent_delete google_drive_restore_from_trash
+            internxt_list_trash jottacloud_empty_trash jottacloud_list_trash
+            jottacloud_permanent_delete jottacloud_restore_from_trash kdrive_empty_trash
+            kdrive_list_trash kdrive_permanently_delete_trash kdrive_restore_from_trash
+            mega_list_trash mega_permanent_delete mega_restore_from_trash
+            onedrive_list_trash onedrive_permanent_delete onedrive_restore_from_trash
+            opendrive_empty_trash opendrive_list_trash opendrive_permanent_delete
+            opendrive_restore_from_trash pcloud_empty_trash pcloud_list_trash
+            pcloud_permanently_delete_trash pcloud_restore_from_trash
+            provider_bucket_encryption s3_restore_from_trash yandex_empty_trash
             yandex_list_trash yandex_permanent_delete yandex_restore_from_trash
-            zoho_delete_share_link zoho_get_file_share_links zoho_list_trash zoho_permanent_delete
+            zoho_delete_share_link zoho_list_trash zoho_permanent_delete
             zoho_restore_from_trash
         ";
         let looked_at: std::collections::HashSet<_> = looked_at.split_whitespace().collect();
@@ -34969,6 +35094,8 @@ mod closed_overlay_folder_tests {
                 "guard_names_past_overlay(",
                 // The name on the server, encrypted.
                 "physical_write_path(",
+                "physical_existing_path(",
+                "trash_prefix_on_server(",
                 // Refused, or done otherwise, with an overlay on it.
                 "is_plain_github_provider(",
             ];
@@ -34978,6 +35105,103 @@ mod closed_overlay_folder_tests {
             );
         }
         assert!(found > 100, "setup: only {found} commands were read");
+    }
+
+    /// Every registered command that takes the provider under the overlay and
+    /// is given a path maps it to the name on the server, or refuses it: the
+    /// plaintext name the page shows never goes to the server. The commands
+    /// come from the registered list itself, so a new one is read here too.
+    #[test]
+    fn no_registered_command_sends_a_shown_path_past_the_overlay() {
+        // The path is the one the server's own trash listing gave, sent back
+        // as it is (the page shows its name decrypted, beside it).
+        let as_listed = "
+            azure_undelete_blob b2_permanent_delete b2_restore_hidden dropbox_permanent_delete
+            dropbox_restore_from_trash jottacloud_permanent_delete jottacloud_restore_from_trash
+            koofr_restore_trash mega_permanent_delete mega_restore_from_trash
+            opendrive_permanent_delete opendrive_restore_from_trash s3_restore_from_trash
+            yandex_permanent_delete yandex_restore_from_trash
+        ";
+        // The folder of the overlay itself, whose marker has a plain name.
+        let of_the_overlay = "
+            aerocrypt_add_slot aerocrypt_list_slots aerocrypt_migrate_v4
+            aerocrypt_provider_marker_status aerocrypt_provider_migrate_legacy_marker
+            aerocrypt_provider_read_config aerocrypt_remove_slot aerocrypt_rotate_slot
+        ";
+        let mut excused: std::collections::HashSet<_> = as_listed
+            .split_whitespace()
+            .chain(of_the_overlay.split_whitespace())
+            // `/` or `/docs`, the two folders GitHub Pages can publish.
+            .chain(["github_update_pages"])
+            .collect();
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        crate::mtime_parse_audit::rust_files(&src, &mut files);
+        let sources: Vec<String> = files
+            .iter()
+            .filter(|file| !file.starts_with(src.join("bin")))
+            .map(|file| std::fs::read_to_string(file).unwrap().replace("\r\n", "\n"))
+            .collect();
+        let mut commands = std::collections::HashMap::new();
+        for item in sources.iter().flat_map(|source| source.split("\n}\n")) {
+            let Some((_, item)) = item.rsplit_once("#[tauri::command") else {
+                continue;
+            };
+            let Some((_, item)) = item.split_once("fn ") else {
+                continue;
+            };
+            let name = item.split(['(', '<']).next().unwrap();
+            commands.insert(name, item);
+        }
+        let names_an_item = |parameter: &str| {
+            parameter != "local_path"
+                && [
+                    "path",
+                    "paths",
+                    "prefix",
+                    "files",
+                    "filenames",
+                    "items",
+                    "key",
+                ]
+                .iter()
+                .any(|name| {
+                    parameter
+                        .strip_suffix(name)
+                        .is_some_and(|before| before.is_empty() || before.ends_with('_'))
+                })
+        };
+        let mut mapped = 0;
+        for name in crate::command_registry::TAURI_COMMANDS {
+            let item = commands
+                .get(name)
+                .unwrap_or_else(|| panic!("setup: {name} was not found in the sources"));
+            let (signature, body) = item.split_once("{\n").unwrap();
+            if !body.contains("concrete_provider_mut(") {
+                continue;
+            }
+            let given = signature
+                .split([',', '(', '\n'])
+                .filter_map(|part| part.split_once(':'))
+                .any(|(parameter, _)| names_an_item(parameter.trim()));
+            if !given || excused.remove(name) {
+                continue;
+            }
+            let spares = [
+                "physical_write_path(",
+                "physical_existing_path(",
+                "trash_prefix_on_server(",
+                "guard_write_past_overlay(",
+                "guard_names_past_overlay(",
+            ];
+            assert!(
+                spares.iter().any(|spare| body.contains(spare)),
+                "{name} sends the path the page shows to the server under the overlay"
+            );
+            mapped += 1;
+        }
+        assert!(mapped > 30, "setup: only {mapped} commands were read");
+        assert!(excused.is_empty(), "no longer needed: {excused:?}");
     }
 
     /// The provider with the overlay open on [`IN`], in an app.
@@ -35200,6 +35424,70 @@ mod closed_overlay_folder_tests {
                 "overlay: {overlay}"
             );
         }
+    }
+
+    /// The page of a file on GitLab is asked for by its name there, and a path
+    /// that cannot be encrypted is refused, never sent as it is.
+    #[tokio::test]
+    async fn a_command_past_an_open_overlay_gets_the_name_on_the_server() {
+        use tauri::Manager;
+        let gitlab = crate::providers::gitlab::GitLabProvider::connected_for_test(
+            "http://127.0.0.1:9".into(),
+        );
+        let app = opened(gitlab).await;
+        for is_dir in [false, true] {
+            let url = gitlab_get_web_url(app.state(), format!("{IN}/secret"), is_dir)
+                .await
+                .unwrap();
+            assert!(url.contains("/main/Docs/Vault/"), "{url}");
+            assert!(!url.contains("secret"), "{url}");
+        }
+        let url = gitlab_get_web_url(app.state(), "/Plain/x.txt".into(), false)
+            .await
+            .unwrap();
+        assert!(url.ends_with("/main/Plain/x.txt"), "{url}");
+
+        // Not connected: a path that goes on ends there, without a request.
+        let app = opened(crate::providers::filelu::FileLuProvider::new(
+            crate::providers::types::FileLuConfig {
+                api_key: secrecy::SecretString::from("synthetic".to_string()),
+                initial_path: None,
+            },
+        ))
+        .await;
+        for (name, refused) in [("..", true), ("x", false)] {
+            let path = || format!("{IN}/{name}/y");
+            let pwd = || "p".to_string();
+            for error in [
+                filelu_set_file_password(app.state(), path(), pwd(), None).await,
+                filelu_set_file_privacy(app.state(), path(), true, None).await,
+                filelu_set_folder_password(app.state(), path(), pwd(), None).await,
+                filelu_set_folder_settings(app.state(), path(), true, true, None).await,
+            ] {
+                let error = error.unwrap_err();
+                assert_eq!(
+                    error.contains("Invalid crypt path component"),
+                    refused,
+                    "{name}: {error}"
+                );
+            }
+        }
+        // The trash of a folder in it; none, and `/`, stay the whole bucket.
+        let state = app.state::<ProviderState>();
+        let mut provider = state.provider.lock().await;
+        let provider = provider.as_deref_mut().unwrap();
+        for whole in ["", "/"] {
+            let prefix = trash_prefix_on_server(provider, whole.into()).await;
+            assert_eq!(prefix.unwrap(), whole);
+        }
+        let prefix = trash_prefix_on_server(provider, "Docs/Vault/secret/".into())
+            .await
+            .unwrap();
+        assert!(
+            prefix.starts_with("/Docs/Vault/") && prefix.ends_with('/'),
+            "{prefix}"
+        );
+        assert!(!prefix.contains("secret"), "{prefix}");
     }
 
     /// The commands that write on the provider under the overlay, run with the

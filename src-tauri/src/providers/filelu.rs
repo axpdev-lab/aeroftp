@@ -978,6 +978,13 @@ impl FileLuProvider {
         }
     }
 
+    /// The names a clone of `source_name` may get, in the order they are tried.
+    pub(crate) fn clone_names(source_name: &str) -> Vec<String> {
+        (1..=20)
+            .map(|n| Self::build_clone_name(source_name, n))
+            .collect()
+    }
+
     fn build_clone_name(source_name: &str, n: usize) -> String {
         let (base, ext) = match source_name.rsplit_once('.') {
             Some((b, e)) if !b.is_empty() && !e.is_empty() => (b.to_string(), format!(".{}", e)),
@@ -2028,20 +2035,25 @@ impl FileLuProvider {
         Self::ensure_api_ok(resp).await
     }
 
-    /// Clone (server-side copy) a file. Returns the URL of the cloned file.
-    pub async fn clone_file(&mut self, path: &str) -> Result<String, ProviderError> {
+    /// Clone (server-side copy) a file, under the first of `names` that the
+    /// server takes (see [`Self::clone_names`]). Returns the URL of the clone.
+    pub async fn clone_file(
+        &mut self,
+        path: &str,
+        names: &[String],
+    ) -> Result<String, ProviderError> {
         if !self.connected {
             self.connect().await?;
         }
         let norm = self.resolve_path(path);
         let file_code = self.resolve_file_code(&norm).await?;
 
-        let source_name = norm.rsplit('/').next().unwrap_or("file").to_string();
         // The clone is renamed to `<name>_copy` by FileLu's file rename, which
         // would store some characters of the name changed: refused before the
         // clone exists.
-        if let Some(refusal) =
-            filelu_name_refusal(&Self::build_clone_name(&source_name, 1), NameOp::FileRename)
+        if let Some(refusal) = names
+            .first()
+            .and_then(|name| filelu_name_refusal(name, NameOp::FileRename))
         {
             return Err(ProviderError::InvalidPath(refusal));
         }
@@ -2071,11 +2083,10 @@ impl FileLuProvider {
         }
 
         // Keep cloned file path-unique in AeroFTP model (FileLu may allow same-name duplicates).
-        for n in 1..=20 {
-            let candidate_name = Self::build_clone_name(&source_name, n);
+        for candidate_name in names {
             let rename_url = self.api_url_with(
                 "file/rename",
-                &[("file_code", &new_code), ("name", &candidate_name)],
+                &[("file_code", &new_code), ("name", candidate_name)],
             );
             let rename_resp = self.get_with_retry(&rename_url).await?;
             if Self::ensure_api_ok(rename_resp).await.is_ok() {
@@ -6100,6 +6111,82 @@ mod tests {
         }
     }
 
+    /// A clone in the open encrypted folder is asked for by the name on the
+    /// server, and gets one that is encrypted too: `<name>_copy` put on the
+    /// ciphertext is a name the overlay cannot read, and the copy would not
+    /// be in the folder it shows.
+    #[tokio::test]
+    async fn a_clone_in_the_open_encrypted_folder_has_an_encrypted_name() {
+        use crate::crypt_overlay_provider::{
+            physical_write_path, CryptOverlayProvider, OverlayKeys,
+        };
+        use tauri::Manager;
+        let keys = || OverlayKeys::AeroCrypt {
+            master_key: [7; 32],
+            config: crate::aerocrypt::overlay::OverlayConfig::v3_bootstrap([9; 32]),
+        };
+        let unused = FileLuProvider::new(FileLuConfig {
+            api_key: secrecy::SecretString::from("k".to_string()),
+            initial_path: None,
+        });
+        let mut names = CryptOverlayProvider::new(Box::new(unused), keys(), "/v");
+        let mut on_server = Vec::new();
+        for path in ["/v/secret.txt", "/v/secret_copy.txt"] {
+            let wire = physical_write_path(&mut names, path, false).await.unwrap();
+            assert!(!wire.contains("secret"), "setup: {wire}");
+            on_server.push(wire.strip_prefix("/v/").unwrap().to_string());
+        }
+        let source = on_server[0].clone();
+        let (provider, calls) = provider_against(move |_, path, query| {
+            if path.ends_with("/file/clone") {
+                return r#"{"status":200,"result":{"filecode":"NEW"}}"#.into();
+            }
+            if !path.ends_with("/list") {
+                return r#"{"status":200,"msg":"OK"}"#.into();
+            }
+            let (files, folders) = match query.get("folder_path").map(String::as_str) {
+                Some("/v") => (
+                    serde_json::json!([{"name": source, "file_code": "SRC"}]),
+                    serde_json::json!([]),
+                ),
+                _ => (
+                    serde_json::json!([]),
+                    serde_json::json!([{"name": "v", "fld_id": 7}]),
+                ),
+            };
+            serde_json::json!({"status": 200, "msg": "OK",
+                "result": {"files": files, "folders": folders}})
+            .to_string()
+        })
+        .await;
+        let state = crate::provider_commands::ProviderState::new();
+        *state.provider.lock().await = Some(Box::new(CryptOverlayProvider::new(
+            Box::new(provider),
+            keys(),
+            "/v",
+        )));
+        let app = tauri::test::mock_app();
+        app.manage(state);
+        crate::provider_commands::filelu_clone_file(app.state(), "/v/secret.txt".into(), None)
+            .await
+            .expect("the file was not found by its name on the server");
+        let seen = calls.lock().unwrap().clone();
+        assert!(
+            seen.iter()
+                .any(|call| call == "/api/file/clone?file_code=SRC"),
+            "{seen:?}"
+        );
+        let renamed: Vec<_> = seen.iter().filter(|c| c.contains("/file/rename")).collect();
+        assert_eq!(
+            renamed,
+            [&format!(
+                "/api/file/rename?file_code=NEW&name={}",
+                on_server[1]
+            )],
+            "{seen:?}"
+        );
+    }
+
     /// Both copies rename the clone with FileLu's file rename, so a name it
     /// would change is refused before the clone exists.
     #[tokio::test]
@@ -6113,7 +6200,9 @@ mod tests {
         );
         let (mut provider, clone_calls) =
             provider_with_cached_tree(&[("/d", "7"), ("/d/it's.txt", "BBB")]).await;
-        let outcome = provider.clone_file("/d/it's.txt").await;
+        let outcome = provider
+            .clone_file("/d/it's.txt", &FileLuProvider::clone_names("it's.txt"))
+            .await;
         assert!(
             matches!(outcome, Err(ProviderError::InvalidPath(ref m)) if m.contains("it's_copy.txt")),
             "{outcome:?}"
