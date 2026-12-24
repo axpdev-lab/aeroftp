@@ -3215,10 +3215,33 @@ impl S3Provider {
 
         match response.status() {
             StatusCode::OK | StatusCode::CREATED | StatusCode::NO_CONTENT => Ok(()),
-            status => Err(ProviderError::ServerError(format!(
-                "mkdir marker PUT failed with status: {}",
-                status
-            ))),
+            // Edge Storage cannot hold a key and keys under it, so it answers
+            // 400 to the marker of a folder that holds something. That folder
+            // exists, and the marker says nothing more: every other service
+            // answers 200 to the same request. A name taken by a file is
+            // named as such, and any other 400 stays the error it is.
+            StatusCode::BAD_REQUEST
+                if matches!(
+                    self.list_keys_with_prefix_up_to(marker, Some(1)).await,
+                    Ok(keys) if !keys.is_empty()
+                ) =>
+            {
+                Ok(())
+            }
+            status => {
+                if status == StatusCode::BAD_REQUEST {
+                    if let Err(taken @ ProviderError::InvalidPath(_)) = self
+                        .reject_file_blocking_folder(marker.trim_end_matches('/'))
+                        .await
+                    {
+                        return Err(taken);
+                    }
+                }
+                Err(ProviderError::ServerError(format!(
+                    "mkdir marker PUT failed with status: {}",
+                    status
+                )))
+            }
         }
     }
 
@@ -14986,6 +15009,63 @@ mod tests {
             filen_desktop_bridge: false,
         })
         .expect("Failed to create S3Provider")
+    }
+
+    /// Edge Storage answers 400 to the marker of a folder that holds something
+    /// (measured 2026-12-24): the folder is there, so `mkdir` succeeds as it
+    /// does on every other service. A name taken by a file, a 400 for another
+    /// reason and any other refusal stay errors.
+    #[tokio::test]
+    async fn mkdir_of_a_folder_that_holds_something_succeeds_where_its_marker_is_refused() {
+        // (answer to the PUT, keys under the folder, a file has its name, the error)
+        for (put_status, holds_keys, file_there, error) in [
+            (400, true, false, None),
+            (400, false, true, Some("already a file")),
+            (400, false, false, Some("400")),
+            (403, true, false, Some("403")),
+        ] {
+            let app = axum::Router::new().fallback(axum::routing::any(
+                move |req: axum::extract::Request| async move {
+                    let listed = if holds_keys {
+                        "<Contents><Key>d/a.txt</Key><Size>1</Size></Contents>"
+                    } else {
+                        ""
+                    };
+                    let (status, body) = match *req.method() {
+                        Method::PUT => (put_status, String::new()),
+                        Method::HEAD if file_there => (200, "x".to_string()),
+                        Method::HEAD => (404, String::new()),
+                        _ => (
+                            200,
+                            format!(
+                                "<ListBucketResult><IsTruncated>false</IsTruncated>{listed}</ListBucketResult>"
+                            ),
+                        ),
+                    };
+                    axum::http::Response::builder()
+                        .status(status)
+                        .body(axum::body::Body::from(body))
+                        .unwrap()
+                },
+            ));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                axum::serve(listener, app).await.unwrap();
+            });
+            let mut provider = make_provider(Some(&format!("http://{addr}")));
+            provider.connected = true;
+            let result = provider.mkdir("/d").await;
+            server.abort();
+            let case = format!("PUT {put_status}, keys {holds_keys}, file {file_there}");
+            match error {
+                None => assert!(result.is_ok(), "{case}: {result:?}"),
+                Some(text) => {
+                    let err = result.expect_err(&case).to_string();
+                    assert!(err.contains(text), "{case}: {err}");
+                }
+            }
+        }
     }
 
     /// #368: Filen Desktop's `rclone serve s3` stores `PUT key/` as a zero-byte
