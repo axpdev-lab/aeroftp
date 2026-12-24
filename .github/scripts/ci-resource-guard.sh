@@ -40,14 +40,14 @@ under_floor() {
 # Print the pid of the largest process that may be killed: any but the
 # runner's own for "machine", only one of the capped build for "cap". The cap
 # script is in its own group and is not the build: it stays there for a moment
-# after the build ends.
+# after the build ends. Its process name is bash, so its command line tells it.
 pick_victim() {
   local members
   members=$(cap_procs | tr '\n' ' ')
-  ps -eo pid=,comm= --sort=-rss | awk -v scope="$1" -v members="$members" '
+  ps -eo pid=,comm=,args= --sort=-rss | awk -v scope="$1" -v members="$members" '
     BEGIN { n = split(members, m, " "); for (i = 1; i <= n; i++) capped[m[i]] = 1 }
     $2 ~ /^Runner\./ { next }
-    scope == "cap" && (!($1 in capped) || $2 == "with-memory-cap") { next }
+    scope == "cap" && (!($1 in capped) || /\/with-memory-cap\.sh /) { next }
     !found { print $1; found = 1 }'
 }
 

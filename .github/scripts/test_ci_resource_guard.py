@@ -3,6 +3,7 @@
 import os
 import subprocess
 import tempfile
+import time
 import unittest
 
 GUARD = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ci-resource-guard.sh")
@@ -104,17 +105,27 @@ class VictimScopeTest(unittest.TestCase):
             f.write(PS_STUB)
         os.chmod(stub, 0o755)
 
-    def start_process(self):
-        process = subprocess.Popen(["sleep", "300"])
+    def start_process(self, command=("sleep", "300"), **options):
+        process = subprocess.Popen(command, **options)
         self.addCleanup(process.wait)
         self.addCleanup(process.kill)
         return process
+
+    @staticmethod
+    def name_and_args(process):
+        """What the real ps shows for a process, once its script has started."""
+        while True:
+            shown = subprocess.check_output(["ps", "-o", "comm=,args=", "-p", str(process.pid)], text=True)
+            if shown.startswith("bash"):
+                return shown.strip()
+            time.sleep(0.05)
 
     def act(self, avail, swapfree, group, names=("sleep", "rustc"), **extra_env):
         with open(os.path.join(self.root, "cgroup.procs"), "w") as f:
             f.write("".join(f"{pid}\n" for pid in group))
         with open(os.path.join(self.root, "list"), "w") as f:
-            f.write(f"{self.larger.pid} {names[0]}\n{self.capped.pid} {names[1]}\n")
+            for process, name in zip((self.larger, self.capped), names):
+                f.write(f"{process.pid} {name or self.name_and_args(process)}\n")
         env = {
             **os.environ,
             "PATH": f"{self.root}:{os.environ['PATH']}",
@@ -166,7 +177,17 @@ class VictimScopeTest(unittest.TestCase):
         self.assertFalse(self.killed(self.larger) or self.killed(self.capped))
 
     def test_the_cap_script_alone_in_the_group_gets_no_signal(self):
-        out = self.act(600, 10000, [self.capped.pid], names=("sleep", "with-memory-cap"))
+        # A script with the real one's name and first line, still running after
+        # its build: ps must be the one to say how such a process looks.
+        script = os.path.join(self.root, "with-memory-cap.sh")
+        with open(os.path.join(os.path.dirname(GUARD), "with-memory-cap.sh")) as f:
+            first_line = f.readline()
+        with open(script, "w") as f:
+            f.write(first_line + "read -r _\n")
+        os.chmod(script, 0o755)
+        self.capped = self.start_process([script, "cargo", "test"], stdin=subprocess.PIPE)
+        self.addCleanup(self.capped.stdin.close)
+        out = self.act(600, 10000, [self.capped.pid], names=("sleep", None))
         self.assertIn("GUARD no process to signal", out)
         self.assertFalse(self.killed(self.larger) or self.killed(self.capped))
 
