@@ -886,10 +886,12 @@ mod parent_step_save_tests {
                 draft.pairs[1].enabled = on;
                 save_cloud_pairs_config_cmd_blocking(draft, read_as).unwrap()
             };
-            let off = edit(false).pairs.remove(1).setup_id;
+            edit(false);
+            let off = pairs_on_disk().pairs.remove(1).setup_id;
             let on = edit(true).pairs.remove(1).setup_id;
-            assert_ne!(on, off, "setup: turned on, it is a new setup");
-            assert_eq!(on, pairs_on_disk().pairs[1].setup_id);
+            let saved = pairs_on_disk().pairs.remove(1).setup_id;
+            assert_ne!(saved, off, "setup: turned on, it is a new setup");
+            assert_eq!(on, saved, "the editor gets the old setup");
 
             // The user's own folder for `a` decides.
             let read_as = pairs_on_disk();

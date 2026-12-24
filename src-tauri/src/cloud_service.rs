@@ -423,6 +423,10 @@ type KeepBothFenceTokenMap = Arc<std::sync::Mutex<HashMap<String, Vec<(String, S
 /// give one; `None` is a run that nothing can stop.
 pub type StopSignal = Arc<dyn Fn() -> bool + Send + Sync>;
 
+/// A file kept from a download: the key of its baseline, and a size neither side
+/// has.
+type KeptFile = (Option<String>, u64);
+
 /// Cloud Sync Service state
 pub struct CloudService {
     config: Arc<RwLock<CloudConfig>>,
@@ -443,7 +447,7 @@ pub struct CloudService {
     /// history, and by a baseline of the same size and time otherwise: they get
     /// `UNSETTLED_BASELINE`, read as a conflict that no time settles and that
     /// grants no deletion.
-    kept_from_download: Arc<std::sync::Mutex<HashMap<String, (Option<String>, u64)>>>,
+    kept_from_download: Arc<std::sync::Mutex<HashMap<String, KeptFile>>>,
     /// Folders of [`download_stage`] the last local scan found, for the cycle
     /// that follows it to sweep.
     left_stages: Arc<std::sync::Mutex<Vec<PathBuf>>>,
