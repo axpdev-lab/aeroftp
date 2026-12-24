@@ -32310,7 +32310,7 @@ fn cmd_agent_info(cli: &Cli, redact_identifiers: bool) -> i32 {
             let username = if redact_identifiers {
                 "[redacted]".to_string()
             } else {
-                ftp_client_gui_lib::bridge_shared::shown_profile_username(p)
+                ftp_client_gui_lib::bridge_shared::shown_profile_username(&p)
             };
             serde_json::json!({
                 "id": p.get("id").and_then(|v| v.as_str()).unwrap_or(""),
