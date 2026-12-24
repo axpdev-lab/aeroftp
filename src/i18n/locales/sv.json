@@ -253,8 +253,8 @@
             "profileConverted": "Profil konverterad",
             "convertUndone": "Profil återställd",
             "undo": "Ångra",
-            "unstableTitle": "Experimentell leverantör",
-            "unstableBody": "{provider} är inte stabil ännu och tjänsten kan vara otillgänglig. Anslutningen kan misslyckas utan att det är ditt fel.",
+            "unstableTitle": "Beta",
+            "unstableBody": "Stödet för {provider} är nytt och har ännu inte testats fullt ut i AeroFTP. Om något inte fungerar som förväntat, hör gärna av dig till oss.",
             "persistModeCredentials": "Kom ihåg autentiseringsuppgifter för varje protokoll på detta konto",
             "persistModeCredentialsHint": "En profil per konto: behåller varje protokolls autentiseringsuppgifter (API, WebDAV, S3, ...) sparade så att byte av läge inte frågar igen, även efter en omstart. Lagras krypterat i valvet. Av som standard.",
             "opendriveDefaultPrivacy": "Standardsekretess för nya objekt",
@@ -343,7 +343,12 @@
                 "megacmdSetupFirst": "Konfigurera MEGAcmd först",
                 "megacmdFetchUrlTitle": "Kör {cmd} och fyll i URL:en automatiskt",
                 "fetchUrl": "Hämta URL",
-                "megacmdWebdavHint": "Användarnamn och lösenord är avsiktligt utelämnade. AeroFTP kör själv \"{cmd}\" vid anslutning för att starta bryggan och läsa den här adressen: fältet kan lämnas tomt. Hämta URL är en valfri manuell uppdatering; ändra porten här om MEGAcmd använder en anpassad port."
+                "megacmdWebdavHint": "Användarnamn och lösenord är avsiktligt utelämnade. AeroFTP kör själv \"{cmd}\" vid anslutning för att starta bryggan och läsa den här adressen: fältet kan lämnas tomt. Hämta URL är en valfri manuell uppdatering; ändra porten här om MEGAcmd använder en anpassad port.",
+                "dosyaApiKey": "API-nyckel",
+                "dosyaApiKeyHint": "Profil > API-nycklar på dosya.dev. En nyckel förankrad i en mapp fungerar bara via WebDAV eller S3.",
+                "dosyaWorkspace": "Arbetsyte-ID (valfritt)",
+                "dosyaWorkspacePlaceholder": "ws_...",
+                "dosyaWorkspaceHint": "Behövs bara när nyckeln når mer än en arbetsyta. Lämna tomt för att använda den enda."
             },
             "manualStorageUnitLabel": "{label}-enhet",
             "protonSwitch": {
@@ -549,7 +554,8 @@
             "makeAllPrivate": "Gör alla privata",
             "dropboxRestoreLimit": "AeroFTP kan återställa återställningsbara filversioner. Återställ mappar från Raderade filer på dropbox.com. Ett frågetecken betyder att Dropbox inte har identifierat objekttypen.",
             "openWithDefaultApp": "Öppna med standardapp",
-            "extractHereUncheckedConfirm": "Namnen i {name} kan inte läsas före extrahering, så AeroFTP kan inte kontrollera vad ”Extrahera här” skulle skriva över i den här mappen. ”Extrahera till mapp” skriver aldrig över något."
+            "extractHereUncheckedConfirm": "Namnen i {name} kan inte läsas före extrahering, så AeroFTP kan inte kontrollera vad ”Extrahera här” skulle skriva över i den här mappen. ”Extrahera till mapp” skriver aldrig över något.",
+            "dosyaTrashTitle": "Dosya papperskorg"
         },
         "transfer": {
             "transferring": "Överför...",
@@ -2299,6 +2305,19 @@
             "discoverOpenDriveWebdav": "OpenDrive molnlagring via WebDAV",
             "discoverS3Drive": "S3-kompatibelt moln byggt på Storj (12 GB gratis). Lagringskvoten exponeras inte av standard-S3 API:t.",
             "discoverYandexDiskWebdav": "Yandex Disk molnlagring via WebDAV (5 GB gratis)",
+            "discoverDosya": "Dosya: S3-kompatibel lagring på en global slutpunkt, arbetsytan är bucketen (5 GB gratis, inget kort krävs)",
+            "discoverStrg": "STRG: S3-kompatibel lagring i Amsterdam och Virginia (10 GB gratis, kort krävs)",
+            "discoverTelnyx": "Telnyx Cloud Storage: S3-kompatibel lagring i 6 regioner (10 GB gratis i US-regionerna)",
+            "discoverEdgeStorage": "Edge Storage: S3-kompatibel lagring på en slutpunkt (5 GB gratis)",
+            "discoverAltareU3": "Altare U3: S3-kompatibel lagring i US, EU och Asien, gratis utgående trafik (10 GB gratis, inget kort krävs)",
+            "discoverScaleway": "Scaleway Object Storage: S3-kompatibel lagring i Paris, Amsterdam, Warszawa och Milano (90 dagars provperiod)",
+            "discoverDosyaWebdav": "Dosya via WebDAV med en API-nyckel (5 GB gratis, inget kort krävs)",
+            "discoverGmxWebdav": "GMX-molnlagring via WebDAV med ett app-lösenord (2 GB gratis)",
+            "discoverMailcomWebdav": "mail.com-molnlagring via WebDAV med ett app-lösenord (2 GB gratis)",
+            "discoverDosyaSftp": "Dosya via SFTP med en API-nyckel (5 GB gratis, inget kort krävs)",
+            "dosyaDesc": "Molnlagring med papperskorg, versioner och delningslänkar (5 GB gratis, inget kort krävs)",
+            "dosyaTooltip": "Dosyas inbyggda API: anslut med en dos_ API-nyckel från Profil > API-nycklar",
+            "discoverDosyaApi": "Dosya via dess inbyggda API med en API-nyckel: papperskorg, versioner och delningslänkar (5 GB gratis, inget kort krävs)",
             "sponsorProgram": "{provider} stöder AeroFTP genom {program}."
         },
         "shortcuts": {
@@ -4731,7 +4750,11 @@
             "deleteOneFolder": "Radera mappen \"{name}\"?",
             "deleteFiles": "Radera {count} filer?",
             "deleteFolders": "Radera {count} mappar?",
-            "deleteFilesAndFolders": "Radera {files} filer och {folders} mappar?"
+            "deleteFilesAndFolders": "Radera {files} filer och {folders} mappar?",
+            "deletePermanentNoVersioning": "Raderingen är permanent: versionering är inte aktiverat för denna bucket, så det finns ingen papperskorg att återställa från.",
+            "deletePermanentNoVersions": "Raderingen är permanent: den här tjänsten sparar inga tidigare versioner, så det finns ingen papperskorg att återställa från.",
+            "deletePermanentNoTrash": "Raderingen är permanent: {protocol} har ingen papperskorg att återställa från.",
+            "deleteToDosyaTrash": "Raderade objekt hamnar i papperskorgen hos Dosya. Öppna den papperskorgen från en Dosya API-profil för att återställa dem."
         },
         "toolbar": {
             "localOnly": "Endast lokalt",
@@ -4990,7 +5013,8 @@
                 "sharedAlbum": "Länk till delat album",
                 "megaPresignedS4": "Delningslänk / försignerad URL (max 7 dagar för S4)",
                 "autoPasswordExpiry": "Lösenord (autogenererat) + utgångsdatum",
-                "presigned": "Försignerad URL (max 7 dagar)"
+                "presigned": "Försignerad URL (max 7 dagar)",
+                "passwordExpiry": "Lösenord + utgångsdatum"
             }
         },
         "healthCheck": {
@@ -6620,6 +6644,12 @@
                     "apiDescription": "Inbyggt MEGA-API med e-post + lösenord (+ valfri TOTP). Alla funktioner: kryptering på klientsidan, lagringskvot, delningslänkar, miniatyrer.",
                     "webdavDescription": "Lokal WebDAV-brygga från den officiella MEGAcmd-CLI:n, anonym på 127.0.0.1. AeroFTP kör \"mega-webdav /\" åt dig vid anslutning, så det finns inget manuellt steg.",
                     "s4Description": "MEGA S4-objektlagring, S3-kompatibel (regionerna EU/CA). Åtkomstnyckel + hemlig nyckel + bucket. Kräver en Pro-plan."
+                },
+                "dosya": {
+                    "apiDescription": "Inbyggt API med din dos_ API-nyckel: papperskorg, versioner, delningslänkar och kopiering på serversidan",
+                    "s3Description": "S3-gateway med ett åtkomstnyckelpar, för S3-verktyg och buckets",
+                    "webdavDescription": "WebDAV med ditt kontos e-postadress och en API-nyckel som lösenord",
+                    "sftpDescription": "SFTP med ditt kontos e-postadress och en API-nyckel som lösenord"
                 }
             }
         },

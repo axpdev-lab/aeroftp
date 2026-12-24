@@ -2,17 +2,16 @@
 // Copyright (c) 2024-2026 axpnet -- AI-assisted (see AI-TRANSPARENCY.md)
 
 import * as React from 'react';
-import { AlertTriangle } from 'lucide-react';
+import { FlaskConical } from 'lucide-react';
 import { useTranslation } from '../i18n';
 import type { ProviderConfig } from '../providers';
 
 /**
- * Red warning banner shown inside the connection form when the selected
- * provider is flagged `stable: false`. The dev-only protocol grid already
- * hides these providers, but the SSOT-generated "Add Service" list view
- * (4.0.4) leaks them into production and opens a working form (see #308).
- * Until each provider is fully gated, this disclaimer makes the risk
- * explicit so users know failures are expected and not their fault.
+ * Orange "Beta" banner shown inside the connection form when the selected
+ * provider is flagged `stable: false`, which means only that AeroFTP has not
+ * fully tested it yet (types.ts). It says so and nothing more: it must not
+ * suggest that the provider's own service is unreliable, and it stays mild
+ * because the user is about to type their credentials into this form.
  */
 export const UnstableProviderNotice: React.FC<{ provider?: ProviderConfig | null }> = ({ provider }) => {
     const t = useTranslation();
@@ -21,17 +20,16 @@ export const UnstableProviderNotice: React.FC<{ provider?: ProviderConfig | null
 
     return (
         <div
-            className="mb-3 rounded-lg border border-red-300/70 bg-red-50 dark:bg-red-950/40 dark:border-red-700/60 px-3 py-2.5 text-sm"
-            role="alert"
-            aria-live="polite"
+            className="mb-3 rounded-lg border border-amber-300/70 bg-amber-50 dark:bg-amber-950/30 dark:border-amber-600/50 px-3 py-2.5 text-sm"
+            role="status"
         >
             <div className="flex items-start gap-2.5">
-                <AlertTriangle className="w-5 h-5 text-red-600 dark:text-red-400 shrink-0 mt-0.5" />
+                <FlaskConical className="w-5 h-5 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
                 <div className="min-w-0">
-                    <div className="font-semibold text-red-800 dark:text-red-200">
+                    <div className="font-semibold text-amber-800 dark:text-amber-200">
                         {t('connection.unstableTitle')}
                     </div>
-                    <div className="text-red-700 dark:text-red-300 mt-0.5">
+                    <div className="text-amber-700 dark:text-amber-300 mt-0.5">
                         {t('connection.unstableBody', { provider: provider.name })}
                     </div>
                 </div>

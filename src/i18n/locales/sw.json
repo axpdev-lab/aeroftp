@@ -253,8 +253,8 @@
             "profileConverted": "Wasifu umebadilishwa",
             "convertUndone": "Wasifu umerejeshwa",
             "undo": "Tendua",
-            "unstableTitle": "Mtoa huduma wa majaribio",
-            "unstableBody": "{provider} bado si thabiti na huduma huenda isipatikane. Muunganisho unaweza kushindwa bila kosa lako.",
+            "unstableTitle": "Beta",
+            "unstableBody": "Usaidizi wa {provider} ni mpya na bado haujajaribiwa kikamilifu katika AeroFTP. Ikiwa kitu hakifanyi kazi kama inavyotarajiwa, tafadhali tujulishe.",
             "persistModeCredentials": "Kumbuka kitambulisho cha kila itifaki ya akaunti hii",
             "persistModeCredentialsHint": "Wasifu mmoja kwa kila akaunti: huhifadhi kitambulisho cha kila itifaki (API, WebDAV, S3, ...) ili kubadilisha hali kusiulize tena, hata baada ya kuanzisha upya. Huhifadhiwa kwa njia fiche kwenye hazina. Imezimwa kwa chaguo-msingi.",
             "opendriveDefaultPrivacy": "Faragha chaguo-msingi kwa vipengee vipya",
@@ -343,7 +343,12 @@
                 "megacmdSetupFirst": "Sanidi MEGAcmd kwanza",
                 "megacmdFetchUrlTitle": "Endesha {cmd} na ujaze URL kiotomatiki",
                 "fetchUrl": "Leta URL",
-                "megacmdWebdavHint": "Jina la mtumiaji na nenosiri vimeachwa kwa makusudi. AeroFTP huendesha \"{cmd}\" yenyewe wakati wa kuunganisha ili kuanzisha daraja na kusoma anwani hii: ni sawa kuiacha tupu. \"Leta URL\" ni uonyeshaji upya wa mkono wa hiari; badilisha mlango hapa ikiwa MEGAcmd inatumia mlango maalum."
+                "megacmdWebdavHint": "Jina la mtumiaji na nenosiri vimeachwa kwa makusudi. AeroFTP huendesha \"{cmd}\" yenyewe wakati wa kuunganisha ili kuanzisha daraja na kusoma anwani hii: ni sawa kuiacha tupu. \"Leta URL\" ni uonyeshaji upya wa mkono wa hiari; badilisha mlango hapa ikiwa MEGAcmd inatumia mlango maalum.",
+                "dosyaApiKey": "Ufunguo wa API",
+                "dosyaApiKeyHint": "Wasifu > Funguo za API kwenye dosya.dev. Ufunguo uliofungwa kwenye folda hufanya kazi kupitia WebDAV au S3 pekee.",
+                "dosyaWorkspace": "Kitambulisho cha eneo la kazi (si lazima)",
+                "dosyaWorkspacePlaceholder": "ws_...",
+                "dosyaWorkspaceHint": "Inahitajika tu wakati ufunguo unafikia zaidi ya eneo moja la kazi. Acha tupu ili kutumia lile pekee."
             },
             "manualStorageUnitLabel": "Kipimo cha {label}",
             "protonSwitch": {
@@ -549,7 +554,8 @@
             "makeAllPrivate": "Fanya zote za faragha",
             "dropboxRestoreLimit": "AeroFTP inaweza kurejesha matoleo ya faili yanayoweza kurejeshwa. Rejesha folda kutoka sehemu ya Faili zilizofutwa kwenye dropbox.com. Alama ya kuuliza inamaanisha kuwa Dropbox haikutambua aina ya kipengee.",
             "openWithDefaultApp": "Fungua kwa programu chaguomsingi",
-            "extractHereUncheckedConfirm": "Majina ndani ya {name} hayawezi kusomwa kabla ya kufungua, kwa hivyo AeroFTP haiwezi kukagua kama “Fungua Hapa” itaandika juu ya faili zilizopo katika folda hii. “Fungua kwenye Folda” haiandiki juu ya faili zilizopo kamwe."
+            "extractHereUncheckedConfirm": "Majina ndani ya {name} hayawezi kusomwa kabla ya kufungua, kwa hivyo AeroFTP haiwezi kukagua kama “Fungua Hapa” itaandika juu ya faili zilizopo katika folda hii. “Fungua kwenye Folda” haiandiki juu ya faili zilizopo kamwe.",
+            "dosyaTrashTitle": "Tupio la Dosya"
         },
         "transfer": {
             "transferring": "Inahamisha...",
@@ -2299,6 +2305,19 @@
             "discoverOpenDriveWebdav": "Hifadhi ya wingu ya OpenDrive kupitia WebDAV",
             "discoverS3Drive": "Wingu linalooana na S3 lililojengwa juu ya Storj (12 GB bure). Kiwango cha hifadhi hakionyeshwi na S3 API ya kawaida.",
             "discoverYandexDiskWebdav": "Hifadhi ya wingu ya Yandex Disk kupitia WebDAV (5 GB bure)",
+            "discoverDosya": "Dosya: hifadhi inayooana na S3 kwenye sehemu moja ya mwisho ya kimataifa, eneo la kazi ndilo bucket (5 GB bila malipo, kadi haihitajiki)",
+            "discoverStrg": "STRG: hifadhi inayooana na S3 huko Amsterdam na Virginia (10 GB bila malipo, kadi inahitajika)",
+            "discoverTelnyx": "Telnyx Cloud Storage: hifadhi inayooana na S3 katika maeneo 6 (10 GB bila malipo katika maeneo ya US)",
+            "discoverEdgeStorage": "Edge Storage: hifadhi inayooana na S3 kwenye sehemu moja ya mwisho (5 GB bila malipo)",
+            "discoverAltareU3": "Altare U3: hifadhi inayooana na S3 katika US, EU na Asia, data inayotoka nje bila malipo (10 GB bila malipo, kadi haihitajiki)",
+            "discoverScaleway": "Scaleway Object Storage: hifadhi inayooana na S3 huko Paris, Amsterdam, Warsaw na Milan (kipindi cha majaribio cha siku 90)",
+            "discoverDosyaWebdav": "Dosya kupitia WebDAV kwa ufunguo wa API (5 GB bila malipo, kadi haihitajiki)",
+            "discoverGmxWebdav": "Hifadhi ya wingu ya GMX kupitia WebDAV kwa nenosiri la programu (2 GB bila malipo)",
+            "discoverMailcomWebdav": "Hifadhi ya wingu ya mail.com kupitia WebDAV kwa nenosiri la programu (2 GB bila malipo)",
+            "discoverDosyaSftp": "Dosya kupitia SFTP kwa ufunguo wa API (5 GB bila malipo, kadi haihitajiki)",
+            "dosyaDesc": "Hifadhi ya wingu yenye tupio, matoleo na viungo vya kushiriki (5 GB bila malipo, kadi haihitajiki)",
+            "dosyaTooltip": "API asilia ya Dosya: unganisha kwa ufunguo wa API wa dos_ kutoka Wasifu > Funguo za API",
+            "discoverDosyaApi": "Dosya kupitia API yake asilia kwa ufunguo wa API: tupio, matoleo na viungo vya kushiriki (5 GB bila malipo, kadi haihitajiki)",
             "sponsorProgram": "{provider} inaunga mkono AeroFTP kupitia {program}."
         },
         "shortcuts": {
@@ -4731,7 +4750,11 @@
             "deleteOneFolder": "Futa folda \"{name}\"?",
             "deleteFiles": "Futa faili {count}?",
             "deleteFolders": "Futa folda {count}?",
-            "deleteFilesAndFolders": "Futa faili {files} na folda {folders}?"
+            "deleteFilesAndFolders": "Futa faili {files} na folda {folders}?",
+            "deletePermanentNoVersioning": "Ufutaji huu ni wa kudumu: uhifadhi wa matoleo haujawashwa kwenye bucket hii, kwa hivyo hakuna tupio la kurejesha kutoka kwake.",
+            "deletePermanentNoVersions": "Ufutaji huu ni wa kudumu: huduma hii haihifadhi matoleo ya awali, kwa hivyo hakuna tupio la kurejesha kutoka kwake.",
+            "deletePermanentNoTrash": "Ufutaji huu ni wa kudumu: {protocol} haina tupio la kurejesha kutoka kwake.",
+            "deleteToDosyaTrash": "Vipengee vilivyofutwa huenda kwenye tupio la Dosya. Ili kuvirejesha, fungua tupio hilo kutoka kwenye wasifu wa Dosya API."
         },
         "toolbar": {
             "localOnly": "Ndani tu",
@@ -4990,7 +5013,8 @@
                 "sharedAlbum": "Kiungo cha albamu iliyoshirikiwa",
                 "megaPresignedS4": "Kiungo cha kushiriki / URL iliyotiwa sahihi awali (hadi siku 7 kwa S4)",
                 "autoPasswordExpiry": "Nenosiri (lililotengenezwa kiotomatiki) + muda wa kuisha",
-                "presigned": "URL iliyotiwa sahihi awali (hadi siku 7)"
+                "presigned": "URL iliyotiwa sahihi awali (hadi siku 7)",
+                "passwordExpiry": "Nenosiri + muda wa kuisha"
             }
         },
         "healthCheck": {
@@ -6620,6 +6644,12 @@
                     "apiDescription": "API asilia ya MEGA yenye barua pepe + nenosiri (+ TOTP ya hiari). Vipengele kamili: usimbaji fiche upande wa mteja, kiwango cha hifadhi, viungo vya kushiriki, picha ndogo.",
                     "webdavDescription": "Daraja la WebDAV la ndani linalohudumiwa na CLI rasmi ya MEGAcmd, bila jina kwenye 127.0.0.1. AeroFTP huendesha \"mega-webdav /\" kwa niaba yako unapounganisha, kwa hivyo hakuna hatua ya mkono.",
                     "s4Description": "Hifadhi ya vitu ya MEGA S4, inayooana na S3 (maeneo EU/CA). Ufunguo wa ufikiaji + ufunguo wa siri + ndoo. Inahitaji mpango wa Pro."
+                },
+                "dosya": {
+                    "apiDescription": "API asilia kwa ufunguo wako wa API wa dos_: tupio, matoleo, viungo vya kushiriki na kunakili upande wa seva",
+                    "s3Description": "Lango la S3 lenye jozi ya funguo za ufikiaji, kwa zana za S3 na bucket",
+                    "webdavDescription": "WebDAV kwa barua pepe ya akaunti yako na ufunguo wa API kama nenosiri",
+                    "sftpDescription": "SFTP kwa barua pepe ya akaunti yako na ufunguo wa API kama nenosiri"
                 }
             }
         },

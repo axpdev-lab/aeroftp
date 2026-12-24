@@ -253,8 +253,8 @@
             "profileConverted": "Profiili muunnettu",
             "convertUndone": "Profiili palautettu",
             "undo": "Kumoa",
-            "unstableTitle": "Kokeellinen palveluntarjoaja",
-            "unstableBody": "{provider} ei ole vielä vakaa, ja palvelu voi olla poissa käytöstä. Yhteys voi epäonnistua ilman sinun syytäsi.",
+            "unstableTitle": "Beta",
+            "unstableBody": "{provider}-tuki on uusi, eikä sitä ole vielä testattu AeroFTP:ssä täysin. Jos jokin ei toimi odotetulla tavalla, kerro siitä meille.",
             "persistModeCredentials": "Muista jokaisen tämän tilin protokollan tunnistetiedot",
             "persistModeCredentialsHint": "Yksi profiili tiliä kohden: säilyttää jokaisen protokollan tunnistetiedot (API, WebDAV, S3, ...) tallennettuina, joten tilan vaihtaminen ei kysy uudelleen, edes uudelleenkäynnistyksen jälkeen. Tallennetaan salattuna holviin. Oletuksena pois päältä.",
             "opendriveDefaultPrivacy": "Uusien kohteiden oletustietosuoja",
@@ -343,7 +343,12 @@
                 "megacmdSetupFirst": "Määritä ensin MEGAcmd",
                 "megacmdFetchUrlTitle": "Suorita {cmd} ja täytä URL automaattisesti",
                 "fetchUrl": "Hae URL",
-                "megacmdWebdavHint": "Käyttäjänimi ja salasana on jätetty pois tarkoituksella. AeroFTP suorittaa itse komennon \"{cmd}\" yhdistettäessä käynnistääkseen sillan ja lukeakseen tämän osoitteen: kentän voi jättää tyhjäksi. Hae URL on valinnainen manuaalinen päivitys; vaihda portti tässä, jos MEGAcmd käyttää mukautettua porttia."
+                "megacmdWebdavHint": "Käyttäjänimi ja salasana on jätetty pois tarkoituksella. AeroFTP suorittaa itse komennon \"{cmd}\" yhdistettäessä käynnistääkseen sillan ja lukeakseen tämän osoitteen: kentän voi jättää tyhjäksi. Hae URL on valinnainen manuaalinen päivitys; vaihda portti tässä, jos MEGAcmd käyttää mukautettua porttia.",
+                "dosyaApiKey": "API-avain",
+                "dosyaApiKeyHint": "Profiili > API-avaimet sivustolla dosya.dev. Kansioon ankkuroitu avain toimii vain WebDAV:n tai S3:n kautta.",
+                "dosyaWorkspace": "Työtilan tunnus (valinnainen)",
+                "dosyaWorkspacePlaceholder": "ws_...",
+                "dosyaWorkspaceHint": "Tarvitaan vain, kun avain ulottuu useampaan kuin yhteen työtilaan. Jätä tyhjäksi käyttääksesi ainoaa."
             },
             "manualStorageUnitLabel": "{label}-yksikkö",
             "protonSwitch": {
@@ -549,7 +554,8 @@
             "makeAllPrivate": "Aseta kaikki yksityisiksi",
             "dropboxRestoreLimit": "AeroFTP voi palauttaa palautettavissa olevia tiedostoversioita. Palauta kansiot dropbox.com-sivuston Poistetut tiedostot -osiosta. Kysymysmerkki tarkoittaa, ettei Dropbox tunnistanut kohteen tyyppiä.",
             "openWithDefaultApp": "Avaa oletussovelluksella",
-            "extractHereUncheckedConfirm": "Tiedoston {name} sisällä olevia nimiä ei voi lukea ennen purkamista, joten AeroFTP ei voi tarkistaa, mitä ”Pura tähän” ylikirjoittaisi tässä kansiossa. ”Pura kansioon” ei koskaan ylikirjoita mitään."
+            "extractHereUncheckedConfirm": "Tiedoston {name} sisällä olevia nimiä ei voi lukea ennen purkamista, joten AeroFTP ei voi tarkistaa, mitä ”Pura tähän” ylikirjoittaisi tässä kansiossa. ”Pura kansioon” ei koskaan ylikirjoita mitään.",
+            "dosyaTrashTitle": "Dosya roskakori"
         },
         "transfer": {
             "transferring": "Siirretään...",
@@ -2299,6 +2305,19 @@
             "discoverOpenDriveWebdav": "OpenDrive-pilvitallennus WebDAVin kautta",
             "discoverS3Drive": "Storjin päälle rakennettu S3-yhteensopiva pilvi (12 GB ilmaiseksi). Tavallinen S3 API ei näytä tallennuskiintiötä.",
             "discoverYandexDiskWebdav": "Yandex Disk -pilvitallennus WebDAVin kautta (5 GB ilmaiseksi)",
+            "discoverDosya": "Dosya: S3-yhteensopiva tallennustila yhdessä globaalissa päätepisteessä, työtila on bucket (5 GB ilmaiseksi, ei korttia)",
+            "discoverStrg": "STRG: S3-yhteensopiva tallennustila Amsterdamissa ja Virginiassa (10 GB ilmaiseksi, kortti vaaditaan)",
+            "discoverTelnyx": "Telnyx Cloud Storage: S3-yhteensopiva tallennustila 6 alueella (10 GB ilmaiseksi US-alueilla)",
+            "discoverEdgeStorage": "Edge Storage: S3-yhteensopiva tallennustila yhdessä päätepisteessä (5 GB ilmaiseksi)",
+            "discoverAltareU3": "Altare U3: S3-yhteensopiva tallennustila US:ssa, EU:ssa ja Aasiassa, ilmainen lähtevä tiedonsiirto (10 GB ilmaiseksi, ei korttia)",
+            "discoverScaleway": "Scaleway Object Storage: S3-yhteensopiva tallennustila Pariisissa, Amsterdamissa, Varsovassa ja Milanossa (90 päivän kokeilu)",
+            "discoverDosyaWebdav": "Dosya WebDAV:n kautta API-avaimella (5 GB ilmaiseksi, ei korttia)",
+            "discoverGmxWebdav": "GMX-pilvitallennustila WebDAV:n kautta sovellussalasanalla (2 GB ilmaiseksi)",
+            "discoverMailcomWebdav": "mail.com-pilvitallennustila WebDAV:n kautta sovellussalasanalla (2 GB ilmaiseksi)",
+            "discoverDosyaSftp": "Dosya SFTP:n kautta API-avaimella (5 GB ilmaiseksi, ei korttia)",
+            "dosyaDesc": "Pilvitallennustila roskakorilla, versioilla ja jakolinkeillä (5 GB ilmaiseksi, ei korttia)",
+            "dosyaTooltip": "Dosyan natiivi API: yhdistä dos_-API-avaimella kohdasta Profiili > API-avaimet",
+            "discoverDosyaApi": "Dosya natiivin API:n kautta API-avaimella: roskakori, versiot ja jakolinkit (5 GB ilmaiseksi, ei korttia)",
             "sponsorProgram": "{provider} tukee AeroFTP-ohjelmistoa ohjelman {program} kautta."
         },
         "shortcuts": {
@@ -4731,7 +4750,11 @@
             "deleteOneFolder": "Poistetaanko kansio \"{name}\"?",
             "deleteFiles": "Poistetaanko {count} tiedostoa?",
             "deleteFolders": "Poistetaanko {count} kansiota?",
-            "deleteFilesAndFolders": "Poistetaanko {files} tiedostoa ja {folders} kansiota?"
+            "deleteFilesAndFolders": "Poistetaanko {files} tiedostoa ja {folders} kansiota?",
+            "deletePermanentNoVersioning": "Poisto on pysyvä: versiointi ei ole käytössä tässä bucketissa, joten roskakoria, josta palauttaa, ei ole.",
+            "deletePermanentNoVersions": "Poisto on pysyvä: tämä palvelu ei säilytä aiempia versioita, joten roskakoria, josta palauttaa, ei ole.",
+            "deletePermanentNoTrash": "Poisto on pysyvä: {protocol} ei tarjoa roskakoria, josta palauttaa.",
+            "deleteToDosyaTrash": "Poistetut kohteet siirtyvät Dosya-palvelun roskakoriin. Palauta ne avaamalla kyseinen roskakori Dosya API -profiilista."
         },
         "toolbar": {
             "localOnly": "Vain paikallinen",
@@ -4990,7 +5013,8 @@
                 "sharedAlbum": "Jaetun albumin linkki",
                 "megaPresignedS4": "Jakolinkki / ennalta allekirjoitettu URL (enint. 7 päivää S4:lle)",
                 "autoPasswordExpiry": "Salasana (automaattisesti luotu) + vanheneminen",
-                "presigned": "Ennalta allekirjoitettu URL (enint. 7 päivää)"
+                "presigned": "Ennalta allekirjoitettu URL (enint. 7 päivää)",
+                "passwordExpiry": "Salasana + vanheneminen"
             }
         },
         "healthCheck": {
@@ -6620,6 +6644,12 @@
                     "apiDescription": "MEGAn natiivi API sähköpostilla + salasanalla (+ valinnainen TOTP). Kaikki ominaisuudet: asiakaspään salaus, tallennuskiintiö, jakolinkit, pikkukuvat.",
                     "webdavDescription": "Paikallinen WebDAV-silta, jonka virallinen MEGAcmd-CLI tarjoaa, anonyymi osoitteessa 127.0.0.1. AeroFTP suorittaa \"mega-webdav /\" puolestasi yhdistettäessä, joten käsin tehtävää vaihetta ei ole.",
                     "s4Description": "MEGA S4 -objektitallennus, S3-yhteensopiva (alueet EU/CA). Käyttöavain + salainen avain + bucket. Vaatii Pro-tilauksen."
+                },
+                "dosya": {
+                    "apiDescription": "Natiivi API omalla dos_-API-avaimellasi: roskakori, versiot, jakolinkit ja palvelinpuolen kopiointi",
+                    "s3Description": "S3-yhdyskäytävä käyttöavainparilla, S3-työkaluille ja bucketeille",
+                    "webdavDescription": "WebDAV tilisi sähköpostiosoitteella ja API-avaimella salasanana",
+                    "sftpDescription": "SFTP tilisi sähköpostiosoitteella ja API-avaimella salasanana"
                 }
             }
         },

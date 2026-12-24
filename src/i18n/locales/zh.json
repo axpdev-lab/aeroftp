@@ -253,8 +253,8 @@
             "profileConverted": "配置已转换",
             "convertUndone": "配置已恢复",
             "undo": "撤销",
-            "unstableTitle": "实验性服务商",
-            "unstableBody": "{provider} 尚不稳定，服务可能不可用。连接可能会失败，这并非您的过错。",
+            "unstableTitle": "测试版",
+            "unstableBody": "AeroFTP 对 {provider} 的支持是新增的,尚未经过充分测试。如果有任何功能未按预期工作,请告诉我们。",
             "persistModeCredentials": "记住此账户每个协议的凭据",
             "persistModeCredentialsHint": "每个账户一个配置文件：保存每个协议的凭据（API、WebDAV、S3 等），这样切换模式时不再询问，即使重启后也是如此。以加密形式存储在保险库中。默认关闭。",
             "opendriveDefaultPrivacy": "新项目的默认隐私",
@@ -343,7 +343,12 @@
                 "megacmdSetupFirst": "请先设置 MEGAcmd",
                 "megacmdFetchUrlTitle": "运行 {cmd} 并自动填写 URL",
                 "fetchUrl": "获取 URL",
-                "megacmdWebdavHint": "有意省略了用户名和密码。AeroFTP 在连接时会自行运行“{cmd}”以启动桥接并读取此地址:留空即可。“获取 URL”是可选的手动刷新;如果 MEGAcmd 使用自定义端口,请在此处更改端口。"
+                "megacmdWebdavHint": "有意省略了用户名和密码。AeroFTP 在连接时会自行运行“{cmd}”以启动桥接并读取此地址:留空即可。“获取 URL”是可选的手动刷新;如果 MEGAcmd 使用自定义端口,请在此处更改端口。",
+                "dosyaApiKey": "API 密钥",
+                "dosyaApiKeyHint": "dosya.dev 上的“个人资料 > API 密钥”。锚定到文件夹的密钥仅能通过 WebDAV 或 S3 使用。",
+                "dosyaWorkspace": "工作区 ID（可选）",
+                "dosyaWorkspacePlaceholder": "ws_...",
+                "dosyaWorkspaceHint": "仅当密钥可访问多个工作区时才需要。留空则使用唯一的工作区。"
             },
             "manualStorageUnitLabel": "{label} 单位",
             "protonSwitch": {
@@ -549,7 +554,8 @@
             "makeAllPrivate": "全部设为私有",
             "dropboxRestoreLimit": "AeroFTP 可以还原可恢复的文件版本。请在 dropbox.com 的“已删除文件”中还原文件夹。问号表示 Dropbox 未能识别项目类型。",
             "openWithDefaultApp": "使用默认应用打开",
-            "extractHereUncheckedConfirm": "在解压之前无法读取 {name} 中的文件名，所以 AeroFTP 无法检查“解压到此处”会覆盖此文件夹中的哪些文件。“解压到文件夹”从不会覆盖任何文件。"
+            "extractHereUncheckedConfirm": "在解压之前无法读取 {name} 中的文件名，所以 AeroFTP 无法检查“解压到此处”会覆盖此文件夹中的哪些文件。“解压到文件夹”从不会覆盖任何文件。",
+            "dosyaTrashTitle": "Dosya 回收站"
         },
         "transfer": {
             "transferring": "传输中...",
@@ -2299,6 +2305,19 @@
             "discoverOpenDriveWebdav": "通过 WebDAV 访问 OpenDrive 云存储",
             "discoverS3Drive": "基于 Storj 构建的 S3 兼容云（12 GB 免费）。标准 S3 API 不提供存储配额信息。",
             "discoverYandexDiskWebdav": "通过 WebDAV 访问 Yandex Disk 云存储（5 GB 免费）",
+            "discoverDosya": "Dosya：单一全球端点上的 S3 兼容存储，工作区即存储桶（免费 5 GB，无需银行卡）",
+            "discoverStrg": "STRG：位于阿姆斯特丹和弗吉尼亚的 S3 兼容存储（免费 10 GB，需要银行卡）",
+            "discoverTelnyx": "Telnyx Cloud Storage：覆盖 6 个区域的 S3 兼容存储（US 区域免费 10 GB）",
+            "discoverEdgeStorage": "Edge Storage：单一端点上的 S3 兼容存储（免费 5 GB）",
+            "discoverAltareU3": "Altare U3：位于 US、EU 和亚洲的 S3 兼容存储，出站流量免费（免费 10 GB，无需银行卡）",
+            "discoverScaleway": "Scaleway Object Storage：位于巴黎、阿姆斯特丹、华沙和米兰的 S3 兼容存储（90 天试用）",
+            "discoverDosyaWebdav": "通过 WebDAV 使用 API 密钥访问 Dosya（免费 5 GB，无需银行卡）",
+            "discoverGmxWebdav": "通过 WebDAV 使用应用密码访问 GMX 云存储（免费 2 GB）",
+            "discoverMailcomWebdav": "通过 WebDAV 使用应用密码访问 mail.com 云存储（免费 2 GB）",
+            "discoverDosyaSftp": "通过 SFTP 使用 API 密钥访问 Dosya（免费 5 GB，无需银行卡）",
+            "dosyaDesc": "带回收站、版本和共享链接的云存储（免费 5 GB，无需银行卡）",
+            "dosyaTooltip": "Dosya 原生 API：使用“个人资料 > API 密钥”中的 dos_ API 密钥连接",
+            "discoverDosyaApi": "通过原生 API 使用 API 密钥访问 Dosya：回收站、版本和共享链接（免费 5 GB，无需银行卡）",
             "sponsorProgram": "{provider} 通过 {program} 支持 AeroFTP。"
         },
         "shortcuts": {
@@ -4731,7 +4750,11 @@
             "deleteOneFolder": "删除文件夹 \"{name}\"?",
             "deleteFiles": "删除 {count} 个文件?",
             "deleteFolders": "删除 {count} 个文件夹?",
-            "deleteFilesAndFolders": "删除 {files} 个文件和 {folders} 个文件夹?"
+            "deleteFilesAndFolders": "删除 {files} 个文件和 {folders} 个文件夹?",
+            "deletePermanentNoVersioning": "此删除是永久性的：该存储桶未启用版本控制，因此没有可用于恢复的回收站。",
+            "deletePermanentNoVersions": "此删除是永久性的：该服务不保留以前的版本，因此没有可用于恢复的回收站。",
+            "deletePermanentNoTrash": "此删除是永久性的：{protocol} 没有可用于恢复的回收站。",
+            "deleteToDosyaTrash": "删除的项目会进入 Dosya 的回收站。如需恢复，请从 Dosya API 配置文件中打开该回收站。"
         },
         "toolbar": {
             "localOnly": "仅本地",
@@ -4990,7 +5013,8 @@
                 "sharedAlbum": "共享相册链接",
                 "megaPresignedS4": "共享链接 / 预签名 URL（S4 最长 7 天）",
                 "autoPasswordExpiry": "密码（自动生成）+ 有效期",
-                "presigned": "预签名 URL（最长 7 天）"
+                "presigned": "预签名 URL（最长 7 天）",
+                "passwordExpiry": "密码 + 有效期"
             }
         },
         "healthCheck": {
@@ -6620,6 +6644,12 @@
                     "apiDescription": "使用电子邮件 + 密码 (+ 可选 TOTP) 的原生 MEGA API。完整功能：客户端加密、存储配额、共享链接、缩略图。",
                     "webdavDescription": "由官方 MEGAcmd CLI 提供的本地 WebDAV 桥接，在 127.0.0.1 上匿名访问。AeroFTP 在连接时会替您运行 \"mega-webdav /\"，因此无需任何手动步骤。",
                     "s4Description": "MEGA S4 对象存储，兼容 S3 (EU/CA 区域)。访问密钥 + 私密密钥 + 存储桶。需要 Pro 套餐。"
+                },
+                "dosya": {
+                    "apiDescription": "使用您的 dos_ API 密钥的原生 API：回收站、版本、共享链接和服务器端复制",
+                    "s3Description": "使用访问密钥对的 S3 网关，适用于 S3 工具和存储桶",
+                    "webdavDescription": "使用账户电子邮件并以 API 密钥作为密码的 WebDAV",
+                    "sftpDescription": "使用账户电子邮件并以 API 密钥作为密码的 SFTP"
                 }
             }
         },
