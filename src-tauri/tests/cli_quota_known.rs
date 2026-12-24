@@ -29,8 +29,12 @@ fn answer(mut stream: TcpStream, quota: &str) -> std::io::Result<()> {
             }
         }
     }
-    reader.read_exact(&mut vec![0; length])?;
-    let (status, body) = if method.starts_with("PROPFIND") {
+    let mut question = vec![0; length];
+    reader.read_exact(&mut question)?;
+    let about_quota = String::from_utf8_lossy(&question).contains("quota-used-bytes");
+    let (status, body) = if quota == DOWN && about_quota {
+        ("503 Service Unavailable", String::new())
+    } else if method.starts_with("PROPFIND") {
         let body = format!(
             "<?xml version=\"1.0\"?><d:multistatus xmlns:d=\"DAV:\"><d:response><d:href>/</d:href>\
              <d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype>{quota}</d:prop>\
@@ -73,6 +77,8 @@ fn run(quota: &'static str, args: &[&str]) -> (Option<i32>, String, String) {
     )
 }
 
+/// A server that lists its files and answers the quota question with a 503.
+const DOWN: &str = "<!-- down -->";
 const LIMITED: &str = "<d:quota-used-bytes>25</d:quota-used-bytes><d:quota-available-bytes>75</d:quota-available-bytes>";
 const UNLIMITED: &str = "<d:quota-used-bytes>25</d:quota-used-bytes><d:quota-available-bytes>-3</d:quota-available-bytes>";
 
@@ -110,11 +116,21 @@ fn the_text_claims_no_unlimited_space() {
 #[test]
 fn a_server_without_a_quota_gives_no_figures() {
     let (code, stdout, stderr) = run("", &["df", "--json"]);
-    assert_ne!(code, Some(0), "{stdout}\n{stderr}");
+    assert_eq!(code, Some(7), "not supported: {stdout}\n{stderr}");
     let (code, stdout, stderr) = run("", &["about", "--json"]);
     let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
     assert_eq!(code, Some(0), "{stdout}\n{stderr}");
     for field in ["used", "total", "free", "used_percent", "quota_known"] {
         assert!(json.get(field).is_none(), "{field}: {json}");
     }
+}
+
+/// The app remembers "not supported" as "this server has no quota", so a
+/// server out of service must not be told that way.
+#[test]
+fn a_server_out_of_service_is_not_one_without_a_quota() {
+    let (code, stdout, stderr) = run(DOWN, &["ls", "--json"]);
+    assert_eq!(code, Some(0), "the server lists: {stdout}\n{stderr}");
+    let (code, stdout, stderr) = run(DOWN, &["df", "--json"]);
+    assert_eq!(code, Some(10), "a server error: {stdout}\n{stderr}");
 }
