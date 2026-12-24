@@ -123,7 +123,7 @@ const ChatMessageRowImpl: React.FC<ChatMessageRowProps> = ({
                 {message.thinking && (
                     <ThinkingBlock
                         content={message.thinking}
-                        isComplete={!!message.thinkingDuration}
+                        isComplete={message.thinkingDuration !== undefined || !isStreamingRow}
                         duration={message.thinkingDuration}
                         thinkingTokens={message.tokenInfo?.outputTokens}
                         responseTokens={message.tokenInfo?.inputTokens}

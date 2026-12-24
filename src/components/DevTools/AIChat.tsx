@@ -2804,6 +2804,17 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
                     // Extended thinking state
                     let thinkingContent = '';
                     let thinkingStartTime = 0;
+                    let thinkingEnded = false;
+                    // Not every provider says when the thinking ends: the answer, or
+                    // the end of the stream, ends it as well.
+                    const endThinking = () => {
+                        if (thinkingStartTime === 0 || thinkingEnded) return;
+                        thinkingEnded = true;
+                        const duration = Math.round((Date.now() - thinkingStartTime) / 1000);
+                        setMessages(prev => prev.map(m =>
+                            m.id === msgId ? { ...m, thinking: thinkingContent, thinkingDuration: duration } : m
+                        ));
+                    };
 
                     // Promise to track stream completion (fix H-003: unlisten race)
                     let resolveStream: () => void;
@@ -2833,17 +2844,13 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
                         // Handle thinking blocks (Claude extended thinking)
                         if (chunk.thinking) {
                             if (thinkingStartTime === 0) thinkingStartTime = Date.now();
+                            thinkingEnded = false;
                             thinkingContent += chunk.thinking;
                             setMessages(prev => prev.map(m =>
                                 m.id === msgId ? { ...m, thinking: thinkingContent } : m
                             ));
                         }
-                        if (chunk.thinking_done) {
-                            const duration = Math.round((Date.now() - thinkingStartTime) / 1000);
-                            setMessages(prev => prev.map(m =>
-                                m.id === msgId ? { ...m, thinking: thinkingContent, thinkingDuration: duration } : m
-                            ));
-                        }
+                        if (chunk.thinking_done || chunk.content || chunk.done) endThinking();
 
                         // Handle content
                         if (chunk.content) {
@@ -2908,6 +2915,8 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
                             timeoutHandle = null;
                         }
                     }
+                    // A stop, an error or a timeout ends it without a last chunk.
+                    endThinking();
                     unlisten();
                     if (activeStreamIdRef.current === streamId) {
                         streamUnlistenRef.current = null;

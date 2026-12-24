@@ -14,6 +14,8 @@ const backend = vi.hoisted(() => ({
     grant: (): Promise<unknown> => new Promise(() => {}),
     tool: (async () => ({ success: true })) as (args: Record<string, unknown>) => Promise<unknown>,
     delegate: (async () => undefined) as () => Promise<unknown>,
+    /** The chunks of a streamed answer, and the listener they go to. */
+    stream: [] as Array<Record<string, unknown>>, listener: undefined as ((event: { payload: unknown }) => void) | undefined,
 }));
 const mcp = vi.hoisted(() => ({ reset: vi.fn() }));
 const chat = vi.hoisted(() => ({ said: [] as Array<{ role: string; content: string }> }));
@@ -41,6 +43,7 @@ vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(async (command: string, a
     if (command === 'grant_ai_tool_approval') return backend.grant();
     if (command === 'validate_tool_args') return { valid: true, errors: [], warnings: [] };
     if (command === 'ai_chat') return backend.answers.shift() ?? { content: 'done', model: 'm' };
+    if (command === 'ai_chat_stream') { backend.stream.forEach(payload => backend.listener?.({ payload })); return undefined; }
     if (command === 'execute_ai_tool') return backend.tool(args ?? {});
     if (command === 'ai_delegate_local') return backend.delegate();
     return undefined;
@@ -49,7 +52,10 @@ vi.mock('../../i18n', () => {
     const t = (key: string) => key;
     return { useTranslation: () => t, useI18n: () => ({ t }) };
 });
-vi.mock('../../hooks/useTauriListener', () => ({ createTauriListener: () => () => {}, useTauriListener: () => {} }));
+vi.mock('../../hooks/useTauriListener', () => ({ createTauriListener: (name: string, listener: typeof backend.listener) => {
+    if (name.startsWith('ai-stream-')) backend.listener = listener;
+    return () => {};
+}, useTauriListener: () => {} }));
 vi.mock('./useAIChatConversations', () => ({ useAIChatConversations: () => conversations }));
 vi.mock('./useAIChatImages', () => ({ useAIChatImages: () => ({
     attachedImages: [], handleImagePick: vi.fn(), handlePaste: vi.fn(), removeImage: vi.fn(), clearImages: vi.fn(),
@@ -100,7 +106,7 @@ beforeEach(async () => {
         isEnabled: true, isDefault: true, createdAt: new Date(0), updatedAt: new Date(0) }];
     settings.models = [{ id: 'm', providerId: provider, name: 'fixture-model', displayName: 'Fixture', isEnabled: true, isDefault: true,
         maxTokens: 4096, supportsStreaming: false, supportsTools: true, supportsVision: false }];
-    Object.assign(backend, { calls: [], epoch: 4, owner: '1:1', account: '1:1', holds: true, ownerRead: true, answers: [], approval: { approvalRequired: false }, grant: () => new Promise(() => {}), settings: JSON.stringify(settings), settingsRead: undefined, tool: async () => ({ success: true }) });
+    Object.assign(backend, { calls: [], epoch: 4, owner: '1:1', account: '1:1', holds: true, ownerRead: true, answers: [], stream: [], approval: { approvalRequired: false }, grant: () => new Promise(() => {}), settings: JSON.stringify(settings), settingsRead: undefined, tool: async () => ({ success: true }) });
     chat.said = [];
     host = document.createElement('div');
     document.body.append(host);
@@ -216,5 +222,32 @@ describe('the Max Tokens of a request', () => {
         expect(first).toBeGreaterThan(50_000);
         expect(second).toBeLessThan(first!);
         expect(second).toBeGreaterThanOrEqual(4096);
+    });
+});
+
+describe('the thinking time of a streamed answer', () => {
+    const reply = () => chat.said.slice(-1)[0] as unknown as { content: string; thinking?: string; thinkingDuration?: number };
+    beforeEach(() => {
+        const settings = JSON.parse(backend.settings);
+        settings.models[0].supportsStreaming = true;
+        backend.settings = JSON.stringify(settings);
+    });
+
+    it.each([
+        ['the provider says so', [{ content: '', thinking: 'hm' }, { content: '', thinking_done: true }, { content: 'hi' }, { content: '', done: true }]],
+        ['the answer begins', [{ content: '', thinking: 'hm' }, { content: 'hi' }, { content: '', done: true }]],
+        ['the stream ends', [{ content: '', thinking: 'hm' }, { content: '', done: true }]],
+    ])('ends when %s', async (_, chunks) => {
+        backend.stream = chunks;
+        await send('think');
+        expect(reply().thinking).toBe('hm');
+        expect(reply().thinkingDuration).toBe(0);
+    });
+
+    it('is not invented for a provider that closes a thinking it never showed', async () => {
+        backend.stream = [{ content: '', thinking_done: true }, { content: 'hi' }, { content: '', done: true }];
+        await send('think');
+        expect(reply().content).toBe('hi');
+        expect(reply().thinkingDuration).toBeUndefined();
     });
 });

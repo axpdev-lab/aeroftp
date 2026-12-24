@@ -23,7 +23,7 @@ export const ThinkingBlock: React.FC<ThinkingBlockProps> = ({ content, isComplet
     // Live timer while thinking is in progress
     useEffect(() => {
         if (isComplete) {
-            if (duration) setElapsed(duration);
+            if (duration !== undefined) setElapsed(duration);
             // Only auto-collapse if the user hasn't manually toggled
             if (!userToggled) setExpanded(false);
             return;
