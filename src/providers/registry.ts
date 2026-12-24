@@ -2232,7 +2232,8 @@ export const PROVIDERS: ProviderConfig[] = [
         category: 'ftp',
         icon: 'Cloud',
         color: '#16A34A',
-        // Not verified live yet (Tier 0 pending).
+        // Tried live 2026-12-21 and 2026-12-24. Still a Beta for one `rm` that
+        // answered Timeout although the file was gone; 24 in a row did not.
         stable: false,
         fields: [
             {
