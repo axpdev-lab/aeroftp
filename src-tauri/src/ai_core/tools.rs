@@ -1978,12 +1978,9 @@ pub static TOOL_DEFINITIONS: LazyLock<Vec<ToolDef>> = LazyLock::new(|| {
                 "type": "object",
                 "properties": {
                     "server": {"type": "string"},
-                    "operation": {"type": "string"},
+                    "operation": {"type": "string", "enum": ["ls", "cat", "stat", "find", "df"]},
                     "path": {"type": "string"},
                     "pattern": {"type": "string"},
-                    "local_path": {"type": "string"},
-                    "remote_path": {"type": "string"},
-                    "destination": {"type": "string"},
                 },
                 "required": ["server", "operation"],
             }),
@@ -2753,6 +2750,35 @@ mod tests {
             .iter()
             .map(|v| v.as_str().unwrap().to_string())
             .collect()
+    }
+
+    /// The schema offered `put`, `rm` and `mv` to the model, and the backend
+    /// refuses them: every step that believed it failed in front of the user.
+    #[tokio::test]
+    async fn server_exec_offers_only_what_it_accepts() {
+        let ctx = mock_ctx(Surfaces::MCP);
+        let offered = schema_enum("server_exec", "/properties/operation/enum");
+        assert_eq!(offered, ["ls", "cat", "stat", "find", "df"]);
+        let run = |operation: String| {
+            let args = json!({"server": "s", "operation": operation, "path": "/a", "pattern": "*"});
+            let ctx = &ctx;
+            async move { dispatch_tool(ctx, "server_exec", &args).await.unwrap_err() }
+        };
+        for operation in offered {
+            // Accepted: it gets as far as the backend this context does not have.
+            let error = run(operation.clone()).await;
+            assert!(
+                error.to_string().contains("mock: no"),
+                "{operation}: {error}"
+            );
+        }
+        for operation in ["get", "put", "mkdir", "rm", "mv"] {
+            let error = run(operation.to_string()).await;
+            assert!(
+                matches!(error, ToolError::InvalidArgs { .. }),
+                "{operation}: {error}"
+            );
+        }
     }
 
     #[test]
