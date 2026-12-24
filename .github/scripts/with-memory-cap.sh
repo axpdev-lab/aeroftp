@@ -42,9 +42,26 @@ echo "CAP memory.max=$CAP" >&2
 "$@"
 status=$?
 
-mb() { awk '{print int($1/1048576)}' "$CGROUP/$1" 2>/dev/null; }
-killed=$(awk '$1=="oom_kill"{print $2}' "$CGROUP/memory.events" 2>/dev/null)
-echo "CAP peak=$(mb memory.peak)MB swap_peak=$(mb memory.swap.peak)MB oom_kill=${killed:-?} exit=$status" >&2
+# From here on this script starts no other process. It is still in the group,
+# and ci-resource-guard.sh, which leaves only this script alone, could kill a
+# reader of the counters and lose the message below.
+# Sets REPLY to a counter in MB, or to "?" where it cannot be read.
+read_mb() {
+  REPLY=
+  { read -r REPLY < "$CGROUP/$1"; } 2>/dev/null
+  if [[ $REPLY =~ ^[0-9]+$ ]]; then REPLY=$((REPLY / 1048576)); else REPLY='?'; fi
+}
+read_mb memory.peak
+peak=$REPLY
+read_mb memory.swap.peak
+swap_peak=$REPLY
+killed=
+{
+  while read -r event count; do
+    if [ "$event" = oom_kill ]; then killed=$count; fi
+  done < "$CGROUP/memory.events"
+} 2>/dev/null
+echo "CAP peak=${peak}MB swap_peak=${swap_peak}MB oom_kill=${killed:-?} exit=$status" >&2
 if [ "${killed:-0}" -gt 0 ]; then
   echo "::error::the build outgrew its memory cap ($CAP) plus the swap, and the kernel killed $killed of its processes" >&2
 fi

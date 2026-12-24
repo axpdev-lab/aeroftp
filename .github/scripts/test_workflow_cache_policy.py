@@ -1323,15 +1323,16 @@ jobs:
 
 
 def shell_commands(run):
-    """The lines of a run script as bash reads them: continued lines joined,
-    then whole-line comments dropped (a comment does not continue)."""
+    """The lines of a run script as bash reads them: continued lines joined
+    with nothing in between, whole-line comments dropped (a comment does not
+    continue), and only then runs of blanks made one space."""
     commands = []
     pending = ""
     for line in run.split("\n"):
         if not pending and line.lstrip().startswith("#"):
             continue
         if line.endswith("\\"):
-            pending += line[:-1] + " "
+            pending += line[:-1]
             continue
         command = " ".join((pending + line).split())
         pending = ""
@@ -1349,11 +1350,21 @@ class TestMemoryCapPolicy(unittest.TestCase):
     """
 
     ADD_SWAP = {"name": "Add swap", "uses": "./.github/actions/add-swap"}
-    COVERAGE_START = [
+    # The runs after the build use what it compiled. Any other command has to be
+    # added here on purpose, so a build outside the cap cannot slip in.
+    COVERAGE_COMMANDS = [
         "chmod +x ../.github/scripts/ci-resource-guard.sh",
         "GUARD_RAM_FLOOR_MB=1000 ../.github/scripts/ci-resource-guard.sh &",
         'echo "::group::Build instrumented targets"',
         "../.github/scripts/with-memory-cap.sh cargo llvm-cov --no-report --all-targets -- --list > /dev/null",
+        'echo "::endgroup::"',
+        'echo "GUARD build finished $(date -u +%H:%M:%S)"',
+        "cargo llvm-cov --no-report --all-targets --"
+        " --skip batch_dag_respects_file_slot_concurrency"
+        " --skip batch_dag_independent_file_overlap_for_enabled_executor"
+        " --skip batch_dag_peak_bounded_by_min_of_file_slots_and_session_pool",
+        "cargo llvm-cov report --lcov --output-path lcov.info",
+        "cargo llvm-cov report --summary-only --fail-under-lines 10 | tee coverage-summary.txt",
     ]
     LINUX_VALIDATE_BUILD = [
         "../.github/scripts/with-memory-cap.sh /usr/bin/time -v cargo test --locked --no-run --jobs 1",
@@ -1381,7 +1392,7 @@ class TestMemoryCapPolicy(unittest.TestCase):
             text, "cli-smoke.yml", "coverage", "Generate coverage", {**self.ADD_SWAP, "with": {"size": "12G"}}
         )
         self.assertEqual(settings, {"name": "Generate coverage", "working-directory": "src-tauri", "shell": "bash"})
-        self.assertEqual(commands[: len(self.COVERAGE_START)], self.COVERAGE_START)
+        self.assertEqual(commands, self.COVERAGE_COMMANDS)
         self.assertEqual(text.count("GUARD_"), 1, "only the guard's own command may set its floors")
 
     def check_linux_validate(self, text):
@@ -1403,6 +1414,8 @@ class TestMemoryCapPolicy(unittest.TestCase):
         cap = "          ../.github/scripts/with-memory-cap.sh \\\n            cargo llvm-cov"
         guard = "          GUARD_RAM_FLOOR_MB=1000 ../.github/scripts/ci-resource-guard.sh &\n"
         build_end = "--all-targets -- --list > /dev/null\n"
+        build = "          cargo llvm-cov --no-report --features extra --no-run\n"
+        last = "| tee coverage-summary.txt\n"
         swap = "      - name: Add swap\n        uses: ./.github/actions/add-swap\n        with:\n          size: 12G\n"
         step = "      - name: Generate coverage\n"
         text = self.read("cli-smoke.yml")
@@ -1410,6 +1423,9 @@ class TestMemoryCapPolicy(unittest.TestCase):
             "no cap": (cap, "          cargo llvm-cov"),
             "only a first command under the cap": (cap, cap.replace("cargo llvm-cov", "cargo fetch && cargo llvm-cov")),
             "comment between the cap and the build": (cap, cap.replace("\\\n", "\\\n          # note\n")),
+            "a word split over two lines": ("--all-targets -- --list", "--all-targets --\\\n          --list"),
+            "a build outside the cap after the capped one": (build_end, build_end + build),
+            "a build outside the cap at the end": (last, last + build),
             "cap of another size": (step, step + "        env:\n          MEMORY_CAP: 15G\n"),
             "build step switched off": (step, step + "        if: false\n"),
             "no memory floor": ("GUARD_RAM_FLOOR_MB=1000 ", ""),
@@ -1434,6 +1450,7 @@ class TestMemoryCapPolicy(unittest.TestCase):
 
     def test_linux_validate_builds_its_tests_under_the_cap_with_swap(self):
         cap = "../.github/scripts/with-memory-cap.sh /usr/bin/time -v cargo test"
+        command = self.LINUX_VALIDATE_BUILD[0]
         swap = "      - name: Add swap\n        uses: ./.github/actions/add-swap\n"
         step = "      - name: Compile all Rust tests\n"
         run_step = "      - name: Run all Rust tests\n"
@@ -1441,6 +1458,10 @@ class TestMemoryCapPolicy(unittest.TestCase):
         self.assert_each_change_is_rejected(self.check_linux_validate, text, {
             "no cap": (cap, "/usr/bin/time -v cargo test"),
             "only a first command under the cap": (cap, cap.replace("cargo test", "cargo fetch && cargo test")),
+            "a word split over two lines": (
+                f"run: {command}\n",
+                "run: |\n          " + command.replace("--jobs 1", "--jobs\\\n          1") + "\n",
+            ),
             "a second build after the capped one": ("--no-run --jobs 1\n", "--no-run --jobs 1; cargo test --no-run\n"),
             "cap of another size": (step, step + "        env:\n          MEMORY_CAP: 15G\n"),
             "build step switched off": (step, step + "        if: false\n"),
