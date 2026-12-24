@@ -349,18 +349,19 @@ function serverField(value: unknown, max = 120): string {
 function formatServerList(r: Record<string, unknown>): string {
     const servers = r.servers as Array<Record<string, unknown>>;
     const offset = typeof r.offset === 'number' ? r.offset : 0;
-    const total = typeof r.count === 'number' ? r.count : servers.length;
+    // `count` is the size of this page; `total_matched` is how many there are.
+    const total = typeof r.total_matched === 'number' ? r.total_matched : offset + servers.length;
     const shown = servers.slice(0, SERVER_LIST_MAX_LINES);
     const lines = shown.map(s => {
         const protocol = serverField(s.protocolClass ?? s.protocol ?? '?', 24);
         const host = s.host ? serverField(s.host) : '-';
         return `- ${serverField(s.name ?? '(unnamed)')} | ${protocol} | ${host} | ${serverField(s.id ?? '', 64)}`;
     });
-    const first = total === 0 ? 0 : offset + 1;
+    const first = shown.length === 0 ? 0 : offset + 1;
     const last = offset + shown.length;
     const header = `**${total} saved servers** (showing ${first}-${last}; name | protocol | host | id)`;
     const out = [header, ...lines];
-    if (last < total) {
+    if (shown.length > 0 && last < total) {
         out.push(
             `_${total - last} more not shown: call server_list_saved again with offset=${last}, or narrow it with name_contains / protocol._`,
         );
