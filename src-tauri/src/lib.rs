@@ -29038,6 +29038,12 @@ static SYNC_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 #[derive(Debug)]
 pub(crate) struct CloudSyncGuard(());
 
+/// How many times the guard was taken: the number of the run that holds it.
+static SYNC_RUNS: AtomicU64 = AtomicU64::new(0);
+
+/// The last run whose end [`finish_background_cycle`] reported.
+static LAST_REPORTED_RUN: AtomicU64 = AtomicU64::new(0);
+
 impl CloudSyncGuard {
     /// Swap true and take ownership if it was previously false.
     /// Returns Some(guard) iff we set the flag (previous value was false).
@@ -29047,6 +29053,7 @@ impl CloudSyncGuard {
         if SYNC_IN_PROGRESS.swap(true, Ordering::SeqCst) {
             None
         } else {
+            SYNC_RUNS.fetch_add(1, Ordering::SeqCst);
             Some(CloudSyncGuard(()))
         }
     }
@@ -29312,6 +29319,7 @@ fn settled_stop_status() -> Option<(&'static str, tray_badge::TrayBadgeState)> {
 /// finishing its transfers: the event says so (`finishing`), and is sent again
 /// without it once they are done.
 fn emit_stop_status(app: &AppHandle, status: &'static str, message: &'static str) {
+    let stopped_run = SYNC_RUNS.load(Ordering::SeqCst);
     let finishing = SYNC_IN_PROGRESS.load(Ordering::SeqCst);
     let _ = app.emit(
         "cloud-sync-status",
@@ -29325,12 +29333,22 @@ fn emit_stop_status(app: &AppHandle, status: &'static str, message: &'static str
         while SYNC_IN_PROGRESS.load(Ordering::SeqCst) {
             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
         }
+        if a_later_run_reported(stopped_run) {
+            return;
+        }
         let (event, badge) = stop_ended_event();
         if let Some(badge) = badge {
             tray_badge::update_tray_badge(&app, badge);
         }
         let _ = app.emit("cloud-sync-status", event);
     });
+}
+
+/// Whether a cycle that began after `stopped_run` has reported its end: what it
+/// said, an error included, is newer than the end of that stop. The report of
+/// the stopped run itself is not: a Resume refused after it changes the answer.
+fn a_later_run_reported(stopped_run: u64) -> bool {
+    LAST_REPORTED_RUN.load(Ordering::SeqCst) > stopped_run
 }
 
 /// The event that ends a stop shown as `finishing`, and the tray icon it sets.
@@ -29397,6 +29415,7 @@ async fn finish_background_cycle(
         .await;
     }
 
+    LAST_REPORTED_RUN.store(SYNC_RUNS.load(Ordering::SeqCst), Ordering::SeqCst);
     if let Some(app) = app {
         let (status, badge) = cycle_end_status(stopped, !result.errors.is_empty());
         tray_badge::update_tray_badge(app, badge);
@@ -33273,6 +33292,32 @@ mod background_sync_quit_guard_tests {
         }
     }
 
+    /// Pause during a cycle, Resume before that stop looks again, and the new
+    /// cycle fails: the end of the stop does not go over its error. The end of
+    /// the stopped cycle itself holds nothing back.
+    #[test]
+    fn a_stop_that_ends_stays_silent_after_a_newer_cycle() {
+        cloud_service::baseline_tests::with_isolated_index(async {
+            let _serial = TEST_SERIALIZE.lock().await;
+            let local = tempfile::tempdir().unwrap();
+            let config = CloudConfig {
+                local_folder: local.path().into(),
+                ..Default::default()
+            };
+            let result = empty_sync_result();
+            let first = CloudSyncGuard::acquire().expect("setup: no other sync");
+            let stopped_run = SYNC_RUNS.load(Ordering::SeqCst);
+            finish_background_cycle(None, &config, &result, true).await;
+            assert!(!a_later_run_reported(stopped_run), "its own end");
+            drop(first);
+            let second = CloudSyncGuard::acquire().expect("setup: free again");
+            assert!(!a_later_run_reported(stopped_run), "still running");
+            finish_background_cycle(None, &config, &result, false).await;
+            drop(second);
+            assert!(a_later_run_reported(stopped_run), "a newer end is lost");
+        });
+    }
+
     /// The event that ends "Stopping" is never held back: with AeroCloud on
     /// again by then, after a Resume that was refused, it says what runs.
     #[test]
@@ -33362,6 +33407,37 @@ mod background_sync_quit_guard_tests {
             assert!(cloud_pairs::pair_setup_is_on(&running));
             edit(&|pairs| pairs[0].local_path = "/moved".into());
             assert!(!cloud_pairs::pair_setup_is_on(&running), "moved");
+            // Two pairs of one local folder, from before pairs had a setup.
+            let of = |id: &str, remote: &str| cloud_pairs::CloudPathPair {
+                id: id.into(),
+                remote_path: remote.into(),
+                setup_id: None,
+                ..pair.clone()
+            };
+            let old = cloud_pairs::CloudPairsConfig {
+                pairs: vec![of("a", "~/one"), of("b", "/two")],
+                ..Default::default()
+            };
+            let old = serde_json::to_vec(&old).unwrap();
+            std::fs::write(cloud_pairs::get_pairs_path(), old).unwrap();
+            let mut both = enabled_cloud_configs();
+            assert!(both.iter().all(|c| c.setup_id.is_none()), "setup");
+            let (first, second) = (both.remove(0), both.remove(0));
+            // The cycle of the first one writes the place of its `~`.
+            edit(&|pairs| pairs[0].remote_path = "/home/u/one".into());
+            assert!(
+                cloud_pairs::pair_setup_is_on(&first),
+                "it placed its folder"
+            );
+            edit(&|pairs| pairs[0].enabled = false);
+            assert!(
+                !cloud_pairs::pair_setup_is_on(&first),
+                "the other one is on"
+            );
+            assert!(
+                cloud_pairs::pair_setup_is_on(&second),
+                "the other one is off"
+            );
             edit(&|pairs| *pairs = vec![pair.clone()]);
             std::fs::write(cloud_pairs::get_pairs_path(), b"{").unwrap();
             assert!(!cloud_pairs::pair_setup_is_on(&running), "not readable");

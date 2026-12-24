@@ -161,6 +161,11 @@ pub struct CloudConfig {
     /// were recorded, which keeps the authority of the index it has.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub setup_id: Option<String>,
+    /// The folder pair a cycle runs this for
+    /// ([`crate::cloud_pairs::CloudPathPair::id`]); None for the main
+    /// configuration. Never saved.
+    #[serde(skip)]
+    pub pair_id: Option<String>,
     /// Sync interval in seconds (0 = disabled)
     pub sync_interval_secs: u64,
     /// Enable real-time sync on file changes
@@ -293,6 +298,7 @@ impl Default for CloudConfig {
             server_profile_id: None,
             resolved_profile_id: None,
             setup_id: None,
+            pair_id: None,
             sync_interval_secs: 86400, // 24 hours (watcher handles real-time, this is safety net)
             sync_on_change: true,
             sync_on_startup: false,

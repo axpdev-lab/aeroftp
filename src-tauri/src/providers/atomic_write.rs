@@ -2392,11 +2392,7 @@ async fn claimed_new(
         };
         #[cfg(test)]
         inplace_open::delay::wait(&new.temp);
-        if let Err(e) = std::fs::remove_file(&record) {
-            if e.kind() != std::io::ErrorKind::NotFound {
-                tracing::debug!("could not remove {}: {e}", record.display());
-            }
-        }
+        new.remove_record(&record);
         Ok(new)
     })
     .await
@@ -2405,7 +2401,8 @@ async fn claimed_new(
 }
 
 /// A temporary just created, before the writer that takes it over: dropped, it
-/// removes the file, still claimed.
+/// removes the file, still claimed. Where locks are not used a later download
+/// can have put its own at that name: that one, and its record, stay.
 struct NewTemp {
     /// Always present: taken only by [`Self::into_writer`].
     claim: Option<temp_claim::Claimed>,
@@ -2413,6 +2410,26 @@ struct NewTemp {
 }
 
 impl NewTemp {
+    /// Whether the name is another download's by now. A volume that does not
+    /// say leaves it this one's: a file left there would refuse the next one.
+    fn is_replaced(&self) -> bool {
+        self.claim.as_ref().is_some_and(|claim| {
+            let named = crate::upload_resume::path_names(&self.temp, claim.file());
+            matches!(named, Ok(Some(false)))
+        })
+    }
+
+    fn remove_record(&self, record: &Path) {
+        if self.is_replaced() {
+            return;
+        }
+        if let Err(e) = std::fs::remove_file(record) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                tracing::debug!("could not remove {}: {e}", record.display());
+            }
+        }
+    }
+
     fn into_writer(mut self) -> ClaimedWriter {
         let claim = self.claim.take().expect("a new temporary keeps its claim");
         let (file, locked) = claim.into_parts();
@@ -2425,7 +2442,7 @@ impl NewTemp {
 
 impl Drop for NewTemp {
     fn drop(&mut self) {
-        if self.claim.is_some() {
+        if self.claim.is_some() && !self.is_replaced() {
             let _ = std::fs::remove_file(&self.temp);
         }
     }
@@ -3391,6 +3408,34 @@ mod tests {
                 .unwrap_or_else(|_| panic!("the temporary stays, resumable: {resumable}"));
             assert_eq!(std::fs::read(&target).unwrap(), b"the user's file");
             new().await.expect("the next download is refused");
+        }
+    }
+
+    /// Where locks are not used, a download that starts over replaces the
+    /// temporary of a cancelled one still being created. The cancelled one then
+    /// removes its own only, not the newer file and record of the same names.
+    #[test]
+    fn a_cancelled_creation_leaves_the_temp_of_a_newer_download() {
+        use crate::upload_resume::{VolumeIs, NO_FILE_ID_HERE};
+        for (replaced, identified) in [(false, true), (true, true), (false, false)] {
+            let case = format!("replaced: {replaced}, identified: {identified}");
+            let dir = tempfile::tempdir().unwrap();
+            let temp = dir.path().join("file.bin.aerotmp");
+            let record = dir.path().join("file.bin.aerosrctmp");
+            let cancelled = NewTemp {
+                claim: Some(temp_claim::create_fresh(&temp).unwrap()),
+                temp: temp.clone(),
+            };
+            std::fs::write(&record, "a record").unwrap();
+            if replaced {
+                std::fs::rename(&temp, dir.path().join("moved")).unwrap();
+                std::fs::write(&temp, "newer").unwrap();
+            }
+            let _no_id = (!identified).then(|| VolumeIs::new(&NO_FILE_ID_HERE));
+            cancelled.remove_record(&record);
+            assert_eq!(record.exists(), replaced, "{case}: the record");
+            drop(cancelled);
+            assert_eq!(temp.exists(), replaced, "{case}: the temporary");
         }
     }
 

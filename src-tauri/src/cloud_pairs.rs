@@ -142,6 +142,7 @@ impl CloudPathPair {
             },
             last_sync: self.last_sync,
             setup_id: self.setup_id.clone(),
+            pair_id: Some(self.id.clone()),
             conflict_strategy: self.conflict_strategy.clone(),
             public_url_base: None,
             sync_direction: self.sync_direction,
@@ -352,8 +353,13 @@ pub(crate) fn pair_setup_is_on(running: &CloudConfig) -> bool {
     }
 }
 
+/// Whether `running` was read from `pair` as it is set up now. The id tells
+/// apart two pairs of one local folder from before pairs had a setup. The remote
+/// folder says nothing: a cycle writes there the place of a `~` it opened.
 fn is_setup_of(pair: &CloudPathPair, running: &CloudConfig) -> bool {
-    pair.setup_id == running.setup_id && pair.local_path == running.local_folder
+    running.pair_id.as_ref().is_none_or(|id| *id == pair.id)
+        && pair.setup_id == running.setup_id
+        && pair.local_path == running.local_folder
 }
 
 /// The pair `id` as it is on file now, for a run that takes several one after
@@ -371,9 +377,9 @@ pub fn pair_to_sync(id: &str, asked_for: bool) -> Result<Option<CloudPathPair>, 
 pub fn started_pair_goes_on(started: &CloudPathPair) -> bool {
     let running = started.to_cloud_config();
     load_cloud_pairs_config_strict().is_ok_and(|list| {
-        list.pairs.iter().any(|now| {
-            now.id == started.id && is_setup_of(now, &running) && (now.enabled || !started.enabled)
-        })
+        list.pairs
+            .iter()
+            .any(|now| is_setup_of(now, &running) && (now.enabled || !started.enabled))
     })
 }
 

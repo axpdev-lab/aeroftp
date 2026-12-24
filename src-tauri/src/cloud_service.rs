@@ -2500,6 +2500,20 @@ impl CloudService {
             );
         }
         self.mark_kept_from_download(&mut idx.files);
+        // Their names on the server stay known, as a clean save has it: by the
+        // local spelling alone the next upload would make a second file there.
+        // An ambiguous pair proves no name.
+        for row in comparisons.iter().filter(|row| !row.name_match_blocked) {
+            let marked = idx
+                .files
+                .get(&row.relative_path)
+                .is_some_and(|entry| entry.modified == Some(UNSETTLED_BASELINE));
+            let remote = row.remote_relative_path.as_ref();
+            if let Some(remote) = remote.filter(|name| marked && **name != row.relative_path) {
+                idx.remote_spellings
+                    .insert(row.relative_path.clone(), remote.clone());
+            }
+        }
         // Snapshot the root-independent state (prior verified entries + newly
         // recorded UNSETTLED_BASELINE upload sentinels) BEFORE adding any
         // root-dependent KeepBoth/recovery baselines so a late root swap at
@@ -19701,14 +19715,22 @@ pub(crate) mod baseline_tests {
                 };
                 assert!(reason.starts_with(expected), "{name}: {reason}");
                 let before = plan.index.as_ref().unwrap().files.get(name);
-                let baseline = svc.post_sync_baseline(
-                    std::slice::from_ref(row),
-                    &config,
-                    plan.index.as_ref(),
-                    plan.update_policy,
-                );
                 assert_eq!(before.is_some(), name == "note.txt", "setup: {name}");
-                let entry = &baseline[name];
+                let mut result = SyncOperationResult {
+                    uploaded: 0,
+                    downloaded: 0,
+                    deleted: 0,
+                    skipped: 1,
+                    skipped_details: Vec::new(),
+                    conflicts: 0,
+                    errors: Vec::new(),
+                    duration_secs: 0,
+                    file_details: Vec::new(),
+                };
+                svc.save_post_sync_index(&plan, &mut result, &config);
+                assert!(result.errors.is_empty(), "setup: {:?}", result.errors);
+                let saved = crate::sync::load_sync_index(&plan.local_str, GONE_REMOTE);
+                let entry = &saved.unwrap().unwrap().files[name];
                 assert_eq!(entry.modified, Some(UNSETTLED_BASELINE), "{name}");
                 // Two versions, the server's the newer: the next cycle asks, and
                 // neither is touched.
@@ -19716,6 +19738,93 @@ pub(crate) mod baseline_tests {
                 assert_eq!(next.conflicts, 1, "{name}: {:?}", next.errors);
                 assert_eq!(std::fs::read(&here).unwrap(), b"written after the scan");
                 assert_eq!(provider.stored[&there].0, b"changed on the server");
+            }
+        });
+    }
+
+    /// A file kept from a download, or one that changed while it uploaded, in a
+    /// cycle where another one failed, with a baseline under the server's
+    /// spelling of its name, as older versions left it: the server's name stays
+    /// known, or the next upload would make a second file there. An ambiguous
+    /// pair, marked by an earlier cycle, gets no name.
+    #[test]
+    fn a_marked_file_keeps_its_name_on_the_server_when_another_file_fails() {
+        with_isolated_index(async {
+            for case in ["kept", "unsettled", "ambiguous"] {
+                let (here, there) = ("cafe\u{301}.txt", "caf\u{e9}.txt");
+                let local = tempfile::tempdir().unwrap();
+                let root = local.path().to_string_lossy().into_owned();
+                std::fs::write(local.path().join(here), "edited here").unwrap();
+                let entry = SyncIndexEntry {
+                    size: 3,
+                    modified: Some(Utc::now()),
+                    is_dir: false,
+                    uploaded_at: None,
+                };
+                let mut prior = SyncIndex::new(root.clone(), "/kept".into());
+                prior.files.insert(there.to_string(), entry);
+                let mut found = HashMap::new();
+                found.insert(there.to_string(), fi(9, 1_900_000_000));
+                let mut on_disk = HashMap::new();
+                on_disk.insert(here.to_string(), fi(3, 1_700_000_000));
+                let options = CompareOptions::default();
+                let mut rows =
+                    crate::sync::classify_with_summary(on_disk, found, &options, Some(&prior))
+                        .differences;
+                assert_eq!(rows.len(), 1, "setup: one file under two spellings");
+                assert_eq!(rows[0].relative_path, here, "setup");
+                assert_eq!(rows[0].baseline_key.as_deref(), Some(there), "setup");
+
+                let svc = CloudService::new();
+                let unsettled = |name: &str| svc.unsettled.lock().unwrap().push(name.into());
+                match case {
+                    "kept" => svc.keep_from_download(&rows[0], &local.path().join(here)),
+                    "unsettled" => unsettled(here),
+                    _ => {
+                        rows[0].name_match_blocked = true;
+                        let marked = SyncIndexEntry {
+                            size: 3,
+                            modified: Some(UNSETTLED_BASELINE),
+                            is_dir: false,
+                            uploaded_at: None,
+                        };
+                        prior.files.insert(here.to_string(), marked);
+                        unsettled("other.txt");
+                    }
+                }
+                let mut errors = vec!["another file failed".to_string()];
+                svc.save_unsettled_into(
+                    &root,
+                    "/kept",
+                    &rows,
+                    Some(&prior),
+                    None,
+                    None,
+                    None,
+                    &mut errors,
+                );
+                assert_eq!(errors.len(), 1, "setup: saved: {errors:?}");
+                let saved = crate::sync::load_sync_index(&root, "/kept")
+                    .unwrap()
+                    .expect("setup: saved");
+                assert_eq!(
+                    saved.files[here].modified,
+                    Some(UNSETTLED_BASELINE),
+                    "setup, {case}"
+                );
+                let recorded = saved.remote_spellings.get(here).map(String::as_str);
+                if case == "ambiguous" {
+                    assert_eq!(recorded, None, "an ambiguous pair got a name");
+                    continue;
+                }
+                assert_eq!(recorded, Some(there), "{case}: the name is lost");
+                assert_eq!(
+                    crate::sync::RemoteKeyIndex::build(&saved)
+                        .project(here)
+                        .as_deref(),
+                    Some(there),
+                    "{case}: the next upload goes to another name"
+                );
             }
         });
     }

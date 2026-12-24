@@ -348,6 +348,9 @@ pub struct UploadReservation {
 
 /// The locked record, with what identifies the two sides of the upload.
 struct HeldRecord {
+    /// The volume says that the locked file is the one at `record_path`. Where
+    /// it cannot, nothing is appended on the word of the record.
+    provable: bool,
     record_path: PathBuf,
     lock: File,
     local_path: String,
@@ -470,8 +473,10 @@ pub async fn reserve_upload(
             return Ok(UploadReservation::without_record(true));
         }
     };
+    let provable = matches!(path_names(&record_path, &lock), Ok(Some(true)));
     Ok(UploadReservation {
         held: Some(HeldRecord {
+            provable,
             record_path,
             lock,
             local_path: local_path.to_string(),
@@ -528,6 +533,9 @@ impl UploadReservation {
         let Some(held) = self.held.as_mut() else {
             return ResumeCheck::Whole;
         };
+        if !held.provable {
+            return ResumeCheck::Whole;
+        }
         let Some(record) = read_record(&mut held.lock) else {
             return ResumeCheck::Whole;
         };
@@ -648,9 +656,10 @@ fn source_identity(file: &File, local_abs: &str) -> Option<CheckpointSourceIdent
 
 /// Open the record file (creating it) and take a non-blocking exclusive
 /// lock. `Ok(None)` is a busy lock, or a record removed between the open and
-/// the lock: a lock on a file its path no longer names excludes nobody. Any
-/// I/O failure is a store failure, and so is a volume that cannot tell the two
-/// files apart: it will not answer a later try either.
+/// the lock: a lock on a file its path no longer names excludes nobody. A
+/// volume that cannot tell the two files apart gives the lock all the same: it
+/// keeps out whoever opens the path from now on. Any I/O failure is a store
+/// failure.
 fn open_record_lock(path: &Path) -> Result<Option<File>, String> {
     let mut options = OpenOptions::new();
     options.read(true).write(true).create(true);
@@ -665,11 +674,8 @@ fn open_record_lock(path: &Path) -> Result<Option<File>, String> {
         .map_err(|e| format!("cannot open upload-resume record {}: {e}", path.display()))?;
     match file.try_lock() {
         Ok(()) => match path_names(path, &file) {
-            Ok(Some(named)) => Ok(named.then_some(file)),
-            Ok(None) => Err(format!(
-                "the volume of upload-resume record {} does not identify its files",
-                path.display()
-            )),
+            Ok(Some(false)) => Ok(None),
+            Ok(Some(true) | None) => Ok(Some(file)),
             Err(e) => Err(format!(
                 "cannot read upload-resume record {}: {e}",
                 path.display()
@@ -1720,11 +1726,11 @@ mod tests {
     }
 
     /// A volume that does not identify its files cannot say whether a lock is
-    /// on the record its path names. That is no other upload: this one goes
-    /// whole, at once and without a record. One that holds the lock is still
-    /// waited for, and declines it.
+    /// on the record its path names. That is no other upload: this one starts at
+    /// once. It holds the lock all the same, so a second one to the same place
+    /// is declined while it runs.
     #[tokio::test(start_paused = true)]
-    async fn a_record_volume_without_file_ids_uploads_whole() {
+    async fn a_record_volume_without_file_ids_still_excludes_a_second_upload() {
         let _no_id = VolumeIs::new(&NO_FILE_ID_HERE);
         let local_dir = tempfile::tempdir().unwrap();
         let store_dir = tempfile::tempdir().unwrap();
@@ -1733,16 +1739,12 @@ mod tests {
         let (mut provider, _) = MockProvider::new(true);
 
         let start = tokio::time::Instant::now();
-        let plan = plan_upload(&mut provider, Some(&store), &local, "/big.bin", true)
+        let running = plan_upload(&mut provider, Some(&store), &local, "/big.bin", true)
             .await
             .expect("taken for another upload");
-        assert!(matches!(plan.action, UploadAction::Whole));
-        assert!(plan.ticket.is_none(), "no record is held");
+        assert!(matches!(running.action, UploadAction::Whole));
         assert_eq!(start.elapsed(), Duration::ZERO, "it waited");
 
-        let record = record_files(&store).pop().expect("setup: the record file");
-        let other = File::open(record).unwrap();
-        other.lock().expect("setup: another upload holds it");
         let declined = plan_upload(&mut provider, Some(&store), &local, "/big.bin", true)
             .await
             .expect_err("two uploads to one place");
@@ -1750,6 +1752,34 @@ mod tests {
             matches!(&declined, ProviderError::TransferFailed(m) if m.contains("another upload")),
             "{declined:?}"
         );
+        drop(running);
+    }
+
+    /// There a partial is not resumed: the record that vouches for it may be
+    /// another file than the locked one.
+    #[tokio::test]
+    async fn a_record_volume_without_file_ids_never_resumes() {
+        let bytes = content(18 * 1024 * 1024, 3);
+        for identified in [false, true] {
+            let local_dir = tempfile::tempdir().unwrap();
+            let store_dir = tempfile::tempdir().unwrap();
+            let local = local_file(local_dir.path(), "big.bin", &bytes);
+            let store = UploadResumeStore::new(store_dir.path());
+            let (mut provider, state) = MockProvider::new(true);
+            seed_interrupted(&store, &mut provider, &local, "/big.bin").await;
+            let partial = bytes[..1024 * 1024].to_vec();
+            state
+                .lock()
+                .unwrap()
+                .files
+                .insert("/big.bin".to_string(), partial);
+            let _no_id = (!identified).then(|| VolumeIs::new(&NO_FILE_ID_HERE));
+            let plan = plan_upload(&mut provider, Some(&store), &local, "/big.bin", true)
+                .await
+                .expect("plan");
+            let resumed = matches!(plan.action, UploadAction::Resume { .. });
+            assert_eq!(resumed, identified, "identified: {identified}");
+        }
     }
 
     /// Two files sent to one destination: the second waits for the first, and
