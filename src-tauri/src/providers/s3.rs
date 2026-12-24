@@ -75,10 +75,11 @@ fn single_etag_quoted(headers: &reqwest::header::HeaderMap) -> Option<String> {
 /// retry.
 type AttemptHasher = Arc<std::sync::Mutex<Option<Arc<std::sync::Mutex<Option<BaselineHasher>>>>>>;
 
-/// The headers of a source object that its copy by download and upload must
-/// carry: CopyObject keeps them (`x-amz-metadata-directive: COPY`), and an
-/// upload would replace them with those of the temporary file. The source is
-/// deleted afterwards, so a value that cannot be sent again is an error.
+/// The headers of a source object that a copy other than CopyObject must
+/// carry. CopyObject keeps them (`x-amz-metadata-directive: COPY`); a copy in
+/// parts has none of them unless they are sent, and one by download and
+/// upload would get those of the temporary file. A rename deletes the source
+/// afterwards, so a value that cannot be sent again is an error.
 fn carried_object_headers(
     headers: &reqwest::header::HeaderMap,
 ) -> Result<HashMap<String, String>, ProviderError> {
@@ -100,13 +101,20 @@ fn carried_object_headers(
             headers.get_all(name).iter().map(|v| v.to_str()).collect();
         let values = values.map_err(|_| {
             ProviderError::NotSupported(format!(
-                "the {name} header of the source cannot be written again, and this server has \
-                 no server-side copy that would keep it: nothing was copied"
+                "the {name} header of the source cannot be written again, so the copy would \
+                 lose it: nothing was copied"
             ))
         })?;
         carried.insert(name.to_string(), values.join(", "));
     }
     Ok(carried)
+}
+
+/// Whether a HEAD says that the object has tags.
+fn has_tags(headers: &reqwest::header::HeaderMap) -> bool {
+    headers
+        .get("x-amz-tagging-count")
+        .is_some_and(|count| count.as_bytes() != b"0")
 }
 
 /// What the answer to the DELETE of a rename source says. Only a 412
@@ -3888,10 +3896,7 @@ impl S3Provider {
         // is, and only an answer without one is the refusal below.
         let head = self.s3_request(Method::HEAD, &from_key, None, None).await?;
         let opaque = response_declares_opaque_etag(head.headers());
-        let tagged = head
-            .headers()
-            .get("x-amz-tagging-count")
-            .is_some_and(|count| count.as_bytes() != b"0");
+        let tagged = has_tags(head.headers());
         let carried = carried_object_headers(head.headers());
         let etag = match head.status() {
             StatusCode::OK => single_strong_etag(head.headers()),
@@ -3973,14 +3978,7 @@ impl S3Provider {
         transferred?;
         // From here the destination exists: a failure says so.
         let shown_to = shown_path(to, &self.sent_secrets());
-        if !tags.is_empty() {
-            self.set_object_tags(to, &tags).await.map_err(|e| {
-                ProviderError::Other(format!(
-                    "{shown} was copied to {shown_to}, but its tags were not ({e}): the source \
-                     is kept, so the object now exists under both names"
-                ))
-            })?;
-        }
+        self.tag_the_copy(from, to, &tags).await?;
         let copied = self.stat(to).await.map_err(|e| {
             ProviderError::Other(format!(
                 "{shown} was copied to {shown_to}, but the copy could not be checked ({e}): the \
@@ -4425,24 +4423,14 @@ impl S3Provider {
         }
 
         // T-DEBT-08: source > 5 GiB, single CopyObject would fail with
-        // `EntityTooLarge`. Fall through to multipart copy. Content-Type
-        // is preserved best-effort from the HEAD response; the rest of
-        // the source metadata is not (S3 multipart copy lacks the
-        // single-PUT `metadata-directive: COPY` slot).
-        let content_type = source_meta.mime_type;
-        let source_mtime = source_meta
-            .metadata
-            .get(Self::MTIME_METADATA_HEADER)
-            .cloned();
+        // `EntityTooLarge`. Fall through to multipart copy, which has no
+        // `metadata-directive: COPY`: the headers and the tags of the source
+        // are read, and written on the copy. Read before anything is written,
+        // since a rename would lose with its source what cannot be read.
+        let (carried, tags) = self.headers_and_tags_to_carry(from).await?;
+        stop_before_write(observer)?;
         match self
-            .server_side_copy_multipart(
-                from_key,
-                to_key,
-                source_size,
-                content_type.as_deref(),
-                source_mtime,
-                observer,
-            )
+            .server_side_copy_multipart(from_key, to_key, source_size, &carried, observer)
             .await
         {
             // UploadPartCopy answered 501: no server-side copy here either.
@@ -4451,11 +4439,64 @@ impl S3Provider {
                     .await
             }
             Ok(()) => {
+                self.tag_the_copy(from, to, &tags).await?;
                 record_copy(self);
                 Ok(())
             }
             other => other,
         }
+    }
+
+    /// What a copy that is not a CopyObject has to write again: the headers of
+    /// `from` ([`carried_object_headers`]) and its tags, which a HEAD only
+    /// counts.
+    async fn headers_and_tags_to_carry(
+        &self,
+        from: &str,
+    ) -> Result<(HashMap<String, String>, HashMap<String, String>), ProviderError> {
+        let from_key = from.trim_start_matches('/');
+        let head = self.s3_request(Method::HEAD, from_key, None, None).await?;
+        let shown = || shown_path(from, &self.sent_secrets());
+        match head.status() {
+            StatusCode::OK => {}
+            StatusCode::NOT_FOUND => return Err(ProviderError::NotFound(shown())),
+            status => {
+                return Err(ProviderError::ServerError(format!(
+                    "reading {} before the copy failed (HTTP {status}): nothing was copied",
+                    shown()
+                )))
+            }
+        }
+        // Not `NotSupported`: that would send the copy down and up again,
+        // which loses the same header without a word.
+        let carried = carried_object_headers(head.headers())
+            .map_err(|e| ProviderError::TransferFailed(e.to_string()))?;
+        let tags = match has_tags(head.headers()) {
+            true => self.get_object_tags(from).await?,
+            false => HashMap::new(),
+        };
+        Ok((carried, tags))
+    }
+
+    /// Write the tags of `from` on its finished copy `to`. The copy exists by
+    /// then, so a failure says so.
+    async fn tag_the_copy(
+        &self,
+        from: &str,
+        to: &str,
+        tags: &HashMap<String, String>,
+    ) -> Result<(), ProviderError> {
+        if tags.is_empty() {
+            return Ok(());
+        }
+        self.set_object_tags(to, tags).await.map_err(|e| {
+            let sent = self.sent_secrets();
+            let (shown, shown_to) = (shown_path(from, &sent), shown_path(to, &sent));
+            ProviderError::Other(format!(
+                "{shown} was copied to {shown_to}, but its tags were not ({e}): the source \
+                 is kept, so the object now exists under both names"
+            ))
+        })
     }
 
     /// Settle a copy whose 2xx answer does not say that it was made
@@ -7595,8 +7636,8 @@ impl S3Provider {
     /// Server-side multipart copy for sources > 5 GiB (T-DEBT-08).
     ///
     /// Implementation:
-    /// 1. `CreateMultipartUpload(to_key)` → `upload_id`, preserving the
-    ///    source `content_type` best-effort.
+    /// 1. `CreateMultipartUpload(to_key)` → `upload_id`, with the headers of
+    ///    the source in `carried` ([`carried_object_headers`]).
     /// 2. Plan the parts via `plan_copy_parts(source_size, part_size, max_parts)`,
     ///    the part size grown by `copy_part_size` to fit the vendor's part cap.
     /// 3. Fan out `UploadPartCopy` up to 4 concurrent server-to-server
@@ -7615,8 +7656,7 @@ impl S3Provider {
         from_key: &str,
         to_key: &str,
         source_size: u64,
-        content_type: Option<&str>,
-        source_mtime: Option<String>,
+        carried: &HashMap<String, String>,
         observer: &dyn ServerCopyObserver,
     ) -> Result<(), ProviderError> {
         let started = std::time::Instant::now();
@@ -7632,8 +7672,9 @@ impl S3Provider {
         // UploadPartCopy carries no metadata directive: whatever the source
         // object holds must be re-emitted here or the copy loses it.
         let upload_id = self
-            .create_multipart_upload(to_key, content_type, source_mtime)
-            .await?;
+            .create_multipart_upload_typed(to_key, None, None, Some(carried))
+            .await
+            .map_err(S3DeltaError::into_provider_error)?;
 
         // KE-B1.1: same parallelism cap as multipart upload. UploadPartCopy
         // is server-to-server so the parallelism bottleneck is the source
@@ -17024,8 +17065,7 @@ mod tests {
                     "big",
                     "copy",
                     size,
-                    None,
-                    None,
+                    &HashMap::new(),
                     &StopAtPart(Arc::clone(&log), stops),
                 )
                 .await;
@@ -17089,7 +17129,7 @@ mod tests {
                 * (provider.effective_upload_concurrency() as u64 * 2);
             let watch = Watch(std::sync::Arc::clone(&seen), AtomicBool::new(false));
             let outcome = provider
-                .server_side_copy_multipart("big", "copy", size, None, None, &watch)
+                .server_side_copy_multipart("big", "copy", size, &HashMap::new(), &watch)
                 .await;
             assert!(
                 matches!(outcome, Err(ProviderError::Cancelled)),
@@ -17159,8 +17199,9 @@ mod tests {
         let group = provider.effective_upload_concurrency();
         let size = S3Provider::COPY_MULTIPART_PART_SIZE * (group as u64 * 2);
         seen.stop_on(Some("PUT"));
+        let carried = HashMap::new();
         let copy =
-            provider.server_side_copy_multipart("big", "copy", size, None, None, seen.as_ref());
+            provider.server_side_copy_multipart("big", "copy", size, &carried, seen.as_ref());
         let outcome = stoppable(seen.as_ref(), copy).await;
         assert!(
             matches!(outcome, Err(ProviderError::Cancelled)),
@@ -19945,6 +19986,119 @@ mod tests {
         );
     }
 
+    /// A server with an object of 6 GiB that has headers, metadata and tags,
+    /// and refuses to write the tags of a copy named `untagged`.
+    fn a_large_tagged_object(line: &str) -> ScriptedAnswer {
+        match line {
+            "HEAD big.bin" => (
+                200,
+                vec![
+                    ("content-length", "6442450944"),
+                    ("etag", "\"src-1\""),
+                    ("last-modified", "Sun, 20 Dec 2026 09:59:00 GMT"),
+                    ("content-type", "video/mp4"),
+                    ("cache-control", "no-cache"),
+                    ("content-disposition", "attachment"),
+                    ("x-amz-meta-mtime", "1600000000.5"),
+                    ("x-amz-meta-owner", "ale"),
+                    ("x-amz-tagging-count", "1"),
+                ],
+                "",
+            ),
+            "GET big.bin?tagging=" => (
+                200,
+                vec![],
+                "<Tagging><TagSet><Tag><Key>team</Key><Value>blue</Value></Tag></TagSet></Tagging>",
+            ),
+            "PUT untagged.bin?tagging=" => (403, vec![], ""),
+            // The copy, looked for only after it is made: whether the name is
+            // free is asked with a listing.
+            line if line.starts_with("HEAD ") => (
+                200,
+                vec![("content-length", "6442450944"), ("etag", "\"copy-1\"")],
+                "",
+            ),
+            line if line.starts_with("GET ") => (200, vec![], "<ListBucketResult/>"),
+            line if line.ends_with("?uploads=") => (
+                200,
+                vec![],
+                "<InitiateMultipartUploadResult><UploadId>u1</UploadId></InitiateMultipartUploadResult>",
+            ),
+            line if line.contains("partNumber=") => (
+                200,
+                vec![],
+                "<CopyPartResult><ETag>\"part\"</ETag></CopyPartResult>",
+            ),
+            line if line.starts_with("POST ") => {
+                (200, vec![], "<CompleteMultipartUploadResult/>")
+            }
+            line if line.starts_with("DELETE ") => (204, vec![], ""),
+            _ => (200, vec![], ""),
+        }
+    }
+
+    /// Past 5 GiB the copy is made in parts, which carry nothing of the
+    /// source: a rename then deleted the only object with its metadata, its
+    /// headers and its tags. They are written on the copy, by a rename and by
+    /// a plain copy.
+    #[tokio::test]
+    async fn a_copy_in_parts_keeps_the_headers_the_metadata_and_the_tags() {
+        for renames in [true, false] {
+            let (mut provider, log) = scripted_s3(a_large_tagged_object).await;
+            let outcome = match renames {
+                true => provider.rename("/big.bin", "/moved.bin").await,
+                false => provider.server_side_copy("/big.bin", "/moved.bin").await,
+            };
+            let log = log.lock().unwrap().clone();
+            outcome.unwrap_or_else(|e| panic!("rename {renames}: {e}: {log:?}"));
+            let begun = log
+                .iter()
+                .find(|r| r.line == "POST moved.bin?uploads=")
+                .unwrap_or_else(|| panic!("no copy in parts: {log:?}"));
+            for (name, value) in [
+                ("content-type", "video/mp4"),
+                ("cache-control", "no-cache"),
+                ("content-disposition", "attachment"),
+                ("x-amz-meta-mtime", "1600000000.5"),
+                ("x-amz-meta-owner", "ale"),
+            ] {
+                assert_eq!(
+                    begun.headers.get(name).map(String::as_str),
+                    Some(value),
+                    "rename {renames}: {name}"
+                );
+            }
+            let at = |line: &str| log.iter().position(|r| r.line == line);
+            let tagged = at("PUT moved.bin?tagging=");
+            assert!(tagged.is_some(), "rename {renames}: {log:?}");
+            let deleted = at("DELETE big.bin");
+            assert_eq!(deleted.is_some(), renames, "{log:?}");
+            assert!(!renames || tagged < deleted, "{log:?}");
+        }
+    }
+
+    /// Tags the server refuses to write would be lost with the source, so a
+    /// rename keeps it, and says that the copy is there.
+    #[tokio::test]
+    async fn a_large_rename_whose_tags_are_refused_keeps_its_source() {
+        let (mut provider, log) = scripted_s3(a_large_tagged_object).await;
+        let error = provider
+            .rename("/big.bin", "/untagged.bin")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("its tags were not"), "{error}");
+        let log = log.lock().unwrap().clone();
+        assert!(
+            log.iter().any(|r| r.line == "PUT untagged.bin?tagging="),
+            "{log:?}"
+        );
+        assert!(
+            !log.iter().any(|r| r.line.starts_with("DELETE ")),
+            "{log:?}"
+        );
+    }
+
     /// Review A2: `stat` strips the quotes of an ETag, so a source copied by
     /// CopyObject is recorded with them; a server that sends none must still
     /// pass the check before the delete.
@@ -22387,8 +22541,7 @@ mod tests {
                     "source",
                     "big",
                     SIZE,
-                    None,
-                    None,
+                    &HashMap::new(),
                     &NoopServerCopyObserver,
                 )
                 .await;
