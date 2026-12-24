@@ -707,7 +707,7 @@ export function MyServersPanel({
     // for the per-card health-radial gating; both readers share state via the
     // global `aeroftp-settings-changed` event.
     const cardLayout = useCardLayout();
-    const tableColumns = useMyServersColumns(cardLayout, lastUpdate);
+    const tableColumns = useMyServersColumns(lastUpdate);
     const { breakdown, setBreakdown } = useMyServersBreakdown(lastUpdate);
 
     // Grid column count derived from the *container* width (not the viewport),
@@ -943,24 +943,29 @@ export function MyServersPanel({
         hasMtpProfiles,
     );
 
-    // Per-server reachability probe: only meaningful in detailed layout, so
-    // we skip the scan otherwise to avoid burning network on a probe nobody
-    // can see. `cardLayout` is read above (toolbar toggle uses it too).
+    // Per-server reachability probe: the follow-up scan runs only while the
+    // health radial is on screen, to avoid burning network on a probe nobody
+    // can see. The compact / detailed layout applies to the cards alone: the
+    // list shows the radial whenever its Health column is visible.
     // Scans are throttled and cached for 5 minutes by the hook.
     const { getStatus: getHealthStatus, scanItems: scanHealth } = useProviderHealth();
 
+    const healthRadialVisible = viewMode === 'list'
+        ? tableColumns.visibility.health
+        : cardLayout === 'detailed';
+
     const healthTargets: HealthTarget[] = useMemo(() => {
-        if (cardLayout !== 'detailed') return [];
+        if (!healthRadialVisible) return [];
         return filteredServers
             .map(buildHealthTarget)
             .filter((target): target is HealthTarget => target !== null);
-    }, [cardLayout, filteredServers]);
+    }, [healthRadialVisible, filteredServers]);
 
-    // Auto-scan when detailed layout is active and the visible list changes,
+    // Auto-scan while the radial is on screen and the visible list changes,
     // but do it in small sequential chunks. That keeps the cards responsive
     // with 50+ saved profiles and avoids one big tab-wide probe wave.
     useEffect(() => {
-        if (cardLayout !== 'detailed' || healthTargets.length === 0) return;
+        if (healthTargets.length === 0) return;
         const runId = ++healthScanRunRef.current;
         let cancelled = false;
         const timer = window.setTimeout(() => {
@@ -979,7 +984,7 @@ export function MyServersPanel({
             healthScanRunRef.current++;
             window.clearTimeout(timer);
         };
-    }, [cardLayout, healthTargets, scanHealth]);
+    }, [healthTargets, scanHealth]);
 
     // Initial batched probe: runs once when the saved-server list first
     // populates, regardless of layout, so the small reachability dot on every
@@ -2055,7 +2060,6 @@ export function MyServersPanel({
                         onDragEnd={handleDragEnd}
                         crossProfileSelection={crossProfileSelection}
                         onSelect={handleSelectServer}
-                        cardLayout={cardLayout}
                         getHealthStatus={getHealthStatus}
                         onRetryHealth={handleRetryHealth}
                         thresholds={thresholds}

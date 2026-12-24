@@ -57,7 +57,6 @@ interface MyServersTableProps {
     onDragEnd: () => void;
     crossProfileSelection: string[];
     onSelect: (server: ServerProfile) => void;
-    cardLayout: 'compact' | 'detailed';
     getHealthStatus: (serverId: string) => { status: HealthStatus; latencyMs?: number } | undefined;
     onRetryHealth: (server: ServerProfile) => void;
     thresholds: StorageThresholds;
@@ -134,7 +133,6 @@ export function MyServersTable({
     onDragEnd,
     crossProfileSelection,
     onSelect,
-    cardLayout,
     getHealthStatus,
     getPeerState,
     onRetryHealth,
@@ -276,7 +274,7 @@ export function MyServersTable({
                         const selectionIndex = crossProfileSelection.indexOf(server.id);
                         const selectionRole: 'source' | 'destination' | null =
                             selectionIndex === 0 ? 'source' : selectionIndex === 1 ? 'destination' : null;
-                        const health = cardLayout === 'detailed' ? getHealthStatus(server.id) : undefined;
+                        const health = getHealthStatus(server.id);
                         return (
                             <MyServersTableRow
                                 key={server.id}
@@ -318,7 +316,7 @@ export function MyServersTable({
                                 onSelect={onSelect}
                                 healthStatus={health?.status}
                                 healthLatencyMs={health?.latencyMs}
-                                onRetryHealth={cardLayout === 'detailed' ? onRetryHealth : undefined}
+                                onRetryHealth={onRetryHealth}
                                 thresholds={thresholds}
                                 density={density}
                                 resolveAlign={resolveAlign}
