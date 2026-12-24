@@ -6720,10 +6720,7 @@ mod tests {
                     .with_max_level(tracing::Level::INFO)
                     .with_writer(capture.clone())
                     .finish();
-                let _guard = tracing::subscriber::set_default(subscriber);
-                // Another test thread can cache this callsite's interest while no
-                // subscriber of its own wants it: read it again for this one.
-                tracing::callsite::rebuild_interest_cache();
+                let _guard = crate::log_capture::set_default(subscriber);
                 let outcome = provider.list("/").await;
                 let logged = String::from_utf8_lossy(&capture.0.lock().unwrap()).to_string();
                 let shown = format!("{outcome:?}");

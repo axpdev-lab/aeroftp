@@ -4202,6 +4202,10 @@ enum Commands {
 mod cli_dispatch;
 
 #[cfg(test)]
+#[path = "../../tests/support/log_capture.rs"]
+mod log_capture;
+
+#[cfg(test)]
 mod username_template_tests {
     use super::cli_username_template;
     use ftp_client_gui_lib::connection_manifest::USERNAME_TEMPLATE_MISSING;
@@ -91953,7 +91957,7 @@ mod tests {
         }
         for (asked, level, targets) in filters {
             let capture = Capture::default();
-            tracing::subscriber::with_default(
+            crate::log_capture::with_default(
                 cli_log_subscriber(level, targets, capture.clone()),
                 || {
                     tracing::trace!(
@@ -92021,7 +92025,7 @@ mod tests {
                 .expect("a filter");
         assert_eq!(level, Level::DEBUG);
         let capture = Capture::default();
-        tracing::subscriber::with_default(
+        crate::log_capture::with_default(
             cli_log_subscriber(level, targets, capture.clone()),
             || {
                 tracing::debug!(
@@ -92112,7 +92116,7 @@ mod tests {
             for value in &values {
                 let (level, targets) = cli_log_filter_from_rust_log(value).expect("a filter");
                 let capture = Capture::default();
-                tracing::subscriber::with_default(
+                crate::log_capture::with_default(
                     cli_log_subscriber(level, targets, capture.clone()),
                     || {
                         for target in [held_crate.as_str(), module.as_str()] {

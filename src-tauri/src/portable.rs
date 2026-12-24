@@ -2243,7 +2243,7 @@ mod tests {
             .with_ansi(false)
             .with_writer(move || CaptureWriter(sink.clone()))
             .finish();
-        tracing::subscriber::with_default(subscriber, || {
+        crate::log_capture::with_default(subscriber, || {
             merge_legacy_config_and_log(legacy, current)
         });
         let bytes = buf.lock().unwrap().clone();

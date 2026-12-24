@@ -936,6 +936,13 @@ mod provider_commands;
 // break (visibility only widens).
 pub mod copy_fallback;
 pub mod local_download_target;
+/// How a test captures `tracing` output without losing a line to a parallel test.
+#[cfg(test)]
+#[path = "../tests/support/log_capture.rs"]
+pub(crate) mod log_capture;
+/// Class-level pin: every test that captures logs does it through `log_capture`.
+#[cfg(test)]
+mod log_capture_audit;
 /// Class-level pin: every consumer of a provider time uses the single parser.
 #[cfg(test)]
 mod mtime_parse_audit;
