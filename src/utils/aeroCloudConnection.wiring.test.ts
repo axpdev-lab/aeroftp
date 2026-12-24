@@ -1051,7 +1051,7 @@ it('sends every legacy FTP path as a folder the tab means, never one the server 
     'change_directory { path: savedPath }', // a saved session folder, only when it starts with '/'
     'change_directory { path: folder }', // the AeroCloud folder placed by the connection builder
     'change_directory { path: legacyPath, expectedGuiTarget: navTarget }', // the Up / navigation target, resolved below
-    'change_directory { path: newRemotePath }', // the sync base joined with a '/'-led tail
+    'change_directory { path: newRemotePath, ...onTarget }', // the sync base joined with a '/'-led tail
     'create_remote_folder { path: syncNavDialog.targetPath, expectedGuiTarget }',
     'change_directory { path: syncNavDialog.targetPath, expectedGuiTarget }',
     'download_folder { params }', // remote_path from the listing entry

@@ -237,6 +237,10 @@ struct Panel {
     selection: Vec<String>,
     selection_count: usize,
     entries_count: usize,
+    /// The account that opened the connection this panel was read from, as a
+    /// tab has it. Never told to an agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    owner: Option<String>,
 }
 #[derive(Debug, Deserialize, Serialize, Default)]
 #[serde(deny_unknown_fields)]
@@ -446,16 +450,13 @@ struct Snapshot {
     aerosync: Option<AeroSyncView>,
 }
 impl Snapshot {
-    /// What the agent of `account` may be told of the window. The connection
+    /// What the agent of the account in use may be told of the window. The connection
     /// on screen can be one another account opened, and so can any tab.
     ///
     /// Every field is named, with no `..`: one added to the state does not
     /// compile until somebody decides here whose it is.
-    fn for_account(
-        self,
-        account: Option<&str>,
-        connection: &crate::provider_commands::GuiConnectionOwner,
-    ) -> Self {
+    fn for_account(self, connection: &crate::provider_commands::GuiConnectionOwner) -> Self {
+        let account = connection.account.as_deref();
         let Self {
             control,
             schema_version,
@@ -464,7 +465,6 @@ impl Snapshot {
             locked,
             blocked,
             view,
-            // Says that something is connected, as `app_info`, not to what.
             connected,
             active_session_id,
             sessions,
@@ -481,6 +481,15 @@ impl Snapshot {
             tools,
             aerosync,
         } = self;
+        // The live connection is this account's: the same reading of the
+        // account for both, and for the tabs.
+        let own = connection.holds && account.is_some() && connection.owner.as_deref() == account;
+        // What the page still shows was read from this account's connection.
+        // The connection can be new and the page's panel the one before.
+        let shown = remote
+            .as_ref()
+            .is_some_and(|panel| account.is_some() && panel.owner.as_deref() == account);
+        let no_remote = remote.is_none();
         let sessions: Vec<Session> = sessions
             .into_iter()
             .filter(|tab| tab.owner.is_some() && tab.owner.as_deref() == account)
@@ -493,12 +502,16 @@ impl Snapshot {
             locked,
             blocked,
             view,
-            connected,
+            // As `gui_wait` of the same account finds it.
+            connected: connected && own,
             active_session_id: active_session_id
                 .filter(|active| sessions.iter().any(|tab| &tab.id == active)),
             sessions,
             panels: Panels {
-                remote: remote.filter(|_| connection.holds),
+                remote: remote.filter(|_| own && shown).map(|panel| Panel {
+                    owner: None,
+                    ..panel
+                }),
                 local,
                 local2,
             },
@@ -516,7 +529,9 @@ impl Snapshot {
                     open,
                     scanning,
                     // With nothing connected the two sides are local.
-                    entries: entries.filter(|_| connection.holds || connection.owner.is_none()),
+                    entries: entries.filter(|_| {
+                        (own && shown) || (connection.owner.is_none() && (no_remote || shown))
+                    }),
                     busy,
                     scan_failed,
                 },
@@ -567,6 +582,7 @@ fn parse_reply(payload: Value, unlocked: bool) -> Result<Reply, String> {
                 "lease_interrupted",
                 "gui_timeout",
                 "action_failed",
+                "connection_changed",
                 "not_connected",
                 "pending_human",
                 "paused",
@@ -626,6 +642,19 @@ fn parse_reply(payload: Value, unlocked: bool) -> Result<Reply, String> {
         return Err("gui_locked_reply".into());
     }
     Ok(reply)
+}
+
+/// The page refused the request because the connection is no longer the one it
+/// was for: the refusal every command gives, which ends the turn. As an
+/// ordinary answer the model would go on and try something else.
+fn connection_refusal(reply: &Reply) -> Result<(), String> {
+    if reply.error.as_deref() == Some("connection_changed") {
+        return Err(format!(
+            "{}: the open connection is not the one this turn started on; nothing was done",
+            crate::provider_commands::CONNECTION_CHANGED_MARKER
+        ));
+    }
+    Ok(())
 }
 
 fn check_window(label: &str) -> Result<(), String> {
@@ -779,6 +808,7 @@ pub(crate) async fn request_intent(
         .await
         .map_err(|_| "gui_timeout")?
         .map_err(|_| "gui_cancelled")?;
+    connection_refusal(&reply)?;
     serde_json::to_value(reply).map_err(|_| "gui_invalid_reply".into())
 }
 
@@ -904,11 +934,7 @@ pub async fn gui_intent_result(
     let connection = app
         .state::<crate::provider_commands::ProviderState>()
         .gui_connection_owner();
-    let account =
-        crate::credential_store::off_async_worker(crate::user_partitions::gui_account_snapshot)
-            .map(|account| account.selection_key())
-            .ok();
-    reply.snapshot = reply.snapshot.for_account(account.as_deref(), &connection);
+    reply.snapshot = reply.snapshot.for_account(&connection);
     let mut map = pending();
     if map.get(&id).is_some_and(|entry| entry.cancelled) && reply.ok {
         return Err("gui_cancelled".into());
@@ -939,7 +965,7 @@ mod tests {
                 { "id": "n", "name": "NAME-OF-NOBODY", "protocol": "ftp", "status": "cached" }
             ],
             "panels": {
-                "remote": { "path": "/FOLDER-OF-A", "loading": false, "selection": ["FILE-OF-A"], "selection_count": 1, "entries_count": 3 },
+                "remote": { "path": "/FOLDER-OF-A", "loading": false, "selection": ["FILE-OF-A"], "selection_count": 1, "entries_count": 3, "owner": "1:1" },
                 "local": { "path": "/home/u", "loading": false, "selection": [], "selection_count": 0, "entries_count": 1 }
             },
             "queue": { "active": 0, "pending": 0, "failed": 0 },
@@ -947,8 +973,13 @@ mod tests {
         }))
         .unwrap()
     }
-    fn open(owner: Option<&str>, holds: bool) -> crate::provider_commands::GuiConnectionOwner {
+    fn open(
+        account: Option<&str>,
+        owner: Option<&str>,
+        holds: bool,
+    ) -> crate::provider_commands::GuiConnectionOwner {
         crate::provider_commands::GuiConnectionOwner {
+            account: account.map(str::to_string),
             target: 4,
             owner: owner.map(str::to_string),
             holds,
@@ -956,7 +987,7 @@ mod tests {
     }
     fn answer(account: Option<&str>, owner: Option<&str>, holds: bool) -> Value {
         serde_json::to_value(
-            window_left_by_the_first_account().for_account(account, &open(owner, holds)),
+            window_left_by_the_first_account().for_account(&open(account, owner, holds)),
         )
         .unwrap()
     }
@@ -964,6 +995,8 @@ mod tests {
     fn an_answer_shows_an_account_its_own_connection_and_tabs() {
         let seen = answer(Some("1:1"), Some("1:1"), true);
         assert_eq!(seen["panels"]["remote"]["selection"][0], "FILE-OF-A");
+        assert!(seen["panels"]["remote"].get("owner").is_none(), "{seen}");
+        assert_eq!(seen["connected"], true);
         assert_eq!(seen["active_session_id"], "a");
         assert_eq!(seen["aerosync"]["entries"], 41);
         assert_eq!(seen["sessions"].as_array().unwrap().len(), 1);
@@ -973,12 +1006,14 @@ mod tests {
     #[test]
     fn an_answer_shows_nothing_of_the_connection_of_another_account() {
         // The first two: the connection of A on screen. The third: B on a
-        // connection of its own, with the tab of A still there. The last: the
-        // account cannot be read.
+        // connection of its own, with the tab and the panel of A still there.
+        // The fourth: an owner that held for another account than the one
+        // read. The last: the account cannot be read.
         for (account, owner, holds) in [
             (Some("2:2"), Some("1:1"), false),
             (Some("2:2"), None, false),
             (Some("2:2"), Some("2:2"), true),
+            (Some("2:2"), Some("1:1"), true),
             (None, Some("1:1"), false),
         ] {
             let seen = answer(account, owner, holds);
@@ -988,10 +1023,31 @@ mod tests {
             assert!(!text.contains("NAME-OF-NOBODY"), "{text}");
             assert!(seen["active_session_id"].is_null(), "{text}");
             assert_eq!(text.contains("NAME-OF-B"), account.is_some(), "{text}");
-            assert_eq!(text.contains("FOLDER-OF-A"), holds, "{text}");
+            assert!(!text.contains("FOLDER-OF-A"), "{text}");
+            assert!(!text.contains("FILE-OF-A"), "{text}");
+            assert!(seen["aerosync"]["entries"].is_null(), "{text}");
+            // B's own connection, whatever the page still shows.
+            let own = account == owner;
+            assert_eq!(seen["connected"], own, "{text}");
             assert_eq!(seen["panels"]["local"]["path"], "/home/u");
         }
-        assert!(answer(Some("2:2"), Some("1:1"), false)["aerosync"]["entries"].is_null());
+    }
+    /// What ends the turn: every other failure is an answer the agent reads.
+    #[test]
+    fn a_connection_the_page_refused_is_a_refusal_and_not_an_answer() {
+        let reply = |error: &str| {
+            let mut value = locked_reply();
+            value["ok"] = json!(false);
+            value["error"] = json!(error);
+            parse_reply(value, false).unwrap()
+        };
+        let error = connection_refusal(&reply("connection_changed")).unwrap_err();
+        assert!(
+            error.starts_with(crate::provider_commands::CONNECTION_CHANGED_MARKER),
+            "{error}"
+        );
+        assert!(connection_refusal(&reply("action_failed")).is_ok());
+        assert!(connection_refusal(&parse_reply(locked_reply(), false).unwrap()).is_ok());
     }
     /// After a disconnect the two sides are local, and their Compare is read.
     #[test]

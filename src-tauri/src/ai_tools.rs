@@ -2330,6 +2330,7 @@ pub(crate) async fn create_temp_provider_expecting(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn prepare_ai_tool_approval(
     state: State<'_, ProviderState>,
     app_state: State<'_, AppState>,
@@ -2338,6 +2339,7 @@ pub async fn prepare_ai_tool_approval(
     context_local_path: Option<String>,
     session_id: Option<String>,
     expected_gui_target: Option<u64>,
+    expected_account: Option<String>,
 ) -> Result<AiToolApprovalPreparation, String> {
     if !ALLOWED_TOOLS.contains(&tool_name.as_str()) {
         return Err(format!("Unknown or disallowed tool: {}", tool_name));
@@ -2352,14 +2354,9 @@ pub async fn prepare_ai_tool_approval(
     }
     // Refused here too, so the window never asks about a connection the turn
     // is no longer on. The call checks again after the approval.
-    crate::ai_tool_owner::run_on_turn_target(
-        &state,
-        &tool_name,
-        &args,
-        expected_gui_target,
-        std::future::ready(Ok(())),
-    )
-    .await?;
+    crate::ai_tool_owner::ensure_turn_account(&tool_name, &args, expected_account.as_deref())?;
+    crate::ai_tool_owner::ensure_turn_target(&state, &tool_name, &args, expected_gui_target)
+        .await?;
     // A change on a server named only in part, or on no saved server, is
     // refused before the window asks, so no approval is given for a server
     // the user did not name. The key binds the profiles from the same read.
@@ -2670,6 +2667,7 @@ pub async fn execute_ai_tool(
     approval_grant_id: Option<String>,
     turn_id: Option<String>,
     expected_gui_target: Option<u64>,
+    expected_account: Option<String>,
 ) -> Result<serde_json::Value, String> {
     if !ALLOWED_TOOLS.contains(&tool_name.as_str()) {
         return Err(format!("Unknown or disallowed tool: {}", tool_name));
@@ -2689,6 +2687,7 @@ pub async fn execute_ai_tool(
         approval_grant_id,
         cancel,
         expected_gui_target,
+        expected_account,
     )
     .await;
     if let Some(turn) = turn_id.as_deref() {
@@ -2711,12 +2710,16 @@ async fn execute_ai_tool_of_turn(
     approval_grant_id: Option<String>,
     cancel: Option<CancellationToken>,
     expected_gui_target: Option<u64>,
+    expected_account: Option<String>,
 ) -> Result<serde_json::Value, String> {
     // M9: a tool of a turn the user already stopped does not start, also not
     // its approval.
     if cancel.as_ref().is_some_and(|token| token.is_cancelled()) {
         return Err(crate::ai_core::tools::CANCELLED.to_string());
     }
+
+    // Before the saved profiles are read, and around the tool below.
+    crate::ai_tool_owner::ensure_turn_account(&tool_name, &args, expected_account.as_deref())?;
 
     // The saved profiles a change names, read once: the approval key binds
     // them, and the call reaches them by id with the identity they had then
@@ -2775,16 +2778,21 @@ async fn execute_ai_tool_of_turn(
     }
     .approved_for(&approved_targets);
     // After the approval, which can wait for as long as the window is open.
-    let dispatch = crate::ai_tool_owner::run_on_turn_target(
-        &state,
+    let dispatch = crate::ai_tool_owner::run_for_turn_account(
         &tool_name,
         &pinned,
-        expected_gui_target,
-        async {
-            crate::ai_core::tools::dispatch_tool(&ctx, &tool_name, &pinned)
-                .await
-                .map_err(|e| e.to_string())
-        },
+        expected_account.as_deref(),
+        crate::ai_tool_owner::run_on_turn_target(
+            &state,
+            &tool_name,
+            &pinned,
+            expected_gui_target,
+            async {
+                crate::ai_core::tools::dispatch_tool(&ctx, &tool_name, &pinned)
+                    .await
+                    .map_err(|e| e.to_string())
+            },
+        ),
     );
     match cancel {
         // The cancel point inside the tool ends a loop between two items; a

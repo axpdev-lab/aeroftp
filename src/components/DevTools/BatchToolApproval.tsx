@@ -3,7 +3,6 @@
 
 import React, { useState, useEffect, useCallback } from 'react';
 import { Check, X, ChevronDown, ChevronRight, Loader2, Shield, ShieldAlert, ShieldCheck } from 'lucide-react';
-import { invoke } from '@tauri-apps/api/core';
 import { AgentToolCall, AITool, getToolByName, getToolByNameFromAll, DangerLevel, requestsNonAtomicReplace } from '../../types/tools';
 import { DiffPreview } from './DiffPreview';
 import { CodingPatchReview } from './CodingPatchReview';
@@ -13,6 +12,7 @@ import { CodingChecksApprovalPreview, CodingVerifyApprovalPreview } from './Codi
 import { ToolProgressIndicator } from './ToolProgressIndicator';
 import { useI18n } from '../../i18n';
 import { getToolLabel } from './aiChatToolLabels';
+import type { PreviewEdit } from './aiChatTurnTarget';
 
 interface BatchToolApprovalProps {
     toolCalls: AgentToolCall[];
@@ -20,9 +20,8 @@ interface BatchToolApprovalProps {
     onApproveSingle: (id: string) => void;
     onRejectAll: () => void;
     allTools?: AITool[];
-    sessionId?: string;
-    /** Reads the connection the turn works on, for the preview of a remote edit. */
-    expectedGuiTarget?: () => Promise<number | undefined>;
+    /** Asks for the preview of an edit as a call of the turn, which Stop ends. */
+    previewEdit?: PreviewEdit;
 }
 
 const dangerConfig: Record<DangerLevel, { accent: string; icon: typeof Shield }> = {
@@ -52,10 +51,9 @@ const BatchToolItem: React.FC<{
     expandedId: string | null;
     setExpandedId: (id: string | null) => void;
     t: (key: string, params?: Record<string, string | number>) => string;
-    sessionId?: string;
-    /** Reads the connection the turn works on, for the preview of a remote edit. */
-    expectedGuiTarget?: () => Promise<number | undefined>;
-}> = ({ tc, allTools, onApproveSingle, expandedId, setExpandedId, t, sessionId, expectedGuiTarget }) => {
+    /** Asks for the preview of an edit as a call of the turn, which Stop ends. */
+    previewEdit?: PreviewEdit;
+}> = ({ tc, allTools, onApproveSingle, expandedId, setExpandedId, t, previewEdit }) => {
     const [diffData, setDiffData] = useState<{ original: string; modified: string } | null>(null);
     const [diffLoading, setDiffLoading] = useState(false);
     const [diffError, setDiffError] = useState<string | null>(null);
@@ -99,27 +97,22 @@ const BatchToolItem: React.FC<{
     const isError = tc.status === 'error';
 
     useEffect(() => {
-        if (!isEditTool || tc.status !== 'pending') return;
+        if (!previewEdit || !isEditTool || tc.status !== 'pending') return;
         setDiffLoading(true);
-        void Promise.resolve(expectedGuiTarget?.()).then(target => invoke('execute_ai_tool', {
-            toolName: 'preview_edit',
-            args: {
-                path: tc.args.path,
-                find: tc.args.find,
-                replace: tc.args.replace,
-                replace_all: tc.args.replace_all ?? true,
-                remote: tc.toolName === 'remote_edit',
-            },
-            sessionId,
-            expectedGuiTarget: target,
-        }))
+        void previewEdit({
+            path: tc.args.path,
+            find: tc.args.find,
+            replace: tc.args.replace,
+            replace_all: tc.args.replace_all ?? true,
+            remote: tc.toolName === 'remote_edit',
+        })
         .then((result: unknown) => {
             const r = result as Record<string, unknown>;
             if (r.success) setDiffData({ original: r.original as string, modified: r.modified as string });
         })
         .catch((err: unknown) => setDiffError(String(err)))
         .finally(() => setDiffLoading(false));
-    }, [expectedGuiTarget, isEditTool, sessionId, tc.args.find, tc.args.path, tc.args.replace, tc.args.replace_all, tc.id, tc.status, tc.toolName]);
+    }, [previewEdit, isEditTool, tc.args.find, tc.args.path, tc.args.replace, tc.args.replace_all, tc.id, tc.status, tc.toolName]);
 
     return (
         <div className={`border-l-2 ${config.accent} text-xs`} role="listitem">
@@ -319,8 +312,7 @@ export const BatchToolApproval: React.FC<BatchToolApprovalProps> = ({
     onApproveSingle,
     onRejectAll,
     allTools,
-    sessionId,
-    expectedGuiTarget,
+    previewEdit,
 }) => {
     const [expandedId, setExpandedId] = useState<string | null>(null);
     const [justApproved, setJustApproved] = useState(false);
@@ -365,8 +357,7 @@ export const BatchToolApproval: React.FC<BatchToolApprovalProps> = ({
                         expandedId={expandedId}
                         setExpandedId={setExpandedId}
                         t={t}
-                        sessionId={sessionId}
-                        expectedGuiTarget={expectedGuiTarget}
+                        previewEdit={previewEdit}
                     />
                 ))}
             </div>

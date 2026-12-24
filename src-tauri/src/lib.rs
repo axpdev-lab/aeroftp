@@ -5380,12 +5380,20 @@ async fn disconnect_ftp_inner(
     provider_state: &provider_commands::ProviderState,
     expected_generation: Option<u64>,
 ) -> Result<(), String> {
+    let generation = &state.ftp_connection_generation;
+    let another = || {
+        expected_generation.is_some_and(|expected| generation.load(Ordering::SeqCst) != expected)
+    };
+    // Another connection's: nothing of it ends, nor waits.
+    if another() {
+        return Ok(());
+    }
+    provider_state.end_agent_tools();
     let _change = provider_state
         .transfer_owner_write(std::time::Duration::from_secs(30))
         .await?;
     let mut ftp_manager = state.ftp_manager.lock().await;
-    let generation = &state.ftp_connection_generation;
-    if expected_generation.is_some_and(|expected| generation.load(Ordering::SeqCst) != expected) {
+    if another() {
         return Ok(());
     }
     provider_state.retire_legacy_ftp_target();
@@ -6728,6 +6736,42 @@ mod legacy_ftp_generation_tests {
             .await
             .unwrap();
         assert!(!state.ftp_manager.lock().await.is_connected());
+    }
+
+    /// The legacy FTP disconnect ends the AeroAgent tool that holds the
+    /// connection, instead of waiting for it.
+    #[tokio::test]
+    async fn an_ftp_disconnect_ends_the_agent_tool_that_holds_the_connection() {
+        let state = AppState::new();
+        let provider_state = provider_commands::ProviderState::new();
+        let args = serde_json::json!({ "path": "/" });
+        let mut tool = Box::pin(ai_tool_owner::run_on_turn_target(
+            &provider_state,
+            "remote_tree",
+            &args,
+            Some(0),
+            std::future::pending::<Result<(), String>>(),
+        ));
+        let brief = std::time::Duration::from_millis(50);
+        assert!(tokio::time::timeout(brief, &mut tool).await.is_err());
+        let live = state.ftp_connection_generation.load(Ordering::SeqCst);
+        // Polled together: a disconnect that ends the tool waits for it.
+        let ended = "a disconnect of another session ended the tool";
+        tokio::select! {
+            biased;
+            _ = &mut tool => panic!("{ended}"),
+            done = disconnect_ftp_inner(&state, &provider_state, Some(live + 1)) => done.unwrap(),
+        }
+        assert!(
+            tokio::time::timeout(brief, &mut tool).await.is_err(),
+            "{ended}"
+        );
+        let (tool, _) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(tool, disconnect_ftp_inner(&state, &provider_state, None))
+        })
+        .await
+        .expect("the disconnect waited for the tool");
+        assert!(tool.unwrap_err().contains("CONNECTION_CHANGED"));
     }
 
     /// CodeRabbit (CLI deep, #1574): a connect B cancelled before it could
@@ -24255,6 +24299,7 @@ async fn compare_directories(
     options: Option<CompareOptions>,
     progress_id: Option<String>,
     profile_id: Option<String>,
+    expected_gui_target: Option<u64>,
 ) -> Result<CompareReport, String> {
     let mut options = options.unwrap_or_default();
     sync::apply_error_correction_excludes(&mut options);
@@ -24272,9 +24317,8 @@ async fn compare_directories(
         local_path, remote_path
     );
     let scanned_target = provider_state
-        .gui_target_snapshot(false)
-        .await
-        .map_err(|_| provider_commands::compare_target_refusal())?;
+        .gui_target_snapshot_of(false, expected_gui_target)
+        .await?;
 
     // A flag of its own, raised by `cancel_compare` (see `compare_cancel`):
     // the transfer cancel flag is neither reset nor read here.

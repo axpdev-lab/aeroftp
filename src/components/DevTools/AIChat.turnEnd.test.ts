@@ -2,15 +2,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
-import { act, createElement as h } from 'react';
+import { act, createElement as h, Fragment, useLayoutEffect } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AIChat } from './AIChat';
 import { getDefaultAISettings } from '../../types/ai';
 
 type Call = { command: string; args?: Record<string, unknown> };
 const backend = vi.hoisted(() => ({
-    calls: [] as Call[], epoch: 4, owner: '1:1', holds: true, ownerRead: true, answers: [] as unknown[], settings: '', approval: { approvalRequired: false } as Record<string, unknown>,
+    calls: [] as Call[], epoch: 4, owner: '1:1', account: '1:1', holds: true, ownerRead: true, answers: [] as unknown[], settings: '', approval: { approvalRequired: false } as Record<string, unknown>,
     grant: (): Promise<unknown> => new Promise(() => {}),
     tool: (async () => ({ success: true })) as (args: Record<string, unknown>) => Promise<unknown>,
     delegate: (async () => undefined) as () => Promise<unknown>,
@@ -19,7 +19,7 @@ const mcp = vi.hoisted(() => ({ reset: vi.fn() }));
 const chat = vi.hoisted(() => ({ said: [] as Array<{ role: string; content: string }> }));
 const conversations = vi.hoisted(() => ({
     // One message, so the list with the approvals is on screen instead of the welcome page.
-    messages: [{ id: 'first', role: 'user', content: 'first', timestamp: new Date(0) }], conversations: [], activeConversationId: null,
+    messages: [{ id: 'first', role: 'user', content: 'first', timestamp: new Date(0) }] as Array<{ id: string; role: string; content: string; timestamp: Date }>, conversations: [], activeConversationId: null,
     showHistory: false, showExportMenu: false, expandedMessages: new Set<string>(), activeBranchId: null,
     messagesRef: { current: [] }, conversationsRef: { current: [] },
     setMessages: (update: unknown) => { if (typeof update === 'function') chat.said = update(chat.said); },
@@ -34,7 +34,7 @@ vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(async (command: string, a
     if (command === 'list_plugins') return [];
     if (command === 'provider_gui_owner') {
         if (!backend.ownerRead) throw new Error('STORE_NOT_READY');
-        return { target: backend.epoch, owner: backend.owner, holds: backend.holds };
+        return { target: backend.epoch, owner: backend.owner, holds: backend.holds, account: backend.account };
     }
     if (command === 'prepare_ai_tool_approval') return backend.approval;
     if (command === 'grant_ai_tool_approval') return backend.grant();
@@ -78,6 +78,7 @@ const accountChanged = (changed: boolean) => act(async () => {
 });
 
 let status = '';
+let fixtures = 0;
 const onStatus = (event: Event) => { status = (event as CustomEvent<string>).detail; };
 let root: Root;
 let host: HTMLDivElement;
@@ -99,11 +100,13 @@ beforeEach(async () => {
     Element.prototype.scrollIntoView = () => {};
     localStorage.clear();
     const settings = getDefaultAISettings();
-    settings.providers = [{ id: 'p', name: 'Fixture Provider', type: 'custom', baseUrl: 'http://127.0.0.1:1',
+    // Its own provider: the messages of a minute are counted for each.
+    const provider = `p${++fixtures}`;
+    settings.providers = [{ id: provider, name: 'Fixture Provider', type: 'custom', baseUrl: 'http://127.0.0.1:1',
         isEnabled: true, isDefault: true, createdAt: new Date(0), updatedAt: new Date(0) }];
-    settings.models = [{ id: 'm', providerId: 'p', name: 'fixture-model', displayName: 'Fixture', isEnabled: true, isDefault: true,
+    settings.models = [{ id: 'm', providerId: provider, name: 'fixture-model', displayName: 'Fixture', isEnabled: true, isDefault: true,
         maxTokens: 4096, supportsStreaming: false, supportsTools: true, supportsVision: false }];
-    Object.assign(backend, { calls: [], epoch: 4, owner: '1:1', holds: true, ownerRead: true, answers: [], approval: { approvalRequired: false }, grant: () => new Promise(() => {}), settings: JSON.stringify(settings), tool: async () => ({ success: true }) });
+    Object.assign(backend, { calls: [], epoch: 4, owner: '1:1', account: '1:1', holds: true, ownerRead: true, answers: [], approval: { approvalRequired: false }, grant: () => new Promise(() => {}), settings: JSON.stringify(settings), tool: async () => ({ success: true }) });
     chat.said = [];
     window.addEventListener('ai-status-changed', onStatus);
     host = document.createElement('div');
@@ -126,6 +129,97 @@ it('sends every call with the connection open when the message was sent', async 
     expect(sent('prepare_ai_tool_approval').map(call => call.args?.expectedGuiTarget)).toEqual([4, 4]);
 });
 
+it('sends every call with the account in use when the message was sent', async () => {
+    backend.answers = [asksFor('server_list_saved', {}), asksFor('remote_list', { path: '/b' })];
+    backend.tool = async () => { backend.account = '2:2'; return { success: true }; };
+    await send('list');
+    expect(tools().map(call => call.args?.expectedAccount)).toEqual(['1:1', '1:1']);
+    expect(sent('prepare_ai_tool_approval').map(call => call.args?.expectedAccount)).toEqual(['1:1', '1:1']);
+});
+
+describe('the preview of an edit', () => {
+    const edit = (path: string) => ({ id: `edit-${path}`, name: 'remote_edit', arguments: { path, find: 'x', replace: 'y' } });
+    const previews = () => tools().filter(call => call.args?.toolName === 'preview_edit');
+    const asks = async (paths: string[]) => {
+        backend.answers = [asksFor('tool_search', { query: 'remote_edit' }), { content: '', model: 'm', tool_calls: paths.map(edit) }];
+        await send('edit');
+    };
+    it.each([['one edit', ['/a']], ['several', ['/a', '/b']]])('is a call of the turn, which Stop ends (%s)', async (_, paths) => {
+        backend.tool = args => (args.toolName === 'preview_edit' ? new Promise(() => {}) : Promise.resolve({ success: true }));
+        await asks(paths);
+        expect(previews()).toHaveLength(paths.length);
+        await render(true);
+        const [stopped] = sent('ai_cancel_tool_turn').map(call => call.args?.turnId);
+        expect(stopped).toBeTruthy();
+        for (const preview of previews()) expect(preview.args).toMatchObject({ turnId: stopped, expectedGuiTarget: 4, expectedAccount: '1:1' });
+    });
+    it.each([['one edit', ['/a']], ['several', ['/a', '/b']]])('ends the turn when its connection is gone (%s)', async (_, paths) => {
+        backend.tool = async args => { if (args.toolName === 'preview_edit') throw 'CONNECTION_CHANGED: the remote target changed; nothing was done'; return { success: true }; };
+        await asks(paths);
+        expect(previews().length).toBeGreaterThan(0);
+        expect(notices()).toBe(1);
+        expect(host.textContent).not.toContain('ai.toolApproval');
+    });
+    it('leaves the approval on screen when it only fails', async () => {
+        backend.tool = async args => { if (args.toolName === 'preview_edit') throw 'Permission denied'; return { success: true }; };
+        await asks(['/a']);
+        expect(notices()).toBe(0);
+        expect(host.textContent).toContain('ai.toolApproval');
+    });
+});
+
+describe('a transfer plan', () => {
+    const plan = { operations: [{ id: 'op', toolName: 'remote_list', args: { path: '/planned' }, dependsOn: [] }], direction: 'download', destination: '/d', summary: 'plan', warnings: [] };
+    /** Puts what the chat holds on screen, as the real conversation does. */
+    const showChat = (messages: unknown[]) => { conversations.messages = messages as typeof conversations.messages; return render(false); };
+    const runPlan = async () => {
+        const button = [...host.querySelectorAll('button')].find(item => item.textContent === 'ai.executeOperations');
+        if (!button) throw new Error(`no button runs the plan: ${host.textContent}`);
+        backend.calls = [];
+        await act(async () => button.click());
+        await settle();
+    };
+    afterEach(() => { conversations.messages = [{ id: 'first', role: 'user', content: 'first', timestamp: new Date(0) }]; });
+
+    it('runs on the server it was reviewed for, whatever is open by then', async () => {
+        backend.answers = [asksFor('tool_search', { query: 'generate_transfer_plan' }), asksFor('generate_transfer_plan', {})];
+        backend.tool = async args => (args.toolName === 'generate_transfer_plan' ? plan : { success: true });
+        await send('plan');
+        await showChat(chat.said);
+        Object.assign(backend, { epoch: 9, owner: '2:2', account: '2:2' });
+        await runPlan();
+        expect(tools().map(call => [call.args?.toolName, call.args?.expectedGuiTarget, call.args?.expectedAccount])).toEqual([['remote_list', 4, '1:1']]);
+    });
+
+    it('of a chat opened again names no connection, so it reaches none', async () => {
+        await showChat([{ id: 'saved', role: 'assistant', content: 'plan', timestamp: new Date(0), toolResultData: { kind: 'transfer_plan', plan } }]);
+        await runPlan();
+        expect(tools().map(call => [call.args?.toolName, call.args?.expectedGuiTarget, call.args?.expectedAccount])).toEqual([['remote_list', undefined, undefined]]);
+    });
+});
+
+it('does not send the next account what the chat said under the one before', async () => {
+    const said = (id: string, content: string) => ({ id, role: 'user', content, timestamp: new Date(0) });
+    conversations.messages = [said('h1', 'SAID-UNDER-A')];
+    await render(false);
+    await send('one');
+    expect(JSON.stringify(sent('ai_chat'))).toContain('SAID-UNDER-A');
+    backend.calls = [];
+    // Changed by another program: the window has heard nothing.
+    backend.account = '2:2';
+    await send('two');
+    expect(sent('ai_chat')).toHaveLength(1);
+    expect(JSON.stringify(sent('ai_chat'))).not.toContain('SAID-UNDER-A');
+    expect(host.textContent).toContain('SAID-UNDER-A');
+    backend.calls = [];
+    conversations.messages = [...conversations.messages, said('h2', 'SAID-UNDER-B')];
+    await render(false);
+    await send('three');
+    expect(JSON.stringify(sent('ai_chat'))).toContain('SAID-UNDER-B');
+    expect(JSON.stringify(sent('ai_chat'))).not.toContain('SAID-UNDER-A');
+    conversations.messages = [said('first', 'first')];
+});
+
 it('ends the turn at the lock, and does not resume it', async () => {
     let finish = (_: unknown) => {};
     backend.answers = [asksFor('remote_list', { path: '/a' }), asksFor('remote_list', { path: '/b' })];
@@ -141,6 +235,23 @@ it('ends the turn at the lock, and does not resume it', async () => {
     expect(sent('ai_chat')).toHaveLength(1);
     expect(notices()).toBe(1);
     expect(status).toBe('idle');
+});
+
+it('ends the turn before the lock is painted, not after it', async () => {
+    backend.answers = [asksFor('remote_list', { path: '/a' })];
+    backend.tool = () => new Promise(() => {});
+    let ended = -1;
+    // Beside the chat, so its layout phase comes right after the one of the chat.
+    const Beside = ({ locked }: { locked: boolean }) => {
+        useLayoutEffect(() => { if (locked) ended = sent('ai_cancel_tool_turn').length; }, [locked]);
+        return null;
+    };
+    const both = (locked: boolean) => act(async () => root.render(h(Fragment, null, h(AIChat, { appLocked: locked }), h(Beside, { locked }))));
+    await both(false);
+    await send('list');
+    expect(tools()).toHaveLength(1);
+    await both(true);
+    expect(ended).toBe(1);
 });
 
 it.each([
@@ -236,7 +347,7 @@ it('says nothing when no turn was running', async () => {
 
 // The window keeps the connection, the selection and the remote file of the
 // account before: each of these goes out with a message, no tool asked.
-const OF_A = { isConnected: true, providerType: 'webdav', serverHost: 'HOST-OF-A', serverPort: 8443, serverUser: 'USER-OF-A',
+const OF_A = { isConnected: true, connectionOwner: '1:1', providerType: 'webdav', serverHost: 'HOST-OF-A', serverPort: 8443, serverUser: 'USER-OF-A',
     remotePath: '/FOLDER-OF-A', selectedFiles: ['SELECTED-OF-A'], activeFilePanel: 'remote' as const,
     editorFileName: 'EDITOR-OF-A', editorFilePath: '/EDITOR-OF-A', editorFileIsRemote: true, editorFileOwner: '1:1' };
 const shows = (props: Record<string, unknown>) => act(async () => root.render(h(AIChat, { appLocked: false, ...props })));
@@ -252,6 +363,7 @@ it('tells the model of the connection of the account that writes', async () => {
 it.each([
     ['another account opened the connection', { holds: false }],
     ['whose it is cannot be read', { ownerRead: false }],
+    ['the connection is new and the page still shows the one before', { owner: '2:2' }],
 ])('tells the model nothing of it when %s', async (_, change) => {
     Object.assign(backend, change);
     await shows(OF_A);
@@ -263,7 +375,7 @@ it.each([
 
 it('does not name the file another account left in the editor, on a connection of its own', async () => {
     backend.owner = '2:2';
-    await shows({ ...OF_A, serverHost: 'HOST-OF-B' });
+    await shows({ ...OF_A, connectionOwner: '2:2', serverHost: 'HOST-OF-B' });
     const text = await told();
     expect(text).toContain('HOST-OF-B');
     expect(text).not.toContain('EDITOR-OF-A');

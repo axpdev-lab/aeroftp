@@ -20,6 +20,8 @@ export type GuiView = 'servers' | 'files' | 'other';
 
 interface PanelSource {
     path: string; loading: boolean; selection: Iterable<string>; entriesCount: number;
+    /** Of the remote panel: the account selection its connection was opened under. */
+    owner?: string;
 }
 export interface GuiSource {
     version: string; locked: boolean; blocked: boolean; view: GuiView; connected: boolean;
@@ -40,7 +42,7 @@ export interface GuiSnapshot {
     /** `owner` goes to the backend, which decides with it whether the agent sees the tab. */
     sessions: { id: string; name: string; protocol: string; status: string; saved_profile_id?: string; owner?: string }[];
     panels: Partial<Record<GuiPanel, { path: string; loading: boolean; selection: string[];
-        selection_count: number; entries_count: number }>>;
+        selection_count: number; entries_count: number; owner?: string }>>;
     queue: { active: number; pending: number; failed: number };
     settings?: GuiSettingsProjection;
     tools?: GuiToolsProjection;
@@ -72,7 +74,8 @@ export function buildGuiSnapshot(source: GuiSource, revision = 0): GuiSnapshot {
         if (!p) continue;
         const selection = Array.from(p.selection);
         result.panels[panel] = { path: boundedText(p.path), loading: p.loading,
-            selection: selection.slice(0, 100).map(boundedText), selection_count: selection.length, entries_count: p.entriesCount };
+            selection: selection.slice(0, 100).map(boundedText), selection_count: selection.length, entries_count: p.entriesCount,
+            ...(p.owner ? { owner: boundedText(p.owner) } : {}) };
     }
     result.queue = { active: source.queue.active, pending: source.queue.pending, failed: source.queue.failed };
     if (source.settings) result.settings = buildSettingsProjection(source.settings);
@@ -87,15 +90,19 @@ export interface GuiHandlers {
     showView(view: 'servers' | 'files'): void | Promise<void>;
     /**
      * `target`, here and below: act on that connection only (`GuiController.run`).
+     * On another one they throw `connection_changed`, which ends the turn. A
+     * local panel hears it too: Navigation Sync moves the remote one along.
      * `moved` hears the target the navigation left, if it moved it itself.
      */
     navigate(panel: GuiPanel, path: string, target?: number, moved?: (target: number) => void): Promise<string>;
     refresh(panel: GuiPanel, target?: number): Promise<void>;
-    select(panel: GuiPanel, names: string[], mode: 'names' | 'all' | 'none'): void;
+    select(panel: GuiPanel, names: string[], mode: 'names' | 'all' | 'none', target?: number): void | Promise<void>;
     connect?(profileId: string, scope: ConnectScope): Promise<ProfileConnectOutcome>;
     disconnect(target?: number): Promise<void>;
     /** The connection open now, as the backend names it to a turn. */
     guiTarget?(): Promise<number>;
+    /** The same, with whether it is the one of the account in use. */
+    connection?(): Promise<{ target: number; holds: boolean }>;
     stop(): Promise<void>;
     settingsOpen?(area: SettingsArea, scope: ConnectScope): Promise<void>;
     settingsClose?(scope: ConnectScope): Promise<void>;
@@ -271,6 +278,15 @@ export class GuiController {
     }
     resetSessions(): void { this.interrupt(); this.sessions.clear(); }
     dispose(): void { this.disposed = true; this.interrupt(); }
+    /** `undefined` when nobody answers in time: then it is not known to hold. */
+    private async openConnection(deadline: number): Promise<{ target: number; holds: boolean } | undefined> {
+        const read = this.handlers().connection;
+        if (!read) return undefined;
+        return Promise.race([
+            read().catch(() => undefined),
+            new Promise<undefined>(resolve => setTimeout(resolve, Math.max(0, Math.min(2000, deadline - Date.now() - 100)))),
+        ]);
+    }
     private guard(epoch: number, deadline: number, checkEpoch = true): void {
         if (this.disposed || (checkEpoch && epoch !== this.epoch)) throw new GuiError('lease_interrupted');
         if (Date.now() >= deadline) throw new GuiError('gui_timeout');
@@ -330,9 +346,15 @@ export class GuiController {
             if (intent === 'wait') {
                 while (true) {
                     this.guard(epoch, deadline);
+                    // Another account's connection is not one the caller is
+                    // told of: the answer it gets back says not connected.
+                    const ask = ['connected', 'disconnected'].includes(args.condition as string) && !!this.handlers().connection;
+                    const open = ask && this.state().connected ? await this.openConnection(deadline) : undefined;
+                    this.guard(epoch, deadline);
                     const s = this.state();
                     if (s.locked && args.condition !== 'unlocked') throw new GuiError('locked');
-                    const reached = args.condition === 'connected' ? s.connected : args.condition === 'disconnected' ? !s.connected :
+                    const connected = s.connected && (!ask || open?.holds === true);
+                    const reached = ask && s.connected && !open ? false : args.condition === 'connected' ? connected : args.condition === 'disconnected' ? !connected :
                         args.condition === 'unlocked' ? !s.locked : !s.locked && !s.blocked &&
                             Object.values(s.panels).every(p => !p?.loading) && s.queue.active === 0 && s.queue.pending === 0;
                     if (reached) { succeeded = true; return { ok: true, error: null, snapshot: s }; }
@@ -391,7 +413,8 @@ export class GuiController {
                 }, undefined, brokerId);
                 this.settingsScope = settingsScope;
             }
-            const onTarget: [] | [number] = target === undefined || (args.panel !== undefined && args.panel !== 'remote') ? [] : [target];
+            const forRemote = args.panel === undefined || args.panel === 'remote' || (intent === 'navigate' && args.panel === 'local');
+            const onTarget: [] | [number] = target === undefined || !forRemote ? [] : [target];
             const operation = async () => {
                 switch (intent) {
                     case 'connect':
@@ -418,7 +441,7 @@ export class GuiController {
                         break;
                     }
                     case 'refresh': await h.refresh(panelArg(args), ...onTarget); break;
-                    case 'select': h.select(panelArg(args), (args.names ?? []) as string[], (args.mode ?? 'names') as 'names' | 'all' | 'none'); break;
+                    case 'select': await h.select(panelArg(args), (args.names ?? []) as string[], (args.mode ?? 'names') as 'names' | 'all' | 'none', ...onTarget); break;
                     case 'disconnect': await h.disconnect(...onTarget); break;
                     case 'settings_open':
                         if (!h.settingsOpen) throw new GuiError('blocked');
@@ -497,6 +520,12 @@ export class GuiController {
             while (!committed(this.state())) {
                 if (intent === 'connect' && this.state().blocked) throw new GuiError('pending_human');
                 await this.delay(25, epoch, deadline);
+            }
+            if (intent === 'aerosync_compare' && this.state().aerosync?.scan_failed && target !== undefined && snapshot.panels.remote && h.connection) {
+                // Refused in the backend because the connection changed after
+                // the window opened on it, or failed for a reason of its own.
+                const open = await this.openConnection(deadline);
+                if (open?.target !== target || !open.holds) throw new GuiError('connection_changed');
             }
             if (intent === 'aerosync_compare' && this.state().aerosync?.scan_failed) throw new GuiError('action_failed', 'the scan failed: its result is not a comparison');
             if (intent === 'navigate') {

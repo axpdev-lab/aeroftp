@@ -137,10 +137,64 @@ pub(crate) fn uses_open_connection(tool_name: &str, args: &Value) -> bool {
     }
 }
 
+/// Whether this call reads the saved profiles, which are those of the account
+/// in use when it reads them: another program can change that account without
+/// the window hearing of it.
+fn uses_saved_profiles(tool_name: &str, args: &Value) -> bool {
+    match tool_name {
+        "server_list_saved" | "cross_profile_transfer" | "aeroftp_benchmark" => true,
+        _ => {
+            connection_use(tool_name) == Some(ConnectionUse::WithoutServer)
+                && !uses_open_connection(tool_name, args)
+        }
+    }
+}
+
+/// The account in use is still the one `expected` names: the one the turn
+/// started under. A call that names none is refused only if it would read the
+/// saved profiles.
+pub(crate) fn ensure_turn_account(
+    tool_name: &str,
+    args: &Value,
+    expected: Option<&str>,
+) -> Result<(), String> {
+    let Some(expected) = expected else {
+        if uses_saved_profiles(tool_name, args) {
+            return Err(format!(
+                "{CONNECTION_CHANGED_MARKER}: the call does not say which account it is for; nothing was done"
+            ));
+        }
+        return Ok(());
+    };
+    let now =
+        crate::credential_store::off_async_worker(crate::user_partitions::gui_account_snapshot)?;
+    if now.selection_key() != expected {
+        return Err(format!(
+            "{CONNECTION_CHANGED_MARKER}: the account in use is not the one the call is for"
+        ));
+    }
+    Ok(())
+}
+
+/// Run `tool` under the account its turn started on. Asked again when it ends:
+/// the selection only moves forward, so what a tool answered between two equal
+/// readings was read for that account, and anything else is not given back.
+pub(crate) async fn run_for_turn_account<T>(
+    tool_name: &str,
+    args: &Value,
+    expected: Option<&str>,
+    tool: impl Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    ensure_turn_account(tool_name, args, expected)?;
+    let result = tool.await;
+    ensure_turn_account(tool_name, args, expected)?;
+    result
+}
+
 /// Run `tool` on the connection its turn started on. The target stays pinned
-/// until the tool ends, as it does for a GUI transfer: a disconnect waits for
-/// it as long as it waits for one, and Stop drops both. A lock of the app does
-/// not take the gate, so it never waits.
+/// until the tool ends, or the user disconnects: a tool can run for longer
+/// than a disconnect waits, so it ends there as with Stop, and the turn with
+/// it. A lock of the app does not take the gate, so it never waits.
 ///
 /// Nothing `tool` awaits may take the gate again: with a disconnect waiting
 /// between the two, neither would go on.
@@ -151,15 +205,22 @@ pub(crate) async fn run_on_turn_target<T>(
     expected_gui_target: Option<u64>,
     tool: impl Future<Output = Result<T, String>>,
 ) -> Result<T, String> {
-    let _target = if uses_open_connection(tool_name, args) {
-        if expected_gui_target.is_none() {
-            return Err(no_target());
-        }
-        state.pin_gui_target(expected_gui_target).await?
-    } else {
-        None
-    };
-    tool.await
+    if !uses_open_connection(tool_name, args) {
+        return tool.await;
+    }
+    if expected_gui_target.is_none() {
+        return Err(no_target());
+    }
+    // Taken before the pin: a disconnect asked for from here on ends it.
+    let ended = state.agent_tools();
+    let _target = state.pin_gui_target(expected_gui_target).await?;
+    tokio::select! {
+        biased;
+        _ = ended.cancelled() => Err(format!(
+            "{CONNECTION_CHANGED_MARKER}: the connection was closed while the tool was running on it"
+        )),
+        result = tool => result,
+    }
 }
 
 /// Whether this `gui_run` works on the connection open in the window. The
@@ -168,7 +229,7 @@ pub(crate) async fn run_on_turn_target<T>(
 fn gui_run_uses_open_connection(args: &Value) -> bool {
     let arg = |name: &str| args.get(name).and_then(Value::as_str);
     match arg("intent") {
-        Some("navigate" | "refresh") => arg("panel") == Some("remote"),
+        Some("navigate" | "refresh" | "select") => arg("panel") == Some("remote"),
         Some("disconnect") => true,
         // `connect` replaces the connection whatever it is, the others work
         // on the page. `aerosync_compare`: see `gui_run_target`.
@@ -185,10 +246,16 @@ pub(crate) async fn gui_run_target(
     args: &Value,
     expected_gui_target: Option<u64>,
 ) -> Result<Option<u64>, String> {
+    let arg = |name: &str| args.get(name).and_then(Value::as_str);
+    // Moves the remote panel too while Navigation Sync is on, which is known
+    // to the page alone: with this target it moves that connection or none.
+    if arg("intent") == Some("navigate") && arg("panel") == Some("local") {
+        return Ok(expected_gui_target);
+    }
     // Which two sides it compares is known to the page alone. With a remote
     // one it holds the connection to this target and its owner; two local
     // folders need none, also after the turn closed its connection.
-    let compare = args.get("intent").and_then(Value::as_str) == Some("aerosync_compare");
+    let compare = arg("intent") == Some("aerosync_compare");
     if !compare && !gui_run_uses_open_connection(args) {
         return Ok(None);
     }
@@ -201,6 +268,28 @@ pub(crate) async fn gui_run_target(
     // Checked, not kept: see `connection_use`.
     drop(state.pin_gui_target(expected_gui_target).await?);
     Ok(expected_gui_target)
+}
+
+/// Before an approval is asked for: the call would be refused for its target.
+pub(crate) async fn ensure_turn_target(
+    state: &ProviderState,
+    tool_name: &str,
+    args: &Value,
+    expected_gui_target: Option<u64>,
+) -> Result<(), String> {
+    if tool_name == "gui_run" {
+        return gui_run_target(state, args, expected_gui_target)
+            .await
+            .map(|_| ());
+    }
+    run_on_turn_target(
+        state,
+        tool_name,
+        args,
+        expected_gui_target,
+        std::future::ready(Ok(())),
+    )
+    .await
 }
 
 fn no_target() -> String {

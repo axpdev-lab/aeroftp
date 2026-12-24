@@ -206,6 +206,8 @@ interface ProviderApplyCryptOverlayResult {
   undecrypted?: UndecryptedEntries | null;
   hasLegacyMarker?: boolean;
   hasCurrentMarker?: boolean;
+  /** The GUI target this overlay is. */
+  guiTarget?: number | null;
 }
 
 interface ServerProfilesImportResult {
@@ -1597,6 +1599,8 @@ const App: React.FC = () => {
   const [cryptOverlayOwner, setCryptOverlayOwner] = useState<
     { savedServerId: string | null; sessionId: string | null } | null
   >(null);
+  // The account that opened the AeroCloud connection on screen, which has no tab.
+  const [cloudConnectionOwner, setCloudConnectionOwner] = useState<string>();
   // Guards the post-unlock reload against double-firing (React 18 StrictMode
   // double-invokes the effect in dev; a stable ref keyed by the activated vault
   // id makes the decrypted reload + activity log run exactly once per unlock).
@@ -7079,6 +7083,7 @@ const App: React.FC = () => {
     // Backend returns ApplyOverlayResult { scope, markerRestored, warning, … };
     // tolerate a plain string for forward/back compat during hot reload.
     assertOverlayActivationCurrent(ownership);
+    if (ownership && typeof result !== 'string') ownership.guiTarget = result.guiTarget ?? undefined;
     const appliedScope = typeof result === 'string' ? result : result.scope;
     // The backend's one-time notices (the AeroCrypt marker notices), titled
     // by what they are about rather than all as a restored marker.
@@ -7402,7 +7407,7 @@ const App: React.FC = () => {
     savedServerId?: string,
     isCurrent?: () => boolean,
     heldGeneration?: number,
-  ): Promise<{ vaultId: string; prefix: 'rclone_crypt_provider' | 'aerocrypt_provider'; generation?: number; openingLogId?: string | null } | null> => {
+  ): Promise<{ vaultId: string; prefix: 'rclone_crypt_provider' | 'aerocrypt_provider'; generation?: number; guiTarget?: number; openingLogId?: string | null } | null> => {
     if (!savedServerId || (isCurrent && !isCurrent())) return null;
     let ownership: OverlayActivationOwnership | undefined;
     // Only this attempt's refusal may reach the locked banner.
@@ -7480,9 +7485,9 @@ const App: React.FC = () => {
         );
         assertOverlayActivationCurrent(ownership);
         if (binding.kind === 'rclone-crypt') {
-          return { vaultId: activated.vaultId, prefix: 'rclone_crypt_provider', generation: ownership?.generation, openingLogId };
+          return { vaultId: activated.vaultId, prefix: 'rclone_crypt_provider', generation: ownership?.generation, guiTarget: ownership?.guiTarget, openingLogId };
         } else {
-          return { vaultId: activated.vaultId, prefix: 'aerocrypt_provider', generation: ownership?.generation, openingLogId };
+          return { vaultId: activated.vaultId, prefix: 'aerocrypt_provider', generation: ownership?.generation, guiTarget: ownership?.guiTarget, openingLogId };
         }
       } catch (e) {
         settleOpeningLog();
@@ -10227,13 +10232,22 @@ const App: React.FC = () => {
   // since. Whether the connection was closed is the answer.
   const disconnectFromFtp = async (reason?: 'button' | 'tab-close' | 'close-all', guiTarget?: number): Promise<boolean> => {
     const logId = humanLog.logStart('DISCONNECT', { server: liveConnectionParams.server });
+    const phase = remoteConnectPhaseVersionRef.current;
     try {
       // Provider teardown owns overlay/cache cleanup and may refuse while a
       // restored transfer is pinned. Do not discard UI/session state on refusal.
+      // The FTP session is named before anything closes: the first disconnect
+      // moves the target, and a connect behind it would be closed by the second.
+      const ftpGeneration = await invoke<number>('ftp_connection_generation');
       await invoke('provider_disconnect', { expectedGuiTarget: guiTarget });
       // Legacy FTP has a separate backend. ProviderState disconnect is
       // idempotent when this is the only live transport.
-      await invoke('disconnect_ftp');
+      await invoke('disconnect_ftp', { expectedGeneration: ftpGeneration });
+      // A connect began meanwhile: the page is its own by now.
+      if (phase !== remoteConnectPhaseVersionRef.current) {
+        humanLog.logSuccess('DISCONNECT', {}, logId);
+        return true;
+      }
       // Lock every independent vault only after provider teardown succeeded.
       // A vault cleanup error is reported; it must not resurrect an already
       // disconnected provider in the UI.
@@ -10290,6 +10304,24 @@ const App: React.FC = () => {
       return false;
     }
   };
+
+  // An AeroCloud connection has no tab: its owner is kept beside, and the tab
+  // on screen, when there is one, comes first.
+  const connectionOwner = activeSessionId ? sessions.find(session => session.id === activeSessionId)?.owner : cloudConnectionOwner;
+  /** The connection a turn of AeroAgent names is open, and its account is the one in use. */
+  const turnHoldsConnection = async (target: number, onScreen = false): Promise<boolean> => {
+    try {
+      const open = await invoke<{ target: number; owner: string | null; holds: boolean }>('provider_gui_owner');
+      // Read again: an unlock in between renews the target.
+      return open.target === target && open.holds && (!onScreen || (!!open.owner && open.owner === connectionOwner)) &&
+        await captureGuiTarget(() => {}) === target;
+    } catch {
+      return false;
+    }
+  };
+  /** Why a request of a turn failed: a connection that is gone ends the turn, anything else the agent reads. */
+  const turnFailure = async (target?: number): Promise<GuiError> => (target === undefined || await turnHoldsConnection(target)
+    ? new GuiError('action_failed') : new GuiError('connection_changed', TURN_CONNECTION_GONE));
 
   // The account that opened the live connection, for the tab being opened on
   // it. Read before the caller checks that nothing replaced the connection.
@@ -11676,7 +11708,9 @@ const App: React.FC = () => {
           if (!owner.owns()) return;
           setSyncBasePaths({ remote: listedFolder, local: cloudConfig.local_folder });
           const localFilesData: LocalFile[] = await invoke('get_local_files', { path: cloudConfig.local_folder, showHidden: showHiddenFiles });
+          const openedBy = await liveConnectionOwner();
           if (!owner.owns()) return;
+          setCloudConnectionOwner(openedBy);
           if (!reusesLiveServer) setIsConnected(true);
           setLocalFiles(localFilesData);
           setCurrentLocalPath(cloudConfig.local_folder);
@@ -11770,7 +11804,9 @@ const App: React.FC = () => {
       const owner = ownSessionFromNow();
       const listedCloudFolder = await openCloudRemoteFolder(isProvider, owner);
       const cloudLocalFilesData: LocalFile[] = await invoke('get_local_files', { path: cloudConfig.local_folder, showHidden: showHiddenFiles });
+      const openedBy = await liveConnectionOwner();
       if (!owner.owns()) return;
+      setCloudConnectionOwner(openedBy);
       setIsConnected(true);
       setLocalFiles(cloudLocalFilesData);
       setCurrentLocalPath(cloudConfig.local_folder);
@@ -11879,17 +11915,31 @@ const App: React.FC = () => {
       const undoAfter = (entered: boolean) => async () => {
         const current = () => navId === remoteNavCounter.current;
         const generation = navGeneration;
+        // The target each step answers, not one read after it: that could be
+        // of an overlay somebody else put there.
+        let left = navTarget;
         if (entered) {
-          await invoke('provider_clear_crypt_overlay', { full: false, expectedGuiTarget: navTarget });
+          left = await invoke<number | null>('provider_clear_crypt_overlay', { full: false, expectedGuiTarget: navTarget }) ?? navTarget;
+          // The page took the overlay for open when it was armed.
+          if (current()) {
+            setAeroCryptVaultId(aeroCryptVaultId);
+            setRcloneCryptVaultId(rcloneCryptVaultId);
+            setCryptOverlayOwner(cryptOverlayOwner);
+            if (activeSession) setSessions(prev => prev.map(s => (s.id === activeSession.id ? {
+              ...s, cryptOverlay: activeSession.cryptOverlay, cryptOverlayKind: activeSession.cryptOverlayKind, cryptOverlayScope: activeSession.cryptOverlayScope,
+            } : s)));
+          }
         } else {
           const back = await maybeAutoUnlockProfileOverlay(activeSession?.savedServerId, current, generation);
           navigationOverlayLogId = back?.openingLogId ?? null;
+          left = back?.guiTarget ?? navTarget;
           if (back) { setOverlayDecrypting(false); settleNavigationOverlayLog('success'); }
         }
         if (!current()) return;
-        const left = guiTarget === undefined ? undefined : await captureGuiTarget(() => {});
-        await invoke('provider_change_dir', { path: currentRemoteDisplayPath, expectedGeneration: generation, expectedGuiTarget: left });
-        if (left !== undefined && left !== guiTarget) targetMoved?.(left);
+        // Before the folder: the overlay is back also when it cannot be listed,
+        // and the turn goes on with that target.
+        if (guiTarget !== undefined && left !== undefined) targetMoved?.(left);
+        await invoke('provider_change_dir', { path: currentRemoteDisplayPath, expectedGeneration: generation, expectedGuiTarget: guiTarget === undefined ? undefined : left });
       };
       let reactivatedOverlayForNav = false;
       let reactivatedOverlayGeneration: number | undefined;
@@ -11911,7 +11961,8 @@ const App: React.FC = () => {
         });
       } else if (isProvider) {
         if (crossingOut) {
-          await invoke('provider_clear_crypt_overlay', { full: false, expectedGuiTarget: guiTarget });
+          const left = await invoke<number | null>('provider_clear_crypt_overlay', { full: false, expectedGuiTarget: guiTarget });
+          if (guiTarget !== undefined) navTarget = left ?? guiTarget;
           undoCrossing = undoAfter(false);
         } else if (crossingIn) {
           if (!activeSession?.savedServerId) {
@@ -11946,10 +11997,10 @@ const App: React.FC = () => {
             throw new Error('Failed to re-apply crypt overlay for this scope.');
           }
           reactivatedOverlayGeneration = reactivated.generation;
+          if (guiTarget !== undefined) navTarget = reactivated.guiTarget ?? guiTarget;
           reactivatedOverlayForNav = true;
           undoCrossing = undoAfter(true);
         }
-        if (navGeneration !== undefined) navTarget = await captureGuiTarget(() => {});
         const generation = navGeneration ?? reactivatedOverlayGeneration;
         response = await invoke('provider_change_dir', { path: providerNavPath, expectedGeneration: generation, expectedGuiTarget: navTarget });
         undoCrossing = null;
@@ -12231,7 +12282,9 @@ const App: React.FC = () => {
   // being refused, and `onBusy` runs when it still cannot start.
   const changeLocalDirectory = useLatestCallback(async (
     path: string,
-    opts: { localOnly?: boolean; waitMs?: number; onBusy?: () => void } = {},
+    // `turn`: AeroAgent opens the folder. The remote panel follows only on the
+    // connection of its turn.
+    opts: { localOnly?: boolean; waitMs?: number; onBusy?: () => void; turn?: { target?: number } } = {},
   ) => {
     // Sync navigation guard: prevent navigating above the sync base path
     if (!opts.localOnly && isSyncNavigation && syncBasePaths) {
@@ -12276,7 +12329,9 @@ const App: React.FC = () => {
     // own spelling. A listing failure is not a missing folder. FTP and crypt
     // keep the previous join. The mirror shares remoteNavCounter and owns the
     // spinner, or a superseded navigation would leave it running.
-    if (!opts.localOnly && isSyncNavigation && syncBasePaths && isConnected) {
+    if (!opts.localOnly && isSyncNavigation && syncBasePaths && isConnected &&
+      (!opts.turn || (opts.turn.target !== undefined && await turnHoldsConnection(opts.turn.target, true)))) {
+      const onTarget = opts.turn ? { expectedGuiTarget: opts.turn.target } : {};
       const protocol = (liveConnectionParams.protocol) as ProviderType | undefined;
       const isProvider = usesProviderApi(protocol);
       const cryptActive = cryptSyncBoundaryActive({
@@ -12296,7 +12351,7 @@ const App: React.FC = () => {
           sourcePath: path,
           sourceBase: syncBasePaths.local,
           destBase: syncBasePaths.remote,
-          invoke: (command, args) => invoke(command, args),
+          invoke: (command, args) => invoke(command, command === 'provider_list_files' ? { ...args, ...onTarget } : args),
           isCurrent: () => navId === remoteNavCounter.current,
         });
         if (navId !== remoteNavCounter.current) return null;
@@ -12309,20 +12364,21 @@ const App: React.FC = () => {
           const newRemotePath = (relativePath ? basePath + relPath : basePath) || '/';
           try {
             const response: FileListResponse = isProvider
-              ? await invoke('provider_change_dir', { path: newRemotePath })
-              : await invoke('change_directory', { path: newRemotePath });
+              ? await invoke('provider_change_dir', { path: newRemotePath, ...onTarget })
+              : await invoke('change_directory', { path: newRemotePath, ...onTarget });
             if (navId !== remoteNavCounter.current) return null;
             setRemoteFiles(response.files);
             setCurrentRemotePath(response.current_path);
             setSelectedRemoteFiles(new Set());
             setRemoteSearchResults(null);
-          } catch {
+          } catch (error) {
             if (navId !== remoteNavCounter.current) return null;
+            if (opts.turn && isTargetChangedRefusal(error)) throw error;
             const target = snapshotQueuedTarget();
             setSyncNavDialog({ missingPath: newRemotePath, isRemote: true, targetPath: newRemotePath, target, preparedTarget: prepareGuiTarget(remoteActionGuard(target)) });
           }
         } else if (action.kind === 'navigate') {
-          const response: FileListResponse = await invoke('provider_change_dir', { path: action.path });
+          const response: FileListResponse = await invoke('provider_change_dir', { path: action.path, ...onTarget });
           if (navId !== remoteNavCounter.current) return null;
           setRemoteFiles(response.files);
           setCurrentRemotePath(response.current_path);
@@ -12336,6 +12392,8 @@ const App: React.FC = () => {
         }
       } catch (mirrorError) {
         if (navId !== remoteNavCounter.current) return null;
+        // The connection is no longer the one of the turn: it stays where it is.
+        if (opts.turn && isTargetChangedRefusal(mirrorError)) return path;
         if (!isListingCancelled(mirrorError)) {
           notify.error(t('common.error'), t('toast.changeDirFailed', { error: String(mirrorError) }));
         }
@@ -14617,6 +14675,8 @@ const App: React.FC = () => {
     // starts one: the Compare and Plan tabs offer it, and Start and Rescan
     // pass true here.
     startScan: boolean = false,
+    // AeroAgent compares the connection of its turn, and no other.
+    guiTarget?: number,
   ) => {
     // Bump the compare token: any recursive scan still in flight from a
     // previous open is now stale and will discard its own result.
@@ -14836,6 +14896,7 @@ const App: React.FC = () => {
               : {}),
             options: aeroSyncCompareOptions(userExcludes, backupDir),
             progressId: scanProgressId,
+            expectedGuiTarget: guiTarget,
           };
           const report = await invoke<CompareReport>(
             isProviderConn ? 'provider_compare_directories' : 'compare_directories',
@@ -14855,6 +14916,12 @@ const App: React.FC = () => {
             // error and leave Compare with no executable result.
             resolved = compareEntries([], []);
             refused = describeScanIncompleteError(err);
+            notify.error(t('aerosync.title') || 'AeroSync', refused);
+          } else if (isTargetChangedRefusal(err)) {
+            // Another connection than the one asked for: nothing of it was
+            // read, and the rows of the panel are no comparison either.
+            resolved = compareEntries([], []);
+            refused = t('toast.remoteTargetChanged');
             notify.error(t('aerosync.title') || 'AeroSync', refused);
           } else if (isScanIncompleteError(err)) {
             // CLAUDE-AV-B3-13: the backend refused because the local walk did
@@ -21335,7 +21402,7 @@ const App: React.FC = () => {
     panels: {
       ...(isConnected && showRemotePanel ? { remote: { path: (rcloneCryptVaultId || aeroCryptVaultId || overlayBadgeDecrypting) ? currentRemoteDisplayPath : currentRemotePath,
         loading: remoteListLoading || !!pendingOverlayUnlock || overlayBadgeDecrypting,
-        selection: selectedRemoteFiles, entriesCount: remoteFiles.length } } : {}),
+        selection: selectedRemoteFiles, entriesCount: remoteFiles.length, owner: connectionOwner } } : {}),
       local: { path: currentLocalPath, loading: localListLoading, selection: selectedLocalFiles, entriesCount: localFiles.length },
       ...(showDualLocalPanel && (!isConnected || !showRemotePanel) ? { local2: { path: currentLocalPath2, loading: localListLoading2,
         selection: selectedLocalFiles2, entriesCount: localFiles2.length } } : {}),
@@ -21370,25 +21437,24 @@ const App: React.FC = () => {
       if (!showDualLocalPanel && !remoteSide) throw new GuiError('blocked', 'needs a connected server or the second local panel');
       // Two local folders are nobody's connection. A remote side is the
       // turn's only while the same target is open and its account holds.
-      if (target !== undefined && remoteSide) {
-        const open = await invoke<{ target: number; holds: boolean }>('provider_gui_owner');
-        if (open.target !== target || !open.holds || await captureGuiTarget(() => {}) !== target) throw new GuiError('action_failed', TURN_CONNECTION_GONE);
-      }
-      openAeroSync('compare', [], AEROSYNC_DEFAULT_BACKUP_DIR, true);
+      if (target !== undefined && remoteSide && !await turnHoldsConnection(target, true)) throw new GuiError('connection_changed', TURN_CONNECTION_GONE);
+      openAeroSync('compare', [], AEROSYNC_DEFAULT_BACKUP_DIR, true, remoteSide ? target : undefined);
     },
     aeroSyncClose: () => setAeroSync(null),
     navigate: async (panel, path, guiTarget, moved) => {
-      const target = panel === 'remote' ? await changeRemoteDirectory(path, undefined, !!(rcloneCryptVaultId || aeroCryptVaultId), guiTarget, moved)
-        : panel === 'local2' ? await changeLocalDirectory2(path) : await changeLocalDirectory(path);
-      if (target === null || target === undefined) throw new GuiError('action_failed');
+      let left = guiTarget;
+      const target = panel === 'remote' ? await changeRemoteDirectory(path, undefined, !!(rcloneCryptVaultId || aeroCryptVaultId), guiTarget, to => { left = to; moved?.(to); })
+        : panel === 'local2' ? await changeLocalDirectory2(path) : await changeLocalDirectory(path, { turn: { target: guiTarget } });
+      if (target === null || target === undefined) throw panel === 'remote' ? await turnFailure(left) : new GuiError('action_failed');
       return target;
     },
     refresh: async (panel, target) => {
-      if (panel === 'remote') { if (!await loadRemoteFiles(undefined, undefined, undefined, target === undefined ? undefined : { epoch: target, check: () => {} })) throw new GuiError('action_failed'); }
+      if (panel === 'remote') { if (!await loadRemoteFiles(undefined, undefined, undefined, target === undefined ? undefined : { epoch: target, check: () => {} })) throw await turnFailure(target); }
       else if (panel === 'local2') { if (!await loadLocalFiles2(currentLocalPath2)) throw new GuiError('action_failed'); }
       else if (!await loadLocalFiles(currentLocalPath)) throw new GuiError('action_failed');
     },
-    select: (panel, names, mode) => {
+    select: async (panel, names, mode, target) => {
+      if (target !== undefined && !await turnHoldsConnection(target, true)) throw new GuiError('connection_changed', TURN_CONNECTION_GONE);
       if (!setPanelSelection(panel, names, mode)) throw new GuiError('invalid_args');
       setActivePanel(panel === 'remote' ? 'remote' : 'local');
       if (panel !== 'remote') setActiveLocalPanelId(panel);
@@ -21397,8 +21463,9 @@ const App: React.FC = () => {
       if (!profileConnector.current) throw new GuiError('blocked');
       return profileConnector.current(id, scope);
     },
-    disconnect: async target => { if (isConnected && !await disconnectFromFtp('button', target)) throw new GuiError('action_failed'); },
+    disconnect: async target => { if (isConnected && !await disconnectFromFtp('button', target)) throw await turnFailure(target); },
     guiTarget: () => captureGuiTarget(() => {}),
+    connection: () => invoke<{ target: number; holds: boolean }>('provider_gui_owner'),
     stop: async () => { await cancelActiveConnect(); if (syncPreflightPendingRef.current || remoteSyncRunningRef.current || batchOperationPendingRef.current || hasActiveTransfer || hasQueueActivity) await cancelTransfer(); },
     // Settings surface: typed open/close/read/update over the SAME public
     // persistence the UI uses. The general update merges allowlisted keys
@@ -25482,6 +25549,7 @@ const App: React.FC = () => {
           providerType={liveConnectionParams.protocol}
           isConnected={isConnected}
           selectedFiles={Array.from(selectedRemoteFiles)}
+          connectionOwner={connectionOwner}
           tabOwner={sessionId => sessions.find(session => session.id === sessionId)?.owner}
           serverHost={liveConnectionParams.server}
           serverPort={liveConnectionParams.port}

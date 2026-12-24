@@ -410,9 +410,10 @@ fn a_call_that_does_not_name_its_target_is_refused() {
 }
 
 /// What `gui_run` asks of the page on the open connection.
-const GUI_RUN_ON_THE_CONNECTION: [&str; 3] = [
+const GUI_RUN_ON_THE_CONNECTION: [&str; 4] = [
     r#"{"intent":"navigate","panel":"remote","path":"/a"}"#,
     r#"{"intent":"refresh","panel":"remote"}"#,
+    r#"{"intent":"select","panel":"remote","mode":"all"}"#,
     r#"{"intent":"disconnect"}"#,
 ];
 
@@ -421,6 +422,15 @@ fn gui_run_refused(state: &ProviderState, target: Option<u64>) {
     for args in GUI_RUN_ON_THE_CONNECTION {
         let error = block_on(gui_run_target(
             state,
+            &serde_json::from_str(args).unwrap(),
+            target,
+        ))
+        .expect_err(args);
+        assert!(error.contains(CONNECTION_CHANGED_MARKER), "{error}");
+        // Before the approval too: the user is not asked about it.
+        let error = block_on(ensure_turn_target(
+            state,
+            "gui_run",
             &serde_json::from_str(args).unwrap(),
             target,
         ))
@@ -445,12 +455,26 @@ fn a_gui_run_on_the_connection_is_held_to_the_target_of_the_turn() {
         json!({"intent": "connect", "profile_id": "p"}),
         json!({"intent": "navigate", "panel": "local", "path": "/a"}),
         json!({"intent": "refresh", "panel": "local2"}),
+        json!({"intent": "select", "panel": "local", "mode": "all"}),
         json!({"intent": "stop"}),
     ] {
         assert_eq!(block_on(gui_run_target(&state, &args, None)), Ok(None));
     }
     state.advance_gui_target();
     gui_run_refused(&state, turn);
+}
+
+/// Navigation Sync moves the remote panel along with a local folder, and only
+/// the page knows whether it is on: it gets the target of the turn, also one
+/// that is gone, and the local folder opens all the same.
+#[test]
+fn a_local_folder_goes_to_the_page_with_the_target_of_the_turn() {
+    let state = ProviderState::new();
+    let turn = Some(epoch(&state));
+    let local = json!({"intent": "navigate", "panel": "local", "path": "/a"});
+    assert_eq!(block_on(gui_run_target(&state, &local, turn)), Ok(turn));
+    state.advance_gui_target();
+    assert_eq!(block_on(gui_run_target(&state, &local, turn)), Ok(turn));
 }
 
 /// A Compare of two local folders needs no connection, and only the page knows
@@ -518,6 +542,57 @@ fn a_connection_replaced_during_the_turn_is_refused() {
     runs(call(&state, "remote_list", json!({}), turn));
     state.advance_gui_target();
     refused(call(&state, "remote_list", json!({}), turn));
+}
+
+/// As the CLI selects it: only the row, and the window hears of nothing.
+fn select_as_another_program(conn: &rusqlite::Connection, user: i64) {
+    conn.execute(
+        "UPDATE global_state SET value = ?1, updated_at = updated_at + 1 WHERE key = 'active_user_id'",
+        [user.to_string()],
+    )
+    .unwrap();
+}
+
+/// The saved profiles are those of the account in use when a tool reads them,
+/// and the tools that read them hold no connection: a turn of the first
+/// account listed the servers of the second.
+#[test]
+fn a_turn_does_not_read_the_saved_servers_of_another_account() {
+    if !in_isolated_child(
+        "ai_tool_owner::tests::a_turn_does_not_read_the_saved_servers_of_another_account",
+    ) {
+        return;
+    }
+    let _session = partitions::test_lock();
+    let (mut conn, first) = open_first_account();
+    let second = second_account(&mut conn, first);
+    let turn = ProviderState::new().gui_connection_owner().account.unwrap();
+    let list = |account: Option<&str>, during: &dyn Fn()| {
+        block_on(run_for_turn_account(
+            "server_list_saved",
+            &json!({}),
+            account,
+            async {
+                during();
+                Ok("SERVERS")
+            },
+        ))
+    };
+    assert_eq!(list(Some(&turn), &|| {}), Ok("SERVERS"));
+    assert!(list(None, &|| {}).is_err(), "it names no account");
+
+    // Changed while the tool runs: what it read is not given back.
+    let error = list(Some(&turn), &|| select_as_another_program(&conn, second)).unwrap_err();
+    assert!(error.contains(CONNECTION_CHANGED_MARKER), "{error}");
+    // And before it starts: it does not run.
+    for args in [json!({"server": "s"}), json!({"server": "s", "path": "/"})] {
+        let error = ensure_turn_account("remote_read", &args, Some(&turn)).unwrap_err();
+        assert!(error.contains(CONNECTION_CHANGED_MARKER), "{error}");
+    }
+    assert!(ensure_turn_account("remote_read", &json!({"server": "s"}), None).is_err());
+    // What reads no profile needs no account, but keeps the one it names.
+    assert!(ensure_turn_account("local_read", &json!({}), None).is_ok());
+    assert!(ensure_turn_account("local_read", &json!({}), Some(&turn)).is_err());
 }
 
 /// A tool keeps its target to the end, `gui_run` never holds it, and Stop

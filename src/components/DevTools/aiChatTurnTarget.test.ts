@@ -2,16 +2,16 @@
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
 import { describe, expect, it, vi } from 'vitest';
-import { createTurnTargets } from './aiChatTurnTarget';
+import { createAccountHistory, createTurnTargets } from './aiChatTurnTarget';
 import type { ChatInvoke } from './aiChatCancellableChat';
 import { countUnlock, noteUnlock } from '../../utils/unlockCount';
 
 /** A backend whose open target is `open.epoch`; `null` makes the read fail. */
 function backend(epoch: number | null) {
-    const open = { epoch, owner: '1:1' as string | null, holds: true };
+    const open = { epoch, owner: '1:1' as string | null, holds: true, account: '1:1' as string | null };
     const invoke = vi.fn(async () => {
         if (open.epoch === null) throw new Error('STORE_NOT_READY');
-        return { target: open.epoch, owner: open.owner, holds: open.holds };
+        return { target: open.epoch, owner: open.owner, holds: open.holds, account: open.account };
     }) as unknown as ChatInvoke;
     return { open, targets: createTurnTargets(invoke) };
 }
@@ -159,5 +159,71 @@ describe('a gui_run of the turn', () => {
         targets.start('turn-1');
         await targets.followGuiRun('turn-1', async () => { noteUnlock(); return { ok: true, gui_target: 5 }; });
         expect(await targets.of('turn-1')).toBeUndefined();
+    });
+});
+
+describe('the account of a turn', () => {
+    it('is the one in use at the send, for that turn alone', async () => {
+        const { open, targets } = backend(4);
+        targets.start('turn-1');
+        open.account = '2:2';
+        expect(await targets.accountOf('turn-1')).toBe('1:1');
+        expect(await targets.accountOf('turn-0')).toBeUndefined();
+        targets.end();
+        expect(await targets.accountOf('turn-1')).toBeUndefined();
+    });
+
+    it('stays when another account holds the connection, or an unlock overtook the read', async () => {
+        const { open, targets } = backend(4);
+        Object.assign(open, { owner: '2:2', holds: false });
+        targets.start('turn-1');
+        noteUnlock();
+        expect(await targets.accountOf('turn-1')).toBe('1:1');
+        expect(await targets.of('turn-1')).toBeUndefined();
+    });
+});
+
+describe('a plan reviewed in a turn', () => {
+    it('runs as a turn on that connection and account', async () => {
+        const { open, targets } = backend(4);
+        targets.start('turn-1');
+        const reviewed = await targets.held('turn-1');
+        expect(reviewed).toEqual({ target: 4, account: '1:1' });
+        Object.assign(open, { epoch: 9, account: '2:2' });
+        targets.start('plan', reviewed);
+        expect(await targets.of('plan')).toBe(4);
+        expect(await targets.accountOf('plan')).toBe('1:1');
+        // Not told of it: nothing of a plan is written to the model.
+        expect(await targets.ownerOf('plan')).toBeUndefined();
+        expect(await targets.held('turn-1')).toEqual({});
+    });
+
+    it('without what it was reviewed for is on nothing, not on what is open', async () => {
+        const { targets } = backend(4);
+        targets.start('plan', {});
+        expect(await targets.of('plan')).toBeUndefined();
+        expect(await targets.accountOf('plan')).toBeUndefined();
+    });
+});
+
+describe('what of the chat goes to the model again', () => {
+    const ids = (messages: { id: string }[]) => messages.map(message => message.id).join('');
+    const chat = (text: string) => [...text].map(id => ({ id }));
+
+    it('is what was said under the account in use since it is', () => {
+        const history = createAccountHistory();
+        expect(ids(history.of(chat('ab'), '1:1'))).toBe('ab');
+        expect(ids(history.of(chat('abc'), '1:1'))).toBe('abc');
+        expect(ids(history.of(chat('abcd'), '2:2'))).toBe('');
+        expect(ids(history.of(chat('abcdef'), '2:2'))).toBe('ef');
+        // Back to the first one: it does not hear the second.
+        expect(ids(history.of(chat('abcdefg'), '1:3'))).toBe('');
+    });
+
+    it('is nothing while the account cannot be read', () => {
+        const history = createAccountHistory();
+        history.of(chat('a'), '1:1');
+        expect(ids(history.of(chat('ab'), undefined))).toBe('');
+        expect(ids(history.of(chat('abc'), '1:1'))).toBe('c');
     });
 });

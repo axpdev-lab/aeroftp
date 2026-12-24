@@ -1494,14 +1494,16 @@ describe('every reply applied belongs to the operation that asked', () => {
         // openAeroCloudFolder checks its owner, phase included, after the
         // listing and throws (the folder open above).
         ['const listedFolder = await openCloudRemoteFolder(', null, 'openAeroCloudFolder checks the owner before it returns'],
-        ["const localFilesData: LocalFile[] = await invoke('get_local_files'", 'if (!owner.owns()) return;'],
+        ["const localFilesData: LocalFile[] = await invoke('get_local_files'", null, 'the read of the account follows, and the check right after it'],
+        ['const openedBy = await liveConnectionOwner();', 'if (!owner.owns()) return;'],
         ["await invoke(isProvider ? 'provider_change_dir' : 'change_directory', { path: currentRemotePath });", null, 'the way back after a failed entry: phase and generation are checked before it, and its failure is logged only'],
         ["try { await invoke('trigger_cloud_sync'); }", null, 'the last step'],
         // A first open that lost its phase settles its log row, in the catch
         // and right after: the phase is checked before either write.
         ['await connectToCloudServer();', "if (!ownsPhase()) humanLog.updateEntry"],
         ['const listedCloudFolder = await openCloudRemoteFolder(', null, 'openAeroCloudFolder checks the owner before it returns'],
-        ["const cloudLocalFilesData: LocalFile[] = await invoke('get_local_files'", 'if (!owner.owns()) return;'],
+        ["const cloudLocalFilesData: LocalFile[] = await invoke('get_local_files'", null, 'the read of the account follows, and the check right after it'],
+        ['const openedBy = await liveConnectionOwner();', 'if (!owner.owns()) return;'],
         ["await invoke('trigger_cloud_sync');", null, 'the last step: its failure is logged only'],
     ]));
 });

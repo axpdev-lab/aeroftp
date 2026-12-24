@@ -419,6 +419,8 @@ export interface AIChatProps {
     isConnected?: boolean;
     /** Currently selected files in the file panel */
     selectedFiles?: string[];
+    /** The account that opened the connection these props are of. */
+    connectionOwner?: string;
     /** The account the remote file in the editor was opened under. */
     editorFileOwner?: string;
     /** Server hostname for connection context */
