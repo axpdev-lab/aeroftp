@@ -2,6 +2,7 @@
 //! This broker grants no approval or external listener. Claimed approved Settings
 //! requests may commit only their original, validated public preference delta.
 
+use crate::provider_commands::CONNECTION_CHANGED_MARKER;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -650,8 +651,7 @@ fn parse_reply(payload: Value, unlocked: bool) -> Result<Reply, String> {
 fn connection_refusal(reply: &Reply) -> Result<(), String> {
     if reply.error.as_deref() == Some("connection_changed") {
         return Err(format!(
-            "{}: the open connection is not the one this turn started on; nothing was done",
-            crate::provider_commands::CONNECTION_CHANGED_MARKER
+            "{CONNECTION_CHANGED_MARKER}: the open connection is not the one this turn started on; nothing was done"
         ));
     }
     Ok(())
