@@ -13196,6 +13196,31 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+/// `path` as a Win32 call takes it past `MAX_PATH`: an absolute path that long
+/// gets the `\\?\` form, which std gives its own calls (`std::fs::rename`) and
+/// a direct call has to give itself. Any other path stays as it is.
+#[cfg(any(windows, test))]
+fn win32_long_path(path: Vec<u16>) -> Vec<u16> {
+    // A folder is refused from 248 on, a file from 260.
+    const SHORT: usize = 247;
+    const SLASH: u16 = b'/' as u16;
+    const BACKSLASH: u16 = b'\\' as u16;
+    if path.len() <= SHORT {
+        return path;
+    }
+    let path: Vec<u16> = path
+        .into_iter()
+        .map(|unit| if unit == SLASH { BACKSLASH } else { unit })
+        .collect();
+    let with = |prefix: &str, rest: &[u16]| prefix.encode_utf16().chain(rest.to_vec()).collect();
+    match path.as_slice() {
+        [BACKSLASH, BACKSLASH, kind, ..] if *kind == b'?' as u16 || *kind == b'.' as u16 => path,
+        [BACKSLASH, BACKSLASH, rest @ ..] => with(r"\\?\UNC\", rest),
+        [_, colon, BACKSLASH, ..] if *colon == b':' as u16 => with(r"\\?\", &path),
+        _ => path,
+    }
+}
+
 /// [`rename_no_replace`] on Windows: `MoveFileExW` without
 /// `MOVEFILE_REPLACE_EXISTING` fails on an existing name with
 /// `ERROR_ALREADY_EXISTS`. The `windows` crate reports it as the HRESULT
@@ -13210,10 +13235,9 @@ pub(crate) fn rename_no_replace(
     use windows::core::PCWSTR;
     use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVE_FILE_FLAGS};
     let wide = |path: &std::path::Path| -> Vec<u16> {
-        path.as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect()
+        let mut wide = win32_long_path(path.as_os_str().encode_wide().collect());
+        wide.push(0);
+        wide
     };
     let (source, target) = (wide(temp), wide(to));
     // SAFETY: both NUL-terminated buffers live for the call.
@@ -14709,6 +14733,44 @@ mod native_local_copy_tests {
         assert_eq!(win32_code_of_hresult(0x8000_4005_u32 as i32), None);
         assert_eq!(win32_code_of_hresult(0x8000_4002_u32 as i32), None);
         assert_eq!(win32_code_of_hresult(0), None);
+    }
+
+    /// Only a long absolute path changes form: a drive or a share, with either
+    /// separator. A short one, one already in that form and a relative one do
+    /// not.
+    #[test]
+    fn a_long_absolute_windows_path_gets_its_long_form() {
+        let long = |path: &str| {
+            String::from_utf16(&win32_long_path(path.encode_utf16().collect())).unwrap()
+        };
+        let name = "n".repeat(250);
+        for (path, expected) in [
+            (format!(r"C:\a/{name}"), format!(r"\\?\C:\a\{name}")),
+            (format!(r"\\nas\a\{name}"), format!(r"\\?\UNC\nas\a\{name}")),
+            (format!(r"\\?\C:\{name}"), format!(r"\\?\C:\{name}")),
+            (format!(r"a\{name}"), format!(r"a\{name}")),
+            (r"C:\a/short".into(), r"C:\a/short".into()),
+        ] {
+            assert_eq!(long(&path), expected);
+        }
+    }
+
+    /// A file moves to a name past `MAX_PATH`, and one there is not replaced.
+    #[cfg(windows)]
+    #[test]
+    fn a_no_replace_rename_takes_a_path_past_max_path_on_windows() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("f".repeat(120)).join("g".repeat(120));
+        std::fs::create_dir_all(&folder).unwrap();
+        let (temp, to) = (dir.path().join("temp.txt"), folder.join("copy.txt"));
+        std::fs::write(&temp, b"ours").unwrap();
+        rename_no_replace(&temp, &to).unwrap();
+        assert_eq!(std::fs::read(&to).unwrap(), b"ours");
+        std::fs::write(&temp, b"later").unwrap();
+        assert_eq!(
+            rename_no_replace(&temp, &to).unwrap_err().kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
     }
 
     /// On Windows, `MoveFileExW` refusing an existing name reads as

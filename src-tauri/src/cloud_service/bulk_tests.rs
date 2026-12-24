@@ -35,6 +35,9 @@ struct Remote {
     /// A local file rewritten while the bulk sends it.
     edited_while_sent: Option<PathBuf>,
     edited_mtime: Option<i64>,
+    /// By remote path, the local files saved just before its download, in the
+    /// bulk or alone, writes what it brought.
+    saved_during_download: HashMap<String, PathBuf>,
     /// A local folder that can no longer be entered once the bulk has run.
     #[cfg(target_os = "linux")]
     closed_while_sent: Option<PathBuf>,
@@ -114,6 +117,9 @@ impl BulkMemory {
                     remote.files.insert(item.remote_path.clone(), bytes);
                 } else {
                     let bytes = remote.files[&item.remote_path].clone();
+                    if let Some(path) = remote.saved_during_download.remove(&item.remote_path) {
+                        std::fs::write(path, "saved during the download").unwrap();
+                    }
                     if let Err(e) = std::fs::write(&item.local_path, bytes) {
                         return BulkTransferOutcome::Failed(ProviderError::Other(e.to_string()));
                     }
@@ -189,6 +195,9 @@ impl StorageProvider for BulkMemory {
         let mut remote = self.remote();
         remote.singles.push(format!("down {remote_path}"));
         let bytes = remote.files[remote_path].clone();
+        if let Some(path) = remote.saved_during_download.remove(remote_path) {
+            std::fs::write(path, "saved during the download").unwrap();
+        }
         std::fs::write(local_path, bytes).map_err(|e| ProviderError::Other(e.to_string()))
     }
     async fn download_to_bytes(&mut self, path: &str) -> Result<Vec<u8>, ProviderError> {
@@ -708,6 +717,67 @@ async fn a_bulk_download_keeps_what_was_written_here_after_the_scan() {
             );
         }
     }
+}
+
+/// A file saved here while the bulk downloads it, or while a file the bulk
+/// handed back is downloaded alone, is kept, and its row waits for the next
+/// cycle. The other files of the group are downloaded.
+#[tokio::test]
+async fn a_bulk_download_keeps_what_was_saved_here_while_it_ran() {
+    let local = tempfile::tempdir().unwrap();
+    let mut provider = BulkMemory::new(true);
+    let rows = [
+        ("docs/edited.txt", Some("old")),
+        ("docs/created.txt", None),
+        ("docs/alone.txt", Some("old")),
+        ("docs/untouched.txt", Some("old")),
+        ("docs/new.txt", None),
+    ]
+    .map(|(rel, here)| changed_on_the_server(&provider, local.path(), rel, here));
+    {
+        let mut remote = provider.remote();
+        remote.refused = ["alone.txt".to_string()].into();
+        remote.saved_during_download = rows[..3]
+            .iter()
+            .map(|row| {
+                (
+                    format!("/remote/{}", row.relative_path),
+                    local.path().join(&row.relative_path),
+                )
+            })
+            .collect();
+    }
+    let (svc, outcomes) = cycle(&mut provider, &config(local.path()), &rows).await;
+    let remote = provider.remote();
+    assert_eq!(remote.bulk_downloads.len(), 1, "setup: one bulk");
+    assert_eq!(remote.singles, ["down /remote/docs/alone.txt"], "setup");
+    assert!(remote.saved_during_download.is_empty(), "setup: all saved");
+    for (index, row) in rows.iter().enumerate() {
+        let name = &row.relative_path;
+        let (content, outcome) = if index < 3 {
+            ("saved during the download", SyncAction::Skip)
+        } else {
+            ("from the server", SyncAction::Download)
+        };
+        assert_eq!(
+            std::fs::read_to_string(local.path().join(name)).unwrap(),
+            content,
+            "{name}"
+        );
+        assert_eq!(outcomes[index].as_ref().unwrap(), &outcome, "{name}");
+        assert_eq!(
+            svc.landed.lock().unwrap().contains_key(name),
+            index >= 3,
+            "{name}: noted as landed"
+        );
+    }
+    assert_eq!(
+        std::fs::read_dir(local.path().join("docs"))
+            .unwrap()
+            .count(),
+        rows.len(),
+        "nothing of the download stays behind"
+    );
 }
 
 /// A file the bulk hands back is downloaded alone, unless it was edited here

@@ -46,7 +46,8 @@ fn record_of_part(temp: &Path) -> Option<PathBuf> {
 }
 
 /// True for a private folder a download fills before it publishes its files
-/// (Proton CLI: one per bulk and one per single file; a classic download
+/// (Proton CLI: one per bulk and one per single file; AeroCloud: one per
+/// destination folder, `cloud_service::download_stage`; a classic download
 /// that owes a failed delta download its remote metadata,
 /// `delta_sync_rsync::ClassicFallbackStage`). It sits in the destination
 /// folder for the length of the transfer, and a crash can leave it behind:
@@ -3169,6 +3170,7 @@ mod tests {
         for name in [
             ".aeroftp-fallback-dl-Ab12",
             ".aeroftp-proton-bulk-Ab12",
+            ".aeroftp-proton-dl-aerocloud.aerolock",
             ".aeroftp-mega-bulk-Ab12",
             ".aeroftp-proton-dl-Ab12",
             ".aeroftp-name-probe-Ab12",
