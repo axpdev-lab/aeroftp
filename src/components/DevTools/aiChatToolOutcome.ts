@@ -50,6 +50,25 @@ export const TOOL_DENIED: ToolOutcome = {
 /** False when the tool gave no result of its own, whatever stopped it. */
 export const toolRan = (outcome: ToolOutcome): boolean => outcome.status === 'ok' || outcome.status === 'reported';
 
+/** Whether the tool's own result reports a failure: `success: false`, or a batch
+ *  that could not do some of its items. The words in a result say nothing here:
+ *  a listing with `error.log` in it is a good one. */
+export function resultReportsFailure(result: unknown): boolean {
+    if (!result || typeof result !== 'object') return false;
+    const r = result as Record<string, unknown>;
+    if ('success' in r && !r.success) return true;
+    const summary = (r.summary && typeof r.summary === 'object' ? r.summary : {}) as Record<string, unknown>;
+    const some = (count: unknown) => typeof count === 'number' && count > 0;
+    if (some(summary.errors) || some(summary.failed_files)) return true;
+    const batch = ['failed', 'uploaded', 'downloaded'].some(key => typeof r[key] === 'number');
+    return batch && Array.isArray(r.errors) && r.errors.length > 0;
+}
+
+/** Whether a step counts for the circuit breaker: only a tool that failed. What the
+ *  user denied, a stop and a changed connection are not errors of the run. */
+export const stepFailed = (outcomes: ToolOutcome[]): boolean =>
+    outcomes.some(outcome => outcome.status === 'failed' || outcome.status === 'reported');
+
 /** The results of one step as the single text a model without tool messages reads. */
 export function joinToolOutcomes(outcomes: ToolOutcome[]): string {
     return outcomes.map(outcome => outcome.content).filter(Boolean).join('\n---\n');

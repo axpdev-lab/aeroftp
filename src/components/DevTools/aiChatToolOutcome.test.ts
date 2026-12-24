@@ -2,7 +2,7 @@
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
 import { describe, expect, it } from 'vitest';
-import { joinToolOutcomes, toolErrorText, toolFailed, type ToolOutcome } from './aiChatToolOutcome';
+import { joinToolOutcomes, resultReportsFailure, stepFailed, toolErrorText, toolFailed, TOOL_CANCELLED, TOOL_DENIED, TOOL_TARGET_CHANGED, type ToolOutcome } from './aiChatToolOutcome';
 import { executePipeline } from './aiChatToolPipeline';
 import type { AgentToolCall } from '../../types/tools';
 
@@ -43,4 +43,25 @@ describe('a step of the pipeline', () => {
         const { ran } = await run(async () => ({ content: 'made', status: 'ok' }));
         expect(ran).toEqual(['a', 'b']);
     });
+});
+
+describe('a result', () => {
+    it.each([
+        ['a listing that names an error', { entries: [{ name: 'error.log' }], errors: [] }, false],
+        ['a text about failures', { content: 'the build failed with an error' }, false],
+        ['a batch with nothing wrong', { copied: 2, failed: 0, errors: [] }, false],
+        ['a tree with a folder it could not read', { entries: [], errors: ['/private'] }, false],
+        ['success: false', { success: false, message: 'locked' }, true],
+        ['a batch that left items behind', { moved: 1, failed: 1, errors: [{ file: 'a', error: 'busy' }] }, true],
+        ['an upload with errors', { uploaded: 0, errors: [{ file: 'a', error: 'busy' }] }, true],
+        ['a server batch with errors', { summary: { deleted: 1, errors: 2 } }, true],
+        ['a tree transfer with failed files', { summary: { transferred_files: 1, failed_files: 1 } }, true],
+    ])('says whether it failed: %s', (_, result, failed) => expect(resultReportsFailure(result)).toBe(failed));
+});
+
+it('counts for the breaker only a tool that failed', () => {
+    const ok: ToolOutcome = { content: 'error', status: 'ok' };
+    expect(stepFailed([ok, TOOL_DENIED, TOOL_CANCELLED, TOOL_TARGET_CHANGED])).toBe(false);
+    expect(stepFailed([ok, toolFailed('boom')])).toBe(true);
+    expect(stepFailed([{ content: '', status: 'reported' }])).toBe(true);
 });

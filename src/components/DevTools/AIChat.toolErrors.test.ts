@@ -146,3 +146,36 @@ describe('a tool that fails', () => {
         expect(seen()).toContain('The user denied this tool call. Do not try it again');
     });
 });
+
+describe('the circuit breaker', () => {
+    const steps = (count: number) => Array.from({ length: count }, (_, i) => asksFor('remote_list', { path: `/${i}` }));
+    const tripped = () => chat.said.some(message => message.content.startsWith('Circuit breaker triggered'));
+
+    it('does not trip on good results that contain the word error', async () => {
+        backend.answers = steps(4);
+        backend.tool = async () => ({ success: true, entries: [{ name: 'error.log', is_dir: false }, { name: 'failed', is_dir: true }] });
+        await send('list');
+        expect(tripped()).toBe(false);
+        expect(sent('ai_chat')).toHaveLength(5);
+    });
+
+    it.each([
+        ['throw', async () => { throw 'Permission denied'; }],
+        ['say so in their result', async () => ({ success: false, message: 'locked' })],
+    ])('still trips on three steps in a row that %s', async (_, tool) => {
+        backend.answers = steps(6);
+        backend.tool = tool;
+        await send('list');
+        expect(tripped()).toBe(true);
+        expect(sent('ai_chat').length).toBeLessThan(6);
+    });
+
+    it('does not count what the user denied', async () => {
+        backend.answers = steps(4);
+        backend.approval = { approvalRequired: true, requestId: 'req', allowSessionGrant: true };
+        backend.grant = async () => ({ approved: false });
+        await send('list');
+        expect(tripped()).toBe(false);
+        expect(sent('ai_chat')).toHaveLength(5);
+    });
+});

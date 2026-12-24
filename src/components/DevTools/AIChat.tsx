@@ -25,7 +25,7 @@ import { logger } from '../../utils/logger';
 import { Message, AIChatProps, SelectedModel, MAX_IMAGES, MUTATION_TOOLS, AgentMode, AGENT_MODE_MAX_STEPS, TransferPlan, TransferPlanOperation, TransferPlanResultData, CodingPatchResultData, CodingCheckpointRestoreResultData, CodingGitResultData, CodingRunCheckResultData, CodingGitHistoryResultData, CodingVerifyResultData, CodingDiagnosticsResultData, CodingSearchResultData } from './aiChatTypes';
 import { checkRateLimit, recordRequest, withRetry, estimateTokens, buildMessageWindow, detectTaskType, parseToolCalls, formatToolResult, formatProviderError, isFailoverWorthy } from './aiChatUtils';
 import { resolveRoutedModels } from './aiChatModelRouting';
-import { joinToolOutcomes, TOOL_CANCELLED, TOOL_DENIED, TOOL_TARGET_CHANGED, ToolDeniedError, toolErrorText, toolFailed, toolRan, type ToolOutcome } from './aiChatToolOutcome';
+import { joinToolOutcomes, resultReportsFailure, stepFailed, TOOL_CANCELLED, TOOL_DENIED, TOOL_TARGET_CHANGED, ToolDeniedError, toolErrorText, toolFailed, toolRan, type ToolOutcome } from './aiChatToolOutcome';
 import { redactCredentials } from '../../utils/redactSensitive';
 import { appendAssistantTurn, appendToolResult, assertToolResultsComplete, hasStructuredTurn, nativeTurnMatches, requiresNativeTurn, type NativeTurn } from './aiChatNativeTurn';
 import { createChatRequests } from './aiChatCancellableChat';
@@ -1946,7 +1946,7 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
                 }
             }
 
-            return { content: formattedResult, status: 'ok' };
+            return { content: formattedResult, status: resultReportsFailure(result) ? 'reported' : 'ok' };
         } catch (error: unknown) {
             if (!toolOutputBelongsToActiveTurn(options.turnScope, activeTurnRef.current)) {
                 if (options.macroState) options.macroState.failed = true;
@@ -1999,7 +1999,7 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
                     const mutationTarget = getMutationTargetForTool(toolCall.toolName, executionArgs);
                     if (mutationTarget && onFileMutation) onFileMutation(mutationTarget);
 
-                    return { content: retryFormatted, status: 'ok' };
+                    return { content: retryFormatted, status: resultReportsFailure(retryResult) ? 'reported' : 'ok' };
                 } catch (retryError: unknown) {
                     // Retry exhausted, fall through to error display. Only now has the
                     // step failed: a macro keeps going when an automatic retry recovers.
@@ -2325,8 +2325,8 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
                 if (!combinedResult) break;
 
                 // A1-05: Circuit breaker: pause after consecutive errors to prevent runaway destruction
-                const hasError = combinedResult.toLowerCase().includes('error') || combinedResult.toLowerCase().includes('failed');
-                if (hasError) {
+                // A step with no result here only asked for tools that are not loaded.
+                if (results.length === 0 || stepFailed(results)) {
                     consecutiveErrors++;
                     if (consecutiveErrors >= MAX_CONSECUTIVE_ERRORS) {
                         const breakerMsg: Message = {
