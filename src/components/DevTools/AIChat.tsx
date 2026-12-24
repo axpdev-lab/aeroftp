@@ -1766,6 +1766,7 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
             id: crypto.randomUUID(),
             role: 'assistant',
             content: shown,
+            toolName: toolCall.toolName,
             timestamp: new Date(),
         }) ? toolFailed(reason) : TOOL_CANCELLED;
         if (!toolOutputBelongsToActiveTurn(options.turnScope, activeTurnRef.current)) {
@@ -1899,7 +1900,7 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
                         ? formattedResult
                         : `Tool returned failure: ${softError}\n\n**Suggestion**: ${strategy.suggestion}`,
                     timestamp: new Date(),
-                    toolName: codingToolResultData ? toolCall.toolName : undefined,
+                    toolName: toolCall.toolName,
                     toolResultData: codingToolResultData,
                 };
                 if (!publishToolMessage(errorMessage)) return TOOL_CANCELLED;
@@ -1994,7 +1995,7 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
                         id: crypto.randomUUID(),
                         role: 'assistant',
                         content: retryFormatted,
-                        toolName: retryCodingToolResultData ? toolCall.toolName : undefined,
+                        toolName: toolCall.toolName,
                         toolResultData: retryCodingToolResultData,
                         timestamp: new Date(),
                     };

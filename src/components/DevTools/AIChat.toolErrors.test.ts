@@ -266,3 +266,18 @@ describe('the token count of a reply', () => {
         expect(counted()).toBe(55);
     });
 });
+
+describe('the output of a tool', () => {
+    const named = () => chat.said.map(message => (message as { toolName?: string }).toolName).filter(Boolean);
+
+    it.each([
+        ['it failed', async () => { throw 'Permission denied on /a'; }],
+        ['it reported a failure', async () => ({ success: false, message: 'no such folder' })],
+        ['a retry went well', (() => { let tries = 0; return async () => { if (tries++ === 0) throw 'Connection timeout'; return { success: true }; }; })()],
+    ])('carries the name of the tool when %s', async (_, tool) => {
+        backend.answers = [asksFor('remote_list', { path: '/a' })];
+        backend.tool = tool;
+        await send('list');
+        expect(named()).toEqual(['remote_list']);
+    });
+});

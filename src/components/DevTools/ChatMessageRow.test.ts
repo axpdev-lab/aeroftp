@@ -32,6 +32,13 @@ const show = (message: Partial<Message>, isStreamingRow = false) => act(async ()
     getProviderIcon: () => null, isTransferPlanResultData: () => false, TransferPlanReview: () => null,
 } as unknown as ComponentProps<typeof ChatMessageRow>)));
 
+it('names the tool above its output', async () => {
+    await show({ content: 'the output', toolName: 'local_read' });
+    const text = host.textContent!;
+    expect(text).toContain('local_read');
+    expect(text.indexOf('local_read')).toBeLessThan(text.indexOf('the output'));
+});
+
 describe('a long message', () => {
     const long = 'word '.repeat(200);
     const modelInfo = { modelName: 'm', providerName: 'p', providerType: 'custom' } as Message['modelInfo'];

@@ -113,6 +113,13 @@ const ChatMessageRowImpl: React.FC<ChatMessageRowProps> = ({
                 className={`max-w-[85%] rounded-lg px-4 py-2 text-sm select-text ${message.role === 'user' ? ct.userMsg : ct.assistantMsg
                     }`}
             >
+                {/* The tool whose output this is */}
+                {message.toolName && (
+                    <div className="flex items-center gap-1 mb-1 text-xs text-purple-400/70">
+                        <Wrench size={11} />
+                        <span>{getToolLabel(message.toolName, t)}</span>
+                    </div>
+                )}
                 {/* Image thumbnails for vision messages */}
                 {message.images && message.images.length > 0 && (
                     <div className="flex gap-1.5 mb-2 flex-wrap">
@@ -223,12 +230,6 @@ const ChatMessageRowImpl: React.FC<ChatMessageRowProps> = ({
                         >
                             {isCopied ? <Check size={10} className="text-green-400" /> : <Copy size={10} />}
                         </button>
-                    )}
-                    {message.toolName && (
-                        <span className="flex items-center gap-1 text-purple-400/70">
-                            <Wrench size={9} />
-                            <span>{getToolLabel(message.toolName, t)}</span>
-                        </span>
                     )}
                     {isAssistant && (
                         <button
