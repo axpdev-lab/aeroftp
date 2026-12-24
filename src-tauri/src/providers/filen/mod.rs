@@ -4484,7 +4484,7 @@ mod tests {
             .with_writer(move || CaptureWriter(Arc::clone(&sink)))
             .finish();
         let outcome = {
-            let _guard = tracing::subscriber::set_default(subscriber);
+            let _guard = crate::log_capture::set_default(subscriber);
             provider.mkdir("/Reports").await
         };
         server.abort();

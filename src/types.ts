@@ -379,10 +379,6 @@ export const s3PresetOffersObjectTags = (providerId?: string | null): boolean =>
   return !preset || !S3_PRESETS_WITHOUT_OBJECT_TAGS.has(preset);
 };
 
-/** Fastly has no object versions, so it has no version-based trash view. */
-export const s3PresetOffersTrash = (providerId?: string | null): boolean =>
-  canonicalPresetId(providerId) !== "fastly";
-
 // Whether a native share link can be made for a folder row. An object store
 // signs a link for one object: its folders are key prefixes, so a link made
 // for a folder row would sign the object of the same name, a file the user

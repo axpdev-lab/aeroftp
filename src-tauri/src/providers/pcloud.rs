@@ -4878,7 +4878,7 @@ mod tests {
             .with_writer(move || CaptureWriter(sink.clone()))
             .finish();
         let note = "cleanup could not remove staging folder";
-        let annotated = tracing::subscriber::with_default(subscriber, || {
+        let annotated = crate::log_capture::with_default(subscriber, || {
             super::error_with_note(ProviderError::Timeout, note)
         });
         assert!(
@@ -4927,7 +4927,7 @@ mod tests {
             .with_ansi(false)
             .with_writer(move || CaptureWriter(sink.clone()))
             .finish();
-        let _guard = tracing::subscriber::set_default(subscriber);
+        let _guard = crate::log_capture::set_default(subscriber);
         let outcome = provider
             .remove_staging_or_note(4, "/staging/.aeroftp-test", ProviderError::Timeout)
             .await;

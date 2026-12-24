@@ -9388,7 +9388,7 @@ mod tests {
             .with_max_level(tracing::Level::INFO)
             .with_writer(capture.clone())
             .finish();
-        let _guard = tracing::subscriber::set_default(subscriber);
+        let _guard = crate::log_capture::set_default(subscriber);
         // A credential in the configured URL's query stays out of the log.
         let mut provider = WebDavProvider::new(test_config(&format!(
             "http://{addr}/remote.php/dav/files/user/?access=URL-SECRET-3"
@@ -13981,7 +13981,7 @@ exit 1
             .with_ansi(false)
             .with_writer(move || sink.clone())
             .finish();
-        let log_guard = tracing::subscriber::set_default(subscriber);
+        let log_guard = crate::log_capture::set_default(subscriber);
 
         // A confirmed file opens with the size and date its HEAD gives,
         // under its href as written or in an equivalent spelling.

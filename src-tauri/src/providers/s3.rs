@@ -2715,18 +2715,53 @@ impl S3Provider {
             .map_err(|error| ProviderError::ServerError(error.to_string()))
     }
 
-    /// Fastly Object Storage answers 501 NotImplemented to `GetBucketVersioning`
-    /// (Tier 0, 2026-11-06), so every version call is refused here as "not
-    /// supported", the same answer the capability flag gives, instead of
-    /// surfacing the 501 as a server error. The GUI, CLI and MCP already check
-    /// `supports_versions` first; this covers a direct trait call.
-    fn reject_fastly_versioning(&self) -> Result<(), ProviderError> {
-        if self.is_fastly_endpoint() {
-            return Err(ProviderError::NotSupported(
-                "Fastly Object Storage does not support object versioning".to_string(),
-            ));
+    /// Detect Neon Object Storage (`<branch>.storage.<cell>.<region>.aws.neon.tech`)
+    /// through the shared host table, so a profile saved from the "Custom S3"
+    /// form gets the same behaviour as the preset and a lookalike host does not.
+    fn is_neon_endpoint(&self) -> bool {
+        self.config.endpoint.as_deref().is_some_and(|endpoint| {
+            crate::bridge_shared::map_s3_provider_from_endpoint(endpoint.trim()) == "neon-s3"
+        })
+    }
+
+    /// The service behind the endpoint when it keeps no object versions, `None`
+    /// for every other endpoint. [`Self::reject_missing_versioning`] and
+    /// `supports_versions` both read this, so a service cannot lose its
+    /// version functions in one place and keep them in the other.
+    ///
+    /// - MEGA S4 marks `versionId` as not supported on object reads and
+    ///   deletes, and documents no versioning operation (s4-specs, 2026-12-23).
+    /// - Filebase answers `GetBucketVersioning` only: `ListObjectVersions` is
+    ///   not supported (compatibility matrix, 2026-12-23).
+    /// - Fastly Object Storage sends 501 NotImplemented to
+    ///   `GetBucketVersioning` (Tier 0, 2026-11-06).
+    /// - Neon lists one `null` version for every object, also after an
+    ///   overwrite (2026-12-22), which reads as a history.
+    fn service_without_versions(&self) -> Option<&'static str> {
+        if self.is_mega_s4_endpoint() {
+            Some("MEGA S4")
+        } else if self.is_filebase_endpoint() {
+            Some("Filebase")
+        } else if self.is_fastly_endpoint() {
+            Some("Fastly Object Storage")
+        } else if self.is_neon_endpoint() {
+            Some("Neon Object Storage")
+        } else {
+            None
         }
-        Ok(())
+    }
+
+    /// Refuse a version call as "not supported", the answer the capability flag
+    /// gives, on a service that keeps no versions. The file menu and the CLI
+    /// `versions` commands check `supports_versions` first; this covers the
+    /// trash views and the agent tools, which call the provider directly.
+    fn reject_missing_versioning(&self) -> Result<(), ProviderError> {
+        match self.service_without_versions() {
+            Some(service) => Err(ProviderError::NotSupported(format!(
+                "{service} does not support object versioning"
+            ))),
+            None => Ok(()),
+        }
     }
 
     /// Whether a server-side copy of `source_size` bytes is composed as a
@@ -9184,8 +9219,7 @@ impl StorageProvider for S3Provider {
     }
 
     fn supports_versions(&self) -> bool {
-        // MEGA S4, Filebase and Fastly do not support object versioning
-        !self.is_mega_s4_endpoint() && !self.is_filebase_endpoint() && !self.is_fastly_endpoint()
+        self.service_without_versions().is_none()
     }
 
     fn supports_version_delete(&self) -> bool {
@@ -9193,7 +9227,7 @@ impl StorageProvider for S3Provider {
     }
 
     async fn list_versions(&mut self, path: &str) -> Result<Vec<FileVersion>, ProviderError> {
-        self.reject_fastly_versioning()?;
+        self.reject_missing_versioning()?;
         if !self.connected {
             return Err(ProviderError::NotConnected);
         }
@@ -9527,7 +9561,7 @@ impl StorageProvider for S3Provider {
         version_id: &str,
         local_path: &str,
     ) -> Result<(), ProviderError> {
-        self.reject_fastly_versioning()?;
+        self.reject_missing_versioning()?;
         if !self.connected {
             return Err(ProviderError::NotConnected);
         }
@@ -9587,7 +9621,7 @@ impl StorageProvider for S3Provider {
     }
 
     async fn restore_version(&mut self, path: &str, version_id: &str) -> Result<(), ProviderError> {
-        self.reject_fastly_versioning()?;
+        self.reject_missing_versioning()?;
         if !self.connected {
             return Err(ProviderError::NotConnected);
         }
@@ -9698,7 +9732,7 @@ impl StorageProvider for S3Provider {
     /// object (makes the prior version current again with no data copy); with a
     /// content version's id it permanently purges that version.
     async fn delete_version(&mut self, path: &str, version_id: &str) -> Result<(), ProviderError> {
-        self.reject_fastly_versioning()?;
+        self.reject_missing_versioning()?;
         if !self.connected {
             return Err(ProviderError::NotConnected);
         }
@@ -9759,7 +9793,7 @@ impl StorageProvider for S3Provider {
         prefix: &str,
         include_noncurrent: bool,
     ) -> Result<Vec<TrashEntry>, ProviderError> {
-        self.reject_fastly_versioning()?;
+        self.reject_missing_versioning()?;
         if !self.connected {
             return Err(ProviderError::NotConnected);
         }
@@ -19206,6 +19240,77 @@ mod tests {
             "{usage:?}"
         );
         assert!(make_provider(Some("https://s3.us-east-1.amazonaws.com")).supports_versions());
+    }
+
+    /// A service with no object versions hides them and refuses every version
+    /// call. The flag hides versions in the file menu and the CLI; the refusal
+    /// answers the callers that reach the provider directly (the trash views,
+    /// `versions trash`, the agent tools). The provider is not connected, so a
+    /// call that is not refused fails here without reaching a server.
+    #[tokio::test]
+    async fn a_service_without_versions_hides_them_and_refuses_every_version_call() {
+        for (service, endpoint) in [
+            ("MEGA S4", "https://s3.eu-central-1.megas4.com"),
+            ("MEGA S4", "https://eu-central-1.s4.mega.io"),
+            ("Filebase", "https://s3.filebase.io"),
+            ("Fastly", "https://us-east.object.fastlystorage.app"),
+            (
+                "Neon",
+                "https://br-quiet-river-a1b2c3d4.storage.c-1.eu-central-1.aws.neon.tech",
+            ),
+            ("Neon", "br-x.storage.c-1.us-east-1.aws.neon.tech"),
+            (
+                "Neon",
+                " HTTPS://BR-X.STORAGE.C-1.US-EAST-1.AWS.NEON.TECH:443/ ",
+            ),
+        ] {
+            let mut provider = make_provider(Some(endpoint));
+            assert!(!provider.supports_versions(), "{endpoint}");
+            assert!(!provider.supports_version_delete(), "{endpoint}");
+            assert!(!provider.supports_version_restore(), "{endpoint}");
+            for (call, result) in [
+                ("list", provider.list_versions("/a.txt").await.map(|_| ())),
+                ("restore", provider.restore_version("/a.txt", "null").await),
+                ("delete", provider.delete_version("/a.txt", "null").await),
+                (
+                    "download",
+                    provider
+                        .download_version("/a.txt", "null", "/nonexistent/never-written.bin")
+                        .await,
+                ),
+                (
+                    "trash",
+                    provider.list_object_versions("/", true).await.map(|_| ()),
+                ),
+                (
+                    "empty trash",
+                    provider
+                        .empty_object_versions("/", true, true)
+                        .await
+                        .map(|_| ()),
+                ),
+            ] {
+                assert!(
+                    matches!(&result, Err(ProviderError::NotSupported(m)) if m.contains(service) && m.contains("versioning")),
+                    "{endpoint} {call}: {result:?}"
+                );
+            }
+        }
+        // Lookalikes and services with versions keep them.
+        for endpoint in [
+            "https://aws.neon.tech.example.com",
+            "https://notaws.neon.tech",
+            "https://s3.us-east-1.amazonaws.com",
+            "https://minio.example.com",
+        ] {
+            let mut provider = make_provider(Some(endpoint));
+            assert!(provider.supports_versions(), "{endpoint}");
+            let result = provider.list_versions("/a.txt").await.map(|_| ());
+            assert!(
+                matches!(result, Err(ProviderError::NotConnected)),
+                "{endpoint}: {result:?}"
+            );
+        }
     }
 
     /// Copy stays the server-side CopyObject on Fastly (Tier 0, 2026-11-06:

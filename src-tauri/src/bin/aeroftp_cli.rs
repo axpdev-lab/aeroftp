@@ -4202,6 +4202,10 @@ enum Commands {
 mod cli_dispatch;
 
 #[cfg(test)]
+#[path = "../../tests/support/log_capture.rs"]
+mod log_capture;
+
+#[cfg(test)]
 mod username_template_tests {
     use super::cli_username_template;
     use ftp_client_gui_lib::connection_manifest::USERNAME_TEMPLATE_MISSING;
@@ -14757,6 +14761,52 @@ fn open_vault_without_asking(
     open_vault_asking(cli, Asking::Never)
 }
 
+/// [`open_vault_without_asking`] for a command that only reads: a computer
+/// with no vault is left without one, the vault, its key file and the system
+/// keyring stay as they are, and the accounts database is not created,
+/// upgraded or migrated. A vault with a second factor stays closed, also when
+/// `AEROFTP_TOTP_CODE` is set: a code opens once, and that one is for the
+/// command the caller gave it for.
+fn open_vault_to_read(
+    cli: &Cli,
+) -> Result<ftp_client_gui_lib::credential_store::CredentialStore, String> {
+    use ftp_client_gui_lib::credential_store::CredentialStore;
+    if !CredentialStore::vault_exists() {
+        return Err("there is no vault on this computer".to_string());
+    }
+    vault_once(CredentialStore::from_cache, || unlock_vault_to_read(cli))
+}
+
+fn unlock_vault_to_read(cli: &Cli) -> Result<(), String> {
+    use ftp_client_gui_lib::credential_store::{CredentialError, CredentialStore};
+    let opened = match CredentialStore::init_to_read() {
+        Ok(status) if status == "MASTER_PASSWORD_REQUIRED" => {
+            let Some(password) = cli.master_password.as_deref() else {
+                return Err(VAULT_LOCKED.to_string());
+            };
+            warn_of_master_password_argument();
+            CredentialStore::unlock_with_master(password, None)
+        }
+        Ok(status) if status == "2FA_REQUIRED" => Err(CredentialError::TotpRequired),
+        Ok(_) => Ok(()),
+        Err(e) => return Err(format!("Failed to open vault: {e}")),
+    };
+    opened.map_err(|e| match e {
+        CredentialError::TotpRequired => {
+            "the vault has a second factor, and listing does not use a code".to_string()
+        }
+        e => format!("Failed to unlock vault: {e}"),
+    })
+}
+
+const VAULT_LOCKED: &str = "Vault is locked. Use --master-password or set AEROFTP_MASTER_PASSWORD";
+
+fn warn_of_master_password_argument() {
+    if std::env::var("AEROFTP_MASTER_PASSWORD").is_err() {
+        eprintln!("Warning: --master-password on command line is visible in process list. Use AEROFTP_MASTER_PASSWORD env var instead.");
+    }
+}
+
 fn open_vault_asking(
     cli: &Cli,
     asking: Asking,
@@ -14778,7 +14828,6 @@ fn open_vault_asking(
 /// for either only when `asking` allows it.
 fn unlock_vault(cli: &Cli, asking: Asking) -> Result<(), String> {
     use ftp_client_gui_lib::credential_store::CredentialStore;
-
     // Try to init vault (auto mode unlocks automatically)
     match CredentialStore::init() {
         Ok(status) if status == "MASTER_PASSWORD_REQUIRED" => {
@@ -14786,9 +14835,7 @@ fn unlock_vault(cli: &Cli, asking: Asking) -> Result<(), String> {
             // WARNING: --master-password flag is visible in /proc/*/cmdline and `ps` output.
             // Prefer AEROFTP_MASTER_PASSWORD env var or interactive prompt (rpassword).
             if let Some(ref mp) = cli.master_password {
-                if std::env::var("AEROFTP_MASTER_PASSWORD").is_err() {
-                    eprintln!("Warning: --master-password on command line is visible in process list. Use AEROFTP_MASTER_PASSWORD env var instead.");
-                }
+                warn_of_master_password_argument();
                 // VER-006: Clone to allow zeroization after use (original in Cli struct cannot be mutated)
                 let mut mp_copy = mp.clone();
                 // 2FA code comes from AEROFTP_TOTP_CODE, or an interactive
@@ -14806,10 +14853,7 @@ fn unlock_vault(cli: &Cli, asking: Asking) -> Result<(), String> {
                 mp.zeroize();
                 result?;
             } else {
-                return Err(
-                    "Vault is locked. Use --master-password or set AEROFTP_MASTER_PASSWORD"
-                        .to_string(),
-                );
+                return Err(VAULT_LOCKED.to_string());
             }
         }
         Ok(status) if status == "2FA_REQUIRED" => {
@@ -57459,7 +57503,12 @@ const TRASH_UNSUPPORTED: &str =
 /// These two are deliberately synchronous and touch no network: the checkpoint
 /// store is a local directory, and the whole point of the escape is that it
 /// works for a server you can no longer reach.
-fn cmd_checkpoints_list(format: OutputFormat) -> i32 {
+///
+/// An S3 destination is stored as two hashes, so `list` names the saved profiles
+/// that connect to it when they can be read ([`profiles_to_name_checkpoints`]),
+/// and lists the records without names otherwise.
+fn cmd_checkpoints_list(cli: &Cli, format: OutputFormat) -> i32 {
+    use ftp_client_gui_lib::transfer_dag::endpoint_names::{is_hashed_s3, S3EndpointNames};
     let store = match ftp_client_gui_lib::transfer_dag::TransferCheckpointStore::default_store() {
         Ok(store) => store,
         Err(e) => {
@@ -57474,6 +57523,16 @@ fn cmd_checkpoints_list(format: OutputFormat) -> i32 {
             return 1;
         }
     };
+    let names = if endpoints.iter().any(|(id, _, _)| is_hashed_s3(id)) {
+        profiles_to_name_checkpoints(cli)
+            .map(|profiles| {
+                S3EndpointNames::resolve(endpoints.iter().map(|(id, _, _)| id), &profiles)
+            })
+            .map_err(|e| eprintln!("Note: S3 profiles not named, saved profiles not read: {e}"))
+            .ok()
+    } else {
+        None
+    };
     if matches!(format, OutputFormat::Json) {
         let rows: Vec<serde_json::Value> = endpoints
             .iter()
@@ -57485,6 +57544,8 @@ fn cmd_checkpoints_list(format: OutputFormat) -> i32 {
                     "account": id.account,
                     "records": count,
                     "updatedUnixSecs": updated,
+                    "hashed": is_hashed_s3(id),
+                    "profileNames": names.as_ref().map(|names| names.of(id)),
                 })
             })
             .collect();
@@ -57496,16 +57557,70 @@ fn cmd_checkpoints_list(format: OutputFormat) -> i32 {
         return 0;
     }
     println!(
-        "{:<14} {:<10} {:<28} {:<24} {:>7}",
+        "{:<14} {:<10} {:<28} {:<24} {:>7}  PROFILE",
         "PROVIDER", "PROTOCOL", "HOST", "ACCOUNT", "RECORDS"
     );
     for (id, count, _) in &endpoints {
-        println!(
-            "{:<14} {:<10} {:<28} {:<24} {:>7}",
-            id.provider, id.protocol, id.host, id.account, count
-        );
+        println!("{}", checkpoint_row(cli, names.as_ref(), id, *count));
     }
     0
+}
+
+/// One line of the table. Any of its texts can come from a server or a saved
+/// profile: control characters are taken out, so that none can move the cursor
+/// or hide a row. The JSON output has them as they are.
+fn checkpoint_row(
+    cli: &Cli,
+    names: Option<&ftp_client_gui_lib::transfer_dag::endpoint_names::S3EndpointNames>,
+    id: &ftp_client_gui_lib::transfer_dag::CheckpointDestinationIdentity,
+    count: usize,
+) -> String {
+    let shown = |text: &str| sanitize_filename(text).replace('\t', " ");
+    let profile = names
+        .map(|names| checkpoint_profiles(cli, names, id))
+        .unwrap_or_default();
+    format!(
+        "{:<14} {:<10} {:<28} {:<24} {:>7}  {}",
+        shown(&id.provider),
+        shown(&id.protocol),
+        shown(&id.host),
+        shown(&id.account),
+        count,
+        shown(&profile)
+    )
+}
+
+/// What the PROFILE column says of a row. Only one account is searched, and it
+/// is named: another one may still use a server that none of its profiles does.
+fn checkpoint_profiles(
+    cli: &Cli,
+    names: &ftp_client_gui_lib::transfer_dag::endpoint_names::S3EndpointNames,
+    id: &ftp_client_gui_lib::transfer_dag::CheckpointDestinationIdentity,
+) -> String {
+    let own = names.of(id);
+    if !own.is_empty() || !ftp_client_gui_lib::transfer_dag::endpoint_names::is_hashed_s3(id) {
+        return own.join(", ");
+    }
+    match cli.user.as_deref() {
+        Some(user) => format!("(no saved profile of account {user:?} connects here)"),
+        None => "(no saved profile of the active account connects here)".to_string(),
+    }
+}
+
+/// The saved profiles `checkpoints list` names its rows by. Listing only
+/// reads: it asks for nothing, creates no vault, unlocks no account and
+/// migrates nothing, so a profile list that would need any of these is an
+/// error here and the rows stay unnamed.
+fn profiles_to_name_checkpoints(cli: &Cli) -> Result<Vec<serde_json::Value>, String> {
+    let vault = open_vault_to_read(cli)?;
+    ftp_client_gui_lib::user_partitions::read_profiles_without_unlocking(
+        &vault,
+        cli.user.as_deref(),
+    )
+    .map_err(|e| match e.as_str() {
+        "USER_LOCKED" => "the account is locked, and listing does not unlock it".to_string(),
+        _ => e,
+    })
 }
 
 fn cmd_checkpoints_forget(
@@ -86003,7 +86118,7 @@ async fn main() {
             }
         }
         Commands::Checkpoints { command } => match command {
-            CheckpointCommands::List => cmd_checkpoints_list(format),
+            CheckpointCommands::List => cmd_checkpoints_list(&cli, format),
             CheckpointCommands::Forget {
                 provider,
                 protocol,
@@ -91969,7 +92084,7 @@ mod tests {
         }
         for (asked, level, targets) in filters {
             let capture = Capture::default();
-            tracing::subscriber::with_default(
+            crate::log_capture::with_default(
                 cli_log_subscriber(level, targets, capture.clone()),
                 || {
                     tracing::trace!(
@@ -92037,7 +92152,7 @@ mod tests {
                 .expect("a filter");
         assert_eq!(level, Level::DEBUG);
         let capture = Capture::default();
-        tracing::subscriber::with_default(
+        crate::log_capture::with_default(
             cli_log_subscriber(level, targets, capture.clone()),
             || {
                 tracing::debug!(
@@ -92128,7 +92243,7 @@ mod tests {
             for value in &values {
                 let (level, targets) = cli_log_filter_from_rust_log(value).expect("a filter");
                 let capture = Capture::default();
-                tracing::subscriber::with_default(
+                crate::log_capture::with_default(
                     cli_log_subscriber(level, targets, capture.clone()),
                     || {
                         for target in [held_crate.as_str(), module.as_str()] {
@@ -93444,6 +93559,353 @@ mod tests {
                 ("AEROFTP_MASTER_PASSWORD", "test-vault-master-password"),
             ],
         );
+    }
+
+    /// Runs `check` in a child with its own data root and a vault that opens
+    /// from the environment alone.
+    fn in_checkpoint_list_child(test: &str, check: fn()) {
+        const CHILD: &str = "AEROFTP_CLI_TEST_CHECKPOINT_LIST_CHILD";
+        if std::env::var(CHILD).is_ok() {
+            assert_child_data_root_is_private();
+            on_big_stack(check);
+            return;
+        }
+        let root = crate::isolated_cli::root();
+        assert_child_finishes_in(root.path(), &format!("tests::{test}"), &[(CHILD, "1")]);
+    }
+
+    fn checkpoint_list_cli() -> Cli {
+        let mut cli = test_cli();
+        cli.master_password = std::env::var("AEROFTP_MASTER_PASSWORD").ok();
+        cli
+    }
+
+    /// `checkpoints list` with a protected account: the vault opens by itself,
+    /// the account does not. Its profiles stay unread with a reason, even with
+    /// the passphrase at hand, and the account stays locked.
+    #[test]
+    fn checkpoints_list_leaves_a_protected_account_locked() {
+        in_checkpoint_list_child("checkpoints_list_leaves_a_protected_account_locked", || {
+            use ftp_client_gui_lib::user_partitions as up;
+            let mut cli = checkpoint_list_cli();
+            let store = open_vault(&cli).expect("open CLI test vault");
+            let user = up::cli_create_user(&store, "Carol", None, None, Some("carol-pass"))
+                .unwrap()
+                .id;
+            up::cli_unlock_user(&store, user, Some("carol-pass")).unwrap();
+            up::cli_lock_session();
+            // Counts what other connections commit, in the WAL too.
+            let watch = rusqlite::Connection::open(up::cli_db_path().unwrap()).unwrap();
+            let version = || {
+                watch
+                    .query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0))
+                    .unwrap()
+            };
+            for passphrase in [Some("carol-pass"), Some("wrong"), None] {
+                cli.user_passphrase = passphrase.map(str::to_string);
+                let before = version();
+                let error = profiles_to_name_checkpoints(&cli).unwrap_err();
+                assert!(error.contains("the account is locked"), "{error}");
+                assert_eq!(
+                    up::ensure_credential_user_unlocked(user).unwrap_err(),
+                    "USER_LOCKED"
+                );
+                assert_eq!(version(), before, "listing wrote to the accounts database");
+            }
+        });
+    }
+
+    /// The legacy list mirrors whichever account was active when it was
+    /// written: when the account's own list cannot be read, no name comes from
+    /// it and nobody is told that no profile uses a server.
+    #[test]
+    fn checkpoints_list_never_names_from_the_legacy_list_of_an_unread_account() {
+        in_checkpoint_list_child(
+            "checkpoints_list_never_names_from_the_legacy_list_of_an_unread_account",
+            || {
+                use ftp_client_gui_lib::user_partitions as up;
+                let cli = checkpoint_list_cli();
+                let store = open_vault(&cli).expect("open CLI test vault");
+                let user = up::cli_get_active_user(&store).unwrap().unwrap().id;
+                let own = [serde_json::json!({"id": "srv-own", "name": "Own"})];
+                up::cli_replace_server_profiles_for_user(&store, user, &own).unwrap();
+                store
+                    .store(
+                        "config_server_profiles",
+                        r#"[{"id":"srv-other","name":"Another account"}]"#,
+                    )
+                    .unwrap();
+                let listed = profiles_to_name_checkpoints(&cli).unwrap();
+                assert_eq!(listed[0]["name"], "Own");
+
+                let conn = rusqlite::Connection::open(up::cli_db_path().unwrap()).unwrap();
+                conn.execute("UPDATE server_profiles SET encrypted_blob = x'00'", [])
+                    .unwrap();
+                assert!(profiles_to_name_checkpoints(&cli).is_err());
+                // The commands that need a list keep their fallback.
+                let (fallback, account) =
+                    load_active_user_profiles_with_account(&cli, &store).unwrap();
+                assert_eq!(
+                    (fallback[0]["name"].as_str(), account),
+                    (Some("Another account"), None)
+                );
+            },
+        );
+    }
+
+    /// Two accounts, one of which uses the server: the other one's list says
+    /// whose profiles were searched, and never shows the first one's names.
+    #[test]
+    fn checkpoints_list_names_the_account_it_searched() {
+        in_checkpoint_list_child("checkpoints_list_names_the_account_it_searched", || {
+            use ftp_client_gui_lib::providers as pv;
+            use ftp_client_gui_lib::transfer_dag as dag;
+            use ftp_client_gui_lib::user_partitions as up;
+            let mut cli = checkpoint_list_cli();
+            let store = open_vault(&cli).expect("open CLI test vault");
+            let active = up::cli_get_active_user(&store).unwrap().unwrap();
+            let second = up::cli_create_user(&store, "Second", None, None, None).unwrap();
+            up::cli_set_active_user(&store, active.id).unwrap();
+            let photos = serde_json::json!({"id": "srv_p", "name": "Pho\u{1b}[2K\rtos", "protocol": "s3",
+                "username": "KEY-A",
+                "options": {"endpoint": "https://minio.example.com:9000", "bucket": "one"}});
+            up::cli_replace_server_profiles_for_user(&store, second.id, &[photos]).unwrap();
+
+            let config = pv::S3Config::from_provider_config(&pv::ProviderConfig {
+                name: String::new(),
+                provider_type: pv::ProviderType::S3,
+                host: String::new(),
+                port: None,
+                username: Some("KEY-A".into()),
+                password: None,
+                initial_path: None,
+                extra: std::collections::HashMap::from([
+                    ("bucket".into(), "one".into()),
+                    ("endpoint".into(), "https://minio.example.com:9000".into()),
+                ]),
+            })
+            .unwrap();
+            let identity =
+                pv::StorageProvider::endpoint_identity(&pv::S3Provider::new(config).unwrap());
+            let id = dag::CheckpointDestinationIdentity {
+                provider: "S3".into(),
+                protocol: identity.protocol,
+                host: identity.host,
+                account: identity.account,
+                remote_path: "/a".into(),
+            };
+            let shown = |cli: &Cli| {
+                let profiles = profiles_to_name_checkpoints(cli).unwrap();
+                let names = dag::endpoint_names::S3EndpointNames::resolve([&id], &profiles);
+                assert_eq!(
+                    names.of(&id).is_empty(),
+                    cli.user.as_deref() != Some("Second")
+                );
+                let row = checkpoint_row(cli, Some(&names), &id, 1);
+                let (_, profile) = row.split_once("      1  ").unwrap();
+                profile.to_string()
+            };
+            assert_eq!(
+                shown(&cli),
+                "(no saved profile of the active account connects here)"
+            );
+            cli.user = Some(active.name.clone());
+            assert_eq!(
+                shown(&cli),
+                format!(
+                    "(no saved profile of account {:?} connects here)",
+                    active.name
+                )
+            );
+            cli.user = Some("Second".into());
+            assert_eq!(shown(&cli), "Photos");
+        });
+    }
+
+    /// Listing only reads: a computer without a vault gets none, and an
+    /// accounts database from an older build is not upgraded.
+    #[test]
+    fn checkpoints_list_creates_and_upgrades_nothing() {
+        in_checkpoint_list_child("checkpoints_list_creates_and_upgrades_nothing", || {
+            use ftp_client_gui_lib::credential_store::CredentialStore;
+            use ftp_client_gui_lib::user_partitions as up;
+            let cli = checkpoint_list_cli();
+            let error = profiles_to_name_checkpoints(&cli).unwrap_err();
+            assert!(error.contains("no vault"), "{error}");
+            assert!(!CredentialStore::vault_exists());
+            assert!(!up::cli_db_path().unwrap().exists());
+
+            drop(open_vault(&cli).expect("open CLI test vault"));
+            let conn = rusqlite::Connection::open(up::cli_db_path().unwrap()).unwrap();
+            let changed = conn
+                .execute(
+                    "UPDATE global_state SET value = '4' WHERE key = 'schema_version'",
+                    [],
+                )
+                .unwrap();
+            assert_eq!(changed, 1);
+            profiles_to_name_checkpoints(&cli).expect("an older list is still readable");
+            let version: String = conn
+                .query_row(
+                    "SELECT value FROM global_state WHERE key = 'schema_version'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(version, "4");
+        });
+    }
+
+    /// A vault whose key is still on disk: listing opens it from there. The
+    /// key file and the vault stay as they are, no file appears, and the key
+    /// is not moved to the system keyring.
+    #[test]
+    fn checkpoints_list_leaves_an_on_disk_vault_key_where_it_is() {
+        in_checkpoint_list_child(
+            "checkpoints_list_leaves_an_on_disk_vault_key_where_it_is",
+            || {
+                use ftp_client_gui_lib::credential_store::CredentialStore;
+                use ftp_client_gui_lib::user_partitions as up;
+                let cli = checkpoint_list_cli();
+                // vault.key in the old format: magic, version, mode 0, the
+                // passphrase, two bytes of padding.
+                let folder = up::cli_db_path().unwrap().parent().unwrap().to_path_buf();
+                std::fs::create_dir_all(&folder).unwrap();
+                let key = [&b"AEROVKEY\x02\x00"[..], &[29u8; 64], &[0, 0]].concat();
+                std::fs::write(folder.join("vault.key"), &key).unwrap();
+                // Creates vault.db for that key; the keyring is not used.
+                CredentialStore::unlock_auto_keyring_with_totp(None).unwrap();
+                let store = CredentialStore::from_cache().unwrap();
+                store
+                    .store(
+                        "config_server_profiles",
+                        r#"[{"id":"srv-old","name":"Old vault"}]"#,
+                    )
+                    .unwrap();
+                drop(store);
+                CredentialStore::lock();
+                assert!(CredentialStore::from_cache().is_none());
+
+                let files = || -> std::collections::BTreeMap<_, _> {
+                    std::fs::read_dir(&folder)
+                        .unwrap()
+                        .map(|entry| {
+                            let path = entry.unwrap().path();
+                            let bytes = std::fs::read(&path).ok();
+                            (path, bytes)
+                        })
+                        .collect()
+                };
+                let before = files();
+                let listed = profiles_to_name_checkpoints(&cli).unwrap();
+                assert_eq!(listed[0]["name"], "Old vault");
+                assert!(before == files(), "listing changed the vault folder");
+                assert!(std::fs::read(folder.join("vault.key")).unwrap() == key);
+            },
+        );
+    }
+
+    /// A vault with a second factor, opened by itself or by a master password:
+    /// listing reads no names and leaves the code in the environment unused.
+    /// The command it was given for can still open the vault with it, and a
+    /// wrong one is not counted.
+    #[test]
+    fn checkpoints_list_does_not_use_a_second_factor_code() {
+        in_checkpoint_list_child("checkpoints_list_does_not_use_a_second_factor_code", || {
+            use ftp_client_gui_lib::credential_store::CredentialStore;
+            use ftp_client_gui_lib::user_partitions as up;
+            const SECRET: &[u8] = b"twenty-byte-secret!!";
+            const PASSWORD: &str = "listing-master-password";
+            let folder = up::cli_db_path().unwrap().parent().unwrap().to_path_buf();
+            std::fs::create_dir_all(&folder).unwrap();
+            let key_file = [&b"AEROVKEY\x02\x00"[..], &[29u8; 64], &[0, 0]].concat();
+            std::fs::write(folder.join("vault.key"), &key_file).unwrap();
+            CredentialStore::unlock_auto_keyring_with_totp(None).unwrap();
+            CredentialStore::from_cache()
+                .unwrap()
+                .store(
+                    "config_server_profiles",
+                    r#"[{"id":"srv","name":"Photos"}]"#,
+                )
+                .unwrap();
+            CredentialStore::lock();
+
+            // The second factor, stored as Settings stores it.
+            let encoded = totp_rs::Secret::Raw(SECRET.to_vec())
+                .to_encoded()
+                .to_string();
+            let mut key = [0u8; 32];
+            hkdf::Hkdf::<sha2::Sha256>::new(None, &[29u8; 64])
+                .expand(b"aeroftp-vault-v2", &mut key)
+                .unwrap();
+            let nonce = [7u8; 12];
+            let data = {
+                use aes_gcm::{aead::Aead, KeyInit};
+                aes_gcm::Aes256Gcm::new(&key.into())
+                    .encrypt(&nonce.into(), encoded.as_bytes())
+                    .unwrap()
+            };
+            let path = folder.join("vault.db");
+            let mut vault: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            vault["entries"]["totp_secret"] =
+                serde_json::json!({"nonce": nonce.to_vec(), "data": data});
+            std::fs::write(&path, serde_json::to_vec(&vault).unwrap()).unwrap();
+            let code = totp_rs::TOTP::new(
+                totp_rs::Algorithm::SHA1,
+                6,
+                1,
+                30,
+                SECRET.to_vec(),
+                None,
+                "test".into(),
+            )
+            .unwrap()
+            .generate_current()
+            .unwrap();
+            let wrong = if code == "000000" { "111111" } else { "000000" };
+
+            let mut cli = checkpoint_list_cli();
+            for master in [false, true] {
+                if master {
+                    CredentialStore::enable_master_password(PASSWORD).unwrap();
+                    CredentialStore::lock();
+                    cli.master_password = Some(PASSWORD.into());
+                }
+                let files = || {
+                    ["vault.key", "vault.db"].map(|name| std::fs::read(folder.join(name)).unwrap())
+                };
+                let before = files();
+                for given in [code.as_str(), wrong] {
+                    std::env::set_var("AEROFTP_TOTP_CODE", given);
+                    let error = profiles_to_name_checkpoints(&cli).unwrap_err();
+                    assert!(error.contains("second factor"), "{master} {error}");
+                    assert!(CredentialStore::from_cache().is_none());
+                    assert!(before == files(), "listing wrote to the vault ({master})");
+                }
+                std::env::remove_var("AEROFTP_TOTP_CODE");
+            }
+            CredentialStore::unlock_with_master(PASSWORD, Some(&code))
+                .expect("the code is still good for the command it was meant for");
+        });
+    }
+
+    /// Names and server labels are printed without their control characters.
+    #[test]
+    fn checkpoints_list_prints_no_control_characters() {
+        use ftp_client_gui_lib::transfer_dag as dag;
+        let id = dag::CheckpointDestinationIdentity {
+            provider: "Web\u{1b}[2KDav".into(),
+            protocol: "web\rdavs".into(),
+            host: "nas\u{1b}[1A.example".into(),
+            account: "me\n\u{7}\u{9b}2J".into(),
+            remote_path: "/a".into(),
+        };
+        let row = checkpoint_row(&test_cli(), None, &id, 3);
+        assert!(!row.chars().any(char::is_control), "{row:?}");
+        for text in ["WebDav", "webdavs", "nas.example", "me"] {
+            assert!(row.contains(text), "{row:?}");
+        }
     }
 
     /// T4 / F2: a CLI connect of a profile whose stored answer is "present"

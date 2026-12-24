@@ -40,6 +40,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::process::Command;
 use tracing_subscriber::fmt::MakeWriter;
 
+#[path = "support/log_capture.rs"]
+mod log_capture;
+
 /// Path to the bundled fixture directory (relative to workspace root).
 fn fixture_dir() -> PathBuf {
     // CARGO_MANIFEST_DIR == src-tauri/
@@ -372,7 +375,7 @@ fn capture_tracing_logs() -> (Arc<Mutex<Vec<u8>>>, tracing::subscriber::DefaultG
         .without_time()
         .finish();
 
-    (buf, tracing::subscriber::set_default(subscriber))
+    (buf, log_capture::set_default(subscriber))
 }
 
 fn captured_text(buf: &Arc<Mutex<Vec<u8>>>) -> String {

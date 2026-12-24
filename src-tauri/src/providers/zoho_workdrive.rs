@@ -11928,10 +11928,7 @@ mod tests {
                     .with_max_level(tracing::Level::DEBUG)
                     .with_writer(capture.clone())
                     .finish();
-                let _guard = tracing::subscriber::set_default(subscriber);
-                // Another test thread can cache these callsites' interest while
-                // no subscriber of its own wants them: read it again for this one.
-                tracing::callsite::rebuild_interest_cache();
+                let _guard = crate::log_capture::set_default(subscriber);
                 let options = ShareLinkOptions {
                     password: Some("ECHO-PW".into()),
                     ..Default::default()

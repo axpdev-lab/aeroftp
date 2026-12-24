@@ -24472,14 +24472,11 @@ mod tests {
             .with_ansi(false)
             .with_writer(move || sink.clone())
             .finish();
-        (tracing::subscriber::set_default(subscriber), buffer)
+        (crate::log_capture::set_default(subscriber), buffer)
     }
 
     /// What was logged: the fmt layer's output, plus every line the IPC
-    /// boundary wrote to the log on this thread (`sync::IPC_LOG_LINES`). The
-    /// second is what the assertions rely on: in a parallel run a thread's
-    /// own subscriber can miss an event whose callsite interest another
-    /// thread cached.
+    /// boundary wrote to the log on this thread (`sync::IPC_LOG_LINES`).
     fn logged(buffer: &std::sync::Mutex<Vec<u8>>) -> String {
         let mut text = String::from_utf8_lossy(&buffer.lock().unwrap()).into_owned();
         crate::sync::IPC_LOG_LINES.with(|lines| {
@@ -24637,10 +24634,9 @@ mod tests {
         assert!(raw.text().contains(SECRETS[1]));
     }
 
-    /// The tracing event itself, as a subscriber receives it: in a child
-    /// process with this test alone on one thread, so no other test's
-    /// subscriber has decided the callsite's interest first. The event names
-    /// the command and the kind, and holds none of the server's text.
+    /// The tracing event itself, as a subscriber receives it, in a child
+    /// process with this test alone. The event names the command and the kind,
+    /// and holds none of the server's text.
     #[test]
     fn the_logged_tracing_event_of_a_command_error_holds_no_server_text() {
         if !crate::provider_commands::isolated_account_fixture::in_isolated_child(
@@ -24649,7 +24645,6 @@ mod tests {
             return;
         }
         let (guard, buffer) = capture_logs();
-        tracing::callsite::rebuild_interest_cache();
         let returned =
             ipc_result::<(), String>("provider_delete_file", Err(LEAKED.into())).unwrap_err();
         drop(guard);

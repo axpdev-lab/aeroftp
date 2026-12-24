@@ -272,6 +272,18 @@ pub(crate) fn set_test_data_root(path: Option<PathBuf>) -> Option<PathBuf> {
     std::mem::replace(&mut *guard, path)
 }
 
+/// The legacy tree an installed build would still have to merge into the test
+/// data root: [`cli_app_config_dir`] merges it when it is asked.
+#[cfg(test)]
+static TEST_PENDING_LEGACY: std::sync::RwLock<Option<PathBuf>> = std::sync::RwLock::new(None);
+
+#[cfg(test)]
+pub(crate) fn set_test_pending_legacy(path: Option<PathBuf>) {
+    *TEST_PENDING_LEGACY
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = path;
+}
+
 #[cfg(test)]
 fn test_data_root_override() -> Option<PathBuf> {
     TEST_DATA_ROOT
@@ -811,12 +823,17 @@ pub fn credential_store_dir() -> Option<PathBuf> {
 pub fn cli_app_config_dir() -> Option<PathBuf> {
     let dir = aeroftp_data_root()?;
     #[cfg(test)]
-    let skip_migration = test_data_root_override().is_some();
-    #[cfg(not(test))]
-    let skip_migration = false;
-    if !skip_migration {
-        migrate_legacy_app_config_dir(legacy_app_config_dir(), &dir);
+    if test_data_root_override().is_some() {
+        let pending = TEST_PENDING_LEGACY
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(legacy_dir) = pending {
+            merge_legacy_config_and_log(&legacy_dir, &dir);
+        }
+        return Some(dir);
     }
+    migrate_legacy_app_config_dir(legacy_app_config_dir(), &dir);
     Some(dir)
 }
 
@@ -2243,7 +2260,7 @@ mod tests {
             .with_ansi(false)
             .with_writer(move || CaptureWriter(sink.clone()))
             .finish();
-        tracing::subscriber::with_default(subscriber, || {
+        crate::log_capture::with_default(subscriber, || {
             merge_legacy_config_and_log(legacy, current)
         });
         let bytes = buf.lock().unwrap().clone();

@@ -6,7 +6,7 @@
         "enHash is the SHA-256 of the flattened current en.json. Change English and run --write in the same commit.",
         "A value listed here fails the gate when a locale still equals it and the current English does not."
     ],
-    "enHash": "42a27940a0c6328bd04f5750d336b1608d4dd1ac874eb548d5fac248ddda1ac5",
+    "enHash": "3ef8606f71a6b04bb62f10142b50ab4a32853080ab324a4479dd23ed87d03d63",
     "former": {
         "about.aiCredits": [
             "AI: Claude Opus 4.5 + support models"
@@ -656,9 +656,6 @@
         "settings.bridgeImportDesc": [
             "Import profiles from rclone, WinSCP, or FileZilla"
         ],
-        "settings.cloudProviderDesc": [
-            "Configure cloud storage providers. AeroCloud uses your FTP server, OAuth2 providers need API credentials."
-        ],
         "settings.confirmPassword": [
             "Confirm password"
         ],
@@ -706,6 +703,9 @@
         ],
         "settings.privacyRespect": [
             "AeroFTP respects your privacy. We collect minimal data to improve the application."
+        ],
+        "settings.resumeUnknownS3": [
+            "S3 server that none of your saved profiles uses"
         ],
         "settings.startMinimizedOnAutostartDesc": [
             "Hide the main window on autostart launch. AeroFTP keeps running in the system tray — open it from the tray icon when you need it."

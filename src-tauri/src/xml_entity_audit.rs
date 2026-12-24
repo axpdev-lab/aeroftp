@@ -42,7 +42,7 @@ const ALLOWED: &[(&str, &str, &str)] = &[];
 /// `source` with comments, string and char literals blanked to spaces, so a
 /// comment or a string naming `Event::GeneralRef` neither hides nor fakes an
 /// arm. Byte offsets and line breaks are kept.
-fn code_only(source: &str) -> String {
+pub(crate) fn code_only(source: &str) -> String {
     let bytes = source.as_bytes();
     let mut out = bytes.to_vec();
     let mut i = 0;

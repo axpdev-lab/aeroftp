@@ -4529,7 +4529,7 @@ mod s3_endpoint_port_tests {
             .with_max_level(tracing::Level::DEBUG)
             .with_writer(capture.clone())
             .finish();
-        let _guard = tracing::subscriber::set_default(subscriber);
+        let _guard = crate::log_capture::set_default(subscriber);
         let mut extra = std::collections::HashMap::new();
         extra.insert(
             "endpoint".to_string(),

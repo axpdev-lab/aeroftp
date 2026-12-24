@@ -1,10 +1,7 @@
 //! No log line of a `SITE` exchange carries its arguments or the reply text.
 //!
 //! `SITE ADDUSER` and `SITE CHPASS` carry passwords, and glFTPd replies name
-//! users and IP masks. This guard lives in its own test binary on purpose: it
-//! captures with a thread-scoped subscriber, and `tracing` caches whether a
-//! call site is enabled across threads, so a test running in parallel in the
-//! same binary can make the capture miss the very lines it must inspect.
+//! users and IP masks.
 
 use std::sync::{Arc, Mutex};
 
@@ -13,6 +10,9 @@ use ftp_client_gui_lib::providers::types::{FtpConfig, FtpTlsMode};
 use ftp_client_gui_lib::providers::{FtpProvider, StorageProvider};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
+
+#[path = "support/log_capture.rs"]
+mod log_capture;
 
 const SECRET: &str = "t8-sentinel-password";
 const REPLY_SECRET: &str = "t8-reply-ident";
@@ -98,7 +98,7 @@ async fn no_log_line_carries_an_argument_or_the_reply_text() {
         .with_ansi(false)
         .with_writer(capture.clone())
         .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let _guard = log_capture::set_default(subscriber);
     let quick = SiteOptions::with_reply_timeout_secs(1);
 
     let mut answering = provider_answering(Some(format!(

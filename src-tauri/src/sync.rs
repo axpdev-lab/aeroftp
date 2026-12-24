@@ -16654,7 +16654,7 @@ mod profile_history_tests {
             opened: "/".to_string(),
             before_probe: "/".to_string(),
         };
-        tracing::subscriber::with_default(subscriber, || {
+        crate::log_capture::with_default(subscriber, || {
             assert!(bind_index_to_dav_folder(Some(index.clone()), Some(&root)).is_none());
             assert!(bind_index_to_target(Some(index), "target-b").is_none());
         });

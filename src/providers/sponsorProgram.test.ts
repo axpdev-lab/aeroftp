@@ -18,8 +18,8 @@ describe('a provider that sponsors AeroFTP', () => {
     });
 
     it('is disclosed whether or not the direct-contact line is shown', () => {
-        // contactVerified comes and goes on its own (see neon-s3 in the
-        // registry), so neither line may be gated on the other.
+        // contactVerified comes and goes on its own, so neither line may be
+        // gated on the other.
         const code = withoutComments(screenSource).replace(/\s+/g, ' ');
         expect(code).toContain('{disclaimerProvider?.sponsorProgram && ( <p');
         expect(code).toContain('{isContact && ( <p');
