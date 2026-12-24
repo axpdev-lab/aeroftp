@@ -13,8 +13,12 @@ Enforces GitHub Actions cache quota constraints (tracker Requested 76):
 5. Windows workflows purge transient whisper-rs-sys build artifacts before
    cache save to prevent packaging transient C++ build trees.
 6. All workflow YAML files exist and are readable with valid job structure.
+7. The two heaviest Linux builds (coverage in cli-smoke.yml, linux-validate in
+   build.yml) run under with-memory-cap.sh, and coverage keeps the guard's
+   floor on available memory and its 12G of extra swap.
 
-Read as text, except the publish-series test, which reads the Linux matrix
+Read as text, except the memory cap tests, which read their steps by parsed
+YAML key, and the publish-series test, which reads the Linux matrix
 entry, the publish job runner and its AppImage source series by parsed YAML
 key, with a strict loader that rejects duplicate keys, and fails clearly when
 PyYAML is unavailable instead of falling back to key order or regex.
@@ -1316,6 +1320,48 @@ jobs:
             self.assertIn("serde-98765432", remaining_crates)
             for c in remaining_crates:
                 self.assertFalse(c.startswith("whisper-rs-sys-"))
+
+
+def shell_commands(run):
+    """The commands of a run script: comments dropped, continued lines joined."""
+    lines = [line for line in run.split("\n") if not line.strip().startswith("#")]
+    joined = "\n".join(lines).replace("\\\n", " ")
+    return [" ".join(line.split()) for line in joined.split("\n") if line.strip()]
+
+
+class TestMemoryCapPolicy(unittest.TestCase):
+    """Without these settings the builds starve the runner, and its log is lost."""
+
+    CAP = "../.github/scripts/with-memory-cap.sh "
+
+    def step(self, workflow, job, name):
+        parsed = load_parsed_yaml((WORKFLOWS_DIR / workflow).read_text(encoding="utf-8"), workflow)
+        return find_parsed_step(parsed["jobs"][job]["steps"], name, workflow)
+
+    def assert_capped(self, step, build):
+        found = [c for c in shell_commands(step["run"]) if build in c]
+        self.assertEqual(len(found), 1, f"expected one command with {build!r}, found {found}")
+        self.assertTrue(found[0].startswith(self.CAP), f"not under the memory cap: {found[0]}")
+
+    def test_the_coverage_build_runs_under_the_cap(self):
+        step = self.step("cli-smoke.yml", "coverage", "Generate coverage")
+        self.assert_capped(step, "cargo llvm-cov --no-report --all-targets -- --list")
+
+    def test_the_linux_validate_test_build_runs_under_the_cap(self):
+        step = self.step("build.yml", "linux-validate", "Compile all Rust tests")
+        self.assert_capped(step, "cargo test --locked --no-run")
+
+    def test_the_coverage_guard_watches_available_memory(self):
+        step = self.step("cli-smoke.yml", "coverage", "Generate coverage")
+        self.assertIn(
+            "GUARD_RAM_FLOOR_MB=1000 ../.github/scripts/ci-resource-guard.sh &",
+            shell_commands(step["run"]),
+        )
+
+    def test_coverage_adds_12g_of_swap(self):
+        step = self.step("cli-smoke.yml", "coverage", "Add swap")
+        self.assertEqual(step["uses"], "./.github/actions/add-swap")
+        self.assertEqual(step.get("with", {}).get("size"), "12G")
 
 
 class TestAppImageDependencyResolver(unittest.TestCase):
