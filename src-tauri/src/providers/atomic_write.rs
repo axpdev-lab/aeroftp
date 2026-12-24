@@ -1170,10 +1170,14 @@ mod hand_over_hook {
 /// when asked not to (which is why Cargo skips it there too); and on other
 /// Unix systems a mount's kind is not read, so a share there could be either.
 /// In all those places, and where the filesystem cannot lock at all (some
-/// FUSE and VM shared folders), the temporary stays unlocked and is handled as
-/// before these locks. Locks are per machine: two machines writing one path on
-/// a shared mount (sshfs, NFS or SMB) do not see each other's.
+/// FUSE and VM shared folders), the temporary stays unlocked and its writer
+/// reserves its name instead ([`super::temp_reservation`]): one found there is
+/// live while its name is reserved, and stale otherwise. Both are per machine:
+/// two machines writing one path on a shared mount (sshfs, NFS or SMB) do not
+/// see each other's, so a writer looks at its temporary once more before it
+/// publishes it ([`ClaimedWriter::may_publish`]).
 pub(crate) mod temp_claim {
+    use super::super::temp_reservation::{self, Reservation};
     use std::io::{Error, ErrorKind, Result};
     use std::path::Path;
 
@@ -1205,13 +1209,16 @@ pub(crate) mod temp_claim {
         /// Always present: taken only by [`Self::into_parts`].
         file: Option<std::fs::File>,
         locked: bool,
+        /// Where the file takes no lock.
+        reserved: Option<Reservation>,
     }
 
     impl Claimed {
-        fn new(file: std::fs::File, locked: bool) -> Self {
+        fn new(file: std::fs::File, locked: bool, reserved: Option<Reservation>) -> Self {
             Self {
                 file: Some(file),
                 locked,
+                reserved,
             }
         }
 
@@ -1228,11 +1235,11 @@ pub(crate) mod temp_claim {
             self.locked
         }
 
-        /// The file and whether its claim took a lock, for a holder that ends
-        /// the claim itself.
-        pub(crate) fn into_parts(mut self) -> (std::fs::File, bool) {
+        /// The file, whether its claim took a lock, and the reservation it has
+        /// otherwise, for a holder that ends the claim itself.
+        pub(crate) fn into_parts(mut self) -> (std::fs::File, bool, Option<Reservation>) {
             let file = self.file.take().expect("a claim keeps its file");
-            (file, self.locked)
+            (file, self.locked, self.reserved.take())
         }
     }
 
@@ -1250,21 +1257,36 @@ pub(crate) mod temp_claim {
         create_with(temp, try_lock)
     }
 
+    /// Reserve the name `temp` for a writer that does not claim its file
+    /// itself (the delta writer, a segmented run on Windows): refused while
+    /// another writer has it.
+    pub(crate) fn reserve(temp: &Path) -> Result<Reservation> {
+        temp_reservation::reserve(temp)?.ok_or_else(|| in_use(temp))
+    }
+
     /// Open the temporary at `temp` to go on writing it (a resume), and claim
     /// it: refused while another writer holds it.
     pub(crate) fn open_to_append(temp: &Path) -> Result<Claimed> {
+        let uses_locks = locks_usable(temp);
+        let mut reserved = if uses_locks {
+            None
+        } else {
+            Some(reserve(temp)?)
+        };
         let file = std::fs::OpenOptions::new()
             .append(true)
             .open(temp)
             .map_err(|e| name_too_long(e, temp))?;
-        let locked = claim(&file, temp, try_lock)?;
-        Ok(Claimed::new(file, locked))
+        let locked = uses_locks && claim(&file, temp, try_lock)?;
+        if !locked && reserved.is_none() {
+            reserved = Some(reserve(temp)?);
+        }
+        Ok(Claimed::new(file, locked, reserved))
     }
 
     /// Create the temporary of a download that starts over (a fresh resumable
-    /// part, a segmented run): a stale one is replaced, a live one refused;
-    /// where the locks are not used, one found there is discarded, as before
-    /// them.
+    /// part, a segmented run): as [`create`], and one nobody is known to write
+    /// is discarded also where other processes cannot be asked.
     pub(crate) fn create_fresh(temp: &Path) -> Result<Claimed> {
         create_fresh_with(temp, try_lock, locks_usable)
     }
@@ -1274,30 +1296,13 @@ pub(crate) mod temp_claim {
         lock: impl Fn(&std::fs::File) -> std::result::Result<(), std::fs::TryLockError>,
         usable: impl Fn(&Path) -> bool,
     ) -> Result<Claimed> {
-        if usable(temp) {
-            return create_with(temp, lock);
-        }
-        // Where nothing can tell a live writer's part from a stale one, the
-        // part is discarded and created again, as before these locks: the one
-        // an interrupted resumable download keeps would otherwise fail every
-        // later fresh download of the file until removed by hand. A file open
-        // elsewhere on Windows cannot be removed, and the create then fails.
-        if let Err(e) = std::fs::remove_file(temp) {
-            if e.kind() != ErrorKind::NotFound {
-                tracing::debug!("could not discard {}: {e}", temp.display());
-            }
-        }
-        let file = std::fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(temp)
-            .map_err(|e| name_too_long(e, temp))?;
-        Ok(Claimed::new(file, false))
+        create_claimed(temp, lock, usable(temp), true)
     }
 
     /// Remove the temporary at `temp` unless a live writer holds it: a stale
     /// one is removed while this call holds its lock, a live one is refused.
-    /// Where locks are not used it is removed by name, as before them.
+    /// Where locks are not used it is removed by name, while this call has that
+    /// name reserved.
     pub(crate) fn remove_unless_live(temp: &Path) -> Result<()> {
         remove_unless_live_then(temp, || {})
     }
@@ -1337,6 +1342,10 @@ pub(crate) mod temp_claim {
             Ok(Found::Kept) => Ok(false),
             Ok(Found::Live) => Err(in_use(temp)),
             Ok(Found::Unknown) => {
+                let _reserved = match reserve(temp) {
+                    Err(gone) if gone.kind() == ErrorKind::NotFound => return Ok(true),
+                    reserved => reserved?,
+                };
                 if !before() {
                     return Ok(false);
                 }
@@ -1401,6 +1410,24 @@ pub(crate) mod temp_claim {
         temp: &Path,
         lock: impl Fn(&std::fs::File) -> std::result::Result<(), std::fs::TryLockError>,
     ) -> Result<Claimed> {
+        create_claimed(temp, lock, locks_usable(temp), false)
+    }
+
+    /// Create the temporary at `temp`, locked where that works (`uses_locks`
+    /// says whether to try) and its name reserved otherwise. `starts_over`
+    /// discards one found there that this process does not write, also where
+    /// nothing says whether another process does.
+    fn create_claimed(
+        temp: &Path,
+        lock: impl Fn(&std::fs::File) -> std::result::Result<(), std::fs::TryLockError>,
+        uses_locks: bool,
+        starts_over: bool,
+    ) -> Result<Claimed> {
+        let mut reserved = if uses_locks {
+            None
+        } else {
+            Some(reserve(temp)?)
+        };
         let mut probed = false;
         loop {
             match std::fs::OpenOptions::new()
@@ -1409,20 +1436,35 @@ pub(crate) mod temp_claim {
                 .open(temp)
             {
                 Ok(file) => {
-                    // A lock this filesystem cannot take keeps the file, as
-                    // before these locks: the file this call made is never
-                    // left behind by a failed claim.
-                    let locked = claim(&file, temp, &lock)?;
-                    return Ok(Claimed::new(file, locked));
+                    // A lock this filesystem cannot take keeps the file: the
+                    // file this call made is never left behind by a failed
+                    // lock.
+                    let locked = uses_locks && claim(&file, temp, &lock)?;
+                    if !locked && reserved.is_none() {
+                        reserved = Some(reserve(temp)?);
+                    }
+                    return Ok(Claimed::new(file, locked, reserved));
                 }
                 Err(taken) if taken.kind() == ErrorKind::AlreadyExists && !probed => {
                     probed = true;
-                    match take_if_stale(temp, &lock, &mut || true) {
+                    let found = if uses_locks {
+                        take_if_stale(temp, &lock, &mut || true)
+                    } else {
+                        Ok(Found::Unknown)
+                    };
+                    match found {
                         Ok(Found::Stale) => continue,
                         // Not asked for here.
                         Ok(Found::Kept) => return Err(in_use(temp)),
                         Ok(Found::Live) => return Err(in_use(temp)),
-                        Ok(Found::Unknown) => return Err(cannot_tell(temp)),
+                        Ok(Found::Unknown) => {
+                            let ours = match reserved.take() {
+                                Some(ours) => ours,
+                                None => reserve(temp)?,
+                            };
+                            discard_leftover(temp, starts_over || ours.excludes_other_processes())?;
+                            reserved = Some(ours);
+                        }
                         // The other writer committed or removed it meanwhile.
                         Err(gone) if gone.kind() == ErrorKind::NotFound => continue,
                         Err(e) => return Err(e),
@@ -1431,6 +1473,25 @@ pub(crate) mod temp_claim {
                 Err(taken) if taken.kind() == ErrorKind::AlreadyExists => return Err(in_use(temp)),
                 Err(e) => return Err(name_too_long(e, temp)),
             }
+        }
+    }
+
+    /// Remove what is at `temp`, whose name this call has reserved: a link, as
+    /// a link, and a file if `nobody_writes_it`. Anything else is refused.
+    fn discard_leftover(temp: &Path, nobody_writes_it: bool) -> Result<()> {
+        let kind = match std::fs::symlink_metadata(temp) {
+            Err(gone) if gone.kind() == ErrorKind::NotFound => return Ok(()),
+            found => found?.file_type(),
+        };
+        if kind.is_symlink() {
+            return remove_leftover_link(temp);
+        }
+        if !kind.is_file() || !nobody_writes_it {
+            return Err(cannot_tell(temp));
+        }
+        match std::fs::remove_file(temp) {
+            Err(gone) if gone.kind() == ErrorKind::NotFound => Ok(()),
+            removed => removed,
         }
     }
 
@@ -1823,8 +1884,49 @@ pub(crate) mod temp_claim {
     }
 
     /// Whether locks are used at all where `path` lives (see the module doc).
+    pub(crate) fn locks_usable(path: &Path) -> bool {
+        #[cfg(test)]
+        if NoLocksUnder::covers(path) {
+            return false;
+        }
+        locks_usable_there(path)
+    }
+
+    /// A folder of a test that plays a disk where the locks are not used,
+    /// until this is dropped. By folder and not by thread: the writers claim
+    /// their temporary on a thread of the pool.
+    #[cfg(test)]
+    pub(crate) struct NoLocksUnder(std::path::PathBuf);
+
+    #[cfg(test)]
+    static NO_LOCKS_UNDER: std::sync::Mutex<Vec<std::path::PathBuf>> =
+        std::sync::Mutex::new(Vec::new());
+
+    #[cfg(test)]
+    impl NoLocksUnder {
+        pub(crate) fn new(folder: &Path) -> Self {
+            NO_LOCKS_UNDER.lock().unwrap().push(folder.to_path_buf());
+            Self(folder.to_path_buf())
+        }
+
+        fn covers(path: &Path) -> bool {
+            let folders = NO_LOCKS_UNDER.lock().unwrap();
+            folders.iter().any(|folder| path.starts_with(folder))
+        }
+    }
+
+    #[cfg(test)]
+    impl Drop for NoLocksUnder {
+        fn drop(&mut self) {
+            let mut folders = NO_LOCKS_UNDER.lock().unwrap();
+            if let Some(at) = folders.iter().position(|folder| *folder == self.0) {
+                folders.remove(at);
+            }
+        }
+    }
+
     #[cfg(target_os = "linux")]
-    fn locks_usable(path: &Path) -> bool {
+    fn locks_usable_there(path: &Path) -> bool {
         use std::os::unix::ffi::OsStrExt;
         let Ok(dir) = std::ffi::CString::new(folder_of(path).as_os_str().as_bytes()) else {
             return false;
@@ -1866,12 +1968,12 @@ pub(crate) mod temp_claim {
     /// turn the lock into a mandatory one (macOS smbfs maps flock onto SMB
     /// locks), so the temporaries go unlocked, as before these locks.
     #[cfg(all(unix, not(target_os = "linux")))]
-    fn locks_usable(_path: &Path) -> bool {
+    fn locks_usable_there(_path: &Path) -> bool {
         false
     }
 
     #[cfg(not(unix))]
-    fn locks_usable(_path: &Path) -> bool {
+    fn locks_usable_there(_path: &Path) -> bool {
         false
     }
 
@@ -2161,21 +2263,45 @@ pub(crate) mod temp_claim {
         /// Verification of round 4 of #951 (F1): a filesystem that cannot
         /// lock (some SMB, FUSE and VM shared folders) failed the create after
         /// it had made the file, and the empty temporary it left failed every
-        /// later download of the file for good. The file stays, unlocked, and
-        /// the writer goes on; a temporary found there is never taken.
+        /// later download of the file for good. The writer goes on unlocked,
+        /// its name reserved: only a temporary nobody writes is taken.
         #[test]
-        fn a_filesystem_without_locks_writes_as_before() {
+        fn a_filesystem_without_locks_replaces_only_a_leftover() {
             let dir = tempfile::tempdir().unwrap();
             let temp = dir.path().join("f.bin.aerotmp");
-            let file = create_with(&temp, failing_lock).expect("the create must go on unlocked");
-            drop(file);
-            let again = create_with(&temp, failing_lock);
+            let live = create_with(&temp, failing_lock).expect("the create must go on unlocked");
             assert_eq!(
-                again.err().map(|e| e.kind()),
+                create_with(&temp, failing_lock).err().map(|e| e.kind()),
                 Some(ErrorKind::AlreadyExists),
-                "a temporary found where locks do not work was taken"
+                "a live writer's temporary was taken"
             );
-            assert!(temp.exists());
+            drop(live);
+            std::fs::write(&temp, b"a leftover").unwrap();
+            let next = create_with(&temp, failing_lock);
+            assert!(next.is_ok(), "refused over a leftover: {:?}", next.err());
+            assert_eq!(std::fs::read(&temp).unwrap(), b"");
+        }
+
+        /// Where not even the reservation says whether another process writes
+        /// a temporary, it is refused as before; a link never is one.
+        #[test]
+        fn a_temporary_nobody_can_tell_about_is_kept() {
+            let dir = tempfile::tempdir().unwrap();
+            let temp = dir.path().join("f.bin.aerotmp");
+            std::fs::write(&temp, b"maybe live").unwrap();
+            assert_eq!(
+                discard_leftover(&temp, false).err().map(|e| e.kind()),
+                Some(ErrorKind::AlreadyExists)
+            );
+            assert_eq!(std::fs::read(&temp).unwrap(), b"maybe live");
+            discard_leftover(&temp, true).unwrap();
+            assert!(!temp.exists());
+            let elsewhere = dir.path().join("elsewhere");
+            std::fs::write(&elsewhere, b"kept").unwrap();
+            std::os::unix::fs::symlink(&elsewhere, &temp).unwrap();
+            discard_leftover(&temp, false).expect("a leftover link was refused");
+            assert!(std::fs::symlink_metadata(&temp).is_err());
+            assert_eq!(std::fs::read(&elsewhere).unwrap(), b"kept");
         }
 
         /// F3: a name that no longer points at the file a handle has open is
@@ -2361,14 +2487,10 @@ fn remove_record_of(temp: &Path) {
 async fn claimed(
     claim: impl FnOnce() -> std::io::Result<temp_claim::Claimed> + Send + 'static,
 ) -> std::io::Result<ClaimedWriter> {
-    let (file, locked) = tokio::task::spawn_blocking(claim)
+    let claim = tokio::task::spawn_blocking(claim)
         .await
-        .map_err(std::io::Error::other)??
-        .into_parts();
-    Ok(ClaimedWriter {
-        file: Some(fs::File::from_std(file)),
-        locked,
-    })
+        .map_err(std::io::Error::other)??;
+    Ok(ClaimedWriter::of(claim))
 }
 
 /// Create the temporary of a download that starts now and claim it, off the
@@ -2377,8 +2499,6 @@ async fn claimed(
 ///
 /// A download dropped meanwhile does not stop this work, and has no writer yet
 /// that would remove the file: [`NewTemp`] owns it from the moment it exists.
-/// Where locks are not used, a file left there would refuse every later
-/// download of the same name.
 async fn claimed_new(
     temp: &Path,
     record: &Path,
@@ -2401,8 +2521,8 @@ async fn claimed_new(
 }
 
 /// A temporary just created, before the writer that takes it over: dropped, it
-/// removes the file, still claimed. Where locks are not used a later download
-/// can have put its own at that name: that one, and its record, stay.
+/// removes the file, still claimed. A download on another computer that shares
+/// the disk can have put its own at that name: that one, and its record, stay.
 struct NewTemp {
     /// Always present: taken only by [`Self::into_writer`].
     claim: Option<temp_claim::Claimed>,
@@ -2411,7 +2531,7 @@ struct NewTemp {
 
 impl NewTemp {
     /// Whether the name is another download's by now. A volume that does not
-    /// say leaves it this one's: a file left there would refuse the next one.
+    /// say leaves it this one's, whose claim still holds it.
     /// One that gives a file another number at every look reads as replaced, and
     /// nothing is removed on the word of it.
     fn is_replaced(&self) -> bool {
@@ -2434,11 +2554,7 @@ impl NewTemp {
 
     fn into_writer(mut self) -> ClaimedWriter {
         let claim = self.claim.take().expect("a new temporary keeps its claim");
-        let (file, locked) = claim.into_parts();
-        ClaimedWriter {
-            file: Some(fs::File::from_std(file)),
-            locked,
-        }
+        ClaimedWriter::of(claim)
     }
 }
 
@@ -2462,6 +2578,8 @@ pub(crate) struct ClaimedWriter {
     /// Always present: taken only by `Drop`.
     file: Option<fs::File>,
     locked: bool,
+    /// Where the file takes no lock: its name, reserved for as long.
+    reserved: Option<super::temp_reservation::Reservation>,
 }
 
 impl ClaimedWriter {
@@ -2470,7 +2588,77 @@ impl ClaimedWriter {
         Self {
             file: Some(file),
             locked: false,
+            reserved: None,
         }
+    }
+
+    fn of(claim: temp_claim::Claimed) -> Self {
+        let (file, locked, reserved) = claim.into_parts();
+        Self {
+            file: Some(fs::File::from_std(file)),
+            locked,
+            reserved,
+        }
+    }
+
+    /// The open file, also while a write is still landing in it.
+    fn handle(&self) -> std::io::Result<std::fs::File> {
+        #[cfg(unix)]
+        let handle = std::os::fd::AsFd::as_fd(&**self).try_clone_to_owned()?;
+        #[cfg(windows)]
+        let handle = std::os::windows::io::AsHandle::as_handle(&**self).try_clone_to_owned()?;
+        Ok(handle.into())
+    }
+
+    /// An error if the name `temp` is no longer this writer's file: a rename
+    /// would publish another download's, half written.
+    fn may_publish(&self, temp: &Path) -> std::io::Result<()> {
+        may_publish(temp, &self.handle()?)
+    }
+
+    /// Whether to remove `temp`, by its name: not in doubt.
+    fn may_remove(&self, temp: &Path) -> bool {
+        self.handle().is_ok_and(|file| may_remove(temp, &file))
+    }
+}
+
+/// See [`ClaimedWriter::may_publish`]. The claim keeps the name from the other
+/// writers of this computer; one that shares the disk does not see it, and may
+/// have taken the temporary for a leftover. The number of a file alone does not
+/// say so: some network and FUSE disks change it by themselves, and every
+/// download there would end in this error. The size and the date then decide.
+pub(crate) fn may_publish(temp: &Path, file: &std::fs::File) -> std::io::Result<()> {
+    if matches!(crate::upload_resume::path_names(temp, file), Ok(Some(true)))
+        || same_size_and_date(temp, file)
+    {
+        return Ok(());
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        format!(
+            "{} was replaced while this download was writing it, by another one of the same file; download the file again",
+            temp.display()
+        ),
+    ))
+}
+
+/// See [`ClaimedWriter::may_remove`]. A temporary left there does not stop the
+/// next download, so another number is enough to leave it.
+pub(crate) fn may_remove(temp: &Path, file: &std::fs::File) -> bool {
+    match crate::upload_resume::path_names(temp, file) {
+        Ok(Some(ours)) => ours,
+        Ok(None) | Err(_) => same_size_and_date(temp, file),
+    }
+}
+
+fn same_size_and_date(path: &Path, file: &std::fs::File) -> bool {
+    match (std::fs::symlink_metadata(path), file.metadata()) {
+        (Ok(named), Ok(held)) => {
+            named.is_file()
+                && named.len() == held.len()
+                && matches!((named.modified(), held.modified()), (Ok(a), Ok(b)) if a == b)
+        }
+        _ => false,
     }
 }
 
@@ -2716,6 +2904,7 @@ impl AtomicFile {
         super::content_check::before_publish(written, &self.final_path).await?;
 
         if !self.inplace {
+            self.file.may_publish(&self.temp_path)?;
             fs::rename(&self.temp_path, &self.final_path).await?;
         }
         self.committed = true;
@@ -2739,10 +2928,10 @@ pub async fn write_whole(final_path: &str, bytes: &[u8]) -> Result<(), std::io::
 
 impl Drop for AtomicFile {
     fn drop(&mut self) {
-        if !self.committed && !self.inplace {
-            // Best-effort cleanup of temp file (skip in inplace mode: file is the final path)
-            let temp = self.temp_path.clone();
-            let _ = std::fs::remove_file(&temp);
+        // Best-effort cleanup of temp file (skip in inplace mode: file is the
+        // final path), before the claim on its name ends with `file`.
+        if !self.committed && !self.inplace && self.file.may_remove(&self.temp_path) {
+            let _ = std::fs::remove_file(&self.temp_path);
         }
     }
 }
@@ -3162,6 +3351,7 @@ impl ResumableFile {
             self.file.sync_all().await?;
             self.file.shutdown().await?;
             if !self.inplace {
+                self.file.may_publish(&self.temp_path)?;
                 // The record goes first, while this writer still holds the
                 // part: a record removed after rename could be a new writer's.
                 remove_part_record(&self.record_path).await;
@@ -3183,8 +3373,13 @@ impl ResumableFile {
             self.committed = true;
             self.file.shutdown().await?;
             let removed = if !self.inplace {
-                remove_part_record(&self.record_path).await;
-                fs::remove_file(&self.temp_path).await
+                if self.file.may_remove(&self.temp_path) {
+                    remove_part_record(&self.record_path).await;
+                    fs::remove_file(&self.temp_path).await
+                } else {
+                    // Another download's by now, with its record.
+                    Ok(())
+                }
             } else {
                 fs::remove_file(&self.final_path).await
             };
@@ -3214,6 +3409,7 @@ impl Drop for ResumableFile {
                 let writer = ClaimedWriter {
                     file: Some(file),
                     locked: self.file.locked,
+                    reserved: self.file.reserved.take(),
                 };
                 part_settlement::register(
                     self.settlement_key.clone(),
@@ -3598,6 +3794,7 @@ mod tests {
         let mut writer = ClaimedWriter {
             file: Some(fs::File::from_std(file)),
             locked: true,
+            reserved: None,
         };
         // Far more than the pipe holds: the write blocks until it is read.
         let sent = writer.write(&vec![0u8; 1 << 20]).await.unwrap();
@@ -4846,6 +5043,185 @@ mod tests {
 
 /// Requested 95: a retry must observe settled local writes, including when
 /// cancellation drops the future rather than returning through its error arm.
+/// The writers where a temporary takes no lock: macOS, Windows, network disks.
+#[cfg(test)]
+mod reserved_writer_tests {
+    use super::temp_claim::NoLocksUnder;
+    use super::*;
+    use crate::providers::temp_reservation::hold_as_another_process;
+
+    struct Setup {
+        dir: tempfile::TempDir,
+        _no_locks: NoLocksUnder,
+    }
+
+    impl Setup {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let _no_locks = NoLocksUnder::new(dir.path());
+            std::fs::write(dir.path().join("f.bin"), b"the user's file").unwrap();
+            Self { dir, _no_locks }
+        }
+
+        fn target(&self) -> String {
+            let path = self.dir.path().join("f.bin");
+            path.to_string_lossy().into_owned()
+        }
+
+        fn temp(&self) -> PathBuf {
+            AtomicFile::temp_path_for(Path::new(&self.target()))
+        }
+
+        async fn atomic(&self) -> std::io::Result<AtomicFile> {
+            AtomicFile::new_in(&self.target(), false).await
+        }
+
+        async fn fresh(&self) -> std::io::Result<ResumableFile> {
+            ResumableFile::open_fresh_in(&self.target(), false).await
+        }
+
+        async fn resumed(&self) -> std::io::Result<ResumableFile> {
+            ResumableFile::open_in(&self.target(), false).await
+        }
+
+        /// What another computer on the same disk does when it takes the
+        /// temporary for a leftover.
+        fn replaced_from_another_computer(&self) {
+            std::fs::rename(self.temp(), self.dir.path().join("gone")).unwrap();
+            std::fs::write(self.temp(), b"half of another down").unwrap();
+        }
+
+        fn published(&self) -> Vec<u8> {
+            std::fs::read(self.target()).unwrap()
+        }
+    }
+
+    fn refused<T>(opened: std::io::Result<T>) -> bool {
+        opened.is_err_and(|e| e.kind() == std::io::ErrorKind::AlreadyExists)
+    }
+
+    /// Requested 281 of the 4.3.0 tracker: after a crash every download of the
+    /// same file was refused until its temporary was removed by hand.
+    #[tokio::test]
+    async fn a_download_after_a_crash_replaces_what_the_crash_left() {
+        let setup = Setup::new();
+        std::fs::write(setup.temp(), b"left by a crash, and longer").unwrap();
+        let mut file = setup
+            .atomic()
+            .await
+            .expect("the download after a crash is refused");
+        file.write_all(b"new").await.unwrap();
+        file.commit().await.unwrap();
+        assert_eq!(setup.published(), b"new");
+        assert!(!setup.temp().exists());
+    }
+
+    /// The other side: the temporary of a download that runs, here or in
+    /// another process (the CLI beside the app), is not a leftover for any
+    /// writer, nor for the paths that discard a part.
+    #[tokio::test]
+    async fn a_temporary_a_download_is_writing_is_refused_to_every_other() {
+        let setup = Setup::new();
+        for here in [true, false] {
+            let mut live = None;
+            let mut elsewhere = None;
+            if here {
+                let mut file = setup.atomic().await.unwrap();
+                file.write_all(b"half").await.unwrap();
+                file.file_mut().flush().await.unwrap();
+                live = Some(file);
+            } else {
+                std::fs::write(setup.temp(), b"half").unwrap();
+                elsewhere = Some(hold_as_another_process(&setup.temp()));
+            }
+            assert!(refused(setup.atomic().await), "atomic, here: {here}");
+            assert!(refused(setup.fresh().await), "fresh, here: {here}");
+            assert!(refused(setup.resumed().await), "resumed, here: {here}");
+            assert!(
+                refused(remove_temp_unless_live(&setup.temp())),
+                "discarded, here: {here}"
+            );
+            assert_eq!(std::fs::read(setup.temp()).unwrap(), b"half", "{here}");
+            drop((live, elsewhere));
+            setup
+                .fresh()
+                .await
+                .expect("refused after the download ended");
+        }
+    }
+
+    /// `AtomicFile` removed its temporary by name when it was dropped, also
+    /// when a newer download had the name by then.
+    #[tokio::test]
+    async fn a_dropped_download_removes_its_own_temporary_only() {
+        for replaced in [false, true] {
+            let setup = Setup::new();
+            let mut file = setup.atomic().await.unwrap();
+            file.write_all(b"half").await.unwrap();
+            file.file_mut().flush().await.unwrap();
+            assert!(setup.temp().exists(), "setup: it has a temporary");
+            if replaced {
+                setup.replaced_from_another_computer();
+            }
+            drop(file);
+            assert_eq!(setup.temp().exists(), replaced, "replaced: {replaced}");
+        }
+    }
+
+    /// Two computers on one disk do not see each other: the first download
+    /// ends in an error, and never publishes the half file of the second.
+    #[tokio::test]
+    async fn a_download_never_publishes_the_temporary_of_another_computer() {
+        for resumable in [false, true] {
+            let setup = Setup::new();
+            let committed = if resumable {
+                let mut file = setup.fresh().await.unwrap();
+                file.write_all(b"whole").await.unwrap();
+                setup.replaced_from_another_computer();
+                file.commit().await
+            } else {
+                let mut file = setup.atomic().await.unwrap();
+                file.write_all(b"whole").await.unwrap();
+                setup.replaced_from_another_computer();
+                file.commit().await
+            };
+            assert_eq!(
+                setup.published(),
+                b"the user's file",
+                "resumable: {resumable}"
+            );
+            assert!(refused(committed), "resumable: {resumable}");
+            assert!(setup.temp().exists(), "resumable: {resumable}");
+        }
+    }
+
+    /// Some network and FUSE disks give a file another number at every look:
+    /// that alone is not another file, or every download there would fail.
+    #[tokio::test]
+    async fn a_disk_that_changes_the_number_of_a_file_still_gets_its_download() {
+        use crate::upload_resume::{VolumeIs, NEW_FILE_ID_HERE, NO_FILE_ID_HERE};
+        for volume in [&NEW_FILE_ID_HERE, &NO_FILE_ID_HERE] {
+            let setup = Setup::new();
+            let _volume = VolumeIs::new(volume);
+            let mut file = setup.atomic().await.unwrap();
+            file.write_all(b"whole").await.unwrap();
+            file.commit().await.expect("a good download was refused");
+            assert_eq!(setup.published(), b"whole");
+
+            let mut file = setup.fresh().await.unwrap();
+            file.write_all(b"whole again").await.unwrap();
+            file.commit().await.expect("a good download was refused");
+            assert_eq!(setup.published(), b"whole again");
+
+            let mut file = setup.atomic().await.unwrap();
+            file.write_all(b"whole").await.unwrap();
+            setup.replaced_from_another_computer();
+            assert!(refused(file.commit().await), "the size tells them apart");
+            assert_eq!(setup.published(), b"whole again");
+        }
+    }
+}
+
 #[cfg(test)]
 mod resumable_settlement_tests {
     use super::*;

@@ -87,6 +87,7 @@ mod share_link_capability_guard;
 pub mod shell_quote;
 pub mod sts;
 pub mod swift;
+pub(crate) mod temp_reservation;
 pub mod totp_helper;
 pub mod tpslimit;
 pub mod twake;
