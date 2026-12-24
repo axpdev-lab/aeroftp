@@ -173,6 +173,11 @@ const LOCKOUT_BACKOFF_MS: [i64; 5] = [30_000, 60_000, 300_000, 900_000, 3_600_00
 
 static USER_SESSION: Mutex<Option<UserSession>> = Mutex::new(None);
 
+/// How often [`user_unlock_status`] read the account in use and went on to ask
+/// for the session. A test that holds the session waits for it.
+#[cfg(test)]
+static ACCOUNT_READS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 struct UserSession {
     user_id: i64,
     dek: SecretKey,
@@ -800,6 +805,8 @@ pub(crate) fn with_gui_account<R>(
 
 pub fn user_unlock_status(conn: &Connection) -> Result<UserUnlockStatus, String> {
     let active_user_id = active_user_id(conn)?;
+    #[cfg(test)]
+    ACCOUNT_READS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let session_user_id = USER_SESSION
         .lock()
         .map_err(|_| "USER_SESSION_LOCK_POISONED".to_string())?
@@ -28189,11 +28196,20 @@ mod tests {
             "the first account is not open"
         );
 
-        // The read waits here for the session, with the account already read.
+        // The session is held here: once the account is read, the read cannot
+        // go on before the other one is selected.
         let session = USER_SESSION.lock().unwrap();
+        let reads = || ACCOUNT_READS.load(std::sync::atomic::Ordering::SeqCst);
+        let before = reads();
         let read = std::thread::spawn(unlocked_selection_key);
-        std::thread::sleep(std::time::Duration::from_millis(500));
-        assert!(!read.is_finished(), "the read did not wait for the session");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while reads() == before {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the account in use was not read"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         // As the CLI selects it: only the row.
         conn.execute(
             "UPDATE global_state SET value = ?1, updated_at = updated_at + 1 WHERE key = ?2",
