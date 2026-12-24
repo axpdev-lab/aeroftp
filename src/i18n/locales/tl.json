@@ -253,8 +253,8 @@
             "profileConverted": "Na-convert ang profile",
             "convertUndone": "Na-restore ang profile",
             "undo": "I-undo",
-            "unstableTitle": "Eksperimental na provider",
-            "unstableBody": "Hindi pa stable ang {provider} at maaaring hindi available ang serbisyo. Maaaring mabigo ang koneksyon nang hindi mo kasalanan.",
+            "unstableTitle": "Beta",
+            "unstableBody": "Bago ang suporta para sa {provider} at hindi pa ito lubusang nasusubukan sa AeroFTP. Kung may hindi gumana gaya ng inaasahan, pakisabi sa amin.",
             "persistModeCredentials": "Tandaan ang mga kredensyal para sa bawat protocol ng account na ito",
             "persistModeCredentialsHint": "Isang profile bawat account: pinapanatiling naka-save ang mga kredensyal ng bawat protocol (API, WebDAV, S3, ...) para hindi na magtanong muli ang paglipat ng mode, kahit pagkatapos mag-restart. Naka-encrypt na nakaimbak sa vault. Naka-off bilang default.",
             "opendriveDefaultPrivacy": "Default na privacy para sa mga bagong item",
@@ -343,7 +343,12 @@
                 "megacmdSetupFirst": "I-set up muna ang MEGAcmd",
                 "megacmdFetchUrlTitle": "Patakbuhin ang {cmd} at awtomatikong punan ang URL",
                 "fetchUrl": "Kunin ang URL",
-                "megacmdWebdavHint": "Sadyang hindi isinama ang Username at Password. Ang AeroFTP mismo ang nagpapatakbo ng \"{cmd}\" sa pagkonekta para simulan ang tulay at basahin ang address na ito: ayos lang na iwan itong blangko. Ang \"Kunin ang URL\" ay opsyonal na manwal na pag-refresh; palitan dito ang port kung custom ang gamit ng MEGAcmd."
+                "megacmdWebdavHint": "Sadyang hindi isinama ang Username at Password. Ang AeroFTP mismo ang nagpapatakbo ng \"{cmd}\" sa pagkonekta para simulan ang tulay at basahin ang address na ito: ayos lang na iwan itong blangko. Ang \"Kunin ang URL\" ay opsyonal na manwal na pag-refresh; palitan dito ang port kung custom ang gamit ng MEGAcmd.",
+                "dosyaApiKey": "API Key",
+                "dosyaApiKeyHint": "Profile > Mga API key sa dosya.dev. Ang key na naka-angkla sa isang folder ay gumagana lamang sa WebDAV o S3.",
+                "dosyaWorkspace": "Workspace ID (opsyonal)",
+                "dosyaWorkspacePlaceholder": "ws_...",
+                "dosyaWorkspaceHint": "Kailangan lamang kapag umaabot ang key sa higit sa isang workspace. Iwanang blangko para gamitin ang nag-iisa."
             },
             "manualStorageUnitLabel": "Yunit ng {label}",
             "protonSwitch": {
@@ -549,7 +554,8 @@
             "makeAllPrivate": "Gawing pribado lahat",
             "dropboxRestoreLimit": "Maaaring ibalik ng AeroFTP ang mga bersyon ng file na maaari pang mabawi. Ibalik ang mga folder mula sa Mga na-delete na file sa dropbox.com. Ang tandang pananong ay nangangahulugang hindi natukoy ng Dropbox ang uri ng item.",
             "openWithDefaultApp": "Buksan gamit ang default na app",
-            "extractHereUncheckedConfirm": "Hindi mababasa ang mga pangalan sa loob ng {name} bago mag-extract, kaya hindi masusuri ng AeroFTP kung ano ang ii-overwrite ng “I-extract Dito” sa folder na ito. Hindi kailanman nag-o-overwrite ang “I-extract sa Folder”."
+            "extractHereUncheckedConfirm": "Hindi mababasa ang mga pangalan sa loob ng {name} bago mag-extract, kaya hindi masusuri ng AeroFTP kung ano ang ii-overwrite ng “I-extract Dito” sa folder na ito. Hindi kailanman nag-o-overwrite ang “I-extract sa Folder”.",
+            "dosyaTrashTitle": "Dosya Basurahan"
         },
         "transfer": {
             "transferring": "Naglilipat...",
@@ -2299,6 +2305,19 @@
             "discoverOpenDriveWebdav": "OpenDrive cloud storage sa pamamagitan ng WebDAV",
             "discoverS3Drive": "S3-compatible na cloud na binuo sa Storj (12 GB libre). Hindi inilalantad ng karaniwang S3 API ang storage quota.",
             "discoverYandexDiskWebdav": "Yandex Disk cloud storage sa pamamagitan ng WebDAV (5 GB libre)",
+            "discoverDosya": "Dosya: storage na compatible sa S3 sa isang global na endpoint, ang workspace ang nagsisilbing bucket (5 GB libre, hindi kailangan ng card)",
+            "discoverStrg": "STRG: storage na compatible sa S3 sa Amsterdam at Virginia (10 GB libre, kailangan ng card)",
+            "discoverTelnyx": "Telnyx Cloud Storage: storage na compatible sa S3 sa 6 rehiyon (10 GB libre sa mga rehiyon ng US)",
+            "discoverEdgeStorage": "Edge Storage: storage na compatible sa S3 sa isang endpoint (5 GB libre)",
+            "discoverAltareU3": "Altare U3: storage na compatible sa S3 sa US, EU at Asia, libreng egress (10 GB libre, hindi kailangan ng card)",
+            "discoverScaleway": "Scaleway Object Storage: storage na compatible sa S3 sa Paris, Amsterdam, Warsaw at Milan (90 araw na trial)",
+            "discoverDosyaWebdav": "Dosya sa pamamagitan ng WebDAV na may API key (5 GB libre, hindi kailangan ng card)",
+            "discoverGmxWebdav": "GMX cloud storage sa pamamagitan ng WebDAV na may app password (2 GB libre)",
+            "discoverMailcomWebdav": "mail.com cloud storage sa pamamagitan ng WebDAV na may app password (2 GB libre)",
+            "discoverDosyaSftp": "Dosya sa pamamagitan ng SFTP na may API key (5 GB libre, hindi kailangan ng card)",
+            "dosyaDesc": "Cloud storage na may basurahan, mga bersyon at mga share link (5 GB libre, hindi kailangan ng card)",
+            "dosyaTooltip": "Native API ng Dosya: kumonekta gamit ang dos_ API key mula sa Profile > Mga API key",
+            "discoverDosyaApi": "Dosya sa pamamagitan ng native API nito na may API key: basurahan, mga bersyon at mga share link (5 GB libre, hindi kailangan ng card)",
             "sponsorProgram": "Sinusuportahan ng {provider} ang AeroFTP sa pamamagitan ng {program}."
         },
         "shortcuts": {
@@ -4732,7 +4751,11 @@
             "deleteOneFolder": "Burahin ang folder na \"{name}\"?",
             "deleteFiles": "Burahin ang {count} na file?",
             "deleteFolders": "Burahin ang {count} na folder?",
-            "deleteFilesAndFolders": "Burahin ang {files} na file at {folders} na folder?"
+            "deleteFilesAndFolders": "Burahin ang {files} na file at {folders} na folder?",
+            "deletePermanentNoVersioning": "Permanente ang pagtanggal na ito: hindi naka-enable ang versioning sa bucket na ito, kaya walang basurahan na mapagkukunan ng pag-restore.",
+            "deletePermanentNoVersions": "Permanente ang pagtanggal na ito: hindi nagtatago ang serbisyong ito ng mga nakaraang bersyon, kaya walang basurahan na mapagkukunan ng pag-restore.",
+            "deletePermanentNoTrash": "Permanente ang pagtanggal na ito: walang basurahan ang {protocol} na mapagkukunan ng pag-restore.",
+            "deleteToDosyaTrash": "Napupunta sa basurahan ng Dosya ang mga tinanggal na item. Para i-restore ang mga ito, buksan ang basurahang iyon mula sa isang Dosya API profile."
         },
         "toolbar": {
             "localOnly": "Lokal lamang",
@@ -5010,7 +5033,8 @@
                 "sharedAlbum": "Link ng nakabahaging album",
                 "megaPresignedS4": "Link sa pagbabahagi / pre-signed na URL (max 7 araw para sa S4)",
                 "autoPasswordExpiry": "Password (awtomatikong ginawa) + pag-expire",
-                "presigned": "Pre-signed na URL (max 7 araw)"
+                "presigned": "Pre-signed na URL (max 7 araw)",
+                "passwordExpiry": "Password + pag-expire"
             }
         },
         "healthCheck": {
@@ -6640,6 +6664,12 @@
                     "apiDescription": "Native na MEGA API gamit ang email + password (+ opsyonal na TOTP). Kumpletong mga feature: client-side encryption, quota ng storage, mga share link, mga thumbnail.",
                     "webdavDescription": "Lokal na WebDAV bridge na pinagsisilbihan ng opisyal na MEGAcmd CLI, anonymous sa 127.0.0.1. Pinapatakbo ng AeroFTP ang \"mega-webdav /\" para sa iyo sa pagkonekta, kaya walang manu-manong hakbang.",
                     "s4Description": "MEGA S4 object storage, tugma sa S3 (mga rehiyong EU/CA). Access key + secret key + bucket. Nangangailangan ng Pro plan."
+                },
+                "dosya": {
+                    "apiDescription": "Native API gamit ang iyong dos_ API key: basurahan, mga bersyon, mga share link at kopya sa panig ng server",
+                    "s3Description": "S3 gateway na may pares ng access key, para sa mga S3 tool at bucket",
+                    "webdavDescription": "WebDAV gamit ang email ng iyong account at isang API key bilang password",
+                    "sftpDescription": "SFTP gamit ang email ng iyong account at isang API key bilang password"
                 }
             }
         },

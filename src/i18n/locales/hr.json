@@ -253,8 +253,8 @@
             "profileConverted": "Profil pretvoren",
             "convertUndone": "Profil vraćen",
             "undo": "Poništi",
-            "unstableTitle": "Eksperimentalni pružatelj",
-            "unstableBody": "{provider} još nije stabilan i usluga možda nije dostupna. Povezivanje može propasti bez vaše krivnje.",
+            "unstableTitle": "Beta",
+            "unstableBody": "Podrška za {provider} je nova i još nije u potpunosti testirana u AeroFTP-u. Ako nešto ne radi kako se očekuje, javite nam.",
             "persistModeCredentials": "Zapamti vjerodajnice za svaki protokol ovog računa",
             "persistModeCredentialsHint": "Jedan profil po računu: čuva vjerodajnice svakog protokola (API, WebDAV, S3, ...) spremljene pa promjena načina više ne pita, čak i nakon ponovnog pokretanja. Pohranjeno šifrirano u trezoru. Prema zadanim postavkama isključeno.",
             "opendriveDefaultPrivacy": "Zadana privatnost za nove stavke",
@@ -343,7 +343,12 @@
                 "megacmdSetupFirst": "Najprije postavite MEGAcmd",
                 "megacmdFetchUrlTitle": "Pokreni {cmd} i automatski ispuni URL",
                 "fetchUrl": "Dohvati URL",
-                "megacmdWebdavHint": "Korisničko ime i lozinka namjerno su izostavljeni. AeroFTP pri povezivanju sam pokreće „{cmd}“ kako bi pokrenuo most i pročitao ovu adresu: polje možete ostaviti prazno. „Dohvati URL“ je neobavezno ručno osvježavanje; ovdje promijenite port ako MEGAcmd koristi prilagođeni."
+                "megacmdWebdavHint": "Korisničko ime i lozinka namjerno su izostavljeni. AeroFTP pri povezivanju sam pokreće „{cmd}“ kako bi pokrenuo most i pročitao ovu adresu: polje možete ostaviti prazno. „Dohvati URL“ je neobavezno ručno osvježavanje; ovdje promijenite port ako MEGAcmd koristi prilagođeni.",
+                "dosyaApiKey": "API ključ",
+                "dosyaApiKeyHint": "Profil > API ključevi na dosya.dev. Ključ vezan uz mapu radi samo putem WebDAV-a ili S3.",
+                "dosyaWorkspace": "ID radnog prostora (neobavezno)",
+                "dosyaWorkspacePlaceholder": "ws_...",
+                "dosyaWorkspaceHint": "Potrebno samo kada ključ doseže više od jednog radnog prostora. Ostavite prazno za korištenje jedinog."
             },
             "manualStorageUnitLabel": "Jedinica {label}",
             "protonSwitch": {
@@ -549,7 +554,8 @@
             "makeAllPrivate": "Postavi sve kao privatno",
             "dropboxRestoreLimit": "AeroFTP može vratiti verzije datoteka koje je moguće oporaviti. Mape vratite iz odjeljka Izbrisane datoteke na dropbox.com. Upitnik znači da Dropbox nije prepoznao vrstu stavke.",
             "openWithDefaultApp": "Otvori zadanom aplikacijom",
-            "extractHereUncheckedConfirm": "Imena unutar {name} ne mogu se pročitati prije izdvajanja, pa AeroFTP ne može provjeriti što bi „Izdvoji ovdje“ prepisalo u ovoj mapi. „Izdvoji u mapu“ nikada ništa ne prepisuje."
+            "extractHereUncheckedConfirm": "Imena unutar {name} ne mogu se pročitati prije izdvajanja, pa AeroFTP ne može provjeriti što bi „Izdvoji ovdje“ prepisalo u ovoj mapi. „Izdvoji u mapu“ nikada ništa ne prepisuje.",
+            "dosyaTrashTitle": "Dosya smeće"
         },
         "transfer": {
             "transferring": "Prijenos...",
@@ -2299,6 +2305,19 @@
             "discoverOpenDriveWebdav": "OpenDrive pohrana u oblaku putem WebDAV-a",
             "discoverS3Drive": "Oblak kompatibilan s S3 izgrađen na Storju (12 GB besplatno). Standardni S3 API ne prikazuje kvotu pohrane.",
             "discoverYandexDiskWebdav": "Yandex Disk pohrana u oblaku putem WebDAV-a (5 GB besplatno)",
+            "discoverDosya": "Dosya: pohrana kompatibilna sa S3 na jednoj globalnoj krajnjoj točki, radni prostor je bucket (5 GB besplatno, bez kartice)",
+            "discoverStrg": "STRG: pohrana kompatibilna sa S3 u Amsterdamu i Virginiji (10 GB besplatno, potrebna kartica)",
+            "discoverTelnyx": "Telnyx Cloud Storage: pohrana kompatibilna sa S3 u 6 regija (10 GB besplatno u US regijama)",
+            "discoverEdgeStorage": "Edge Storage: pohrana kompatibilna sa S3 na jednoj krajnjoj točki (5 GB besplatno)",
+            "discoverAltareU3": "Altare U3: pohrana kompatibilna sa S3 u US, EU i Aziji, besplatan izlazni promet (10 GB besplatno, bez kartice)",
+            "discoverScaleway": "Scaleway Object Storage: pohrana kompatibilna sa S3 u Parizu, Amsterdamu, Varšavi i Milanu (90-dnevno probno razdoblje)",
+            "discoverDosyaWebdav": "Dosya putem WebDAV-a s API ključem (5 GB besplatno, bez kartice)",
+            "discoverGmxWebdav": "Pohrana u oblaku GMX putem WebDAV-a s lozinkom aplikacije (2 GB besplatno)",
+            "discoverMailcomWebdav": "Pohrana u oblaku mail.com putem WebDAV-a s lozinkom aplikacije (2 GB besplatno)",
+            "discoverDosyaSftp": "Dosya putem SFTP-a s API ključem (5 GB besplatno, bez kartice)",
+            "dosyaDesc": "Pohrana u oblaku sa smećem, verzijama i poveznicama za dijeljenje (5 GB besplatno, bez kartice)",
+            "dosyaTooltip": "Izvorni API za Dosya: povežite se API ključem dos_ iz Profil > API ključevi",
+            "discoverDosyaApi": "Dosya putem izvornog API-ja s API ključem: smeće, verzije i poveznice za dijeljenje (5 GB besplatno, bez kartice)",
             "sponsorProgram": "{provider} podržava AeroFTP putem programa {program}."
         },
         "shortcuts": {
@@ -4732,7 +4751,11 @@
             "deleteOneFolder": "Izbrisati mapu „{name}“?",
             "deleteFiles": "Izbrisati datoteke (broj: {count})?",
             "deleteFolders": "Izbrisati mape (broj: {count})?",
-            "deleteFilesAndFolders": "Izbrisati datoteke i mape (datoteke: {files}, mape: {folders})?"
+            "deleteFilesAndFolders": "Izbrisati datoteke i mape (datoteke: {files}, mape: {folders})?",
+            "deletePermanentNoVersioning": "Brisanje je trajno: verzioniranje nije uključeno za ovaj bucket, pa nema smeća iz kojeg se može vratiti.",
+            "deletePermanentNoVersions": "Brisanje je trajno: ova usluga ne čuva prethodne verzije, pa nema smeća iz kojeg se može vratiti.",
+            "deletePermanentNoTrash": "Brisanje je trajno: {protocol} nema smeće iz kojeg se može vratiti.",
+            "deleteToDosyaTrash": "Izbrisane stavke idu u smeće usluge Dosya. Da biste ih vratili, otvorite to smeće iz profila Dosya API."
         },
         "toolbar": {
             "localOnly": "Samo lokalno",
@@ -4991,7 +5014,8 @@
                 "sharedAlbum": "Poveznica na dijeljeni album",
                 "megaPresignedS4": "Poveznica za dijeljenje / unaprijed potpisani URL (najviše 7 dana za S4)",
                 "autoPasswordExpiry": "Lozinka (automatski generirana) + istek",
-                "presigned": "Unaprijed potpisani URL (najviše 7 dana)"
+                "presigned": "Unaprijed potpisani URL (najviše 7 dana)",
+                "passwordExpiry": "Lozinka + istek"
             }
         },
         "healthCheck": {
@@ -6621,6 +6645,12 @@
                     "apiDescription": "Izvorni MEGA API s e-poštom + lozinkom (+ neobavezni TOTP). Sve značajke: šifriranje na strani klijenta, kvota pohrane, poveznice za dijeljenje, minijature.",
                     "webdavDescription": "Lokalni WebDAV most koji poslužuje službeni MEGAcmd CLI, anoniman na 127.0.0.1. AeroFTP pri povezivanju pokreće „mega-webdav /“ umjesto vas, pa nema ručnog koraka.",
                     "s4Description": "MEGA S4 objektna pohrana, kompatibilna s S3 (regije EU/CA). Pristupni ključ + tajni ključ + spremnik. Zahtijeva Pro paket."
+                },
+                "dosya": {
+                    "apiDescription": "Izvorni API s vašim API ključem dos_: smeće, verzije, poveznice za dijeljenje i kopiranje na strani poslužitelja",
+                    "s3Description": "S3 pristupnik s parom pristupnih ključeva, za S3 alate i buckete",
+                    "webdavDescription": "WebDAV s e-mail adresom vašeg računa i API ključem kao lozinkom",
+                    "sftpDescription": "SFTP s e-mail adresom vašeg računa i API ključem kao lozinkom"
                 }
             }
         },

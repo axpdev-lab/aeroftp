@@ -253,8 +253,8 @@
             "profileConverted": "Profil dönüştürüldü",
             "convertUndone": "Profil geri yüklendi",
             "undo": "Geri al",
-            "unstableTitle": "Deneysel sağlayıcı",
-            "unstableBody": "{provider} henüz kararlı değil ve hizmet kullanılamayabilir. Bağlantı, sizin bir hatanız olmadan başarısız olabilir.",
+            "unstableTitle": "Beta",
+            "unstableBody": "{provider} desteği yenidir ve AeroFTP'de henüz tam olarak test edilmemiştir. Beklendiği gibi çalışmayan bir şey olursa lütfen bize bildirin.",
             "persistModeCredentials": "Bu hesabın her protokolü için kimlik bilgilerini hatırla",
             "persistModeCredentialsHint": "Hesap başına bir profil: her protokolün kimlik bilgilerini (API, WebDAV, S3, ...) kaydedilmiş tutar, böylece mod değiştirmek yeniden sormaz, yeniden başlatmadan sonra bile. Kasada şifreli olarak saklanır. Varsayılan olarak kapalı.",
             "opendriveDefaultPrivacy": "Yeni öğeler için varsayılan gizlilik",
@@ -343,7 +343,12 @@
                 "megacmdSetupFirst": "Önce MEGAcmd'yi kurun",
                 "megacmdFetchUrlTitle": "{cmd} komutunu çalıştır ve URL'yi otomatik doldur",
                 "fetchUrl": "URL'yi Getir",
-                "megacmdWebdavHint": "Kullanıcı adı ve parola bilerek atlanmıştır. AeroFTP bağlanırken köprüyü başlatmak ve bu adresi okumak için \"{cmd}\" komutunu kendisi çalıştırır: alanı boş bırakabilirsiniz. \"URL'yi Getir\" isteğe bağlı bir elle yenilemedir; MEGAcmd özel bir bağlantı noktası kullanıyorsa bağlantı noktasını burada değiştirin."
+                "megacmdWebdavHint": "Kullanıcı adı ve parola bilerek atlanmıştır. AeroFTP bağlanırken köprüyü başlatmak ve bu adresi okumak için \"{cmd}\" komutunu kendisi çalıştırır: alanı boş bırakabilirsiniz. \"URL'yi Getir\" isteğe bağlı bir elle yenilemedir; MEGAcmd özel bir bağlantı noktası kullanıyorsa bağlantı noktasını burada değiştirin.",
+                "dosyaApiKey": "API Anahtarı",
+                "dosyaApiKeyHint": "dosya.dev üzerinde Profil > API anahtarları. Bir klasöre sabitlenmiş anahtar yalnızca WebDAV veya S3 üzerinden çalışır.",
+                "dosyaWorkspace": "Çalışma alanı kimliği (isteğe bağlı)",
+                "dosyaWorkspacePlaceholder": "ws_...",
+                "dosyaWorkspaceHint": "Yalnızca anahtar birden fazla çalışma alanına eriştiğinde gerekir. Tek olanı kullanmak için boş bırakın."
             },
             "manualStorageUnitLabel": "{label} birimi",
             "protonSwitch": {
@@ -549,7 +554,8 @@
             "makeAllPrivate": "Tümünü özel yap",
             "dropboxRestoreLimit": "AeroFTP, kurtarılabilir dosya sürümlerini geri yükleyebilir. Klasörleri dropbox.com üzerindeki Silinen dosyalar bölümünden geri yükleyin. Soru işareti, Dropbox'ın öğe türünü belirleyemediği anlamına gelir.",
             "openWithDefaultApp": "Varsayılan uygulamayla aç",
-            "extractHereUncheckedConfirm": "{name} içindeki adlar çıkarmadan önce okunamaz, bu yüzden AeroFTP “Buraya Çıkar” seçeneğinin bu klasörde neyin üzerine yazacağını denetleyemez. “Klasöre Çıkar” hiçbir zaman üzerine yazmaz."
+            "extractHereUncheckedConfirm": "{name} içindeki adlar çıkarmadan önce okunamaz, bu yüzden AeroFTP “Buraya Çıkar” seçeneğinin bu klasörde neyin üzerine yazacağını denetleyemez. “Klasöre Çıkar” hiçbir zaman üzerine yazmaz.",
+            "dosyaTrashTitle": "Dosya Çöp Kutusu"
         },
         "transfer": {
             "transferring": "Aktarılıyor...",
@@ -2299,6 +2305,19 @@
             "discoverOpenDriveWebdav": "WebDAV üzerinden OpenDrive bulut depolama",
             "discoverS3Drive": "Storj üzerine kurulu S3 uyumlu bulut (12 GB ücretsiz). Depolama kotası standart S3 API tarafından sunulmaz.",
             "discoverYandexDiskWebdav": "WebDAV üzerinden Yandex Disk bulut depolama (5 GB ücretsiz)",
+            "discoverDosya": "Dosya: tek bir küresel uç noktada S3 uyumlu depolama, çalışma alanı bucket'tır (5 GB ücretsiz, kart gerekmez)",
+            "discoverStrg": "STRG: Amsterdam ve Virginia'da S3 uyumlu depolama (10 GB ücretsiz, kart gerekli)",
+            "discoverTelnyx": "Telnyx Cloud Storage: 6 bölgede S3 uyumlu depolama (US bölgelerinde 10 GB ücretsiz)",
+            "discoverEdgeStorage": "Edge Storage: tek bir uç noktada S3 uyumlu depolama (5 GB ücretsiz)",
+            "discoverAltareU3": "Altare U3: US, EU ve Asya'da S3 uyumlu depolama, ücretsiz çıkış trafiği (10 GB ücretsiz, kart gerekmez)",
+            "discoverScaleway": "Scaleway Object Storage: Paris, Amsterdam, Varşova ve Milano'da S3 uyumlu depolama (90 günlük deneme süresi)",
+            "discoverDosyaWebdav": "API anahtarıyla WebDAV üzerinden Dosya (5 GB ücretsiz, kart gerekmez)",
+            "discoverGmxWebdav": "Uygulama şifresiyle WebDAV üzerinden GMX bulut depolama (2 GB ücretsiz)",
+            "discoverMailcomWebdav": "Uygulama şifresiyle WebDAV üzerinden mail.com bulut depolama (2 GB ücretsiz)",
+            "discoverDosyaSftp": "API anahtarıyla SFTP üzerinden Dosya (5 GB ücretsiz, kart gerekmez)",
+            "dosyaDesc": "Çöp kutusu, sürümler ve paylaşım bağlantıları sunan bulut depolama (5 GB ücretsiz, kart gerekmez)",
+            "dosyaTooltip": "Dosya yerel API'si: Profil > API anahtarları bölümündeki bir dos_ API anahtarıyla bağlanın",
+            "discoverDosyaApi": "API anahtarıyla yerel API üzerinden Dosya: çöp kutusu, sürümler ve paylaşım bağlantıları (5 GB ücretsiz, kart gerekmez)",
             "sponsorProgram": "{provider}, {program} aracılığıyla AeroFTP'yi destekliyor."
         },
         "shortcuts": {
@@ -4732,7 +4751,11 @@
             "deleteOneFolder": "\"{name}\" klasörü silinsin mi?",
             "deleteFiles": "{count} dosya silinsin mi?",
             "deleteFolders": "{count} klasör silinsin mi?",
-            "deleteFilesAndFolders": "{files} dosya ve {folders} klasör silinsin mi?"
+            "deleteFilesAndFolders": "{files} dosya ve {folders} klasör silinsin mi?",
+            "deletePermanentNoVersioning": "Bu silme işlemi kalıcıdır: bu bucket için sürümleme etkin değil, bu yüzden geri yükleme yapılabilecek bir çöp kutusu yok.",
+            "deletePermanentNoVersions": "Bu silme işlemi kalıcıdır: bu hizmet önceki sürümleri saklamaz, bu yüzden geri yükleme yapılabilecek bir çöp kutusu yok.",
+            "deletePermanentNoTrash": "Bu silme işlemi kalıcıdır: {protocol} için geri yükleme yapılabilecek bir çöp kutusu yok.",
+            "deleteToDosyaTrash": "Silinen öğeler Dosya hizmetinin çöp kutusuna gider. Geri yüklemek için bu çöp kutusunu bir Dosya API profilinden açın."
         },
         "toolbar": {
             "localOnly": "Yalnızca yerel",
@@ -4991,7 +5014,8 @@
                 "sharedAlbum": "Paylaşılan albüm bağlantısı",
                 "megaPresignedS4": "Paylaşım bağlantısı / önceden imzalı URL (S4 için en fazla 7 gün)",
                 "autoPasswordExpiry": "Parola (otomatik oluşturulan) + süre sonu",
-                "presigned": "Önceden imzalı URL (en fazla 7 gün)"
+                "presigned": "Önceden imzalı URL (en fazla 7 gün)",
+                "passwordExpiry": "Parola + süre sonu"
             }
         },
         "healthCheck": {
@@ -6621,6 +6645,12 @@
                     "apiDescription": "E-posta + parola ile yerel MEGA API'si (+ isteğe bağlı TOTP). Tüm özellikler: istemci tarafı şifreleme, depolama kotası, paylaşım bağlantıları, küçük resimler.",
                     "webdavDescription": "Resmi MEGAcmd CLI tarafından sunulan yerel WebDAV köprüsü, 127.0.0.1 üzerinde anonim. AeroFTP bağlanırken \"mega-webdav /\" komutunu sizin yerinize çalıştırır, bu yüzden elle yapılacak bir adım yoktur.",
                     "s4Description": "MEGA S4 nesne depolama, S3 uyumlu (EU/CA bölgeleri). Erişim anahtarı + gizli anahtar + kova. Pro plan gerektirir."
+                },
+                "dosya": {
+                    "apiDescription": "dos_ API anahtarınızla yerel API: çöp kutusu, sürümler, paylaşım bağlantıları ve sunucu tarafında kopyalama",
+                    "s3Description": "Erişim anahtarı çiftiyle S3 ağ geçidi, S3 araçları ve bucket'lar için",
+                    "webdavDescription": "Hesap e-postanız ve parola olarak bir API anahtarıyla WebDAV",
+                    "sftpDescription": "Hesap e-postanız ve parola olarak bir API anahtarıyla SFTP"
                 }
             }
         },

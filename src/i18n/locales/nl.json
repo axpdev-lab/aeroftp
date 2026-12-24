@@ -253,8 +253,8 @@
             "profileConverted": "Profiel geconverteerd",
             "convertUndone": "Profiel hersteld",
             "undo": "Ongedaan maken",
-            "unstableTitle": "Experimentele provider",
-            "unstableBody": "{provider} is nog niet stabiel en de service is mogelijk niet beschikbaar. De verbinding kan mislukken zonder dat het uw schuld is.",
+            "unstableTitle": "Bèta",
+            "unstableBody": "De ondersteuning voor {provider} is nieuw en nog niet volledig getest in AeroFTP. Als iets niet werkt zoals verwacht, laat het ons dan weten.",
             "persistModeCredentials": "Onthoud inloggegevens voor elk protocol van dit account",
             "persistModeCredentialsHint": "Eén profiel per account: bewaart de inloggegevens van elk protocol (API, WebDAV, S3, ...) zodat het wisselen van modus er niet opnieuw om vraagt, zelfs na een herstart. Versleuteld opgeslagen in de kluis. Standaard uit.",
             "opendriveDefaultPrivacy": "Standaardprivacy voor nieuwe items",
@@ -343,7 +343,12 @@
                 "megacmdSetupFirst": "Stel eerst MEGAcmd in",
                 "megacmdFetchUrlTitle": "{cmd} uitvoeren en de URL automatisch invullen",
                 "fetchUrl": "URL ophalen",
-                "megacmdWebdavHint": "Gebruikersnaam en wachtwoord zijn bewust weggelaten. AeroFTP voert bij het verbinden zelf \"{cmd}\" uit om de brug te starten en dit adres te lezen: leeg laten is prima. URL ophalen is een optionele handmatige vernieuwing; wijzig hier de poort als MEGAcmd een aangepaste poort gebruikt."
+                "megacmdWebdavHint": "Gebruikersnaam en wachtwoord zijn bewust weggelaten. AeroFTP voert bij het verbinden zelf \"{cmd}\" uit om de brug te starten en dit adres te lezen: leeg laten is prima. URL ophalen is een optionele handmatige vernieuwing; wijzig hier de poort als MEGAcmd een aangepaste poort gebruikt.",
+                "dosyaApiKey": "API-sleutel",
+                "dosyaApiKeyHint": "Profiel > API-sleutels op dosya.dev. Een sleutel die aan een map is verankerd, werkt alleen via WebDAV of S3.",
+                "dosyaWorkspace": "Werkruimte-ID (optioneel)",
+                "dosyaWorkspacePlaceholder": "ws_...",
+                "dosyaWorkspaceHint": "Alleen nodig wanneer de sleutel toegang geeft tot meer dan één werkruimte. Laat leeg om de enige te gebruiken."
             },
             "manualStorageUnitLabel": "{label}-eenheid",
             "protonSwitch": {
@@ -549,7 +554,8 @@
             "makeAllPrivate": "Alles privé maken",
             "dropboxRestoreLimit": "AeroFTP kan herstelbare bestandsversies terugzetten. Zet mappen terug via Verwijderde bestanden op dropbox.com. Een vraagteken betekent dat Dropbox het itemtype niet heeft herkend.",
             "openWithDefaultApp": "Openen met standaardapp",
-            "extractHereUncheckedConfirm": "De namen in {name} kunnen niet worden gelezen vóór het uitpakken, dus AeroFTP kan niet controleren wat “Hier uitpakken” in deze map zou overschrijven. “Uitpakken naar map” overschrijft nooit iets."
+            "extractHereUncheckedConfirm": "De namen in {name} kunnen niet worden gelezen vóór het uitpakken, dus AeroFTP kan niet controleren wat “Hier uitpakken” in deze map zou overschrijven. “Uitpakken naar map” overschrijft nooit iets.",
+            "dosyaTrashTitle": "Dosya prullenbak"
         },
         "transfer": {
             "transferring": "Overdragen...",
@@ -2299,6 +2305,19 @@
             "discoverOpenDriveWebdav": "OpenDrive-cloudopslag via WebDAV",
             "discoverS3Drive": "S3-compatibele cloud gebouwd op Storj (12 GB gratis). Het opslagquotum wordt niet weergegeven door de standaard S3 API.",
             "discoverYandexDiskWebdav": "Yandex Disk-cloudopslag via WebDAV (5 GB gratis)",
+            "discoverDosya": "Dosya: S3-compatibele opslag op één globaal eindpunt, de werkruimte is de bucket (5 GB gratis, geen kaart vereist)",
+            "discoverStrg": "STRG: S3-compatibele opslag in Amsterdam en Virginia (10 GB gratis, kaart vereist)",
+            "discoverTelnyx": "Telnyx Cloud Storage: S3-compatibele opslag in 6 regio's (10 GB gratis in de US-regio's)",
+            "discoverEdgeStorage": "Edge Storage: S3-compatibele opslag op één eindpunt (5 GB gratis)",
+            "discoverAltareU3": "Altare U3: S3-compatibele opslag in de US, de EU en Azië, gratis uitgaand dataverkeer (10 GB gratis, geen kaart vereist)",
+            "discoverScaleway": "Scaleway Object Storage: S3-compatibele opslag in Parijs, Amsterdam, Warschau en Milaan (proefperiode van 90 dagen)",
+            "discoverDosyaWebdav": "Dosya via WebDAV met een API-sleutel (5 GB gratis, geen kaart vereist)",
+            "discoverGmxWebdav": "GMX-cloudopslag via WebDAV met een app-wachtwoord (2 GB gratis)",
+            "discoverMailcomWebdav": "mail.com-cloudopslag via WebDAV met een app-wachtwoord (2 GB gratis)",
+            "discoverDosyaSftp": "Dosya via SFTP met een API-sleutel (5 GB gratis, geen kaart vereist)",
+            "dosyaDesc": "Cloudopslag met prullenbak, versies en deellinks (5 GB gratis, geen kaart vereist)",
+            "dosyaTooltip": "Native API van Dosya: maak verbinding met een dos_ API-sleutel uit Profiel > API-sleutels",
+            "discoverDosyaApi": "Dosya via de native API met een API-sleutel: prullenbak, versies en deellinks (5 GB gratis, geen kaart vereist)",
             "sponsorProgram": "{provider} ondersteunt AeroFTP via het {program}."
         },
         "shortcuts": {
@@ -4732,7 +4751,11 @@
             "deleteOneFolder": "Map \"{name}\" verwijderen?",
             "deleteFiles": "{count} bestanden verwijderen?",
             "deleteFolders": "{count} mappen verwijderen?",
-            "deleteFilesAndFolders": "{files} bestanden en {folders} mappen verwijderen?"
+            "deleteFilesAndFolders": "{files} bestanden en {folders} mappen verwijderen?",
+            "deletePermanentNoVersioning": "Verwijderen is permanent: versioning is niet ingeschakeld voor deze bucket, dus er is geen prullenbak om uit te herstellen.",
+            "deletePermanentNoVersions": "Verwijderen is permanent: deze dienst bewaart geen eerdere versies, dus er is geen prullenbak om uit te herstellen.",
+            "deletePermanentNoTrash": "Verwijderen is permanent: {protocol} heeft geen prullenbak om uit te herstellen.",
+            "deleteToDosyaTrash": "Verwijderde items gaan naar de prullenbak van Dosya. Open die prullenbak vanuit een Dosya API-profiel om ze te herstellen."
         },
         "toolbar": {
             "localOnly": "Alleen lokaal",
@@ -4991,7 +5014,8 @@
                 "sharedAlbum": "Link naar gedeeld album",
                 "megaPresignedS4": "Deellink / vooraf ondertekende URL (max. 7 dagen voor S4)",
                 "autoPasswordExpiry": "Wachtwoord (automatisch gegenereerd) + vervaldatum",
-                "presigned": "Vooraf ondertekende URL (max. 7 dagen)"
+                "presigned": "Vooraf ondertekende URL (max. 7 dagen)",
+                "passwordExpiry": "Wachtwoord + vervaldatum"
             }
         },
         "healthCheck": {
@@ -6621,6 +6645,12 @@
                     "apiDescription": "Native MEGA-API met e-mail + wachtwoord (+ optioneel TOTP). Volledige functies: versleuteling aan de clientzijde, opslagquotum, deellinks, miniaturen.",
                     "webdavDescription": "Lokale WebDAV-brug van de officiële MEGAcmd-CLI, anoniem op 127.0.0.1. AeroFTP voert bij het verbinden \"mega-webdav /\" voor u uit, dus er is geen handmatige stap.",
                     "s4Description": "MEGA S4-objectopslag, S3-compatibel (regio's EU/CA). Toegangssleutel + geheime sleutel + bucket. Vereist een Pro-abonnement."
+                },
+                "dosya": {
+                    "apiDescription": "Native API met uw dos_ API-sleutel: prullenbak, versies, deellinks en kopiëren aan serverzijde",
+                    "s3Description": "S3-gateway met een toegangssleutelpaar, voor S3-tools en buckets",
+                    "webdavDescription": "WebDAV met het e-mailadres van uw account en een API-sleutel als wachtwoord",
+                    "sftpDescription": "SFTP met het e-mailadres van uw account en een API-sleutel als wachtwoord"
                 }
             }
         },

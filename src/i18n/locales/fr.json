@@ -253,8 +253,8 @@
             "profileConverted": "Profil converti",
             "convertUndone": "Profil restauré",
             "undo": "Annuler",
-            "unstableTitle": "Fournisseur expérimental",
-            "unstableBody": "{provider} n'est pas encore stable et le service peut être indisponible. La connexion peut échouer sans que ce soit de votre faute.",
+            "unstableTitle": "Bêta",
+            "unstableBody": "La prise en charge de {provider} est récente et n'a pas encore été entièrement testée dans AeroFTP. Si quelque chose ne fonctionne pas comme prévu, merci de nous le signaler.",
             "persistModeCredentials": "Mémoriser les identifiants pour chaque protocole de ce compte",
             "persistModeCredentialsHint": "Un profil par compte : conserve les identifiants de chaque protocole (API, WebDAV, S3, ...) afin que changer de mode ne les redemande plus, même après un redémarrage. Stocké chiffré dans le coffre. Désactivé par défaut.",
             "opendriveDefaultPrivacy": "Confidentialité par défaut des nouveaux éléments",
@@ -343,7 +343,12 @@
                 "megacmdSetupFirst": "Configurez d'abord MEGAcmd",
                 "megacmdFetchUrlTitle": "Exécuter {cmd} et remplir l'URL automatiquement",
                 "fetchUrl": "Récupérer l'URL",
-                "megacmdWebdavHint": "Le nom d'utilisateur et le mot de passe sont volontairement omis. AeroFTP exécute lui-même « {cmd} » à la connexion pour démarrer la passerelle et lire cette adresse : vous pouvez laisser le champ vide. « Récupérer l'URL » est une actualisation manuelle facultative ; modifiez le port ici si MEGAcmd en utilise un personnalisé."
+                "megacmdWebdavHint": "Le nom d'utilisateur et le mot de passe sont volontairement omis. AeroFTP exécute lui-même « {cmd} » à la connexion pour démarrer la passerelle et lire cette adresse : vous pouvez laisser le champ vide. « Récupérer l'URL » est une actualisation manuelle facultative ; modifiez le port ici si MEGAcmd en utilise un personnalisé.",
+                "dosyaApiKey": "Clé API",
+                "dosyaApiKeyHint": "Profil > Clés API sur dosya.dev. Une clé ancrée à un dossier ne fonctionne que via WebDAV ou S3.",
+                "dosyaWorkspace": "ID de l'espace de travail (facultatif)",
+                "dosyaWorkspacePlaceholder": "ws_...",
+                "dosyaWorkspaceHint": "Nécessaire uniquement lorsque la clé donne accès à plus d'un espace de travail. Laissez vide pour utiliser le seul disponible."
             },
             "manualStorageUnitLabel": "Unité {label}",
             "protonSwitch": {
@@ -549,7 +554,8 @@
             "makeAllPrivate": "Tout rendre privé",
             "dropboxRestoreLimit": "AeroFTP peut restaurer les versions récupérables des fichiers. Restaurez les dossiers depuis Fichiers supprimés sur dropbox.com. Un point d’interrogation signifie que Dropbox n’a pas identifié le type d’élément.",
             "openWithDefaultApp": "Ouvrir avec l'application par défaut",
-            "extractHereUncheckedConfirm": "Les noms à l'intérieur de {name} ne peuvent pas être lus avant l'extraction, donc AeroFTP ne peut pas vérifier ce que « Extraire ici » écraserait dans ce dossier. « Extraire dans un dossier » n'écrase jamais rien."
+            "extractHereUncheckedConfirm": "Les noms à l'intérieur de {name} ne peuvent pas être lus avant l'extraction, donc AeroFTP ne peut pas vérifier ce que « Extraire ici » écraserait dans ce dossier. « Extraire dans un dossier » n'écrase jamais rien.",
+            "dosyaTrashTitle": "Corbeille Dosya"
         },
         "transfer": {
             "transferring": "Transfert en cours...",
@@ -2299,6 +2305,19 @@
             "discoverOpenDriveWebdav": "Stockage cloud OpenDrive via WebDAV",
             "discoverS3Drive": "Cloud compatible S3 basé sur Storj (12 GB gratuits). Le quota de stockage n'est pas exposé par l'API S3 standard.",
             "discoverYandexDiskWebdav": "Stockage cloud Yandex Disk via WebDAV (5 GB gratuits)",
+            "discoverDosya": "Dosya : stockage compatible S3 sur un point de terminaison global unique, l'espace de travail est le bucket (5 GB gratuits, sans carte)",
+            "discoverStrg": "STRG : stockage compatible S3 à Amsterdam et en Virginie (10 GB gratuits, carte requise)",
+            "discoverTelnyx": "Telnyx Cloud Storage : stockage compatible S3 dans 6 régions (10 GB gratuits dans les régions US)",
+            "discoverEdgeStorage": "Edge Storage : stockage compatible S3 sur un seul point de terminaison (5 GB gratuits)",
+            "discoverAltareU3": "Altare U3 : stockage compatible S3 aux États-Unis, dans l'UE et en Asie, sortie de données gratuite (10 GB gratuits, sans carte)",
+            "discoverScaleway": "Scaleway Object Storage : stockage compatible S3 à Paris, Amsterdam, Varsovie et Milan (essai de 90 jours)",
+            "discoverDosyaWebdav": "Dosya via WebDAV avec une clé API (5 GB gratuits, sans carte)",
+            "discoverGmxWebdav": "Stockage cloud GMX via WebDAV avec un mot de passe d'application (2 GB gratuits)",
+            "discoverMailcomWebdav": "Stockage cloud mail.com via WebDAV avec un mot de passe d'application (2 GB gratuits)",
+            "discoverDosyaSftp": "Dosya via SFTP avec une clé API (5 GB gratuits, sans carte)",
+            "dosyaDesc": "Stockage cloud avec corbeille, versions et liens de partage (5 GB gratuits, sans carte)",
+            "dosyaTooltip": "API native de Dosya : connectez-vous avec une clé API dos_ depuis Profil > Clés API",
+            "discoverDosyaApi": "Dosya via son API native avec une clé API : corbeille, versions et liens de partage (5 GB gratuits, sans carte)",
             "sponsorProgram": "{provider} soutient AeroFTP dans le cadre du {program}."
         },
         "shortcuts": {
@@ -4732,7 +4751,11 @@
             "deleteOneFolder": "Supprimer le dossier « {name} » ?",
             "deleteFiles": "Supprimer {count} fichiers ?",
             "deleteFolders": "Supprimer {count} dossiers ?",
-            "deleteFilesAndFolders": "Supprimer {files} fichiers et {folders} dossiers ?"
+            "deleteFilesAndFolders": "Supprimer {files} fichiers et {folders} dossiers ?",
+            "deletePermanentNoVersioning": "La suppression est définitive : le versioning n'est pas activé sur ce bucket, il n'y a donc pas de corbeille depuis laquelle restaurer.",
+            "deletePermanentNoVersions": "La suppression est définitive : ce service ne conserve pas les versions précédentes, il n'y a donc pas de corbeille depuis laquelle restaurer.",
+            "deletePermanentNoTrash": "La suppression est définitive : {protocol} n'a pas de corbeille depuis laquelle restaurer.",
+            "deleteToDosyaTrash": "Les éléments supprimés vont dans la corbeille de Dosya. Pour les restaurer, ouvrez cette corbeille depuis un profil Dosya API."
         },
         "toolbar": {
             "localOnly": "Local uniquement",
@@ -4991,7 +5014,8 @@
                 "sharedAlbum": "Lien d'album partagé",
                 "megaPresignedS4": "Lien de partage / URL pré-signée (7 jours max pour S4)",
                 "autoPasswordExpiry": "Mot de passe (généré automatiquement) + expiration",
-                "presigned": "URL pré-signée (7 jours max)"
+                "presigned": "URL pré-signée (7 jours max)",
+                "passwordExpiry": "Mot de passe + expiration"
             }
         },
         "healthCheck": {
@@ -6621,6 +6645,12 @@
                     "apiDescription": "API MEGA native avec e-mail + mot de passe (+ TOTP facultatif). Fonctionnalités complètes : chiffrement côté client, quota de stockage, liens de partage, miniatures.",
                     "webdavDescription": "Passerelle WebDAV locale servie par la CLI officielle MEGAcmd, anonyme sur 127.0.0.1. AeroFTP exécute \"mega-webdav /\" pour vous à la connexion, aucune étape manuelle n'est donc nécessaire.",
                     "s4Description": "Stockage objet MEGA S4, compatible S3 (régions EU/CA). Clé d'accès + clé secrète + compartiment. Nécessite un forfait Pro."
+                },
+                "dosya": {
+                    "apiDescription": "API native avec votre clé API dos_ : corbeille, versions, liens de partage et copie côté serveur",
+                    "s3Description": "Passerelle S3 avec une paire de clés d'accès, pour les outils S3 et les buckets",
+                    "webdavDescription": "WebDAV avec l'adresse e-mail de votre compte et une clé API comme mot de passe",
+                    "sftpDescription": "SFTP avec l'adresse e-mail de votre compte et une clé API comme mot de passe"
                 }
             }
         },

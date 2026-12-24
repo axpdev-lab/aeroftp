@@ -253,8 +253,8 @@
             "profileConverted": "Wedi trosi'r proffil",
             "convertUndone": "Wedi adfer y proffil",
             "undo": "Dadwneud",
-            "unstableTitle": "Darparwr arbrofol",
-            "unstableBody": "Nid yw {provider} yn sefydlog eto a gall y gwasanaeth fod yn anhygyrch. Gall y cysylltiad fethu heb fai arnoch chi.",
+            "unstableTitle": "Beta",
+            "unstableBody": "Mae cefnogaeth i {provider} yn newydd ac nid yw wedi'i phrofi'n llawn yn AeroFTP eto. Os nad yw rhywbeth yn gweithio fel y disgwyliwch, rhowch wybod i ni.",
             "persistModeCredentials": "Cofio'r manylion ar gyfer pob protocol o'r cyfrif hwn",
             "persistModeCredentialsHint": "Un proffil i bob cyfrif: mae'n cadw manylion pob protocol (API, WebDAV, S3, ...) fel nad yw newid modd yn gofyn eto, hyd yn oed ar ôl ailgychwyn. Storir wedi'i amgryptio yn y gladdgell. Wedi'i ddiffodd yn ddiofyn.",
             "opendriveDefaultPrivacy": "Preifatrwydd diofyn ar gyfer eitemau newydd",
@@ -343,7 +343,12 @@
                 "megacmdSetupFirst": "Gosodwch MEGAcmd yn gyntaf",
                 "megacmdFetchUrlTitle": "Rhedeg {cmd} a llenwi'r URL yn awtomatig",
                 "fetchUrl": "Nôl URL",
-                "megacmdWebdavHint": "Mae'r Enw Defnyddiwr a'r Cyfrinair wedi'u hepgor yn fwriadol. Mae AeroFTP yn rhedeg \"{cmd}\" ei hun wrth gysylltu i gychwyn y bont a darllen y cyfeiriad hwn: mae'n iawn ei adael yn wag. Adnewyddiad â llaw dewisol yw Nôl URL; newidiwch y porth yma os yw MEGAcmd yn defnyddio un personol."
+                "megacmdWebdavHint": "Mae'r Enw Defnyddiwr a'r Cyfrinair wedi'u hepgor yn fwriadol. Mae AeroFTP yn rhedeg \"{cmd}\" ei hun wrth gysylltu i gychwyn y bont a darllen y cyfeiriad hwn: mae'n iawn ei adael yn wag. Adnewyddiad â llaw dewisol yw Nôl URL; newidiwch y porth yma os yw MEGAcmd yn defnyddio un personol.",
+                "dosyaApiKey": "Allwedd API",
+                "dosyaApiKeyHint": "Proffil > Allweddi API ar dosya.dev. Mae allwedd sydd wedi'i hangori i ffolder yn gweithio dros WebDAV neu S3 yn unig.",
+                "dosyaWorkspace": "ID y gweithle (dewisol)",
+                "dosyaWorkspacePlaceholder": "ws_...",
+                "dosyaWorkspaceHint": "Dim ond ei angen pan fydd yr allwedd yn cyrraedd mwy nag un gweithle. Gadewch yn wag i ddefnyddio'r unig un."
             },
             "manualStorageUnitLabel": "Uned {label}",
             "protonSwitch": {
@@ -549,7 +554,8 @@
             "makeAllPrivate": "Gwneud pob un yn breifat",
             "dropboxRestoreLimit": "Gall AeroFTP adfer fersiynau o ffeiliau y gellir eu hadfer. Adferwch ffolderi o Ffeiliau wedi'u dileu ar dropbox.com. Mae marc cwestiwn yn golygu nad yw Dropbox wedi adnabod math yr eitem.",
             "openWithDefaultApp": "Agor gyda'r ap rhagosodedig",
-            "extractHereUncheckedConfirm": "Ni ellir darllen yr enwau y tu mewn i {name} cyn echdynnu, felly ni all AeroFTP wirio beth fyddai “Echdynnu Yma” yn ei drosysgrifennu yn y ffolder hon. Nid yw “Echdynnu i Ffolder” byth yn trosysgrifennu."
+            "extractHereUncheckedConfirm": "Ni ellir darllen yr enwau y tu mewn i {name} cyn echdynnu, felly ni all AeroFTP wirio beth fyddai “Echdynnu Yma” yn ei drosysgrifennu yn y ffolder hon. Nid yw “Echdynnu i Ffolder” byth yn trosysgrifennu.",
+            "dosyaTrashTitle": "Sbwriel Dosya"
         },
         "transfer": {
             "transferring": "Yn trosglwyddo...",
@@ -2299,6 +2305,19 @@
             "discoverOpenDriveWebdav": "Storfa cwmwl OpenDrive drwy WebDAV",
             "discoverS3Drive": "Cwmwl sy'n gydnaws ag S3 wedi'i adeiladu ar Storj (12 GB am ddim). Nid yw'r API S3 safonol yn datgelu'r cwota storio.",
             "discoverYandexDiskWebdav": "Storfa cwmwl Yandex Disk drwy WebDAV (5 GB am ddim)",
+            "discoverDosya": "Dosya: storfa sy'n gydnaws ag S3 ar un pwynt terfyn byd-eang, y gweithle yw'r bwced (5 GB am ddim, dim angen cerdyn)",
+            "discoverStrg": "STRG: storfa sy'n gydnaws ag S3 yn Amsterdam a Virginia (10 GB am ddim, mae angen cerdyn)",
+            "discoverTelnyx": "Telnyx Cloud Storage: storfa sy'n gydnaws ag S3 mewn 6 rhanbarth (10 GB am ddim yn rhanbarthau UDA)",
+            "discoverEdgeStorage": "Edge Storage: storfa sy'n gydnaws ag S3 ar un pwynt terfyn (5 GB am ddim)",
+            "discoverAltareU3": "Altare U3: storfa sy'n gydnaws ag S3 yn UDA, yr UE ac Asia, all-drosglwyddo data am ddim (10 GB am ddim, dim angen cerdyn)",
+            "discoverScaleway": "Scaleway Object Storage: storfa sy'n gydnaws ag S3 ym Mharis, Amsterdam, Warsaw a Milan (treial 90 diwrnod)",
+            "discoverDosyaWebdav": "Dosya dros WebDAV gydag allwedd API (5 GB am ddim, dim angen cerdyn)",
+            "discoverGmxWebdav": "Storfa cwmwl GMX dros WebDAV gyda chyfrinair ap (2 GB am ddim)",
+            "discoverMailcomWebdav": "Storfa cwmwl mail.com dros WebDAV gyda chyfrinair ap (2 GB am ddim)",
+            "discoverDosyaSftp": "Dosya dros SFTP gydag allwedd API (5 GB am ddim, dim angen cerdyn)",
+            "dosyaDesc": "Storfa cwmwl gyda sbwriel, fersiynau a dolenni rhannu (5 GB am ddim, dim angen cerdyn)",
+            "dosyaTooltip": "API brodorol Dosya: cysylltwch ag allwedd API dos_ o Proffil > Allweddi API",
+            "discoverDosyaApi": "Dosya dros ei API brodorol gydag allwedd API: sbwriel, fersiynau a dolenni rhannu (5 GB am ddim, dim angen cerdyn)",
             "sponsorProgram": "Mae {provider} yn cefnogi AeroFTP drwy'r rhaglen {program}."
         },
         "shortcuts": {
@@ -4732,7 +4751,11 @@
             "deleteOneFolder": "Dileu'r ffolder \"{name}\"?",
             "deleteFiles": "Dileu {count} o ffeiliau?",
             "deleteFolders": "Dileu {count} o ffolderi?",
-            "deleteFilesAndFolders": "Dileu {files} o ffeiliau a {folders} o ffolderi?"
+            "deleteFilesAndFolders": "Dileu {files} o ffeiliau a {folders} o ffolderi?",
+            "deletePermanentNoVersioning": "Mae'r dileu hwn yn barhaol: nid yw fersiynu wedi'i alluogi ar y bwced hwn, felly nid oes sbwriel i adfer ohono.",
+            "deletePermanentNoVersions": "Mae'r dileu hwn yn barhaol: nid yw'r gwasanaeth hwn yn cadw fersiynau blaenorol, felly nid oes sbwriel i adfer ohono.",
+            "deletePermanentNoTrash": "Mae'r dileu hwn yn barhaol: nid oes gan {protocol} sbwriel i adfer ohono.",
+            "deleteToDosyaTrash": "Mae eitemau sy'n cael eu dileu yn mynd i sbwriel Dosya. I'w hadfer, agorwch y sbwriel hwnnw o broffil Dosya API."
         },
         "toolbar": {
             "localOnly": "Lleol yn unig",
@@ -5010,7 +5033,8 @@
                 "sharedAlbum": "Dolen albwm a rennir",
                 "megaPresignedS4": "Dolen rannu / URL wedi'i rag-lofnodi (uchafswm 7 diwrnod ar gyfer S4)",
                 "autoPasswordExpiry": "Cyfrinair (awtogynhyrchwyd) + dod i ben",
-                "presigned": "URL wedi'i rag-lofnodi (uchafswm 7 diwrnod)"
+                "presigned": "URL wedi'i rag-lofnodi (uchafswm 7 diwrnod)",
+                "passwordExpiry": "Cyfrinair + dod i ben"
             }
         },
         "healthCheck": {
@@ -6640,6 +6664,12 @@
                     "apiDescription": "API MEGA brodorol gydag e-bost + cyfrinair (+ TOTP dewisol). Set lawn o nodweddion: amgryptio ar ochr y cleient, cwota storio, dolenni rhannu, mân-luniau.",
                     "webdavDescription": "Pont WebDAV leol a weinyddir gan y CLI MEGAcmd swyddogol, yn ddienw ar 127.0.0.1. Mae AeroFTP yn rhedeg \"mega-webdav /\" ar eich rhan wrth gysylltu, felly nid oes cam â llaw.",
                     "s4Description": "Storfa gwrthrychau MEGA S4, yn gydnaws ag S3 (rhanbarthau EU/CA). Allwedd mynediad + allwedd gyfrinachol + bwced. Mae angen cynllun Pro."
+                },
+                "dosya": {
+                    "apiDescription": "API brodorol gyda'ch allwedd API dos_: sbwriel, fersiynau, dolenni rhannu a chopïo ochr y gweinydd",
+                    "s3Description": "Porth S3 gyda phâr o allweddi mynediad, ar gyfer offer S3 a bwcedi",
+                    "webdavDescription": "WebDAV gydag e-bost eich cyfrif ac allwedd API fel y cyfrinair",
+                    "sftpDescription": "SFTP gydag e-bost eich cyfrif ac allwedd API fel y cyfrinair"
                 }
             }
         },

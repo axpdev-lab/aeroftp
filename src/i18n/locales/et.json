@@ -253,8 +253,8 @@
             "profileConverted": "Profiil teisendatud",
             "convertUndone": "Profiil taastatud",
             "undo": "Võta tagasi",
-            "unstableTitle": "Eksperimentaalne teenusepakkuja",
-            "unstableBody": "{provider} ei ole veel stabiilne ja teenus võib olla kättesaamatu. Ühendus võib ebaõnnestuda ilma teie süüta.",
+            "unstableTitle": "Beeta",
+            "unstableBody": "{provider} tugi on uus ja seda pole AeroFTP-s veel täielikult testitud. Kui miski ei tööta ootuspäraselt, andke meile palun teada.",
             "persistModeCredentials": "Jäta meelde selle konto iga protokolli mandaadid",
             "persistModeCredentialsHint": "Üks profiil konto kohta: hoiab iga protokolli mandaadid (API, WebDAV, S3, ...) salvestatuna, nii et režiimi vahetamine ei küsi enam, isegi pärast taaskäivitust. Salvestatud krüpteeritult hoidlas. Vaikimisi väljas.",
             "opendriveDefaultPrivacy": "Uute üksuste vaikeprivaatsus",
@@ -343,7 +343,12 @@
                 "megacmdSetupFirst": "Seadistage esmalt MEGAcmd",
                 "megacmdFetchUrlTitle": "Käivita {cmd} ja täida URL automaatselt",
                 "fetchUrl": "Too URL",
-                "megacmdWebdavHint": "Kasutajanimi ja parool on meelega välja jäetud. AeroFTP käivitab ühendamisel ise käsu \"{cmd}\", et silla käivitada ja see aadress lugeda: välja võib tühjaks jätta. \"Too URL\" on valikuline käsitsi värskendus; muutke porti siin, kui MEGAcmd kasutab kohandatud porti."
+                "megacmdWebdavHint": "Kasutajanimi ja parool on meelega välja jäetud. AeroFTP käivitab ühendamisel ise käsu \"{cmd}\", et silla käivitada ja see aadress lugeda: välja võib tühjaks jätta. \"Too URL\" on valikuline käsitsi värskendus; muutke porti siin, kui MEGAcmd kasutab kohandatud porti.",
+                "dosyaApiKey": "API-võti",
+                "dosyaApiKeyHint": "Profiil > API-võtmed saidil dosya.dev. Kausta külge ankurdatud võti töötab ainult WebDAV-i või S3 kaudu.",
+                "dosyaWorkspace": "Tööruumi ID (valikuline)",
+                "dosyaWorkspacePlaceholder": "ws_...",
+                "dosyaWorkspaceHint": "Vajalik ainult siis, kui võti ulatub rohkem kui ühte tööruumi. Jäta tühjaks, et kasutada ainsat."
             },
             "manualStorageUnitLabel": "{label} ühik",
             "protonSwitch": {
@@ -549,7 +554,8 @@
             "makeAllPrivate": "Muuda kõik privaatseks",
             "dropboxRestoreLimit": "AeroFTP saab taastada taastatavaid failiversioone. Taasta kaustad lehel dropbox.com jaotises Kustutatud failid. Küsimärk tähendab, et Dropbox ei tuvastanud üksuse tüüpi.",
             "openWithDefaultApp": "Ava vaikerakendusega",
-            "extractHereUncheckedConfirm": "Arhiivi {name} sees olevaid nimesid ei saa enne lahtipakkimist lugeda, seega ei saa AeroFTP kontrollida, mida „Paki siia lahti“ selles kaustas üle kirjutaks. „Paki kausta lahti“ ei kirjuta kunagi midagi üle."
+            "extractHereUncheckedConfirm": "Arhiivi {name} sees olevaid nimesid ei saa enne lahtipakkimist lugeda, seega ei saa AeroFTP kontrollida, mida „Paki siia lahti“ selles kaustas üle kirjutaks. „Paki kausta lahti“ ei kirjuta kunagi midagi üle.",
+            "dosyaTrashTitle": "Dosya prügikast"
         },
         "transfer": {
             "transferring": "Ülekanne...",
@@ -2299,6 +2305,19 @@
             "discoverOpenDriveWebdav": "OpenDrive pilvesalvestus WebDAV kaudu",
             "discoverS3Drive": "Storjile ehitatud S3-ühilduv pilv (12 GB tasuta). Standardne S3 API salvestuskvooti ei avalda.",
             "discoverYandexDiskWebdav": "Yandex Disk pilvesalvestus WebDAV kaudu (5 GB tasuta)",
+            "discoverDosya": "Dosya: S3-ühilduv salvestusruum ühes globaalses lõpp-punktis, tööruum on bucket (5 GB tasuta, kaarti pole vaja)",
+            "discoverStrg": "STRG: S3-ühilduv salvestusruum Amsterdamis ja Virginias (10 GB tasuta, vajalik on kaart)",
+            "discoverTelnyx": "Telnyx Cloud Storage: S3-ühilduv salvestusruum 6 piirkonnas (10 GB tasuta US piirkondades)",
+            "discoverEdgeStorage": "Edge Storage: S3-ühilduv salvestusruum ühes lõpp-punktis (5 GB tasuta)",
+            "discoverAltareU3": "Altare U3: S3-ühilduv salvestusruum US-s, EU-s ja Aasias, tasuta väljuv andmeliiklus (10 GB tasuta, kaarti pole vaja)",
+            "discoverScaleway": "Scaleway Object Storage: S3-ühilduv salvestusruum Pariisis, Amsterdamis, Varssavis ja Milanos (90-päevane prooviperiood)",
+            "discoverDosyaWebdav": "Dosya WebDAV-i kaudu API-võtmega (5 GB tasuta, kaarti pole vaja)",
+            "discoverGmxWebdav": "GMX pilvesalvestus WebDAV-i kaudu rakenduse parooliga (2 GB tasuta)",
+            "discoverMailcomWebdav": "mail.com pilvesalvestus WebDAV-i kaudu rakenduse parooliga (2 GB tasuta)",
+            "discoverDosyaSftp": "Dosya SFTP-i kaudu API-võtmega (5 GB tasuta, kaarti pole vaja)",
+            "dosyaDesc": "Pilvesalvestus prügikasti, versioonide ja jagamislinkidega (5 GB tasuta, kaarti pole vaja)",
+            "dosyaTooltip": "Dosya natiivne API: ühenda dos_ API-võtmega jaotisest Profiil > API-võtmed",
+            "discoverDosyaApi": "Dosya natiivse API kaudu API-võtmega: prügikast, versioonid ja jagamislingid (5 GB tasuta, kaarti pole vaja)",
             "sponsorProgram": "{provider} toetab AeroFTP-d programmi {program} kaudu."
         },
         "shortcuts": {
@@ -4732,7 +4751,11 @@
             "deleteOneFolder": "Kas kustutada kaust \"{name}\"?",
             "deleteFiles": "Kas kustutada {count} faili?",
             "deleteFolders": "Kas kustutada {count} kausta?",
-            "deleteFilesAndFolders": "Kas kustutada {files} faili ja {folders} kausta?"
+            "deleteFilesAndFolders": "Kas kustutada {files} faili ja {folders} kausta?",
+            "deletePermanentNoVersioning": "Kustutamine on jäädav: selles bucketis pole versioonimine lubatud, seega pole prügikasti, kust taastada.",
+            "deletePermanentNoVersions": "Kustutamine on jäädav: see teenus ei säilita varasemaid versioone, seega pole prügikasti, kust taastada.",
+            "deletePermanentNoTrash": "Kustutamine on jäädav: {protocol} ei paku prügikasti, kust taastada.",
+            "deleteToDosyaTrash": "Kustutatud üksused lähevad Dosya prügikasti. Taastamiseks ava see prügikast Dosya API profiilist."
         },
         "toolbar": {
             "localOnly": "Ainult lokaalne",
@@ -4991,7 +5014,8 @@
                 "sharedAlbum": "Jagatud albumi link",
                 "megaPresignedS4": "Jagamislink / eelallkirjastatud URL (kuni 7 päeva S4 puhul)",
                 "autoPasswordExpiry": "Parool (automaatselt loodud) + aegumine",
-                "presigned": "Eelallkirjastatud URL (kuni 7 päeva)"
+                "presigned": "Eelallkirjastatud URL (kuni 7 päeva)",
+                "passwordExpiry": "Parool + aegumine"
             }
         },
         "healthCheck": {
@@ -6621,6 +6645,12 @@
                     "apiDescription": "MEGA omane API e-posti + parooliga (+ valikuline TOTP). Kõik funktsioonid: kliendipoolne krüpteerimine, salvestuskvoot, jagamislingid, pisipildid.",
                     "webdavDescription": "Kohalik WebDAV-sild, mida pakub ametlik MEGAcmd CLI, anonüümne aadressil 127.0.0.1. AeroFTP käivitab ühendamisel teie eest \"mega-webdav /\", seega pole käsitsi sammu.",
                     "s4Description": "MEGA S4 objektisalvestus, S3-ühilduv (piirkonnad EU/CA). Juurdepääsuvõti + salajane võti + ämber. Nõuab Pro-paketti."
+                },
+                "dosya": {
+                    "apiDescription": "Natiivne API oma dos_ API-võtmega: prügikast, versioonid, jagamislingid ja serveripoolne kopeerimine",
+                    "s3Description": "S3-lüüs juurdepääsuvõtmete paariga, S3-tööriistade ja bucketite jaoks",
+                    "webdavDescription": "WebDAV konto e-posti aadressi ja paroolina kasutatava API-võtmega",
+                    "sftpDescription": "SFTP konto e-posti aadressi ja paroolina kasutatava API-võtmega"
                 }
             }
         },
