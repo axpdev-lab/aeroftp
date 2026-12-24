@@ -3522,7 +3522,8 @@
             "voiceReadyLanguage": "ხმოვანი შეყვანა მზადაა ({language}).",
             "voiceTranscriptionFailed": "ლოკალური ტრანსკრიფცია ვერ მოხერხდა.",
             "voiceListeningLocally": "ლოკალური მოსმენა...",
-            "voiceMicrophoneFailed": "მიკროფონზე წვდომა ვერ მოხერხდა."
+            "voiceMicrophoneFailed": "მიკროფონზე წვდომა ვერ მოხერხდა.",
+            "turnStoppedByConnection": "შეწყდა: აპი დაიბლოკა ან კავშირი შეიცვალა. გასაგრძელებლად გაგზავნეთ ახალი შეტყობინება. თუ ანგარიში შეცვალეთ, ჯერ ხელახლა დაუკავშირდით სერვერს."
         },
         "archive": {
             "passwordRequired": "ეს არქივი პაროლით არის დაცული",

@@ -3522,7 +3522,8 @@
             "voiceReadyLanguage": "Balso įvestis paruošta ({language}).",
             "voiceTranscriptionFailed": "Vietinė transkripcija nepavyko.",
             "voiceListeningLocally": "Klausomasi vietoje...",
-            "voiceMicrophoneFailed": "Nepavyko pasiekti mikrofono."
+            "voiceMicrophoneFailed": "Nepavyko pasiekti mikrofono.",
+            "turnStoppedByConnection": "Sustabdyta: programa buvo užrakinta arba pasikeitė ryšys. Norėdami tęsti, išsiųskite naują žinutę. Jei perjungėte paskyrą, pirmiausia iš naujo prisijunkite prie serverio."
         },
         "archive": {
             "passwordRequired": "Šis archyvas apsaugotas slaptažodžiu",

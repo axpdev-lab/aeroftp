@@ -3522,7 +3522,8 @@
             "voiceReadyLanguage": "Glasovni vnos je pripravljen ({language}).",
             "voiceTranscriptionFailed": "Lokalni prepis ni uspel.",
             "voiceListeningLocally": "Lokalno poslušanje...",
-            "voiceMicrophoneFailed": "Dostop do mikrofona ni mogoč."
+            "voiceMicrophoneFailed": "Dostop do mikrofona ni mogoč.",
+            "turnStoppedByConnection": "Ustavljeno: aplikacija je bila zaklenjena ali pa se je povezava spremenila. Za nadaljevanje pošljite novo sporočilo. Če ste zamenjali račun, se najprej znova povežite s strežnikom."
         },
         "archive": {
             "passwordRequired": "Ta arhiv je zaščiten z geslom",

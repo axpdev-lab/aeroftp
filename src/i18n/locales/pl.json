@@ -3522,7 +3522,8 @@
             "voiceReadyLanguage": "Wprowadzanie głosowe gotowe ({language}).",
             "voiceTranscriptionFailed": "Lokalna transkrypcja nie powiodła się.",
             "voiceListeningLocally": "Nasłuchiwanie lokalnie...",
-            "voiceMicrophoneFailed": "Nie można uzyskać dostępu do mikrofonu."
+            "voiceMicrophoneFailed": "Nie można uzyskać dostępu do mikrofonu.",
+            "turnStoppedByConnection": "Przerwano: aplikacja została zablokowana lub zmieniło się połączenie. Wyślij nową wiadomość, aby kontynuować. Jeśli przełączono konto, najpierw połącz się ponownie z serwerem."
         },
         "archive": {
             "passwordRequired": "To archiwum jest chronione hasłem",

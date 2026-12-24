@@ -3522,7 +3522,8 @@
             "voiceReadyLanguage": "Entrada de veu a punt ({language}).",
             "voiceTranscriptionFailed": "Ha fallat la transcripció local.",
             "voiceListeningLocally": "S'està escoltant localment...",
-            "voiceMicrophoneFailed": "No es pot accedir al micròfon."
+            "voiceMicrophoneFailed": "No es pot accedir al micròfon.",
+            "turnStoppedByConnection": "Interromput: l'aplicació s'ha bloquejat o la connexió ha canviat. Envia un missatge nou per continuar. Si has canviat de compte, primer torna a connectar-te al servidor."
         },
         "archive": {
             "passwordRequired": "Aquest arxiu està protegit amb contrasenya",

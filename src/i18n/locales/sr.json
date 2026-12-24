@@ -3522,7 +3522,8 @@
             "voiceReadyLanguage": "Гласовни унос је спреман ({language}).",
             "voiceTranscriptionFailed": "Локална транскрипција није успела.",
             "voiceListeningLocally": "Локално слушање...",
-            "voiceMicrophoneFailed": "Није могуће приступити микрофону."
+            "voiceMicrophoneFailed": "Није могуће приступити микрофону.",
+            "turnStoppedByConnection": "Прекинуто: апликација је закључана или се веза променила. Пошаљите нову поруку да бисте наставили. Ако сте променили налог, прво се поново повежите са сервером."
         },
         "archive": {
             "passwordRequired": "Ова архива је заштићена лозинком",

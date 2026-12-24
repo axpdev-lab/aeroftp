@@ -3522,7 +3522,8 @@
             "voiceReadyLanguage": "Ahots-sarrera prest ({language}).",
             "voiceTranscriptionFailed": "Transkripzio lokalak huts egin du.",
             "voiceListeningLocally": "Lokalki entzuten...",
-            "voiceMicrophoneFailed": "Ezin da mikrofonoa atzitu."
+            "voiceMicrophoneFailed": "Ezin da mikrofonoa atzitu.",
+            "turnStoppedByConnection": "Gelditu da: aplikazioa blokeatu da edo konexioa aldatu da. Bidali mezu berri bat jarraitzeko. Kontua aldatu baduzu, konektatu berriro zerbitzarira lehenik."
         },
         "archive": {
             "passwordRequired": "Artxibo hau pasahitzarekin babestuta dago",

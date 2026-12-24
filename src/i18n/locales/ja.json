@@ -3497,7 +3497,8 @@
             "voiceReadyLanguage": "音声入力の準備ができました ({language})。",
             "voiceTranscriptionFailed": "ローカル文字起こしに失敗しました。",
             "voiceListeningLocally": "ローカルで聞き取り中...",
-            "voiceMicrophoneFailed": "マイクにアクセスできません。"
+            "voiceMicrophoneFailed": "マイクにアクセスできません。",
+            "turnStoppedByConnection": "中断しました: アプリがロックされたか、接続が変更されました。続行するには新しいメッセージを送信してください。アカウントを切り替えた場合は、先にサーバーに再接続してください。"
         },
         "archive": {
             "passwordRequired": "このアーカイブはパスワードで保護されています",

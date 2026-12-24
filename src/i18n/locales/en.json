@@ -1184,7 +1184,8 @@
             "voiceReadyLanguage": "Voice input ready ({language}).",
             "voiceTranscriptionFailed": "Local transcription failed.",
             "voiceListeningLocally": "Listening locally...",
-            "voiceMicrophoneFailed": "Unable to access microphone."
+            "voiceMicrophoneFailed": "Unable to access microphone.",
+            "turnStoppedByConnection": "Stopped: the app was locked or the connection changed. Send a new message to continue. If you switched account, reconnect to the server first."
         },
         "appearance": {
             "patternBubbles": "Bubbles",

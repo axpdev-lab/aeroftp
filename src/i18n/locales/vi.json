@@ -3522,7 +3522,8 @@
             "voiceReadyLanguage": "Nhập liệu bằng giọng nói đã sẵn sàng ({language}).",
             "voiceTranscriptionFailed": "Chuyển giọng nói thành văn bản cục bộ thất bại.",
             "voiceListeningLocally": "Đang nghe cục bộ...",
-            "voiceMicrophoneFailed": "Không thể truy cập micrô."
+            "voiceMicrophoneFailed": "Không thể truy cập micrô.",
+            "turnStoppedByConnection": "Đã dừng: ứng dụng đã bị khóa hoặc kết nối đã thay đổi. Gửi tin nhắn mới để tiếp tục. Nếu bạn đã chuyển tài khoản, hãy kết nối lại với máy chủ trước."
         },
         "archive": {
             "passwordRequired": "Tệp lưu trữ này được bảo vệ bằng mật khẩu",

@@ -3522,7 +3522,8 @@
             "voiceReadyLanguage": "การป้อนข้อมูลด้วยเสียงพร้อมแล้ว ({language})",
             "voiceTranscriptionFailed": "การถอดเสียงภายในเครื่องล้มเหลว",
             "voiceListeningLocally": "กำลังฟังภายในเครื่อง...",
-            "voiceMicrophoneFailed": "ไม่สามารถเข้าถึงไมโครโฟน"
+            "voiceMicrophoneFailed": "ไม่สามารถเข้าถึงไมโครโฟน",
+            "turnStoppedByConnection": "หยุดแล้ว: แอปถูกล็อกหรือการเชื่อมต่อเปลี่ยนไป ส่งข้อความใหม่เพื่อดำเนินการต่อ หากคุณสลับบัญชี โปรดเชื่อมต่อกับเซิร์ฟเวอร์อีกครั้งก่อน"
         },
         "archive": {
             "passwordRequired": "ไฟล์เก็บถาวรนี้มีรหัสผ่านป้องกัน",

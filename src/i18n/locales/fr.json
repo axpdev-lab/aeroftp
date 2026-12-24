@@ -3522,7 +3522,8 @@
             "voiceReadyLanguage": "Saisie vocale prête ({language}).",
             "voiceTranscriptionFailed": "Échec de la transcription locale.",
             "voiceListeningLocally": "Écoute en local...",
-            "voiceMicrophoneFailed": "Impossible d'accéder au microphone."
+            "voiceMicrophoneFailed": "Impossible d'accéder au microphone.",
+            "turnStoppedByConnection": "Interrompu : l'application a été verrouillée ou la connexion a changé. Envoyez un nouveau message pour continuer. Si vous avez changé de compte, reconnectez-vous d'abord au serveur."
         },
         "archive": {
             "passwordRequired": "Cette archive est protégée par mot de passe",

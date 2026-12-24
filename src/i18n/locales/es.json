@@ -3522,7 +3522,8 @@
             "voiceReadyLanguage": "Entrada de voz lista ({language}).",
             "voiceTranscriptionFailed": "Error en la transcripción local.",
             "voiceListeningLocally": "Escuchando localmente...",
-            "voiceMicrophoneFailed": "No se puede acceder al micrófono."
+            "voiceMicrophoneFailed": "No se puede acceder al micrófono.",
+            "turnStoppedByConnection": "Interrumpido: la aplicación se bloqueó o la conexión cambió. Envía un nuevo mensaje para continuar. Si has cambiado de cuenta, vuelve a conectarte primero al servidor."
         },
         "archive": {
             "passwordRequired": "Este archivo está protegido con contraseña",

@@ -3751,7 +3751,8 @@
             "voiceReadyLanguage": "Input vocale pronto ({language}).",
             "voiceTranscriptionFailed": "Trascrizione locale non riuscita.",
             "voiceListeningLocally": "Ascolto in locale...",
-            "voiceMicrophoneFailed": "Impossibile accedere al microfono."
+            "voiceMicrophoneFailed": "Impossibile accedere al microfono.",
+            "turnStoppedByConnection": "Interrotto: l'app è stata bloccata o la connessione è cambiata. Invia un nuovo messaggio per continuare. Se hai cambiato account, riconnettiti prima al server."
         },
         "archive": {
             "passwordRequired": "Questo archivio è protetto da password",

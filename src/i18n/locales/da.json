@@ -3522,7 +3522,8 @@
             "voiceReadyLanguage": "Stemmeinput klar ({language}).",
             "voiceTranscriptionFailed": "Lokal transskription mislykkedes.",
             "voiceListeningLocally": "Lytter lokalt...",
-            "voiceMicrophoneFailed": "Kan ikke få adgang til mikrofonen."
+            "voiceMicrophoneFailed": "Kan ikke få adgang til mikrofonen.",
+            "turnStoppedByConnection": "Stoppet: appen blev låst, eller forbindelsen blev ændret. Send en ny besked for at fortsætte. Hvis du har skiftet konto, skal du først oprette forbindelse til serveren igen."
         },
         "archive": {
             "passwordRequired": "Dette arkiv er adgangskodebeskyttet",

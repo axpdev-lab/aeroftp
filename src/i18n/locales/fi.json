@@ -3522,7 +3522,8 @@
             "voiceReadyLanguage": "Puhesyöte valmis ({language}).",
             "voiceTranscriptionFailed": "Paikallinen litterointi epäonnistui.",
             "voiceListeningLocally": "Kuunnellaan paikallisesti...",
-            "voiceMicrophoneFailed": "Mikrofoniin ei saada yhteyttä."
+            "voiceMicrophoneFailed": "Mikrofoniin ei saada yhteyttä.",
+            "turnStoppedByConnection": "Keskeytetty: sovellus lukittiin tai yhteys muuttui. Jatka lähettämällä uusi viesti. Jos vaihdoit tiliä, yhdistä ensin uudelleen palvelimeen."
         },
         "archive": {
             "passwordRequired": "Tämä arkisto on salasanasuojattu",

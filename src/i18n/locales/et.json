@@ -3522,7 +3522,8 @@
             "voiceReadyLanguage": "Häälsisend on valmis ({language}).",
             "voiceTranscriptionFailed": "Kohalik transkribeerimine ebaõnnestus.",
             "voiceListeningLocally": "Kohalik kuulamine...",
-            "voiceMicrophoneFailed": "Mikrofonile ei pääse ligi."
+            "voiceMicrophoneFailed": "Mikrofonile ei pääse ligi.",
+            "turnStoppedByConnection": "Peatatud: rakendus lukustati või ühendus muutus. Jätkamiseks saatke uus sõnum. Kui vahetasite kontot, ühendage esmalt uuesti serveriga."
         },
         "archive": {
             "passwordRequired": "See arhiiv on parooliga kaitstud",
