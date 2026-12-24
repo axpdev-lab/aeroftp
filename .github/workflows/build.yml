@@ -193,7 +193,7 @@ jobs:
       - name: Compile all Rust tests
         timeout-minutes: 150
         working-directory: src-tauri
-        run: /usr/bin/time -v cargo test --locked --no-run --jobs 1
+        run: ../.github/scripts/with-memory-cap.sh /usr/bin/time -v cargo test --locked --no-run --jobs 1
 
       - name: Run all Rust tests
         timeout-minutes: 90
