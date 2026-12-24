@@ -28526,14 +28526,25 @@ async fn resume_aerocloud(
 
 /// Save the configuration of no AeroCloud setup, as Disable leaves it. The
 /// pairs stay, and `aerocloud pair sync` runs them without turning AeroCloud on:
-/// their setup ends here too. A list that cannot be written does not keep
-/// AeroCloud on: whatever turns it on again renews them or refuses. When the
-/// config cannot be saved AeroCloud stays on, and so does the setup of the pairs.
+/// their setup ends here too, first. When the list cannot be renewed AeroCloud
+/// stays on, because the pairs would go on deleting on the word of the setup
+/// that ended. Only a list whose content is damaged does not hold Disable back:
+/// no sync runs from it. When the config cannot be saved AeroCloud stays on, and
+/// so does the setup of the pairs.
 fn end_setup() -> Result<(), String> {
-    let renewed = cloud_pairs::start_new_setups().unwrap_or_else(|e| {
-        warn!("AeroCloud pairs kept their setup on Disable: {e}");
-        Vec::new()
-    });
+    let renewed = match cloud_pairs::start_new_setups() {
+        Ok(renewed) => renewed,
+        Err(e) if cloud_pairs::pairs_file_is_damaged() => {
+            warn!("AeroCloud disabled over a damaged pair list: {e}");
+            Vec::new()
+        }
+        Err(e) => {
+            return Err(format!(
+                "AeroCloud not disabled, its folder pairs '{}' could not be updated: {e}",
+                cloud_pairs::get_pairs_path().display()
+            ));
+        }
+    };
     // Explicit reset to defaults: may overwrite even an unreadable file.
     cloud_config::save_cloud_config_unchecked(&CloudConfig::default())
         .inspect_err(|_| cloud_pairs::restore_setups(&renewed))

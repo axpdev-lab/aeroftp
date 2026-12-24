@@ -18292,6 +18292,112 @@ pub(crate) mod baseline_tests {
         });
     }
 
+    /// AeroCloud running in setup `one`, with one pair on the same folders.
+    fn running_with_a_pair(local: &std::path::Path) {
+        let running = setup_config(local, Some("one"));
+        crate::cloud_pairs::with_cloud_pairs_mut(|stored| {
+            stored.pairs = vec![crate::cloud_pairs::CloudPathPair::from_legacy(&running)];
+            Ok(())
+        })
+        .unwrap();
+        crate::cloud_config::with_cloud_config_mut(|stored| {
+            *stored = running;
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// The pairs can be read and not written when Disable has to renew them.
+    /// `aerocloud pair sync` runs them with AeroCloud off, so a Disable that went
+    /// on would leave them the history of a setup that has ended, and a file
+    /// deleted on one side since would be deleted on the other. It is refused,
+    /// with both files as they were, and works once the pairs can be written.
+    #[test]
+    fn a_disable_that_cannot_renew_the_pairs_is_refused() {
+        with_isolated_index(async {
+            let local = tempfile::tempdir().unwrap();
+            let mut provider = MemoryProvider::default();
+            let names = ["keep.txt", "off.txt"];
+            synced_in_setup(&mut provider, local.path(), Some("one"), &names).await;
+            running_with_a_pair(local.path());
+            let pairs = crate::cloud_pairs::get_pairs_path();
+            let config = crate::cloud_config::get_config_path();
+            let files = || {
+                (
+                    std::fs::read(&pairs).unwrap(),
+                    std::fs::read(&config).unwrap(),
+                )
+            };
+            let before = files();
+            // The save writes there first: it fails, the read does not.
+            let blocked = pairs.with_extension("tmp");
+            std::fs::create_dir(&blocked).unwrap();
+            let refused = crate::end_setup();
+            std::fs::remove_dir(&blocked).unwrap();
+            if refused.is_err() {
+                assert!(files() == before, "a refused Disable changed a file");
+                crate::end_setup().unwrap();
+            }
+            assert!(!crate::cloud_config::load_cloud_config().enabled);
+
+            std::fs::remove_file(local.path().join("off.txt")).unwrap();
+            let stored = crate::cloud_pairs::load_cloud_pairs_config_strict().unwrap();
+            let synced = full_cycle(&mut provider, stored.pairs[0].to_cloud_config()).await;
+            assert!(synced.errors.is_empty(), "{:?}", synced.errors);
+            assert!(
+                provider
+                    .stored
+                    .contains_key(&format!("{GONE_REMOTE}/off.txt")),
+                "the copy left was deleted by a pair sync after Disable"
+            );
+            assert!(local.path().join("off.txt").exists());
+            let err = refused.expect_err("refused");
+            assert!(err.contains(&*pairs.to_string_lossy()), "{err}");
+        });
+    }
+
+    /// A pairs file that cannot be read now may be read later, with the setup
+    /// its pairs had: Disable is refused. One whose content is damaged holds no
+    /// pair to sync, and one that is not there holds none: Disable goes on.
+    #[test]
+    fn a_disable_goes_on_only_over_pairs_that_cannot_sync() {
+        with_isolated_index(async {
+            let local = tempfile::tempdir().unwrap();
+            let pairs = crate::cloud_pairs::get_pairs_path();
+            let mut wrong = Vec::new();
+            for (case, content, ends) in [
+                ("unreadable", None, false),
+                ("not JSON", Some(b"{".as_slice()), true),
+                ("not text", Some(b"\xff\xfe".as_slice()), true),
+                ("missing", None, true),
+            ] {
+                running_with_a_pair(local.path());
+                std::fs::remove_file(&pairs).unwrap();
+                match content {
+                    Some(bytes) => std::fs::write(&pairs, bytes).unwrap(),
+                    // A folder in its place: there, and no read of it works.
+                    None if !ends => std::fs::create_dir(&pairs).unwrap(),
+                    None => {}
+                }
+                let ended = crate::end_setup();
+                let off = !crate::cloud_config::load_cloud_config().enabled;
+                if ended.is_ok() != ends || off != ends {
+                    wrong.push(format!("{case}: {ended:?}, off: {off}"));
+                }
+                if let Err(e) = &ended {
+                    assert!(e.contains(&*pairs.to_string_lossy()), "{case}: {e}");
+                }
+                if content.is_some() {
+                    assert_eq!(std::fs::read(&pairs).ok().as_deref(), content, "{case}");
+                    std::fs::remove_file(&pairs).unwrap();
+                } else if !ends {
+                    std::fs::remove_dir(&pairs).unwrap();
+                }
+            }
+            assert!(wrong.is_empty(), "{wrong:#?}");
+        });
+    }
+
     /// The setup that goes on is not a new one: after a restart, an app
     /// update (neither the config nor the index records a setup) or a
     /// reinstall that keeps the config, a deletion propagates as before.

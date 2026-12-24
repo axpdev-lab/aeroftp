@@ -208,26 +208,51 @@ fn load_cloud_pairs_config_unlocked() -> CloudPairsConfig {
 /// could not read. `exists()` is deliberately not used: it reports false on
 /// metadata errors too, which would pick the default and lose the file.
 fn load_cloud_pairs_config_strict_at(path: &Path) -> Result<CloudPairsConfig, String> {
+    read_cloud_pairs_config_at(path).map_err(|e| match e {
+        PairsFileError::Unreadable(e) | PairsFileError::Damaged(e) => e,
+    })
+}
+
+/// Why the pairs file could not be loaded.
+enum PairsFileError {
+    /// It could not be read now. A later read may find its pairs.
+    Unreadable(String),
+    /// It was read, and its content is no pair list.
+    Damaged(String),
+}
+
+fn read_cloud_pairs_config_at(path: &Path) -> Result<CloudPairsConfig, PairsFileError> {
     let content = match fs::read_to_string(path) {
         Ok(content) => content,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return Ok(CloudPairsConfig::default());
         }
         Err(e) => {
-            return Err(format!(
-                "Failed to read cloud pairs '{}': {}",
-                path.display(),
-                e
-            ));
+            let text = format!("Failed to read cloud pairs '{}': {}", path.display(), e);
+            // Bytes that were read and are not text.
+            return Err(if e.kind() == std::io::ErrorKind::InvalidData {
+                PairsFileError::Damaged(text)
+            } else {
+                PairsFileError::Unreadable(text)
+            });
         }
     };
     serde_json::from_str(&content).map_err(|e| {
-        format!(
+        PairsFileError::Damaged(format!(
             "Failed to parse cloud pairs '{}': {}",
             path.display(),
             crate::util::describe_json_error(&e)
-        )
+        ))
     })
+}
+
+/// Whether the pairs file holds no pair list at all: no sync can run from it
+/// as it is. False for a file that cannot be read now.
+pub(crate) fn pairs_file_is_damaged() -> bool {
+    matches!(
+        read_cloud_pairs_config_at(&get_pairs_path()),
+        Err(PairsFileError::Damaged(_))
+    )
 }
 
 /// Strict load at the real pairs path: callers that read-then-save outside
