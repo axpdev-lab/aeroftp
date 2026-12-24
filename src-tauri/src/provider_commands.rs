@@ -249,6 +249,11 @@ pub struct ProviderState {
     /// and the token. Kept apart from `cancel_flag` because the single-file
     /// commands read that one as "abort the file in flight now" (issue #332).
     pub batch_stop_flag: Arc<AtomicBool>,
+    /// The Stop flag of each server-side copy in flight, one entry per copy.
+    /// A copy starts from its own clear flag instead of clearing the shared
+    /// ones, which another transfer may still be honouring; the GUI's Stop
+    /// and hard cancel raise every flag here as they raise the shared ones.
+    server_copy_stops: std::sync::Mutex<Vec<Arc<AtomicBool>>>,
     /// Cancellation token cloned into async retry waits so user cancel wakes them immediately.
     cancel_token: Mutex<CancellationToken>,
     /// Held GitHub App installation token: never crosses IPC.
@@ -311,6 +316,7 @@ impl ProviderState {
             config: Arc::new(Mutex::new(None)),
             cancel_flag: Arc::new(AtomicBool::new(false)),
             batch_stop_flag: Arc::new(AtomicBool::new(false)),
+            server_copy_stops: std::sync::Mutex::new(Vec::new()),
             cancel_token: Mutex::new(CancellationToken::new()),
             held_github_app_token: Mutex::new(None),
             in_flight_transfers: Arc::new(AtomicUsize::new(0)),
@@ -1175,6 +1181,7 @@ impl ProviderState {
     pub async fn request_cancel(&self) {
         self.cancel_flag.store(true, Ordering::Relaxed);
         self.batch_stop_flag.store(true, Ordering::Relaxed);
+        self.stop_server_copies();
         self.cancel_token.lock().await.cancel();
     }
 
@@ -1182,6 +1189,40 @@ impl ProviderState {
     /// finish. See [`Self::batch_stop_flag`].
     pub fn request_batch_stop(&self) {
         self.batch_stop_flag.store(true, Ordering::Relaxed);
+        self.stop_server_copies();
+    }
+
+    /// A clear Stop flag for one server copy, raised by the next Stop or
+    /// cancel and by nothing else. A server copy stops between two objects,
+    /// so the soft Stop and the hard cancel mean the same to it. Every
+    /// running copy has its own entry, whatever transfer id its caller chose:
+    /// two copies with one id are both stopped.
+    fn register_server_copy(&self) -> Arc<AtomicBool> {
+        let flag = Arc::new(AtomicBool::new(false));
+        self.server_copy_stops
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(Arc::clone(&flag));
+        flag
+    }
+
+    /// Forget `flag` once its copy has ended.
+    fn unregister_server_copy(&self, flag: &Arc<AtomicBool>) {
+        self.server_copy_stops
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retain(|held| !Arc::ptr_eq(held, flag));
+    }
+
+    fn stop_server_copies(&self) {
+        for flag in self
+            .server_copy_stops
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+        {
+            flag.store(true, Ordering::Relaxed);
+        }
     }
 
     /// Fail-closed guard against a raw write into a crypt-bound session.
@@ -10073,7 +10114,11 @@ pub async fn provider_rename(
         .as_mut()
         .ok_or("Not connected to any provider")?;
 
-    info!("Renaming: {} -> {}", from, to);
+    let secrets = provider.session_values();
+    info!(
+        "{}",
+        crate::providers::server_copy_progress::rename_log_line(&from, &to, secrets.as_deref())
+    );
 
     // Reject names with characters this provider's backend forbids before the
     // rename hits the API, so the user sees a clear message instead of a silent
@@ -10202,14 +10247,51 @@ async fn provider_chmod_inner(
 /// The graph exposes either one native `ServerSideCopy` core or an explicit
 /// `DownloadFile` then `UploadFile` core. Recoverable native-copy rejection
 /// is observed at the node boundary before the fallback graph runs.
+///
+/// The copy reports to the GUI as `transfer_event`s of direction
+/// `server-copy`, keyed by `transfer_id` (one is made when the caller sends
+/// none): see [`crate::server_copy_events`]. A Stop or a cancel stops it
+/// between two objects, where the provider copies object by object.
 #[tauri::command]
 pub async fn provider_server_copy(
+    app: AppHandle,
     state: State<'_, ProviderState>,
     from: String,
     to: String,
+    transfer_id: Option<String>,
     expected_gui_target: Option<u64>,
 ) -> Result<(), String> {
-    let _target = state.pin_gui_target(expected_gui_target).await?;
+    run_server_copy(
+        &state,
+        Arc::new(AppHandleSink::new(app)),
+        from,
+        to,
+        transfer_id,
+        expected_gui_target,
+    )
+    .await
+}
+
+/// [`provider_server_copy`] with its event sink given, so a test can watch
+/// the copy without a webview.
+async fn run_server_copy(
+    state: &ProviderState,
+    sink: Arc<dyn TransferEventSink>,
+    from: String,
+    to: String,
+    transfer_id: Option<String>,
+    expected_gui_target: Option<u64>,
+) -> Result<(), String> {
+    // The copy's own Stop flag, registered before the first wait: a Stop
+    // pressed while the copy waits for its target or for the connection
+    // reaches it. A Stop left from an earlier transfer does not stop it, and
+    // starting it does not clear the shared flags another transfer on this
+    // connection may still be honouring.
+    let transfer_id =
+        transfer_id.unwrap_or_else(|| format!("server-copy-{}", uuid::Uuid::new_v4()));
+    let stop = ServerCopyStopRegistration::new(state);
+
+    let target = state.pin_gui_target(expected_gui_target).await?;
     // Fail-closed: a raw server-side copy while the overlay is unwrapped would
     // land a cleartext-named object in the encrypted store (the content stays
     // ciphertext but the name never gets encrypted), orphaning it from the
@@ -10228,31 +10310,81 @@ pub async fn provider_server_copy(
     crate::restricted_chars::validate_path(provider_lock.as_ref().unwrap().provider_type(), &to)
         .map_err(|e| e.to_string())?;
 
-    info!("Server copy: {} -> {}", from, to);
-
+    let secrets = provider_lock.as_ref().unwrap().session_values();
     let provider = Arc::clone(&state.provider);
-    let _op_guard = TransferOperationGuard::acquire(&state);
+    let op_guard = TransferOperationGuard::acquire(state);
     drop(provider_lock);
 
-    match crate::transfer_dag_single_file::execute_copy_dag(
-        crate::transfer_dag_single_file::CopyProviderHandle::optional(provider),
+    let events = Arc::new(
+        crate::server_copy_events::ServerCopyEvents::new(
+            sink,
+            transfer_id,
+            &from,
+            &to,
+            Arc::clone(&stop.flag),
+        )
+        .withholding(secrets),
+    );
+    info!("Server copy: {}", events.shown_paths());
+    events.started();
+    // Stopped while it waited: nothing reaches the provider, whatever kind
+    // of copy it would have made.
+    if stop.flag.load(Ordering::SeqCst) {
+        return events.finished(Err(ProviderError::Cancelled));
+    }
+    let handle = crate::transfer_dag_single_file::CopyProviderHandle::optional(provider)
+        .with_server_copy_observer(Arc::clone(&events) as _);
+    let copy = crate::transfer_dag_single_file::execute_copy_dag(
+        handle,
         from,
         to,
         Arc::new(crate::transfer_dag::NoopDagObserver),
-    )
-    .await
-    {
-        Ok(outcome) => {
-            info!(
-                decision = ?outcome.decision,
-                logical_bytes = outcome.metrics.logical_bytes,
-                wire_bytes = outcome.metrics.wire_bytes,
-                local_payload_bytes = outcome.metrics.local_payload_bytes,
-                "Copy DAG completed"
-            );
-            Ok(())
+    );
+    tokio::pin!(copy);
+    // A copy the server has accepted whole uses this connection no more: its
+    // target and the connection are given back, so a disconnect or a switch
+    // does not wait for a job that can run for minutes.
+    let result = tokio::select! {
+        biased;
+        result = &mut copy => result,
+        () = events.accepted_by_the_server() => {
+            drop(op_guard);
+            drop(target);
+            copy.await
         }
-        Err(e) => Err(format!("Failed to copy: {}", e)),
+    }
+    .map(|outcome| {
+        info!(
+            decision = ?outcome.decision,
+            logical_bytes = outcome.metrics.logical_bytes,
+            wire_bytes = outcome.metrics.wire_bytes,
+            local_payload_bytes = outcome.metrics.local_payload_bytes,
+            "Copy DAG completed"
+        );
+        outcome.decision
+    });
+    events.finished(result)
+}
+
+/// A server copy's entry in [`ProviderState::server_copy_stops`], removed on
+/// every exit of the command.
+struct ServerCopyStopRegistration<'a> {
+    state: &'a ProviderState,
+    flag: Arc<AtomicBool>,
+}
+
+impl<'a> ServerCopyStopRegistration<'a> {
+    fn new(state: &'a ProviderState) -> Self {
+        Self {
+            state,
+            flag: state.register_server_copy(),
+        }
+    }
+}
+
+impl Drop for ServerCopyStopRegistration<'_> {
+    fn drop(&mut self) {
+        self.state.unregister_server_copy(&self.flag);
     }
 }
 
@@ -19529,6 +19661,25 @@ mod tests {
         /// The first `cd` to an absolute folder (a reconnect's restore)
         /// signals here, then never returns.
         restore_waits: Option<Arc<Notify>>,
+        /// A server-side copy is accepted as a job that ends here:
+        /// (the wait began, let it end).
+        copy_job: Option<Arc<(Notify, Notify)>>,
+        /// What this session sent its server.
+        session_values: Vec<String>,
+    }
+
+    struct WaitingCopyJob(Arc<(Notify, Notify)>);
+
+    #[async_trait::async_trait]
+    impl crate::providers::ServerCopyJob for WaitingCopyJob {
+        async fn wait(
+            self: Box<Self>,
+            _observer: &dyn crate::providers::ServerCopyObserver,
+        ) -> Result<(), ProviderError> {
+            self.0 .0.notify_one();
+            self.0 .1.notified().await;
+            Ok(())
+        }
     }
 
     impl Wanderer {
@@ -19543,6 +19694,8 @@ mod tests {
                     reports_folder: true,
                     hold: None,
                     restore_waits: None,
+                    copy_job: None,
+                    session_values: Vec::new(),
                 },
                 log,
             )
@@ -19566,6 +19719,22 @@ mod tests {
         }
         fn display_name(&self) -> String {
             "wanderer".to_string()
+        }
+        fn supports_server_copy(&self) -> bool {
+            self.copy_job.is_some()
+        }
+        fn session_values(&self) -> Option<Vec<String>> {
+            Some(self.session_values.clone())
+        }
+        async fn start_server_side_copy(
+            &mut self,
+            from: &str,
+            to: &str,
+            _observer: &dyn crate::providers::ServerCopyObserver,
+        ) -> Result<Option<Box<dyn crate::providers::ServerCopyJob>>, ProviderError> {
+            self.log.note(format!("copy {from} to {to}"));
+            let gates = self.copy_job.clone().expect("a copy job");
+            Ok(Some(Box::new(WaitingCopyJob(gates))))
         }
         async fn connect(&mut self) -> Result<(), ProviderError> {
             self.log.dials.fetch_add(1, Ordering::SeqCst);
@@ -26108,6 +26277,217 @@ mod tests {
         for index in &outcome.succeeded {
             assert!(dir.path().join(format!("f{index}.bin")).exists());
         }
+    }
+
+    /// #1633 follow-up: a server copy starts from its own clear Stop flag, so
+    /// it neither inherits a Stop left from an earlier transfer nor clears
+    /// one another transfer is still honouring; the GUI's soft Stop and hard
+    /// cancel, which are global, reach it; its entry goes with it.
+    #[tokio::test]
+    async fn a_server_copy_has_its_own_stop_flag_that_the_global_stop_raises() {
+        let state = ProviderState::new();
+        state.request_batch_stop();
+        {
+            let copy = ServerCopyStopRegistration::new(&state);
+            assert!(!copy.flag.load(Ordering::SeqCst), "no inherited Stop");
+            assert!(
+                state.batch_stop_flag.load(Ordering::SeqCst),
+                "starting a copy must not clear another transfer's Stop"
+            );
+            state.request_batch_stop();
+            assert!(copy.flag.load(Ordering::SeqCst), "the soft Stop reaches it");
+        }
+        assert!(state.server_copy_stops.lock().unwrap().is_empty());
+
+        let _ = state.reset_cancel_state().await;
+        let copy = ServerCopyStopRegistration::new(&state);
+        let _ = state.reset_cancel_state().await;
+        state.request_cancel().await;
+        assert!(
+            copy.flag.load(Ordering::SeqCst),
+            "the hard cancel reaches it"
+        );
+        drop(copy);
+
+        // CodeRabbit on #1752: copies that overlap are all stopped, whatever
+        // ids they were given, and the end of one keeps the others' entries.
+        let first = ServerCopyStopRegistration::new(&state);
+        let second = ServerCopyStopRegistration::new(&state);
+        let third = ServerCopyStopRegistration::new(&state);
+        drop(second);
+        state.request_batch_stop();
+        assert!(first.flag.load(Ordering::SeqCst));
+        assert!(third.flag.load(Ordering::SeqCst));
+        drop((first, third));
+        assert!(state.server_copy_stops.lock().unwrap().is_empty());
+    }
+
+    /// CodeRabbit on #1752: a Stop pressed while a server copy waits for the
+    /// connection reaches it. Nothing reaches the provider, and the copy
+    /// ends as stopped.
+    #[tokio::test]
+    async fn a_stop_while_a_server_copy_waits_for_the_connection_copies_nothing() {
+        let (wanderer, log) = Wanderer::in_folder(ProviderType::Sftp, "/work");
+        let state = ProviderState::new();
+        *state.provider.lock().await = Some(Box::new(wanderer));
+        struct Kinds(Arc<std::sync::Mutex<Vec<String>>>);
+        impl TransferEventSink for Kinds {
+            fn emit_transfer_event(&self, e: crate::TransferEvent) {
+                self.0.lock().unwrap().push(e.event_type);
+            }
+        }
+        let kinds = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let held = state.provider.lock().await;
+        let copy = run_server_copy(
+            &state,
+            Arc::new(Kinds(Arc::clone(&kinds))),
+            "/work/a.txt".to_string(),
+            "/work/b.txt".to_string(),
+            Some("copy-waiting".to_string()),
+            None,
+        );
+        let stop_then_release = async {
+            while state.server_copy_stops.lock().unwrap().is_empty() {
+                tokio::task::yield_now().await;
+            }
+            state.request_batch_stop();
+            drop(held);
+        };
+        let (outcome, ()) = tokio::join!(copy, stop_then_release);
+        let message = outcome.expect_err("a stopped copy is not a success");
+        assert!(
+            message.starts_with("Copy of /work/a.txt stopped"),
+            "{message}"
+        );
+        assert!(log.requests().is_empty(), "{:?}", log.requests());
+        assert_eq!(*kinds.lock().unwrap(), ["start", "cancelled"]);
+    }
+
+    /// CodeRabbit on #1752: a pinned Paste whose copy the server accepted as
+    /// a job gives back its target, its in-flight count and the provider: a
+    /// disconnect goes through while the job runs, and the copy still ends
+    /// with the job's own outcome.
+    #[tokio::test]
+    async fn a_disconnect_does_not_wait_for_a_copy_the_server_accepted() {
+        struct Quiet;
+        impl TransferEventSink for Quiet {
+            fn emit_transfer_event(&self, _: crate::TransferEvent) {}
+        }
+        let (mut wanderer, log) = Wanderer::in_folder(ProviderType::OneDrive, "/work");
+        let gates = Arc::new((Notify::new(), Notify::new()));
+        wanderer.copy_job = Some(Arc::clone(&gates));
+        let state = ProviderState::new();
+        *state.provider.lock().await = Some(Box::new(wanderer));
+        let epoch = state.gui_target_epoch.load(Ordering::SeqCst);
+        let copy = run_server_copy(
+            &state,
+            Arc::new(Quiet),
+            "/work/a.txt".to_string(),
+            "/work/b.txt".to_string(),
+            Some("copy-accepted".to_string()),
+            Some(epoch),
+        );
+        let disconnect = async {
+            gates.0.notified().await;
+            let outcome = tokio::time::timeout(
+                Duration::from_secs(60),
+                provider_disconnect_inner(&state, None, None, |_| async {}),
+            )
+            .await;
+            gates.1.notify_one();
+            outcome
+        };
+        let (copied, disconnected) = tokio::join!(copy, disconnect);
+        disconnected
+            .expect("the disconnect waited for the server's job")
+            .expect("disconnect");
+        copied.expect("the copy ends with its job");
+        assert_eq!(log.disconnects.load(Ordering::SeqCst), 1);
+        assert!(state.provider.lock().await.is_none());
+    }
+
+    /// Greptile on #1752: the command takes the provider's session values for
+    /// its events, and the provider still gets the real paths.
+    #[tokio::test]
+    async fn a_server_copy_withholds_the_session_values_in_its_paths() {
+        struct Sent(std::sync::Mutex<Vec<String>>);
+        impl TransferEventSink for Sent {
+            fn emit_transfer_event(&self, event: crate::TransferEvent) {
+                let event = serde_json::to_string(&event).unwrap();
+                self.0.lock().unwrap().push(event);
+            }
+        }
+        let (mut wanderer, log) = Wanderer::in_folder(ProviderType::Sftp, "/work");
+        let gates = Arc::new((Notify::new(), Notify::new()));
+        gates.1.notify_one();
+        wanderer.copy_job = Some(gates);
+        wanderer.session_values = vec!["s3cr3t-t0ken".to_string()];
+        let state = ProviderState::new();
+        *state.provider.lock().await = Some(Box::new(wanderer));
+        let sent = Arc::new(Sent(std::sync::Mutex::new(Vec::new())));
+        run_server_copy(
+            &state,
+            Arc::clone(&sent) as _,
+            "/work/s3cr3t-t0ken.txt".to_string(),
+            "/work/b-s3cr3t-t0ken.txt".to_string(),
+            Some("copy-withheld".to_string()),
+            None,
+        )
+        .await
+        .expect("copied");
+        let sent = sent.0.lock().unwrap().join("\n");
+        assert!(sent.contains("[REDACTED].txt"), "{sent}");
+        assert!(!sent.contains("s3cr3t"), "{sent}");
+        let requests = log.requests();
+        assert!(
+            requests
+                .contains(&"copy /work/s3cr3t-t0ken.txt to /work/b-s3cr3t-t0ken.txt".to_string()),
+            "{requests:?}"
+        );
+    }
+
+    /// CodeRabbit on #1752: two commands that overlap with one transfer id
+    /// are both reached by the global Stop.
+    #[tokio::test]
+    async fn a_stop_reaches_every_copy_that_shares_a_transfer_id() {
+        struct Quiet;
+        impl TransferEventSink for Quiet {
+            fn emit_transfer_event(&self, _: crate::TransferEvent) {}
+        }
+        let (wanderer, log) = Wanderer::in_folder(ProviderType::Sftp, "/work");
+        let state = ProviderState::new();
+        *state.provider.lock().await = Some(Box::new(wanderer));
+        let held = state.provider.lock().await;
+        let copy = |from: &str| {
+            run_server_copy(
+                &state,
+                Arc::new(Quiet),
+                from.to_string(),
+                "/work/z.txt".to_string(),
+                Some("one-id".to_string()),
+                None,
+            )
+        };
+        let stop_then_release = async {
+            while state.server_copy_stops.lock().unwrap().len() < 2 {
+                tokio::task::yield_now().await;
+            }
+            state.request_batch_stop();
+            drop(held);
+        };
+        let (first, second, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(copy("/work/a.txt"), copy("/work/b.txt"), stop_then_release)
+        })
+        .await
+        .expect("both copies are registered");
+        for (outcome, from) in [(first, "/work/a.txt"), (second, "/work/b.txt")] {
+            let message = outcome.expect_err("a stopped copy is not a success");
+            assert!(
+                message.starts_with(&format!("Copy of {from} stopped")),
+                "{message}"
+            );
+        }
+        assert!(log.requests().is_empty(), "{:?}", log.requests());
     }
 
     /// The two Stop levels reach different flags. The soft one must leave

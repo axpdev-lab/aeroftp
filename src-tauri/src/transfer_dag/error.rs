@@ -229,6 +229,11 @@ impl TransferError {
             }
             ProviderError::NotSupported(_) => TransferErrorKind::RemoteIo,
             ProviderError::ParseError(_) => TransferErrorKind::RemoteIo,
+            // The destination already changed: never retried, whatever its
+            // text says (it names the cause of the object that failed).
+            ProviderError::PartialCopy(_) => TransferErrorKind::RemoteIo,
+            // Its text quotes the server too, and never makes it retryable.
+            ProviderError::CopyRefused(_) => TransferErrorKind::RemoteIo,
             ProviderError::IoError(_) => TransferErrorKind::LocalIo,
             ProviderError::ConnectionLost(_) => TransferErrorKind::ConnectionReset,
             ProviderError::NetworkError(s) => classify_network_message(s),
@@ -258,6 +263,16 @@ impl TransferError {
             )
         {
             te.retry = RetryDirective::AfterHint;
+        }
+        // A partial copy already changed the destination: running it again
+        // is never safe, whatever a retry hint in its text says.
+        if matches!(err, ProviderError::PartialCopy(_)) {
+            te.retry = RetryDirective::Never;
+            te.idempotent = false;
+        }
+        // Nothing was written, but the server refuses the same request again.
+        if matches!(err, ProviderError::CopyRefused(_)) {
+            te.retry = RetryDirective::Never;
         }
         te
     }
@@ -572,6 +587,28 @@ mod tests {
     }
     use super::*;
     use crate::transfer_dag::adaptive::embed_retry_after_marker;
+
+    /// CodeRabbit on #1752: a partial copy is never retried nor replayed,
+    /// even when its text carries a retry hint; ordinary remote errors keep
+    /// their defaults.
+    #[test]
+    fn a_partial_copy_is_never_retried_nor_idempotent() {
+        let text = format!(
+            "503 Service Unavailable, try again later {}",
+            embed_retry_after_marker(5)
+        );
+        let partial = TransferError::from_provider(&ProviderError::PartialCopy(text.clone()));
+        assert_eq!(partial.kind, TransferErrorKind::RemoteIo);
+        assert_eq!(partial.retry, RetryDirective::Never);
+        assert!(!partial.idempotent);
+        let refused = TransferError::from_provider(&ProviderError::CopyRefused(text.clone()));
+        assert_eq!(refused.kind, TransferErrorKind::RemoteIo);
+        assert_eq!(refused.retry, RetryDirective::Never);
+        let ordinary = TransferError::from_provider(&ProviderError::ParseError("bad xml".into()));
+        assert_eq!(ordinary.kind, TransferErrorKind::RemoteIo);
+        assert_eq!(ordinary.retry, RetryDirective::BackoffDefault);
+        assert!(ordinary.idempotent);
+    }
 
     #[test]
     fn from_provider_maps_variants_without_substring() {

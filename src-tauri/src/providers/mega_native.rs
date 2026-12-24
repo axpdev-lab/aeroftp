@@ -1685,7 +1685,9 @@ impl MegaNativeProvider {
             is_symlink: false,
             link_target: None,
             mime_type: None,
-            metadata: Default::default(),
+            // MEGA keeps two nodes of one name, even of one size and second:
+            // only the handle tells them apart.
+            metadata: [("handle".to_string(), node.handle.clone())].into(),
         }
     }
 
@@ -4268,6 +4270,43 @@ mod tests {
         let outcome = provider.rename("/a/f.txt", "/b/g.txt").await;
         assert!(outcome.is_err(), "{outcome:?}");
         assert!(commands.lock().unwrap().is_empty());
+    }
+
+    /// Bam on #1752: two folders of one name, made in the same second, were one
+    /// entry listed twice for a copy by path, which left the second one out.
+    #[tokio::test]
+    async fn two_folders_of_one_name_are_listed_with_their_handles() {
+        use crate::providers::StorageProvider;
+        let (mut provider, _) = provider_with_tree(vec![4u8; 32], true).await;
+        for handle in ["D1", "D2"] {
+            provider.nodes.insert(
+                handle.to_string(),
+                super::MegaNode {
+                    handle: handle.to_string(),
+                    parent: "A".to_string(),
+                    node_type: 1,
+                    name: "twin".to_string(),
+                    size: 0,
+                    timestamp: 0,
+                    key: vec![5u8; 16],
+                },
+            );
+            provider
+                .children
+                .entry("A".to_string())
+                .or_default()
+                .push(handle.to_string());
+        }
+        let mut handles: Vec<_> = provider
+            .list("/a")
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|entry| entry.name == "twin")
+            .map(|entry| entry.metadata.get("handle").cloned())
+            .collect();
+        handles.sort();
+        assert_eq!(handles, [Some("D1".to_string()), Some("D2".to_string())]);
     }
 
     /// `replace` is the verb for "put this over that" (CLI `edit`, MCP

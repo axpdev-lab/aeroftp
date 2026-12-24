@@ -595,7 +595,7 @@ import { noteSavedAccountStamp, savedAccountStamp } from './utils/savedAccountSt
 import { savedPasswordStaysInRust } from './utils/savedCredentialConnect';
 import { remoteFolderSizes, type RemoteFolderSizes, type RemoteSizeProgress } from './utils/remoteFolderSizes';
 import { probeAliveArgs, reusesOpenTab } from './utils/probeAliveArgs';
-import { serverCopySource } from './utils/serverCopySource';
+import { isServerCopyStoppedError, serverCopySource, takeServerCopyLogOwner } from './utils/serverCopySource';
 import type { BackendMark, ConnectReceipt } from './utils/backendMark';
 import { connectLogHost, dnsLogHostname, DNS_LOG_TIMEOUT_MS, isLocalBridge, settleDnsLookup } from './utils/connectLogHost';
 import { connectEndpoint, liveProfileScanRoot, profileStartAndScope, resolveSavedKeepWritten, scanCaptureAfterReconnect, scanCaptureOf, providerRootsAtInitialPath, sameEndpoint, startAndScope, type ScanCapture } from './utils/legacyStartFolder';
@@ -2792,7 +2792,13 @@ const App: React.FC = () => {
     warning: (title: string, message?: string): string | null => {
       logActivity('INFO', message ? `${title}: ${message}` : title, 'success');
       return showToastNotifications ? toastWarning(title, message) : null;
-    }
+    },
+    // Toast only, NO Activity Log line: for outcomes whose log entry the
+    // operation's own events already closed (a server copy, #1633).
+    infoToastOnly: (title: string, message?: string): string | null =>
+      showToastNotifications ? toastInfo(title, message) : null,
+    warningToastOnly: (title: string, message?: string): string | null =>
+      showToastNotifications ? toastWarning(title, message) : null,
   }), [showToastNotifications, toastSuccess, toastError, toastInfo, toastWarning, logActivity]);
 
   useEffect(() => {
@@ -15937,6 +15943,16 @@ const App: React.FC = () => {
                 return `${targetDir}${targetDir.endsWith('/') ? '' : '/'}${baseName} (copy)${ext}`;
               })()
               : destPath;
+            // A copy whose start event arrived has its Activity Log entry,
+            // which its terminal event closes. A vault copy, a copy refused
+            // before it started, or one whose answer came before its start
+            // event has none: the paste writes it here, file by file, so a
+            // later file that fails or a Stop loses no outcome. The toasts
+            // write no entry of their own.
+            let copyLogged = false;
+            const logCopy = (title: string, detail: string, status: 'success' | 'error' | 'cancelled') => {
+              if (!copyLogged) humanLog.log('INFO', `${title}: ${detail}`, status);
+            };
             try {
               if (isAeroVaultOverlay) {
                 // Hold the overlay session for the whole call: a file that takes longer
@@ -15958,20 +15974,37 @@ const App: React.FC = () => {
                   break;
                 }
               } else {
-                await invoke('provider_server_copy', {
-                  from: serverCopySource(from, !!file.is_dir, liveConnectionParams.protocol, isCryptOverlayActive()),
-                  to: finalDest,
-                  expectedGuiTarget,
-                });
+                // The backend gives each copy its own Stop flag, which the
+                // global Stop raises: no shared flag is reset here (#1633).
+                const transferId = `server-copy-${crypto.randomUUID()}`;
+                try {
+                  await invoke('provider_server_copy', {
+                    from: serverCopySource(from, !!file.is_dir, liveConnectionParams.protocol, isCryptOverlayActive()),
+                    to: finalDest,
+                    expectedGuiTarget,
+                    transferId,
+                  });
+                } finally {
+                  copyLogged = takeServerCopyLogOwner(transferId);
+                }
               }
+              logCopy(t('toast.copyCompleted'), `${from} -> ${finalDest}`, 'success');
             } catch (e) {
-              notify.error(t('toast.copyFailed'), `${file.name}: ${String(e)}`);
+              // A Stop ends the copy with a message that says how much was
+              // copied and that the source is unchanged: not a failure. The
+              // error itself says so; a Stop pressed during another failure
+              // leaves that failure a failure.
+              const stopped = isServerCopyStoppedError(e);
+              const title = t(stopped ? 'toast.copyStopped' : 'toast.copyFailed');
+              const detail = sanitizeTransferErrorText(`${file.name}: ${redactCredentialParams(String(e))}`);
+              logCopy(title, detail, stopped ? 'cancelled' : 'error');
+              (stopped ? notify.warningToastOnly : notify.errorToastOnly)(title, detail);
               anyFailed = true;
               if (isTargetChangedRefusal(e)) { retargetNotified = true; break; }
             }
           }
           if (!anyFailed && files.length > 0) {
-            notify.info(t('toast.copyCompleted'), files.length === 1 ? files[0].name : t('browser.fileCount', { count: files.length }));
+            notify.infoToastOnly(t('toast.copyCompleted'), files.length === 1 ? files[0].name : t('browser.fileCount', { count: files.length }));
           }
           if (!retargetNotified && expectedGuiTarget !== undefined) loadRemoteFiles(undefined, true, undefined, { epoch: expectedGuiTarget, check: onPasteTarget });
         }

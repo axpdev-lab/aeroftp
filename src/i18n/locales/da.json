@@ -709,6 +709,8 @@
             "pasteFromAnotherServer": "Ikke indsat: disse filer blev klippet eller kopieret på en server, konto eller krypteret overlejring, som ikke er aktiv nu. Skift tilbage til dens fane, og indsæt igen.",
             "resumeConnectConfirm_one": "Forbind til \"{name}\" og genoptag {count} overførsel?",
             "resumeConnectConfirm_many": "Forbind til \"{name}\" og genoptag {count} overførsler?",
+            "badgeServerCopy": "SERVERKOPI",
+            "serverCopyObjectsProgress": "Objekter: {done}/{total}",
             "resumeEndedByUnlock": "Appen blev låst op, eller der blev skiftet konto, mens overførslerne blev genoptaget. De resterende blev ikke startet. Genoptag dem igen."
         },
         "settings": {
@@ -1671,7 +1673,8 @@
             "saveOnAnotherServer": "Ikke gemt: denne fil blev åbnet fra en server, konto eller krypteret overlejring, som ikke er aktiv nu. Skift tilbage til dens fane, og gem igen.",
             "openedOnAnotherServer": "Ikke åbnet: serveren blev ændret, mens filen blev læst. Åbn den igen.",
             "remoteTargetChanged": "Intet blev ændret: serveren, kontoen eller det krypterede overlay er ændret, siden handlingen startede, eller genopretter stadig forbindelsen. Prøv igen på den aktuelle forbindelse.",
-            "connectEarlierNotStopped": "Et tidligere forbindelsesforsøg kunne ikke stoppes og kører stadig, så denne forbindelse blev ikke startet. Prøv igen, når det er slut."
+            "connectEarlierNotStopped": "Et tidligere forbindelsesforsøg kunne ikke stoppes og kører stadig, så denne forbindelse blev ikke startet. Prøv igen, når det er slut.",
+            "copyStopped": "Kopiering stoppet"
         },
         "about": {
             "tagline": "Mere end FTP. Et komplet udviklingsværktøj.",
@@ -1984,7 +1987,9 @@
             "download_details": "({size} på {seconds} s)",
             "transfer_details": "({size} på {time})",
             "download_error_reason": "Download af {filename} mislykkedes: {reason}",
-            "upload_error_reason": "Upload af {filename} mislykkedes: {reason}"
+            "upload_error_reason": "Upload af {filename} mislykkedes: {reason}",
+            "servercopy_start": "[Ekstern kopi] Kopierer {source} til {dest}",
+            "servercopy_progress": "[Ekstern kopi] Kopierer {source} til {dest} (objekter: {done}/{total})"
         },
         "protocol": {
             "selectProtocol": "Vælg protokol...",

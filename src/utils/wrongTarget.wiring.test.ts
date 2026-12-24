@@ -1562,6 +1562,58 @@ describe('a Stop during a paste ends the paste, not only the command in flight',
     };
     const sent = (f: ReturnType<typeof fixture>, command: string) => f.invoke.mock.calls.filter(([c]) => c === command);
 
+    // #1633: each server copy carries its own transfer id (its progress card
+    // and Stop flag), and a Stop that ends it is reported as a stop, with the
+    // backend's count of what was copied, not as a failed copy.
+    it('gives each server copy its own id and reports a stopped one as stopped', async () => {
+        const f = fixture({ folders: { [REMOTE]: names.map(n => remote(n)) } });
+        stopOnFirst(f, 'provider_server_copy', () => { throw new Error('Copy of a.txt stopped after 2 of 5 objects'); });
+        f.clipboardCopy(names.map(n => ({ name: n, path: `${REMOTE}/${n}`, is_dir: false })), true, REMOTE);
+        await f.clipboardPaste(true, INBOX);
+        const copies = sent(f, 'provider_server_copy');
+        expect(copies).toHaveLength(1);
+        expect(copies[0][1]!.transferId).toMatch(/^server-copy-[0-9a-f-]{36}$/);
+        expect(f.notify.warningToastOnly).toHaveBeenCalledWith('toast.copyStopped', expect.stringContaining('stopped after 2 of 5 objects'));
+        expect(f.notify.errorToastOnly).not.toHaveBeenCalledWith('toast.copyFailed', expect.anything());
+        expect(f.notify.infoToastOnly).not.toHaveBeenCalledWith('toast.copyCompleted', expect.anything());
+    });
+
+    // Quick F7: a Stop pressed while a copy fails for its own reason leaves
+    // that failure a failure: the error decides, not the Stop.
+    it('reports a copy that failed for its own reason as failed, even after a Stop', async () => {
+        const f = fixture({ folders: { [REMOTE]: names.map(n => remote(n)) } });
+        stopOnFirst(f, 'provider_server_copy', () => { throw new Error('Failed to copy: permission denied'); });
+        f.clipboardCopy(names.map(n => ({ name: n, path: `${REMOTE}/${n}`, is_dir: false })), true, REMOTE);
+        await f.clipboardPaste(true, INBOX);
+        expect(f.notify.errorToastOnly).toHaveBeenCalledWith('toast.copyFailed', expect.stringContaining('permission denied'));
+        expect(f.notify.warningToastOnly).not.toHaveBeenCalledWith('toast.copyStopped', expect.anything());
+    });
+
+    // Review of #1752: a provider's error can carry its signed URL.
+    it.each([
+        ['copyFailed', 'error', 'Failed to copy: error sending request for url'],
+        ['copyStopped', 'warning', 'Copy of a.txt stopped after 1 of 2 objects'],
+    ] as const)('shows no signature in the %s toast of a server copy', async (title, level, text) => {
+        const f = fixture({ folders: { [REMOTE]: names.map(n => remote(n)) } });
+        stopOnFirst(f, 'provider_server_copy', () => { throw new Error(`${text} (https://a.blob.test/c/b.txt?sv=1&sig=c2VjcmV0U2ln)`); });
+        f.clipboardCopy(names.map(n => ({ name: n, path: `${REMOTE}/${n}`, is_dir: false })), true, REMOTE);
+        await f.clipboardPaste(true, INBOX);
+        expect(f.notify[`${level}ToastOnly` as const]).toHaveBeenCalledWith(`toast.${title}`, expect.stringContaining(text));
+        expect(f.notify[`${level}ToastOnly` as const]).not.toHaveBeenCalledWith(`toast.${title}`, expect.stringContaining('c2VjcmV0U2ln'));
+        const logged = f.activityLogEntries.map(entry => entry.message).join('\n');
+        expect(logged).toContain(`toast.${title}`);
+        expect(logged).not.toContain('c2VjcmV0U2ln');
+    });
+
+    it('gives every server copy of a paste a distinct id', async () => {
+        const f = fixture({ folders: { [REMOTE]: names.map(n => remote(n)) } });
+        f.clipboardCopy(names.map(n => ({ name: n, path: `${REMOTE}/${n}`, is_dir: false })), true, REMOTE);
+        await f.clipboardPaste(true, INBOX);
+        const ids = sent(f, 'provider_server_copy').map(([, args]) => args!.transferId);
+        expect(ids).toHaveLength(names.length);
+        expect(new Set(ids).size).toBe(names.length);
+    });
+
     it('copies no further local file after a Stop (K4)', async () => {
         const f = fixture({ folders: { [LOCAL]: names.map(n => local(n)), [SUB]: [] } });
         // The Stop comes while the first copy runs; that copy completes.

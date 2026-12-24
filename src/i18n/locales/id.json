@@ -709,6 +709,8 @@
             "pasteFromAnotherServer": "Tidak ditempel: file ini dipotong atau disalin di server, akun, atau overlay terenkripsi yang tidak aktif saat ini. Kembali ke tab-nya, lalu tempel lagi.",
             "resumeConnectConfirm_one": "Hubungkan ke \"{name}\" dan lanjutkan {count} transfer?",
             "resumeConnectConfirm_many": "Hubungkan ke \"{name}\" dan lanjutkan {count} transfer?",
+            "badgeServerCopy": "SALINAN SERVER",
+            "serverCopyObjectsProgress": "Objek: {done}/{total}",
             "resumeEndedByUnlock": "Aplikasi dibuka kuncinya atau akun diganti saat transfer sedang dilanjutkan. Transfer yang tersisa tidak dimulai. Lanjutkan lagi."
         },
         "settings": {
@@ -1671,7 +1673,8 @@
             "saveOnAnotherServer": "Tidak disimpan: file ini dibuka dari server, akun, atau overlay terenkripsi yang tidak aktif saat ini. Kembali ke tab-nya, lalu simpan lagi.",
             "openedOnAnotherServer": "Tidak dibuka: server berubah saat file sedang dibaca. Buka lagi.",
             "remoteTargetChanged": "Tidak ada yang diubah: server, akun, atau lapisan terenkripsi berubah sejak tindakan dimulai, atau masih menyambung ulang. Coba lagi pada koneksi saat ini.",
-            "connectEarlierNotStopped": "Upaya koneksi sebelumnya tidak dapat dihentikan dan masih berjalan, sehingga koneksi ini tidak dimulai. Coba lagi setelah selesai."
+            "connectEarlierNotStopped": "Upaya koneksi sebelumnya tidak dapat dihentikan dan masih berjalan, sehingga koneksi ini tidak dimulai. Coba lagi setelah selesai.",
+            "copyStopped": "Penyalinan dihentikan"
         },
         "about": {
             "tagline": "Lebih dari FTP. Perangkat lengkap untuk pengembang.",
@@ -1984,7 +1987,9 @@
             "download_details": "({size} dalam {seconds} dtk)",
             "transfer_details": "({size} dalam {time})",
             "download_error_reason": "Gagal mengunduh {filename}: {reason}",
-            "upload_error_reason": "Gagal mengunggah {filename}: {reason}"
+            "upload_error_reason": "Gagal mengunggah {filename}: {reason}",
+            "servercopy_start": "[Salinan jarak jauh] Menyalin {source} ke {dest}",
+            "servercopy_progress": "[Salinan jarak jauh] Menyalin {source} ke {dest} (objek: {done}/{total})"
         },
         "protocol": {
             "selectProtocol": "Pilih protokol...",

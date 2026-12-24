@@ -709,6 +709,8 @@
             "pasteFromAnotherServer": "Hindi na-paste: ang mga file na ito ay na-cut o nakopya sa isang server, account o naka-encrypt na overlay na hindi aktibo ngayon. Bumalik sa tab nito, pagkatapos mag-paste muli.",
             "resumeConnectConfirm_one": "Kumonekta sa \"{name}\" at ipagpatuloy ang {count} paglilipat?",
             "resumeConnectConfirm_many": "Kumonekta sa \"{name}\" at ipagpatuloy ang {count} paglilipat?",
+            "badgeServerCopy": "KOPYA SA SERVER",
+            "serverCopyObjectsProgress": "Mga object: {done}/{total}",
             "resumeEndedByUnlock": "Na-unlock ang app o pinalitan ang account habang ipinagpapatuloy ang mga transfer. Hindi nasimulan ang mga natitira. Ipagpatuloy muli ang mga ito."
         },
         "settings": {
@@ -1671,7 +1673,8 @@
             "saveOnAnotherServer": "Hindi na-save: ang file na ito ay binuksan mula sa isang server, account o naka-encrypt na overlay na hindi aktibo ngayon. Bumalik sa tab nito, pagkatapos mag-save muli.",
             "openedOnAnotherServer": "Hindi nabuksan: nagbago ang server habang binabasa ang file. Buksan itong muli.",
             "remoteTargetChanged": "Walang binago: nagbago ang server, account o naka-encrypt na overlay mula nang magsimula ang aksyon, o muling kumokonekta pa rin. Subukan muli sa kasalukuyang koneksyon.",
-            "connectEarlierNotStopped": "Hindi naihinto ang naunang pagtatangkang kumonekta at tumatakbo pa rin ito, kaya hindi sinimulan ang koneksyong ito. Subukang muli kapag natapos na ito."
+            "connectEarlierNotStopped": "Hindi naihinto ang naunang pagtatangkang kumonekta at tumatakbo pa rin ito, kaya hindi sinimulan ang koneksyong ito. Subukang muli kapag natapos na ito.",
+            "copyStopped": "Itinigil ang pagkopya"
         },
         "about": {
             "tagline": "Higit pa sa FTP. Isang kumpletong developer toolkit.",
@@ -1984,7 +1987,9 @@
             "download_details": "({size} sa loob ng {seconds} seg)",
             "transfer_details": "({size} sa loob ng {time})",
             "download_error_reason": "Hindi na-download ang {filename}: {reason}",
-            "upload_error_reason": "Hindi na-upload ang {filename}: {reason}"
+            "upload_error_reason": "Hindi na-upload ang {filename}: {reason}",
+            "servercopy_start": "[Remote na kopya] Kinokopya ang {source} papunta sa {dest}",
+            "servercopy_progress": "[Remote na kopya] Kinokopya ang {source} papunta sa {dest} (mga object: {done}/{total})"
         },
         "protocol": {
             "selectProtocol": "Pumili ng protocol...",

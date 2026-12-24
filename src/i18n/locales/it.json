@@ -1163,8 +1163,10 @@
             "badgeLive": "IN DIRETTA",
             "badgeStream": "FLUSSO",
             "badgeUpload": "UPLOAD",
+            "badgeServerCopy": "COPIA SUL SERVER",
             "earlierItemsHidden": "{count} elementi precedenti nascosti",
             "folderFilesProgress": "{done}/{total} file",
+            "serverCopyObjectsProgress": "Oggetti: {done}/{total}",
             "laneDone": "completato",
             "laneError": "errore",
             "unifiedPlan": {
@@ -2223,6 +2225,7 @@
             "emptyTrashFailed": "Svuotamento cestino fallito",
             "sizeFailed": "Calcolo dimensione fallito",
             "copyFailed": "Copia fallita",
+            "copyStopped": "Copia interrotta",
             "cutPartial": "Spostati {moved} elementi su {total}; gli altri restano dove sono",
             "fileSkipped": "{count} file ignorati",
             "fileUnlocked": "File sbloccato",
@@ -2358,6 +2361,7 @@
             "crossprofile_start": "[Cross-profile] Avvio trasferimento di {count} da {source} a {dest}",
             "crossprofile_file_success": "[Cross-profile] Copiato {filename} ({index}/{total})",
             "crossprofile_file_error": "[Cross-profile] Errore su {filename}: {error}",
+            "servercopy_start": "[Copia remota] Copia di {source} in {dest}",
             "upload_error": "[Remoto] Caricamento fallito: {filename}",
             "upload_error_reason": "[Remoto] Caricamento di {filename} fallito: {reason}",
             "upload_skipped": "[Remoto] Saltato (file esistente): {filename}",
@@ -2583,7 +2587,8 @@
             "compress_details_grew": "{input} → {output} (cresciuto {percent}%)",
             "extract_details": "{input} → {output} (estratto)",
             "download_details": "({size} in {seconds}s)",
-            "transfer_details": "({size} in {time})"
+            "transfer_details": "({size} in {time})",
+            "servercopy_progress": "[Copia remota] Copia di {source} in {dest} (oggetti: {done}/{total})"
         },
         "folderOverwrite": {
             "title": "Cartella già esistente",

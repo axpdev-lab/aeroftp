@@ -709,6 +709,8 @@
             "pasteFromAnotherServer": "Nevložené: tieto súbory boli vystrihnuté alebo skopírované na serveri, účte alebo šifrovanej vrstve, ktoré teraz nie sú aktívne. Vráťte sa na jeho kartu a vložte ich znova.",
             "resumeConnectConfirm_one": "Pripojiť sa k \"{name}\" a obnoviť {count} prenos?",
             "resumeConnectConfirm_many": "Pripojiť sa k \"{name}\" a obnoviť prenosy ({count})?",
+            "badgeServerCopy": "KÓPIA NA SERVERI",
+            "serverCopyObjectsProgress": "Objekty: {done}/{total}",
             "resumeEndedByUnlock": "Aplikácia bola počas obnovovania prenosov odomknutá alebo bol prepnutý účet. Zostávajúce prenosy neboli spustené. Obnovte ich znova."
         },
         "settings": {
@@ -1671,7 +1673,8 @@
             "saveOnAnotherServer": "Neuložené: tento súbor bol otvorený zo servera, účtu alebo šifrovanej vrstvy, ktoré teraz nie sú aktívne. Vráťte sa na jeho kartu a uložte ho znova.",
             "openedOnAnotherServer": "Neotvorené: server sa zmenil počas čítania súboru. Otvorte ho znova.",
             "remoteTargetChanged": "Nič sa nezmenilo: server, účet alebo šifrovaná vrstva sa od začiatku akcie zmenili, alebo sa stále znovu pripájajú. Skúste to znova na aktuálnom pripojení.",
-            "connectEarlierNotStopped": "Predchádzajúci pokus o pripojenie sa nepodarilo zastaviť a stále beží, preto sa toto pripojenie nespustilo. Skúste to znova, keď skončí."
+            "connectEarlierNotStopped": "Predchádzajúci pokus o pripojenie sa nepodarilo zastaviť a stále beží, preto sa toto pripojenie nespustilo. Skúste to znova, keď skončí.",
+            "copyStopped": "Kopírovanie zastavené"
         },
         "about": {
             "tagline": "Viac ako FTP. Kompletná sada nástrojov pre vývojárov.",
@@ -1984,7 +1987,9 @@
             "download_details": "({size} za {seconds} s)",
             "transfer_details": "({size} za {time})",
             "download_error_reason": "Stiahnutie {filename} zlyhalo: {reason}",
-            "upload_error_reason": "Nahratie {filename} zlyhalo: {reason}"
+            "upload_error_reason": "Nahratie {filename} zlyhalo: {reason}",
+            "servercopy_start": "[Vzdialená kópia] Kopírovanie {source} do {dest}",
+            "servercopy_progress": "[Vzdialená kópia] Kopírovanie {source} do {dest} (objekty: {done}/{total})"
         },
         "protocol": {
             "selectProtocol": "Vybrať protokol...",

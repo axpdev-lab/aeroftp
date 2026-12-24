@@ -8096,6 +8096,7 @@ fn provider_error_to_exit_code(err: &ProviderError) -> i32 {
         ProviderError::TransferFailed(_)
         | ProviderError::ParallelRefused(_)
         | ProviderError::PinRefused(_)
+        | ProviderError::PartialCopy(_)
         | ProviderError::Cancelled => 4,
         ProviderError::InvalidConfig(_)
         | ProviderError::InvalidPath(_)
@@ -8103,7 +8104,7 @@ fn provider_error_to_exit_code(err: &ProviderError) -> i32 {
         | ProviderError::QuotaExceeded(_)
         | ProviderError::RestrictedChar { .. } => 5,
         ProviderError::AuthenticationFailed(_) | ProviderError::HostKeyRejected(_) => 6,
-        ProviderError::NotSupported(_) => 7,
+        ProviderError::NotSupported(_) | ProviderError::CopyRefused(_) => 7,
         ProviderError::Timeout => 8,
         ProviderError::AlreadyExists(_) | ProviderError::DirectoryNotEmpty(_) => 9,
         ProviderError::ParseError(_)
@@ -35915,7 +35916,9 @@ fn provider_error_to_status_code(error: &ProviderError) -> StatusCode {
         ProviderError::NotFound(_) => StatusCode::NOT_FOUND,
         ProviderError::PermissionDenied(_) => StatusCode::FORBIDDEN,
         ProviderError::AuthenticationFailed(_) => StatusCode::UNAUTHORIZED,
-        ProviderError::NotSupported(_) => StatusCode::NOT_IMPLEMENTED,
+        ProviderError::NotSupported(_) | ProviderError::CopyRefused(_) => {
+            StatusCode::NOT_IMPLEMENTED
+        }
         ProviderError::Timeout => StatusCode::GATEWAY_TIMEOUT,
         ProviderError::Cancelled => StatusCode::REQUEST_TIMEOUT,
         ProviderError::InvalidPath(_)
@@ -43735,11 +43738,24 @@ async fn cmd_cp(url: &str, from: &str, to: &str, cli: &Cli, format: OutputFormat
         Ok(outcome) => {
             let (suffix, decision) = match &outcome.decision {
                 ftp_client_gui_lib::transfer_dag_single_file::CopyDecision::ServerSide => {
-                    ("", "server_side")
+                    (String::new(), "server_side")
                 }
+                ftp_client_gui_lib::transfer_dag_single_file::CopyDecision::FileByFile {
+                    server_side,
+                    relayed,
+                    ..
+                } => (
+                    format!(
+                        " (file by file: {server_side} server-side, {relayed} download->upload)"
+                    ),
+                    "file_by_file",
+                ),
                 ftp_client_gui_lib::transfer_dag_single_file::CopyDecision::DownloadUpload {
                     ..
-                } => (" (fallback: download->upload)", "download_upload"),
+                } => (
+                    " (fallback: download->upload)".to_string(),
+                    "download_upload",
+                ),
             };
             match format {
                 OutputFormat::Text => {

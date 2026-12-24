@@ -709,6 +709,8 @@
             "pasteFromAnotherServer": "Ez da itsatsi: fitxategi hauek orain aktibo ez dagoen zerbitzari, kontu edo geruza zifratu batean ebaki edo kopiatu ziren. Itzuli bere fitxara eta itsatsi berriro.",
             "resumeConnectConfirm_one": "\"{name}\"-ra konektatu eta {count} transferentziari berrekin?",
             "resumeConnectConfirm_many": "\"{name}\"-ra konektatu eta {count} transferentziari berrekin?",
+            "badgeServerCopy": "ZERBITZARI-KOPIA",
+            "serverCopyObjectsProgress": "Objektuak: {done}/{total}",
             "resumeEndedByUnlock": "Aplikazioa desblokeatu edo kontua aldatu egin da transferentziak berrekiten ari ziren bitartean. Gainerakoak ez dira hasi. Berrekin itzazu berriro."
         },
         "settings": {
@@ -1671,7 +1673,8 @@
             "saveOnAnotherServer": "Ez da gorde: fitxategi hau orain aktibo ez dagoen zerbitzari, kontu edo geruza zifratu batetik ireki zen. Itzuli bere fitxara eta gorde berriro.",
             "openedOnAnotherServer": "Ez da ireki: zerbitzaria aldatu da fitxategia irakurtzen ari zen bitartean. Ireki berriro.",
             "remoteTargetChanged": "Ez da ezer aldatu: zerbitzaria, kontua edo geruza zifratua aldatu da ekintza hasi zenetik, edo oraindik birkonektatzen ari da. Saiatu berriro uneko konexioan.",
-            "connectEarlierNotStopped": "Aurreko konexio-saiakera bat ezin izan da gelditu eta oraindik martxan dago, beraz konexio hau ez da hasi. Saiatu berriro amaitzen denean."
+            "connectEarlierNotStopped": "Aurreko konexio-saiakera bat ezin izan da gelditu eta oraindik martxan dago, beraz konexio hau ez da hasi. Saiatu berriro amaitzen denean.",
+            "copyStopped": "Kopia geldituta"
         },
         "about": {
             "tagline": "FTP baino gehiago. Garatzaileentzako tresna-sorta osoa.",
@@ -1984,7 +1987,9 @@
             "download_details": "({size} {seconds} s-tan)",
             "transfer_details": "({size} {time} denboran)",
             "download_error_reason": "[Tokikoa] {filename} deskargatzeak huts egin du: {reason}",
-            "upload_error_reason": "[Urrunekoa] {filename} igotzeak huts egin du: {reason}"
+            "upload_error_reason": "[Urrunekoa] {filename} igotzeak huts egin du: {reason}",
+            "servercopy_start": "[Urruneko kopia] {source} {dest}(e)ra kopiatzen",
+            "servercopy_progress": "[Urruneko kopia] {source} {dest}(e)ra kopiatzen (objektuak: {done}/{total})"
         },
         "protocol": {
             "selectProtocol": "Aukeratu protokoloa...",

@@ -709,6 +709,8 @@
             "pasteFromAnotherServer": "Ei liimattu: nämä tiedostot leikattiin tai kopioitiin palvelimella, tilillä tai salatulla kerroksella, joka ei ole nyt aktiivinen. Vaihda takaisin sen välilehteen ja liimaa uudelleen.",
             "resumeConnectConfirm_one": "Yhdistä kohteeseen \"{name}\" ja jatka {count} siirtoa?",
             "resumeConnectConfirm_many": "Yhdistä kohteeseen \"{name}\" ja jatka {count} siirtoa?",
+            "badgeServerCopy": "PALVELINKOPIO",
+            "serverCopyObjectsProgress": "Objektit: {done}/{total}",
             "resumeEndedByUnlock": "Sovelluksen lukitus avattiin tai tili vaihdettiin, kun siirtoja jatkettiin. Jäljellä olevia siirtoja ei aloitettu. Jatka niitä uudelleen."
         },
         "settings": {
@@ -1671,7 +1673,8 @@
             "saveOnAnotherServer": "Ei tallennettu: tämä tiedosto avattiin palvelimelta, tililtä tai salatulta kerrokselta, joka ei ole nyt aktiivinen. Vaihda takaisin sen välilehteen ja tallenna uudelleen.",
             "openedOnAnotherServer": "Ei avattu: palvelin vaihtui tiedoston lukemisen aikana. Avaa se uudelleen.",
             "remoteTargetChanged": "Mitään ei muutettu: palvelin, tili tai salattu kerros on muuttunut toiminnon alun jälkeen tai yhdistää vielä uudelleen. Yritä uudelleen nykyisellä yhteydellä.",
-            "connectEarlierNotStopped": "Aiempaa yhteydenottoyritystä ei voitu pysäyttää ja se on yhä käynnissä, joten tätä yhteyttä ei aloitettu. Yritä uudelleen, kun se on päättynyt."
+            "connectEarlierNotStopped": "Aiempaa yhteydenottoyritystä ei voitu pysäyttää ja se on yhä käynnissä, joten tätä yhteyttä ei aloitettu. Yritä uudelleen, kun se on päättynyt.",
+            "copyStopped": "Kopiointi pysäytetty"
         },
         "about": {
             "tagline": "Enemmän kuin FTP. Täydellinen kehittäjän työkalupakki.",
@@ -1984,7 +1987,9 @@
             "download_details": "({size}, {seconds} s)",
             "transfer_details": "({size} ajassa {time})",
             "download_error_reason": "Tiedoston {filename} lataus epäonnistui: {reason}",
-            "upload_error_reason": "Tiedoston {filename} lähetys epäonnistui: {reason}"
+            "upload_error_reason": "Tiedoston {filename} lähetys epäonnistui: {reason}",
+            "servercopy_start": "[Etäkopio] Kopioidaan {source} kohteeseen {dest}",
+            "servercopy_progress": "[Etäkopio] Kopioidaan {source} kohteeseen {dest} (objektit: {done}/{total})"
         },
         "protocol": {
             "selectProtocol": "Valitse protokolla...",
