@@ -1752,6 +1752,82 @@ describe('every AeroCloud settings save carries the configuration it was edited 
         expect(backend.saves).toEqual(['saved', 'saved', 'saved', 'saved']);
     });
 
+    // The refresh of the opening reads the file after the save wrote a new
+    // setup, and before the save's reply says that the setup is this view's.
+    it.each(['the refresh', 'the save'])('in the panel: a refresh that reads the setup its own save started does not cut the save (%s answers first)', async first => {
+        (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
+        const backend = setupBackend('one');
+        const plain = mocks.invoke.getMockImplementation()!;
+        const held: Record<string, () => void> = {};
+        const schedules: unknown[] = [];
+        let holding = false;
+        mocks.invoke.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
+            if (command === 'get_sync_schedule_cmd') return { interval_secs: 300, enabled: true };
+            if (command === 'save_sync_schedule_cmd') { schedules.push((args as { schedule: { interval_secs: number } }).schedule.interval_secs); return null; }
+            const name = command === 'get_cloud_config' ? 'the refresh' : command === 'save_cloud_config_cmd' ? 'the save' : null;
+            if (!holding || !name) return plain(command, args);
+            // The save writes when it is asked; the refresh reads when it is let go.
+            const reply = name === 'the save' ? plain(command, args) : null;
+            await new Promise<void>(release => { held[name] = release; });
+            return reply ?? plain(command, args);
+        });
+        host = document.createElement('div'); document.body.append(host); root = createRoot(host);
+        await React.act(async () => root!.render(<CloudPanel isOpen onClose={vi.fn()} />));
+        const press = (find: () => HTMLElement) => React.act(async () => { find().click(); await Promise.resolve(); await Promise.resolve(); });
+        holding = true;
+        await press(() => host.querySelector<HTMLButtonElement>('button[title="common.settings"]')!);
+        await typeRemoteFolder('/other');
+        await React.act(async () => {
+            const minutes = [...host.querySelectorAll<HTMLInputElement>('input[type="number"]')].find(i => i.value === '5')!;
+            Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(minutes, '15');
+            minutes.dispatchEvent(new Event('input', { bubbles: true }));
+        });
+        await press(() => [...host.querySelectorAll('button')].find(b => b.textContent === 'common.save common.settings')!);
+        expect(backend.disk?.setup_id).toBe('new-1');
+        const second = first === 'the save' ? 'the refresh' : 'the save';
+        holding = false;
+        for (const name of [first, second]) await React.act(async () => { held[name](); await new Promise(r => setTimeout(r, 0)); });
+        expect(backend.disk?.sync_interval_secs).toBe(900);
+        expect(schedules).toEqual([900]);
+        expect(host.querySelector('input[placeholder="/cloud/"]')).toBeNull();
+        // The view belongs to the setup it started: it saves again.
+        await press(() => host.querySelector<HTMLButtonElement>('button[title="common.settings"]')!);
+        expect(host.querySelector('input[placeholder="/cloud/"]')).not.toBeNull();
+        await press(() => [...host.querySelectorAll('button')].find(b => b.textContent === 'common.save common.settings')!);
+        expect(backend.saves).toEqual(['saved', 'saved']);
+    });
+
+    // The refresh is held while the save runs: when the save is refused, the
+    // setup made elsewhere still replaces the one shown.
+    it('in the panel: a refresh held by a refused save still shows the setup made elsewhere', async () => {
+        (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
+        const backend = setupBackend('one');
+        const plain = mocks.invoke.getMockImplementation()!;
+        const held: Record<string, () => void> = {};
+        let holding = false;
+        mocks.invoke.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
+            if (holding && ['get_cloud_config', 'save_cloud_config_cmd'].includes(command)) await new Promise<void>(release => { held[command] = release; });
+            return plain(command, args);
+        });
+        host = document.createElement('div'); document.body.append(host); root = createRoot(host);
+        await React.act(async () => root!.render(<CloudPanel isOpen onClose={vi.fn()} />));
+        const press = (find: () => HTMLElement) => React.act(async () => { find().click(); await Promise.resolve(); await Promise.resolve(); });
+        holding = true;
+        await press(() => host.querySelector<HTMLButtonElement>('button[title="common.settings"]')!);
+        backend.disk = { ...backend.disk!, setup_id: 'elsewhere' };
+        await press(() => [...host.querySelectorAll('button')].find(b => b.textContent === 'common.save common.settings')!);
+        holding = false;
+        const answer = (command: string) => React.act(async () => { held[command](); await new Promise(r => setTimeout(r, 0)); });
+        await answer('get_cloud_config');
+        expect(host.querySelector('input[placeholder="/cloud/"]')).not.toBeNull();
+        await answer('save_cloud_config_cmd');
+        expect(backend.saves).toEqual(['refused']);
+        expect(host.querySelector('input[placeholder="/cloud/"]')).toBeNull();
+        await press(() => host.querySelector<HTMLButtonElement>('button[title="common.settings"]')!);
+        await press(() => [...host.querySelectorAll('button')].find(b => b.textContent === 'common.save common.settings')!);
+        expect(backend.saves).toEqual(['refused', 'saved']);
+    });
+
     // Each configuration operation of the tab installs the file it gets back
     // and takes the reply token: one started while another is pending is not
     // run, so the first one's reply is never dropped, and the second runs

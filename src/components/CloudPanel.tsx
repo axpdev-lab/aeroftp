@@ -469,6 +469,12 @@ export const CloudPanel: React.FC<CloudPanelProps> = ({ isOpen, onClose, onOpenS
     // before it and are dropped, and none starts until it lands, as its reply
     // is the configuration a read would bring back.
     const lifecycleRunning = useRef(false);
+    // A settings save can start a new setup, and only its reply says that the
+    // setup is this view's: a refresh that reads the file meanwhile would take
+    // it for one made elsewhere and close the view before the save is done.
+    // Its reply is held, and the file read again once the save ended.
+    const settingsSaveRunning = useRef(false);
+    const refreshHeldBySave = useRef(false);
     // The configuration as of the latest commit, for a reply that resolves
     // after an await.
     const configRef = useRef(config);
@@ -583,6 +589,10 @@ export const CloudPanel: React.FC<CloudPanelProps> = ({ isOpen, onClose, onOpenS
             // would bring an older folder back into the newer configuration.
             if (superseded()) return;
             if (refresh && generation !== configGeneration.current) return;
+            if (refresh && settingsSaveRunning.current) {
+                refreshHeldBySave.current = true;
+                return;
+            }
             setRefreshError(null);
             // A file that names another account (another profile or local
             // folder) is not this configuration's: it replaces the panel's,
@@ -1079,12 +1089,17 @@ export const CloudPanel: React.FC<CloudPanelProps> = ({ isOpen, onClose, onOpenS
                             onClick={async () => {
                                 if (config && settingsBaseline && !savingSettings) {
                                     setSavingSettings(true);
+                                    settingsSaveRunning.current = true;
                                     const asked = configIdentity.current;
                                     try {
                                         const saved = await saveCloudSettings(config, settingsBaseline);
+                                        settingsSaveRunning.current = false;
                                         if (asked !== configIdentity.current) return;
                                         configGeneration.current += 1;
-                                        if (saved) setConfig(saved);
+                                        if (saved) {
+                                            configRef.current = saved;
+                                            setConfig(saved);
+                                        }
                                         // Sync interval to SyncSchedule so the background worker uses the correct value.
                                         // The schedule is one for all and its commands
                                         // take no configuration: it is written, and the
@@ -1111,7 +1126,12 @@ export const CloudPanel: React.FC<CloudPanelProps> = ({ isOpen, onClose, onOpenS
                                         if (asked !== configIdentity.current) return;
                                         setSettingsSaveError(String(e));
                                     } finally {
+                                        settingsSaveRunning.current = false;
                                         setSavingSettings(false);
+                                        if (refreshHeldBySave.current) {
+                                            refreshHeldBySave.current = false;
+                                            void loadConfig(true);
+                                        }
                                     }
                                 }
                             }}
