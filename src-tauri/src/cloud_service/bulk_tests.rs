@@ -788,7 +788,10 @@ async fn a_bulk_download_into_a_folder_in_use_waits() {
     let mut provider = BulkMemory::new(true);
     let rows = [("docs/a.txt", Some("old")), ("docs/b.txt", None)]
         .map(|(rel, here)| changed_on_the_server(&provider, local.path(), rel, here));
-    let stage = local.path().join("docs").join(download_stage::NAME);
+    let stage = local
+        .path()
+        .join("docs")
+        .join(crate::cloud_service::download_stage::NAME);
     std::fs::create_dir_all(&stage).unwrap();
     let lock = std::fs::File::create(stage.join("aerocloud.aerolock")).unwrap();
     lock.try_lock().expect("setup: the other AeroFTP has it");
