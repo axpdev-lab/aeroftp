@@ -32,6 +32,10 @@ pub const ANOTHER_ACCOUNT: &str =
 pub const UNCONFIRMED: &str = "AeroCloud could not confirm which account this pair belongs to. \
      Turn the pair off and on again, or choose its server again, from the account that owns it.";
 
+/// Refusal of a mount saved by an account that is not the active one.
+pub const MOUNT_OF_ANOTHER_ACCOUNT: &str = "This mount belongs to another account. \
+     Switch to that account to start it, or create the mount again in this one.";
+
 /// `error` with the way out of [`UNCONFIRMED`] as the CLI offers it.
 pub fn cli_text(error: &str) -> String {
     error.replace(
@@ -215,6 +219,23 @@ pub(crate) fn reads_for(recorded: Option<&str>, reads: Option<i64>) -> Result<bo
         None => active_user(&conn)?,
     };
     Ok(active_key(&conn, reads)?.is_none_or(|key| key == recorded))
+}
+
+/// What a mount records as its account: the active one; `None` while the
+/// computer has no accounts.
+pub(crate) fn active_account() -> Result<Option<String>, String> {
+    let conn = user_partitions::open_or_init_cli()?;
+    active_key(&conn, active_user(&conn)?)
+}
+
+/// Refuse a mount that records an account which is not the active one: its
+/// profile name is another server in this account's list, or none.
+pub fn refuse_mount_of_another_account(recorded: Option<&str>) -> Result<(), String> {
+    if reads_for(recorded, None)? {
+        Ok(())
+    } else {
+        Err(MOUNT_OF_ANOTHER_ACCOUNT.to_string())
+    }
 }
 
 /// Whether two entries record different accounts.
@@ -1213,6 +1234,56 @@ pub(crate) mod tests {
             assert_eq!(moved.server_profile_id.as_deref(), Some("srv_mine"));
             assert_eq!(moved.protocol_type, "sftp");
             assert_ne!(moved.setup_id, added.setup_id);
+        });
+    }
+
+    /// A mount names a saved server, and another account may have another
+    /// server under that name: it starts only in the account that saved it.
+    /// Renaming it from another account does not take it; giving it another
+    /// server does. A mount saved before accounts were recorded starts in any.
+    #[test]
+    fn a_mount_starts_only_in_the_account_that_saved_it() {
+        use crate::mount_manager::{config_to_start, start_mount, upsert_config, MountConfig};
+        with_isolated_index(async {
+            let bench = Bench::new().await;
+            // A file, so that no start gets as far as a mount process.
+            let mountpoint = if cfg!(windows) {
+                "Z:".to_string()
+            } else {
+                let file = bench.folder.path().join("private.txt");
+                file.to_string_lossy().into_owned()
+            };
+            let draft: MountConfig = serde_json::from_value(serde_json::json!({
+                "id": "m1", "name": "docs", "profile": "nas", "mountpoint": mountpoint,
+            }))
+            .unwrap();
+            assert_eq!(refuse_mount_of_another_account(None), Ok(()), "an old one");
+
+            let saved = upsert_config(draft).expect("setup: the mount is saved");
+            assert_eq!(saved.account, bench.key(bench.first));
+            assert_eq!(config_to_start("m1").map(|_| ()), Ok(()));
+
+            bench.activate(bench.second);
+            let refused = Err(MOUNT_OF_ANOTHER_ACCOUNT.to_string());
+            assert_eq!(config_to_start("m1").map(|_| ()), refused);
+            if cfg!(target_os = "linux") {
+                assert_eq!(start_mount("m1").await.map(|_| ()), refused, "a start");
+            }
+            let renamed = upsert_config(MountConfig {
+                name: "renamed".to_string(),
+                account: None,
+                ..saved.clone()
+            })
+            .unwrap();
+            assert_eq!(renamed.name, "renamed");
+            assert_eq!(renamed.account, saved.account, "a new name, the same owner");
+            let moved = upsert_config(MountConfig {
+                profile: "another server".to_string(),
+                ..renamed
+            })
+            .unwrap();
+            assert_eq!(moved.account, bench.key(bench.second));
+            assert_eq!(config_to_start("m1").map(|_| ()), Ok(()));
         });
     }
 }

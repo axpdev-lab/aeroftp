@@ -3151,6 +3151,11 @@ enum Commands {
         /// compatible with mounts built before the 0.17 bump).
         #[arg(long, env = "AEROFTP_MOUNT_FUSE_THREADS")]
         fuse_threads: Option<usize>,
+
+        /// The account the app saved this mount for: refused while another
+        /// one is active. Set by the app and by its autostart entry.
+        #[arg(long, hide = true)]
+        account: Option<String>,
     },
     /// Mount an UNLOCKED vault (Cryptomator or .aerovault/.aerozip) as a
     /// read-only local filesystem (AeroMount for unlocked vaults, #322).
@@ -61899,6 +61904,28 @@ mod profile_positional_tests {
         Ok(cli)
     }
 
+    /// The app and its autostart entry pass the account of a mount this way.
+    #[test]
+    fn mount_takes_the_account_the_app_passes() {
+        let cli = parse(&[
+            "aeroftp-cli",
+            "--profile",
+            "nas",
+            "mount",
+            "/mnt/docs",
+            "_",
+            "/",
+            "--account",
+            "0a1b",
+        ])
+        .unwrap_or_else(|_| panic!("the mount command parses"));
+        let Commands::Mount { account, path, .. } = &cli.command else {
+            panic!("a mount");
+        };
+        assert_eq!(account.as_deref(), Some("0a1b"));
+        assert_eq!(path, "/");
+    }
+
     fn positional_summary(command: &Commands) -> String {
         macro_rules! fields {
             ($($value:expr),* $(,)?) => {
@@ -86250,8 +86277,15 @@ async fn main() {
             write_back_cache,
             cache_mode,
             fuse_threads,
+            account,
         } => {
             let (u, p) = (url.as_str(), path.as_str());
+            if let Err(e) = ftp_client_gui_lib::cloud_account::refuse_mount_of_another_account(
+                account.as_deref(),
+            ) {
+                print_error(format, &e, 5);
+                std::process::exit(5);
+            }
             // KE-C2: parse the optional duration / size knobs once, up
             // front. A `None` value falls back to the cache_ttl-derived
             // legacy behaviour inside `AeroFuseFs::new`. We bail out of

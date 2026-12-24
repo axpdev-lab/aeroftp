@@ -51,6 +51,11 @@ pub struct MountConfig {
     pub auto_start: bool,
     #[serde(default)]
     pub created_at: String,
+    /// The account whose saved server `profile` names, as
+    /// [`crate::cloud_config::CloudConfig::account`]. `None` for a mount saved
+    /// before accounts were recorded: every account may start it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
 }
 
 fn default_remote_path() -> String {
@@ -1029,8 +1034,10 @@ fn validate_mountpoint(mp: &str) -> Result<(), String> {
     }
 }
 
-/// Save (insert or update) a mount config.
-pub fn upsert_config(config: MountConfig) -> Result<MountConfig, String> {
+/// Save (insert or update) a mount config. A new mount, or one that gets
+/// another profile, is of the active account.
+pub fn upsert_config(mut config: MountConfig) -> Result<MountConfig, String> {
+    config.account = crate::cloud_account::active_account()?;
     let store = CredentialStore::from_cache();
     upsert_config_at(config, &sidecar_path(), store.as_ref())
 }
@@ -1069,6 +1076,10 @@ fn upsert_config_at(
         .unwrap_or_else(|e| e.into_inner());
     let mut registry = load_registry_strict_at(sidecar, store)?;
     if let Some(slot) = registry.mounts.iter_mut().find(|m| m.id == config.id) {
+        // Renamed or given other options, it still names the same server.
+        if slot.profile == config.profile {
+            config.account = slot.account.clone();
+        }
         *slot = config.clone();
     } else {
         registry.mounts.push(config.clone());
@@ -1311,19 +1322,24 @@ pub fn pick_free_drive_letter() -> Result<String, String> {
     Err("pick_free_drive_letter is only meaningful on Windows".to_string())
 }
 
+/// The saved mount `id`, refused when it belongs to another account.
+pub(crate) fn config_to_start(id: &str) -> Result<MountConfig, String> {
+    let cfg = load_registry()
+        .mounts
+        .into_iter()
+        .find(|m| m.id == id)
+        .ok_or_else(|| format!("Mount config '{}' not found", id))?;
+    crate::cloud_account::refuse_mount_of_another_account(cfg.account.as_deref())?;
+    Ok(cfg)
+}
+
 /// Spawn a mount via the bundled `aeroftp-cli mount` subcommand.
 pub async fn start_mount(id: &str) -> Result<MountStatus, String> {
     if crate::EXITING.load(std::sync::atomic::Ordering::SeqCst) {
         return Err("Application is quitting".to_string());
     }
     let config_rev = delete_rev_for(id);
-    let registry = load_registry();
-    let cfg = registry
-        .mounts
-        .iter()
-        .find(|m| m.id == id)
-        .cloned()
-        .ok_or_else(|| format!("Mount config '{}' not found", id))?;
+    let cfg = config_to_start(id)?;
 
     // Reserve startup BEFORE spawning so a stale start (after delete committed)
     // is rejected before the child can map a Windows drive letter, and any
@@ -1405,6 +1421,9 @@ fn build_mount_command(cli_path: &Path, cfg: &MountConfig) -> tokio::process::Co
         .arg(cfg.cache_ttl.to_string());
     if cfg.read_only {
         cmd.arg("--read-only");
+    }
+    if let Some(account) = &cfg.account {
+        cmd.arg("--account").arg(account);
     }
     #[cfg(not(windows))]
     if cfg.allow_other {
@@ -2239,13 +2258,7 @@ async fn stop_all_with_starting_wait(
 /// the daemon cannot prompt for a password. The caller must surface this to
 /// the user via [`autostart_blocked_reason`].
 pub fn install_autostart(id: &str) -> Result<(), String> {
-    let registry = load_registry();
-    let cfg = registry
-        .mounts
-        .iter()
-        .find(|m| m.id == id)
-        .cloned()
-        .ok_or_else(|| format!("Mount config '{}' not found", id))?;
+    let cfg = config_to_start(id)?;
 
     if let Some(reason) = autostart_blocked_reason() {
         return Err(reason);
@@ -2381,6 +2394,9 @@ fn render_systemd_unit(cli: &std::path::Path, cfg: &MountConfig) -> String {
     if cfg.allow_other {
         exec.push_str(" --allow-other");
     }
+    if let Some(account) = &cfg.account {
+        exec.push_str(&format!(" --account {}", shell_escape_autostart(account)));
+    }
     format!(
         "[Unit]\n\
          # AeroFTP-Mount-ID: {id}\n\
@@ -2504,6 +2520,9 @@ fn install_autostart_platform(cli: &std::path::Path, cfg: &MountConfig) -> Resul
     );
     if cfg.read_only {
         tr.push_str(" --read-only");
+    }
+    if let Some(account) = &cfg.account {
+        tr.push_str(&format!(" --account \"{}\"", account.replace('"', "")));
     }
     let task = task_name_for_slot(&unique_autostart_slot_key(&cfg.id));
     // #351: hidden_command avoids a console window flash on Windows.
@@ -3093,6 +3112,7 @@ mod tests {
                 allow_other: false,
                 auto_start: false,
                 created_at: String::new(),
+                account: None,
             }],
         })
         .unwrap();
@@ -3181,6 +3201,7 @@ mod tests {
             allow_other: false,
             auto_start: false,
             created_at: String::new(),
+            account: None,
         }
     }
 
@@ -3334,6 +3355,7 @@ mod tests {
                 allow_other: false,
                 auto_start: false,
                 created_at: String::new(),
+                account: None,
             }],
         };
         let data = tempfile::tempdir().unwrap();
@@ -3489,6 +3511,7 @@ mod tests {
                 allow_other: false,
                 auto_start: false,
                 created_at: String::new(),
+                account: None,
             }],
         };
         let data = tempfile::tempdir().unwrap();
@@ -4426,6 +4449,7 @@ mod tests {
             allow_other: false,
             auto_start,
             created_at: String::new(),
+            account: None,
         };
         save_to_sidecar_at(
             &MountRegistry {
@@ -4826,6 +4850,7 @@ mod tests {
             allow_other: false,
             auto_start: false,
             created_at: String::new(),
+            account: None,
         };
         let registry = MountRegistry {
             storage_mode: StorageMode::Sidecar,
@@ -4905,6 +4930,33 @@ mod tests {
             .remove(id);
     }
 
+    /// The mount process and the autostart entry are told the account of the
+    /// mount, because the CLI reads the servers of whoever is active when it
+    /// starts. A mount saved before accounts were recorded tells nothing.
+    #[test]
+    fn a_mount_command_names_the_account_of_the_mount() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = test_mount("m1", dir.path());
+        let of_an_account = MountConfig {
+            account: Some("0a1b".to_string()),
+            ..old.clone()
+        };
+        let cli = Path::new("/usr/bin/aeroftp-cli");
+        let args = |cfg: &MountConfig| -> Vec<String> {
+            let command = build_mount_command(cli, cfg);
+            let args = command.as_std().get_args();
+            args.map(|arg| arg.to_string_lossy().into_owned()).collect()
+        };
+        assert!(args(&of_an_account).ends_with(&["--account".to_string(), "0a1b".to_string()]));
+        assert!(!args(&old).contains(&"--account".to_string()));
+        let unit = render_systemd_unit(cli, &of_an_account);
+        let exec = unit.lines().find(|line| line.starts_with("ExecStart="));
+        let exec = exec.expect("setup: the unit starts something");
+        assert!(exec.contains(" --account "), "{exec}");
+        assert!(exec.contains("0a1b"), "{exec}");
+        assert!(!render_systemd_unit(cli, &old).contains("--account"));
+    }
+
     /// Greptile #1685 (7AZ4uh): `build_mount_command` enables the dedicated
     /// share-report channel independent of CLI quiet/json defaults, the parser
     /// accepts the machine marker while rejecting non-loopback URLs, and
@@ -4923,6 +4975,7 @@ mod tests {
             allow_other: false,
             auto_start: false,
             created_at: String::new(),
+            account: None,
         };
         let cmd = build_mount_command(Path::new("aeroftp-cli"), &cfg);
         let has_share_env = cmd.as_std().get_envs().any(|(k, v)| {
@@ -5183,6 +5236,7 @@ mod tests {
             allow_other: false,
             auto_start: false,
             created_at: String::new(),
+            account: None,
         };
         // Sanity: the three sanitized fields never produce a `"` in the
         // composed /TR string. Re-do the composition manually since the
@@ -5216,6 +5270,7 @@ mod tests {
             allow_other: false,
             auto_start: false,
             created_at: String::new(),
+            account: None,
         };
         save_to_sidecar_at(
             &MountRegistry {
@@ -5305,6 +5360,7 @@ mod tests {
                 allow_other: false,
                 auto_start: false,
                 created_at: String::new(),
+                account: None,
             };
             let unchanged = config(unchanged_id);
             save_to_sidecar_at(
@@ -5426,6 +5482,7 @@ mod tests {
             allow_other: false,
             auto_start: false,
             created_at: String::new(),
+            account: None,
         };
         let registry = MountRegistry {
             storage_mode: StorageMode::Sidecar,
