@@ -45,9 +45,10 @@ describe('notifyOAuthKeysUnavailable', () => {
         vi.stubGlobal('window', bus);
         const toasts: Array<Record<string, unknown>> = [];
         let settingsOpened = 0;
+        const openedFor: unknown[] = [];
         bus.addEventListener('aeroftp-toast', e => toasts.push((e as CustomEvent).detail));
-        bus.addEventListener(OPEN_OAUTH_SETTINGS_EVENT, () => { settingsOpened += 1; });
-        return { toasts, settingsOpened: () => settingsOpened };
+        bus.addEventListener(OPEN_OAUTH_SETTINGS_EVENT, e => { settingsOpened += 1; openedFor.push((e as CustomEvent).detail?.provider); });
+        return { toasts, settingsOpened: () => settingsOpened, openedFor };
     };
 
     it('raises an error toast that names the provider and the place to enter the keys', () => {
@@ -72,14 +73,15 @@ describe('notifyOAuthKeysUnavailable', () => {
         expect(toasts[0].title).toContain('4shared');
     });
 
-    it('offers an action that opens the OAuth settings', () => {
-        const { toasts, settingsOpened } = capture();
+    it('offers an action that opens the OAuth settings on that provider', () => {
+        const { toasts, settingsOpened, openedFor } = capture();
         notifyOAuthKeysUnavailable(t, 'googledrive', null);
 
         const action = toasts[0].action as { label: string; onClick: () => void };
         expect(action.label).toBe(en.translations.connection.oauthKeysOpenSettings);
         action.onClick();
         expect(settingsOpened()).toBe(1);
+        expect(openedFor).toEqual(['googledrive']);
     });
 
     it('reports a vault read failure as such, not as missing keys', () => {

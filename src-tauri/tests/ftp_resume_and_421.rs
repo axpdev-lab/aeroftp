@@ -92,6 +92,9 @@ async fn session(stream: tokio::net::TcpStream, script: Script, commands: Comman
             "TYPE" => reply(&mut write, b"200 Type set\r\n").await,
             "FEAT" => reply(&mut write, b"211-Features:\r\n MLST\r\n211 End\r\n").await,
             "PWD" => reply(&mut write, b"257 \"/\"\r\n").await,
+            // The byte both resumes below start from: a resume asks for it
+            // before its APPE and sends nothing when it differs.
+            "SIZE" => reply(&mut write, b"213 1024\r\n").await,
             "PASV" => {
                 let listener = match TcpListener::bind("127.0.0.1:0").await {
                     Ok(l) => l,

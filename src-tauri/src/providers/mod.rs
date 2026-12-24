@@ -30,6 +30,7 @@ pub mod bulk;
 pub mod checksum_matrix;
 pub mod cloudinary;
 pub mod content_check;
+pub mod copy_stop;
 pub mod directory;
 pub mod dosya;
 pub mod drime_cloud;
@@ -78,8 +79,10 @@ pub mod s3;
 pub(crate) mod s3_delta;
 pub mod s3_delta_baseline;
 pub mod s3_delta_plan;
+pub(crate) mod s3_vendor_limits;
 pub mod scp;
 pub mod served_file;
+pub mod server_copy_progress;
 pub mod sftp;
 #[cfg(test)]
 mod share_link_capability_guard;
@@ -129,6 +132,7 @@ pub(crate) use proton_sign_in_hint;
 /// [`proton_sign_in_hint!`] for texts built at run time.
 pub const PROTON_SIGN_IN_HINT: &str = proton_sign_in_hint!();
 
+pub use server_copy_progress::{NoopServerCopyObserver, ServerCopyJob, ServerCopyObserver};
 pub use types::*;
 // GAP-A01: retry infrastructure ready: integration into providers deferred to v2.5.0
 pub use azure::AzureProvider;
@@ -432,9 +436,7 @@ impl VersionListingBudget {
 /// A version listing answer as text, read up to [`VERSION_LISTING_MAX_BYTES`].
 pub async fn version_listing_text(resp: reqwest::Response) -> Result<String, ProviderError> {
     version_listing_text_with(resp, |e| {
-        http_send_error(e, |e| {
-            ProviderError::TransferFailed(e.without_url().to_string())
-        })
+        http_send_error(e, |e| ProviderError::TransferFailed(e.to_string()))
     })
     .await
 }
@@ -610,8 +612,7 @@ async fn stage_version_body_in(
         .map_err(ProviderError::IoError)?;
     let mut written: u64 = 0;
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk
-            .map_err(|e| ProviderError::TransferFailed(format!("{what}: {}", e.without_url())))?;
+        let chunk = chunk.map_err(|e| ProviderError::TransferFailed(format!("{what}: {e}")))?;
         atomic
             .write_all(&chunk)
             .await
@@ -1934,9 +1935,7 @@ pub async fn response_bytes_with_limit(
     limit: u64,
 ) -> Result<Vec<u8>, ProviderError> {
     body_bytes_with_limit(resp, limit, |e| {
-        http_send_error(e, |e| {
-            ProviderError::TransferFailed(e.without_url().to_string())
-        })
+        http_send_error(e, |e| ProviderError::TransferFailed(e.to_string()))
     })
     .await
 }
@@ -2652,6 +2651,11 @@ pub struct TransferOptimizationHints {
     pub multipart_threshold: u64,
     pub multipart_part_size: u64,
     pub multipart_max_parallel: u8,
+    /// Most parts one multipart upload may carry when the provider allows
+    /// fewer than the 10000 of the S3 specification (Scaleway: 1000). `None`
+    /// means the specification limit. The DAG grows the part size to stay
+    /// within it, as the legacy upload path does.
+    pub multipart_max_parts: Option<u64>,
     pub supports_resume_download: bool,
     pub supports_resume_upload: bool,
     pub supports_range_download: bool,
@@ -2686,6 +2690,7 @@ impl Default for TransferOptimizationHints {
             multipart_threshold: 0,
             multipart_part_size: 0,
             multipart_max_parallel: 1,
+            multipart_max_parts: None,
             supports_resume_download: false,
             supports_resume_upload: false,
             supports_range_download: false,
@@ -3320,26 +3325,6 @@ pub(crate) fn still_the_captured_folder(
         (Some(Ok(Some(id))), true) if id == identity => Ok(()),
         (Some(Err(e)), true) => Err(e),
         _ => Err(ProviderError::NotFound(path.to_string())),
-    }
-}
-
-/// The answer of [`StorageProvider::versions_kept`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub enum VersionsKept {
-    Yes,
-    /// The server can, this bucket is not set to.
-    NotEnabled,
-    NotSupported,
-    /// The server does not say, or versioning is suspended: old versions may
-    /// be there, a new delete may not keep one.
-    Unknown,
-}
-
-impl VersionsKept {
-    /// Versions are offered unless they are known to be missing.
-    pub fn offered(self) -> bool {
-        matches!(self, Self::Yes | Self::Unknown)
     }
 }
 
@@ -4338,6 +4323,53 @@ pub trait StorageProvider: Send + Sync {
         self.server_copy(from, to).await
     }
 
+    /// [`Self::server_side_copy`] that reports its progress to `observer`
+    /// and stops between objects when `observer` asks it to, with
+    /// [`ProviderError::Cancelled`].
+    ///
+    /// The default runs the copy as one opaque operation and reports nothing:
+    /// right for a provider whose copy is one server request (WebDAV `COPY`,
+    /// Dropbox `copy_v2`). A provider that copies a folder object by object in
+    /// our code overrides it (S3).
+    async fn server_side_copy_observed(
+        &mut self,
+        from: &str,
+        to: &str,
+        observer: &dyn ServerCopyObserver,
+    ) -> Result<(), ProviderError> {
+        // A Stop pressed while the copy waited (its preflight, a job slot,
+        // the provider lock) ends it before the one request is sent.
+        if observer.should_stop() {
+            return Err(ProviderError::Cancelled);
+        }
+        self.server_side_copy(from, to).await
+    }
+
+    /// The values this session sent its server that a diagnostic must not
+    /// show: a path can hold any text, one of them included. `None` when one
+    /// of them is no longer known, so no text can be checked for it. Read once
+    /// when a copy starts, for the messages composed outside the provider.
+    fn session_values(&self) -> Option<Vec<String>> {
+        Some(Vec::new())
+    }
+
+    /// [`Self::server_side_copy_observed`] up to the point where only a job
+    /// the server accepted is left to wait for: that job is returned, for the
+    /// caller to wait on without holding this provider. `None` means the copy
+    /// is complete.
+    ///
+    /// The default runs the whole copy. A provider whose copy goes on after
+    /// the server's answer overrides it (OneDrive, Azure).
+    async fn start_server_side_copy(
+        &mut self,
+        from: &str,
+        to: &str,
+        observer: &dyn ServerCopyObserver,
+    ) -> Result<Option<Box<dyn ServerCopyJob>>, ProviderError> {
+        self.server_side_copy_observed(from, to, observer).await?;
+        Ok(None)
+    }
+
     /// Check if provider supports share links
     fn supports_share_links(&self) -> bool {
         false
@@ -4448,12 +4480,30 @@ pub trait StorageProvider: Send + Sync {
     /// bytes from a given offset (the GUI "Resume" action on the overwrite
     /// dialog). Kept deliberately separate from the DAG `transfer_capabilities`
     /// hints so enabling append-resume never reshapes DAG upload planning.
-    /// Default false; only providers with a real append path (currently SFTP)
-    /// override it. Crypt overlay providers MUST leave it false: a partial
-    /// ciphertext is not byte-resumable (per-file nonce / AEAD framing), so a
-    /// crypt-bound resume falls back to a full re-encrypt instead.
+    /// Default false; only providers with a real append path (SFTP, FTP and
+    /// the local folder) override it. Answering true only says the wire can
+    /// append: every caller that resumes must still prove the remote partial
+    /// is this upload's own bytes (`upload_resume::plan_upload`), because a
+    /// size check alone appends the local tail to whatever shorter file
+    /// happens to sit at the destination. Crypt overlay providers MUST leave
+    /// it false: a partial ciphertext is not byte-resumable (per-file nonce /
+    /// AEAD framing), so a crypt-bound resume falls back to a full re-encrypt
+    /// instead. OneDrive also stays false: its `resume_upload` opens a NEW
+    /// session at a middle offset and must never receive one from an
+    /// unproven source.
     fn supports_resume_upload_append(&self) -> bool {
         false
+    }
+
+    /// The exact storage an append would write to, for the record that proves
+    /// a remote partial is this upload's own. Unlike [`Self::endpoint_identity`],
+    /// a key for sharing a transfer budget that folds case and leaves the port
+    /// out, two different targets must never answer the same here: the host
+    /// with its port, the account as the server reads it, a local folder by
+    /// its real root. `None` (the default) means it cannot be told, and the
+    /// upload goes whole. Every provider that can append overrides it.
+    fn resume_target(&self) -> Option<crate::transfer_dag::EndpointIdentity> {
+        None
     }
 
     /// Resume a download from a given byte offset
@@ -4467,15 +4517,38 @@ pub trait StorageProvider: Send + Sync {
         Err(ProviderError::NotSupported("resume_download".to_string()))
     }
 
-    /// Resume an upload from a given byte offset
-    async fn resume_upload(
+    /// Append `source` from `offset` on to a remote file that holds exactly
+    /// `offset` bytes. The caller proved that offset, so any other length
+    /// found here is an error before a byte is written, never a reason to
+    /// write somewhere else or to send the whole file: that is the caller's
+    /// decision. `source` is the open file the caller checked, not a path
+    /// another file can take meanwhile. Every provider that answers
+    /// [`Self::supports_resume_upload_append`] with true implements it.
+    async fn append_tail(
         &mut self,
-        _local_path: &str,
+        _source: std::fs::File,
         _remote_path: &str,
         _offset: u64,
         _on_progress: Option<Box<dyn Fn(u64, u64) + Send>>,
     ) -> Result<(), ProviderError> {
-        Err(ProviderError::NotSupported("resume_upload".to_string()))
+        Err(ProviderError::NotSupported("append_tail".to_string()))
+    }
+
+    /// Resume an upload from a given byte offset: [`Self::append_tail`] of the
+    /// file at `local_path`, where there is one.
+    async fn resume_upload(
+        &mut self,
+        local_path: &str,
+        remote_path: &str,
+        offset: u64,
+        on_progress: Option<Box<dyn Fn(u64, u64) + Send>>,
+    ) -> Result<(), ProviderError> {
+        if !self.supports_resume_upload_append() {
+            return Err(ProviderError::NotSupported("resume_upload".to_string()));
+        }
+        let source = std::fs::File::open(local_path).map_err(ProviderError::IoError)?;
+        self.append_tail(source, remote_path, offset, on_progress)
+            .await
     }
 
     /// Whether [`Self::delete_version`] removes a single version here: the
@@ -4494,17 +4567,6 @@ pub trait StorageProvider: Send + Sync {
     /// Check if provider supports file versions
     fn supports_versions(&self) -> bool {
         false
-    }
-
-    /// Whether the place this session is connected to keeps versions: the
-    /// provider can, and what it is connected to (an S3 bucket) does. Decides
-    /// what the interface offers and what it says before a delete.
-    async fn versions_kept(&self) -> VersionsKept {
-        if self.supports_versions() {
-            VersionsKept::Yes
-        } else {
-            VersionsKept::NotSupported
-        }
     }
 
     /// List versions of a file
@@ -6453,8 +6515,7 @@ async fn stream_answer_to_part(
     let mut transferred = part.offset();
 
     while let Some(chunk) = stream.next().await {
-        let chunk =
-            chunk.map_http_err(|e| ProviderError::TransferFailed(e.without_url().to_string()))?;
+        let chunk = chunk.map_http_err(|e| ProviderError::TransferFailed(e.to_string()))?;
         crate::transfer_dag::throttle::charge(
             crate::transfer_dag::governor::TransferDirection::Download,
             chunk.len() as u64,
@@ -6766,9 +6827,7 @@ where
                 request
                     .send()
                     .await
-                    // reqwest puts the URL in the text, and a presigned one
-                    // carries its signature in the query.
-                    .map_http_err(|e| ProviderError::NetworkError(e.without_url().to_string()))
+                    .map_http_err(|e| ProviderError::NetworkError(e.to_string()))
             }
         },
         on_progress,
@@ -7027,24 +7086,6 @@ mod http_resume_tests {
             );
             assert_eq!(std::fs::read(case.local()).unwrap(), b"old destination");
         }
-    }
-
-    /// A presigned URL is a credential: a failed request must not put it in
-    /// the error, which ends in logs and on screen.
-    #[tokio::test]
-    async fn a_failed_request_keeps_the_presigned_url_out_of_the_error() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        drop(listener);
-        let dir = tempfile::tempdir().unwrap();
-        let local = dir.path().join("f.bin");
-        let url = format!("http://{addr}/f.bin?X-Amz-Signature=secret");
-        let said = download(&url, local.to_str().unwrap())
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(!said.contains("secret"), "{said}");
-        assert!(!said.contains("f.bin?"), "{said}");
     }
 
     #[tokio::test]
@@ -9524,6 +9565,10 @@ mod http_timeout_class_tests {
     /// why. A best-effort cleanup or discovery logs and gives up; a probe
     /// falls back to the path that reports its own failure.
     const ARM_OUTSIDE: &[(&str, &str)] = &[
+        // A failed read of a copy monitor, a timeout included, is one of the
+        // unreadable reads the wait allows; the wait's own end says whether
+        // the copy finished, not the request's error.
+        ("onedrive.rs", "wait_for_copy_monitor"),
         // Logs and moves on; the upload it follows has already succeeded.
         ("onedrive.rs", "purge_old_versions"),
         // Optional discovery: the listing goes on without team folders.

@@ -6,7 +6,8 @@ import { readFileSync } from 'fs';
 import { fileURLToPath } from 'url';
 import path from 'path';
 import { getProviderById, s3PresetCredentialLabel } from './registry';
-import { telnyxFormCredentials, telnyxProfileLabel } from '../types';
+import { type ServerProfile, shownUsername, telnyxFormCredentials, telnyxProfileLabel } from '../types';
+import { getServerSubtitle } from '../utils/serverSubtitle';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const connectionScreen = readFileSync(path.join(here, '../components/ConnectionScreen.tsx'), 'utf8');
@@ -64,5 +65,27 @@ describe('S3 preset credential labels', () => {
         expect(connectionScreen).toContain("if (protocol === 's3') return s3PresetCredentialLabel(credentialProvider, 'username') ?? t('connection.accessKeyId');");
         expect(connectionScreen).toContain("if (protocol === 's3') return s3PresetCredentialLabel(credentialProvider, 'password') ?? t('connection.secretAccessKey');");
         expect(connectionScreen).toContain("placeholder={protocol === 's3' && passwordField?.placeholder ? presetText(passwordField.placeholder) : t('connection.passwordPlaceholder')}");
+    });
+});
+
+describe('a Telnyx key saved as the user name', () => {
+    const profile = (over: Partial<ServerProfile>): ServerProfile => ({
+        id: 'p', name: 'p', host: '', port: 443, username: 'KEY123', protocol: 's3', ...over,
+    });
+    it.each([
+        { providerId: 'telnyx' },
+        { providerId: 'custom-s3', host: 'eu-central-1.telnyxcloudstorage.com' },
+        { options: { endpoint: 'https://us-central-1.telnyxcloudstorage.com' } },
+    ])('never shows whole in the lists, masked or not (%o)', (over) => {
+        expect(shownUsername(profile(over))).toBe('KEY***');
+        for (const credentialsMasked of [true, false]) {
+            expect(getServerSubtitle(profile(over), { credentialsMasked })).toBe('KEY***');
+        }
+    });
+    it('leaves a label, a typed name and other providers as saved', () => {
+        expect(shownUsername(profile({ providerId: 'telnyx', username: 'telnyx-b80026d579eb' }))).toBe('telnyx-b80026d579eb');
+        expect(shownUsername(profile({ providerId: 'telnyx', username: 'mine' }))).toBe('mine');
+        expect(shownUsername(profile({ providerId: 'wasabi' }))).toBe('KEY123');
+        expect(shownUsername(profile({ providerId: 'telnyx', protocol: 'sftp' }))).toBe('KEY123');
     });
 });

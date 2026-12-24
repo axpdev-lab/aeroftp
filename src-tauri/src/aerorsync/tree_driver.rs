@@ -3609,6 +3609,9 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
     ///   `WidenedDirs`), and either can take the other's directories for
     ///   replacements. A caller that runs several must serialize the ones
     ///   whose destinations overlap.
+    /// - A symlink is dated by its name, as in rsync: no portable call dates
+    ///   the link it just made. Whatever another program puts at that name
+    ///   in between, in the same directory, gets the time instead.
     /// - A local symlink where the list has a directory is replaced by it
     ///   only where the system has a rename that refuses to replace (Linux,
     ///   Android, Apple systems): it is moved aside into a directory made
@@ -3624,7 +3627,50 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
     ///   [`TreeDownloadOutcome::io_error`] (the sender's I/O error flags,
     ///   rsync's code 23 condition) and [`TreeDownloadOutcome::warnings`]
     ///   (metadata the options allowed to lose) before relying on the tree.
+    /// - `command_spec` is [`RemoteCommandSpec::download`] of the remote
+    ///   path, as rsync reads it: with a trailing slash the entries are the
+    ///   directory's contents, without one the directory itself is the
+    ///   first. Whether the session carries ACLs and xattrs comes from
+    ///   `options`, whatever the spec says. The call runs the whole
+    ///   session and closes its stream, on an error too: `finish_session`
+    ///   is not called after it, and another download needs a new driver.
+    ///
+    /// [`RemoteCommandSpec::download`]: crate::aerorsync::remote_command::RemoteCommandSpec::download
     pub async fn drive_download_tree(
+        &mut self,
+        command_spec: crate::aerorsync::remote_command::RemoteCommandSpec,
+        dest_root: &Path,
+        options: TreeDownloadOptions,
+        adapter: &dyn crate::aerorsync::engine_adapter::DeltaEngineAdapter,
+        sink: &mut dyn EventSink,
+    ) -> Result<TreeDownloadOutcome, AerorsyncError> {
+        if command_spec.remote_role != SessionRole::Sender {
+            return Err(AerorsyncError::illegal_transition(
+                "drive_download_tree needs a download command spec",
+            ));
+        }
+        let command_spec = command_spec
+            .with_acls(options.preserve_acls)
+            .with_xattrs(options.preserve_xattrs);
+        let outcome = async {
+            self.session_role = Some(SessionRole::Receiver);
+            self.remote_command_flavor = command_spec.flavor;
+            self.open_and_negotiate(&command_spec).await?;
+            self.receive_download_tree(dest_root, options, adapter, sink)
+                .await
+        }
+        .await;
+        self.close_stream().await;
+        self.phase = match &outcome {
+            Ok(_) => AerorsyncSessionPhase::Complete,
+            Err(_) => AerorsyncSessionPhase::Failed,
+        };
+        outcome
+    }
+
+    /// [`Self::drive_download_tree`] on a session already open and
+    /// negotiated.
+    pub(super) async fn receive_download_tree(
         &mut self,
         dest_root: &Path,
         options: TreeDownloadOptions,
@@ -3835,9 +3881,13 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
                     }
                 };
                 let result = self
-                    .serve_tree_symlink(dest_root, &entry, parent.as_ref())
+                    .serve_tree_symlink(dest_root, &entry, parent.as_ref(), &options, &mut warnings)
                     .await?;
-                if matches!(result, EntryResult::Committed) {
+                // A link in place without its time still holds the name.
+                if matches!(
+                    result,
+                    EntryResult::Committed | EntryResult::Failed(EntryFailure::MetadataNotApplied)
+                ) {
                     self.committed = true;
                     self.record_tree_identity(dest_root, &entry, &mut aliases)
                         .await?;
@@ -4488,12 +4538,14 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
     /// download root, lexically and then resolved through the destination
     /// ([`tree_symlink_resolves_inside`]); an unsafe target is
     /// Failed(UnsafeSymlink) and the walk continues (rsync --safe-links
-    /// behaviour).
+    /// behaviour). The link gets its own modification time.
     async fn serve_tree_symlink(
         &mut self,
         dest_root: &Path,
         entry: &TreeEntry,
         parent: Option<&TreeParent>,
+        options: &TreeDownloadOptions,
+        warnings: &mut Vec<String>,
     ) -> Result<EntryResult, AerorsyncError> {
         let local = tree_entry_local_path(dest_root, &entry.entry.path)?;
         if windows_refuses_name(&entry.entry.path) {
@@ -4527,11 +4579,36 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
             if !inside {
                 return Ok(EntryResult::Failed(EntryFailure::UnsafeSymlink));
             }
-            return Ok(place_tree_symlink(target, &local, &parent.dir).await);
+            let placed = place_tree_symlink(target, &local, &parent.dir).await;
+            if placed != EntryResult::Committed {
+                return Ok(placed);
+            }
+            let Some(name) = local.file_name() else {
+                return Ok(placed);
+            };
+            // As rsync: a link that cannot be dated is a warning, unless the
+            // caller asked for no metadata loss.
+            let dated = crate::aerorsync::delta_transport_impl::set_symlink_times_at(
+                &*parent.dir,
+                Path::new(name),
+                entry.entry.mtime,
+                entry.entry.mtime_nsec.unwrap_or(0),
+            );
+            if dated.applied() {
+                return Ok(placed);
+            }
+            if options.fail_on_metadata_loss {
+                return Ok(EntryResult::Failed(EntryFailure::MetadataNotApplied));
+            }
+            warnings.push(format!(
+                "{}: the link's modification time was not set",
+                local.display()
+            ));
+            Ok(placed)
         }
         #[cfg(not(unix))]
         {
-            let _ = (rel, target, parent);
+            let _ = (rel, target, parent, options, warnings);
             Ok(EntryResult::Failed(EntryFailure::LocalIo))
         }
     }
@@ -6138,15 +6215,10 @@ mod tests {
         let act_slot = transport.act.clone();
         let signed = transport.signed.clone();
         let mut d = AerorsyncDriver::new(transport, CancelHandle::inert());
-        d.open_raw_stream_internal(&RemoteCommandSpec::download(format!("/workspace/{name}/")))
-            .await
-            .expect("the server exec opens");
-        d.perform_preamble_exchange(31, "xxh128 xxh3 xxh64 md5 md4", "zstd zlibx none")
-            .await
-            .expect("real rsync accepts the preamble");
         let mut sink = CollectingSink::default();
         let outcome = d
             .drive_download_tree(
+                RemoteCommandSpec::download(format!("/workspace/{name}/")),
                 dest.path(),
                 TreeDownloadOptions::default(),
                 &CurrentDeltaSyncBridge,

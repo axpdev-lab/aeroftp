@@ -694,3 +694,10 @@ opt-level = 3
 
 [profile.dev.package.blake2]
 opt-level = 3
+
+# The Proton Drive tests that need an RSA key generate one on every run, and
+# the prime search (candidates, Miller-Rabin, modular powers) runs in this
+# crate: unoptimized it takes most of the proton_native suite, for a time that
+# changes with the random candidates. Release builds are unchanged.
+[profile.dev.package.num-bigint-dig]
+opt-level = 3

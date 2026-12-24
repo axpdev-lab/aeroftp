@@ -8,8 +8,6 @@ import { useTranslation } from '../i18n';
 import { useDraggableModal } from '../hooks/useDraggableModal';
 import { useGuardedClose } from '../hooks/useGuardedClose';
 import { GuardedCloseConfirm } from './GuardedCloseConfirm';
-import { TrashConfirmDialog } from './Trash/TrashConfirmDialog';
-import { TrashError } from './Trash/TrashError';
 import { formatDate } from '../utils/formatters';
 import { useHumanizedLog } from '../hooks/useHumanizedLog';
 
@@ -49,9 +47,6 @@ export function B2HiddenManager({ onClose, onRefreshFiles, currentPath }: B2Hidd
   // A restore or delete already sent goes on after a close: the backdrop is inert while it runs (Discussion #1527).
   const guarded = useGuardedClose({ guard: actionLoading !== null ? 'busy' : null, onClose });
   const [pendingDeleteConfirm, setPendingDeleteConfirm] = useState(false);
-  // A confirmation is about the selection it opened on: a selection that
-  // changes under it closes it, so a yes never acts on other rows.
-  useEffect(() => { setPendingDeleteConfirm(false); }, [selected]);
 
   const loadHidden = useCallback(async () => {
     setLoading(true);
@@ -90,7 +85,6 @@ export function B2HiddenManager({ onClose, onRefreshFiles, currentPath }: B2Hidd
     if (paths.length === 0) return;
     const logId = humanLog.logRaw('activity.trash_restore_start', 'INFO', { provider: 'Backblaze B2', count: paths.length });
     setActionLoading('restore');
-    setError(null);
     try {
       for (const path of paths) {
         await invoke('b2_restore_hidden', { path });
@@ -100,8 +94,6 @@ export function B2HiddenManager({ onClose, onRefreshFiles, currentPath }: B2Hidd
       onRefreshFiles?.();
     } catch (err) {
       humanLog.updateEntry(logId, { status: 'error', message: t('activity.b2_hidden_restore_error', { provider: 'Backblaze B2' }) });
-      await loadHidden();
-      onRefreshFiles?.();
       setError(String(err));
     } finally {
       setActionLoading(null);
@@ -119,7 +111,6 @@ export function B2HiddenManager({ onClose, onRefreshFiles, currentPath }: B2Hidd
     if (paths.length === 0) return;
     const logId = humanLog.logRaw('activity.trash_delete_start', 'INFO', { provider: 'Backblaze B2', count: paths.length });
     setActionLoading('delete');
-    setError(null);
     try {
       let totalVersions = 0;
       for (const path of paths) {
@@ -134,8 +125,6 @@ export function B2HiddenManager({ onClose, onRefreshFiles, currentPath }: B2Hidd
       onRefreshFiles?.();
     } catch (err) {
       humanLog.updateEntry(logId, { status: 'error', message: t('activity.trash_delete_error', { provider: 'Backblaze B2' }) });
-      await loadHidden();
-      onRefreshFiles?.();
       setError(String(err));
     } finally {
       setActionLoading(null);
@@ -206,8 +195,6 @@ export function B2HiddenManager({ onClose, onRefreshFiles, currentPath }: B2Hidd
           </div>
         )}
 
-        {error && items.length > 0 && !loading && <TrashError message={error} />}
-
         {/* Content */}
         <div className="flex-1 overflow-y-auto min-h-0">
           {loading ? (
@@ -215,7 +202,7 @@ export function B2HiddenManager({ onClose, onRefreshFiles, currentPath }: B2Hidd
               <Loader2 size={20} className="animate-spin mr-2" />
               {t('contextMenu.trashLoading')}
             </div>
-          ) : error && items.length === 0 ? (
+          ) : error ? (
             <div className="flex items-center justify-center py-12 text-red-500">
               <AlertTriangle size={16} className="mr-2" />
               {error}
@@ -266,20 +253,34 @@ export function B2HiddenManager({ onClose, onRefreshFiles, currentPath }: B2Hidd
 
         {/* Permanent delete confirmation */}
         {pendingDeleteConfirm && (
-          <TrashConfirmDialog
-            message={
-              <div className="flex items-start gap-3">
+          <div className="absolute inset-0 z-10 flex items-center justify-center bg-black/60" onClick={() => setPendingDeleteConfirm(false)}>
+            <div
+              className="bg-white dark:bg-gray-800 border border-red-300 dark:border-red-700 rounded-lg shadow-2xl w-[420px] p-4"
+              onClick={e => e.stopPropagation()}
+              role="alertdialog"
+              aria-modal="true"
+            >
+              <div className="flex items-start gap-3 mb-3">
                 <AlertTriangle size={20} className="text-red-500 shrink-0 mt-0.5" />
                 <div>
-                  <h3 className="text-sm font-semibold mb-1">{t('b2.hidden.confirmDeleteTitle')}</h3>
-                  <p className="text-xs text-gray-600 dark:text-gray-400">{t('b2.hidden.confirmDeleteBody', { count: selected.size })}</p>
+                  <h3 className="text-sm font-semibold text-gray-900 dark:text-gray-100 mb-1">
+                    {t('b2.hidden.confirmDeleteTitle')}
+                  </h3>
+                  <p className="text-xs text-gray-600 dark:text-gray-400">
+                    {t('b2.hidden.confirmDeleteBody', { count: selected.size })}
+                  </p>
                 </div>
               </div>
-            }
-            confirmLabel={t('contextMenu.permanentDelete')}
-            onCancel={() => setPendingDeleteConfirm(false)}
-            onConfirm={confirmPermanentDelete}
-          />
+              <div className="flex justify-end gap-2">
+                <button onClick={() => setPendingDeleteConfirm(false)} className="px-3 py-1.5 text-xs rounded bg-gray-200 dark:bg-gray-700 text-gray-700 dark:text-gray-300 hover:bg-gray-300 dark:hover:bg-gray-600">
+                  {t('common.cancel')}
+                </button>
+                <button onClick={confirmPermanentDelete} className="px-3 py-1.5 text-xs rounded bg-red-600 text-white hover:bg-red-700">
+                  {t('contextMenu.permanentDelete')}
+                </button>
+              </div>
+            </div>
+          </div>
         )}
       </div>
       {guarded.confirmOpen && guarded.confirmKind && (

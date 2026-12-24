@@ -3,11 +3,14 @@
 
 //! Tests of the incremental pass: a remote in memory that records every
 //! call, and the local side in a temporary folder. The baseline is passed in
-//! and read back, never saved, so the tests run on every platform without
-//! touching the data folder.
+//! and read back, never saved, so most tests do not touch the data folder. One
+//! that reaches it (a full plan reads the saved index, KeepBoth records its
+//! transfer, the status a pass ends with follows the saved config) runs in
+//! `with_isolated_index`: other tests move that folder.
 
 use super::*;
 use crate::cloud_config::ConflictStrategy;
+use crate::cloud_service::baseline_tests::with_isolated_index;
 use crate::compress_overlay_provider::CompressOverlayProvider;
 use crate::crypt_overlay_provider::{CryptOverlayProvider, OverlayKeys};
 use crate::providers::ProviderType;
@@ -465,6 +468,184 @@ fn done(run: IncrementalRun) -> (SyncOperationResult, Vec<FailedPath>) {
     }
 }
 
+/// The watcher never acts on the index of an earlier setup: a deletion it saw
+/// waits for the full scan, which reads that index as history only. A pass of
+/// the setup that wrote the index goes on as before, and so does one where
+/// neither records a setup.
+#[test]
+fn the_index_of_another_setup_is_left_to_a_full_scan() {
+    let dir = tempfile::tempdir().unwrap();
+    let remote = MemRemote::new();
+    let config = |setup: Option<&str>| CloudConfig {
+        setup_id: setup.map(str::to_string),
+        ..pair(dir.path())
+    };
+    let mut index = empty_index(&config(None));
+    synced(&mut index, &remote, dir.path(), "off.txt", b"synced");
+    std::fs::remove_file(dir.path().join("off.txt")).unwrap();
+    for (recorded, current, full_only) in [
+        (Some("one"), Some("two"), true),
+        (None, Some("two"), true),
+        (Some("one"), Some("one"), false),
+        (Some("one"), None, true),
+        (None, None, false),
+    ] {
+        index.setup_id = recorded.map(str::to_string);
+        let prep = prep(&config(current), &index, &["off.txt"]);
+        assert_eq!(
+            matches!(prep, IncrementalPrep::FullScanOnly(_)),
+            full_only,
+            "index of {recorded:?}, config of {current:?}"
+        );
+    }
+}
+
+/// A rename moves the remote copy on the word of the baseline. A withheld file,
+/// or a folder that holds one, has no such word: its paths go one by one, and
+/// nothing is deleted on the remote.
+#[tokio::test]
+async fn a_withheld_file_is_not_renamed_on_the_remote() {
+    for (withheld, moved) in [(None, true), (Some("docs/a.txt"), false)] {
+        for (from, to) in [("docs/a.txt", "docs/b.txt"), ("docs", "papers")] {
+            let root = tempfile::tempdir().unwrap();
+            let config = CloudConfig {
+                setup_id: Some("one".into()),
+                ..pair(root.path())
+            };
+            let mut remote = MemRemote::new();
+            let mut index = empty_index(&config);
+            index.setup_id = Some("one".into());
+            synced(&mut index, &remote, root.path(), "docs/a.txt", b"text");
+            index.withheld_keys = withheld.map(String::from).into_iter().collect();
+            std::fs::rename(root.path().join(from), root.path().join(to)).unwrap();
+            let prep = plan(
+                &config,
+                Some(index),
+                &changes(root.path(), &[from, to], &[(from, to)]),
+                EXACT,
+            )
+            .unwrap();
+            let IncrementalPrep::Work { plan, .. } = prep else {
+                assert!(!moved, "{from}: a full scan takes it");
+                continue;
+            };
+            assert_eq!(
+                plan.renames.len(),
+                usize::from(moved),
+                "{from}, {withheld:?}"
+            );
+            execute(&config, plan, &mut remote, None).await;
+            let state = remote.state();
+            assert_eq!(state.renames.len(), usize::from(moved), "{from}");
+            assert_eq!(
+                state.files.contains_key("/remote/docs/a.txt"),
+                !moved,
+                "{from}, {withheld:?}"
+            );
+        }
+    }
+}
+
+/// In one-way Update a deletion needs the receipt of the transfer. The receipt
+/// of a withheld file is of another setup: the copy left is kept.
+#[tokio::test]
+async fn a_withheld_file_has_no_receipt_for_a_one_way_deletion() {
+    for withheld in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let config = CloudConfig {
+            update_only: true,
+            preserve_remote_deletes: false,
+            sync_direction: CompareDirection::LocalToRemote,
+            setup_id: Some("one".into()),
+            ..pair(root.path())
+        };
+        let mut remote = MemRemote::new();
+        let mut index = empty_index(&config);
+        std::fs::write(root.path().join("photo"), b"old").unwrap();
+        set_mtime(&root.path().join("photo"), SYNCED_AT);
+        index.setup_id = Some("one".into());
+        synced(&mut index, &remote, root.path(), "keep", b"keep");
+        let sent = work(prep(&config, &index, &["photo"]));
+        let (run, mut saved) = execute(&config, sent, &mut remote, None).await;
+        assert!(done(run).0.errors.is_empty());
+        assert!(saved.cloud_receipts.contains_key("photo"));
+        if withheld {
+            saved.withheld_keys.insert("photo".into());
+        }
+        let bound = crate::sync::bind_index_to_setup(Some(saved), Some("one"));
+        std::fs::remove_file(root.path().join("photo")).unwrap();
+        let row = update_row(&config, &remote, "photo", true);
+        let svc = CloudService::new();
+        svc.init(config.clone()).await;
+        svc.remember_cloud_receipts(bound.as_ref());
+        let policy = UpdatePolicy {
+            root_identity: super::super::LocalRootIdentity::read(root.path()),
+            allow_orphan_deletes: true,
+            ..Default::default()
+        };
+        let expected = if withheld {
+            SyncAction::Skip
+        } else {
+            SyncAction::DeleteRemote
+        };
+        assert_eq!(svc.resolve_action(&config, &row, policy), expected);
+    }
+}
+
+/// A file of a withheld entry comes back here in another Unicode spelling, equal
+/// to the remote copy. The baseline moves to the new spelling, and so does the
+/// mark: after a restart its deletion is still not trusted.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_withheld_mark_follows_the_baseline_to_another_spelling() {
+    let _env = crate::test_env::lock();
+    let data = tempfile::tempdir().unwrap();
+    let prev_xdg = std::env::var_os("XDG_CONFIG_HOME");
+    std::env::set_var("XDG_CONFIG_HOME", data.path());
+    let outcome = std::panic::catch_unwind(|| {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (decomposed, composed) = ("cafe\u{301}.txt", "caf\u{e9}.txt");
+            let root = tempfile::tempdir().unwrap();
+            let config = CloudConfig {
+                setup_id: Some("one".into()),
+                ..pair(root.path())
+            };
+            let mut remote = MemRemote::new();
+            let mut index = empty_index(&config);
+            index.setup_id = Some("one".into());
+            synced(&mut index, &remote, root.path(), composed, b"text");
+            index.withheld_keys.insert(composed.into());
+            std::fs::rename(root.path().join(composed), root.path().join(decomposed)).unwrap();
+
+            let pass = work(prep(&config, &index, &[decomposed]));
+            let (run, saved) = execute(&config, pass, &mut remote, None).await;
+            assert!(done(run).0.errors.is_empty());
+            assert!(remote.state().uploads.is_empty(), "equal: nothing is sent");
+            assert!(saved.files.contains_key(decomposed), "the premise");
+            assert!(!saved.files.contains_key(composed), "the premise");
+            crate::sync::save_sync_index(&saved).unwrap();
+            let loaded = crate::sync::load_sync_index(&saved.local_path, "/remote").unwrap();
+            let bound = crate::sync::bind_index_to_setup(loaded, Some("one")).unwrap();
+            assert_eq!(
+                bound.history_only_keys,
+                [decomposed.to_string()].into(),
+                "still history after a restart"
+            );
+        });
+    });
+    match prev_xdg {
+        Some(value) => std::env::set_var("XDG_CONFIG_HOME", value),
+        None => std::env::remove_var("XDG_CONFIG_HOME"),
+    }
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+}
+
 /// Failed watcher writes are excluded from `done`, but must retire cached clocks.
 #[tokio::test]
 async fn failed_watcher_mutations_retire_only_the_touched_metadata_observation() {
@@ -536,40 +717,47 @@ async fn failed_watcher_mutations_retire_only_the_touched_metadata_observation()
 }
 
 /// A probe failure after stat must finish the pass and report its normal error state.
-#[tokio::test]
-async fn a_failed_update_source_probe_disables_deletes_and_completes_the_pass() {
-    let fixture = tempfile::tempdir().unwrap();
-    let root = fixture.path().join("source");
-    std::fs::create_dir(&root).unwrap();
-    std::fs::write(root.join("new"), b"source").unwrap();
-    let mut config = pair(&root);
-    config.update_only = true;
-    config.sync_direction = CompareDirection::LocalToRemote;
-    let prepared = work(prep(&config, &empty_index(&config), &["new"]));
-    let mut remote = MemRemote::new();
-    let source = root.clone();
-    let retired = fixture.path().join("retired");
-    remote.state().on_stat = Some(Box::new(move || {
-        std::fs::rename(&source, retired).unwrap();
-        std::fs::write(source, b"not a directory").unwrap();
-    }));
-    let svc = CloudService::new();
-    svc.init(config.clone()).await;
-    let (run, _) = svc
-        .execute_incremental(&mut remote, prepared, None)
-        .await
-        .expect("probe error is an operation result, not an aborted pass");
-    let (result, _) = done(run);
-    assert!(result
-        .errors
-        .iter()
-        .any(|error| error.contains("cannot inspect local source")));
-    assert_eq!(result.deleted, 0);
-    assert!(remote.state().deletes.is_empty());
-    assert!(matches!(
-        *svc.status.read().await,
-        CloudSyncStatus::Error { .. }
-    ));
+#[test]
+fn a_failed_update_source_probe_disables_deletes_and_completes_the_pass() {
+    with_isolated_index(async {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("source");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("new"), b"source").unwrap();
+        let mut config = pair(&root);
+        config.update_only = true;
+        config.sync_direction = CompareDirection::LocalToRemote;
+        crate::cloud_config::with_cloud_config_mut(|stored| {
+            *stored = config.clone();
+            Ok(())
+        })
+        .unwrap();
+        let prepared = work(prep(&config, &empty_index(&config), &["new"]));
+        let mut remote = MemRemote::new();
+        let source = root.clone();
+        let retired = fixture.path().join("retired");
+        remote.state().on_stat = Some(Box::new(move || {
+            std::fs::rename(&source, retired).unwrap();
+            std::fs::write(source, b"not a directory").unwrap();
+        }));
+        let svc = CloudService::new();
+        svc.init(config.clone()).await;
+        let (run, _) = svc
+            .execute_incremental(&mut remote, prepared, None)
+            .await
+            .expect("probe error is an operation result, not an aborted pass");
+        let (result, _) = done(run);
+        assert!(result
+            .errors
+            .iter()
+            .any(|error| error.contains("cannot inspect local source")));
+        assert_eq!(result.deleted, 0);
+        assert!(remote.state().deletes.is_empty());
+        assert!(matches!(
+            *svc.status.read().await,
+            CloudSyncStatus::Error { .. }
+        ));
+    });
 }
 
 /// The class defect: a watcher event used to run a full sync that listed the
@@ -1490,81 +1678,85 @@ async fn update_rechecks_local_parent_and_root_after_async_stat() {
 }
 
 /// A successful but non-authoritative listing cannot retire a saved warning.
-#[tokio::test]
-async fn update_incomplete_inventory_cannot_retire_review_notices() {
-    let root = tempfile::tempdir().unwrap();
-    let config = CloudConfig {
-        update_only: true,
-        sync_direction: CompareDirection::LocalToRemote,
-        ..pair(root.path())
-    };
-    let mut remote = MemRemote::new();
-    remote.state().non_authoritative = true;
-    let svc = CloudService::new();
-    svc.init(config.clone()).await;
-    let plan = svc
-        .build_sync_plan_with_provider(&mut remote, &config, true)
-        .await
-        .unwrap();
-    assert!(!plan.inventory_complete);
-    let result = SyncOperationResult {
-        uploaded: 0,
-        downloaded: 0,
-        deleted: 0,
-        skipped: 0,
-        skipped_details: Vec::new(),
-        conflicts: 0,
-        errors: Vec::new(),
-        duration_secs: 0,
-        file_details: Vec::new(),
-    };
-    let partial = CloudService::completion_payload(&config, &result, plan.inventory_complete);
-    assert_eq!(partial["review_inventory_complete"], false);
-    remote.state().non_authoritative = false;
-    let complete = svc
-        .build_sync_plan_with_provider(&mut remote, &config, true)
-        .await
-        .unwrap();
-    assert!(complete.inventory_complete);
-    assert_eq!(
-        CloudService::completion_payload(&config, &result, true)["review_scope"],
-        partial["review_scope"]
-    );
-}
-
-#[tokio::test]
-async fn update_receive_initializes_a_missing_destination_only_for_execution() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path().join("missing");
-    let config = CloudConfig {
-        update_only: true,
-        sync_direction: CompareDirection::RemoteToLocal,
-        ..pair(&root)
-    };
-    let mut remote = MemRemote::new();
-    remote.put("/remote/photo", b"sole remote copy", SYNCED_AT);
-    let svc = CloudService::new();
-    svc.init(config.clone()).await;
-    let preview = svc
-        .build_sync_plan_with_provider(&mut remote, &config, false)
-        .await
-        .unwrap();
-    assert!(!root.exists());
-    assert_eq!(preview.comparisons.len(), 1);
-    let plan = svc
-        .build_sync_plan_with_provider(&mut remote, &config, true)
-        .await
-        .unwrap();
-    assert!(root.is_dir());
-    for row in &plan.comparisons {
-        svc.process_comparison_with_provider(&mut remote, &config, row, plan.update_policy)
+#[test]
+fn update_incomplete_inventory_cannot_retire_review_notices() {
+    with_isolated_index(async {
+        let root = tempfile::tempdir().unwrap();
+        let config = CloudConfig {
+            update_only: true,
+            sync_direction: CompareDirection::LocalToRemote,
+            ..pair(root.path())
+        };
+        let mut remote = MemRemote::new();
+        remote.state().non_authoritative = true;
+        let svc = CloudService::new();
+        svc.init(config.clone()).await;
+        let plan = svc
+            .build_sync_plan_with_provider(&mut remote, &config, true)
             .await
             .unwrap();
-    }
-    assert_eq!(
-        std::fs::read(root.join("photo")).unwrap(),
-        b"sole remote copy"
-    );
+        assert!(!plan.inventory_complete);
+        let result = SyncOperationResult {
+            uploaded: 0,
+            downloaded: 0,
+            deleted: 0,
+            skipped: 0,
+            skipped_details: Vec::new(),
+            conflicts: 0,
+            errors: Vec::new(),
+            duration_secs: 0,
+            file_details: Vec::new(),
+        };
+        let partial = CloudService::completion_payload(&config, &result, plan.inventory_complete);
+        assert_eq!(partial["review_inventory_complete"], false);
+        remote.state().non_authoritative = false;
+        let complete = svc
+            .build_sync_plan_with_provider(&mut remote, &config, true)
+            .await
+            .unwrap();
+        assert!(complete.inventory_complete);
+        assert_eq!(
+            CloudService::completion_payload(&config, &result, true)["review_scope"],
+            partial["review_scope"]
+        );
+    });
+}
+
+#[test]
+fn update_receive_initializes_a_missing_destination_only_for_execution() {
+    with_isolated_index(async {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("missing");
+        let config = CloudConfig {
+            update_only: true,
+            sync_direction: CompareDirection::RemoteToLocal,
+            ..pair(&root)
+        };
+        let mut remote = MemRemote::new();
+        remote.put("/remote/photo", b"sole remote copy", SYNCED_AT);
+        let svc = CloudService::new();
+        svc.init(config.clone()).await;
+        let preview = svc
+            .build_sync_plan_with_provider(&mut remote, &config, false)
+            .await
+            .unwrap();
+        assert!(!root.exists());
+        assert_eq!(preview.comparisons.len(), 1);
+        let plan = svc
+            .build_sync_plan_with_provider(&mut remote, &config, true)
+            .await
+            .unwrap();
+        assert!(root.is_dir());
+        for row in &plan.comparisons {
+            svc.process_comparison_with_provider(&mut remote, &config, row, plan.update_policy)
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            std::fs::read(root.join("photo")).unwrap(),
+            b"sole remote copy"
+        );
+    });
 }
 
 /// The fresh delete check must catch a modification made after the full plan was built.
@@ -2448,9 +2640,10 @@ async fn a_refused_rename_past_the_limit_hands_over_to_a_full_scan() {
     assert!(remote.state().uploads.is_empty() && remote.state().deletes.is_empty());
 }
 
-/// A local file whose remote copy is gone reads as deleted on the remote.
-/// The pass does not delete it: a remote change waits for the full scan,
-/// whose gate knows a vanished remote folder from a deleted file.
+/// A local file whose remote copy is gone reads as deleted on the remote. The
+/// pass does not even look at one left as it was synced: the full scan does,
+/// whose gate knows a vanished remote folder from a deleted file. One edited
+/// here since holds what the remote never had, and is sent like a new file.
 #[tokio::test]
 async fn a_missing_remote_copy_never_deletes_the_local_file() {
     let root = tempfile::tempdir().unwrap();
@@ -2458,9 +2651,13 @@ async fn a_missing_remote_copy_never_deletes_the_local_file() {
     let mut remote = MemRemote::new();
     let mut index = empty_index(&config);
     synced(&mut index, &remote, root.path(), "notes.txt", b"v1");
-    std::fs::write(root.path().join("notes.txt"), b"v2, edited").unwrap();
     remote.state().files.clear();
+    assert!(matches!(
+        prep(&config, &index, &["notes.txt"]),
+        IncrementalPrep::Settled { .. }
+    ));
 
+    std::fs::write(root.path().join("notes.txt"), b"v2, edited").unwrap();
     let (run, saved) = execute(
         &config,
         work(prep(&config, &index, &["notes.txt"])),
@@ -2470,10 +2667,40 @@ async fn a_missing_remote_copy_never_deletes_the_local_file() {
     .await;
     let (result, _) = done(run);
     assert!(root.path().join("notes.txt").exists());
-    assert_eq!(result.deleted, 0);
-    assert_eq!(result.skipped, 1);
-    assert!(result.skipped_details[0].reason.contains("next full scan"));
+    assert_eq!((result.uploaded, result.deleted, result.skipped), (1, 0, 0));
+    assert_eq!(remote.state().files["/remote/notes.txt"].0, b"v2, edited");
     assert!(saved.files.contains_key("notes.txt"));
+}
+
+/// The version changed here is already on the remote, sent by hand: nothing to
+/// transfer, and it is the baseline from now on, so that a later deletion is
+/// not read against the version before it.
+#[tokio::test]
+async fn a_version_already_on_the_remote_becomes_the_baseline() {
+    let root = tempfile::tempdir().unwrap();
+    let config = pair(root.path());
+    let mut remote = MemRemote::new();
+    let mut index = empty_index(&config);
+    synced(&mut index, &remote, root.path(), "notes.txt", b"v1");
+    std::fs::write(root.path().join("notes.txt"), b"version 2").unwrap();
+    set_mtime(&root.path().join("notes.txt"), SYNCED_AT + 1000);
+    remote.put("/remote/notes.txt", b"version 2", SYNCED_AT + 1000);
+    let (run, saved) = execute(
+        &config,
+        work(prep(&config, &index, &["notes.txt"])),
+        &mut remote,
+        None,
+    )
+    .await;
+    let (result, _) = done(run);
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    assert_eq!((result.uploaded, result.downloaded), (0, 0));
+    let entry = &saved.files["notes.txt"];
+    assert_eq!(entry.size, 9);
+    assert_eq!(
+        entry.modified,
+        DateTime::<Utc>::from_timestamp(SYNCED_AT + 1000, 0)
+    );
 }
 
 /// Deleting most of a synced folder at once trips the full sync's gate: no
@@ -2559,91 +2786,95 @@ async fn a_path_gone_on_both_sides_leaves_the_baseline() {
 
 /// A KeepBoth download that fails puts the local copy back: a path left empty
 /// reads as a local deletion next cycle, which a two-way sync sends to the remote.
-#[tokio::test]
-async fn keep_both_restores_the_local_copy_when_the_download_fails() {
-    let root = tempfile::tempdir().unwrap();
-    let config = CloudConfig {
-        conflict_strategy: ConflictStrategy::KeepBoth,
-        ..pair(root.path())
-    };
-    let mut remote = MemRemote::new();
-    let mut index = empty_index(&config);
-    synced(&mut index, &remote, root.path(), "plan.txt", b"v1");
-    std::fs::write(root.path().join("plan.txt"), b"local edit").unwrap();
-    remote.put("/remote/plan.txt", b"remote edit!", SYNCED_AT + 500);
-    remote.state().refuse_download = true;
+#[test]
+fn keep_both_restores_the_local_copy_when_the_download_fails() {
+    with_isolated_index(async {
+        let root = tempfile::tempdir().unwrap();
+        let config = CloudConfig {
+            conflict_strategy: ConflictStrategy::KeepBoth,
+            ..pair(root.path())
+        };
+        let mut remote = MemRemote::new();
+        let mut index = empty_index(&config);
+        synced(&mut index, &remote, root.path(), "plan.txt", b"v1");
+        std::fs::write(root.path().join("plan.txt"), b"local edit").unwrap();
+        remote.put("/remote/plan.txt", b"remote edit!", SYNCED_AT + 500);
+        remote.state().refuse_download = true;
 
-    let (run, _) = execute(
-        &config,
-        work(prep(&config, &index, &["plan.txt"])),
-        &mut remote,
-        None,
-    )
-    .await;
-    assert!(!done(run).0.errors.is_empty());
-    assert_eq!(
-        std::fs::read(root.path().join("plan.txt")).unwrap(),
-        b"local edit"
-    );
-    let copies = std::fs::read_dir(root.path())
-        .unwrap()
-        .filter(|e| {
-            e.as_ref()
-                .unwrap()
-                .file_name()
-                .to_string_lossy()
-                .contains("AeroCloud conflict")
-        })
-        .count();
-    assert_eq!(copies, 0, "nothing stays under a conflict name");
+        let (run, _) = execute(
+            &config,
+            work(prep(&config, &index, &["plan.txt"])),
+            &mut remote,
+            None,
+        )
+        .await;
+        assert!(!done(run).0.errors.is_empty());
+        assert_eq!(
+            std::fs::read(root.path().join("plan.txt")).unwrap(),
+            b"local edit"
+        );
+        let copies = std::fs::read_dir(root.path())
+            .unwrap()
+            .filter(|e| {
+                e.as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .contains("AeroCloud conflict")
+            })
+            .count();
+        assert_eq!(copies, 0, "nothing stays under a conflict name");
+    });
 }
 
 /// A file that appeared at the path while the download ran is not replaced: both
 /// stay, and the error says where the copy set aside is.
-#[tokio::test]
-async fn keep_both_keeps_an_edit_made_during_a_download_that_fails() {
-    let root = tempfile::tempdir().unwrap();
-    let config = CloudConfig {
-        conflict_strategy: ConflictStrategy::KeepBoth,
-        ..pair(root.path())
-    };
-    let mut remote = MemRemote::new();
-    let mut index = empty_index(&config);
-    synced(&mut index, &remote, root.path(), "plan.txt", b"v1");
-    std::fs::write(root.path().join("plan.txt"), b"local edit").unwrap();
-    remote.put("/remote/plan.txt", b"remote edit!", SYNCED_AT + 500);
-    {
-        let mut state = remote.state();
-        state.refuse_download = true;
-        state.edit_during_download = Some(root.path().join("plan.txt"));
-    }
+#[test]
+fn keep_both_keeps_an_edit_made_during_a_download_that_fails() {
+    with_isolated_index(async {
+        let root = tempfile::tempdir().unwrap();
+        let config = CloudConfig {
+            conflict_strategy: ConflictStrategy::KeepBoth,
+            ..pair(root.path())
+        };
+        let mut remote = MemRemote::new();
+        let mut index = empty_index(&config);
+        synced(&mut index, &remote, root.path(), "plan.txt", b"v1");
+        std::fs::write(root.path().join("plan.txt"), b"local edit").unwrap();
+        remote.put("/remote/plan.txt", b"remote edit!", SYNCED_AT + 500);
+        {
+            let mut state = remote.state();
+            state.refuse_download = true;
+            state.edit_during_download = Some(root.path().join("plan.txt"));
+        }
 
-    let (run, _) = execute(
-        &config,
-        work(prep(&config, &index, &["plan.txt"])),
-        &mut remote,
-        None,
-    )
-    .await;
-    let (result, _) = done(run);
-    assert!(
-        result
-            .errors
-            .iter()
-            .any(|e| e.contains("AeroCloud conflict")),
-        "{:?}",
-        result.errors
-    );
-    assert_eq!(
-        std::fs::read(root.path().join("plan.txt")).unwrap(),
-        b"edited meanwhile"
-    );
-    let copy = std::fs::read_dir(root.path())
-        .unwrap()
-        .map(|e| e.unwrap().path())
-        .find(|path| path.to_string_lossy().contains("AeroCloud conflict"))
-        .expect("the copy set aside stays");
-    assert_eq!(std::fs::read(copy).unwrap(), b"local edit");
+        let (run, _) = execute(
+            &config,
+            work(prep(&config, &index, &["plan.txt"])),
+            &mut remote,
+            None,
+        )
+        .await;
+        let (result, _) = done(run);
+        assert!(
+            result
+                .errors
+                .iter()
+                .any(|e| e.contains("AeroCloud conflict")),
+            "{:?}",
+            result.errors
+        );
+        assert_eq!(
+            std::fs::read(root.path().join("plan.txt")).unwrap(),
+            b"edited meanwhile"
+        );
+        let copy = std::fs::read_dir(root.path())
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|path| path.to_string_lossy().contains("AeroCloud conflict"))
+            .expect("the copy set aside stays");
+        assert_eq!(std::fs::read(copy).unwrap(), b"local edit");
+    });
 }
 
 /// KeepBoth sets the local copy aside and puts the remote one at the path.
@@ -2651,59 +2882,62 @@ async fn keep_both_keeps_an_edit_made_during_a_download_that_fails() {
 /// conflict and set aside another copy, one per cycle; the watcher's own
 /// events after the download made that one every cooldown. The path now
 /// settles, and the copy set aside is sent as a new file.
-#[tokio::test]
-async fn keep_both_sets_one_copy_aside_not_one_per_cycle() {
-    let root = tempfile::tempdir().unwrap();
-    let config = CloudConfig {
-        conflict_strategy: ConflictStrategy::KeepBoth,
-        ..pair(root.path())
-    };
-    let mut remote = MemRemote::new();
-    let mut index = empty_index(&config);
-    synced(&mut index, &remote, root.path(), "plan.txt", b"v1");
-    std::fs::write(root.path().join("plan.txt"), b"local edit").unwrap();
-    remote.put("/remote/plan.txt", b"remote edit!", SYNCED_AT + 500);
+#[test]
+fn keep_both_sets_one_copy_aside_not_one_per_cycle() {
+    with_isolated_index(async {
+        let root = tempfile::tempdir().unwrap();
+        let config = CloudConfig {
+            conflict_strategy: ConflictStrategy::KeepBoth,
+            ..pair(root.path())
+        };
+        let mut remote = MemRemote::new();
+        let mut index = empty_index(&config);
+        synced(&mut index, &remote, root.path(), "plan.txt", b"v1");
+        std::fs::write(root.path().join("plan.txt"), b"local edit").unwrap();
+        remote.put("/remote/plan.txt", b"remote edit!", SYNCED_AT + 500);
 
-    let (run, saved) = execute(
-        &config,
-        work(prep(&config, &index, &["plan.txt"])),
-        &mut remote,
-        None,
-    )
-    .await;
-    assert!(done(run).0.errors.is_empty());
-    assert_eq!(
-        std::fs::read(root.path().join("plan.txt")).unwrap(),
-        b"remote edit!"
-    );
-    let copies: Vec<String> = std::fs::read_dir(root.path())
-        .unwrap()
-        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-        .filter(|name| name.contains("AeroCloud conflict"))
-        .collect();
-    assert_eq!(copies.len(), 1);
+        let (run, saved) = execute(
+            &config,
+            work(prep(&config, &index, &["plan.txt"])),
+            &mut remote,
+            None,
+        )
+        .await;
+        let (result, _) = done(run);
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert_eq!(
+            std::fs::read(root.path().join("plan.txt")).unwrap(),
+            b"remote edit!"
+        );
+        let copies: Vec<String> = std::fs::read_dir(root.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains("AeroCloud conflict"))
+            .collect();
+        assert_eq!(copies.len(), 1);
 
-    // The watcher reports the download and the copy set aside.
-    let next = work(prep(&config, &saved, &["plan.txt", copies[0].as_str()]));
-    assert_eq!(
-        next.work.keys().collect::<Vec<_>>(),
-        vec![&copies[0]],
-        "the path holds the remote copy the baseline names"
-    );
-    let (run, _) = execute(&config, next, &mut remote, None).await;
-    let (result, _) = done(run);
-    assert_eq!(result.uploaded, 1);
-    let copies_now = std::fs::read_dir(root.path())
-        .unwrap()
-        .filter(|e| {
-            e.as_ref()
-                .unwrap()
-                .file_name()
-                .to_string_lossy()
-                .contains("AeroCloud conflict")
-        })
-        .count();
-    assert_eq!(copies_now, 1, "no second copy");
+        // The watcher reports the download and the copy set aside.
+        let next = work(prep(&config, &saved, &["plan.txt", copies[0].as_str()]));
+        assert_eq!(
+            next.work.keys().collect::<Vec<_>>(),
+            vec![&copies[0]],
+            "the path holds the remote copy the baseline names"
+        );
+        let (run, _) = execute(&config, next, &mut remote, None).await;
+        let (result, _) = done(run);
+        assert_eq!(result.uploaded, 1);
+        let copies_now = std::fs::read_dir(root.path())
+            .unwrap()
+            .filter(|e| {
+                e.as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .contains("AeroCloud conflict")
+            })
+            .count();
+        assert_eq!(copies_now, 1, "no second copy");
+    });
 }
 
 fn rclone_overlay(inner: MemRemote) -> CryptOverlayProvider {
@@ -3306,7 +3540,7 @@ fn an_aerocloud_save_after_a_gui_sync_retires_a_path_is_refused() {
                     let mut initial = empty_index(&config);
                     synced(&mut initial, &remote, root.path(), "kept.txt", b"v1");
                     synced(&mut initial, &remote, root.path(), "retired.txt", b"gone");
-                    save_sync_index(&initial).unwrap();
+                    crate::sync::save_sync_index(&initial).unwrap();
 
                     let svc = CloudService::new();
                     svc.init(config.clone()).await;
@@ -3368,7 +3602,7 @@ fn an_aerocloud_save_after_a_gui_sync_retires_a_path_is_refused() {
                         crate::sync::save_sync_index_with_intents(&gui_index, &tokens).unwrap();
 
                         let (_, saved) = execute(&config, plan, &mut remote, None).await;
-                        let refused = save_sync_index(&saved);
+                        let refused = crate::sync::save_sync_index(&saved);
                         assert!(
                             matches!(&refused, Err(msg) if msg.contains("compare again")),
                             "incremental stale save must fail: {refused:?}"

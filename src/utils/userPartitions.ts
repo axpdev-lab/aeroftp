@@ -4,6 +4,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import type { ServerProfile } from '../types';
 import { secureGet, secureDelete } from './secureStorage';
+import { countUnlock } from './unlockCount';
 
 export interface UserMetadata {
     id: number;
@@ -147,12 +148,23 @@ export const copyUser = (
 let accountChanges = 0;
 export const accountChangeGeneration = (): number => accountChanges;
 
-const changingAccount = async <T>(run: () => Promise<T>): Promise<T> => {
+const accountListeners = new Set<() => void>();
+/** Calls `listener` each time {@link accountChangeGeneration} moves, for a view of one account's data. */
+export const subscribeAccountChanges = (listener: () => void): (() => void) => {
+    accountListeners.add(listener);
+    return () => { accountListeners.delete(listener); };
+};
+const countAccountChange = () => {
     accountChanges += 1;
+    accountListeners.forEach(listener => listener());
+};
+
+const changingAccount = async <T>(run: () => Promise<T>): Promise<T> => {
+    countAccountChange();
     try {
         return await run();
     } finally {
-        accountChanges += 1;
+        countAccountChange();
     }
 };
 
@@ -162,7 +174,7 @@ export const unlockUser = async (
     userId: number,
     passphrase?: string | null,
 ): Promise<UserUnlockStatus> => {
-    const status = await changingAccount(() => invoke<UserUnlockStatus>('user_partitions_unlock_user', { userId, passphrase }));
+    const status = await changingAccount(() => countUnlock(() => invoke<UserUnlockStatus>('user_partitions_unlock_user', { userId, passphrase })));
     if (status.securityReset?.length) {
         window.dispatchEvent(new CustomEvent(SECURITY_RESET_EVENT, { detail: status.securityReset }));
     }

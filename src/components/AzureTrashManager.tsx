@@ -9,7 +9,6 @@ import { useDraggableModal } from '../hooks/useDraggableModal';
 import { useGuardedClose } from '../hooks/useGuardedClose';
 import { GuardedCloseConfirm } from './GuardedCloseConfirm';
 import { TrashTable, type TrashRow } from './Trash/TrashTable';
-import { TrashError } from './Trash/TrashError';
 import { useHumanizedLog } from '../hooks/useHumanizedLog';
 
 interface AzureTrashItem {
@@ -78,8 +77,6 @@ export function AzureTrashManager({ onClose, onRefreshFiles }: AzureTrashManager
       onRefreshFiles?.();
     } catch (err) {
       humanLog.updateEntry(logId, { status: 'error', message: t('activity.trash_restore_error', { provider: 'Azure Blob' }) });
-      await loadTrash();
-      onRefreshFiles?.();
       setError(String(err));
     } finally {
       setActionLoading(null);
@@ -167,13 +164,12 @@ export function AzureTrashManager({ onClose, onRefreshFiles }: AzureTrashManager
         )}
 
         <div className="flex-1 overflow-y-auto min-h-0">
-          {error && items.length > 0 && !loading && <TrashError message={error} />}
           {loading ? (
             <div className="flex items-center justify-center py-12 text-gray-600 dark:text-gray-400">
               <Loader2 size={20} className="animate-spin mr-2" />
               {t('contextMenu.trashLoading')}
             </div>
-          ) : error && items.length === 0 ? (
+          ) : error ? (
             <div className="flex items-center justify-center py-12 text-red-500">
               <AlertTriangle size={16} className="mr-2" />
               {error}

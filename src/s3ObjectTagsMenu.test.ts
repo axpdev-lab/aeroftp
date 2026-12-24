@@ -24,8 +24,13 @@ describe('Object Tags in the S3 file menu', () => {
         );
     });
 
-    it('offers the S3 trash only on a bucket that keeps versions', () => {
+    it('shows the version-based trash view only when the connected service keeps versions', () => {
+        // The capability of the live connection, not a list of presets: it also
+        // covers a profile saved from the Custom S3 form. Which services keep no
+        // versions is pinned in s3.rs.
+        expect(appSource).toMatch(/s3: \(\) => setShowS3Trash\(true\),/);
         expect(appSource).toMatch(/if \(proto === 's3' && !providerCaps\.versions\) \{\s*handler = undefined;/);
+        expect(appSource.match(/setShowS3Trash\(true\)/g)?.length).toBe(1);
     });
 
     it('refreshes provider capabilities when switching between two connected S3 sessions and discards stale responses', async () => {
@@ -59,20 +64,20 @@ describe('Object Tags in the S3 file menu', () => {
         const providerCapsVersionRef = { current: 0 };
         const liveConnectionParams = { protocol: 's3' };
         let activeBackend: 'aws' | 'fastly' = 'aws';
-        let resolveStaleAwsVersions: ((v: string) => void) | null = null;
+        let resolveStaleAwsVersions: ((v: boolean) => void) | null = null;
 
         const invoke = vi.fn(async (cmd: string) => {
-            if (cmd === 'provider_versions_kept') {
+            if (cmd === 'provider_supports_versions') {
                 if (resolveStaleAwsVersions) {
                     const hook = resolveStaleAwsVersions;
                     resolveStaleAwsVersions = null;
-                    return await new Promise<string>((resolve) => {
-                        hook('yes');
+                    return await new Promise<boolean>((resolve) => {
+                        hook(true);
                         // Wait until resolved by test
                         resolveStaleAwsVersions = resolve;
                     });
                 }
-                return activeBackend === 'aws' ? 'yes' : 'notSupported';
+                return activeBackend === 'aws';
             }
             return false;
         });
@@ -110,7 +115,7 @@ describe('Object Tags in the S3 file menu', () => {
         expect(caps.versions).toBe(true);
 
         // 4. Stale in-flight AWS S3 response arriving after switching to Fastly S3 is ignored
-        let releaseStale!: (v: string) => void;
+        let releaseStale!: (v: boolean) => void;
         resolveStaleAwsVersions = () => {};
         const stalePromise = refreshProviderCaps('s3');
         releaseStale = resolveStaleAwsVersions!;
@@ -120,7 +125,7 @@ describe('Object Tags in the S3 file menu', () => {
         await refreshProviderCaps('s3');
         expect(caps.versions).toBe(false);
 
-        releaseStale('yes');
+        releaseStale(true);
         await stalePromise;
         expect(caps.versions).toBe(false);
     });

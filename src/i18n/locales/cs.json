@@ -714,7 +714,10 @@
             "queuedOverlayChanged": "Nespuštěno: šifrovaný overlay, pod kterým byl tento přenos zařazen do fronty, je zamčený nebo už tuto složku nepokrývá. Odemkněte jej na onom serveru a zkuste to znovu.",
             "pasteFromAnotherServer": "Nevloženo: tyto soubory byly vyjmuty nebo zkopírovány na serveru, účtu nebo šifrované vrstvě, která teď není aktivní. Vraťte se na její kartu a vložte je znovu.",
             "resumeConnectConfirm_one": "Připojit se k \"{name}\" a obnovit {count} přenos?",
-            "resumeConnectConfirm_many": "Připojit se k \"{name}\" a obnovit přenosy ({count})?"
+            "resumeConnectConfirm_many": "Připojit se k \"{name}\" a obnovit přenosy ({count})?",
+            "badgeServerCopy": "KOPIE NA SERVERU",
+            "serverCopyObjectsProgress": "Objekty: {done}/{total}",
+            "resumeEndedByUnlock": "Během obnovování přenosů byla aplikace odemknuta nebo byl přepnut účet. Zbývající přenosy nebyly spuštěny. Obnovte je znovu."
         },
         "settings": {
             "title": "Nastavení",
@@ -819,6 +822,8 @@
             "lockScreenPattern": "Pozadí zamykací obrazovky",
             "saved": "Uloženo",
             "saving": "Ukládání...",
+            "oauthAddProvider": "Přidat poskytovatele",
+            "oauthKeysShared": "Klíče vaší vlastní vývojářské aplikace pro každého poskytovatele. Jeden pár klíčů slouží všem profilům daného poskytovatele; Google Drive a Google Photos sdílejí stejný pár.",
             "oauthNote": "Ověřovací údaje OAuth2 jsou uloženy lokálně ve vašem šifrovaném trezoru a nikdy nejsou odesílány na servery AeroFTP.",
             "appBackgroundPattern": "Vzor pozadí aplikace",
             "appBackgroundPatternDesc": "Vyberte jemný vzor pro hlavní pozadí aplikace",
@@ -934,7 +939,6 @@
             "nFilesAtATime": "Počet souborů najednou: {n}",
             "retryCountOnError": "Počet pokusů při chybě",
             "cloudProviderSettings": "Nastavení poskytovatele cloudu",
-            "cloudProviderDesc": "Nakonfigurujte poskytovatele cloudového úložiště. AeroCloud promění libovolný podporovaný server ve váš osobní cloud (FTP, FTPS, SFTP, WebDAV a nativní cloudové poskytovatele); poskytovatelé OAuth2 vyžadují přihlašovací údaje API.",
             "hideSecrets": "Skrýt tajemství",
             "showSecrets": "Zobrazit tajemství",
             "aerocloudName": "AeroCloud",
@@ -1190,6 +1194,7 @@
             "resumeRecords": "Záznamy obnovení",
             "resumeRecordsDesc": "Přerušené vícedílné přenosy si uchovávají malý záznam, aby je bylo možné obnovit. Úložiště má strop, takže po zaplnění se nejstarší obnovitelný přenos zahodí. Uvolněte místo smazáním serveru, který už nepoužíváte.",
             "resumeRecordsEmpty": "Nejsou uloženy žádné přerušené přenosy.",
+            "resumeUnknownS3": "Server S3, který nepoužívá žádný uložený profil tohoto účtu",
             "resumeColumnDestination": "Cíl",
             "resumeColumnRecords": "Záznamy",
             "resumeForget": "Zapomenout tento cíl",
@@ -1354,6 +1359,8 @@
                 "stopShell": "Zastavit shell",
                 "closed": "Terminál uzavřen.",
                 "commandInsertedReview": "Příkaz vložen do Terminalu. Stiskněte Enter pro spuštění.",
+                "commandNotSent": "Příkaz nebyl do terminálu odeslán.",
+                "commandUnconfirmed": "Příkaz se do terminálu mohl dostat jen zčásti, nebo vůbec. Než ho odešlete znovu, zkontrolujte terminál.",
                 "decreaseFont": "Zmenšit písmo (Ctrl+-)",
                 "emptyClickPlus": "Kliknutím na {plus} otevřete terminál",
                 "emptySshHint": "nebo {ssh} pro vzdálený shell na {host}",
@@ -1672,7 +1679,8 @@
             "saveOnAnotherServer": "Neuloženo: tento soubor byl otevřen ze serveru, účtu nebo šifrované vrstvy, která teď není aktivní. Vraťte se na její kartu a uložte jej znovu.",
             "openedOnAnotherServer": "Neotevřeno: server se změnil během čtení souboru. Otevřete ho znovu.",
             "remoteTargetChanged": "Nic se nezměnilo: server, účet nebo šifrovaná vrstva se od zahájení akce změnily, nebo se stále znovu připojují. Zkuste to znovu na aktuálním připojení.",
-            "connectEarlierNotStopped": "Předchozí pokus o připojení se nepodařilo zastavit a stále běží, proto se toto připojení nespustilo. Zkuste to znovu, až skončí."
+            "connectEarlierNotStopped": "Předchozí pokus o připojení se nepodařilo zastavit a stále běží, proto se toto připojení nespustilo. Zkuste to znovu, až skončí.",
+            "copyStopped": "Kopírování zastaveno"
         },
         "about": {
             "tagline": "Více než FTP. Kompletní sada nástrojů pro vývojáře.",
@@ -1985,7 +1993,9 @@
             "download_details": "({size} za {seconds} s)",
             "transfer_details": "({size} za {time})",
             "download_error_reason": "Stažení {filename} selhalo: {reason}",
-            "upload_error_reason": "Nahrání {filename} selhalo: {reason}"
+            "upload_error_reason": "Nahrání {filename} selhalo: {reason}",
+            "servercopy_start": "[Vzdálená kopie] Kopírování {source} do {dest}",
+            "servercopy_progress": "[Vzdálená kopie] Kopírování {source} do {dest} (objekty: {done}/{total})"
         },
         "protocol": {
             "selectProtocol": "Vybrat protokol...",

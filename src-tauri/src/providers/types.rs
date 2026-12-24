@@ -3285,6 +3285,21 @@ pub enum ProviderError {
     #[error("{0}")]
     PinRefused(String),
 
+    /// A copy that had already written to its destination, then failed.
+    /// Never retried another way (download and upload, file by file): the
+    /// destination is no longer what a fresh copy starts from. The text says
+    /// what was written and what is left to do.
+    #[error("{0}")]
+    PartialCopy(String),
+
+    /// A copy that stopped before it wrote anything, and that must not be
+    /// tried another way: the other way could overwrite what this one was
+    /// refused for protecting. A type of its own, because a server's text
+    /// ("not supported") would otherwise pick that other way. Never retried:
+    /// the same request meets the same refusal.
+    #[error("{0}")]
+    CopyRefused(String),
+
     #[error("Timeout")]
     Timeout,
 
@@ -4625,7 +4640,7 @@ mod s3_endpoint_port_tests {
             .with_max_level(tracing::Level::DEBUG)
             .with_writer(capture.clone())
             .finish();
-        let _guard = tracing::subscriber::set_default(subscriber);
+        let _guard = crate::log_capture::set_default(subscriber);
         let mut extra = std::collections::HashMap::new();
         extra.insert(
             "endpoint".to_string(),

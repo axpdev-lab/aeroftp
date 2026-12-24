@@ -10,8 +10,6 @@ import { useDraggableModal } from '../hooks/useDraggableModal';
 import { useGuardedClose } from '../hooks/useGuardedClose';
 import { GuardedCloseConfirm } from './GuardedCloseConfirm';
 import { TrashTable, type TrashRow } from './Trash/TrashTable';
-import { TrashError } from './Trash/TrashError';
-import { TrashConfirmDialog } from './Trash/TrashConfirmDialog';
 import { useHumanizedLog } from '../hooks/useHumanizedLog';
 import { formatSize } from '../utils/formatters';
 import { isTargetChangedRefusal } from '../utils/targetChanged';
@@ -101,27 +99,13 @@ export function NextcloudTrashManager({ generation, providerName, onClose, onRef
       onRefreshFiles?.();
     } catch (err) {
       humanLog.updateEntry(logId, { status: 'error', message: t('activity.trash_restore_error', { provider: label }) });
-      await loadTrash();
-      onRefreshFiles?.();
       setError(String(err));
     } finally {
       setActionLoading(null);
     }
   };
 
-  const [pendingDeleteConfirm, setPendingDeleteConfirm] = useState(false);
-  // A confirmation is about the selection it opened on: a selection that
-  // changes under it closes it, so a yes never acts on other rows.
-  useEffect(() => { setPendingDeleteConfirm(false); }, [selected]);
-  const [pendingEmptyConfirm, setPendingEmptyConfirm] = useState(false);
-
-  const handleDeleteSelected = () => {
-    if (selected.size === 0) return;
-    setPendingDeleteConfirm(true);
-  };
-
-  const confirmPermanentDelete = async () => {
-    setPendingDeleteConfirm(false);
+  const handleDeleteSelected = async () => {
     const ids = getSelectedIds();
     if (ids.length === 0) return;
     const selectedCount = ids.length;
@@ -133,12 +117,13 @@ export function NextcloudTrashManager({ generation, providerName, onClose, onRef
       await loadTrash();
     } catch (err) {
       humanLog.updateEntry(logId, { status: 'error', message: t('activity.trash_delete_error', { provider: label }) });
-      await loadTrash();
       setError(String(err));
     } finally {
       setActionLoading(null);
     }
   };
+
+  const [pendingEmptyConfirm, setPendingEmptyConfirm] = useState(false);
 
   const handleEmptyTrash = () => {
     if (items.length === 0) return;
@@ -157,8 +142,6 @@ export function NextcloudTrashManager({ generation, providerName, onClose, onRef
       onRefreshFiles?.();
     } catch (err) {
       humanLog.updateEntry(logId, { status: 'error', message: t('activity.trash_empty_error', { provider: label }) });
-      await loadTrash();
-      onRefreshFiles?.();
       setError(String(err));
     } finally {
       setActionLoading(null);
@@ -176,13 +159,12 @@ export function NextcloudTrashManager({ generation, providerName, onClose, onRef
   useEffect(() => {
     const handleKey = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return;
-      if (pendingDeleteConfirm) { setPendingDeleteConfirm(false); return; }
       if (pendingEmptyConfirm) { setPendingEmptyConfirm(false); return; }
       guarded.requestClose();
     };
     window.addEventListener('keydown', handleKey);
     return () => window.removeEventListener('keydown', handleKey);
-  }, [guarded.requestClose, pendingDeleteConfirm, pendingEmptyConfirm]);
+  }, [guarded.requestClose, pendingEmptyConfirm]);
 
 
   // Normalized for the shared trash table (sorting, Type column,
@@ -302,13 +284,12 @@ export function NextcloudTrashManager({ generation, providerName, onClose, onRef
 
         {/* Content */}
         <div className="flex-1 overflow-y-auto min-h-0">
-          {error && items.length > 0 && !loading && <TrashError message={trashErrorText(error, t)} />}
           {loading ? (
             <div className="flex items-center justify-center py-12 text-gray-600 dark:text-gray-400">
               <Loader2 size={20} className="animate-spin mr-2" />
               {t('contextMenu.trashLoading')}
             </div>
-          ) : error && items.length === 0 ? (
+          ) : error ? (
             <div className="flex items-center justify-center py-12 text-red-500">
               <AlertTriangle size={16} className="mr-2" />
               {trashErrorText(error, t)}
@@ -331,21 +312,29 @@ export function NextcloudTrashManager({ generation, providerName, onClose, onRef
         </div>
       </div>
 
-      {pendingDeleteConfirm && (
-        <TrashConfirmDialog
-          message={t('contextMenu.permanentDeleteConfirm', { count: selected.size })}
-          confirmLabel={t('contextMenu.permanentDelete')}
-          onCancel={() => setPendingDeleteConfirm(false)}
-          onConfirm={confirmPermanentDelete}
-        />
-      )}
+      {/* Empty trash confirmation dialog */}
       {pendingEmptyConfirm && (
-        <TrashConfirmDialog
-          message={t('contextMenu.emptyTrashConfirm')}
-          confirmLabel={t('contextMenu.emptyTrash')}
-          onCancel={() => setPendingEmptyConfirm(false)}
-          onConfirm={confirmEmptyTrash}
-        />
+        <div className="fixed inset-0 z-[10000] bg-black/50 flex items-center justify-center" role="dialog" aria-modal="true" onClick={() => setPendingEmptyConfirm(false)}>
+          <div className="bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-lg p-6 shadow-2xl max-w-sm animate-scale-in" onClick={e => e.stopPropagation()}>
+            <p className="text-gray-900 dark:text-gray-100 mb-4">
+              {t('contextMenu.emptyTrashConfirm')}
+            </p>
+            <div className="flex justify-end gap-2">
+              <button
+                onClick={() => setPendingEmptyConfirm(false)}
+                className="px-4 py-2 text-gray-600 dark:text-gray-400 hover:bg-gray-100 dark:hover:bg-gray-700 rounded-lg"
+              >
+                {t('common.cancel')}
+              </button>
+              <button
+                onClick={confirmEmptyTrash}
+                className="px-4 py-2 text-white rounded-lg bg-red-500 hover:bg-red-600"
+              >
+                {t('contextMenu.emptyTrash')}
+              </button>
+            </div>
+          </div>
+        </div>
       )}
       {guarded.confirmOpen && guarded.confirmKind && (
         <GuardedCloseConfirm kind={guarded.confirmKind} canAbort={guarded.canAbort} onKeep={guarded.cancelConfirm} onConfirm={guarded.confirmAndClose} />

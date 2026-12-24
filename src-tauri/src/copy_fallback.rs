@@ -57,6 +57,8 @@ pub enum CopyOutcome {
 /// - `NotFound`, `AlreadyExists`, `DirectoryNotEmpty`, `InvalidPath`:
 ///   semantic errors about the requested paths; download+upload would
 ///   reproduce them.
+/// - `PartialCopy`, `CopyRefused`: the provider says that no other way may be
+///   tried, whatever words of the server its text quotes.
 /// - `Cancelled`: user-initiated, never override.
 /// - `Timeout`, `NetworkError`, `ConnectionLost`: transient transport
 ///   errors; the caller's own retry policy handles them.
@@ -110,6 +112,24 @@ pub async fn copy_via_download_upload(
     from: &str,
     to: &str,
 ) -> Result<(), ProviderError> {
+    copy_via_download_upload_observed(
+        provider,
+        from,
+        to,
+        &crate::providers::NoopServerCopyObserver,
+    )
+    .await
+}
+
+/// [`copy_via_download_upload`] that starts neither the download nor the
+/// upload once `observer` asks to stop, and ends as `Cancelled`.
+pub async fn copy_via_download_upload_observed(
+    provider: &mut dyn StorageProvider,
+    from: &str,
+    to: &str,
+    observer: &dyn crate::providers::ServerCopyObserver,
+) -> Result<(), ProviderError> {
+    use crate::providers::server_copy_progress::stop_before_write;
     // `Builder::tempfile()` returns a handle that auto-deletes on drop,
     // but the provider needs a stable on-disk path it can write to: take
     // the path and let the file go out of scope, then run the transfer,
@@ -122,9 +142,11 @@ pub async fn copy_via_download_upload(
     let temp_str = temp_path.to_string_lossy().into_owned();
 
     let result = async {
+        stop_before_write(observer)?;
         provider
             .download_checked(from, &temp_str, None, None)
             .await?;
+        stop_before_write(observer)?;
         provider.upload(&temp_str, to, None).await?;
         Ok::<(), ProviderError>(())
     }
@@ -229,6 +251,15 @@ mod tests {
         assert!(!should_attempt_copy_fallback(&ProviderError::InvalidPath(
             "bad".into()
         )));
+    }
+
+    /// Greptile on #1752: the type decides, not the server's words in it.
+    #[test]
+    fn no_fallback_on_a_refused_copy_whatever_it_quotes() {
+        for text in ["HTTP 501", "not supported", "Method Not Allowed"] {
+            let refused = ProviderError::CopyRefused(text.into());
+            assert!(!should_attempt_copy_fallback(&refused), "{text}");
+        }
     }
 
     #[test]

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
-import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
+import { useState, useEffect, useCallback, useMemo } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { Trash2, AlertTriangle, X, RefreshCw, Loader2, Undo2, CornerUpLeft } from 'lucide-react';
 import { useTranslation } from '../i18n';
@@ -9,8 +9,6 @@ import { useDraggableModal } from '../hooks/useDraggableModal';
 import { useGuardedClose } from '../hooks/useGuardedClose';
 import { GuardedCloseConfirm } from './GuardedCloseConfirm';
 import { TrashTable, type TrashRow } from './Trash/TrashTable';
-import { TrashError } from './Trash/TrashError';
-import { TrashConfirmDialog } from './Trash/TrashConfirmDialog';
 import { useHumanizedLog } from '../hooks/useHumanizedLog';
 import { formatSize } from '../utils/formatters';
 
@@ -51,16 +49,8 @@ export function S3TrashManager({ onClose, onRefreshFiles }: S3TrashManagerProps)
   // Row currently running an operation, keyed by version_id, plus the mode.
   const [actionKey, setActionKey] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  // Empty-trash: null (idle) or the dry-run summary to confirm, with the
-  // parameters it was computed for: the sweep runs with those, never with
-  // what the checkbox says by the time the user confirms.
-  const [emptyPreview, setEmptyPreview] = useState<{ summary: EmptyTrashSummary; includeNoncurrent: boolean } | null>(null);
-  const includeNoncurrentNow = useRef(includeNoncurrent);
-  // A summary is about the versions it counted: a change of scope drops it.
-  useEffect(() => {
-    includeNoncurrentNow.current = includeNoncurrent;
-    setEmptyPreview(null);
-  }, [includeNoncurrent]);
+  // Empty-trash: null (idle), 'previewing' (dry-run in flight), or a summary to confirm.
+  const [emptyPreview, setEmptyPreview] = useState<EmptyTrashSummary | null>(null);
   const [emptyLoading, setEmptyLoading] = useState(false);
   // Per-version purge confirmation (irreversible).
   const [pendingPurge, setPendingPurge] = useState<TrashEntry | null>(null);
@@ -120,8 +110,6 @@ export function S3TrashManager({ onClose, onRefreshFiles }: S3TrashManagerProps)
       if (mode !== 'purge') onRefreshFiles?.();
     } catch (err) {
       humanLog.updateEntry(logId, { status: 'error', message: t(errorKey, { provider: 'S3', key: entry.display_key }) });
-      await loadTrash();
-      onRefreshFiles?.();
       setError(String(err));
     } finally {
       setActionKey(null);
@@ -138,16 +126,13 @@ export function S3TrashManager({ onClose, onRefreshFiles }: S3TrashManagerProps)
   const previewEmptyTrash = async () => {
     setEmptyLoading(true);
     setError(null);
-    const asked = includeNoncurrent;
     try {
       const summary = await invoke<EmptyTrashSummary>('s3_empty_trash', {
         prefix: '',
-        includeNoncurrent: asked,
+        includeNoncurrent,
         dryRun: true,
       });
-      // The scope changed while the dry-run ran: its count is not the one
-      // a confirmation would act on.
-      if (includeNoncurrentNow.current === asked) setEmptyPreview({ summary, includeNoncurrent: asked });
+      setEmptyPreview(summary);
     } catch (err) {
       setError(String(err));
     } finally {
@@ -157,16 +142,14 @@ export function S3TrashManager({ onClose, onRefreshFiles }: S3TrashManagerProps)
 
   // Step 2: execute the sweep for real once the user approves.
   const confirmEmptyTrash = async () => {
-    const preview = emptyPreview;
     setEmptyPreview(null);
-    if (!preview) return;
     const logId = humanLog.logRaw('activity.trash_empty_start', 'INFO', { provider: 'S3', count: 0 });
     setEmptyLoading(true);
     setError(null);
     try {
       const summary = await invoke<EmptyTrashSummary>('s3_empty_trash', {
         prefix: '',
-        includeNoncurrent: preview.includeNoncurrent,
+        includeNoncurrent,
         dryRun: false,
       });
       humanLog.updateEntry(logId, { status: 'success', message: t(summary.count === 1 ? 'activity.trash_empty_objects_one' : 'activity.trash_empty_objects_many', { provider: 'S3', count: summary.count }) });
@@ -174,8 +157,6 @@ export function S3TrashManager({ onClose, onRefreshFiles }: S3TrashManagerProps)
       onRefreshFiles?.();
     } catch (err) {
       humanLog.updateEntry(logId, { status: 'error', message: t('activity.trash_empty_error', { provider: 'S3' }) });
-      await loadTrash();
-      onRefreshFiles?.();
       setError(String(err));
     } finally {
       setEmptyLoading(false);
@@ -207,7 +188,7 @@ export function S3TrashManager({ onClose, onRefreshFiles }: S3TrashManagerProps)
       {
         key: 'kind',
         header: t('contextMenu.s3TrashKind') || 'Kind',
-        width: 140,
+        className: 'w-24',
         render: (row: TrashRow) => {
           const item = byRowId.get(row.id);
           if (!item) return null;
@@ -234,9 +215,7 @@ export function S3TrashManager({ onClose, onRefreshFiles }: S3TrashManagerProps)
       {
         key: 'actions',
         header: t('versions.actions') || 'Actions',
-        className: 'text-right',
-        width: 210,
-        pinned: true,
+        className: 'w-40 text-right',
         render: (row: TrashRow) => {
           const item = byRowId.get(row.id);
           if (!item) return null;
@@ -287,7 +266,7 @@ export function S3TrashManager({ onClose, onRefreshFiles }: S3TrashManagerProps)
     <div className="fixed inset-0 z-[9999] flex items-center justify-center bg-black/50" onClick={guarded.onBackdropClick}>
       <div
         {...modalDrag.panelProps}
-        className="bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-lg shadow-2xl w-[1020px] max-w-[95vw] max-h-[80vh] flex flex-col animate-scale-in"
+        className="bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-lg shadow-2xl w-[760px] max-h-[80vh] flex flex-col animate-scale-in"
         onClick={e => e.stopPropagation()}
         role="dialog"
         aria-modal="true"
@@ -324,7 +303,6 @@ export function S3TrashManager({ onClose, onRefreshFiles }: S3TrashManagerProps)
             <input
               type="checkbox"
               checked={includeNoncurrent}
-              disabled={emptyLoading}
               onChange={e => setIncludeNoncurrent(e.target.checked)}
               className="accent-sky-500"
             />
@@ -342,13 +320,12 @@ export function S3TrashManager({ onClose, onRefreshFiles }: S3TrashManagerProps)
         </div>
 
         <div className="flex-1 overflow-y-auto min-h-0">
-          {error && items.length > 0 && !loading && <TrashError message={error} />}
           {loading ? (
             <div className="flex items-center justify-center py-12 text-gray-600 dark:text-gray-400">
               <Loader2 size={20} className="animate-spin mr-2" />
               {t('contextMenu.trashLoading')}
             </div>
-          ) : error && items.length === 0 ? (
+          ) : error ? (
             <div className="flex items-center justify-center py-12 text-red-500">
               <AlertTriangle size={16} className="mr-2" />
               {error}
@@ -370,40 +347,64 @@ export function S3TrashManager({ onClose, onRefreshFiles }: S3TrashManagerProps)
 
       {/* Per-version purge confirmation */}
       {pendingPurge && (
-        <TrashConfirmDialog
-          message={
-            <div className="flex items-start gap-2 text-sm">
+        <div className="fixed inset-0 z-[10000] bg-black/50 flex items-center justify-center" role="dialog" aria-modal="true" onClick={() => setPendingPurge(null)}>
+          <div className="bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-lg p-6 shadow-2xl max-w-sm animate-scale-in" onClick={e => e.stopPropagation()}>
+            <div className="flex items-start gap-2 mb-4">
               <AlertTriangle size={18} className="text-red-500 shrink-0 mt-0.5" />
-              <p>
+              <p className="text-gray-900 dark:text-gray-100 text-sm">
                 {t('contextMenu.s3TrashPurgeConfirm') || 'Permanently delete this version? This cannot be undone.'}
                 <span className="block mt-1 text-xs text-gray-500 dark:text-gray-400 truncate">{pendingPurge.display_key}</span>
               </p>
             </div>
-          }
-          confirmLabel={t('contextMenu.s3TrashPurge') || 'Purge'}
-          onCancel={() => setPendingPurge(null)}
-          onConfirm={confirmPurge}
-        />
+            <div className="flex justify-end gap-2">
+              <button
+                onClick={() => setPendingPurge(null)}
+                className="px-3 py-1.5 text-sm rounded bg-gray-200 hover:bg-gray-300 dark:bg-gray-700 dark:hover:bg-gray-600 text-gray-900 dark:text-gray-100"
+              >
+                {t('common.cancel')}
+              </button>
+              <button
+                onClick={confirmPurge}
+                className="px-3 py-1.5 text-sm rounded bg-red-600 hover:bg-red-700 text-white"
+              >
+                {t('contextMenu.s3TrashPurge') || 'Purge'}
+              </button>
+            </div>
+          </div>
+        </div>
       )}
 
       {/* Empty-trash dry-run summary + confirmation */}
       {emptyPreview && (
-        <TrashConfirmDialog
-          message={
-            <div className="flex items-start gap-2 text-sm">
+        <div className="fixed inset-0 z-[10000] bg-black/50 flex items-center justify-center" role="dialog" aria-modal="true" onClick={() => setEmptyPreview(null)}>
+          <div className="bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-lg p-6 shadow-2xl max-w-md animate-scale-in" onClick={e => e.stopPropagation()}>
+            <div className="flex items-start gap-2 mb-4">
               <AlertTriangle size={18} className="text-amber-500 shrink-0 mt-0.5" />
-              <p>
-                {(t('contextMenu.s3TrashEmptySummary') || 'This will permanently delete {count} object(s) ({bytes}). This cannot be undone.')
-                  .replace('{count}', String(emptyPreview.summary.count))
-                  .replace('{bytes}', formatSize(emptyPreview.summary.bytes))}
-              </p>
+              <div className="text-sm text-gray-900 dark:text-gray-100">
+                <p>
+                  {(t('contextMenu.s3TrashEmptySummary') || 'This will permanently delete {count} object(s) ({bytes}). This cannot be undone.')
+                    .replace('{count}', String(emptyPreview.count))
+                    .replace('{bytes}', formatSize(emptyPreview.bytes))}
+                </p>
+              </div>
             </div>
-          }
-          confirmLabel={t('contextMenu.emptyTrash')}
-          confirmDisabled={emptyPreview.summary.count === 0}
-          onCancel={() => setEmptyPreview(null)}
-          onConfirm={confirmEmptyTrash}
-        />
+            <div className="flex justify-end gap-2">
+              <button
+                onClick={() => setEmptyPreview(null)}
+                className="px-3 py-1.5 text-sm rounded bg-gray-200 hover:bg-gray-300 dark:bg-gray-700 dark:hover:bg-gray-600 text-gray-900 dark:text-gray-100"
+              >
+                {t('common.cancel')}
+              </button>
+              <button
+                onClick={confirmEmptyTrash}
+                disabled={emptyPreview.count === 0}
+                className="px-3 py-1.5 text-sm rounded bg-red-600 hover:bg-red-700 text-white disabled:opacity-40 disabled:cursor-not-allowed"
+              >
+                {t('contextMenu.emptyTrash')}
+              </button>
+            </div>
+          </div>
+        </div>
       )}
       {guarded.confirmOpen && guarded.confirmKind && (
         <GuardedCloseConfirm kind={guarded.confirmKind} canAbort={guarded.canAbort} onKeep={guarded.cancelConfirm} onConfirm={guarded.confirmAndClose} />

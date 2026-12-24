@@ -13,14 +13,7 @@ describe('a failure that would otherwise read as success', () => {
         const start = appRaw.indexOf('const handleRemoteSearch = async');
         const body = appRaw.slice(start, appRaw.indexOf('setRemoteSearching(false)', start));
         expect(body).toMatch(/notify\.error\(t\('common\.error'\), String\(error\)\);/);
-    });
-
-    it('shows every error toast with notifications off', () => {
-        const start = appRaw.indexOf('const notify = React.useMemo(');
-        const body = appRaw.slice(start, appRaw.indexOf('}), [showToastNotifications', start));
-        expect(body.match(/return toastError\(safeTitle, message\);/g)).toHaveLength(2);
-        expect(appRaw).not.toMatch(/showToastNotifications\)? *(\?|&&)? *toastError\(/);
-        expect(appRaw).toContain("if (!showToastNotifications && !detail.important && detail.type !== 'error') return;");
+        expect(body).toMatch(/if \(!showToastNotifications\) toastError\(t\('common\.error'\), String\(error\)\);/);
     });
 
     it('ignores stale search results and errors but releases the native busy count on every completion', () => {

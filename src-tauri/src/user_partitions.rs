@@ -909,6 +909,18 @@ pub(crate) struct GuiAccountSnapshot {
     session_generation: u64,
 }
 
+impl GuiAccountSnapshot {
+    /// The same account with the same key, and no other was selected between
+    /// the two snapshots, whatever was locked or unlocked: a switch away and
+    /// back moves the revision ([`set_active_user_row`]).
+    pub(crate) fn same_selection(&self, other: &Self) -> bool {
+        self.user == other.user
+            && self.dek_verifier == other.dek_verifier
+            && self.has_passphrase == other.has_passphrase
+            && self.activation_revision == other.activation_revision
+    }
+}
+
 /// A snapshot for a test that plays account changes without a database.
 #[cfg(test)]
 pub(crate) fn gui_account_snapshot_for_test(
@@ -938,12 +950,16 @@ pub(crate) fn with_gui_account_snapshot<T>(
     with_gui_account_snapshot_in(&mut conn, expected, publish)
 }
 
-/// [`with_gui_account_snapshot`] for a caller that already holds the
-/// [`ProfileListLock`] of this database (the lock is not re-entrant): the
-/// AeroCloud placement, which resolves the profile names under it and then
-/// writes. The session and the active-account row are held as there, so no
-/// switch, lock or unlock lands between the check and the write.
-pub(crate) fn with_gui_account_snapshot_holding_the_list_lock<T>(
+/// [`with_gui_account_snapshot`] without taking the [`ProfileListLock`]. For a
+/// caller that already holds it (the lock is not re-entrant): the AeroCloud
+/// placement, which resolves the profile names under it and then writes. And
+/// for one that touches no profile: the renewal of the connection's owner,
+/// which must not keep the lock screen waiting for an import. The session and
+/// the active-account row are held as there, so no lock, unlock or change of
+/// that row lands between the check and the write. A switch already under way
+/// has cleared the session but not yet written its row: the next validation of
+/// what was published catches it.
+pub(crate) fn with_gui_account_snapshot_without_the_list_lock<T>(
     expected: &GuiAccountSnapshot,
     publish: impl FnOnce() -> Result<T, String>,
 ) -> Result<T, String> {
@@ -2006,6 +2022,11 @@ fn unwrap_user_dek_with_passphrase(
     unwrap_user_dek_with_key(row, &wrapping_key)
 }
 
+/// Select `user_id`. The row's `updated_at` is the selection's revision: it
+/// moves when the selected account changes, in the same statement, and stays
+/// when an unlock selects the account that is selected already. So an equal
+/// revision means that no other account was selected in between, by this
+/// process or another.
 fn set_active_user_row(conn: &Connection, user_id: i64) -> Result<(), String> {
     let exists: bool = conn
         .query_row(
@@ -2021,7 +2042,8 @@ fn set_active_user_row(conn: &Connection, user_id: i64) -> Result<(), String> {
     conn.execute(
         "INSERT INTO global_state(key, value, updated_at)
          VALUES (?1, ?2, ?3)
-         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = MAX(global_state.updated_at + 1, excluded.updated_at)",
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = MAX(global_state.updated_at + 1, excluded.updated_at)
+         WHERE global_state.value <> excluded.value",
         params![ACTIVE_USER_KEY, user_id.to_string(), now],
     )
     .map_err(|e| format!("Set active user: {e}"))?;
@@ -12515,6 +12537,46 @@ pub fn read_active_profiles_from_db(
     result
 }
 
+/// The saved profiles of the active account, or of the account named `user`,
+/// for a screen that can do without them (the names in the resume list). It
+/// only reads: the database is opened read-only, so nothing is created,
+/// upgraded or migrated, and an account that is locked stays locked
+/// (`USER_LOCKED`), even when its passphrase is at hand.
+///
+/// Before the first move to accounts the legacy list is the only one and
+/// belongs to the one user there is, so it is the answer. After it, that list
+/// mirrors whichever account was active when it was written, so it never
+/// stands in for an account that could not be read: that is an error here.
+pub fn read_profiles_without_unlocking(
+    store: &CredentialStore,
+    user: Option<&str>,
+) -> Result<Vec<Value>, String> {
+    // Not `cli_db_path`, which first merges a legacy config folder still pending.
+    let db_path = crate::portable::aeroftp_data_root()
+        .ok_or_else(|| "Cannot resolve AeroFTP config directory".to_string())?
+        .join(DB_FILENAME);
+    let has_db = db_path
+        .try_exists()
+        .map_err(|e| format!("Find user partitions DB: {e}"))?;
+    if !has_db && user.is_none() {
+        return read_legacy_server_profiles_blob(store);
+    }
+    let conn = Connection::open_with_flags(
+        &db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|e| format!("Open user partitions DB: {e}"))?;
+    let user_id = match user {
+        Some(name) => find_user_by_name(&conn, name)?.id,
+        None if !legacy_payloads_moved(&conn)? => return read_legacy_server_profiles_blob(store),
+        None => active_user_id(&conn)?.ok_or_else(|| "NO_ACTIVE_USER".to_string())?,
+    };
+    let mut root_key = store.derive_user_partition_wrapping_key();
+    let result = list_server_profiles_for(&conn, &root_key, user_id);
+    root_key.zeroize();
+    result
+}
+
 /// Read server profiles for a specific user id without touching
 /// `active_user_id`. Used by the CLI when `--user <name>` scopes a single
 /// invocation to a partition without persisting the switch.
@@ -13102,9 +13164,12 @@ pub fn cli_relocate_server_profile(
 /// or `Err("USER_NOT_FOUND: <name>")` if the canonical lookup fails.
 pub fn cli_find_user_by_name(store: &CredentialStore, name: &str) -> Result<UserMetadata, String> {
     init_or_migrate_cli(store)?;
-    let conn = open_cli_for(store)?;
+    find_user_by_name(&open_cli_for(store)?, name)
+}
+
+fn find_user_by_name(conn: &Connection, name: &str) -> Result<UserMetadata, String> {
     let (_, canonical) = normalize_name(name)?;
-    let users = list_users(&conn)?;
+    let users = list_users(conn)?;
     users
         .into_iter()
         .find(|u| {
@@ -14689,21 +14754,37 @@ pub async fn user_partitions_copy_user(
 pub async fn user_partitions_unlock_user(
     app: AppHandle,
     user_id: i64,
-    mut passphrase: Option<String>,
+    passphrase: Option<String>,
 ) -> Result<UserUnlockStatus, String> {
     init_or_migrate(&app)?;
     let store = CredentialStore::from_cache().ok_or_else(|| "STORE_NOT_READY".to_string())?;
-    let mut root_key = store.derive_user_partition_wrapping_key();
     let conn = open_or_init(&app)?;
-    let result = unlock_user(&conn, &root_key, user_id, passphrase.as_deref());
+    let state = tauri::Manager::try_state::<crate::provider_commands::ProviderState>(&app);
+    unlock_user_and_renew(&store, &conn, user_id, passphrase, state.as_deref())
+}
+
+/// [`user_partitions_unlock_user`] on an open database: the unlock, and the
+/// live connection given back to the account.
+pub(crate) fn unlock_user_and_renew(
+    store: &CredentialStore,
+    conn: &Connection,
+    user_id: i64,
+    mut passphrase: Option<String>,
+    state: Option<&crate::provider_commands::ProviderState>,
+) -> Result<UserUnlockStatus, String> {
+    let mut root_key = store.derive_user_partition_wrapping_key();
+    let result = unlock_user(conn, &root_key, user_id, passphrase.as_deref());
     if let Some(passphrase) = passphrase.as_mut() {
         passphrase.zeroize();
     }
     // MUV-2 lazy: migrate the just-unlocked passphrase user's legacy secrets.
     if result.is_ok() {
-        let _ = migrate_credentials_for_user(&conn, &store, &root_key, user_id);
+        let _ = migrate_credentials_for_user(conn, store, &root_key, user_id);
     }
     root_key.zeroize();
+    if let (Ok(_), Some(state)) = (&result, state) {
+        state.renew_gui_owner_after_unlock();
+    }
     result
 }
 
@@ -15931,6 +16012,25 @@ mod tests {
         assert_eq!(revision, 125);
     }
 
+    #[test]
+    fn only_another_account_moves_the_selection_revision() {
+        let _guard = test_lock();
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrate_legacy_payloads(&mut conn, None, None, &test_root()).unwrap();
+        let first = active_user_id(&conn).unwrap().unwrap();
+        let second = create_user(&mut conn, &test_root(), "Second", None, None, None)
+            .unwrap()
+            .id;
+        set_active_user_row(&conn, first).unwrap();
+        let before = gui_account_snapshot_from(&conn).unwrap();
+        unlock_user(&conn, &test_root(), first, None).unwrap();
+        assert!(before.same_selection(&gui_account_snapshot_from(&conn).unwrap()));
+        set_active_user_row(&conn, second).unwrap();
+        assert!(!before.same_selection(&gui_account_snapshot_from(&conn).unwrap()));
+        set_active_user_row(&conn, first).unwrap();
+        assert!(!before.same_selection(&gui_account_snapshot_from(&conn).unwrap()));
+    }
+
     fn test_root() -> [u8; 32] {
         [7u8; 32]
     }
@@ -16030,6 +16130,183 @@ mod tests {
         (
             env, guard, root_guard, temporary, store, conn, root, user_id,
         )
+    }
+
+    /// The resume list of the app only reads. An account locked by a
+    /// passphrase stays locked with `AEROFTP_USER_PASSPHRASE` in the
+    /// environment, a wrong one there is not counted as an attempt, and its
+    /// rows have no name; once the user unlocks it, they have one.
+    #[test]
+    fn the_resume_list_names_rows_without_unlocking_the_account() {
+        use crate::transfer_dag::commands::checkpoint_endpoints_blocking;
+        use crate::transfer_dag::{
+            CheckpointDestinationIdentity, CheckpointLayout, CheckpointSourceIdentity,
+            TransferCheckpointStore,
+        };
+        let (_env, _guard, _root, _tmp, store, mut conn, root, _legacy) =
+            atomic_save_fixture("resume-list-pass");
+        let user = create_user(&mut conn, &root, "Carol", None, None, Some("carol-pass"))
+            .unwrap()
+            .id;
+        unlock_user(&conn, &root, user, Some("carol-pass")).unwrap();
+        let profile = json!({"id": "srv_a", "name": "Photos", "protocol": "s3",
+            "username": "KEY-A",
+            "options": {"endpoint": "https://minio.example.com:9000", "bucket": "one"}});
+        replace_server_profiles_for(&mut conn, &root, user, &[profile]).unwrap();
+        clear_user_session();
+
+        let config =
+            crate::providers::S3Config::from_provider_config(&crate::providers::ProviderConfig {
+                name: String::new(),
+                provider_type: crate::providers::ProviderType::S3,
+                host: String::new(),
+                port: None,
+                username: Some("KEY-A".into()),
+                password: None,
+                initial_path: None,
+                extra: std::collections::HashMap::from([
+                    ("bucket".to_string(), "one".to_string()),
+                    (
+                        "endpoint".to_string(),
+                        "https://minio.example.com:9000".to_string(),
+                    ),
+                ]),
+            })
+            .unwrap();
+        let identity = crate::providers::StorageProvider::endpoint_identity(
+            &crate::providers::S3Provider::new(config).unwrap(),
+        );
+        TransferCheckpointStore::default_store()
+            .unwrap()
+            .open_or_create(
+                CheckpointSourceIdentity {
+                    local_path: "/a".into(),
+                    size: 1,
+                    modified_unix_nanos: None,
+                    file_id: None,
+                },
+                CheckpointDestinationIdentity {
+                    provider: "S3".into(),
+                    protocol: identity.protocol,
+                    host: identity.host,
+                    account: identity.account,
+                    remote_path: "/a".into(),
+                },
+                CheckpointLayout {
+                    total_size: 1,
+                    total_parts: 1,
+                    preferred_part_size: 1,
+                },
+            )
+            .unwrap();
+        let names = || {
+            let rows = checkpoint_endpoints_blocking().unwrap();
+            assert_eq!(rows.len(), 1);
+            rows[0].profile_names.clone()
+        };
+        // `data_version` counts what other connections commit, in the WAL too.
+        let database = || {
+            let attempts = read_lockout_state(&conn, user).unwrap();
+            let version: i64 = conn
+                .query_row("PRAGMA data_version", [], |row| row.get(0))
+                .unwrap();
+            (version, attempts.fail_count, attempts.unlock_at_epoch_ms)
+        };
+
+        let before = database();
+        for passphrase in ["carol-pass", "not-the-passphrase"] {
+            std::env::set_var("AEROFTP_USER_PASSPHRASE", passphrase);
+            let listed = names();
+            std::env::remove_var("AEROFTP_USER_PASSPHRASE");
+            assert_eq!(listed, None, "{passphrase}");
+            assert_eq!(session_user_id(), None, "{passphrase}");
+        }
+        assert_eq!(database(), before, "listing changed the accounts database");
+
+        unlock_user(&conn, &root, user, Some("carol-pass")).unwrap();
+        assert_eq!(names(), Some(vec!["Photos".to_string()]));
+        clear_user_session();
+        drop(store);
+    }
+
+    /// An installed build that has still to merge the config folder of an older
+    /// one: the resume list and its passive reads leave that for a later
+    /// command, with and without an accounts database.
+    #[test]
+    fn a_passive_profile_read_leaves_a_pending_config_merge_alone() {
+        struct Pending;
+        impl Drop for Pending {
+            fn drop(&mut self) {
+                crate::portable::set_test_pending_legacy(None);
+            }
+        }
+        let (_env, _guard, _root, _tmp, store, conn, _key, _legacy) =
+            atomic_save_fixture("pending-merge-pass");
+        store
+            .store(
+                "config_server_profiles",
+                r#"[{"id":"srv_l","name":"Legacy"}]"#,
+            )
+            .unwrap();
+        let old = tempfile::tempdir().unwrap();
+        std::fs::write(old.path().join("old-settings.json"), "{}").unwrap();
+        let folder = crate::portable::aeroftp_data_root().unwrap();
+        let _pending = Pending;
+        crate::portable::set_test_pending_legacy(Some(old.path().to_path_buf()));
+        let merged = || {
+            folder.join("old-settings.json").exists()
+                || folder.join(".legacy-config-merged").exists()
+        };
+
+        let list = || {
+            read_profiles_without_unlocking(&store, None).unwrap();
+            crate::transfer_dag::commands::checkpoint_endpoints_blocking().unwrap();
+            assert!(crate::credential_store::CredentialStore::vault_exists());
+            assert!(!merged(), "a read merged the older config folder");
+        };
+        list();
+        drop(conn);
+        std::fs::remove_file(folder.join(DB_FILENAME)).unwrap();
+        list();
+
+        // The same folder is merged by the path an ordinary command takes.
+        cli_db_path().unwrap();
+        assert!(merged());
+    }
+
+    /// Before the first move to accounts the legacy list is the user's own and
+    /// is read as it is; the database is neither created nor upgraded for it.
+    /// After the move it never stands in for an account.
+    #[test]
+    fn a_passive_profile_read_uses_the_legacy_list_only_before_accounts() {
+        let _env = crate::test_env::lock();
+        let _guard = test_lock();
+        let temporary = tempfile::tempdir().unwrap();
+        let _root = LegacyStoreDataRoot::new(temporary.path());
+        let store = throwaway_vault(temporary.path());
+        store
+            .store(
+                "config_server_profiles",
+                r#"[{"id":"srv_l","name":"Legacy"}]"#,
+            )
+            .unwrap();
+        let db = cli_db_path().unwrap();
+        let listed = read_profiles_without_unlocking(&store, None).unwrap();
+        assert_eq!(listed[0]["name"], "Legacy");
+        assert!(!db.exists(), "a read created the accounts database");
+
+        drop(open_or_init_path(db.clone()).unwrap());
+        let listed = read_profiles_without_unlocking(&store, None).unwrap();
+        assert_eq!(listed[0]["name"], "Legacy");
+
+        let conn = open_or_init_path(db).unwrap();
+        let tx = conn.unchecked_transaction().unwrap();
+        upsert_global_state(&tx, SCHEMA_VERSION_KEY, SCHEMA_VERSION, now_ms()).unwrap();
+        tx.commit().unwrap();
+        assert_eq!(
+            read_profiles_without_unlocking(&store, None).unwrap_err(),
+            "NO_ACTIVE_USER"
+        );
     }
 
     /// A revision made stale by another writer is refused even when the save

@@ -2333,20 +2333,25 @@ impl DosyaProvider {
             )
             .await?;
         let reply: CopyReply = Self::json(resp, what).await?;
-        let took = match reply.name.as_deref() {
-            Some(given) => Ok(given == name),
-            None => self.is_named(&reply.file_id, folder, name).await,
-        };
-        let named = match took {
-            Ok(true) => Ok(()),
-            Ok(false) => self.rename_file_id(&reply.file_id, name, what).await,
-            Err(e) => Err(e),
-        };
-        if let Err(e) = named {
-            let _ = self.delete_file_id(&reply.file_id, false).await;
-            return Err(e);
-        }
-        Ok(reply.file_id)
+        // The copy exists: a Stop pressed from here on leaves neither a copy
+        // under another name nor one that was to be removed.
+        super::copy_stop::finish_anyway(async {
+            let took = match reply.name.as_deref() {
+                Some(given) => Ok(given == name),
+                None => self.is_named(&reply.file_id, folder, name).await,
+            };
+            let named = match took {
+                Ok(true) => Ok(()),
+                Ok(false) => self.rename_file_id(&reply.file_id, name, what).await,
+                Err(e) => Err(e),
+            };
+            if let Err(e) = named {
+                let _ = self.delete_file_id(&reply.file_id, false).await;
+                return Err(e);
+            }
+            Ok(reply.file_id)
+        })
+        .await
     }
 
     /// After an overwriting copy failed between the trash of the old file and
@@ -3284,24 +3289,32 @@ impl StorageProvider for DosyaProvider {
                 let copy = self
                     .copy_file_id(&source.id, parent_id.as_deref(), &temp, &to_abs)
                     .await?;
-                let trash = self.delete_file_id(&old.id, false).await;
-                let trashed = trash.is_ok();
-                let swapped = match trash {
-                    Ok(()) => self.rename_file_id(&copy, &to_name, &to_abs).await,
-                    Err(e) => Err(e),
-                };
-                if let Err(e) = swapped {
-                    self.undo_overwrite(
-                        parent_id.as_deref(),
-                        &to_abs,
-                        &temp,
-                        &copy,
-                        &old.id,
-                        trashed,
-                        e,
-                    )
-                    .await?;
-                }
+                // The swap ends even when Stop is pressed: cut in the middle
+                // it would leave no file under the name.
+                super::copy_stop::finish_anyway(async {
+                    let trash = self.delete_file_id(&old.id, false).await;
+                    let trashed = trash.is_ok();
+                    let swapped = match trash {
+                        Ok(()) => self.rename_file_id(&copy, &to_name, &to_abs).await,
+                        Err(e) => Err(e),
+                    };
+                    match swapped {
+                        Ok(()) => Ok(()),
+                        Err(e) => {
+                            self.undo_overwrite(
+                                parent_id.as_deref(),
+                                &to_abs,
+                                &temp,
+                                &copy,
+                                &old.id,
+                                trashed,
+                                e,
+                            )
+                            .await
+                        }
+                    }
+                })
+                .await?;
             }
         }
         Ok(())
@@ -6735,6 +6748,40 @@ mod tests {
         live.sort_unstable();
         assert_eq!(live, ["dst.txt", "src.txt"]);
         assert!(fs.files.iter().any(|f| f.id == old && !f.deleted));
+    }
+
+    /// A Stop pressed while an overwriting copy swaps the two files does not
+    /// cut the swap: a refused trash or rename is sent again, and the new
+    /// file is under the name.
+    #[tokio::test]
+    async fn a_stop_during_the_swap_of_a_server_copy_still_ends_it() {
+        use crate::providers::copy_stop::{fixture::Seen, stoppable};
+        for step in ["trash", "rename"] {
+            let (state, mut provider) = connected().await;
+            add_file(&state, "src.txt", None, b"new");
+            let old = add_file(&state, "dst.txt", None, b"old");
+            let seen = Arc::new(Seen::default());
+            let (stop, trash) = (Arc::clone(&seen), format!("DELETE /api/files/{old}"));
+            let pressed = std::sync::atomic::AtomicBool::new(false);
+            state.lock().unwrap().on_request = Some(Arc::new(move |line, fs| {
+                let hit = match step {
+                    "trash" => line.starts_with(&trash),
+                    _ => line.ends_with("/rename"),
+                };
+                if hit && !pressed.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    stop.press_stop();
+                    fs.throttle = 1;
+                }
+            }));
+            stoppable(seen.as_ref(), provider.server_copy("/src.txt", "/dst.txt"))
+                .await
+                .unwrap_or_else(|e| panic!("{step}: {e}"));
+            let fs = state.lock().unwrap();
+            let live: Vec<_> = fs.files.iter().filter(|f| !f.deleted).collect();
+            assert_eq!(live.len(), 2, "{step}");
+            let named = live.iter().find(|f| f.name == "dst.txt").expect(step);
+            assert_ne!(named.id, old, "{step}");
+        }
     }
 
     /// Bam D2: when the old file cannot be restored either, the error names

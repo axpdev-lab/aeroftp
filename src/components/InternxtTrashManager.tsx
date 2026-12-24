@@ -7,7 +7,6 @@ import { Trash2, AlertTriangle, X, RefreshCw, Loader2 } from 'lucide-react';
 import { useTranslation } from '../i18n';
 import { useDraggableModal } from '../hooks/useDraggableModal';
 import { TrashTable, type TrashRow } from './Trash/TrashTable';
-import { TrashError } from './Trash/TrashError';
 
 interface InternxtTrashItem {
   name: string;
@@ -109,13 +108,12 @@ export function InternxtTrashManager({ onClose }: InternxtTrashManagerProps) {
         </div>
 
         <div className="flex-1 overflow-y-auto min-h-0">
-          {error && items.length > 0 && !loading && <TrashError message={error} />}
           {loading ? (
             <div className="flex items-center justify-center py-12 text-gray-600 dark:text-gray-400">
               <Loader2 size={20} className="animate-spin mr-2" />
               {t('contextMenu.trashLoading')}
             </div>
-          ) : error && items.length === 0 ? (
+          ) : error ? (
             <div className="flex items-center justify-center py-12 text-red-500">
               <AlertTriangle size={16} className="mr-2" />
               {error}

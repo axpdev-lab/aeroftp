@@ -2210,6 +2210,40 @@ impl StorageProvider for CryptOverlayProvider {
         self.inner.server_side_copy(&enc_from, &enc_to).await
     }
 
+    async fn server_side_copy_observed(
+        &mut self,
+        from: &str,
+        to: &str,
+        observer: &dyn crate::providers::ServerCopyObserver,
+    ) -> Result<(), ProviderError> {
+        self.settle_scope_alias().await?;
+        self.refuse_crossing_the_anchor("Server-side copy", from, to)?;
+        let enc_from = self.map(from, false, AccessKind::Write)?;
+        let enc_to = self.map(to, false, AccessKind::Write)?;
+        self.inner
+            .server_side_copy_observed(&enc_from, &enc_to, observer)
+            .await
+    }
+
+    fn session_values(&self) -> Option<Vec<String>> {
+        self.inner.session_values()
+    }
+
+    async fn start_server_side_copy(
+        &mut self,
+        from: &str,
+        to: &str,
+        observer: &dyn crate::providers::ServerCopyObserver,
+    ) -> Result<Option<Box<dyn crate::providers::ServerCopyJob>>, ProviderError> {
+        self.settle_scope_alias().await?;
+        self.refuse_crossing_the_anchor("Server-side copy", from, to)?;
+        let enc_from = self.map(from, false, AccessKind::Write)?;
+        let enc_to = self.map(to, false, AccessKind::Write)?;
+        self.inner
+            .start_server_side_copy(&enc_from, &enc_to, observer)
+            .await
+    }
+
     async fn storage_info(&mut self) -> Result<crate::providers::StorageInfo, ProviderError> {
         // Byte totals are over ciphertext; surfaced as-is (the per-file overhead
         // is tiny relative to quota figures).
@@ -2236,10 +2270,6 @@ impl StorageProvider for CryptOverlayProvider {
 
     fn supports_versions(&self) -> bool {
         self.inner.supports_versions()
-    }
-
-    async fn versions_kept(&self) -> crate::providers::VersionsKept {
-        self.inner.versions_kept().await
     }
 
     fn supports_version_delete(&self) -> bool {
@@ -8863,6 +8893,38 @@ pub(crate) mod tests {
         }
     }
 
+    /// CodeRabbit on #1752: every way to ask for a server copy hands the inner
+    /// provider the encrypted source and the encrypted destination, in that
+    /// order.
+    #[tokio::test]
+    async fn every_server_copy_maps_both_its_ends() {
+        let observer = &crate::providers::NoopServerCopyObserver;
+        let (from, to) = ("/Vault/a.txt", "/Vault/b.txt");
+        for (op, (label, keys)) in ["server_copy", "plain", "observed", "started"]
+            .into_iter()
+            .flat_map(|op| both_kinds().into_iter().map(move |kind| (op, kind)))
+        {
+            let mut p = CryptOverlayProvider::new(Box::new(WireLog::default()), keys, "/Vault");
+            let ends = [from, to].map(|path| p.map(path, false, AccessKind::Write).unwrap());
+            assert_ne!(ends[0], ends[1]);
+            match op {
+                "server_copy" => p.server_copy(from, to).await.unwrap(),
+                "plain" => p.server_side_copy(from, to).await.unwrap(),
+                "observed" => p
+                    .server_side_copy_observed(from, to, observer)
+                    .await
+                    .unwrap(),
+                _ => {
+                    let job = p.start_server_side_copy(from, to, observer).await.unwrap();
+                    assert!(job.is_none());
+                }
+            }
+            let log = p.inner.as_any_mut().downcast_mut::<WireLog>().unwrap();
+            let seen = log.seen.lock().unwrap();
+            assert!(seen.ends_with(&ends), "{op}, {label}: {seen:?}");
+        }
+    }
+
     /// Every call that takes a remote path, run first after a `cd` whose
     /// alias probe failed, with a path under the server's name for the
     /// anchor. Each one must settle the probe before it maps the path: the
@@ -8892,6 +8954,8 @@ pub(crate) mod tests {
             "chmod",
             "server_copy",
             "server_side_copy",
+            "server_side_copy_observed",
+            "start_server_side_copy",
             "disk_usage",
             "list_versions",
             "download_version",
@@ -9016,6 +9080,24 @@ pub(crate) mod tests {
                     "server_side_copy" => {
                         let _ = p.server_side_copy(SECRET, "/srv/docs/copy.txt").await;
                     }
+                    "server_side_copy_observed" => {
+                        let _ = p
+                            .server_side_copy_observed(
+                                SECRET,
+                                "/srv/docs/copy.txt",
+                                &crate::providers::NoopServerCopyObserver,
+                            )
+                            .await;
+                    }
+                    "start_server_side_copy" => {
+                        let _ = p
+                            .start_server_side_copy(
+                                SECRET,
+                                "/srv/docs/copy.txt",
+                                &crate::providers::NoopServerCopyObserver,
+                            )
+                            .await;
+                    }
                     "disk_usage" => {
                         let _ = p.disk_usage("/srv/docs").await;
                     }
@@ -9094,6 +9176,22 @@ pub(crate) mod tests {
             "chmod" => p.chmod(SECRET, 0o600).await,
             "server_copy" => p.server_copy(SECRET, "/srv/docs/copy.txt").await,
             "server_side_copy" => p.server_side_copy(SECRET, "/srv/docs/copy.txt").await,
+            "server_side_copy_observed" => {
+                p.server_side_copy_observed(
+                    SECRET,
+                    "/srv/docs/copy.txt",
+                    &crate::providers::NoopServerCopyObserver,
+                )
+                .await
+            }
+            "start_server_side_copy" => p
+                .start_server_side_copy(
+                    SECRET,
+                    "/srv/docs/copy.txt",
+                    &crate::providers::NoopServerCopyObserver,
+                )
+                .await
+                .map(drop),
             "disk_usage" => p.disk_usage("/srv/docs").await.map(drop),
             "list_versions" => p.list_versions(SECRET).await.map(drop),
             "download_version" => p.download_version(SECRET, "v1", out).await,
@@ -9138,6 +9236,8 @@ pub(crate) mod tests {
             "chmod",
             "server_copy",
             "server_side_copy",
+            "server_side_copy_observed",
+            "start_server_side_copy",
             "disk_usage",
             "list_versions",
             "download_version",

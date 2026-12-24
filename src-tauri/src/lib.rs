@@ -552,6 +552,11 @@ mod parent_step_save_tests {
                     enabled: false,
                     ..placed.clone()
                 },
+                // Disabled and set up again on the same profile and folders.
+                cloud_config::CloudConfig {
+                    setup_id: Some("again".to_string()),
+                    ..placed.clone()
+                },
             ] {
                 cloud_config::save_cloud_config(&replaced).unwrap();
                 let bytes = std::fs::read(cloud_config::get_config_path()).unwrap();
@@ -570,6 +575,255 @@ mod parent_step_save_tests {
         });
         match prev_xdg {
             Some(v) => std::env::set_var("XDG_CONFIG_HOME", v),
+            None => std::env::remove_var("XDG_CONFIG_HOME"),
+        }
+        if let Err(panic) = outcome {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    /// A pair that is added is a new setup, whatever id it comes with: the one
+    /// of a pair removed before would bring its old index back.
+    #[test]
+    fn an_added_pair_is_a_new_setup() {
+        let _env = crate::test_env::lock();
+        let data = tempfile::tempdir().unwrap();
+        let prev_xdg = std::env::var_os("XDG_CONFIG_HOME");
+        std::env::set_var("XDG_CONFIG_HOME", data.path());
+        let outcome = std::panic::catch_unwind(|| {
+            let mut seen = std::collections::HashSet::from([String::new()]);
+            for (at, came_with) in [None, Some("one".to_string())].into_iter().enumerate() {
+                let pair = cloud_pairs::CloudPathPair {
+                    id: format!("p{at}"),
+                    local_path: format!("/sync/{at}").into(),
+                    remote_path: format!("/srv/{at}"),
+                    setup_id: came_with.clone(),
+                    ..cloud_pairs::CloudPathPair::from_legacy(&cloud_config::CloudConfig::default())
+                };
+                let mut returned = add_cloud_pair_blocking(pair.clone()).unwrap().pairs;
+                let mut added = returned.pop().unwrap();
+                assert_eq!(pairs_on_disk().pairs[at].setup_id, added.setup_id);
+                assert_ne!(added.setup_id, came_with);
+                assert!(
+                    seen.insert(added.setup_id.clone().unwrap()),
+                    "never used before"
+                );
+                added.setup_id = came_with;
+                assert_eq!(
+                    serde_json::to_value(&added).unwrap(),
+                    serde_json::to_value(&pair).unwrap()
+                );
+            }
+        });
+        match prev_xdg {
+            Some(value) => std::env::set_var("XDG_CONFIG_HOME", value),
+            None => std::env::remove_var("XDG_CONFIG_HOME"),
+        }
+        if let Err(panic) = outcome {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    /// Disable resets the single config and leaves the pair list, which the
+    /// sync then runs on again: a new setup is new for every pair too, and
+    /// nothing else of a pair changes. A list that cannot be read may hold
+    /// pairs of the old setup, so nothing is turned on.
+    #[test]
+    fn a_new_setup_is_new_for_the_pairs_that_were_kept() {
+        let _env = crate::test_env::lock();
+        let data = tempfile::tempdir().unwrap();
+        let prev_xdg = std::env::var_os("XDG_CONFIG_HOME");
+        std::env::set_var("XDG_CONFIG_HOME", data.path());
+        let outcome = std::panic::catch_unwind(|| {
+            let setup = |id: &str| cloud_config::CloudConfig {
+                enabled: true,
+                setup_id: Some(id.to_string()),
+                ..Default::default()
+            };
+            let mut old = cloud_pairs::CloudPathPair::from_legacy(&setup("one"));
+            old.id = "a".to_string();
+            let older = cloud_pairs::CloudPathPair {
+                id: "b".to_string(),
+                setup_id: None,
+                ..old.clone()
+            };
+            cloud_pairs::save_cloud_pairs_config(&cloud_pairs::CloudPairsConfig {
+                pairs: vec![old, older],
+                ..Default::default()
+            })
+            .unwrap();
+            let before = pairs_on_disk();
+            save_new_setup(&setup("two")).unwrap();
+            let mut after = pairs_on_disk();
+            for (pair, was) in after.pairs.iter_mut().zip(&before.pairs) {
+                assert!(pair.setup_id.is_some());
+                assert_ne!(pair.setup_id, was.setup_id);
+                pair.setup_id = was.setup_id.clone();
+            }
+            assert_eq!(
+                serde_json::to_value(&after).unwrap(),
+                serde_json::to_value(&before).unwrap()
+            );
+
+            cloud_config::with_cloud_config_mut(|stored| {
+                *stored = Default::default();
+                Ok(())
+            })
+            .unwrap();
+            std::fs::write(cloud_pairs::get_pairs_path(), b"{").unwrap();
+            assert!(save_new_setup(&setup("three")).is_err());
+            assert!(!cloud_config::load_cloud_config().enabled);
+        });
+        match prev_xdg {
+            Some(value) => std::env::set_var("XDG_CONFIG_HOME", value),
+            None => std::env::remove_var("XDG_CONFIG_HOME"),
+        }
+        if let Err(panic) = outcome {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    /// The pairs are renewed before the config is saved. When that save fails,
+    /// in the wizard, in Disable or in an edit that starts a new setup, the
+    /// config is the one of before, and so is the setup of every pair: their
+    /// deletions still count. The error is the one of the config.
+    #[test]
+    fn a_setup_that_cannot_be_saved_leaves_the_pairs_in_theirs() {
+        let _env = crate::test_env::lock();
+        let data = tempfile::tempdir().unwrap();
+        let prev_xdg = std::env::var_os("XDG_CONFIG_HOME");
+        std::env::set_var("XDG_CONFIG_HOME", data.path());
+        let outcome = std::panic::catch_unwind(|| {
+            let running = cloud_config::CloudConfig {
+                enabled: true,
+                server_profile: "nas".to_string(),
+                local_folder: "/sync".into(),
+                setup_id: Some("one".to_string()),
+                ..Default::default()
+            };
+            let mut first = cloud_pairs::CloudPathPair::from_legacy(&running);
+            first.id = "a".to_string();
+            let older = cloud_pairs::CloudPathPair {
+                id: "b".to_string(),
+                setup_id: None,
+                ..first.clone()
+            };
+            cloud_pairs::save_cloud_pairs_config(&cloud_pairs::CloudPairsConfig {
+                pairs: vec![first, older],
+                ..Default::default()
+            })
+            .unwrap();
+            cloud_config::save_cloud_config(&running).unwrap();
+            let read_as = on_disk();
+            let config = std::fs::read(cloud_config::get_config_path()).unwrap();
+            let pairs = serde_json::to_value(pairs_on_disk()).unwrap();
+            // The save writes there first: it fails, the reads do not.
+            let blocked = cloud_config::get_config_path().with_extension("tmp");
+            std::fs::create_dir(&blocked).unwrap();
+            let edit = || {
+                let mut draft = read_as.clone();
+                draft.local_folder = "/other".into();
+                cloud_config::save_settings_edit(draft, &read_as).map(|_| ())
+            };
+            type Save<'a> = (&'a str, Box<dyn Fn() -> Result<(), String> + 'a>);
+            let saves: [Save; 3] = [
+                ("the wizard", Box::new(|| save_new_setup(&running))),
+                ("Disable", Box::new(end_setup)),
+                ("an edit", Box::new(edit)),
+            ];
+            let mut wrong = Vec::new();
+            for (name, save) in &saves {
+                let err = save().expect_err(name);
+                assert!(!err.contains("pairs"), "{name}: {err}");
+                assert_eq!(
+                    std::fs::read(cloud_config::get_config_path()).unwrap(),
+                    config,
+                    "{name}"
+                );
+                if serde_json::to_value(pairs_on_disk()).unwrap() != pairs {
+                    wrong.push(*name);
+                }
+            }
+            assert!(wrong.is_empty(), "the pairs changed setup: {wrong:?}");
+            std::fs::remove_dir(&blocked).unwrap();
+            edit().unwrap();
+            assert_ne!(serde_json::to_value(pairs_on_disk()).unwrap(), pairs);
+        });
+        match prev_xdg {
+            Some(value) => std::env::set_var("XDG_CONFIG_HOME", value),
+            None => std::env::remove_var("XDG_CONFIG_HOME"),
+        }
+        if let Err(panic) = outcome {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    /// The pair list outlives Disable, and the CLI turns AeroCloud on again
+    /// without the wizard. Whatever ends a setup or starts one makes each pair
+    /// a new one: Disable itself, `aerocloud set` on other folders, and
+    /// `aerocloud enable`, also after a Disable by a version that left the pairs
+    /// as they were. An edit of a setup that goes on leaves them alone. With a
+    /// list that cannot be read, nothing is turned on.
+    #[test]
+    fn a_setup_started_from_the_cli_is_new_for_the_pairs_that_were_kept() {
+        let _env = crate::test_env::lock();
+        let data = tempfile::tempdir().unwrap();
+        let prev_xdg = std::env::var_os("XDG_CONFIG_HOME");
+        std::env::set_var("XDG_CONFIG_HOME", data.path());
+        let outcome = std::panic::catch_unwind(|| {
+            let running = cloud_config::CloudConfig {
+                enabled: true,
+                server_profile: "nas".to_string(),
+                setup_id: Some("one".to_string()),
+                ..Default::default()
+            };
+            let mut pair = cloud_pairs::CloudPathPair::from_legacy(&running);
+            pair.id = "a".to_string();
+            cloud_pairs::save_cloud_pairs_config(&cloud_pairs::CloudPairsConfig {
+                pairs: vec![pair],
+                ..Default::default()
+            })
+            .unwrap();
+            let setup_of_the_pair = || pairs_on_disk().pairs[0].setup_id.clone();
+            let edit = |change: &dyn Fn(&mut cloud_config::CloudConfig)| {
+                let read_as = cloud_config::load_cloud_config_strict().unwrap();
+                let mut draft = read_as.clone();
+                change(&mut draft);
+                cloud_config::save_settings_edit(draft, &read_as)
+            };
+
+            cloud_config::save_cloud_config(&running).unwrap();
+            edit(&|c| c.sync_interval_secs = 60).unwrap();
+            assert_eq!(setup_of_the_pair().as_deref(), Some("one"), "goes on");
+
+            let mut wrong = Vec::new();
+            let mut before = setup_of_the_pair();
+            let mut renewed = |step: &str| {
+                let now = setup_of_the_pair();
+                if now.is_none() || now == before {
+                    wrong.push(step.to_string());
+                }
+                before = now;
+            };
+            end_setup().unwrap();
+            renewed("Disable");
+            edit(&|c| c.local_folder = "/sync".into()).unwrap();
+            renewed("aerocloud set");
+            edit(&|c| c.enabled = true).unwrap();
+            renewed("aerocloud enable");
+            assert!(wrong.is_empty(), "the pairs kept their setup: {wrong:?}");
+
+            end_setup().unwrap();
+            std::fs::write(cloud_pairs::get_pairs_path(), b"{").unwrap();
+            assert!(edit(&|c| c.enabled = true).is_err());
+            assert!(!cloud_config::load_cloud_config().enabled);
+            // A setup can always be ended.
+            cloud_config::save_cloud_config(&running).unwrap();
+            end_setup().unwrap();
+            assert!(!cloud_config::load_cloud_config().enabled);
+        });
+        match prev_xdg {
+            Some(value) => std::env::set_var("XDG_CONFIG_HOME", value),
             None => std::env::remove_var("XDG_CONFIG_HOME"),
         }
         if let Err(panic) = outcome {
@@ -936,6 +1190,13 @@ mod provider_commands;
 // break (visibility only widens).
 pub mod copy_fallback;
 pub mod local_download_target;
+/// How a test captures `tracing` output without losing a line to a parallel test.
+#[cfg(test)]
+#[path = "../tests/support/log_capture.rs"]
+pub(crate) mod log_capture;
+/// Class-level pin: every test that captures logs does it through `log_capture`.
+#[cfg(test)]
+mod log_capture_audit;
 /// Class-level pin: every consumer of a provider time uses the single parser.
 #[cfg(test)]
 mod mtime_parse_audit;
@@ -950,6 +1211,7 @@ pub mod rclone_filter;
 pub mod rclone_import;
 pub mod restic_import;
 pub mod restricted_chars;
+pub mod server_copy_events;
 pub mod shell_quote;
 #[cfg(all(not(target_os = "macos"), feature = "local-stt"))]
 mod speech;
@@ -991,6 +1253,7 @@ pub mod transfer_router;
 pub mod transfer_settings;
 pub mod transfer_speed;
 mod tray_badge;
+pub mod upload_resume;
 mod vault_remote;
 mod windows_acl;
 pub mod winscp_import;
@@ -2601,7 +2864,7 @@ fn exit_app(app: &tauri::AppHandle) {
                     &EXIT_ACTIVE,
                     std::time::Duration::from_secs(2),
                     move |stop_epoch| {
-                        restart_background_sync_after_refused_quit(app_for_recover, stop_epoch);
+                        restart_background_sync_after_refusal(app_for_recover, stop_epoch);
                     },
                     run_exit_teardown,
                     move |prepared_state| {
@@ -4119,48 +4382,30 @@ async fn copy_to_clipboard(text: String) -> Result<(), String> {
 }
 
 /// The body of `copy_to_clipboard`, kept synchronous and run on the blocking pool.
+///
+/// One write, finished when the command answers: a second one from a thread of
+/// its own could put a copied secret back after the user had replaced it.
 fn copy_to_clipboard_blocking(text: String) -> Result<(), String> {
-    let mut clipboard =
-        arboard::Clipboard::new().map_err(|e| format!("Clipboard init failed: {}", e))?;
-    #[cfg(target_os = "linux")]
-    {
-        // On Linux/X11, spawn the clipboard operation in a separate thread.
-        // Using .wait() blocks until a clipboard manager reads the content,
-        // which can hang indefinitely if no manager is active.
-        // We spawn a detached thread to handle this without blocking the UI.
-        use arboard::SetExtLinux;
-        let text_clone = text.clone();
-        std::thread::spawn(move || {
-            if let Ok(mut cb) = arboard::Clipboard::new() {
-                let _ = cb.set().wait().text(text_clone);
-            }
-        });
-        // Also set without wait as immediate fallback
-        clipboard
-            .set_text(text)
-            .map_err(|e| format!("Clipboard write failed: {}", e))?;
+    // Kept for the life of the app: on X11 the text is served by the process
+    // that copied it and is lost with its last `Clipboard`.
+    static CLIPBOARD: std::sync::Mutex<Option<arboard::Clipboard>> = std::sync::Mutex::new(None);
+    let mut kept = CLIPBOARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let clipboard = match kept.as_mut() {
+        Some(clipboard) => clipboard,
+        None => kept.insert(
+            arboard::Clipboard::new().map_err(|e| format!("Clipboard init failed: {}", e))?,
+        ),
+    };
+    let written = clipboard
+        .set_text(text)
+        .map_err(|e| format!("Clipboard write failed: {}", e));
+    if written.is_err() {
+        // The next copy starts from a new connection.
+        *kept = None;
     }
-    #[cfg(target_os = "windows")]
-    {
-        // On Windows, spawn clipboard write in a separate thread to avoid
-        // potential UI freeze when Credential Manager or Windows Hello is active
-        let text_clone = text.clone();
-        std::thread::spawn(move || {
-            if let Ok(mut cb) = arboard::Clipboard::new() {
-                let _ = cb.set_text(text_clone);
-            }
-        });
-        clipboard
-            .set_text(text)
-            .map_err(|e| format!("Clipboard write failed: {}", e))?;
-    }
-    #[cfg(target_os = "macos")]
-    {
-        clipboard
-            .set_text(text)
-            .map_err(|e| format!("Clipboard write failed: {}", e))?;
-    }
-    Ok(())
+    written
 }
 
 #[tauri::command]
@@ -21888,15 +22133,15 @@ fn set_close_to_tray(enabled: bool) {
 /// cut off mid-write.
 /// `exit_app` blocks on the async runtime, so it must not run inside an async
 /// command: dispatch it onto the main thread, like the menu handler does.
-/// After a refused Quit the running flag stays false while the draining
-/// worker exits (7AOzF9); restart background sync through the normal
-/// admission path once the retained worker has finished, so later file
+/// After a refused Quit or a refused Disable the running flag stays false while
+/// the draining worker exits (7AOzF9); restart background sync through the
+/// normal admission path once the retained worker has finished, so later file
 /// changes keep syncing instead of stopping silently (Greptile 7AOb2t).
 ///
 /// The wait has no polling deadline: recovery stays pending until the worker
 /// actually finishes, and is abandoned only when a later stop or pause
 /// (epoch move) or a manual start intervenes (CodeRabbit on #1685).
-/// Wait for the draining worker after a refused quit and run `restart` once it
+/// Wait for the draining worker after the refusal and run `restart` once it
 /// exits, unless a newer stop/pause (epoch move) or manual start intervened.
 /// Has no polling deadline (7AUFnE).
 const APPLICATION_QUITTING_ERR: &str = "Application is quitting";
@@ -21926,7 +22171,9 @@ impl From<String> for SyncRestartError {
     }
 }
 
-async fn recover_background_sync_after_refused_quit<F, Fut, E>(
+async fn recover_background_sync_after_refusal<F, Fut, E>(
+    exiting: &std::sync::atomic::AtomicBool,
+    active: &std::sync::Mutex<Option<ExitOutcomeRx>>,
     stop_epoch: u64,
     mut restart: F,
 ) -> bool
@@ -21938,23 +22185,71 @@ where
     if !wait_for_draining_worker(stop_epoch).await {
         return false;
     }
-    restart_after_refused_exit_on(&EXITING, &EXIT_ACTIVE, true, stop_epoch, move |_ep| {
-        restart()
-    })
-    .await
+    restart_after_refused_exit_on(exiting, active, true, stop_epoch, move |_ep| restart()).await
 }
 
-fn restart_background_sync_after_refused_quit(app: tauri::AppHandle, stop_epoch: u64) {
+/// The stop epoch whose restart a pending recovery still owes. A Disable that
+/// comes meanwhile moves the epoch, which cancels that recovery: when it is
+/// refused too, it takes the restart over ([`stop_background_sync_worker`]).
+static BACKGROUND_SYNC_RESTART_OWED: std::sync::Mutex<Option<u64>> = std::sync::Mutex::new(None);
+
+fn restart_owed() -> std::sync::MutexGuard<'static, Option<u64>> {
+    BACKGROUND_SYNC_RESTART_OWED
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Owes the restart of its epoch until it is dropped. A newer one is left alone
+/// both ways.
+struct OwedRestart(u64);
+
+impl OwedRestart {
+    fn new(stop_epoch: u64) -> Self {
+        let mut owed = restart_owed();
+        *owed = (*owed).max(Some(stop_epoch));
+        Self(stop_epoch)
+    }
+}
+
+impl Drop for OwedRestart {
+    fn drop(&mut self) {
+        let mut owed = restart_owed();
+        if *owed == Some(self.0) {
+            *owed = None;
+        }
+    }
+}
+
+/// Run [`recover_background_sync_after_refusal`] in its own task. The restart is
+/// owed from this call on, not from when the task first runs.
+fn spawn_background_sync_recovery<F, Fut, E>(
+    exiting: &'static std::sync::atomic::AtomicBool,
+    active: &'static std::sync::Mutex<Option<ExitOutcomeRx>>,
+    stop_epoch: u64,
+    restart: F,
+) -> tokio::task::JoinHandle<bool>
+where
+    F: FnMut() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = Result<(), E>> + Send + 'static,
+    E: Into<SyncRestartError> + Send + 'static,
+{
+    let owed = OwedRestart::new(stop_epoch);
     tokio::spawn(async move {
-        let _ = recover_background_sync_after_refused_quit(stop_epoch, move || {
-            let app_c = app.clone();
-            async move {
-                do_start_background_sync_for_epoch_typed(app_c, Some(stop_epoch))
-                    .await
-                    .map(|_| ())
-            }
-        })
-        .await;
+        let _owed = owed;
+        recover_background_sync_after_refusal(exiting, active, stop_epoch, restart).await
+    })
+}
+
+/// Start background sync again after a refused Quit or a refused Disable that
+/// had stopped it at `stop_epoch`.
+fn restart_background_sync_after_refusal(app: tauri::AppHandle, stop_epoch: u64) {
+    spawn_background_sync_recovery(&EXITING, &EXIT_ACTIVE, stop_epoch, move || {
+        let app = app.clone();
+        async move {
+            do_start_background_sync_for_epoch_typed(app, Some(stop_epoch))
+                .await
+                .map(|_| ())
+        }
     });
 }
 
@@ -22120,11 +22415,11 @@ where
     restart_after_refused_exit_on(&EXITING, &EXIT_ACTIVE, stopped_worker, stop_epoch, restart).await
 }
 
-/// Restart a quit-stopped background sync worker only when no newer Stop/Pause
-/// superseded `stop_epoch` AND no Quit retry currently owns `exiting`. If a
-/// retry claims `exiting` before OR during admission, wait for that retry's
-/// outcome on `active` before deciding whether to restore sync (7AaEWb,
-/// Greptile 7AavKD, CodeRabbit 7Aa1Qb).
+/// Restart the background sync worker that a refused Quit or Disable stopped,
+/// only when no newer Stop/Pause superseded `stop_epoch` AND no Quit retry
+/// currently owns `exiting`. If a retry claims `exiting` before OR during
+/// admission, wait for that retry's outcome on `active` before deciding whether
+/// to restore sync (7AaEWb, Greptile 7AavKD, CodeRabbit 7Aa1Qb).
 async fn restart_after_refused_exit_on<F, Fut, E>(
     exiting: &std::sync::atomic::AtomicBool,
     active: &std::sync::Mutex<Option<ExitOutcomeRx>>,
@@ -22178,7 +22473,7 @@ where
                 continue;
             }
             Err(SyncRestartError::Other(e)) => {
-                warn!("failed to restart background sync after quit abort: {e}");
+                warn!("failed to restart background sync after a refused Quit or Disable: {e}");
                 return false;
             }
         }
@@ -22247,7 +22542,7 @@ async fn prepare_quit_app(app: tauri::AppHandle) -> Result<(), String> {
                     stop_epoch,
                     should_recover: true,
                 } => {
-                    restart_background_sync_after_refused_quit(app, stop_epoch);
+                    restart_background_sync_after_refusal(app, stop_epoch);
                 }
                 QuitRefusal::PageLost {
                     stopped_worker: true,
@@ -22396,7 +22691,7 @@ async fn quit_app(app: tauri::AppHandle) -> Result<(), String> {
                     should_recover: true,
                 } = refusal
                 {
-                    restart_background_sync_after_refused_quit(app, stop_epoch);
+                    restart_background_sync_after_refusal(app, stop_epoch);
                 }
                 return Err(refusal.message());
             }
@@ -27414,6 +27709,7 @@ fn add_cloud_pair_blocking(
 ) -> Result<cloud_pairs::CloudPairsConfig, String> {
     cloud_config::refuse_an_unusable_remote_folder(&pair.remote_path, None)?;
     let mut pair = pair;
+    pair.setup_id = Some(cloud_config::new_setup_id());
     if let Some(store) = credential_store::CredentialStore::from_cache() {
         cloud_provider_factory::apply_saved_profile_protocol_to_pair(&store, &mut pair);
     }
@@ -28083,6 +28379,18 @@ async fn walk_cloud_folder_tree(
     Ok(folders)
 }
 
+/// Save the configuration of a new AeroCloud setup. Disable leaves the pair
+/// list: each pair is a new setup too. First and strictly, so that nothing is
+/// turned on while the list still holds the old setups. When the config then
+/// cannot be saved, the pairs go on with the setup they had.
+fn save_new_setup(config: &CloudConfig) -> Result<(), String> {
+    let renewed = cloud_pairs::start_new_setups()?;
+    // Save configuration. The wizard may overwrite even an unreadable file:
+    // setting up AeroCloud from scratch is the explicit intent.
+    cloud_config::save_cloud_config_unchecked(config)
+        .inspect_err(|_| cloud_pairs::restore_setups(&renewed))
+}
+
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 async fn setup_aerocloud(
@@ -28108,6 +28416,9 @@ async fn setup_aerocloud(
         sync_interval_secs,
         protocol_type: protocol_type.unwrap_or_else(|| "ftp".to_string()),
         connection_params: connection_params.unwrap_or(serde_json::Value::Null),
+        // The folders may have an index from before a Disable: this setup
+        // never deletes on its word.
+        setup_id: Some(cloud_config::new_setup_id()),
         ..CloudConfig::default()
     };
 
@@ -28123,9 +28434,7 @@ async fn setup_aerocloud(
         let _ = std::fs::write(&aeroignore_path, sync_ignore::DEFAULT_AEROIGNORE_TEMPLATE);
     }
 
-    // Save configuration. The wizard may overwrite even an unreadable file:
-    // setting up AeroCloud from scratch is the explicit intent.
-    cloud_config::save_cloud_config_unchecked(&config)?;
+    save_new_setup(&config)?;
     tray_badge::set_tray_cloud_actions_enabled(&app, true);
 
     info!(
@@ -28257,13 +28566,48 @@ async fn resume_aerocloud(
     Ok(config)
 }
 
+/// Save the configuration of no AeroCloud setup, as Disable leaves it. The
+/// pairs stay, and `aerocloud pair sync` runs them without turning AeroCloud on:
+/// their setup ends here too, first. When the list cannot be renewed AeroCloud
+/// stays on, because the pairs would go on deleting on the word of the setup
+/// that ended. Only a list whose content is damaged does not hold Disable back:
+/// no sync runs from it. When the config cannot be saved AeroCloud stays on, and
+/// so does the setup of the pairs.
+fn end_setup() -> Result<(), String> {
+    let renewed = match cloud_pairs::start_new_setups() {
+        Ok(renewed) => renewed,
+        Err(e) if cloud_pairs::pairs_file_is_damaged() => {
+            warn!("AeroCloud disabled over a damaged pair list: {e}");
+            Vec::new()
+        }
+        Err(e) => {
+            return Err(format!(
+                "AeroCloud not disabled, its folder pairs '{}' could not be updated: {e}",
+                cloud_pairs::get_pairs_path().display()
+            ));
+        }
+    };
+    // Explicit reset to defaults: may overwrite even an unreadable file.
+    cloud_config::save_cloud_config_unchecked(&CloudConfig::default())
+        .inspect_err(|_| cloud_pairs::restore_setups(&renewed))
+}
+
 /// Fully disable AeroCloud: stop the worker and reset the configuration to
-/// defaults. Re-enabling requires going through the setup wizard again.
+/// defaults. Re-enabling requires going through the setup wizard again. When it
+/// is refused, AeroCloud goes on as it was: the worker this stopped starts again
+/// as soon as it can ([`restart_background_sync_after_refusal`]), without
+/// holding back the answer.
 #[tauri::command]
 async fn disable_aerocloud(app: AppHandle) -> Result<(), String> {
     #[cfg(windows)]
     let previous = cloud_config::load_cloud_config();
-    let _ = stop_background_sync(app.clone()).await;
+    let (_, stopped) = stop_background_sync_noting_epoch(app.clone()).await;
+    let refused = |reason: String| {
+        if let Some(epoch) = stopped {
+            restart_background_sync_after_refusal(app.clone(), epoch);
+        }
+        reason
+    };
 
     // Deregister the Cloud Filter roots this install registered (tracker
     // #237): a root outlives its process, and Disable must not leave an
@@ -28279,15 +28623,14 @@ async fn disable_aerocloud(app: AppHandle) -> Result<(), String> {
         if !cloud_filter_policy::disable_may_reset_after_heal(&heal) {
             let e = heal.unwrap_err();
             warn!("Cloud Filter heal on Disable failed: {}", e);
-            return Err(format!(
+            return Err(refused(format!(
                 "Cloud Filter cleanup failed, AeroCloud not disabled: {}",
                 e
-            ));
+            )));
         }
     }
 
-    // Explicit reset to defaults: may overwrite even an unreadable file.
-    cloud_config::save_cloud_config_unchecked(&CloudConfig::default())?;
+    end_setup().map_err(refused)?;
     tray_badge::set_tray_cloud_actions_enabled(&app, false);
 
     let _ = app.emit(
@@ -28684,9 +29027,10 @@ static BACKGROUND_SYNC_HANDLE: std::sync::LazyLock<tokio::sync::Mutex<Background
 static BACKGROUND_SYNC_DRAIN_NOTIFY: std::sync::LazyLock<tokio::sync::Notify> =
     std::sync::LazyLock::new(tokio::sync::Notify::new);
 /// Incremented every time a quit preparation, stop or pause begins tearing the
-/// worker down. A refused-quit recovery task captures the epoch when it is
-/// scheduled and abandons recovery if the epoch moves, so it can never admit
-/// a replacement worker after a later stop or pause (CodeRabbit on #1685).
+/// worker down. The recovery task of a refused Quit or Disable captures the
+/// epoch when it is scheduled and abandons recovery if the epoch moves, so it
+/// can never admit a replacement worker after a later stop or pause (CodeRabbit
+/// on #1685).
 static BACKGROUND_SYNC_STOP_EPOCH: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
@@ -29707,7 +30051,7 @@ async fn do_start_background_sync_for_epoch_typed(
 
     // Spawn the background worker and retain the JoinHandle so
     // stop_background_sync can await a clean exit. The admission decision,
-    // epoch check (for refused-quit recovery), cancel-token reset, and flag
+    // epoch check (for a recovery after a refusal), cancel-token reset, and flag
     // write happen inside the same locked section.
     let admitted_epoch = admit_background_sync_worker_for_epoch_with_exiting_typed(
         &EXITING,
@@ -29930,38 +30274,61 @@ enum StopWorkerState {
 /// and `disable_aerocloud`. Marks `drain_origin = UserStop` so a later Quit
 /// cannot claim restart ownership (7AWzX9), and waits for any active drain
 /// instead of returning `NotRunning` (7AWzX_).
-async fn stop_background_sync_worker_state(timeout: std::time::Duration) -> StopWorkerState {
-    let should_wait = {
+///
+/// Also returns the epoch of this stop when the worker was running before it, or
+/// when a recovery this stop cancels still owed its restart: for a caller that
+/// may have to start it again (`disable_aerocloud`).
+async fn stop_background_sync_worker(
+    timeout: std::time::Duration,
+) -> (StopWorkerState, Option<u64>) {
+    let (should_wait, stopped) = {
         let mut guard = BACKGROUND_SYNC_HANDLE.lock().await;
-        note_background_sync_stop();
+        // Read before the epoch moves: the recovery gives up when it sees that.
+        let owed = *restart_owed();
+        let epoch = note_background_sync_stop();
         let was_running = BACKGROUND_SYNC_RUNNING.swap(false, Ordering::SeqCst);
         let has_worker = guard.is_busy();
-        if !was_running && !has_worker {
-            false
-        } else {
+        if was_running || has_worker {
             guard.drain_origin = Some(DrainOrigin::UserStop);
             cancel_background_sync_waits();
-            true
         }
+        (
+            was_running || has_worker,
+            (was_running || owed == Some(epoch - 1)).then_some(epoch),
+        )
     };
-    if !should_wait {
-        return StopWorkerState::NotRunning;
-    }
-    if await_background_sync_stop(timeout).await {
+    let state = if !should_wait {
+        StopWorkerState::NotRunning
+    } else if await_background_sync_stop(timeout).await {
         StopWorkerState::Stopped
     } else {
         StopWorkerState::StillDraining
-    }
+    };
+    (state, stopped)
+}
+
+#[cfg(test)]
+async fn stop_background_sync_worker_state(timeout: std::time::Duration) -> StopWorkerState {
+    stop_background_sync_worker(timeout).await.0
 }
 
 #[tauri::command]
 async fn stop_background_sync(app: AppHandle) -> Result<String, String> {
+    stop_background_sync_noting_epoch(app).await.0
+}
+
+/// [`stop_background_sync`], with the epoch that
+/// [`stop_background_sync_worker`] returns.
+async fn stop_background_sync_noting_epoch(
+    app: AppHandle,
+) -> (Result<String, String>, Option<u64>) {
     // Await the worker with a bounded grace window. Only emit `idle` when the
     // worker actually exited; if it is still running past the timeout, keep
     // the handle tracked so the quit guard still refuses exit until it drains.
-    let worker_state = stop_background_sync_worker_state(std::time::Duration::from_secs(5)).await;
+    let (worker_state, stopped) =
+        stop_background_sync_worker(std::time::Duration::from_secs(5)).await;
     if worker_state == StopWorkerState::NotRunning {
-        return Ok("Background sync not running".to_string());
+        return (Ok("Background sync not running".to_string()), stopped);
     }
 
     // Stop badge server and clear sync roots
@@ -29969,7 +30336,10 @@ async fn stop_background_sync(app: AppHandle) -> Result<String, String> {
     sync_badge::clear_all_states().await;
 
     if worker_state == StopWorkerState::StillDraining {
-        return Err("Background sync worker is still finishing an active transfer".to_string());
+        return (
+            Err("Background sync worker is still finishing an active transfer".to_string()),
+            stopped,
+        );
     }
 
     // Reset tray badge to default (no badge)
@@ -29986,7 +30356,7 @@ async fn stop_background_sync(app: AppHandle) -> Result<String, String> {
 
     info!("Background sync stopped");
 
-    Ok("Background sync stopped".to_string())
+    (Ok("Background sync stopped".to_string()), stopped)
 }
 
 #[cfg(test)]
@@ -30019,6 +30389,172 @@ mod background_sync_quit_guard_tests {
         );
         assert!(!BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst));
         assert!(!BACKGROUND_SYNC_HANDLE.lock().await.is_busy());
+    }
+
+    /// The state the app starts from: no stop yet, no worker, no restart owed.
+    async fn as_at_startup() {
+        BACKGROUND_SYNC_RUNNING.store(false, Ordering::SeqCst);
+        BACKGROUND_SYNC_STOP_EPOCH.store(0, Ordering::SeqCst);
+        *BACKGROUND_SYNC_HANDLE.lock().await = BackgroundSyncSlot::default();
+        *restart_owed() = None;
+    }
+
+    /// Run a worker whose last transfer ends when the returned handle is notified.
+    async fn worker_with_a_transfer() -> std::sync::Arc<tokio::sync::Notify> {
+        let transfer = std::sync::Arc::new(tokio::sync::Notify::new());
+        let (stop, ended) = (reset_background_sync_cancel_token(), transfer.clone());
+        BACKGROUND_SYNC_RUNNING.store(true, Ordering::SeqCst);
+        BACKGROUND_SYNC_HANDLE.lock().await.handle = Some(tokio::spawn(async move {
+            stop.cancelled().await;
+            ended.notified().await;
+        }));
+        transfer
+    }
+
+    fn recover_with_an_idle_worker(
+        exiting: &'static AtomicBool,
+        active: &'static std::sync::Mutex<Option<ExitOutcomeRx>>,
+        epoch: u64,
+    ) -> tokio::task::JoinHandle<bool> {
+        spawn_background_sync_recovery(exiting, active, epoch, move || async move {
+            admit_background_sync_worker_for_epoch_with_exiting_typed(exiting, Some(epoch), || {
+                let stop = background_sync_cancel_token();
+                tokio::spawn(async move { stop.cancelled().await })
+            })
+            .await
+            .map(|_| ())
+        })
+    }
+
+    /// The part of a refused Disable that touches the worker, with a stop that
+    /// does not wait for a transfer. `None` when it owes no restart.
+    async fn refused_disable() -> Option<tokio::task::JoinHandle<bool>> {
+        refused_disable_on(&EXITING, &EXIT_ACTIVE).await
+    }
+
+    async fn refused_disable_on(
+        exiting: &'static AtomicBool,
+        active: &'static std::sync::Mutex<Option<ExitOutcomeRx>>,
+    ) -> Option<tokio::task::JoinHandle<bool>> {
+        let (_, stopped) = stop_background_sync_worker(std::time::Duration::from_millis(30)).await;
+        stopped.map(|epoch| recover_with_an_idle_worker(exiting, active, epoch))
+    }
+
+    /// Whether a recovery restarted the worker, once it has ended.
+    async fn restarted(recovery: Option<tokio::task::JoinHandle<bool>>) -> bool {
+        let Some(recovery) = recovery else {
+            return false;
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(10), recovery)
+            .await
+            .expect("the recovery must end")
+            .expect("the recovery must not panic")
+    }
+
+    async fn stop_what_runs() {
+        stop_background_sync_worker_state(std::time::Duration::from_secs(10)).await;
+        as_at_startup().await;
+    }
+
+    #[tokio::test]
+    async fn a_refused_disable_restarts_the_worker_once_its_transfer_ends() {
+        let _serial = TEST_SERIALIZE.lock().await;
+        as_at_startup().await;
+        let transfer = worker_with_a_transfer().await;
+        let recovery = refused_disable().await;
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        assert!(
+            !BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst),
+            "a worker that still transfers must not be replaced"
+        );
+        transfer.notify_one();
+        assert!(restarted(recovery).await, "sync stayed stopped");
+        assert!(BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst));
+        stop_what_runs().await;
+    }
+
+    /// The quit has flags of its own: tests of other modules read the real ones.
+    #[tokio::test]
+    async fn a_refused_disable_restarts_the_worker_after_a_quit_that_fails() {
+        static QUITTING: AtomicBool = AtomicBool::new(true);
+        static QUIT: std::sync::Mutex<Option<ExitOutcomeRx>> = std::sync::Mutex::new(None);
+        let _serial = TEST_SERIALIZE.lock().await;
+        as_at_startup().await;
+        worker_with_a_transfer().await.notify_one();
+        let (outcome, active) = tokio::sync::watch::channel(None);
+        *QUIT.lock().unwrap() = Some(active);
+        let recovery = refused_disable_on(&QUITTING, &QUIT).await;
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        assert!(
+            !BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst),
+            "no worker may start while the app is quitting"
+        );
+        QUITTING.store(false, Ordering::SeqCst);
+        *QUIT.lock().unwrap() = None;
+        let _ = outcome.send(Some(Err("mount busy".to_string())));
+        assert!(restarted(recovery).await, "sync stayed stopped");
+        stop_what_runs().await;
+    }
+
+    /// The first recovery is between two looks at the worker when the second
+    /// Disable comes, so it ends after that one owes the restart: it must not
+    /// drop it, or the third Disable finds none to take over.
+    #[tokio::test]
+    async fn a_disable_refused_again_during_the_transfer_still_restarts_the_worker() {
+        let _serial = TEST_SERIALIZE.lock().await;
+        as_at_startup().await;
+        let transfer = worker_with_a_transfer().await;
+        let first = refused_disable().await;
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        let second = refused_disable().await;
+        assert!(!restarted(first).await, "the newer Disable takes over");
+        let third = refused_disable().await;
+        assert!(!restarted(second).await, "the newer Disable takes over");
+        transfer.notify_one();
+        assert!(restarted(third).await, "sync stayed stopped");
+        assert_eq!(*restart_owed(), None, "nothing is owed any more");
+        stop_what_runs().await;
+    }
+
+    #[tokio::test]
+    async fn a_disable_refused_after_a_refused_quit_still_restarts_the_worker() {
+        let _serial = TEST_SERIALIZE.lock().await;
+        as_at_startup().await;
+        let transfer = worker_with_a_transfer().await;
+        let refusal = prepare_quit_for_cloud_sync(std::time::Duration::from_millis(30)).await;
+        let Err(QuitRefusal::WorkerDraining { stop_epoch, .. }) = refusal else {
+            panic!("a worker that still transfers must refuse Quit: {refusal:?}");
+        };
+        let quit = recover_with_an_idle_worker(&EXITING, &EXIT_ACTIVE, stop_epoch);
+        let disable = refused_disable().await;
+        assert!(!restarted(Some(quit)).await, "the Disable takes over");
+        transfer.notify_one();
+        assert!(restarted(disable).await, "sync stayed stopped");
+        stop_what_runs().await;
+    }
+
+    #[tokio::test]
+    async fn a_pause_cancels_the_restart_a_refused_disable_owes() {
+        let _serial = TEST_SERIALIZE.lock().await;
+        as_at_startup().await;
+        let transfer = worker_with_a_transfer().await;
+        let before = refused_disable().await;
+        stop_background_sync_worker_state(std::time::Duration::from_millis(30)).await;
+        let after = refused_disable().await;
+        transfer.notify_one();
+        assert!(!restarted(before).await, "restarted after a Pause");
+        assert!(!restarted(after).await, "restarted what a Pause stopped");
+        assert!(!BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst));
+        stop_what_runs().await;
+    }
+
+    #[tokio::test]
+    async fn a_refused_disable_does_not_start_a_worker_that_never_ran() {
+        let _serial = TEST_SERIALIZE.lock().await;
+        as_at_startup().await;
+        assert!(!restarted(refused_disable().await).await);
+        assert!(!BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst));
+        stop_what_runs().await;
     }
 
     /// CodeRabbit #1685 (7AKkGg + 7ALiVQ): when a background sync worker runs
@@ -30265,7 +30801,9 @@ mod background_sync_quit_guard_tests {
 
         let restarts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let restarts_clone = restarts.clone();
-        let recovery = tokio::spawn(recover_background_sync_after_refused_quit(
+        let recovery = tokio::spawn(recover_background_sync_after_refusal(
+            &EXITING,
+            &EXIT_ACTIVE,
             stop_epoch,
             move || {
                 let r = restarts_clone.clone();
@@ -30359,7 +30897,9 @@ mod background_sync_quit_guard_tests {
 
         let restarts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let restarts_clone = restarts.clone();
-        let mut recovery = tokio::spawn(recover_background_sync_after_refused_quit(
+        let mut recovery = tokio::spawn(recover_background_sync_after_refusal(
+            &EXITING,
+            &EXIT_ACTIVE,
             stop_epoch,
             move || {
                 let r = restarts_clone.clone();
@@ -32595,6 +33135,7 @@ async fn unlock_auto_keyring_credential_store(
     totp_code: String,
     state: State<'_, master_password::MasterPasswordState>,
     totp_state: State<'_, totp::TotpState>,
+    provider_state: State<'_, provider_commands::ProviderState>,
 ) -> Result<(), String> {
     let (vault_path, mut vault_key) =
         credential_store::CredentialStore::verify_auto_keyring().map_err(|e| e.to_string())?;
@@ -32639,6 +33180,7 @@ async fn unlock_auto_keyring_credential_store(
     vault_key.zeroize();
     state.set_locked(false);
     state.update_activity();
+    provider_state.renew_gui_owner_after_unlock();
     Ok(())
 }
 
@@ -34332,6 +34874,7 @@ async fn unlock_credential_store(
     totp_code: Option<String>,
     state: State<'_, master_password::MasterPasswordState>,
     totp_state: State<'_, totp::TotpState>,
+    provider_state: State<'_, provider_commands::ProviderState>,
 ) -> Result<(), String> {
     // A2-08: Verify master password WITHOUT caching vault key.
     // The vault key is only cached after TOTP verification succeeds. The
@@ -34396,6 +34939,7 @@ async fn unlock_credential_store(
     vault_key.zeroize();
     state.set_locked(false);
     state.update_activity();
+    provider_state.renew_gui_owner_after_unlock();
     Ok(())
 }
 
@@ -38758,6 +39302,7 @@ pub fn run() {
             provider_commands::provider_chmod,
             provider_commands::provider_connection_generation,
             provider_commands::provider_gui_target_epoch,
+            provider_commands::provider_gui_overlay_epoch,
             provider_commands::provider_gui_target_binding,
             provider_commands::provider_gui_verify_resume_owner,
             provider_commands::provider_server_copy,
@@ -38943,7 +39488,7 @@ pub fn run() {
             provider_commands::provider_find,
             provider_commands::provider_set_speed_limit,
             // File versions
-            provider_commands::provider_versions_kept,
+            provider_commands::provider_supports_versions,
             provider_commands::provider_supports_version_delete,
             provider_commands::provider_supports_version_restore,
             provider_commands::provider_list_versions,

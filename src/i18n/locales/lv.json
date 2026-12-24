@@ -714,7 +714,10 @@
             "queuedOverlayChanged": "Nav sākts: šifrētais overlay, ar kuru šī pārsūtīšana tika ievietota rindā, ir bloķēts vai vairs neaptver šo mapi. Atbloķējiet to attiecīgajā serverī un mēģiniet vēlreiz.",
             "pasteFromAnotherServer": "Nav ielīmēts: šie faili tika izgriezti vai kopēti serverī, kontā vai šifrētā slānī, kas pašlaik nav aktīvs. Atgriezieties tā cilnē un ielīmējiet vēlreiz.",
             "resumeConnectConfirm_one": "Izveidot savienojumu ar \"{name}\" un atsākt {count} pārsūtīšanu?",
-            "resumeConnectConfirm_many": "Izveidot savienojumu ar \"{name}\" un atsākt pārsūtīšanas ({count})?"
+            "resumeConnectConfirm_many": "Izveidot savienojumu ar \"{name}\" un atsākt pārsūtīšanas ({count})?",
+            "badgeServerCopy": "KOPIJA SERVERĪ",
+            "serverCopyObjectsProgress": "Objekti: {done}/{total}",
+            "resumeEndedByUnlock": "Lietotne tika atbloķēta vai konts tika pārslēgts, kamēr tika atsāktas pārsūtīšanas. Atlikušās netika sāktas. Atsāciet tās vēlreiz."
         },
         "settings": {
             "title": "Iestatījumi",
@@ -819,6 +822,8 @@
             "lockScreenPattern": "Bloķēšanas ekrāna fons",
             "saved": "Saglabāts",
             "saving": "Saglabā...",
+            "oauthAddProvider": "Pievienot pakalpojumu sniedzēju",
+            "oauthKeysShared": "Jūsu izstrādātāja lietotnes atslēgas katram pakalpojumu sniedzējam. Viens atslēgu pāris der visiem šī pakalpojumu sniedzēja profiliem; Google Drive un Google Photos izmanto vienu un to pašu pāri.",
             "oauthNote": "OAuth2 akreditācijas dati tiek glabāti lokāli jūsu šifrētajā glabātuvē un nekad netiek nosūtīti uz AeroFTP serveriem.",
             "appBackgroundPattern": "Lietotnes fona raksts",
             "appBackgroundPatternDesc": "Izvēlieties smalkrakstigu rakstu lietotnes galvenajam fonam",
@@ -934,7 +939,6 @@
             "nFilesAtATime": "Faili vienlaikus: {n}",
             "retryCountOnError": "Atkārtoti mēģinājumi kļūdas gadījumā",
             "cloudProviderSettings": "Debesies pakalpojumu iestatījumi",
-            "cloudProviderDesc": "Konfigurējiet mākoņa krātuves pakalpojumu sniedzējus. AeroCloud jebkuru atbalstītu serveri pārvērš par jūsu personīgo mākoni (FTP, FTPS, SFTP, WebDAV un vietējie mākoņa pakalpojumu sniedzēji); OAuth2 pakalpojumu sniedzējiem nepieciešami API akreditācijas dati.",
             "hideSecrets": "Slēpt noslēpumus",
             "showSecrets": "Rādīt noslēpumus",
             "aerocloudName": "AeroCloud",
@@ -1190,6 +1194,7 @@
             "resumeRecords": "Atsākšanas ieraksti",
             "resumeRecordsDesc": "Pārtrauktie vairākdaļu pārsūtījumi saglabā nelielu ierakstu, lai tos varētu atsākt. Krātuvei ir augšējā robeža, tāpēc, kad tā piepildās, vecākais atsākamais pārsūtījums tiek atmests. Atbrīvojiet vietu, dzēšot serveri, kuru vairs nelietojat.",
             "resumeRecordsEmpty": "Nav saglabātu pārtrauktu pārsūtījumu.",
+            "resumeUnknownS3": "S3 serveris, ko neizmanto neviens šī konta saglabātais profils",
             "resumeColumnDestination": "Galamērķis",
             "resumeColumnRecords": "Ieraksti",
             "resumeForget": "Aizmirst šo galamērķi",
@@ -1354,6 +1359,8 @@
                 "stopShell": "Apturēt čaulu",
                 "closed": "Terminālis aizvērts.",
                 "commandInsertedReview": "Komanda ievietota Terminal. Nospiediet Enter, lai palaistu.",
+                "commandNotSent": "Komanda netika nosūtīta uz termināli.",
+                "commandUnconfirmed": "Iespējams, komanda termināli sasniedza tikai daļēji vai nesasniedza nemaz. Pirms sūtāt to vēlreiz, pārbaudiet termināli.",
                 "decreaseFont": "Samazināt fonta lielumu (Ctrl+-)",
                 "emptyClickPlus": "Noklikšķiniet uz {plus}, lai atvērtu termināli",
                 "emptySshHint": "vai {ssh} attālai čaulai uz {host}",
@@ -1672,7 +1679,8 @@
             "saveOnAnotherServer": "Nav saglabāts: šis fails tika atvērts no servera, konta vai šifrēta slāņa, kas pašlaik nav aktīvs. Atgriezieties tā cilnē un saglabājiet vēlreiz.",
             "openedOnAnotherServer": "Nav atvērts: faila lasīšanas laikā serveris mainījās. Atveriet to vēlreiz.",
             "remoteTargetChanged": "Nekas netika mainīts: serveris, konts vai šifrētais slānis ir mainījies kopš darbības sākuma vai vēl savienojas atkārtoti. Mēģiniet vēlreiz pašreizējā savienojumā.",
-            "connectEarlierNotStopped": "Iepriekšējo savienojuma mēģinājumu nevarēja apturēt, un tas joprojām darbojas, tāpēc šis savienojums netika sākts. Mēģiniet vēlreiz, kad tas beigsies."
+            "connectEarlierNotStopped": "Iepriekšējo savienojuma mēģinājumu nevarēja apturēt, un tas joprojām darbojas, tāpēc šis savienojums netika sākts. Mēģiniet vēlreiz, kad tas beigsies.",
+            "copyStopped": "Kopēšana apturēta"
         },
         "about": {
             "tagline": "Vairāk nekā FTP. Pilns izstrādātāja rīku komplekts.",
@@ -1985,7 +1993,9 @@
             "download_details": "({size} {seconds} s laikā)",
             "transfer_details": "({size} {time} laikā)",
             "download_error_reason": "Neizdevās lejupielādēt {filename}: {reason}",
-            "upload_error_reason": "Neizdevās augšupielādēt {filename}: {reason}"
+            "upload_error_reason": "Neizdevās augšupielādēt {filename}: {reason}",
+            "servercopy_start": "[Attālināta kopija] Kopē {source} uz {dest}",
+            "servercopy_progress": "[Attālināta kopija] Kopē {source} uz {dest} (objekti: {done}/{total})"
         },
         "protocol": {
             "selectProtocol": "Izvēlēties protokolu...",

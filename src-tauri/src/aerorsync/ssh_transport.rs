@@ -203,20 +203,27 @@ pub struct SshTransportConfig {
 }
 
 impl SshTransportConfig {
-    pub fn localhost_test(key_path: PathBuf, max_frame_size: usize) -> Self {
+    /// A login with a private key file, on port 22. `host_key_policy` has no
+    /// default: the caller says which server key it trusts. Every other
+    /// field can be changed on the result.
+    pub fn new(
+        host: impl Into<String>,
+        username: impl Into<String>,
+        private_key_path: impl Into<PathBuf>,
+        host_key_policy: SshHostKeyPolicy,
+    ) -> Self {
         Self {
-            host: "127.0.0.1".to_string(),
-            port: 2222,
-            username: "testuser".to_string(),
-            private_key_path: key_path,
-            connect_timeout_ms: 5_000,
-            io_timeout_ms: 10_000,
+            host: host.into(),
+            port: 22,
+            username: username.into(),
+            private_key_path: private_key_path.into(),
+            connect_timeout_ms: 15_000,
+            io_timeout_ms: 30_000,
             worker_idle_poll_ms: 250,
-            max_frame_size,
-            host_key_policy: SshHostKeyPolicy::AcceptAny,
-            // B.1/B.4: default probe points at stock `rsync --version`;
-            // tests that rely on the dev helper (`live_tests.rs`) override
-            // `probe_request` explicitly.
+            max_frame_size: 1 << 20,
+            host_key_policy,
+            // B.1/B.4: the probe points at stock `rsync --version`; tests
+            // that rely on the dev helper (`live_tests.rs`) override it.
             probe_request: RemoteExecRequest {
                 program: "rsync".to_string(),
                 args: vec!["--version".to_string()],
@@ -226,6 +233,21 @@ impl SshTransportConfig {
             auth_agent: false,
             pinned_private_key: None,
             pinned_password: false,
+        }
+    }
+
+    pub fn localhost_test(key_path: PathBuf, max_frame_size: usize) -> Self {
+        Self {
+            port: 2222,
+            connect_timeout_ms: 5_000,
+            io_timeout_ms: 10_000,
+            max_frame_size,
+            ..Self::new(
+                "127.0.0.1",
+                "testuser",
+                key_path,
+                SshHostKeyPolicy::AcceptAny,
+            )
         }
     }
 
@@ -1099,11 +1121,40 @@ pub(crate) fn parse_probe_protocol(stdout: &str) -> Result<ProtocolVersion, Aero
 mod tests {
     use super::{
         classify_remote_close, parse_probe_protocol, sha256_hex_of, RawWorkerError,
-        SshHostKeyPolicy,
+        SshHostKeyPolicy, SshTransportConfig,
     };
     use std::net::{TcpListener, TcpStream};
     use std::sync::Arc;
     use std::thread;
+
+    /// The defaults a crate user gets, field by field.
+    #[test]
+    fn a_new_config_is_a_plain_key_login_on_port_22() {
+        let pinned = SshHostKeyPolicy::PinnedFingerprintSha256 {
+            sha256_hex: "ab".repeat(32),
+        };
+        let config = SshTransportConfig::new("host.example", "user", "/keys/id", pinned);
+        assert_eq!((config.host.as_str(), config.port), ("host.example", 22));
+        assert_eq!(config.username, "user");
+        assert_eq!(config.private_key_path, std::path::Path::new("/keys/id"));
+        assert!(matches!(
+            &config.host_key_policy,
+            SshHostKeyPolicy::PinnedFingerprintSha256 { sha256_hex } if *sha256_hex == "ab".repeat(32)
+        ));
+        assert_eq!(
+            (config.connect_timeout_ms, config.io_timeout_ms),
+            (15_000, 30_000)
+        );
+        assert_eq!(
+            (config.worker_idle_poll_ms, config.max_frame_size),
+            (250, 1 << 20)
+        );
+        assert_eq!(config.probe_request.program, "rsync");
+        assert_eq!(config.probe_request.args, ["--version"]);
+        assert!(config.probe_request.environment.is_empty());
+        assert!(config.auth_password.is_none() && config.pinned_private_key.is_none());
+        assert!(!config.auth_agent && !config.pinned_password);
+    }
 
     /// The worker's own decision at a zero-byte read, not a result it
     /// was handed: only a successful close with no signal and status 0

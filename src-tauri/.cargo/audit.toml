@@ -99,6 +99,9 @@
 #           session keys and passphrases locally when the address key is
 #           RSA. RUSTSEC-2023-0071 stays ignored as a tolerable risk. The
 #           Dependabot ignore is in dependabot.yml.)
+# Reviewed: 2026-12-23 (added RUSTSEC-2026-0717, tao 0.35.3 X11 null dereference: it
+#           is reached on Linux X11 sessions, accepted because the fix needs tauri 2.12;
+#           RUSTSEC-2026-0715 needed no ignore, serde_bencode bumped to 0.2.5)
 
 [advisories]
 ignore = [
@@ -579,6 +582,39 @@ ignore = [
     # lock moves off iroh 1.0.0. Re-check before any switch to a nightly
     # toolchain or a build with -C target-cpu=native.
     "RUSTSEC-2026-0620",  # curve25519-dalek AVX-512 backend (5.0.0 bumped to 5.1.0; 4.1.3 and peer-l0 5.0.0-rc.0 stable-only, backend not compiled)
+
+    # ----------------------------------------------------------------
+    # RUSTSEC-2026-0717 - tao null dereference if no X11 display opens
+    # ----------------------------------------------------------------
+    # Dated 2026-09-22, "unsound", patched only in tao >= 0.37.2. On an X11
+    # backend the raw display handle functions pass the result of XOpenDisplay
+    # to XDefaultScreen unchecked; when it is null the process crashes.
+    #
+    # Why no bump: tao 0.35.3 <- tauri-runtime-wry 2.11.4, and every 2.11.x
+    # runtime-wry requires tao ^0.35. The first line on tao ^0.37 is
+    # tauri-runtime-wry 2.12, which needs tauri 2.12; tauri is held at =2.11.0
+    # (see the comments above the pin in Cargo.toml).
+    #
+    # Reach: this code IS reached, on Linux when GDK runs on X11 (X11 sessions,
+    # and the snap everywhere, since it sets GDK_BACKEND=x11). Native Wayland,
+    # Windows and macOS are not affected. tauri-plugin-dialog 2.7.3 asks for the
+    # parent's display handle in its `save` and `message` commands, so every
+    # "Save as" picker (src/utils/pickPath.ts pickSave) and every window.alert
+    # gets there. `open` sets a parent only on Windows and macOS. tao never
+    # closes the connection it opens, so each of these dialogs keeps one X
+    # client slot: a test X server with the default limit accepted 255
+    # connections, then returned null and the same two calls crashed. The
+    # limit is shared with every other client of that server.
+    #
+    # Impact: a local crash of the app after a very large number of such dialogs
+    # in one run, or when the X server is already full or gone. Reading address
+    # zero gives no control over memory, and no remote server or file can
+    # trigger it: each step is a dialog in the user's own session.
+    #
+    # Exit path: remove this ignore when the tauri pin moves to 2.12 or later
+    # (tao >= 0.37.2). That release checks the pointer but still does not close
+    # the connection, so the slot use per dialog outlives this advisory.
+    "RUSTSEC-2026-0717",  # tao 0.35.3 X11 null dereference (reached by save/message dialogs on X11, local crash only; fix needs tauri 2.12)
 ]
 
 # We do NOT ignore "informational" advisories blanket-style. Each ignore is

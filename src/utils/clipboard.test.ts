@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { withoutComments } from './jsxTag';
 
@@ -84,5 +86,22 @@ describe('clipboard writes', () => {
                     .map(({ n }) => `${path}:${n}`),
             );
         expect(offenders).toEqual([]);
+    });
+
+    it('are one write on the native side, done when the command answers', () => {
+        // A second write from a detached thread could put a copied secret back
+        // after the user had replaced it.
+        const lib = readFileSync(resolve(process.cwd(), 'src-tauri/src/lib.rs'), 'utf8');
+        const start = lib.indexOf('async fn copy_to_clipboard(');
+        const code = withoutComments(lib.slice(start, lib.indexOf('#[tauri::command]', start)));
+        expect(code).toContain('spawn_blocking(move || copy_to_clipboard_blocking(text))\n        .await');
+        expect(code.match(/\bset_text\(|\.text\(/g)).toHaveLength(1);
+        expect(code).not.toMatch(/thread::|\btokio::spawn\(|\.wait\(/);
+        // The clipboard outlives the call: on X11 the text goes with its last one.
+        expect(code).toMatch(/\bstatic CLIPBOARD: std::sync::Mutex<Option<arboard::Clipboard>>/);
+        expect(code.match(/Clipboard::new\(\)/g)).toHaveLength(1);
+        expect(code).toMatch(/Some\(clipboard\) => clipboard,\s*None => kept\.insert\(\s*arboard::Clipboard::new\(\)/);
+        expect(code.match(/\*kept = None;/g)).toHaveLength(1);
+        expect(code).toMatch(/if written\.is_err\(\) \{\s*\*kept = None;/);
     });
 });

@@ -15,6 +15,7 @@ use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 use tokio_util::io::ReaderStream;
 
 /// Deserialize a JSON value that may be `null` into a typed default.
@@ -211,6 +212,8 @@ struct RenameFolderRequest<'a> {
 #[derive(Debug)]
 enum FolderJob {
     Completed,
+    /// The user stopped waiting for it: it may complete.
+    Stopped,
     /// Still pending, or not seen: it may complete, and asking again for the
     /// same move waits for it.
     Unfinished(ProviderError),
@@ -226,7 +229,7 @@ pub struct ImageKitProvider {
     /// Folder jobs a call queued and could not see finish, by
     /// `folder_job_key`: a later call for the same move waits for that job
     /// instead of queueing a second one.
-    unfinished_folder_jobs: std::sync::Mutex<HashMap<String, String>>,
+    unfinished_folder_jobs: Arc<std::sync::Mutex<HashMap<String, String>>>,
     #[cfg(test)]
     api_base_override: Option<String>,
 }
@@ -237,6 +240,9 @@ pub struct ImageKitProvider {
 /// cancelled), so it is kept short: a later call for the same move picks the
 /// same job up again instead of queueing another.
 const FOLDER_JOB_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+/// How long a folder copy is followed once the provider was given back:
+/// nothing waits for it but the copy itself.
+const FOLDER_COPY_WAIT: std::time::Duration = std::time::Duration::from_secs(600);
 const FOLDER_JOB_FIRST_POLL: std::time::Duration = std::time::Duration::from_millis(250);
 const FOLDER_JOB_MAX_POLL: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -261,7 +267,7 @@ impl ImageKitProvider {
             client,
             connected: false,
             current_path,
-            unfinished_folder_jobs: std::sync::Mutex::default(),
+            unfinished_folder_jobs: Arc::default(),
             #[cfg(test)]
             api_base_override: None,
         }
@@ -304,6 +310,10 @@ impl ImageKitProvider {
     }
 
     async fn parse_error(&self, resp: reqwest::Response) -> ProviderError {
+        Self::error_of(resp).await
+    }
+
+    async fn error_of(resp: reqwest::Response) -> ProviderError {
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
         let parsed = serde_json::from_str::<IkError>(&body).ok();
@@ -558,6 +568,7 @@ impl ImageKitProvider {
         if basename(&source) != basename(&normalize_path(to)) {
             refuse_rewritten_name(basename(&normalize_path(to)), NameUse::RenameFile)?;
         }
+        super::copy_stop::stop_if_requested()?;
         let resp = self
             .auth(self.client.post(format!("{}/files/copy", self.api_base())))
             .json(&CopyFileRequest {
@@ -809,6 +820,136 @@ impl ImageKitProvider {
         }
     }
 
+    /// Wait for the job an earlier call queued for this same folder job and
+    /// could not see finish, if there is one.
+    async fn resume_folder_job(
+        &self,
+        endpoint: &str,
+        source: &str,
+        destination: &str,
+    ) -> Option<Result<(), ProviderError>> {
+        let watch = self.unfinished_folder_job(endpoint, source, destination)?;
+        Some(
+            watch
+                .wait(FOLDER_JOB_WAIT, &super::NoopServerCopyObserver)
+                .await,
+        )
+    }
+
+    async fn start_folder_job(
+        &self,
+        endpoint: &str,
+        from: &str,
+        to: &str,
+        include_versions: bool,
+    ) -> Result<(), ProviderError> {
+        self.queue_folder_job(endpoint, from, to, include_versions)
+            .await?
+            .wait(FOLDER_JOB_WAIT, &super::NoopServerCopyObserver)
+            .await
+    }
+
+    /// The folder job an earlier call queued for this same move or copy and
+    /// could not see finish, or a new one.
+    async fn queue_folder_job(
+        &self,
+        endpoint: &str,
+        from: &str,
+        to: &str,
+        include_versions: bool,
+    ) -> Result<FolderJobWatch, ProviderError> {
+        if let Some(watch) = self.unfinished_folder_job(endpoint, from, to) {
+            // A copy that ended meanwhile is no answer to this request: its
+            // result may have been removed since, and the source is still
+            // there to copy. A move that ended has moved its source.
+            if endpoint != "copyFolder"
+                || matches!(
+                    watch.poll(std::time::Duration::ZERO).await,
+                    FolderJob::Unfinished(_)
+                )
+            {
+                return Ok(watch);
+            }
+            watch.forget();
+        }
+        let source = folder_path(from);
+        let destination = folder_path(to);
+        super::copy_stop::stop_if_requested()?;
+        let resp = self
+            .auth(
+                self.client
+                    .post(format!("{}/bulkJobs/{}", self.api_base(), endpoint)),
+            )
+            .json(&BulkFolderRequest {
+                source_folder_path: &source,
+                destination_path: &destination,
+                include_file_versions: include_versions,
+            })
+            .send()
+            .await
+            .map_http_err(|e| ProviderError::NetworkError(e.to_string()))?;
+
+        if !resp.status().is_success() {
+            return Err(self.parse_error(resp).await);
+        }
+
+        // Accepted: a copy may be made from here on, so no other way of
+        // copying may be tried.
+        let unfollowable = |error: ProviderError| {
+            if endpoint == "copyFolder" {
+                return ProviderError::PartialCopy(format!(
+                    "ImageKit accepted the folder copy, but it cannot be followed ({error}); it \
+                     may still complete, check the destination before copying again"
+                ));
+            }
+            error
+        };
+        // The POST answers as soon as the job is queued. Returning then told
+        // the caller a folder had moved while it still sat at the source.
+        let job = resp.json::<IkBulkJob>().await.map_http_err(|e| {
+            unfollowable(ProviderError::ParseError(format!("bulk job response: {e}")))
+        })?;
+        if job.job_id.is_empty() {
+            return Err(unfollowable(ProviderError::ParseError(
+                "ImageKit queued the folder job without a jobId, so its outcome cannot be checked"
+                    .to_string(),
+            )));
+        }
+        tracing::debug!("ImageKit folder job started: {}", job.job_id);
+        let watch = self.watch_folder_job(Self::folder_job_key(endpoint, from, to), job.job_id);
+        // Known from now on: the provider is free while a copy is followed,
+        // and the same request must find this job instead of queueing another.
+        watch.remember();
+        Ok(watch)
+    }
+
+    fn unfinished_folder_job(
+        &self,
+        endpoint: &str,
+        source: &str,
+        destination: &str,
+    ) -> Option<FolderJobWatch> {
+        let key = Self::folder_job_key(endpoint, source, destination);
+        let job_id = self
+            .unfinished_folder_jobs
+            .lock()
+            .ok()?
+            .get(&key)
+            .cloned()?;
+        Some(self.watch_folder_job(key, job_id))
+    }
+
+    fn watch_folder_job(&self, key: String, job_id: String) -> FolderJobWatch {
+        FolderJobWatch {
+            client: self.client.clone(),
+            api_base: self.api_base(),
+            private_key: self.config.private_key.clone(),
+            unfinished: Arc::clone(&self.unfinished_folder_jobs),
+            key,
+            job_id,
+        }
+    }
+
     /// Rename the folder `source` in place to `new_name` with the
     /// `renameFolder` job, and wait for it like the other folder jobs. The
     /// CDN cache of the old URLs is not purged (it would count against the
@@ -850,11 +991,14 @@ impl ImageKitProvider {
             ));
         }
         tracing::debug!("ImageKit folder rename job started: {}", job.job_id);
-        self.wait_remembering(
-            &Self::folder_job_key("renameFolder", source, &renamed),
-            &job.job_id,
-        )
-        .await
+        let watch = self.watch_folder_job(
+            Self::folder_job_key("renameFolder", source, &renamed),
+            job.job_id,
+        );
+        watch.remember();
+        watch
+            .wait(FOLDER_JOB_WAIT, &super::NoopServerCopyObserver)
+            .await
     }
 
     fn folder_job_key(endpoint: &str, source: &str, destination: &str) -> String {
@@ -864,100 +1008,76 @@ impl ImageKitProvider {
             folder_path(destination)
         )
     }
+}
 
-    /// Wait for the job an earlier call queued for this same folder job and
-    /// could not see finish, if there is one.
-    async fn resume_folder_job(
-        &self,
-        endpoint: &str,
-        source: &str,
-        destination: &str,
-    ) -> Option<Result<(), ProviderError>> {
-        let key = Self::folder_job_key(endpoint, source, destination);
-        let job_id = self
-            .unfinished_folder_jobs
-            .lock()
-            .ok()?
-            .get(&key)
-            .cloned()?;
-        Some(self.wait_remembering(&key, &job_id).await)
+/// A folder job ImageKit accepted, with what following it needs and nothing
+/// of the provider.
+struct FolderJobWatch {
+    client: reqwest::Client,
+    api_base: String,
+    private_key: SecretString,
+    /// The provider's `unfinished_folder_jobs`.
+    unfinished: Arc<std::sync::Mutex<HashMap<String, String>>>,
+    key: String,
+    job_id: String,
+}
+
+impl FolderJobWatch {
+    /// Called once, when the job is queued: the only moment it is surely the
+    /// latest one for its request.
+    fn remember(&self) {
+        if let Ok(mut jobs) = self.unfinished.lock() {
+            jobs.insert(self.key.clone(), self.job_id.clone());
+        }
     }
 
-    /// Wait for `job_id`. Remember it under `key` only while it may still
-    /// complete (still pending, or a poll that failed in transport or with a
-    /// server error); forget it once it completed or is over for good (a job
-    /// ImageKit does not know, a status it does not document), so a later
-    /// call queues a job of its own instead of polling a dead one forever.
-    async fn wait_remembering(&self, key: &str, job_id: &str) -> Result<(), ProviderError> {
-        let outcome = self.wait_for_folder_job(job_id, FOLDER_JOB_WAIT).await;
-        if let Ok(mut jobs) = self.unfinished_folder_jobs.lock() {
-            match &outcome {
-                FolderJob::Unfinished(_) => {
-                    jobs.insert(key.to_string(), job_id.to_string());
-                }
-                FolderJob::Completed | FolderJob::Over(_) => {
-                    jobs.remove(key);
-                }
+    fn forget(&self) {
+        if let Ok(mut jobs) = self.unfinished.lock() {
+            // A later job for the same request is not this one's to forget.
+            if jobs.get(&self.key) == Some(&self.job_id) {
+                jobs.remove(&self.key);
             }
+        }
+    }
+
+    /// Wait for the job, remembered since it was queued. It is not remembered
+    /// again here: two watchers can follow one job, and when the other one
+    /// settled it a newer job may have its place. It stays only while it may still
+    /// complete (still pending, a Stop, or a poll that failed in transport or
+    /// with a server error); it is forgotten once it completed or is over for
+    /// good (a job ImageKit does not know, a status it does not document), so
+    /// a later call queues a job of its own instead of polling a dead one
+    /// forever.
+    async fn wait(
+        &self,
+        budget: std::time::Duration,
+        observer: &dyn super::ServerCopyObserver,
+    ) -> Result<(), ProviderError> {
+        // Only reads are dropped when a Stop ends the wait.
+        let outcome = tokio::select! {
+            biased;
+            () = super::copy_stop::stop_asked(observer) => FolderJob::Stopped,
+            outcome = self.poll(budget) => outcome,
+        };
+        if matches!(outcome, FolderJob::Completed | FolderJob::Over(_)) {
+            self.forget();
         }
         match outcome {
             FolderJob::Completed => Ok(()),
+            FolderJob::Stopped => {
+                observer.server_job_continues();
+                Err(ProviderError::Cancelled)
+            }
             FolderJob::Unfinished(e) | FolderJob::Over(e) => Err(e),
         }
-    }
-
-    async fn start_folder_job(
-        &self,
-        endpoint: &str,
-        from: &str,
-        to: &str,
-        include_versions: bool,
-    ) -> Result<(), ProviderError> {
-        if let Some(outcome) = self.resume_folder_job(endpoint, from, to).await {
-            return outcome;
-        }
-        let source = folder_path(from);
-        let destination = folder_path(to);
-        let resp = self
-            .auth(
-                self.client
-                    .post(format!("{}/bulkJobs/{}", self.api_base(), endpoint)),
-            )
-            .json(&BulkFolderRequest {
-                source_folder_path: &source,
-                destination_path: &destination,
-                include_file_versions: include_versions,
-            })
-            .send()
-            .await
-            .map_http_err(|e| ProviderError::NetworkError(e.to_string()))?;
-
-        if !resp.status().is_success() {
-            return Err(self.parse_error(resp).await);
-        }
-
-        // The POST answers as soon as the job is queued. Returning then told
-        // the caller a folder had moved while it still sat at the source.
-        let job = resp
-            .json::<IkBulkJob>()
-            .await
-            .map_http_err(|e| ProviderError::ParseError(format!("bulk job response: {e}")))?;
-        if job.job_id.is_empty() {
-            return Err(ProviderError::ParseError(
-                "ImageKit queued the folder job without a jobId, so its outcome cannot be checked"
-                    .to_string(),
-            ));
-        }
-        tracing::debug!("ImageKit folder job started: {}", job.job_id);
-        self.wait_remembering(&Self::folder_job_key(endpoint, from, to), &job.job_id)
-            .await
     }
 
     /// Poll `GET /bulkJobs/{jobId}` (official SDK, `folders/job.ts`) until
     /// the job is `Completed`. A job still `Pending` after `budget` is an
     /// error that says so: the folder may yet finish moving, and the caller
     /// must not take it as done.
-    async fn wait_for_folder_job(&self, job_id: &str, budget: std::time::Duration) -> FolderJob {
+    async fn poll(&self, budget: std::time::Duration) -> FolderJob {
+        let job_id = &self.job_id;
         let started = std::time::Instant::now();
         let mut interval = FOLDER_JOB_FIRST_POLL;
         // The job is queued before the first poll: a poll that fails in
@@ -971,11 +1091,13 @@ impl ImageKitProvider {
         };
         loop {
             let resp = match self
-                .auth(self.client.get(format!(
+                .client
+                .get(format!(
                     "{}/bulkJobs/{}",
-                    self.api_base(),
+                    self.api_base,
                     urlencoding::encode(job_id)
-                )))
+                ))
+                .basic_auth(self.private_key.expose_secret(), Some(""))
                 .send()
                 .await
             {
@@ -995,7 +1117,7 @@ impl ImageKitProvider {
                     || status == StatusCode::TOO_MANY_REQUESTS
                     || status == StatusCode::UNAUTHORIZED
                     || status == StatusCode::FORBIDDEN;
-                let error = self.parse_error(resp).await;
+                let error = ImageKitProvider::error_of(resp).await;
                 if unknown_status {
                     return unknown(error);
                 }
@@ -1033,6 +1155,21 @@ impl ImageKitProvider {
             tokio::time::sleep(interval).await;
             interval = (interval * 2).min(FOLDER_JOB_MAX_POLL);
         }
+    }
+}
+
+#[async_trait]
+impl super::ServerCopyJob for FolderJobWatch {
+    async fn wait(
+        self: Box<Self>,
+        observer: &dyn super::ServerCopyObserver,
+    ) -> Result<(), ProviderError> {
+        FolderJobWatch::wait(&self, FOLDER_COPY_WAIT, observer)
+            .await
+            .map_err(|error| match error {
+                ProviderError::Cancelled => ProviderError::Cancelled,
+                other => ProviderError::PartialCopy(other.to_string()),
+            })
     }
 }
 
@@ -1464,6 +1601,29 @@ impl StorageProvider for ImageKitProvider {
         } else {
             self.copy_file(&source, &target).await
         }
+    }
+
+    async fn start_server_side_copy(
+        &mut self,
+        from: &str,
+        to: &str,
+        observer: &dyn super::ServerCopyObserver,
+    ) -> Result<Option<Box<dyn super::ServerCopyJob>>, ProviderError> {
+        if !self.connected {
+            return Err(ProviderError::NotConnected);
+        }
+        super::server_copy_progress::stop_before_write(observer)?;
+        let source = self.resolve_path(from);
+        let target = self.resolve_path(to);
+        if !self.stat(&source).await?.is_dir {
+            self.copy_file(&source, &target).await?;
+            return Ok(None);
+        }
+        let destination_parent = folder_copy_destination(&source, &target)?;
+        let job = self
+            .queue_folder_job("copyFolder", &source, &destination_parent, false)
+            .await?;
+        Ok(Some(Box::new(job)))
     }
 
     fn supports_thumbnails(&self) -> bool {
@@ -2651,7 +2811,8 @@ mod tests {
     async fn a_folder_job_still_pending_after_the_wait_is_an_error() {
         let (provider, _) = provider_with_folder_job(usize::MAX).await;
         let outcome = provider
-            .wait_for_folder_job("J", std::time::Duration::ZERO)
+            .watch_folder_job("key".to_string(), "J".to_string())
+            .poll(std::time::Duration::ZERO)
             .await;
         assert!(
             matches!(outcome, FolderJob::Unfinished(ProviderError::Other(ref m)) if m.contains("still pending")),
@@ -2666,9 +2827,40 @@ mod tests {
     async fn a_job_poll_refused_by_permissions_is_unfinished() {
         let (provider, _) = provider_on_tree(&[], &[403]).await;
         let outcome = provider
-            .wait_for_folder_job("J", std::time::Duration::ZERO)
+            .watch_folder_job("key".to_string(), "J".to_string())
+            .poll(std::time::Duration::ZERO)
             .await;
         assert!(matches!(outcome, FolderJob::Unfinished(_)), "{outcome:?}");
+    }
+
+    /// Greptile on #1752: two pastes can follow one job. When the other one
+    /// settled it, and a newer job may have its place, a failed last read must
+    /// not put the old job back.
+    #[tokio::test]
+    async fn a_late_watcher_does_not_put_its_old_job_back() {
+        for newer in [Some("J2"), None] {
+            let (provider, _) = provider_on_tree(&[], &[500]).await;
+            // `J` is the job the double knows, so the read fails with its 500.
+            let late = provider.watch_folder_job("key".to_string(), "J".to_string());
+            late.remember();
+            let other = provider.watch_folder_job("key".to_string(), "J".to_string());
+            other.forget();
+            if let Some(job) = newer {
+                provider
+                    .watch_folder_job("key".to_string(), job.to_string())
+                    .remember();
+            }
+            let outcome = late
+                .wait(
+                    std::time::Duration::ZERO,
+                    &crate::providers::NoopServerCopyObserver,
+                )
+                .await;
+            let error = outcome.unwrap_err().to_string();
+            assert!(error.contains("may still complete"), "{error}");
+            let jobs = provider.unfinished_folder_jobs.lock().unwrap().clone();
+            assert_eq!(jobs.get("key").map(String::as_str), newer);
+        }
     }
 
     /// A file moved onto a folder at the destination is refused, like a move
@@ -3119,6 +3311,135 @@ mod tests {
                     Err(ProviderError::ParseError(_))
                 ),
                 "{json}"
+            );
+        }
+    }
+
+    /// A Stop during the lookup queues no folder copy. One during the wait for
+    /// the job ends the wait and says the job goes on; the same copy asked
+    /// again then follows that job, and queues a new one once it has ended.
+    #[tokio::test]
+    async fn a_stop_ends_the_wait_for_a_folder_copy_and_keeps_the_job() {
+        use crate::providers::copy_stop::{fixture, stoppable};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let done = Arc::new(AtomicBool::new(false));
+        let ended = Arc::clone(&done);
+        let (base, seen) = fixture::serve(move |request, _| {
+            if request.starts_with("POST") {
+                return fixture::reply(200, r#"{"jobId":"J"}"#);
+            }
+            if request.contains("/bulkJobs/J") {
+                let status = if ended.load(Ordering::SeqCst) { "Completed" } else { "Pending" };
+                return fixture::reply(200, format!(r#"{{"jobId":"J","status":"{status}"}}"#));
+            }
+            if request.contains("path=%2Fsrc&") {
+                return fixture::reply(
+                    200,
+                    r#"[{"folderId":"F","name":"photos","folderPath":"/src/photos","type":"folder"}]"#,
+                );
+            }
+            fixture::reply(200, "[]")
+        })
+        .await;
+        let mut provider = empty_provider();
+        provider.connected = true;
+        provider.api_base_override = Some(base);
+        let (from, to) = ("/src/photos", "/dst/photos");
+
+        seen.stop_on(Some("GET /files"));
+        let start = provider.start_server_side_copy(from, to, seen.as_ref());
+        let outcome = stoppable(seen.as_ref(), start)
+            .await
+            .map(|job| job.is_some());
+        assert!(
+            matches!(outcome, Err(ProviderError::Cancelled)),
+            "{outcome:?}"
+        );
+        assert_eq!(seen.count("POST"), 0);
+
+        for queued in [1, 0] {
+            seen.stop_on(None);
+            let start = provider.start_server_side_copy(from, to, seen.as_ref());
+            let job = start.await.unwrap().expect("a job");
+            assert_eq!(seen.count("POST"), queued);
+            seen.stop_on(Some("/bulkJobs/J"));
+            let outcome = job.wait(seen.as_ref()).await;
+            assert!(
+                matches!(outcome, Err(ProviderError::Cancelled)),
+                "{outcome:?}"
+            );
+        }
+        assert_eq!(seen.continues.load(Ordering::SeqCst), 2);
+
+        done.store(true, Ordering::SeqCst);
+        seen.stop_on(None);
+        let start = provider.start_server_side_copy(from, to, seen.as_ref());
+        let job = start.await.unwrap().expect("a job");
+        assert_eq!(
+            seen.count("POST"),
+            1,
+            "an ended copy is no answer to a new one"
+        );
+        job.wait(seen.as_ref()).await.expect("copied");
+        assert!(provider.unfinished_folder_jobs.lock().unwrap().is_empty());
+    }
+
+    /// A Stop during the lookup of a file sends no copy; without one it is
+    /// sent.
+    #[tokio::test]
+    async fn a_stop_during_the_lookup_of_a_file_sends_no_copy() {
+        use crate::providers::copy_stop::{fixture, stoppable};
+        let (base, seen) = fixture::serve(|request, _| {
+            if request.contains("path=%2Fsrc&") {
+                return fixture::reply(
+                    200,
+                    r#"[{"fileId":"F","name":"a.jpg","filePath":"/src/a.jpg","type":"file"}]"#,
+                );
+            }
+            fixture::reply(200, "[]")
+        })
+        .await;
+        let mut provider = empty_provider();
+        provider.connected = true;
+        provider.api_base_override = Some(base);
+        for (stop_on, copies) in [(None, 1), (Some("GET"), 0)] {
+            seen.stop_on(stop_on);
+            let copy = provider.server_side_copy("/src/a.jpg", "/dst/a.jpg");
+            let outcome = stoppable(seen.as_ref(), copy).await;
+            assert_eq!(seen.count("POST"), copies, "{outcome:?}");
+            assert_eq!(outcome.is_ok(), copies == 1, "{outcome:?}");
+        }
+    }
+
+    /// A folder copy ImageKit accepted without saying which job runs it may
+    /// still be made: a partial copy, which is never tried another way.
+    #[tokio::test]
+    async fn an_accepted_copy_without_a_job_is_partial() {
+        use crate::providers::copy_stop::fixture;
+        for answer in ["{}", "not json"] {
+            let (base, seen) = fixture::serve(move |request, _| {
+                if request.starts_with("POST") {
+                    return fixture::reply(200, answer);
+                }
+                fixture::reply(
+                    200,
+                    if request.contains("path=%2Fsrc&") {
+                        r#"[{"folderId":"F","name":"photos","folderPath":"/src/photos","type":"folder"}]"#
+                    } else {
+                        "[]"
+                    },
+                )
+            })
+            .await;
+            let mut provider = empty_provider();
+            provider.connected = true;
+            provider.api_base_override = Some(base);
+            let start =
+                provider.start_server_side_copy("/src/photos", "/dst/photos", seen.as_ref());
+            let outcome = start.await.map(|job| job.is_some());
+            assert!(
+                matches!(outcome, Err(ProviderError::PartialCopy(_))),
+                "{answer}: {outcome:?}"
             );
         }
     }

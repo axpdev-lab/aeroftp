@@ -110,7 +110,7 @@ function checkHostKeyFailClosed() {
     [sftp, sftpFile, 'Ok(false)'],
     // The terminal has no host-key check of its own: it dials through SFTP's
     // login and never asks it to trust an unknown host.
-    [sshShell, sshShellFile, 'ssh_login_pinned('],
+    [sshShell, sshShellFile, 'ssh_login_over('],
     [sshShell, sshShellFile, 'trust_unknown_hosts: false'],
   ];
 

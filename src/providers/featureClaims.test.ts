@@ -5,7 +5,7 @@ import { describe, expect, it } from 'vitest';
 import { getAllProviders } from './registry';
 
 // A feature flag is a promise the app keeps only through a backend and the
-// gate the GUI, CLI and MCP read: `provider_versions_kept`,
+// gate the GUI, CLI and MCP read: `provider_supports_versions`,
 // `provider_supports_thumbnails` and `supports_share_links` answer from the
 // backend's `supports_*()`, and the WebDAV trash button reads the registry
 // flag over the Nextcloud trash backend. On 2026-11-16 the Nextcloud family

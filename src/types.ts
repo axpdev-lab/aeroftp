@@ -2,6 +2,7 @@
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
 import { canonicalPresetId } from './providers/connectionManifest';
+import { maskCredential } from './utils/maskCredential';
 
 // Remote file from FTP server
 export interface RemoteFile {
@@ -396,6 +397,22 @@ const isTelnyxEndpoint = (server?: string | null): boolean => {
   return host === 'telnyxcloudstorage.com' || host.endsWith('.telnyxcloudstorage.com');
 };
 
+/**
+ * The user name a list may show for a saved profile. A Telnyx profile can hold
+ * its API key there (one made as Custom S3, or saved before the form kept only
+ * the key's label): it is shown masked, whatever the eye toggle says. The
+ * profile keeps the key, which is what it signs with.
+ */
+export const shownUsername = (
+  profile: Pick<ServerProfile, 'username' | 'protocol' | 'providerId' | 'host' | 'options'>,
+): string => {
+  const name = profile.username ?? '';
+  const telnyx = profile.protocol === 's3'
+    && (canonicalPresetId(profile.providerId) === 'telnyx'
+      || isTelnyxEndpoint(profile.host) || isTelnyxEndpoint(profile.options?.endpoint));
+  return telnyx && name.trim().startsWith('KEY') ? maskCredential(name) : name;
+};
+
 export const s3OffersShareLinks = (providerId?: string | null, server?: string | null): boolean =>
   canonicalPresetId(providerId) !== 'telnyx' && !isTelnyxEndpoint(server);
 
@@ -435,16 +452,6 @@ export const telnyxProfileLabel = async (apiKey: string): Promise<string> => {
   const hex = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
   return `telnyx-${hex.slice(0, 12)}`;
 };
-
-// Providers whose Delete moves the item to the provider's trash (the
-// backend's `delete` is a soft delete; purging stays in the trash manager),
-// so the file menu names it "Move to Trash".
-const DELETE_MOVES_TO_TRASH = new Set<string>([
-  "zohoworkdrive", "opendrive", "jottacloud", "googledrive", "mega", "dosya",
-]);
-
-export const deleteMovesToTrash = (type?: ProviderType | null): boolean =>
-  !!type && DELETE_MOVES_TO_TRASH.has(type);
 
 // Whether a native share link can be made for a folder row. An object store
 // signs a link for one object: its folders are key prefixes, so a link made
@@ -706,7 +713,7 @@ export interface TransferProgress {
   percentage: number;
   speed_bps: number;
   eta_seconds: number;
-  direction: "download" | "upload";
+  direction: "download" | "upload" | "server-copy";
   total_files?: number; // When set, transferred/total are file counts (folder transfer)
   path?: string; // Full path for context
 }
@@ -718,6 +725,7 @@ export interface TransferProgress {
 // aggregate lives in `DeltaSavingsSummary`.
 export interface DeltaTransferStats {
   bytes_sent: number;
+  bytes_received?: number; // carries the data on a download
   total_size: number;
   speedup: number;
 }
@@ -728,7 +736,7 @@ export interface DeltaTransferStats {
 // Absent (summary never built) when no file used the delta path.
 export interface DeltaSavingsSummary {
   files_using_delta: number;
-  total_bytes_sent: number;
+  total_bytes_sent: number; // bytes on the wire, both ways
   total_size: number;
   bytes_saved: number; // total_size - total_bytes_sent (can be negative on overhead)
   average_speedup: number | null;
@@ -758,7 +766,7 @@ export interface TransferEvent {
     | "delete_dir_complete";
   transfer_id: string;
   filename: string;
-  direction: "download" | "upload" | "local" | "remote" | "cross-profile" | "delete";
+  direction: "download" | "upload" | "local" | "remote" | "cross-profile" | "delete" | "server-copy";
   message?: string;
   progress?: TransferProgress;
   path?: string; // Full path for context (file or folder)

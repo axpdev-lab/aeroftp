@@ -9,8 +9,6 @@ import { useDraggableModal } from '../hooks/useDraggableModal';
 import { useGuardedClose } from '../hooks/useGuardedClose';
 import { GuardedCloseConfirm } from './GuardedCloseConfirm';
 import { TrashTable, type TrashRow } from './Trash/TrashTable';
-import { TrashError } from './Trash/TrashError';
-import { TrashConfirmDialog } from './Trash/TrashConfirmDialog';
 import { useHumanizedLog } from '../hooks/useHumanizedLog';
 
 interface KoofrTrashItem {
@@ -87,8 +85,6 @@ export function KoofrTrashManager({ onClose, onRefreshFiles }: KoofrTrashManager
       onRefreshFiles?.();
     } catch (err) {
       humanLog.updateEntry(logId, { status: 'error', message: t('activity.trash_restore_error', { provider: 'Koofr' }) });
-      await loadTrash();
-      onRefreshFiles?.();
       setError(String(err));
     } finally {
       setActionLoading(null);
@@ -114,8 +110,6 @@ export function KoofrTrashManager({ onClose, onRefreshFiles }: KoofrTrashManager
       onRefreshFiles?.();
     } catch (err) {
       humanLog.updateEntry(logId, { status: 'error', message: t('activity.trash_empty_error', { provider: 'Koofr' }) });
-      await loadTrash();
-      onRefreshFiles?.();
       setError(String(err));
     } finally {
       setActionLoading(null);
@@ -221,13 +215,12 @@ export function KoofrTrashManager({ onClose, onRefreshFiles }: KoofrTrashManager
 
         {/* Content */}
         <div className="flex-1 overflow-y-auto min-h-0">
-          {error && items.length > 0 && !loading && <TrashError message={error} />}
           {loading ? (
             <div className="flex items-center justify-center py-12 text-gray-600 dark:text-gray-400">
               <Loader2 size={20} className="animate-spin mr-2" />
               {t('contextMenu.trashLoading')}
             </div>
-          ) : error && items.length === 0 ? (
+          ) : error ? (
             <div className="flex items-center justify-center py-12 text-red-500">
               <AlertTriangle size={16} className="mr-2" />
               {error}
@@ -249,13 +242,29 @@ export function KoofrTrashManager({ onClose, onRefreshFiles }: KoofrTrashManager
         </div>
       </div>
 
+      {/* Empty trash confirmation dialog */}
       {pendingEmptyConfirm && (
-        <TrashConfirmDialog
-          message={t('contextMenu.emptyTrashConfirm')}
-          confirmLabel={t('contextMenu.emptyTrash')}
-          onCancel={() => setPendingEmptyConfirm(false)}
-          onConfirm={confirmEmptyTrash}
-        />
+        <div className="fixed inset-0 z-[10000] bg-black/50 flex items-center justify-center" role="dialog" aria-modal="true" onClick={() => setPendingEmptyConfirm(false)}>
+          <div className="bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-lg p-6 shadow-2xl max-w-sm animate-scale-in" onClick={e => e.stopPropagation()}>
+            <p className="text-gray-900 dark:text-gray-100 mb-4">
+              {t('contextMenu.emptyTrashConfirm')}
+            </p>
+            <div className="flex justify-end gap-2">
+              <button
+                onClick={() => setPendingEmptyConfirm(false)}
+                className="px-4 py-2 text-gray-600 dark:text-gray-400 hover:bg-gray-100 dark:hover:bg-gray-700 rounded-lg"
+              >
+                {t('common.cancel')}
+              </button>
+              <button
+                onClick={confirmEmptyTrash}
+                className="px-4 py-2 text-white rounded-lg bg-red-500 hover:bg-red-600"
+              >
+                {t('contextMenu.emptyTrash')}
+              </button>
+            </div>
+          </div>
+        </div>
       )}
       {guarded.confirmOpen && guarded.confirmKind && (
         <GuardedCloseConfirm kind={guarded.confirmKind} canAbort={guarded.canAbort} onKeep={guarded.cancelConfirm} onConfirm={guarded.confirmAndClose} />
