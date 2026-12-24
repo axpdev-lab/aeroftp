@@ -6,7 +6,7 @@
         "enHash is the SHA-256 of the flattened current en.json. Change English and run --write in the same commit.",
         "A value listed here fails the gate when a locale still equals it and the current English does not."
     ],
-    "enHash": "787f7110c4bd5203d2716afce96f0ce37973646222502b87da7c469f58f8155d",
+    "enHash": "3ef8606f71a6b04bb62f10142b50ab4a32853080ab324a4479dd23ed87d03d63",
     "former": {
         "about.aiCredits": [
             "AI: Claude Opus 4.5 + support models"
@@ -49,6 +49,9 @@
         ],
         "activity.rename_error": [
             "[{location}] Rename failed"
+        ],
+        "activity.servercopy_start": [
+            "[Server copy] Copying {source} to {dest} on the server"
         ],
         "aeroShare.privacy.discovery_both": [
             "n0 DNS + Mainline DHT (default)"
@@ -822,6 +825,9 @@
         ],
         "transfer.resumeEndedByUnlock": [
             "The app was locked and unlocked while transfers were being resumed. The remaining ones were not started. Resume them again."
+        ],
+        "transfer.serverCopyObjectsProgress": [
+            "{done}/{total} objects"
         ],
         "ui.session.transferInProgress": [
             "Transfer in progress — tab switching disabled"

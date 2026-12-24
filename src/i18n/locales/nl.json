@@ -709,6 +709,8 @@
             "pasteFromAnotherServer": "Niet geplakt: deze bestanden zijn geknipt of gekopieerd op een server, account of versleutelde overlay die nu niet actief is. Ga terug naar het tabblad ervan en plak opnieuw.",
             "resumeConnectConfirm_one": "Verbinden met \"{name}\" en {count} overdracht hervatten?",
             "resumeConnectConfirm_many": "Verbinden met \"{name}\" en {count} overdrachten hervatten?",
+            "badgeServerCopy": "SERVERKOPIE",
+            "serverCopyObjectsProgress": "Objecten: {done}/{total}",
             "resumeEndedByUnlock": "De app werd ontgrendeld of er werd van account gewisseld terwijl overdrachten werden hervat. De resterende zijn niet gestart. Hervat ze opnieuw."
         },
         "settings": {
@@ -1671,7 +1673,8 @@
             "saveOnAnotherServer": "Niet opgeslagen: dit bestand is geopend vanaf een server, account of versleutelde overlay die nu niet actief is. Ga terug naar het tabblad ervan en sla opnieuw op.",
             "openedOnAnotherServer": "Niet geopend: de server is gewijzigd tijdens het lezen van het bestand. Open het opnieuw.",
             "remoteTargetChanged": "Er is niets gewijzigd: de server, het account of de versleutelde overlay is veranderd sinds de actie begon, of maakt nog opnieuw verbinding. Probeer het opnieuw op de huidige verbinding.",
-            "connectEarlierNotStopped": "Een eerdere verbindingspoging kon niet worden gestopt en loopt nog, dus deze verbinding is niet gestart. Probeer het opnieuw zodra die is beëindigd."
+            "connectEarlierNotStopped": "Een eerdere verbindingspoging kon niet worden gestopt en loopt nog, dus deze verbinding is niet gestart. Probeer het opnieuw zodra die is beëindigd.",
+            "copyStopped": "Kopiëren gestopt"
         },
         "about": {
             "tagline": "Meer dan FTP. Een complete ontwikkelaarstoolkit.",
@@ -1984,7 +1987,9 @@
             "download_details": "({size} in {seconds} s)",
             "transfer_details": "({size} in {time})",
             "download_error_reason": "Downloaden van {filename} mislukt: {reason}",
-            "upload_error_reason": "Uploaden van {filename} mislukt: {reason}"
+            "upload_error_reason": "Uploaden van {filename} mislukt: {reason}",
+            "servercopy_start": "[Externe kopie] {source} wordt gekopieerd naar {dest}",
+            "servercopy_progress": "[Externe kopie] {source} wordt gekopieerd naar {dest} (objecten: {done}/{total})"
         },
         "protocol": {
             "selectProtocol": "Selecteer protocol...",

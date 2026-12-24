@@ -1211,6 +1211,7 @@ pub mod rclone_filter;
 pub mod rclone_import;
 pub mod restic_import;
 pub mod restricted_chars;
+pub mod server_copy_events;
 pub mod shell_quote;
 #[cfg(all(not(target_os = "macos"), feature = "local-stt"))]
 mod speech;

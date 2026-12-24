@@ -13651,7 +13651,11 @@ mod tests {
                 | PE::Unknown(_) => true,
                 // Renders the payload with no label; the leading-status check
                 // in `mentions_ftp_status` is what recognises this one.
-                PE::Other(_) | PE::ParallelRefused(_) | PE::PinRefused(_) => true,
+                PE::Other(_)
+                | PE::ParallelRefused(_)
+                | PE::PinRefused(_)
+                | PE::PartialCopy(_)
+                | PE::CopyRefused(_) => true,
                 PE::NotConnected | PE::TargetChanged | PE::Cancelled | PE::Timeout => false,
                 // The status alone, typed: no reply text behind it.
                 PE::FtpRefused { .. } => false,
@@ -13681,6 +13685,7 @@ mod tests {
             PE::TransferFailed(reply.clone()),
             PE::ParallelRefused(reply.clone()),
             PE::PinRefused(reply.clone()),
+            PE::CopyRefused(reply.clone()),
             PE::Timeout,
             PE::NetworkError(reply.clone()),
             PE::ParseError(reply.clone()),
@@ -13697,7 +13702,7 @@ mod tests {
         ];
         assert_eq!(
             every_variant.len(),
-            27,
+            28,
             "the list stopped covering every variant; the match above is what fails the build, this only says how many were meant"
         );
 

@@ -709,6 +709,8 @@
             "pasteFromAnotherServer": "Nije zalijepljeno: ove su datoteke izrezane ili kopirane na poslužitelju, računu ili šifriranom sloju koji trenutno nije aktivan. Vratite se na njegovu karticu pa ponovno zalijepite.",
             "resumeConnectConfirm_one": "Poveži se s „{name}“ i nastavi {count} prijenos?",
             "resumeConnectConfirm_many": "Poveži se s „{name}“ i nastavi prijenose ({count})?",
+            "badgeServerCopy": "KOPIJA NA POSLUŽITELJU",
+            "serverCopyObjectsProgress": "Objekti: {done}/{total}",
             "resumeEndedByUnlock": "Aplikacija je otključana ili je račun promijenjen dok su se prijenosi nastavljali. Preostali nisu pokrenuti. Ponovno ih nastavite."
         },
         "settings": {
@@ -1671,7 +1673,8 @@
             "saveOnAnotherServer": "Nije spremljeno: ova je datoteka otvorena s poslužitelja, računa ili šifriranog sloja koji trenutno nije aktivan. Vratite se na njegovu karticu pa ponovno spremite.",
             "openedOnAnotherServer": "Nije otvoreno: poslužitelj se promijenio tijekom čitanja datoteke. Otvorite je ponovno.",
             "remoteTargetChanged": "Ništa nije promijenjeno: poslužitelj, račun ili šifrirani sloj promijenio se otkako je radnja započela ili se još ponovno povezuje. Pokušajte ponovno na trenutnoj vezi.",
-            "connectEarlierNotStopped": "Prethodni pokušaj povezivanja nije se mogao zaustaviti i još uvijek traje, pa ovo povezivanje nije pokrenuto. Pokušajte ponovno kada završi."
+            "connectEarlierNotStopped": "Prethodni pokušaj povezivanja nije se mogao zaustaviti i još uvijek traje, pa ovo povezivanje nije pokrenuto. Pokušajte ponovno kada završi.",
+            "copyStopped": "Kopiranje zaustavljeno"
         },
         "about": {
             "tagline": "Više od FTP-a. Potpuni alat za programere.",
@@ -1984,7 +1987,9 @@
             "download_details": "({size} za {seconds} s)",
             "transfer_details": "({size} za {time})",
             "download_error_reason": "[Lokalno] Preuzimanje {filename} nije uspjelo: {reason}",
-            "upload_error_reason": "[Udaljeno] Prijenos {filename} nije uspio: {reason}"
+            "upload_error_reason": "[Udaljeno] Prijenos {filename} nije uspio: {reason}",
+            "servercopy_start": "[Udaljena kopija] Kopiranje {source} u {dest}",
+            "servercopy_progress": "[Udaljena kopija] Kopiranje {source} u {dest} (objekti: {done}/{total})"
         },
         "protocol": {
             "selectProtocol": "Odaberi protokol...",

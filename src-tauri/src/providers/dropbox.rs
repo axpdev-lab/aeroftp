@@ -724,14 +724,14 @@ impl DropboxProvider {
         body: &serde_json::Value,
     ) -> Result<T, TrashCallError> {
         let url = format!("{}/{}", self.rpc_api_base(), endpoint);
+        let auth = self.auth_header().await.map_err(TrashCallError::hard)?;
+        // Reading the token can renew it over the network.
+        super::copy_stop::stop_if_requested().map_err(TrashCallError::hard)?;
 
         let response = self
             .client
             .post(&url)
-            .header(
-                AUTHORIZATION,
-                self.auth_header().await.map_err(TrashCallError::hard)?,
-            )
+            .header(AUTHORIZATION, auth)
             .header(CONTENT_TYPE, "application/json")
             .body(body.to_string())
             .send()
@@ -6498,5 +6498,28 @@ mod tests {
         let ids: Vec<&str> = versions.iter().map(|v| v.id.as_str()).collect();
         assert_eq!(ids, ["a4", "a3", "a2", "a1"]);
         assert_eq!(versions[0].size, 20);
+    }
+
+    /// A Stop pressed before the request is ready sends no write;
+    /// without one the same copy is sent.
+    #[tokio::test]
+    async fn a_stop_during_the_lookup_sends_no_copy() {
+        use crate::providers::copy_stop::{fixture, stoppable};
+        let (base, seen) = fixture::serve(|_, _| fixture::reply(200, "{}")).await;
+        let mut provider = test_provider();
+        provider.connected = true;
+        provider.content_base_override = Some(base);
+        provider.test_access_token = Some("t".into());
+        stoppable(seen.as_ref(), provider.server_side_copy("/a", "/b"))
+            .await
+            .expect("copy");
+        assert_eq!(seen.count("copy_v2"), 1);
+        seen.press_stop();
+        let outcome = stoppable(seen.as_ref(), provider.server_side_copy("/a", "/b")).await;
+        assert!(
+            matches!(outcome, Err(ProviderError::Cancelled)),
+            "{outcome:?}"
+        );
+        assert_eq!(seen.count("copy_v2"), 1);
     }
 }
