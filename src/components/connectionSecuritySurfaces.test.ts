@@ -78,8 +78,22 @@ describe('the shield on a server card', () => {
         expect(await shield({ protocol: 'ftps', options: { verifyCert: false } })).toEqual(['statusBar.insecureConnectionTitle']);
         expect(icons()).toEqual(['shield-alert']);
         expect(host.querySelector('[role="img"]')?.getAttribute('aria-label')).toBe('statusBar.insecureConnectionTitle');
-        expect(await shield({ protocol: 'ftps', options: { tlsMode: 'none' } as ServerProfile['options'] })).toEqual([]);
+        // A profile saved before the protocol was written is an FTP one.
+        expect(await shield({ protocol: undefined })).toEqual(['statusBar.secureConnectionTitle TLS']);
         expect(await shield({ protocol: 'webdav', host: 'http://dav.example.test' })).toEqual([]);
+    });
+});
+
+describe('a server card whose password crosses in clear', () => {
+    it.each(['ftp', 'ftps'] as const)('shows it in red for %s without TLS', async protocol => {
+        const card = (host: string) => render(h(ServerBadges, { server: { id: 'f', name: 'F', host, port: 21, username: 'u', protocol, options: { tlsMode: 'none' } } as ServerProfile }));
+        await card('ftp.example.test');
+        const badge = host.querySelector('[role="img"]');
+        expect(badge?.getAttribute('aria-label')).toBe('statusBar.insecureConnectionUnencrypted');
+        expect(badge?.className).toContain('bg-red-100');
+        expect(icons()).toEqual(['lock-open']);
+        await card('127.0.0.1');
+        expect(icons()).toEqual([]);
     });
 });
 

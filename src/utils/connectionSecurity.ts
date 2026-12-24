@@ -10,10 +10,11 @@ import { connectTlsMode, loadedCertificateCheck, loadedOptionOn, presetOwnsProfi
 
 /**
  * What AeroFTP can say about the transport of one connection.
- * - `insecure`: a password or a key crosses the network in clear.
+ * - `insecure`: a password, a key or a session token crosses the network in
+ *   clear.
  * - `warning`: the files do and the password does not, or a check is off.
- * - `local`: not protected, and nothing leaves this computer, so the app
- *   neither warns nor names an encryption.
+ * - `local`: not protected, and the transport itself keeps every byte on this
+ *   computer, so the app neither warns nor names an encryption.
  */
 export type ConnectionSecurity =
     | { level: 'local' }
@@ -36,8 +37,12 @@ const NO_TRANSPORT: ReadonlySet<string> = new Set(['aerocloud', 'mtp', 'local', 
 /** Protocols that open an address with the scheme written in it. The others
  *  have a fixed HTTPS address, or upgrade it (GitLab). */
 const URL_PROTOCOLS: ReadonlySet<string> = new Set(['webdav', 's3', 'swift', 'azure', 'immich', 'opendrive']);
-/** Backends that read `verify_cert`. */
-const CERT_OPTION_PROTOCOLS: ReadonlySet<string> = new Set(['ftp', 'ftps', 'webdav', 's3', 'swift']);
+/** Protocols whose backend reads `verify_cert`; a test compares them with the
+ *  backends. */
+export const CERT_OPTION_PROTOCOLS: ReadonlySet<string> = new Set(['ftp', 'ftps', 'webdav', 's3', 'swift', 'gitlab']);
+/** The names of this computer for which the S3 client uses no proxy
+ *  (`is_local_s3_endpoint` in Rust), as `URL` prints them. */
+const S3_DIRECT_NAMES: ReadonlySet<string> = new Set(['localhost', '127.0.0.1', '[::1]']);
 
 const secure = (protocol: 'TLS' | 'HTTPS' | 'SSH' | 'E2EE'): ConnectionSecurity =>
     ({ level: 'secure', protocol, titleKey: 'statusBar.secureConnectionTitle', icon: ShieldCheck });
@@ -54,18 +59,48 @@ const openedAddress = (token: string, source: DestinationSource): string => {
     return (url ?? '').trim();
 };
 
-/** Whether `address` is this computer: a loopback name, or the name a local
- *  bridge (Filen Desktop) gives itself, on its own port. */
-const staysOnThisComputer = (address: string, port: number | null | undefined): boolean => {
-    if (isLocalBridge(address, port ?? 0)) return true;
+/** The host name of `address`, as `URL` prints it. */
+const hostNameOf = (address: string): string => {
     const authority = address.includes('://') ? address : `http://${address}`;
     // A bare IPv6 address (`::1`) is a host only between brackets.
     for (const url of [authority, `http://[${address}]`]) {
         try {
-            return isLoopbackName(new URL(url).hostname);
+            return new URL(url).hostname;
         } catch { /* the next spelling */ }
     }
-    return false;
+    return '';
+};
+
+/**
+ * Whether the backend keeps the connection to `address` on this computer. An
+ * address of this computer alone does not say so: most HTTP clients here
+ * follow a redirect to another server, or send even a loopback address to the
+ * system proxy.
+ */
+const staysOnThisComputer = (token: string, address: string, source: DestinationSource): boolean => {
+    const bridge = isLocalBridge(address, source.port ?? 0);
+    switch (token) {
+        // No redirect is followed, and these names use no proxy.
+        case 's3': return bridge || S3_DIRECT_NAMES.has(hostNameOf(address));
+        // No redirect and no proxy; the data connection goes to the same
+        // server unless the profile trusts the address that server names.
+        case 'ftp':
+        case 'ftps': return isLoopbackName(hostNameOf(address)) && !loadedOptionOn(source.options, 'trustPasvAddress');
+        // Only the clients of the two bridges, Filen Desktop's and MEGAcmd's
+        // on its loopback IP, use no proxy and refuse to leave them.
+        case 'webdav': return source.providerId === 'filen-desktop-webdav' ? bridge
+            : (source.providerId === 'megacmd-webdav' || source.providerId === 'megacmd')
+                && ['127.0.0.1', '[::1]'].includes(hostNameOf(address));
+        default: return false;
+    }
+};
+
+/** Whether S3 requests carry a session token, which travels as it is next to
+ *  the signature: one typed in, one saved in the vault, or a role's. */
+const sendsSessionToken = (source: DestinationSource): boolean => {
+    const options = (source.options ?? {}) as Record<string, unknown>;
+    return !loadedOptionOn(options, 'anonymous')
+        && !!(source.hasStoredSessionToken || options.sessionToken || options.session_token || options.roleArn || options.role_arn);
 };
 
 /** Whether an Azure address or profile carries a SAS token: it travels in
@@ -98,8 +133,8 @@ export function connectionSecurity(source: DestinationSource): ConnectionSecurit
     const options: Record<string, unknown> = { ...connectionManifest.aliases[written]?.options, ...source.options };
     const target = { ...source, options };
     const address = openedAddress(token, target);
-    const answer = linkSecurity(token, address, options);
-    const link: ConnectionSecurity = answer.level !== 'secure' && staysOnThisComputer(address, source.port)
+    const answer = linkSecurity(token, address, target);
+    const link: ConnectionSecurity = answer.level !== 'secure' && staysOnThisComputer(token, address, target)
         ? { level: 'local' }
         : answer;
     // Swift's storage has an address of its own, given by the login.
@@ -109,7 +144,8 @@ export function connectionSecurity(source: DestinationSource): ConnectionSecurit
 }
 
 /** How the link to `address` is protected, wherever it is. */
-function linkSecurity(token: string, address: string, options: Record<string, unknown>): ConnectionSecurity {
+function linkSecurity(token: string, address: string, source: DestinationSource): ConnectionSecurity {
+    const options = (source.options ?? {}) as Record<string, unknown>;
     const ftp = token === 'ftp' || token === 'ftps';
     if (ftp) {
         const mode = connectTlsMode(token, options);
@@ -117,7 +153,7 @@ function linkSecurity(token: string, address: string, options: Record<string, un
         if (mode === 'explicit_if_available') return notEnforced('protocol.encryptionExplicitIfAvailable');
     } else if (URL_PROTOCOLS.has(token) && /^http:\/\//i.test(address)) {
         // S3 and Azure sign their requests: no password crosses the network.
-        const signed = token === 's3' || (token === 'azure' && !sendsSasToken(address, options));
+        const signed = (token === 's3' && !sendsSessionToken(source)) || (token === 'azure' && !sendsSasToken(address, options));
         return signed ? filesInClear('settings.importSecurityPlainHttp') : PASSWORD_IN_CLEAR;
     }
     if (CERT_OPTION_PROTOCOLS.has(token) && !loadedCertificateCheck(options)) {

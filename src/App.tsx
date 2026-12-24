@@ -9377,7 +9377,7 @@ const App: React.FC = () => {
         }
         // A Quick Connect may open a different folder from the matched profile.
         // Keep the profile snapshot from this read through the probe and tab restore.
-        if (match) effectiveParams = { ...effectiveParams, savedServerId: match.id, profileStart: match.initialPath ?? '' };
+        if (match) effectiveParams = { ...effectiveParams, savedServerId: match.id, profileStart: match.initialPath ?? '', hasStoredSessionToken: match.hasStoredSessionToken };
       } catch { /* best-effort profile linkage only */ }
     }
 
@@ -9996,6 +9996,7 @@ const App: React.FC = () => {
           providerId: effectiveParams.providerId,
           savedServerId: effectiveParams.savedServerId,
           profileStart: effectiveParams.profileStart,
+          hasStoredSessionToken: effectiveParams.hasStoredSessionToken,
           // Kept with the tab: a switch back logs in again and asks Rust anew.
           useSavedCredential: effectiveParams.useSavedCredential,
         };
@@ -11467,6 +11468,7 @@ const App: React.FC = () => {
         username: cloudServer.username || '',
         password: cloudPasswordStaysInRust ? '' : cloudPassword,
         useSavedCredential: cloudPasswordStaysInRust,
+        hasStoredSessionToken: cloudServer.hasStoredSessionToken,
         protocol,
         port: cloudServer.port,
         // Carried so preset-aware UI (the Filen Desktop account-total note in
@@ -13682,6 +13684,7 @@ const App: React.FC = () => {
         savedServerId: profile.id,
         profileStart: profile.initialPath ?? '',
         useSavedCredential: passwordStaysInRust,
+        hasStoredSessionToken: profile.hasStoredSessionToken,
       });
       return waitForLiveProfile(profile.id, requireOverlay);
     } catch (e) {
@@ -21014,6 +21017,7 @@ const App: React.FC = () => {
       if (match) {
         params.savedServerId = match.id;
         params.profileStart = match.initialPath ?? '';
+        params.hasStoredSessionToken = match.hasStoredSessionToken;
         params.displayName = match.name;
         params.providerId = match.providerId ?? req.providerId;
         params.options = {

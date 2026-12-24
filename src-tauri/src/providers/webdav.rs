@@ -849,7 +849,7 @@ fn webdav_redirect_policy() -> reqwest::redirect::Policy {
     })
 }
 
-/// A redirect from the Filen bridge to another origin, refused. It carries
+/// A redirect from a local bridge to another origin, refused. It carries
 /// no URL: the error a refusal becomes is shown and logged, and the request
 /// URL may hold a query the user did not mean to publish.
 #[derive(Debug)]
@@ -858,16 +858,17 @@ struct LeftTheBridge;
 impl std::fmt::Display for LeftTheBridge {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(
-            "the Filen Desktop bridge redirected to another server, which AeroFTP does not follow",
+            "the bridge on this computer redirected to another server, which AeroFTP does not follow",
         )
     }
 }
 
 impl std::error::Error for LeftTheBridge {}
 
-/// The redirect policy of a client for the Filen bridge: a redirect is
+/// The redirect policy of a client for a local bridge: a redirect is
 /// followed only to the bridge's own origin, so the bridge's relaxed
-/// certificate checks and direct route never reach another server.
+/// certificate checks and direct route never reach another server, and what
+/// is sent to it stays on this computer.
 fn bridge_redirect_policy() -> reqwest::redirect::Policy {
     reqwest::redirect::Policy::custom(|attempt| {
         let leaves_the_bridge = attempt
@@ -884,7 +885,7 @@ fn bridge_redirect_policy() -> reqwest::redirect::Policy {
     })
 }
 
-/// Whether a failed send is a redirect the Filen bridge client refused.
+/// Whether a failed send is a redirect a local bridge's client refused.
 fn left_the_bridge(e: &reqwest::Error) -> bool {
     let mut source = std::error::Error::source(e);
     while let Some(s) = source {
@@ -2037,10 +2038,13 @@ impl WebDavProvider {
         // request for url ...", a transport error rather than an HTTP status).
         // The bridge is loopback-only, so forcing a fresh connection per
         // request costs nothing and removes the stale-reuse failure class.
-        if super::mega_df::is_megacmd_webdav_provider_id(config.provider_id.as_deref()) {
+        let megacmd = super::mega_df::is_megacmd_webdav_provider_id(config.provider_id.as_deref());
+        if megacmd {
             client_builder = client_builder.pool_max_idle_per_host(0);
         }
-        if policy.filen_bridge {
+        // The app shows no cleartext warning for these two: neither a proxy nor
+        // a redirect may take them off this computer.
+        if policy.filen_bridge || (megacmd && names_a_loopback_ip(&config.url)) {
             client_builder = client_builder.no_proxy().redirect(bridge_redirect_policy());
         }
 
@@ -17712,10 +17716,21 @@ mod filen_bridge_certificate_tests {
 
     /// A plain-HTTP WebDAV root on a free loopback port.
     async fn plain_bridge() -> (u16, tokio::task::JoinHandle<()>) {
+        plain_server(format!(
+            "HTTP/1.1 207 Multi-Status\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ROOT_207}",
+            ROOT_207.len()
+        ))
+        .await
+    }
+
+    /// A plain-HTTP server on a free loopback port that answers every request
+    /// with `reply`.
+    async fn plain_server(reply: String) -> (u16, tokio::task::JoinHandle<()>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = tokio::spawn(async move {
             while let Ok((mut stream, _)) = listener.accept().await {
+                let reply = reply.clone();
                 tokio::spawn(async move {
                     let mut request = Vec::new();
                     let mut chunk = [0u8; 4096];
@@ -17725,10 +17740,6 @@ mod filen_bridge_certificate_tests {
                             Ok(n) => request.extend_from_slice(&chunk[..n]),
                         }
                     }
-                    let reply = format!(
-                        "HTTP/1.1 207 Multi-Status\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ROOT_207}",
-                        ROOT_207.len()
-                    );
                     let _ = stream.write_all(reply.as_bytes()).await;
                     let _ = stream.shutdown().await;
                 });
@@ -17797,6 +17808,56 @@ mod filen_bridge_certificate_tests {
             "the control did not reach the proxy, so the proxy was not in effect: {:?}",
             proxy.lines()
         );
+    }
+
+    /// The MEGAcmd bridge is reached directly too, with a system proxy set.
+    #[tokio::test]
+    async fn the_megacmd_bridge_skips_the_system_proxy() {
+        if !crate::local_bridge::proxied::in_child(
+            "providers::webdav::filen_bridge_certificate_tests::the_megacmd_bridge_skips_the_system_proxy",
+        ) {
+            return;
+        }
+        let proxy = crate::local_bridge::proxied::RecordingProxy::start().await;
+        let (port, server) = plain_bridge().await;
+        let url = format!("http://127.0.0.1:{port}/");
+        for (preset, proxied) in [(None, true), (Some("megacmd-webdav"), false)] {
+            let config = config(url.clone(), preset);
+            let client = WebDavProvider::http_client(&config, VERIFIED).unwrap();
+            let before = proxy.lines().len();
+            let _ = client.get(&url).send().await;
+            assert_eq!(
+                proxy.lines().len() > before,
+                proxied,
+                "{preset:?} through the system proxy: {:?}",
+                proxy.lines()
+            );
+        }
+        server.abort();
+    }
+
+    /// The MEGAcmd bridge on this computer is not followed to another server,
+    /// which would get the request in clear; a server that is no bridge is.
+    #[tokio::test]
+    async fn a_redirect_from_the_megacmd_bridge_to_another_server_is_not_followed() {
+        let (other, other_server) = plain_bridge().await;
+        let (port, server) = plain_server(format!(
+            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{other}/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        ))
+        .await;
+        let url = format!("http://127.0.0.1:{port}/");
+        let send = |preset| {
+            let client = WebDavProvider::http_client(&config(url.clone(), preset), VERIFIED);
+            client.unwrap().get(&url).send()
+        };
+        let followed = send(None).await.expect("setup: a plain server is followed");
+        assert_eq!(followed.status().as_u16(), 207, "setup: the other server");
+        for preset in ["megacmd-webdav", "megacmd"] {
+            let refused = send(Some(preset)).await.expect_err("followed");
+            assert!(left_the_bridge(&refused), "{preset}: {refused:?}");
+        }
+        server.abort();
+        other_server.abort();
     }
 
     /// `storage_info` asks the Koofr quota API only of a Koofr profile: a

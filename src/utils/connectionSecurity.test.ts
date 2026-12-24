@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
+import { readdirSync, readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { connectionManifest } from '../providers/connectionManifest';
-import { connectionSecurity } from './connectionSecurity';
+import { CERT_OPTION_PROTOCOLS, connectionSecurity } from './connectionSecurity';
 import { CONNECTION_SECURITY_CASES } from './connectionSecurityCases';
 
 describe('connectionSecurity', () => {
@@ -16,6 +17,24 @@ describe('connectionSecurity', () => {
     it('has a case for every protocol of the manifest', () => {
         const tested = new Set(CONNECTION_SECURITY_CASES.map(c => c.source.protocol));
         expect(connectionManifest.protocols.map(p => p.token).filter(token => !tested.has(token))).toEqual([]);
+    });
+
+    // Read from the backends: one that starts to read the option, or stops,
+    // has to be placed here on purpose.
+    it('knows every backend that reads the certificate option', () => {
+        const providers = 'src-tauri/src/providers';
+        const readers = readdirSync(providers, { recursive: true, encoding: 'utf8' })
+            .filter(file => file.endsWith('.rs'))
+            .flatMap(file => {
+                const code = readFileSync(`${providers}/${file}`, 'utf8');
+                return [...code.matchAll(/\.get\("verify_cert"\)/g)].map(({ index }) =>
+                    [...code.slice(0, index).matchAll(/^impl (\w+) \{/gm)].pop()?.[1] ?? file);
+            });
+        const tokens: Record<string, string[]> = {
+            FtpConfig: ['ftp', 'ftps'], WebDavConfig: ['webdav'], S3Config: ['s3'], SwiftConfig: ['swift'], GitLabConfig: ['gitlab'],
+        };
+        expect([...readers].sort()).toEqual(Object.keys(tokens).sort());
+        expect([...CERT_OPTION_PROTOCOLS].sort()).toEqual(Object.values(tokens).flat().sort());
     });
 
     it('says why a connection is not encrypted', () => {

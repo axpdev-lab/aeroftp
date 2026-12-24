@@ -569,6 +569,7 @@ export interface ConnectionParams {
    *  connect, kept by the session so a reconnect onto another folder still names it (review on #1712, D5).
    *  An empty string records the root. A missing snapshot lets older callers fall back to the opened path. */
   profileStart?: string | null;
+  hasStoredSessionToken?: boolean; // the saved profile keeps an S3 session token in the vault, which Rust adds to the connect
   useSavedCredential?: boolean; // the password is the saved profile's (savedServerId) and stays in Rust: provider_connect reads it from the vault, so `password` is empty here and nothing keeps it in the page
 }
 

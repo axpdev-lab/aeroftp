@@ -226,7 +226,11 @@ export function ServerBadges({ server, cryptDetailed = false, peerState }: { ser
     // SFTP or SCP: an SSH connection, badged like one.
     const isSsh = isSshProtocol(proto);
     const isPlainFtp = displayProto === 'ftp' && !isSsh;
-    const security = isFtps || isSsh ? connectionSecurity(server) : undefined;
+    // Only render the protocol badge when it carries dedicated color (FTP/FTPS/SFTP/SCP);
+    // for everything else the colored class badge + provider icon already convey it,
+    // so the gray fallback is just visual noise.
+    const showProtoBadge = isFtps || isSsh || isPlainFtp;
+    const security = showProtoBadge ? connectionSecurity({ ...server, protocol: proto }) : undefined;
     const gitHubBadge = proto === 'github' ? getGitHubConnectionBadge(server.options) : null;
     const megaBadge = proto === 'mega' ? getMegaConnectionBadge(server.options) : null;
     const protonBadge = proto === 'proton' ? getProtonConnectionBadge(server.options) : null;
@@ -257,10 +261,6 @@ export function ServerBadges({ server, cryptDetailed = false, peerState }: { ser
         MTP: 'bg-teal-100 dark:bg-teal-900/40 text-teal-700 dark:text-teal-300',
     };
 
-    // Only render the protocol badge when it carries dedicated color (FTP/FTPS/SFTP/SCP);
-    // for everything else the colored class badge + provider icon already convey it,
-    // so the gray fallback is just visual noise.
-    const showProtoBadge = isFtps || isSsh || isPlainFtp;
     const badgeClass = isFtps
         ? 'bg-emerald-100 dark:bg-emerald-900/40 text-emerald-700 dark:text-emerald-300'
         : isSsh
@@ -371,8 +371,10 @@ export function ServerBadges({ server, cryptDetailed = false, peerState }: { ser
                     <security.icon size={10} />
                 </span>
             )}
-            {security?.level === 'warning' && (
-                <span className="text-[10px] px-1 py-0.5 rounded bg-amber-100 dark:bg-amber-900/40 text-amber-700 dark:text-amber-400"
+            {(security?.level === 'warning' || security?.level === 'insecure') && (
+                <span className={`text-[10px] px-1 py-0.5 rounded ${security.level === 'insecure'
+                    ? 'bg-red-100 dark:bg-red-900/40 text-red-600 dark:text-red-400'
+                    : 'bg-amber-100 dark:bg-amber-900/40 text-amber-700 dark:text-amber-400'}`}
                       role="img" aria-label={t(security.titleKey)} title={t(security.titleKey)}>
                     <security.icon size={10} />
                 </span>
