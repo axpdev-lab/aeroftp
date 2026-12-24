@@ -11,6 +11,7 @@ import { getDefaultAISettings } from '../../types/ai';
 type Call = { command: string; args?: Record<string, unknown> };
 const backend = vi.hoisted(() => ({
     calls: [] as Call[], epoch: 4, answers: [] as unknown[], settings: '', approval: { approvalRequired: false } as Record<string, unknown>,
+    grant: (): Promise<unknown> => new Promise(() => {}),
     tool: (async () => ({ success: true })) as (args: Record<string, unknown>) => Promise<unknown>,
     delegate: (async () => undefined) as () => Promise<unknown>,
 }));
@@ -32,7 +33,7 @@ vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(async (command: string, a
     if (command === 'list_plugins') return [];
     if (command === 'provider_gui_target_epoch') return backend.epoch;
     if (command === 'prepare_ai_tool_approval') return backend.approval;
-    if (command === 'grant_ai_tool_approval') return new Promise(() => {});
+    if (command === 'grant_ai_tool_approval') return backend.grant();
     if (command === 'validate_tool_args') return { valid: true, errors: [], warnings: [] };
     if (command === 'ai_chat') return backend.answers.shift() ?? { content: 'done', model: 'm' };
     if (command === 'execute_ai_tool') return backend.tool(args ?? {});
@@ -98,7 +99,7 @@ beforeEach(async () => {
         isEnabled: true, isDefault: true, createdAt: new Date(0), updatedAt: new Date(0) }];
     settings.models = [{ id: 'm', providerId: 'p', name: 'fixture-model', displayName: 'Fixture', isEnabled: true, isDefault: true,
         maxTokens: 4096, supportsStreaming: false, supportsTools: true, supportsVision: false }];
-    Object.assign(backend, { calls: [], epoch: 4, answers: [], approval: { approvalRequired: false }, settings: JSON.stringify(settings), tool: async () => ({ success: true }) });
+    Object.assign(backend, { calls: [], epoch: 4, answers: [], approval: { approvalRequired: false }, grant: () => new Promise(() => {}), settings: JSON.stringify(settings), tool: async () => ({ success: true }) });
     chat.said = [];
     window.addEventListener('ai-status-changed', onStatus);
     host = document.createElement('div');
@@ -168,6 +169,16 @@ it('asks for the approval in the name of the turn that is stopped', async () => 
     await render(true);
     expect(sent('ai_cancel_tool_turn').map(call => call.args?.turnId)).toEqual([grant.args?.turnId]);
     expect(tools()).toHaveLength(0);
+});
+
+it('ends the turn when the approval was asked of the account before', async () => {
+    backend.answers = [asksFor('remote_list', { path: '/a' })];
+    backend.approval = { approvalRequired: true, requestId: 'req', allowSessionGrant: true };
+    backend.grant = () => Promise.reject('CONNECTION_CHANGED: the account changed or was locked; nothing was done');
+    await send('list');
+    expect(sent('ai_chat')).toHaveLength(1);
+    expect(tools()).toHaveLength(0);
+    expect(notices()).toBe(1);
 });
 
 it('drops an approval still on screen at the lock', async () => {

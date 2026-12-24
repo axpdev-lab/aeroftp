@@ -2461,15 +2461,17 @@ async fn grant_approval(
         return Err("Session approval is not allowed for this AI tool.".to_string());
     }
 
-    // The request may come from before a Stop, a change of account or a lock:
-    // whoever is there now is not the one it was made for.
-    if stop.is_cancelled()
-        || request.asked != crate::ai_approval_window::selection()
+    if stop.is_cancelled() {
+        return Ok(REFUSED);
+    }
+    // The request may come from before a change of account or a lock: whoever
+    // is there now is not the one it was made for.
+    if request.asked != crate::ai_approval_window::selection()
         || tauri::Manager::try_state::<crate::master_password::MasterPasswordState>(&app)
             .is_some_and(|app| app.is_locked())
         || !crate::ai_tool_owner::approval_can_be_asked(&request.session_key)?
     {
-        return Ok(REFUSED);
+        return Err(crate::ai_approval_window::selection_is_over());
     }
 
     // When the frontend already showed an approval panel (expert mode),

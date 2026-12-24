@@ -13,6 +13,7 @@
 //! open when its turn is stopped, the account changes or the app is locked:
 //! what it shows was asked of the user who was there.
 
+use crate::provider_commands::CONNECTION_CHANGED_MARKER;
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -68,6 +69,13 @@ pub(crate) struct Selection(u64);
 struct Board(Mutex<(Selection, BTreeMap<String, Pending>)>);
 
 static BOARD: Board = Board::new();
+
+/// The answer to what was asked under a selection that is over. It starts like
+/// the refusal of a changed connection, so the page ends the turn, and does
+/// not hand the model a refusal to go on from.
+pub(crate) fn selection_is_over() -> String {
+    format!("{CONNECTION_CHANGED_MARKER}: the account changed or was locked; nothing was done")
+}
 
 /// The selection of now, for a request made now.
 pub(crate) fn selection() -> Selection {
@@ -157,9 +165,9 @@ impl Board {
 }
 
 /// Shows `prompt` in a new approval window and waits for the user's answer.
-/// A refusal when the user refuses or closes the window, when the turn is
-/// stopped, and when the selection it was asked under is over: the window is
-/// then closed, or not opened at all.
+/// A refusal when the user refuses or closes the window and when the turn is
+/// stopped, [`selection_is_over`] when the selection it was asked under is: the
+/// window is then closed, or not opened at all.
 pub(crate) async fn ask(
     app: &tauri::AppHandle,
     prompt: ApprovalPrompt,
@@ -189,7 +197,7 @@ async fn ask_on<Opened: Future<Output = Result<(), String>>>(
         return Ok(REFUSED);
     }
     let Some((label, receiver)) = board.register(prompt, asked) else {
-        return Ok(REFUSED);
+        return Err(selection_is_over());
     };
     if let Err(e) = open(label.clone()).await {
         board.forget(&label);
@@ -202,16 +210,15 @@ async fn ask_on<Opened: Future<Output = Result<(), String>>>(
         () = stop.cancelled() => None,
         answer = receiver => answer.ok(),
     };
-    match answer {
-        // Given for the user who was there: a change since then voids it.
-        Some(answer) if board.selection() == asked => Ok(answer),
-        Some(_) => Ok(REFUSED),
-        None => {
-            board.forget(&label);
-            close(&label);
-            Ok(REFUSED)
-        }
+    if answer.is_none() {
+        board.forget(&label);
+        close(&label);
     }
+    // Given for the user who was there: a change since then voids it.
+    if board.selection() != asked {
+        return Err(selection_is_over());
+    }
+    Ok(answer.unwrap_or(REFUSED))
 }
 
 /// Building a window touches GTK on Linux: marshal it onto the main thread
@@ -402,13 +409,14 @@ mod tests {
     }
 
     /// Asks with a window that opens at once and calls `opened` when it is up.
-    /// The answer, whether a window was opened, whether it was closed.
+    /// The answer (`None`: the turn is over, as the page is told), whether a
+    /// window was opened, whether it was closed.
     fn ask_and(
         board: &Board,
         asked: Selection,
         stop: &CancellationToken,
         opened: impl FnOnce(&str),
-    ) -> (ApprovalDecision, bool, bool) {
+    ) -> (Option<ApprovalDecision>, bool, bool) {
         let (shown, closed) = (Cell::new(false), Cell::new(false));
         let open = |label: String| {
             shown.set(true);
@@ -425,7 +433,8 @@ mod tests {
                     .await
                     .expect("the window still waits for an answer")
             });
-        (answer.unwrap(), shown.get(), closed.get())
+        let over = |e: String| assert!(e.starts_with("CONNECTION_CHANGED:"), "{e}");
+        (answer.map_err(over).ok(), shown.get(), closed.get())
     }
 
     #[test]
@@ -433,11 +442,11 @@ mod tests {
         let board = Board::new();
         let (stopped, other) = (CancellationToken::new(), CancellationToken::new());
         let answer = ask_and(&board, board.selection(), &stopped, |_| stopped.cancel());
-        assert_eq!(answer, (REFUSED, true, true));
+        assert_eq!(answer, (Some(REFUSED), true, true));
         let answer = ask_and(&board, board.selection(), &other, |label| {
             board.decide(label, YES).unwrap();
         });
-        assert_eq!(answer, (YES, true, false));
+        assert_eq!(answer, (Some(YES), true, false));
     }
 
     #[test]
@@ -448,7 +457,7 @@ mod tests {
         let answer = ask_and(&board, board.selection(), &stopped, |label| {
             board.forget(label);
         });
-        assert_eq!(answer, (REFUSED, false, false));
+        assert_eq!(answer, (Some(REFUSED), false, false));
     }
 
     #[test]
@@ -459,7 +468,7 @@ mod tests {
         let answer = ask_and(&board, asked, &CancellationToken::new(), |label| {
             board.forget(label);
         });
-        assert_eq!(answer, (REFUSED, false, false));
+        assert_eq!(answer, (None, false, false));
     }
 
     /// The request is registered before its window is up.
@@ -476,7 +485,7 @@ mod tests {
                 read.set(board.prompt_for(label).is_ok());
             },
         );
-        assert_eq!(answer, (REFUSED, true, true));
+        assert_eq!(answer, (None, true, true));
         assert!(!read.get(), "the window can still read the request");
     }
 
@@ -493,7 +502,7 @@ mod tests {
                 board.refuse_all();
             },
         );
-        assert_eq!(answer.0, REFUSED);
+        assert_eq!(answer.0, None);
     }
 
     /// L14 of the 4.2.1 review: Linux release builds load this window from
