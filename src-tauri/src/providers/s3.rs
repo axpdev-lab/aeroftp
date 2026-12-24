@@ -13251,14 +13251,15 @@ fn is_tls_name_failure(text: &str) -> bool {
     lower.contains("certificate")
         || lower.contains("notvalidforname")
         || lower.contains("not valid for name")
+        || super::types::os_error_refuses_a_certificate(text)
 }
 
 /// Whether a transport error text is a certificate that does not cover the
 /// host name, in the wording of rustls (`NotValidForName`) and of the native
-/// TLS stacks (OpenSSL "hostname mismatch", Schannel and Secure Transport
-/// "not valid for" / "does not match"). Narrower than
-/// [`is_tls_name_failure`]: it is used where any other certificate problem
-/// must keep its own text.
+/// TLS stacks (OpenSSL "hostname mismatch", Secure Transport "not valid for" /
+/// "does not match"), or by its code on Windows, whose text is translated.
+/// Narrower than [`is_tls_name_failure`]: it is used where any other
+/// certificate problem must keep its own text.
 fn is_tls_hostname_failure(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     lower.contains("notvalidforname")
@@ -13266,6 +13267,7 @@ fn is_tls_hostname_failure(text: &str) -> bool {
         || lower.contains("hostname mismatch")
         || lower.contains("does not match the target host")
         || lower.contains("certificate is not valid for")
+        || super::types::os_error_names_another_host(text)
 }
 
 /// The message for a TLS name failure on a bucket with dots in its name under
@@ -26006,6 +26008,38 @@ mod tests {
         )
         .expect("tigris");
         assert!(tigris.contains("t3.storage.dev"), "{tigris}");
+    }
+
+    /// Windows words both refusals in its own language: the code tells the
+    /// name that does not match from every other certificate problem.
+    #[test]
+    fn dotted_bucket_advice_reads_the_windows_code_in_every_language() {
+        let provider = |endpoint: &str| {
+            let mut provider = make_provider(Some(endpoint));
+            provider.config.bucket = "my.bucket".to_string();
+            provider.config.path_style = false;
+            provider
+        };
+        let aws = provider("https://s3.us-east-1.amazonaws.com");
+        let tigris = provider("https://t3.storage.dev");
+        for name in [
+            "Il nome CN del certificato non corrisponde al valore passato. \
+             (os error -2146762481)",
+            "Der CN-Name des Zertifikats stimmt nicht mit dem übergebenen Wert überein. \
+             (os error -2146762481)",
+            "The certificate's CN name does not match the passed value. (os error -2146762481)",
+        ] {
+            assert!(aws.dotted_bucket_error_for(name).is_some(), "{name}");
+            assert!(tigris.dotted_bucket_error_for(name).is_some(), "{name}");
+        }
+        let root = "Eine Zertifikatkette wurde zwar verarbeitet, endete jedoch mit einem \
+                    Stammzertifikat, das beim Vertrauensanbieter nicht als vertrauenswürdig \
+                    gilt. (os error -2146762487)";
+        assert!(aws.dotted_bucket_error_for(root).is_none());
+        assert!(tigris.dotted_bucket_error_for(root).is_some());
+        let refused = "Impossibile stabilire la connessione. (os error 10061)";
+        assert!(aws.dotted_bucket_error_for(refused).is_none());
+        assert!(tigris.dotted_bucket_error_for(refused).is_none());
     }
 
     #[tokio::test]

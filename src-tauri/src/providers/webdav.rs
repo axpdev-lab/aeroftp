@@ -365,7 +365,7 @@ pub const REFUSED_CERTIFICATE: &str = "the server's TLS certificate was refused"
 /// rustls says so in its type (`InvalidCertificate`), found through each
 /// link of the chain and inside an `io::Error`, whose `source()` skips the
 /// error it wraps. The native backends do not: `native_tls::Error` exposes
-/// only its text, so their refusal is recognised by its wording
+/// only its text, so their refusal is recognised by its code or its wording
 /// ([`names_a_refused_certificate`]).
 fn refused_certificate(e: &reqwest::Error) -> bool {
     fn rustls_refused(cause: &(dyn std::error::Error + 'static)) -> bool {
@@ -391,17 +391,21 @@ fn refused_certificate(e: &reqwest::Error) -> bool {
     false
 }
 
-/// The phrases TLS backends use for a server certificate they refused:
-/// OpenSSL on Linux ("certificate verify failed", measured), rustls ("invalid
-/// peer certificate"), SChannel on Windows ("... root certificate which is not
-/// trusted ...", "... issued by an authority that is not trusted") and
-/// Security.framework on macOS ("invalid certificate chain", "The trust policy
+/// Whether a TLS backend's text says that it refused a server certificate.
+///
+/// SChannel on Windows is read by its error code, because its text is in the
+/// language of Windows. The others by their phrases: OpenSSL on Linux
+/// ("certificate verify failed", measured), rustls ("invalid peer
+/// certificate") and Security.framework on macOS ("invalid certificate chain", "The trust policy
 /// was not trusted."). Phrases, not the bare word "certificate": a server that
 /// asks for a client certificate ("alert certificate required", "alert bad
 /// certificate") refuses our side, and AeroFTP's WebDAV client presents none.
 /// A refused connection, a failed name lookup, a reset or a timeout says
 /// none of them either.
 fn names_a_refused_certificate(text: &str) -> bool {
+    if super::types::os_error_refuses_a_certificate(text) {
+        return true;
+    }
     let text = text.to_ascii_lowercase();
     [
         "certificate verify failed",
@@ -19543,6 +19547,41 @@ mod error_text_tests {
             assert!(message.contains(REFUSED_CERTIFICATE), "{message}");
         }
         server.abort();
+    }
+
+    /// SChannel's text is in the language of Windows: the code decides.
+    #[test]
+    fn a_certificate_windows_refused_is_recognised_in_every_language() {
+        for refusal in [
+            // CERT_E_UNTRUSTEDROOT
+            "Catena di certificati elaborata correttamente, ma interrotta in un certificato \
+             radice non considerato attendibile dal provider di attendibilità. \
+             (os error -2146762487)",
+            "Eine Zertifikatkette wurde zwar verarbeitet, endete jedoch mit einem \
+             Stammzertifikat, das beim Vertrauensanbieter nicht als vertrauenswürdig gilt. \
+             (os error -2146762487)",
+            // CERT_E_CN_NO_MATCH
+            "Il nome CN del certificato non corrisponde al valore passato. \
+             (os error -2146762481)",
+            "Der CN-Name des Zertifikats stimmt nicht mit dem übergebenen Wert überein. \
+             (os error -2146762481)",
+            // CERT_E_EXPIRED, in English too: no phrase covered it.
+            "A required certificate is not within its validity period when verifying against \
+             the current system clock or the timestamp in the signed file. \
+             (os error -2146762495)",
+        ] {
+            assert!(names_a_refused_certificate(refusal), "{refusal}");
+        }
+        for other in [
+            "Impossibile stabilire la connessione. Rifiuto persistente del computer di \
+             destinazione. (os error 10061)",
+            "Eine vorhandene Verbindung wurde vom Remotehost geschlossen. (os error 10054)",
+            // SEC_E_ILLEGAL_MESSAGE: a TLS failure that is not the certificate.
+            "Il messaggio ricevuto è imprevisto o in un formato non corretto. \
+             (os error -2146893018)",
+        ] {
+            assert!(!names_a_refused_certificate(other), "{other}");
+        }
     }
 
     #[test]

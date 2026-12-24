@@ -2898,6 +2898,11 @@ pub fn reason_without_the_echoed_path(reply: &str, path: &str) -> String {
 /// decides as before. Callers that know the path should remove it first, as
 /// `classify_sync_error` does.
 pub fn os_error_kind(message: &str) -> Option<std::io::ErrorKind> {
+    os_error_code(message).map(|code| std::io::Error::from_raw_os_error(code).kind())
+}
+
+/// The OS error code a message carries, by the rules of [`os_error_kind`].
+fn os_error_code(message: &str) -> Option<i32> {
     const MARK: &str = "(os error ";
     let mut from = 0;
     let mut found_code: Option<i32> = None;
@@ -2923,7 +2928,54 @@ pub fn os_error_kind(message: &str) -> Option<std::io::ErrorKind> {
             }
         }
     }
-    found_code.map(|code| std::io::Error::from_raw_os_error(code).kind())
+    found_code
+}
+
+/// The codes with which Windows says that a server's certificate does not
+/// cover the host name: CERT_E_CN_NO_MATCH, CERT_E_INVALID_NAME and
+/// SEC_E_WRONG_PRINCIPAL.
+const WINDOWS_CERTIFICATE_NAME_CODES: [u32; 3] = [0x800B_010F, 0x800B_0114, 0x8009_0322];
+
+/// The other codes with which Windows refuses a server's certificate.
+const WINDOWS_CERTIFICATE_CODES: [u32; 18] = [
+    0x800B_0101, // CERT_E_EXPIRED
+    0x800B_0102, // CERT_E_VALIDITYPERIODNESTING
+    0x800B_0103, // CERT_E_ROLE
+    0x800B_0104, // CERT_E_PATHLENCONST
+    0x800B_0105, // CERT_E_CRITICAL
+    0x800B_0106, // CERT_E_PURPOSE
+    0x800B_0107, // CERT_E_ISSUERCHAINING
+    0x800B_0108, // CERT_E_MALFORMED
+    0x800B_0109, // CERT_E_UNTRUSTEDROOT
+    0x800B_010A, // CERT_E_CHAINING
+    0x800B_010C, // CERT_E_REVOKED
+    0x800B_010D, // CERT_E_UNTRUSTEDTESTROOT
+    0x800B_0110, // CERT_E_WRONG_USAGE
+    0x800B_0111, // TRUST_E_EXPLICIT_DISTRUST
+    0x800B_0112, // CERT_E_UNTRUSTEDCA
+    0x8009_2010, // CRYPT_E_REVOKED
+    0x8009_0325, // SEC_E_UNTRUSTED_ROOT
+    0x8009_0328, // SEC_E_CERT_EXPIRED
+];
+
+/// Whether a message carries the code of a certificate that does not cover
+/// the host name ([`WINDOWS_CERTIFICATE_NAME_CODES`]).
+///
+/// SChannel's errors reach a message as text only, and the text is in the
+/// language of Windows ("Il nome CN del certificato non corrisponde al valore
+/// passato. (os error -2146762481)"): the code is what every language shares.
+/// These values are not error numbers on Linux or macOS.
+pub fn os_error_names_another_host(message: &str) -> bool {
+    os_error_code(message)
+        .is_some_and(|code| WINDOWS_CERTIFICATE_NAME_CODES.contains(&code.cast_unsigned()))
+}
+
+/// Whether a message carries the code of a server certificate that Windows
+/// refused, for its name or for any other reason.
+pub fn os_error_refuses_a_certificate(message: &str) -> bool {
+    os_error_names_another_host(message)
+        || os_error_code(message)
+            .is_some_and(|code| WINDOWS_CERTIFICATE_CODES.contains(&code.cast_unsigned()))
 }
 
 /// An OS error kind that means the connection is gone.
