@@ -7,6 +7,7 @@ import app from '../App.tsx?raw';
 import { LOCAL, REMOTE, fixture, local } from '../components/appTransfers.testkit';
 import aeroDialog from '../components/AeroCryptUnlock.tsx?raw';
 import rcloneDialog from '../components/RcloneCryptUnlock.tsx?raw';
+import { hasActiveTransfers } from './quitApp';
 import { isWithinCryptScope, knownCryptScope, resolveBoundCryptScope } from './cryptScope';
 
 // The backend remembers where a closed encrypted folder is and refuses the
@@ -76,15 +77,22 @@ describe('a lock of the open overlay', () => {
         const shown = { setAeroCryptVaultId: vi.fn(), setRcloneCryptVaultId: vi.fn(), setCryptOverlayOwner: vi.fn(), loadRemoteFiles: vi.fn(async () => undefined) };
         const lockSessionCryptOverlay = vi.fn();
         const logRaw = vi.fn();
-        const notify = { error: vi.fn() };
+        const notify = { error: vi.fn(), info: vi.fn() };
+        // What runs on this connection, as the refs of App.tsx hold it.
+        const running = {
+            activeTransferRef: { current: null as unknown }, batchOperationPendingRef: { current: null as unknown }, transfersInFlightRef: { current: 0 },
+            syncRunnerPendingRef: { current: null as unknown }, aeroSyncBusyRef: { current: false },
+            transferQueue: { hasActiveTransfers: false, hasActiveTransfersNow: () => false },
+            hasActiveTransfer: false, aeroSyncBusy: false,
+        };
         const scope = {
-            invoke, notify, ...shown, lockSessionCryptOverlay, humanLog: { logRaw }, t: (key: string) => key, setTimeout,
+            invoke, notify, ...shown, ...running, hasActiveTransfers, lockSessionCryptOverlay, humanLog: { logRaw }, t: (key: string) => key, setTimeout,
             activeBoundRemoteScope: '/B', activeSessionId: 'a', latestActiveSessionId: () => live.tab, sessions: [{ id: 'a', cryptOverlayKind: 'aerocrypt' }],
             aeroCryptVaultId: 'v', quotaConnectionRef: { current: 1 }, useRef: <T,>(current: T) => ({ current }), overlayBadgeDecrypting: false,
             captureGuiTarget: async (check: () => void) => { check(); return invoke('provider_gui_target_epoch'); }, QueuedTargetChangedError: Error,
         };
         const says = () => [shown.setAeroCryptVaultId, shown.setRcloneCryptVaultId, shown.setCryptOverlayOwner, lockSessionCryptOverlay, logRaw].map((fn) => fn.mock.calls.length);
-        return { state, scope, live, shown, says, notify, lockSessionCryptOverlay };
+        return { state, scope, live, running, shown, says, notify, lockSessionCryptOverlay };
     }
     const press = (source: string, on: ReturnType<typeof page>, then = SETTLE) => run(`${APP_LOCK}\n${source}`, `const answer = press(); ${then}\nreturn answer;`, on.scope);
 
@@ -116,6 +124,41 @@ describe('a lock of the open overlay', () => {
         await press(source, on);
         expect(on.says()).toEqual([0, 0, 0, 0, 0]);
         expect(on.notify.error).toHaveBeenCalledExactlyOnceWith('common.error', 'still in progress');
+    });
+    // Each button is disabled too (CryptOverlayBadge, ContextMenu and the two
+    // dialogs have their tests): this is a transfer that started after the
+    // page was drawn.
+    it.each(all.flatMap(([from, source]) => ([
+        ['a transfer', (on) => { on.running.activeTransferRef.current = {}; }, (on) => { on.running.activeTransferRef.current = null; }],
+        ['a batch', (on) => { on.running.batchOperationPendingRef.current = {}; }, (on) => { on.running.batchOperationPendingRef.current = null; }],
+        ['a single file', (on) => { on.running.transfersInFlightRef.current = 1; }, (on) => { on.running.transfersInFlightRef.current = 0; }],
+        ['the queue', (on) => { on.running.transferQueue.hasActiveTransfersNow = () => true; }, (on) => { on.running.transferQueue.hasActiveTransfersNow = () => false; }],
+        ['a sync', (on) => { on.running.aeroSyncBusyRef.current = true; }, (on) => { on.running.aeroSyncBusyRef.current = false; }],
+    ] as [string, (on: ReturnType<typeof page>) => void, (on: ReturnType<typeof page>) => void][]).map(([what, starts, ends]) => [from, what, source, starts, ends] as const)))('from %s does nothing while %s runs, and locks once it ended', async (_from, _what, source, starts, ends) => {
+        const on = page();
+        starts(on);
+        await press(source, on);
+        expect(on.live.locks).toEqual([]);
+        expect(on.says()).toEqual([0, 0, 0, 0, 0]);
+        expect(on.notify.info).toHaveBeenCalledExactlyOnceWith('transfer.crossProfile.transferInProgress');
+        ends(on);
+        await press(source, on);
+        expect(on.live.locks).toHaveLength(1);
+    });
+    it.each([
+        ['hasActiveTransfer', { hasActiveTransfer: true }],
+        ['the queue', { transferQueue: { hasActiveTransfers: true } }],
+        ['a sync', { aeroSyncBusy: true }],
+    ])('is shown as not possible during %s, everywhere it can be pressed', async (_, during) => {
+        const on = page();
+        const shown = (scope: object) => run(part('  const overlayLockBlocked = ', '  const cryptLockInFlightRef = '), 'return overlayLockBlocked;', scope as Record<string, unknown>);
+        expect(await shown(on.scope)).toBeUndefined();
+        expect(await shown({ ...on.scope, ...during })).toBe('transfer.crossProfile.transferInProgress');
+        expect(app.split('lockBlocked={overlayLockBlocked}')).toHaveLength(4);
+        expect(app.split('<ContextMenu ')[1].split('/>')[0]).toContain('transferRunning={overlayLockBlocked}');
+        const menu = part('  const showCryptBadgeMenu = ', "      if (kind === 'aerocrypt') {");
+        expect(menu).toMatch(/action: \(\) => toggleActiveCryptOverlay\(\),\s+offDuringTransfer: lit,/);
+        expect(menu).toMatch(/action: \(\) => void hardLockActiveCryptOverlay\(\),\s+offDuringTransfer: true,/);
     });
     it('pressed twice asks once', async () => {
         const on = page();

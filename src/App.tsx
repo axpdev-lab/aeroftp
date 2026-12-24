@@ -256,6 +256,7 @@ import { forgetSiteSession } from './components/SiteCommand/siteSessionMemory';
 import { siteCommandAvailable, type SiteCommandReport } from './components/SiteCommand/siteCommand';
 import { ToastContainer, useToast } from './components/Toast';
 import { ContextMenu, useContextMenu, ContextMenuItem } from './components/ContextMenu';
+import { CryptOverlayBadge } from './components/CryptOverlayBadge';
 import { useAeroShareEnabled } from './hooks/useAeroShareEnabled';
 import { openAeroShareDialog, openAeroShareSend } from './utils/aeroShare';
 import { AeroShareHub } from './components/AeroShare/AeroShareHub';
@@ -5191,6 +5192,11 @@ const App: React.FC = () => {
     openAdHocCryptUnlock(kind, sess?.cryptOverlayScope ?? currentRemotePath);
   };
 
+  // While a transfer runs on this connection the overlay is not locked by
+  // hand: the transfer is finished or stopped first. The sync of AeroCloud
+  // and the copies between local folders do not use this connection.
+  const overlayLockBlocked = hasActiveTransfer || transferQueue.hasActiveTransfers || aeroSyncBusy
+    ? t('transfer.crossProfile.transferInProgress') : undefined;
   // Closes the overlay of this connection with `command`. The badge, the tab
   // and the Activity Log say it is locked once the backend has done it: it can
   // give up after a wait, with the keys still in memory. False then, with the
@@ -5198,6 +5204,17 @@ const App: React.FC = () => {
   const cryptLockInFlightRef = useRef(false);
   const lockCryptOverlay = async (command: string, args: Record<string, unknown> = {}): Promise<boolean> => {
     if (cryptLockInFlightRef.current) return false;
+    // Asked again at the click: one may have started since the page was drawn.
+    if (hasActiveTransfers({
+      activeTransfer: activeTransferRef.current,
+      batchPending: batchOperationPendingRef.current,
+      inFlight: transfersInFlightRef.current,
+      queueActive: transferQueue.hasActiveTransfersNow(),
+      syncRunning: Boolean(syncRunnerPendingRef.current) || aeroSyncBusyRef.current,
+    })) {
+      notify.info(t('transfer.crossProfile.transferInProgress'));
+      return false;
+    }
     cryptLockInFlightRef.current = true;
     const sessionId = activeSessionId;
     const connection = quotaConnectionRef.current;
@@ -5248,6 +5265,7 @@ const App: React.FC = () => {
           label: lit ? t('aerocrypt.lock') : t('aerocrypt.unlock'),
           icon: <Lock size={14} />,
           action: () => toggleActiveCryptOverlay(),
+          offDuringTransfer: lit,
         },
       ];
       // Explicit hard lock: wipe the cached key from memory now, so the next
@@ -5257,6 +5275,7 @@ const App: React.FC = () => {
         label: t('aerocrypt.hardLock'),
         icon: <Lock size={14} />,
         action: () => void hardLockActiveCryptOverlay(),
+        offDuringTransfer: true,
         divider: true,
       });
       if (kind === 'aerocrypt') {
@@ -22102,7 +22121,7 @@ const App: React.FC = () => {
             }
           }}
         />
-        {contextMenu.state.visible && <ContextMenu x={contextMenu.state.x} y={contextMenu.state.y} items={contextMenu.state.items} onClose={contextMenu.hide} />}
+        {contextMenu.state.visible && <ContextMenu x={contextMenu.state.x} y={contextMenu.state.y} items={contextMenu.state.items} transferRunning={overlayLockBlocked} onClose={contextMenu.hide} />}
         {settings.showTransferProgress !== false && (
           <TransferToastContainer
             onToggleQueue={transferQueue.items.length > 0 ? transferQueue.toggle : undefined}
@@ -22890,6 +22909,7 @@ const App: React.FC = () => {
               saltForm: details.saltForm,
             })}
             onLocked={hardLockActiveCryptOverlay}
+            lockBlocked={overlayLockBlocked}
           />
         )}
         {showAeroCryptUnlock && (
@@ -22910,6 +22930,7 @@ const App: React.FC = () => {
               useDefaultSalt: details.useDefaultSalt || null,
             })}
             onLocked={hardLockActiveCryptOverlay}
+            lockBlocked={overlayLockBlocked}
           />
         )}
         {badgeRecoveryKit && (
@@ -24430,51 +24451,15 @@ const App: React.FC = () => {
                         Overlays Path (where names encrypt/decrypt). When the cwd
                         is outside the scope we swap it for an 'Overlays Path' nav
                         button below that jumps back into the encrypted anchor. */}
-                    {overlayBadgeKind && overlayInScope && (() => {
-                      const isAero = overlayBadgeKind === 'aerocrypt';
-                      const label = isAero ? 'AEROCRYPT' : 'RCLONE CRYPT';
-                      const litCls = isAero
-                        ? 'bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-500 border-emerald-500/30'
-                        : 'bg-blue-500/20 hover:bg-blue-500/30 text-blue-500 border-blue-500/30';
-                      const greyCls = 'bg-gray-400/15 text-gray-400 border-gray-400/30';
-                      // CWP-20B 'outside': overlay unlocked but the current path is
-                      // outside its bound scope, i.e. this folder is plaintext.
-                      // Amber dim distinguishes it from 'locked' (vault locked).
-                      const outsideCls = 'bg-amber-500/15 text-amber-500 border-amber-500/30';
-                      const stateCls = overlayBadgeState === 'active'
-                        ? `${litCls} cursor-pointer`
-                        : overlayBadgeState === 'decrypting'
-                          ? `${greyCls} animate-pulse cursor-wait`
-                          : overlayBadgeState === 'outside'
-                            ? `${outsideCls} hover:bg-amber-500/25 cursor-pointer`
-                            : `${greyCls} hover:bg-gray-400/25 cursor-pointer`;
-                      const iconCls = overlayBadgeState === 'active'
-                        ? (isAero ? 'text-emerald-400' : 'text-blue-400')
-                        : overlayBadgeState === 'outside'
-                          ? 'text-amber-500'
-                          : 'text-gray-400';
-                      const title = overlayBadgeState === 'active'
-                        ? `${label} · ${t('aerocrypt.lock')}`
-                        : overlayBadgeState === 'decrypting'
-                          ? `${label} · …`
-                          : overlayBadgeState === 'outside'
-                            ? `${label} · ${t('aerocrypt.outsideScope')}`
-                            : `${label} · ${t('aerocrypt.unlock')}`;
-                      return (
-                        <button
-                          type="button"
-                          disabled={overlayBadgeState === 'decrypting'}
-                          onClick={toggleActiveCryptOverlay}
-                          onContextMenu={showCryptBadgeMenu}
-                          className={`flex-shrink-0 inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold border transition-colors ${stateCls}`}
-                          title={title}
-                          aria-label={title}
-                        >
-                          <Lock size={11} className={iconCls} />
-                          {label}
-                        </button>
-                      );
-                    })()}
+                    {overlayBadgeKind && overlayInScope && (
+                      <CryptOverlayBadge
+                        kind={overlayBadgeKind}
+                        state={overlayBadgeState}
+                        lockBlocked={overlayLockBlocked}
+                        onToggle={toggleActiveCryptOverlay}
+                        onMenu={showCryptBadgeMenu}
+                      />
+                    )}
                     {/* EF-02: overlay armed but the cwd is OUTSIDE the Overlays
                         Path — offer a one-click jump into the encrypted anchor
                         (crypt-aware nav, mirroring the BreadcrumbBar onNavigate

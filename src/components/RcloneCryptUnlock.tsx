@@ -32,6 +32,8 @@ interface RcloneCryptUnlockProps {
     }) => Promise<void>;
     /** Closes the overlay; false when it is still open (App has shown why). */
     onLocked?: () => Promise<boolean>;
+    /** Why the overlay cannot be locked now: a transfer is using it. */
+    lockBlocked?: string;
     activeVaultId?: string | null;
     /** Absolute folder the overlay is opened at, `/` for the remote root. */
     scope: string;
@@ -49,7 +51,7 @@ interface RcloneCryptCreatedVault extends RcloneCryptVaultInfo {
     root: string;
 }
 
-export const RcloneCryptUnlock: React.FC<RcloneCryptUnlockProps> = ({ onClose, onUnlocked, onLocked, activeVaultId, scope, bound = false }) => {
+export const RcloneCryptUnlock: React.FC<RcloneCryptUnlockProps> = ({ onClose, onUnlocked, onLocked, lockBlocked, activeVaultId, scope, bound = false }) => {
     const t = useTranslation();
     const [mode, setMode] = useState<'open' | 'create'>('open');
     // The folder the overlay is applied at: the dialog's, then the one a Create
@@ -524,7 +526,8 @@ export const RcloneCryptUnlock: React.FC<RcloneCryptUnlockProps> = ({ onClose, o
 
                             <button
                                 onClick={handleLock}
-                                disabled={loading}
+                                disabled={loading || !!lockBlocked}
+                                title={lockBlocked}
                                 className="w-full disabled:opacity-50 flex items-center justify-center gap-2 px-4 py-2 border border-red-300 dark:border-red-700 text-red-600 dark:text-red-400 rounded hover:bg-red-50 dark:hover:bg-red-900/30"
                             >
                                 <Lock className="w-4 h-4" />

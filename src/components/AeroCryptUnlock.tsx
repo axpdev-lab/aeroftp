@@ -47,6 +47,8 @@ interface AeroCryptUnlockProps {
     }) => Promise<void>;
     /** Closes the overlay; false when it is still open (App has shown why). */
     onLocked?: () => Promise<boolean>;
+    /** Why the overlay cannot be locked now: a transfer is using it. */
+    lockBlocked?: string;
     activeVaultId?: string | null;
     /** Saved profile id, only when the dialog unlocks that profile's binding. Enables offline kit + keystore backfill. */
     profileId?: string | null;
@@ -94,6 +96,7 @@ export const AeroCryptUnlock: React.FC<AeroCryptUnlockProps> = ({
     onClose,
     onUnlocked,
     onLocked,
+    lockBlocked,
     activeVaultId,
     profileId,
     scope,
@@ -976,7 +979,8 @@ export const AeroCryptUnlock: React.FC<AeroCryptUnlockProps> = ({
 
                             <button
                                 onClick={handleLock}
-                                disabled={loading}
+                                disabled={loading || !!lockBlocked}
+                                title={lockBlocked}
                                 className="w-full disabled:opacity-50 flex items-center justify-center gap-2 px-4 py-2 border border-red-300 dark:border-red-700 text-red-600 dark:text-red-400 rounded hover:bg-red-50 dark:hover:bg-red-900/30"
                             >
                                 <Lock className="w-4 h-4" />
