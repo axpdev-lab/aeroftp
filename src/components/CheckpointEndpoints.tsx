@@ -2,11 +2,12 @@
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
 import * as React from 'react';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useState, useSyncExternalStore } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { Trash2, RefreshCw } from 'lucide-react';
 import { useTranslation } from '../i18n';
 import { logger } from '../utils/logger';
+import { accountChangeGeneration, subscribeAccountChanges } from '../utils/userPartitions';
 
 interface CheckpointEndpoint {
     provider: string;
@@ -48,7 +49,7 @@ export function describeEndpoint(row: CheckpointEndpoint, unknownS3: string): { 
  * The listing is not decoration: the backend matches all four identity values
  * exactly, so showing them is the only way a person can supply them.
  */
-export const CheckpointEndpoints: React.FC = () => {
+const EndpointList: React.FC = () => {
     const t = useTranslation();
     const [rows, setRows] = useState<CheckpointEndpoint[] | null>(null);
     const [error, setError] = useState<string | null>(null);
@@ -179,4 +180,11 @@ export const CheckpointEndpoints: React.FC = () => {
             )}
         </div>
     );
+};
+
+/** The names are those of the active account's profiles: a new list for each
+ *  account, so neither the names shown nor a read under way outlive a switch. */
+export const CheckpointEndpoints: React.FC = () => {
+    const account = useSyncExternalStore(subscribeAccountChanges, accountChangeGeneration);
+    return <EndpointList key={account} />;
 };

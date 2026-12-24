@@ -97,5 +97,11 @@ describe('clipboard writes', () => {
         expect(code).toContain('spawn_blocking(move || copy_to_clipboard_blocking(text))\n        .await');
         expect(code.match(/\bset_text\(|\.text\(/g)).toHaveLength(1);
         expect(code).not.toMatch(/thread::|\btokio::spawn\(|\.wait\(/);
+        // The clipboard outlives the call: on X11 the text goes with its last one.
+        expect(code).toMatch(/\bstatic CLIPBOARD: std::sync::Mutex<Option<arboard::Clipboard>>/);
+        expect(code.match(/Clipboard::new\(\)/g)).toHaveLength(1);
+        expect(code).toMatch(/Some\(clipboard\) => clipboard,\s*None => kept\.insert\(\s*arboard::Clipboard::new\(\)/);
+        expect(code.match(/\*kept = None;/g)).toHaveLength(1);
+        expect(code).toMatch(/if written\.is_err\(\) \{\s*\*kept = None;/);
     });
 });

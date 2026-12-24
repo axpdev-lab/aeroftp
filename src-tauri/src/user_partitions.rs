@@ -12551,7 +12551,10 @@ pub fn read_profiles_without_unlocking(
     store: &CredentialStore,
     user: Option<&str>,
 ) -> Result<Vec<Value>, String> {
-    let db_path = cli_db_path()?;
+    // Not `cli_db_path`, which first merges a legacy config folder still pending.
+    let db_path = crate::portable::aeroftp_data_root()
+        .ok_or_else(|| "Cannot resolve AeroFTP config directory".to_string())?
+        .join(DB_FILENAME);
     let has_db = db_path
         .try_exists()
         .map_err(|e| format!("Find user partitions DB: {e}"))?;
@@ -16224,6 +16227,51 @@ mod tests {
         assert_eq!(names(), Some(vec!["Photos".to_string()]));
         clear_user_session();
         drop(store);
+    }
+
+    /// An installed build that has still to merge the config folder of an older
+    /// one: the resume list and its passive reads leave that for a later
+    /// command, with and without an accounts database.
+    #[test]
+    fn a_passive_profile_read_leaves_a_pending_config_merge_alone() {
+        struct Pending;
+        impl Drop for Pending {
+            fn drop(&mut self) {
+                crate::portable::set_test_pending_legacy(None);
+            }
+        }
+        let (_env, _guard, _root, _tmp, store, conn, _key, _legacy) =
+            atomic_save_fixture("pending-merge-pass");
+        store
+            .store(
+                "config_server_profiles",
+                r#"[{"id":"srv_l","name":"Legacy"}]"#,
+            )
+            .unwrap();
+        let old = tempfile::tempdir().unwrap();
+        std::fs::write(old.path().join("old-settings.json"), "{}").unwrap();
+        let folder = crate::portable::aeroftp_data_root().unwrap();
+        let _pending = Pending;
+        crate::portable::set_test_pending_legacy(Some(old.path().to_path_buf()));
+        let merged = || {
+            folder.join("old-settings.json").exists()
+                || folder.join(".legacy-config-merged").exists()
+        };
+
+        let list = || {
+            read_profiles_without_unlocking(&store, None).unwrap();
+            crate::transfer_dag::commands::checkpoint_endpoints_blocking().unwrap();
+            assert!(crate::credential_store::CredentialStore::vault_exists());
+            assert!(!merged(), "a read merged the older config folder");
+        };
+        list();
+        drop(conn);
+        std::fs::remove_file(folder.join(DB_FILENAME)).unwrap();
+        list();
+
+        // The same folder is merged by the path an ordinary command takes.
+        cli_db_path().unwrap();
+        assert!(merged());
     }
 
     /// Before the first move to accounts the legacy list is the user's own and

@@ -1927,7 +1927,8 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ isOpen, isAppLocke
                                         the documented escape from that cap. It reached only the CLI
                                         until now, so a GUI user could watch the cap drop their
                                         oldest resumable transfer with nothing to clear instead. */}
-                                    <CheckpointEndpoints />
+                                    {/* Not under the lock screen: it names the saved profiles of the account. */}
+                                    {!isAppLocked && <CheckpointEndpoints />}
                                 </div>
                             )}
 
@@ -3644,6 +3645,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ isOpen, isAppLocke
                                                                     }
                                                                     setKeystoreImporting(true);
                                                                     setKeystoreImportProgress(null);
+                                                                    const importedLoad = keystoreLoadRef.current;
 
                                                                     try {
                                                                         clearKeystoreImportProgressListener();
@@ -3821,10 +3823,12 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ isOpen, isAppLocke
                                                                             return;
                                                                         }
 
-                                                                        // Reset import state
-                                                                        setKeystoreMetadata(null);
-                                                                        setKeystoreImportFilePath(null);
-                                                                        setKeystoreImportPassword('');
+                                                                        // Reset import state, unless another file was asked for meanwhile
+                                                                        if (importedLoad === keystoreLoadRef.current) {
+                                                                            setKeystoreMetadata(null);
+                                                                            setKeystoreImportFilePath(null);
+                                                                            setKeystoreImportPassword('');
+                                                                        }
                                                                     } catch (err) {
                                                                         const errStr = String(err);
                                                                         if (errStr.includes('Invalid password') || errStr.includes('decrypt')) {

@@ -53,6 +53,10 @@ const LOAD_FILE = (await transformWithOxc(
     'panel.ts',
 )).code;
 
+/** The start and the end of an import that succeeds, without what it does in between. */
+const IMPORT_STARTS = between(PANEL, 'setKeystoreImporting(true);', 'try {');
+const IMPORT_ENDS = between(PANEL, '// Reset import state', '} catch');
+
 /** App's request state and an open panel that follows it. */
 const settings = () => {
     const app: State = { settingsRequest: 0 };
@@ -95,6 +99,11 @@ const settings = () => {
         /** The file button of the panel, and its Cancel. */
         pick: (path: string) => load(path).then(render),
         cancel: () => { Object.assign(panel, { keystoreMetadata: null, keystoreImportFilePath: null, keystoreImportPassword: '' }); render(); },
+        /** The Import button; what it returns runs when the import is done. */
+        startImport: () => {
+            const end = run(`${IMPORT_STARTS}\nreturn () => {//${IMPORT_ENDS}\n};`, panel) as () => void;
+            return () => { end(); render(); };
+        },
         ask: (target: State) => {
             app.target = target;
             run(opener.slice(opener.indexOf('}) => {') + '}) => {'.length), app);
@@ -183,9 +192,33 @@ describe('a request to open Settings', () => {
         expect(form()).toEqual(['/b', '/b', '']);
     });
 
+    it('for another file is not undone by an import that ends later', async () => {
+        const { ask, settle, pick, startImport, form } = settings();
+        await pick('/b');
+        const finished = startImport();
+        ask({ keystorePath: '/a' });
+        await settle();
+        finished();
+        expect(form()).toEqual(['/a', '/a', '']);
+    });
+
+    it('leaves the form to be cleared by an import nothing followed', async () => {
+        const { panel, pick, startImport, form } = settings();
+        await pick('/b');
+        panel.keystoreImportPassword = 'typed-for-b';
+        startImport()();
+        expect(form()).toEqual([null, null, '']);
+    });
+
     it('brings the provider of the request to the front again', () => {
         expect(PANEL).toContain('<SettingsOAuthApps key={`${initialOAuthProvider}:${openRequest}`} openFor={initialOAuthProvider}');
         expect(APP).toContain('openRequest={settingsRequest}');
+    });
+
+    it('shows the resume records, which name saved profiles, only while unlocked', () => {
+        expect(PANEL.match(/<CheckpointEndpoints\b/g)).toHaveLength(1);
+        expect(PANEL).toContain('{!isAppLocked && <CheckpointEndpoints />}');
+        expect(APP).toContain("isAppLocked={isAppLocked || accountLockState === 'needed'}");
     });
 
     it('goes through the one opener that counts it', () => {

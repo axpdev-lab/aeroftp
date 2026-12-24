@@ -768,8 +768,10 @@ describe('saved profile write rejection in production handlers', () => {
     it('failed import persistence retains import input and reports the failure', async () => {
         const f = fixture();
         const start = settingsSource.indexOf('                                                                        try {', settingsSource.indexOf('// The restore stored the list in the active account'));
-        const end = settingsSource.indexOf("setKeystoreImportPassword('');", start) + "setKeystoreImportPassword('');".length;
+        const end = settingsSource.indexOf('} catch', settingsSource.indexOf('// Reset import state', start));
+        expect(settingsSource.slice(start, end)).toContain("setKeystoreImportPassword('');");
         Object.assign(f.context, {
+            importedLoad: 1, keystoreLoadRef: { current: 1 },
             result: { profilesAfterDecisions: f.servers }, setKeystoreMessage: vi.fn(), onServersChanged: vi.fn(),
             setKeystoreMetadata: vi.fn(), setKeystoreImportFilePath: vi.fn(), setKeystoreImportPassword: vi.fn(), setKeystoreImportResult: vi.fn(),
             reloadRestoredServerProfilesWithAccount: vi.fn(async () => { throw new Error('the partition could not be read'); }), setServersAccountId: vi.fn(),

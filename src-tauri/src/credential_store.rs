@@ -1697,20 +1697,7 @@ impl CredentialStore {
     }
 
     pub fn unlock_auto_keyring_with_totp(totp_code: Option<&str>) -> Result<(), CredentialError> {
-        Self::unlock_auto_with_totp(Self::verify_auto_keyring()?, totp_code)
-    }
-
-    /// [`Self::unlock_auto_keyring_with_totp`] after [`Self::init_to_read`]. A
-    /// code that is given, right or wrong, is still recorded in the vault: it
-    /// opens only once, and wrong ones count toward the lockout.
-    pub fn unlock_to_read_with_totp(totp_code: Option<&str>) -> Result<(), CredentialError> {
-        Self::unlock_auto_with_totp(Self::verify_auto_to_read()?, totp_code)
-    }
-
-    fn unlock_auto_with_totp(
-        (vault_path, mut vault_key): (PathBuf, [u8; 32]),
-        totp_code: Option<&str>,
-    ) -> Result<(), CredentialError> {
+        let (vault_path, mut vault_key) = Self::verify_auto_keyring()?;
         if let Some(secret) = Self::totp_secret_with_key(&vault_path, &vault_key)?
             .as_deref()
             .filter(|s| !s.is_empty())

@@ -9,6 +9,7 @@ const invoke = vi.hoisted(() => vi.fn());
 vi.mock('@tauri-apps/api/core', () => ({ invoke }));
 vi.mock('../i18n', () => ({ useTranslation: () => (key: string) => key }));
 import { CheckpointEndpoints } from './CheckpointEndpoints';
+import { unlockUser } from '../utils/userPartitions';
 import en from '../i18n/locales/en.json';
 
 const HOST = '5b50f5ad'.padEnd(64, 'a');
@@ -67,6 +68,27 @@ describe('the resume records list', () => {
             ['drime', 'DrimeCloud'],
             ['nas.example.com', 'WebDav · webdavs · me'],
         ]);
+    });
+
+    it('after a change of account names nothing of the account before, even if its read ends later', async () => {
+        await show(s3);
+        const reads: ((rows: object[]) => void)[] = [];
+        let unlocked = (_status: object) => {};
+        invoke.mockImplementation((command: string) => new Promise(done => {
+            if (command === 'checkpoint_endpoints') reads.push(done);
+            else unlocked = done;
+        }));
+        let switching: Promise<unknown> = Promise.resolve();
+        // An account without a password: the app is never locked in between.
+        await act(async () => { switching = unlockUser(2, null); });
+        expect(host.textContent).not.toContain('Photos');
+        await act(async () => { unlocked({}); await switching; });
+        const [during, after] = reads;
+        expect(reads).toHaveLength(2);
+        await act(async () => { after([{ ...s3, profileNames: ['Other account'] }]); });
+        await act(async () => { during([s3]); });
+        expect(host.textContent).toContain('Other account');
+        expect(host.textContent).not.toContain('Photos');
     });
 
     it('tells apart two rows of one profile, and forgets the one chosen', async () => {

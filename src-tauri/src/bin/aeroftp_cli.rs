@@ -14704,42 +14704,13 @@ fn unlock_with_master_and_totp(password: &str, asking: Asking) -> Result<(), Str
     }
 }
 
-/// How the vault is opened: as every command does, which also moves a key
-/// still kept on disk to the system keyring, or changing nothing.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Opening {
-    Ordinary,
-    ToRead,
-}
-
-impl Opening {
-    fn init(self) -> Result<String, ftp_client_gui_lib::credential_store::CredentialError> {
-        use ftp_client_gui_lib::credential_store::CredentialStore;
-        match self {
-            Opening::Ordinary => CredentialStore::init(),
-            Opening::ToRead => CredentialStore::init_to_read(),
-        }
-    }
-
-    fn unlock_with_totp(
-        self,
-        code: Option<&str>,
-    ) -> Result<(), ftp_client_gui_lib::credential_store::CredentialError> {
-        use ftp_client_gui_lib::credential_store::CredentialStore;
-        match self {
-            Opening::Ordinary => CredentialStore::unlock_auto_keyring_with_totp(code),
-            Opening::ToRead => CredentialStore::unlock_to_read_with_totp(code),
-        }
-    }
-}
-
-fn unlock_auto_keyring_with_totp(asking: Asking, opening: Opening) -> Result<(), String> {
-    use ftp_client_gui_lib::credential_store::CredentialError;
+fn unlock_auto_keyring_with_totp(asking: Asking) -> Result<(), String> {
+    use ftp_client_gui_lib::credential_store::{CredentialError, CredentialStore};
 
     let totp_env = std::env::var("AEROFTP_TOTP_CODE").ok();
     let env_code = totp_env.as_deref().map(str::trim).filter(|c| !c.is_empty());
 
-    match opening.unlock_with_totp(env_code) {
+    match CredentialStore::unlock_auto_keyring_with_totp(env_code) {
         Err(CredentialError::TotpRequired) if asking.at_terminal() => {
             eprint!("Two-factor code: ");
             let _ = io::stderr().flush();
@@ -14748,8 +14719,7 @@ fn unlock_auto_keyring_with_totp(asking: Asking, opening: Opening) -> Result<(),
                 .read_line(&mut line)
                 .map_err(|e| format!("Failed to read 2FA code: {}", e))?;
             let mut code = line.trim().to_string();
-            let result = opening
-                .unlock_with_totp(Some(code.as_str()))
+            let result = CredentialStore::unlock_auto_keyring_with_totp(Some(code.as_str()))
                 .map_err(|e| format!("Failed to unlock vault: {}", e));
             code.zeroize();
             result
@@ -14789,9 +14759,9 @@ fn open_vault_without_asking(
 /// [`open_vault_without_asking`] for a command that only reads: a computer
 /// with no vault is left without one, the vault, its key file and the system
 /// keyring stay as they are, and the accounts database is not created,
-/// upgraded or migrated. One write to the vault remains: a second-factor code
-/// that is given, right or wrong, is recorded as at any other opening, so that
-/// a code opens only once and wrong ones count toward the lockout.
+/// upgraded or migrated. A vault with a second factor stays closed, also when
+/// `AEROFTP_TOTP_CODE` is set: a code opens once, and that one is for the
+/// command the caller gave it for.
 fn open_vault_to_read(
     cli: &Cli,
 ) -> Result<ftp_client_gui_lib::credential_store::CredentialStore, String> {
@@ -14799,9 +14769,37 @@ fn open_vault_to_read(
     if !CredentialStore::vault_exists() {
         return Err("there is no vault on this computer".to_string());
     }
-    vault_once(CredentialStore::from_cache, || {
-        unlock_vault(cli, Asking::Never, Opening::ToRead)
+    vault_once(CredentialStore::from_cache, || unlock_vault_to_read(cli))
+}
+
+fn unlock_vault_to_read(cli: &Cli) -> Result<(), String> {
+    use ftp_client_gui_lib::credential_store::{CredentialError, CredentialStore};
+    let opened = match CredentialStore::init_to_read() {
+        Ok(status) if status == "MASTER_PASSWORD_REQUIRED" => {
+            let Some(password) = cli.master_password.as_deref() else {
+                return Err(VAULT_LOCKED.to_string());
+            };
+            warn_of_master_password_argument();
+            CredentialStore::unlock_with_master(password, None)
+        }
+        Ok(status) if status == "2FA_REQUIRED" => Err(CredentialError::TotpRequired),
+        Ok(_) => Ok(()),
+        Err(e) => return Err(format!("Failed to open vault: {e}")),
+    };
+    opened.map_err(|e| match e {
+        CredentialError::TotpRequired => {
+            "the vault has a second factor, and listing does not use a code".to_string()
+        }
+        e => format!("Failed to unlock vault: {e}"),
     })
+}
+
+const VAULT_LOCKED: &str = "Vault is locked. Use --master-password or set AEROFTP_MASTER_PASSWORD";
+
+fn warn_of_master_password_argument() {
+    if std::env::var("AEROFTP_MASTER_PASSWORD").is_err() {
+        eprintln!("Warning: --master-password on command line is visible in process list. Use AEROFTP_MASTER_PASSWORD env var instead.");
+    }
 }
 
 fn open_vault_asking(
@@ -14810,9 +14808,7 @@ fn open_vault_asking(
 ) -> Result<ftp_client_gui_lib::credential_store::CredentialStore, String> {
     use ftp_client_gui_lib::credential_store::CredentialStore;
 
-    let store = vault_once(CredentialStore::from_cache, || {
-        unlock_vault(cli, asking, Opening::Ordinary)
-    })?;
+    let store = vault_once(CredentialStore::from_cache, || unlock_vault(cli, asking))?;
 
     // MU-3: run partition migration eagerly so `cli.user` can be resolved
     // by the per-command unlock helper. Resolve+unlock is intentionally
@@ -14825,17 +14821,16 @@ fn open_vault_asking(
 /// Opens the vault: `init` (auto mode unlocks by itself), else the master
 /// password and the second factor when the vault asks for them, prompting
 /// for either only when `asking` allows it.
-fn unlock_vault(cli: &Cli, asking: Asking, opening: Opening) -> Result<(), String> {
+fn unlock_vault(cli: &Cli, asking: Asking) -> Result<(), String> {
+    use ftp_client_gui_lib::credential_store::CredentialStore;
     // Try to init vault (auto mode unlocks automatically)
-    match opening.init() {
+    match CredentialStore::init() {
         Ok(status) if status == "MASTER_PASSWORD_REQUIRED" => {
             // Need master password
             // WARNING: --master-password flag is visible in /proc/*/cmdline and `ps` output.
             // Prefer AEROFTP_MASTER_PASSWORD env var or interactive prompt (rpassword).
             if let Some(ref mp) = cli.master_password {
-                if std::env::var("AEROFTP_MASTER_PASSWORD").is_err() {
-                    eprintln!("Warning: --master-password on command line is visible in process list. Use AEROFTP_MASTER_PASSWORD env var instead.");
-                }
+                warn_of_master_password_argument();
                 // VER-006: Clone to allow zeroization after use (original in Cli struct cannot be mutated)
                 let mut mp_copy = mp.clone();
                 // 2FA code comes from AEROFTP_TOTP_CODE, or an interactive
@@ -14853,14 +14848,11 @@ fn unlock_vault(cli: &Cli, asking: Asking, opening: Opening) -> Result<(), Strin
                 mp.zeroize();
                 result?;
             } else {
-                return Err(
-                    "Vault is locked. Use --master-password or set AEROFTP_MASTER_PASSWORD"
-                        .to_string(),
-                );
+                return Err(VAULT_LOCKED.to_string());
             }
         }
         Ok(status) if status == "2FA_REQUIRED" => {
-            unlock_auto_keyring_with_totp(asking, opening)?;
+            unlock_auto_keyring_with_totp(asking)?;
         }
         Ok(_) => {} // Auto mode - already open
         Err(e) => return Err(format!("Failed to open vault: {}", e)),
@@ -57549,16 +57541,33 @@ fn cmd_checkpoints_list(cli: &Cli, format: OutputFormat) -> i32 {
         "PROVIDER", "PROTOCOL", "HOST", "ACCOUNT", "RECORDS"
     );
     for (id, count, _) in &endpoints {
-        let profile = names
-            .as_ref()
-            .map(|names| checkpoint_profiles(cli, names, id))
-            .unwrap_or_default();
-        println!(
-            "{:<14} {:<10} {:<28} {:<24} {:>7}  {}",
-            id.provider, id.protocol, id.host, id.account, count, profile
-        );
+        println!("{}", checkpoint_row(cli, names.as_ref(), id, *count));
     }
     0
+}
+
+/// One line of the table. Any of its texts can come from a server or a saved
+/// profile: control characters are taken out, so that none can move the cursor
+/// or hide a row. The JSON output has them as they are.
+fn checkpoint_row(
+    cli: &Cli,
+    names: Option<&ftp_client_gui_lib::transfer_dag::endpoint_names::S3EndpointNames>,
+    id: &ftp_client_gui_lib::transfer_dag::CheckpointDestinationIdentity,
+    count: usize,
+) -> String {
+    let shown = |text: &str| sanitize_filename(text).replace('\t', " ");
+    let profile = names
+        .map(|names| checkpoint_profiles(cli, names, id))
+        .unwrap_or_default();
+    format!(
+        "{:<14} {:<10} {:<28} {:<24} {:>7}  {}",
+        shown(&id.provider),
+        shown(&id.protocol),
+        shown(&id.host),
+        shown(&id.account),
+        count,
+        shown(&profile)
+    )
 }
 
 /// What the PROFILE column says of a row. Only one account is searched, and it
@@ -93637,7 +93646,7 @@ mod tests {
             let active = up::cli_get_active_user(&store).unwrap().unwrap();
             let second = up::cli_create_user(&store, "Second", None, None, None).unwrap();
             up::cli_set_active_user(&store, active.id).unwrap();
-            let photos = serde_json::json!({"id": "srv_p", "name": "Photos", "protocol": "s3",
+            let photos = serde_json::json!({"id": "srv_p", "name": "Pho\u{1b}[2K\rtos", "protocol": "s3",
                 "username": "KEY-A",
                 "options": {"endpoint": "https://minio.example.com:9000", "bucket": "one"}});
             up::cli_replace_server_profiles_for_user(&store, second.id, &[photos]).unwrap();
@@ -93668,7 +93677,13 @@ mod tests {
             let shown = |cli: &Cli| {
                 let profiles = profiles_to_name_checkpoints(cli).unwrap();
                 let names = dag::endpoint_names::S3EndpointNames::resolve([&id], &profiles);
-                checkpoint_profiles(cli, &names, &id)
+                assert_eq!(
+                    names.of(&id).is_empty(),
+                    cli.user.as_deref() != Some("Second")
+                );
+                let row = checkpoint_row(cli, Some(&names), &id, 1);
+                let (_, profile) = row.split_once("      1  ").unwrap();
+                profile.to_string()
             };
             assert_eq!(
                 shown(&cli),
@@ -93768,6 +93783,109 @@ mod tests {
                 assert!(std::fs::read(folder.join("vault.key")).unwrap() == key);
             },
         );
+    }
+
+    /// A vault with a second factor, opened by itself or by a master password:
+    /// listing reads no names and leaves the code in the environment unused.
+    /// The command it was given for can still open the vault with it, and a
+    /// wrong one is not counted.
+    #[test]
+    fn checkpoints_list_does_not_use_a_second_factor_code() {
+        in_checkpoint_list_child("checkpoints_list_does_not_use_a_second_factor_code", || {
+            use ftp_client_gui_lib::credential_store::CredentialStore;
+            use ftp_client_gui_lib::user_partitions as up;
+            const SECRET: &[u8] = b"twenty-byte-secret!!";
+            const PASSWORD: &str = "listing-master-password";
+            let folder = up::cli_db_path().unwrap().parent().unwrap().to_path_buf();
+            std::fs::create_dir_all(&folder).unwrap();
+            let key_file = [&b"AEROVKEY\x02\x00"[..], &[29u8; 64], &[0, 0]].concat();
+            std::fs::write(folder.join("vault.key"), &key_file).unwrap();
+            CredentialStore::unlock_auto_keyring_with_totp(None).unwrap();
+            CredentialStore::from_cache()
+                .unwrap()
+                .store(
+                    "config_server_profiles",
+                    r#"[{"id":"srv","name":"Photos"}]"#,
+                )
+                .unwrap();
+            CredentialStore::lock();
+
+            // The second factor, stored as Settings stores it.
+            let encoded = totp_rs::Secret::Raw(SECRET.to_vec())
+                .to_encoded()
+                .to_string();
+            let mut key = [0u8; 32];
+            hkdf::Hkdf::<sha2::Sha256>::new(None, &[29u8; 64])
+                .expand(b"aeroftp-vault-v2", &mut key)
+                .unwrap();
+            let nonce = [7u8; 12];
+            let data = {
+                use aes_gcm::{aead::Aead, KeyInit};
+                aes_gcm::Aes256Gcm::new(&key.into())
+                    .encrypt(&nonce.into(), encoded.as_bytes())
+                    .unwrap()
+            };
+            let path = folder.join("vault.db");
+            let mut vault: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            vault["entries"]["totp_secret"] =
+                serde_json::json!({"nonce": nonce.to_vec(), "data": data});
+            std::fs::write(&path, serde_json::to_vec(&vault).unwrap()).unwrap();
+            let code = totp_rs::TOTP::new(
+                totp_rs::Algorithm::SHA1,
+                6,
+                1,
+                30,
+                SECRET.to_vec(),
+                None,
+                "test".into(),
+            )
+            .unwrap()
+            .generate_current()
+            .unwrap();
+            let wrong = if code == "000000" { "111111" } else { "000000" };
+
+            let mut cli = checkpoint_list_cli();
+            for master in [false, true] {
+                if master {
+                    CredentialStore::enable_master_password(PASSWORD).unwrap();
+                    CredentialStore::lock();
+                    cli.master_password = Some(PASSWORD.into());
+                }
+                let files = || {
+                    ["vault.key", "vault.db"].map(|name| std::fs::read(folder.join(name)).unwrap())
+                };
+                let before = files();
+                for given in [code.as_str(), wrong] {
+                    std::env::set_var("AEROFTP_TOTP_CODE", given);
+                    let error = profiles_to_name_checkpoints(&cli).unwrap_err();
+                    assert!(error.contains("second factor"), "{master} {error}");
+                    assert!(CredentialStore::from_cache().is_none());
+                    assert!(before == files(), "listing wrote to the vault ({master})");
+                }
+                std::env::remove_var("AEROFTP_TOTP_CODE");
+            }
+            CredentialStore::unlock_with_master(PASSWORD, Some(&code))
+                .expect("the code is still good for the command it was meant for");
+        });
+    }
+
+    /// Names and server labels are printed without their control characters.
+    #[test]
+    fn checkpoints_list_prints_no_control_characters() {
+        use ftp_client_gui_lib::transfer_dag as dag;
+        let id = dag::CheckpointDestinationIdentity {
+            provider: "Web\u{1b}[2KDav".into(),
+            protocol: "web\rdavs".into(),
+            host: "nas\u{1b}[1A.example".into(),
+            account: "me\n\u{7}\u{9b}2J".into(),
+            remote_path: "/a".into(),
+        };
+        let row = checkpoint_row(&test_cli(), None, &id, 3);
+        assert!(!row.chars().any(char::is_control), "{row:?}");
+        for text in ["WebDav", "webdavs", "nas.example", "me"] {
+            assert!(row.contains(text), "{row:?}");
+        }
     }
 
     /// T4 / F2: a CLI connect of a profile whose stored answer is "present"
