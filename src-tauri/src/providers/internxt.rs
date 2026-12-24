@@ -395,6 +395,7 @@ pub struct InternxtProvider {
     config: InternxtConfig,
     client: reqwest::Client,
     connected: bool,
+    account_id: Option<String>,
     /// JWT Bearer token for /drive/* endpoints (SecretString for memory zeroization)
     token: SecretString,
     /// Decrypted BIP39 mnemonic: never sent to frontend (SecretString for memory zeroization)
@@ -473,6 +474,7 @@ impl InternxtProvider {
             config,
             client,
             connected: false,
+            account_id: None,
             token: SecretString::from(String::new()),
             mnemonic: SecretString::from(String::new()),
             bucket: String::new(),
@@ -1434,6 +1436,7 @@ impl InternxtProvider {
         self.current_folder_id = self.root_folder_id.clone();
         self.basic_auth =
             Self::compute_basic_auth(&access_data.user.bridge_user, &access_data.user.user_id);
+        self.apply_access_user(&access_data.user);
 
         self.dir_cache_insert(
             "/".to_string(),
@@ -1474,6 +1477,17 @@ impl InternxtProvider {
     }
 }
 
+impl InternxtProvider {
+    fn apply_access_user(&mut self, user: &AccessUser) {
+        let stable_id = if user.uuid.trim().is_empty() {
+            &user.user_id
+        } else {
+            &user.uuid
+        };
+        self.account_id = (!stable_id.trim().is_empty()).then(|| stable_id.clone());
+    }
+}
+
 // ─── StorageProvider Implementation ────────────────────────────────────────
 
 #[async_trait]
@@ -1491,10 +1505,21 @@ impl StorageProvider for InternxtProvider {
     }
 
     fn account_email(&self) -> Option<String> {
-        Some(self.config.email.clone())
+        self.connected.then(|| self.config.email.clone())
+    }
+
+    fn sync_namespace_identity(&self) -> Option<String> {
+        let account_id = self
+            .account_id
+            .as_deref()
+            .filter(|account_id| !account_id.trim().is_empty())?;
+        self.connected
+            .then(|| serde_json::json!(["internxt", account_id]).to_string())
     }
 
     async fn connect(&mut self) -> Result<(), ProviderError> {
+        self.connected = false;
+        self.account_id = None;
         let email = self.config.email.clone();
         // INT-023: use expose_secret() inline, avoid storing password in a plain String
         // TODO: integrate `zeroize` crate for any unavoidable intermediate Strings
@@ -1670,6 +1695,7 @@ impl StorageProvider for InternxtProvider {
         self.current_folder_id = self.root_folder_id.clone();
         self.basic_auth =
             Self::compute_basic_auth(&access_data.user.bridge_user, &access_data.user.user_id);
+        self.apply_access_user(&access_data.user);
 
         // Cache root
         self.dir_cache_insert(
@@ -1715,6 +1741,7 @@ impl StorageProvider for InternxtProvider {
 
     async fn disconnect(&mut self) -> Result<(), ProviderError> {
         self.connected = false;
+        self.account_id = None;
         // SecretString: replace with empty, old value is zeroized on drop
         self.token = SecretString::from(String::new());
         self.mnemonic = SecretString::from(String::new());
@@ -2178,9 +2205,15 @@ impl StorageProvider for InternxtProvider {
             ));
         }
         let (name, ext) = Self::split_name_ext(&filename);
-        self.create_file_meta(Some(&finish_data.id), &parent_uuid, &name, &ext, plain_size)
-            .await
-            .map_err(Self::annotate_stored_create_meta)?;
+        super::copy_stop::finish_anyway(self.create_file_meta(
+            Some(&finish_data.id),
+            &parent_uuid,
+            &name,
+            &ext,
+            plain_size,
+        ))
+        .await
+        .map_err(Self::annotate_stored_create_meta)?;
 
         progress.complete();
         internxt_log(&format!("Uploaded {} OK", filename));
@@ -4401,6 +4434,57 @@ mod tests {
         InternxtProvider::new(config)
     }
 
+    fn connect_account_for_test(provider: &mut InternxtProvider, uuid: &str, user_id: &str) {
+        provider.connected = true;
+        let user: AccessUser = serde_json::from_value(serde_json::json!({
+            "uuid": uuid,
+            "userId": user_id
+        }))
+        .unwrap();
+        provider.apply_access_user(&user);
+    }
+
+    #[tokio::test]
+    async fn internxt_identity_prefers_uuid_and_never_uses_email() {
+        let mut provider = test_provider();
+        assert!(provider.sync_namespace_identity().is_none());
+        assert!(provider.account_email().is_none());
+
+        connect_account_for_test(&mut provider, "uuid-a", "user-a");
+        let stable = serde_json::json!(["internxt", "uuid-a"]).to_string();
+        assert_eq!(
+            provider.sync_namespace_identity().as_deref(),
+            Some(stable.as_str())
+        );
+        assert!(!stable.contains("alice@example.com"));
+
+        connect_account_for_test(&mut provider, "uuid-a", "user-a");
+        assert_eq!(
+            provider.sync_namespace_identity().as_deref(),
+            Some(stable.as_str())
+        );
+        connect_account_for_test(&mut provider, "uuid-b", "user-a");
+        assert_ne!(
+            provider.sync_namespace_identity().as_deref(),
+            Some(stable.as_str())
+        );
+
+        connect_account_for_test(&mut provider, "", "fallback-user");
+        assert_eq!(
+            provider.sync_namespace_identity().as_deref(),
+            Some(
+                serde_json::json!(["internxt", "fallback-user"])
+                    .to_string()
+                    .as_str()
+            )
+        );
+
+        provider.disconnect().await.unwrap();
+        assert!(provider.account_id.is_none());
+        assert!(provider.account_email().is_none());
+        assert!(provider.sync_namespace_identity().is_none());
+    }
+
     #[test]
     fn normalize_path_resolves_dotdot_and_collapses_duplicates() {
         assert_eq!(InternxtProvider::normalize_path(""), "/");
@@ -5153,5 +5237,44 @@ mod tests {
                 other => panic!("{status}: {other:?}"),
             }
         }
+    }
+
+    /// Once the contents are stored, a Stop does not keep the file from being
+    /// published, also when that is refused at first.
+    #[tokio::test]
+    async fn a_stop_after_the_contents_still_publishes_the_file() {
+        use crate::providers::copy_stop::{fixture, stoppable};
+        let origin = std::sync::Arc::new(std::sync::OnceLock::<String>::new());
+        let shard = std::sync::Arc::clone(&origin);
+        let (base, seen) = fixture::serve(move |request, nth| {
+            if request.contains("/files/start") {
+                let url = shard.get().unwrap();
+                let body =
+                    format!(r#"{{"uploads":[{{"index":0,"uuid":"P","url":"{url}/shard"}}]}}"#);
+                return fixture::reply(200, body);
+            }
+            if request.contains("/files/finish") {
+                return fixture::reply(200, r#"{"id":"NEW"}"#);
+            }
+            if request.starts_with("POST /drive/files ") {
+                let status = if nth == 1 { 429 } else { 200 };
+                return fixture::reply(status, r#"{"uuid":"NEW_FILE"}"#);
+            }
+            fixture::reply(200, r#"{"files":[]}"#)
+        })
+        .await;
+        origin.set(base.clone()).unwrap();
+        let mut provider = test_provider();
+        provider.connected = true;
+        provider.root_folder_id = "R".into();
+        provider.bucket = "BUCKET".into();
+        provider.api_base = base.clone();
+        provider.network_base_override = Some(base);
+        let local = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(local.path(), b"newbytes").unwrap();
+        seen.stop_on(Some("POST /drive/files "));
+        let upload = provider.upload(local.path().to_str().unwrap(), "/new.txt", None);
+        stoppable(seen.as_ref(), upload).await.expect("published");
+        assert_eq!(seen.count("POST /drive/files "), 2);
     }
 }

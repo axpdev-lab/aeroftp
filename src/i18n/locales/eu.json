@@ -708,7 +708,10 @@
             "queuedOverlayChanged": "Ez da hasi: transferentzia hau ilaran jarri zen geruza zifratua blokeatuta dago edo ez du karpeta hau estaltzen jada. Desblokeatu zerbitzari horretan, eta saiatu berriro.",
             "pasteFromAnotherServer": "Ez da itsatsi: fitxategi hauek orain aktibo ez dagoen zerbitzari, kontu edo geruza zifratu batean ebaki edo kopiatu ziren. Itzuli bere fitxara eta itsatsi berriro.",
             "resumeConnectConfirm_one": "\"{name}\"-ra konektatu eta {count} transferentziari berrekin?",
-            "resumeConnectConfirm_many": "\"{name}\"-ra konektatu eta {count} transferentziari berrekin?"
+            "resumeConnectConfirm_many": "\"{name}\"-ra konektatu eta {count} transferentziari berrekin?",
+            "badgeServerCopy": "ZERBITZARI-KOPIA",
+            "serverCopyObjectsProgress": "Objektuak: {done}/{total}",
+            "resumeEndedByUnlock": "Aplikazioa desblokeatu edo kontua aldatu egin da transferentziak berrekiten ari ziren bitartean. Gainerakoak ez dira hasi. Berrekin itzazu berriro."
         },
         "settings": {
             "title": "Ezarpenak",
@@ -830,6 +833,8 @@
             "lockScreenPattern": "Blokeo-pantailaren atzeko planoa",
             "appBackgroundPattern": "Aplikazioaren atzeko eredua",
             "appBackgroundPatternDesc": "Aukeratu eredu sotil bat aplikazioaren atzealderako",
+            "oauthAddProvider": "Gehitu hornitzaile bat",
+            "oauthKeysShared": "Zure garatzaile-aplikazioaren gakoak hornitzaile bakoitzerako. Gako pare batek hornitzaile horren profil guztietarako balio du; Google Drive-k eta Google Photos-ek pare bera erabiltzen dute.",
             "oauthNote": "OAuth2 kredentzialak lokalean gordetzen dira zure ganga enkriptatuan eta ez dira inoiz AeroFTP zerbitzarietara bidaltzen.",
             "keystoreBackup": "Ganga babeskopia",
             "exportKeystore": "Esportatu ganga",
@@ -928,7 +933,6 @@
             "nFilesAtATime": "{n} fitxategi aldi berean",
             "retryCountOnError": "Saiakera kopurua errore kasuan",
             "cloudProviderSettings": "Hodei hornitzailearen ezarpenak",
-            "cloudProviderDesc": "Konfiguratu hodeiko biltegiratze hornitzaileak. AeroCloud-ek onartutako edozein zerbitzari zure hodei pertsonal bihurtzen du (FTP, FTPS, SFTP, WebDAV eta jatorrizko hodei hornitzaileak); OAuth2 hornitzaileek API kredentzialak behar dituzte.",
             "hideSecrets": "Ezkutatu sekretuak",
             "showSecrets": "Erakutsi sekretuak",
             "aerocloudName": "AeroCloud",
@@ -1184,6 +1188,7 @@
             "resumeRecords": "Berrekite-erregistroak",
             "resumeRecordsDesc": "Eten diren zati anitzeko transferentziek erregistro txiki bat gordetzen dute berrekin ahal izateko. Biltegiak goi-muga bat du, beraz betetzean berrekin daitekeen transferentziarik zaharrena baztertzen da. Horren ordez, lekua egiteko, garbitu jada erabiltzen ez duzun zerbitzari baten erregistroak.",
             "resumeRecordsEmpty": "Ez dago eten den transferentziarik gordeta.",
+            "resumeUnknownS3": "Kontu honetako gordetako profil batek ere erabiltzen ez duen S3 zerbitzaria",
             "resumeColumnDestination": "Helburua",
             "resumeColumnRecords": "Erregistroak",
             "resumeForget": "Ahaztu helburu hau",
@@ -1348,6 +1353,8 @@
                 "stopShell": "Gelditu shell-a",
                 "closed": "Terminala itxita.",
                 "commandInsertedReview": "Komandoa Terminalean txertatuta. Sakatu Enter exekutatzeko.",
+                "commandNotSent": "Komandoa ez da terminalera bidali.",
+                "commandUnconfirmed": "Baliteke komandoa zati batean bakarrik iritsi izana terminalera, edo batere ez. Egiaztatu terminala berriro bidali aurretik.",
                 "decreaseFont": "Txikitu letra-tamaina (Ctrl+-)",
                 "emptyClickPlus": "Egin klik {plus} botoian terminal bat irekitzeko",
                 "emptySshHint": "edo {ssh} {host} ostalariko urruneko shellerako",
@@ -1666,7 +1673,8 @@
             "saveOnAnotherServer": "Ez da gorde: fitxategi hau orain aktibo ez dagoen zerbitzari, kontu edo geruza zifratu batetik ireki zen. Itzuli bere fitxara eta gorde berriro.",
             "openedOnAnotherServer": "Ez da ireki: zerbitzaria aldatu da fitxategia irakurtzen ari zen bitartean. Ireki berriro.",
             "remoteTargetChanged": "Ez da ezer aldatu: zerbitzaria, kontua edo geruza zifratua aldatu da ekintza hasi zenetik, edo oraindik birkonektatzen ari da. Saiatu berriro uneko konexioan.",
-            "connectEarlierNotStopped": "Aurreko konexio-saiakera bat ezin izan da gelditu eta oraindik martxan dago, beraz konexio hau ez da hasi. Saiatu berriro amaitzen denean."
+            "connectEarlierNotStopped": "Aurreko konexio-saiakera bat ezin izan da gelditu eta oraindik martxan dago, beraz konexio hau ez da hasi. Saiatu berriro amaitzen denean.",
+            "copyStopped": "Kopia geldituta"
         },
         "about": {
             "tagline": "FTP baino gehiago. Garatzaileentzako tresna-sorta osoa.",
@@ -1979,7 +1987,9 @@
             "download_details": "({size} {seconds} s-tan)",
             "transfer_details": "({size} {time} denboran)",
             "download_error_reason": "[Tokikoa] {filename} deskargatzeak huts egin du: {reason}",
-            "upload_error_reason": "[Urrunekoa] {filename} igotzeak huts egin du: {reason}"
+            "upload_error_reason": "[Urrunekoa] {filename} igotzeak huts egin du: {reason}",
+            "servercopy_start": "[Urruneko kopia] {source} {dest}(e)ra kopiatzen",
+            "servercopy_progress": "[Urruneko kopia] {source} {dest}(e)ra kopiatzen (objektuak: {done}/{total})"
         },
         "protocol": {
             "selectProtocol": "Aukeratu protokoloa...",
@@ -2288,7 +2298,8 @@
             "discoverMegacmdWebdav": "MEGArako WebDAV zubi lokala MEGAcmd CLI ofizialaren bidez. Anonimoa, 127.0.0.1 helbidean exekutatzen da.",
             "discoverOpenDriveWebdav": "OpenDrive hodeiko biltegiratzea WebDAV bidez",
             "discoverS3Drive": "Storj-en gainean eraikitako S3rekin bateragarria den hodeia (12 GB doan). S3 API estandarrak ez du biltegiratze-kuota erakusten.",
-            "discoverYandexDiskWebdav": "Yandex Disk hodeiko biltegiratzea WebDAV bidez (5 GB doan)"
+            "discoverYandexDiskWebdav": "Yandex Disk hodeiko biltegiratzea WebDAV bidez (5 GB doan)",
+            "sponsorProgram": "{provider} enpresak AeroFTP babesten du {program} programaren bidez."
         },
         "shortcuts": {
             "title": "Teklatu lasterbideak",

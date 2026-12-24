@@ -334,6 +334,7 @@ pub struct GoogleDriveProvider {
     created_folder_ids: HashMap<String, String>,
     /// Authenticated user email
     account_email: Option<String>,
+    account_id: Option<String>,
     /// Server profile identifier owning these OAuth tokens. Empty when the
     /// caller has not bound a profile (legacy singleton key path). Issue #214.
     profile_id: String,
@@ -396,6 +397,7 @@ impl GoogleDriveProvider {
             cache_access_counter: 0,
             created_folder_ids: HashMap::new(),
             account_email: None,
+            account_id: None,
             profile_id: String::new(),
             cross_account_copy: false,
             acknowledge_abuse: false,
@@ -2285,6 +2287,27 @@ async fn drive_made_head(response: reqwest::Response) -> Option<String> {
         .map(str::to_string)
 }
 
+impl GoogleDriveProvider {
+    #[cfg(test)]
+    pub(crate) fn set_connected_account_for_test(&mut self, permission_id: Option<&str>) {
+        self.connected = true;
+        self.account_email = Some("shared@example.test".into());
+        self.account_id = permission_id.map(str::to_string);
+    }
+
+    fn apply_account_response(&mut self, body: &serde_json::Value) {
+        if let Some(email) = body["user"]["emailAddress"].as_str() {
+            self.account_email = Some(email.to_string());
+        }
+        self.account_id = body["user"]["permissionId"].as_str().map(str::to_string);
+    }
+
+    fn resume_account(&self) -> Option<String> {
+        self.sync_namespace_identity()
+            .or_else(|| self.account_email.clone())
+    }
+}
+
 #[async_trait]
 impl StorageProvider for GoogleDriveProvider {
     fn sync_owner_identity(&self) -> Result<Option<zeroize::Zeroizing<String>>, ProviderError> {
@@ -2309,7 +2332,19 @@ impl StorageProvider for GoogleDriveProvider {
         self.account_email.clone()
     }
 
+    fn sync_namespace_identity(&self) -> Option<String> {
+        let account_id = self
+            .account_id
+            .as_deref()
+            .filter(|account_id| !account_id.trim().is_empty())?;
+        self.connected
+            .then(|| serde_json::json!(["googledrive", account_id]).to_string())
+    }
+
     async fn connect(&mut self) -> Result<(), ProviderError> {
+        self.connected = false;
+        self.account_id = None;
+        self.account_email = None;
         if !self.is_authenticated() {
             return Err(ProviderError::AuthenticationFailed(
                 "Not authenticated. Call start_auth() first.".to_string(),
@@ -2333,9 +2368,7 @@ impl StorageProvider for GoogleDriveProvider {
                 .await
             {
                 if let Ok(body) = resp.json::<serde_json::Value>().await {
-                    if let Some(email) = body["user"]["emailAddress"].as_str() {
-                        self.account_email = Some(email.to_string());
-                    }
+                    self.apply_account_response(&body);
                 }
             }
         }
@@ -2347,6 +2380,8 @@ impl StorageProvider for GoogleDriveProvider {
     async fn disconnect(&mut self) -> Result<(), ProviderError> {
         self.connected = false;
         self.folder_cache.clear();
+        self.account_id = None;
+        self.account_email = None;
         info!("Disconnected from Google Drive");
         Ok(())
     }
@@ -2534,16 +2569,14 @@ impl StorageProvider for GoogleDriveProvider {
             self.acknowledge_abuse_suffix()
         );
         let auth = self.auth_header().await?;
+        let account = self.resume_account();
 
         super::http_resumable_download(
             local_path,
             &super::atomic_write::ResumeSource::new(
                 "googledrive",
                 &self.drive_api(),
-                &super::atomic_write::ResumeSource::account(
-                    &self.profile_id,
-                    self.account_email.as_deref(),
-                ),
+                &super::atomic_write::ResumeSource::account(&self.profile_id, account.as_deref()),
                 &file.id,
             ),
             |range_header| {
@@ -3102,10 +3135,14 @@ impl StorageProvider for GoogleDriveProvider {
             format!("{}/files/{}/copy", self.drive_api(), file.id)
         };
 
+        // Read first: it can renew the token over the network.
+        let auth = self.auth_header().await?;
+        super::copy_stop::stop_if_requested()?;
+
         let response = self
             .client
             .post(&url)
-            .header(AUTHORIZATION, self.auth_header().await?)
+            .header(AUTHORIZATION, auth)
             .header(CONTENT_TYPE, "application/json")
             .body(metadata.to_string())
             .send()
@@ -4087,6 +4124,74 @@ mod tests {
 
     fn test_provider() -> GoogleDriveProvider {
         GoogleDriveProvider::new(GoogleDriveConfig::new("cid", "csec"))
+    }
+
+    fn connect_account_for_test(provider: &mut GoogleDriveProvider, permission_id: &str) {
+        provider.connected = true;
+        provider.apply_account_response(&serde_json::json!({
+            "user": {
+                "emailAddress": "shared@example.test",
+                "permissionId": permission_id
+            }
+        }));
+    }
+
+    #[tokio::test]
+    async fn google_drive_identity_uses_permission_id_and_resume_falls_back_to_email() {
+        let mut provider = test_provider();
+        assert!(provider.sync_namespace_identity().is_none());
+        assert!(provider.resume_account().is_none());
+
+        connect_account_for_test(&mut provider, "permission-a");
+        let stable = serde_json::json!(["googledrive", "permission-a"]).to_string();
+        assert_eq!(
+            provider.sync_namespace_identity().as_deref(),
+            Some(stable.as_str())
+        );
+        assert_eq!(provider.resume_account().as_deref(), Some(stable.as_str()));
+        assert!(!stable.contains("shared@example.test"));
+
+        connect_account_for_test(&mut provider, "permission-a");
+        assert_eq!(
+            provider.sync_namespace_identity().as_deref(),
+            Some(stable.as_str())
+        );
+        provider.account_email = Some("renamed@example.test".to_string());
+        assert_eq!(provider.resume_account().as_deref(), Some(stable.as_str()));
+
+        connect_account_for_test(&mut provider, "permission-b");
+        assert_ne!(
+            provider.sync_namespace_identity().as_deref(),
+            Some(stable.as_str())
+        );
+
+        provider.apply_account_response(&serde_json::json!({
+            "user": {"emailAddress": "fallback@example.test"}
+        }));
+        assert!(provider.sync_namespace_identity().is_none());
+        assert_eq!(
+            provider.resume_account().as_deref(),
+            Some("fallback@example.test")
+        );
+
+        provider.disconnect().await.unwrap();
+        assert!(provider.account_id.is_none());
+        assert!(provider.account_email.is_none());
+        assert!(provider.sync_namespace_identity().is_none());
+    }
+
+    #[tokio::test]
+    async fn google_drive_unauthenticated_reconnect_clears_identity() {
+        let mut provider = test_provider().with_profile_id("missing-google-drive-stable-identity");
+        connect_account_for_test(&mut provider, "permission-a");
+        assert!(!provider.is_authenticated());
+
+        assert!(provider.connect().await.is_err());
+        assert!(!provider.is_connected());
+        assert!(provider.account_id.is_none());
+        assert!(provider.account_email.is_none());
+        assert!(provider.sync_namespace_identity().is_none());
+        assert!(provider.resume_account().is_none());
     }
 
     #[test]
@@ -7002,5 +7107,40 @@ mod tests {
             matches!(&refused, Err(super::ProviderError::ServerError(m)) if m == super::super::CURRENT_VERSION_UNKNOWN),
             "{refused:?}"
         );
+    }
+
+    /// A Stop pressed while the copy still looks things up sends no write;
+    /// without one the same copy is sent.
+    #[tokio::test]
+    async fn a_stop_during_the_lookup_sends_no_copy() {
+        use crate::providers::copy_stop::{fixture, stoppable};
+        let (base, seen) = fixture::serve(|request, _| {
+            if request.starts_with("POST") {
+                fixture::reply(200, r#"{"id":"C"}"#)
+            } else {
+                fixture::reply(
+                    200,
+                    r#"{"files":[{"id":"F","name":"a.txt","mimeType":"text/plain"}]}"#,
+                )
+            }
+        })
+        .await;
+        let mut provider = test_provider();
+        provider.connected = true;
+        provider.api_origin_override = Some(base);
+        provider.test_access_token = Some("t".into());
+        for (stop_on, copies) in [(None, 1), (Some("GET"), 0)] {
+            seen.stop_on(stop_on);
+            let copy = provider.server_side_copy("/a.txt", "/b.txt");
+            let outcome = stoppable(seen.as_ref(), copy).await;
+            assert_eq!(seen.count("POST"), copies, "{outcome:?}");
+            assert_eq!(outcome.is_ok(), copies == 1, "{outcome:?}");
+            if copies == 0 {
+                assert!(
+                    matches!(outcome, Err(ProviderError::Cancelled)),
+                    "{outcome:?}"
+                );
+            }
+        }
     }
 }

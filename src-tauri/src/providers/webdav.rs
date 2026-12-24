@@ -3016,6 +3016,10 @@ impl WebDavProvider {
         if response.status() == StatusCode::UNAUTHORIZED
             && self.should_replay_after_401(&response, &nonce_used)
         {
+            // Refused, so nothing was done: a stopped copy is not sent again.
+            if super::copy_stop::stop_requested() {
+                return super::copy_stop::keep_refusal(Ok(response));
+            }
             return build().send().await;
         }
 
@@ -3045,6 +3049,7 @@ impl WebDavProvider {
                     path,
                     collection
                 );
+                super::copy_stop::stop_if_requested()?;
                 self.send_replaying_digest(|| build(&collection)).await
             }
             other => other.map_err(send_error),
@@ -3107,7 +3112,9 @@ impl WebDavProvider {
                 attempt + 1,
                 pause
             );
-            tokio::time::sleep(pause).await;
+            if super::copy_stop::stopped_during(pause).await {
+                return Err(ProviderError::Cancelled);
+            }
             waited += pause;
             attempt += 1;
         }
@@ -3633,7 +3640,9 @@ impl WebDavProvider {
                 {
                     let delay = calculate_delay(retries, &config);
                     retries += 1;
-                    tokio::time::sleep(delay).await;
+                    if super::copy_stop::stopped_during(delay).await {
+                        return Err(ProviderError::Cancelled);
+                    }
                     continue;
                 }
                 Err(error) => return Err(send_error(error)),
@@ -3659,7 +3668,9 @@ impl WebDavProvider {
             retries += 1;
             // Release the connection/body before a possibly long server wait.
             drop(response);
-            tokio::time::sleep(delay).await;
+            if super::copy_stop::stopped_during(delay).await {
+                return Err(ProviderError::Cancelled);
+            }
         }
     }
 
@@ -9408,7 +9419,7 @@ mod tests {
             .with_max_level(tracing::Level::INFO)
             .with_writer(capture.clone())
             .finish();
-        let _guard = tracing::subscriber::set_default(subscriber);
+        let _guard = crate::log_capture::set_default(subscriber);
         // A credential in the configured URL's query stays out of the log.
         let mut provider = WebDavProvider::new(test_config(&format!(
             "http://{addr}/remote.php/dav/files/user/?access=URL-SECRET-3"
@@ -14001,7 +14012,7 @@ exit 1
             .with_ansi(false)
             .with_writer(move || sink.clone())
             .finish();
-        let log_guard = tracing::subscriber::set_default(subscriber);
+        let log_guard = crate::log_capture::set_default(subscriber);
 
         // A confirmed file opens with the size and date its HEAD gives,
         // under its href as written or in an equivalent spelling.
@@ -17509,6 +17520,67 @@ exit 1
             "the sibling must not still be presenting the dead nonce"
         );
     }
+
+    /// A Stop while a refused listing or a refused chunk waits to be sent
+    /// again ends the wait, and the request is not sent again.
+    #[tokio::test]
+    async fn a_stop_during_a_refused_listing_or_chunk_does_not_send_it_again() {
+        use crate::providers::copy_stop::{fixture, stoppable};
+        let (base, seen) =
+            fixture::serve(|_, nth| fixture::reply(if nth == 1 { 429 } else { 201 }, "")).await;
+        let provider = digest_provider(&base);
+        let chunk = format!("{base}/chunk");
+        for method in ["PROPFIND", "PUT"] {
+            for (stop_on, sent) in [(None, 2), (Some(method), 1)] {
+                seen.stop_on(stop_on);
+                let request = async {
+                    if method == "PUT" {
+                        let body = crate::transfer_multipart::PartBody::Owned("part".into());
+                        provider.send_nextcloud_chunk(&chunk, 4, body).await
+                    } else {
+                        provider.send_propfind_paced("/d", "1", "<propfind/>").await
+                    }
+                };
+                let outcome = stoppable(seen.as_ref(), request).await;
+                assert_eq!(seen.count(method), sent, "{outcome:?}");
+                assert_eq!(
+                    matches!(outcome, Err(ProviderError::Cancelled)),
+                    stop_on.is_some(),
+                    "{method}: {outcome:?}"
+                );
+            }
+        }
+    }
+
+    /// A Stop pressed while the server asks for a new digest does not send
+    /// the COPY again; without one it is sent again.
+    #[tokio::test]
+    async fn a_stop_does_not_replay_a_copy_after_a_stale_digest() {
+        use crate::providers::copy_stop::{fixture, stoppable};
+        for (stop_on, copies) in [(None, 2), (Some("COPY"), 1)] {
+            let (base, seen) = fixture::serve(|_, nth| {
+                let mut answer = fixture::reply(if nth == 1 { 401 } else { 201 }, "");
+                answer.headers_mut().insert(
+                    "www-authenticate",
+                    axum::http::HeaderValue::from_static(
+                        r#"Digest realm="r", nonce="fresh", qop="auth", stale=true"#,
+                    ),
+                );
+                answer
+            })
+            .await;
+            seen.stop_on(stop_on);
+            let mut provider = digest_provider(&base);
+            let copy = StorageProvider::server_side_copy(&mut provider, "/a", "/b");
+            let outcome = stoppable(seen.as_ref(), copy).await;
+            assert_eq!(seen.count("COPY"), copies, "{outcome:?}");
+            assert_eq!(
+                matches!(outcome, Err(ProviderError::Cancelled)),
+                copies == 1,
+                "{outcome:?}"
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -18218,6 +18290,33 @@ pub(crate) mod collection_redirect_tests {
             ]
         );
         assert_eq!(stub.downgraded_hits.load(Ordering::SeqCst), 0);
+    }
+
+    /// A Stop pressed while the server redirects the COPY of a collection
+    /// does not send it again in the collection form.
+    #[tokio::test]
+    async fn a_stop_does_not_resend_a_redirected_copy() {
+        struct StopOnceSeen(Seen);
+        impl crate::providers::ServerCopyObserver for StopOnceSeen {
+            fn planned(&self, _: u64, _: Option<u64>) {}
+            fn object_done(&self, _: &str, _: Option<u64>) {}
+            fn should_stop(&self) -> bool {
+                !self.0.lock().unwrap().is_empty()
+            }
+        }
+        let stub = spawn_downgrading_server(collection_answer).await;
+        let mut provider = provider(&stub.base);
+        let observer = StopOnceSeen(Arc::clone(&stub.seen));
+        let copy = StorageProvider::server_side_copy(&mut provider, "/dir", "/copied");
+        let outcome = crate::providers::copy_stop::stoppable(&observer, copy).await;
+        assert!(
+            matches!(outcome, Err(ProviderError::Cancelled)),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            seen(&stub),
+            vec![format!("COPY /dir -> {}/copied", stub.base)]
+        );
     }
 
     /// A downgrade that is not the collection redirect is refused, never

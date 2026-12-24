@@ -708,7 +708,10 @@
             "queuedOverlayChanged": "Haijaanza: tabaka lililosimbwa ambalo uhamishaji huu uliwekwa kwenye foleni chini yake limefungwa au halifuniki tena folda hii. Lifungue kwenye seva hiyo, kisha jaribu tena.",
             "pasteFromAnotherServer": "Haijabandikwa: faili hizi zilikatwa au kunakiliwa kwenye seva, akaunti au tabaka lililosimbwa ambalo halitumiki sasa. Rudi kwenye kichupo chake, kisha bandika tena.",
             "resumeConnectConfirm_one": "Unganisha na \"{name}\" na uendelee na uhamishaji {count}?",
-            "resumeConnectConfirm_many": "Unganisha na \"{name}\" na uendelee na uhamishaji {count}?"
+            "resumeConnectConfirm_many": "Unganisha na \"{name}\" na uendelee na uhamishaji {count}?",
+            "badgeServerCopy": "NAKALA YA SEVA",
+            "serverCopyObjectsProgress": "Vipengee: {done}/{total}",
+            "resumeEndedByUnlock": "Programu ilifunguliwa au akaunti ilibadilishwa wakati uhamishaji ulipokuwa ukiendelezwa. Uhamishaji uliobaki haukuanza. Uendeleze tena."
         },
         "settings": {
             "title": "Mipangilio",
@@ -813,6 +816,8 @@
             "lockScreenPattern": "Mandhari ya Skrini ya Kufunga",
             "saved": "Imehifadhiwa",
             "saving": "Inahifadhi...",
+            "oauthAddProvider": "Ongeza mtoa huduma",
+            "oauthKeysShared": "Funguo za programu yako mwenyewe ya msanidi kwa kila mtoa huduma. Jozi moja ya funguo hutumika kwa wasifu wote wa mtoa huduma huyo; Google Drive na Google Photos hutumia jozi ileile.",
             "oauthNote": "Vitambulisho vya OAuth2 vinahifadhiwa kwenye hazina yako iliyosimbwa na havitumiwi kamwe kwa seva za AeroFTP.",
             "appBackgroundPattern": "Muundo wa Mandhari ya Programu",
             "appBackgroundPatternDesc": "Chagua muundo laini kwa mandhari kuu ya programu",
@@ -928,7 +933,6 @@
             "nFilesAtATime": "faili {n} kwa wakati mmoja",
             "retryCountOnError": "Idadi ya Majaribio Tena kwa Hitilafu",
             "cloudProviderSettings": "Mipangilio ya Mtoa Huduma wa Wingu",
-            "cloudProviderDesc": "Sanidi watoa huduma za hifadhi ya wingu. AeroCloud hubadilisha seva yoyote inayotumika kuwa wingu lako binafsi (FTP, FTPS, SFTP, WebDAV na watoa huduma asili wa wingu); watoa huduma wa OAuth2 wanahitaji vitambulisho vya API.",
             "hideSecrets": "Ficha siri",
             "showSecrets": "Onyesha siri",
             "aerocloudName": "AeroCloud",
@@ -1184,6 +1188,7 @@
             "resumeRecords": "Rekodi za kuendeleza",
             "resumeRecordsDesc": "Uhamishaji wa sehemu nyingi uliokatizwa huhifadhi rekodi ndogo ili uweze kuendelezwa. Hifadhi ina kikomo cha juu, kwa hivyo ikijaa uhamishaji wa zamani zaidi unaoweza kuendelezwa hutupwa. Toa nafasi kwa kufuta seva ambayo hutumii tena.",
             "resumeRecordsEmpty": "Hakuna uhamishaji uliokatizwa uliohifadhiwa.",
+            "resumeUnknownS3": "Seva ya S3 ambayo haitumiwi na wasifu wowote uliohifadhiwa wa akaunti hii",
             "resumeColumnDestination": "Lengwa",
             "resumeColumnRecords": "Rekodi",
             "resumeForget": "Sahau lengwa hili",
@@ -1348,6 +1353,8 @@
                 "stopShell": "Simamisha ganda",
                 "closed": "Terminali imefungwa.",
                 "commandInsertedReview": "Amri imeingizwa katika Terminal. Bonyeza Enter ili kuendesha.",
+                "commandNotSent": "Amri haikutumwa kwenye terminali.",
+                "commandUnconfirmed": "Huenda amri ilifika kwenye terminali kwa sehemu tu, au haikufika kabisa. Angalia terminali kabla ya kuituma tena.",
                 "decreaseFont": "Punguza ukubwa wa fonti (Ctrl+-)",
                 "emptyClickPlus": "Bofya {plus} ili kufungua terminali",
                 "emptySshHint": "au {ssh} kwa shell ya mbali kwenda {host}",
@@ -1666,7 +1673,8 @@
             "saveOnAnotherServer": "Haijahifadhiwa: faili hii ilifunguliwa kutoka kwa seva, akaunti au tabaka lililosimbwa ambalo halitumiki sasa. Rudi kwenye kichupo chake, kisha hifadhi tena.",
             "openedOnAnotherServer": "Haikufunguliwa: seva ilibadilika wakati faili ilikuwa ikisomwa. Ifungue tena.",
             "remoteTargetChanged": "Hakuna kilichobadilishwa: seva, akaunti au safu iliyosimbwa imebadilika tangu kitendo kianze, au bado inaunganisha upya. Jaribu tena kwenye muunganisho wa sasa.",
-            "connectEarlierNotStopped": "Jaribio la awali la kuunganisha halikuweza kusimamishwa na bado linaendelea, kwa hiyo muunganisho huu haukuanzishwa. Jaribu tena likimalizika."
+            "connectEarlierNotStopped": "Jaribio la awali la kuunganisha halikuweza kusimamishwa na bado linaendelea, kwa hiyo muunganisho huu haukuanzishwa. Jaribu tena likimalizika.",
+            "copyStopped": "Kunakili kumesimamishwa"
         },
         "about": {
             "tagline": "Zaidi ya FTP. Zana kamili za msanidi.",
@@ -1979,7 +1987,9 @@
             "download_details": "({size} kwa sekunde {seconds})",
             "transfer_details": "({size} kwa {time})",
             "download_error_reason": "[Ndani] Imeshindikana kupakua {filename}: {reason}",
-            "upload_error_reason": "[Mbali] Imeshindikana kupakia {filename}: {reason}"
+            "upload_error_reason": "[Mbali] Imeshindikana kupakia {filename}: {reason}",
+            "servercopy_start": "[Nakala ya mbali] Inanakili {source} hadi {dest}",
+            "servercopy_progress": "[Nakala ya mbali] Inanakili {source} hadi {dest} (vipengee: {done}/{total})"
         },
         "protocol": {
             "selectProtocol": "Chagua itifaki...",
@@ -2288,7 +2298,8 @@
             "discoverMegacmdWebdav": "Daraja la WebDAV la ndani kwa MEGA kupitia MEGAcmd CLI rasmi. Bila jina, inaendeshwa kwenye 127.0.0.1.",
             "discoverOpenDriveWebdav": "Hifadhi ya wingu ya OpenDrive kupitia WebDAV",
             "discoverS3Drive": "Wingu linalooana na S3 lililojengwa juu ya Storj (12 GB bure). Kiwango cha hifadhi hakionyeshwi na S3 API ya kawaida.",
-            "discoverYandexDiskWebdav": "Hifadhi ya wingu ya Yandex Disk kupitia WebDAV (5 GB bure)"
+            "discoverYandexDiskWebdav": "Hifadhi ya wingu ya Yandex Disk kupitia WebDAV (5 GB bure)",
+            "sponsorProgram": "{provider} inaunga mkono AeroFTP kupitia {program}."
         },
         "shortcuts": {
             "title": "Njia za Mkato",

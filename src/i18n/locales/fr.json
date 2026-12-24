@@ -708,7 +708,10 @@
             "queuedOverlayChanged": "Non démarré : l'overlay chiffré sous lequel ce transfert a été mis en file d'attente est verrouillé ou ne couvre plus ce dossier. Déverrouillez-le sur ce serveur, puis réessayez.",
             "pasteFromAnotherServer": "Non collé : ces fichiers ont été coupés ou copiés sur un serveur, compte ou surcouche chiffrée qui n'est pas actif actuellement. Revenez à son onglet, puis collez à nouveau.",
             "resumeConnectConfirm_one": "Se connecter à « {name} » et reprendre {count} transfert ?",
-            "resumeConnectConfirm_many": "Se connecter à « {name} » et reprendre {count} transferts ?"
+            "resumeConnectConfirm_many": "Se connecter à « {name} » et reprendre {count} transferts ?",
+            "badgeServerCopy": "COPIE SERVEUR",
+            "serverCopyObjectsProgress": "Objets : {done}/{total}",
+            "resumeEndedByUnlock": "L'application a été déverrouillée ou le compte a été changé pendant la reprise des transferts. Les transferts restants n'ont pas démarré. Reprenez-les à nouveau."
         },
         "settings": {
             "title": "Paramètres",
@@ -813,6 +816,8 @@
             "lockScreenPattern": "Arrière-plan de l'écran de verrouillage",
             "saved": "Enregistré",
             "saving": "Enregistrement en cours...",
+            "oauthAddProvider": "Ajouter un fournisseur",
+            "oauthKeysShared": "Les clés de votre propre application développeur pour chaque fournisseur. Une paire de clés sert à tous les profils de ce fournisseur ; Google Drive et Google Photos partagent la même paire.",
             "oauthNote": "Les identifiants OAuth2 sont stockés localement dans votre coffre-fort chiffré et ne sont jamais envoyés aux serveurs AeroFTP.",
             "appBackgroundPattern": "Motif d'arrière-plan de l'application",
             "appBackgroundPatternDesc": "Choisissez un motif subtil pour l'arrière-plan principal de l'application",
@@ -928,7 +933,6 @@
             "nFilesAtATime": "{n} fichiers à la fois",
             "retryCountOnError": "Nombre de tentatives en cas d'erreur",
             "cloudProviderSettings": "Paramètres des fournisseurs cloud",
-            "cloudProviderDesc": "Configurez les fournisseurs de stockage cloud. AeroCloud transforme n'importe quel serveur pris en charge en votre cloud personnel (FTP, FTPS, SFTP, WebDAV et les fournisseurs cloud natifs) ; les fournisseurs OAuth2 nécessitent des identifiants d'API.",
             "hideSecrets": "Masquer les secrets",
             "showSecrets": "Afficher les secrets",
             "aerocloudName": "AeroCloud",
@@ -1184,6 +1188,7 @@
             "resumeRecords": "Enregistrements de reprise",
             "resumeRecordsDesc": "Les transferts multipart interrompus conservent un petit enregistrement pour pouvoir reprendre. Le stockage est plafonné, donc le transfert reprenable le plus ancien est supprimé lorsqu'il est plein. Libérez de la place en effaçant un serveur que vous n'utilisez plus.",
             "resumeRecordsEmpty": "Aucun transfert interrompu n'est stocké.",
+            "resumeUnknownS3": "Serveur S3 qu'aucun profil enregistré de ce compte n'utilise",
             "resumeColumnDestination": "Destination",
             "resumeColumnRecords": "Enregistrements",
             "resumeForget": "Oublier cette destination",
@@ -1348,6 +1353,8 @@
                 "stopShell": "Arrêter le shell",
                 "closed": "Terminal fermé.",
                 "commandInsertedReview": "Commande insérée dans le Terminal. Appuyez sur Enter pour exécuter.",
+                "commandNotSent": "La commande n'a pas été envoyée au terminal.",
+                "commandUnconfirmed": "La commande n'est peut-être arrivée au terminal qu'en partie, ou pas du tout. Vérifiez le terminal avant de la renvoyer.",
                 "decreaseFont": "Réduire la taille de police (Ctrl+-)",
                 "emptyClickPlus": "Cliquez sur {plus} pour ouvrir un terminal",
                 "emptySshHint": "ou {ssh} pour un shell distant vers {host}",
@@ -1666,7 +1673,8 @@
             "saveOnAnotherServer": "Non enregistré : ce fichier a été ouvert depuis un serveur, compte ou surcouche chiffrée qui n'est pas actif actuellement. Revenez à son onglet, puis enregistrez à nouveau.",
             "openedOnAnotherServer": "Non ouvert : le serveur a changé pendant la lecture du fichier. Ouvrez-le à nouveau.",
             "remoteTargetChanged": "Rien n'a été modifié : le serveur, le compte ou la couche chiffrée a changé depuis le début de l'action, ou se reconnecte encore. Réessayez sur la connexion actuelle.",
-            "connectEarlierNotStopped": "Une tentative de connexion précédente n'a pas pu être arrêtée et est toujours en cours, donc cette connexion n'a pas été lancée. Réessayez une fois qu'elle sera terminée."
+            "connectEarlierNotStopped": "Une tentative de connexion précédente n'a pas pu être arrêtée et est toujours en cours, donc cette connexion n'a pas été lancée. Réessayez une fois qu'elle sera terminée.",
+            "copyStopped": "Copie arrêtée"
         },
         "about": {
             "tagline": "Plus que FTP. Une boîte à outils complète pour développeurs.",
@@ -1979,7 +1987,9 @@
             "download_details": "({size} en {seconds} s)",
             "transfer_details": "({size} en {time})",
             "download_error_reason": "Échec du téléchargement de {filename} : {reason}",
-            "upload_error_reason": "Échec de l’envoi de {filename} : {reason}"
+            "upload_error_reason": "Échec de l’envoi de {filename} : {reason}",
+            "servercopy_start": "[Copie distante] Copie de {source} vers {dest}",
+            "servercopy_progress": "[Copie distante] Copie de {source} vers {dest} (objets : {done}/{total})"
         },
         "protocol": {
             "selectProtocol": "Sélectionner un protocole...",
@@ -2288,7 +2298,8 @@
             "discoverMegacmdWebdav": "Passerelle WebDAV locale vers MEGA via la CLI officielle MEGAcmd. Anonyme, s'exécute sur 127.0.0.1.",
             "discoverOpenDriveWebdav": "Stockage cloud OpenDrive via WebDAV",
             "discoverS3Drive": "Cloud compatible S3 basé sur Storj (12 GB gratuits). Le quota de stockage n'est pas exposé par l'API S3 standard.",
-            "discoverYandexDiskWebdav": "Stockage cloud Yandex Disk via WebDAV (5 GB gratuits)"
+            "discoverYandexDiskWebdav": "Stockage cloud Yandex Disk via WebDAV (5 GB gratuits)",
+            "sponsorProgram": "{provider} soutient AeroFTP dans le cadre du {program}."
         },
         "shortcuts": {
             "title": "Raccourcis clavier",

@@ -708,7 +708,10 @@
             "queuedOverlayChanged": "No s'ha iniciat: l'overlay xifrat sota el qual es va posar en cua aquesta transferència està bloquejat o ja no cobreix aquesta carpeta. Desbloqueja'l en aquell servidor i torna-ho a provar.",
             "pasteFromAnotherServer": "No enganxat: aquests fitxers es van retallar o copiar en un servidor, compte o superposició xifrada que ara no és actiu. Torna a la seva pestanya i enganxa de nou.",
             "resumeConnectConfirm_one": "Connecta't a \"{name}\" i reprèn {count} transferència?",
-            "resumeConnectConfirm_many": "Connecta't a \"{name}\" i reprèn {count} transferències?"
+            "resumeConnectConfirm_many": "Connecta't a \"{name}\" i reprèn {count} transferències?",
+            "badgeServerCopy": "CÒPIA AL SERVIDOR",
+            "serverCopyObjectsProgress": "Objectes: {done}/{total}",
+            "resumeEndedByUnlock": "L'aplicació s'ha desbloquejat o s'ha canviat de compte mentre es reprenien les transferències. Les restants no s'han iniciat. Torni a reprendre-les."
         },
         "settings": {
             "title": "Configuració",
@@ -813,6 +816,8 @@
             "lockScreenPattern": "Fons de la pantalla de bloqueig",
             "saved": "Desat",
             "saving": "Desant...",
+            "oauthAddProvider": "Afegeix un proveïdor",
+            "oauthKeysShared": "Les claus de la seva aplicació de desenvolupador per a cada proveïdor. Un parell de claus serveix per a tots els perfils d'aquell proveïdor; Google Drive i Google Photos comparteixen el mateix parell.",
             "oauthNote": "Les credencials OAuth2 s'emmagatzemen localment a la seva caixa forta xifrada i mai s'envien als servidors d'AeroFTP.",
             "appBackgroundPattern": "Patró de fons de l'aplicació",
             "appBackgroundPatternDesc": "Triï un patró subtil per al fons principal de l'aplicació",
@@ -928,7 +933,6 @@
             "nFilesAtATime": "{n} fitxers a la vegada",
             "retryCountOnError": "Nombre de Reintents per Error",
             "cloudProviderSettings": "Configuració del Proveïdor en Núvol",
-            "cloudProviderDesc": "Configura els proveïdors d'emmagatzematge al núvol. AeroCloud converteix qualsevol servidor compatible en el seu núvol personal (FTP, FTPS, SFTP, WebDAV i els proveïdors de núvol natius); els proveïdors OAuth2 necessiten credencials d'API.",
             "hideSecrets": "Amagar secrets",
             "showSecrets": "Mostrar secrets",
             "aerocloudName": "AeroCloud",
@@ -1184,6 +1188,7 @@
             "resumeRecords": "Registres de represa",
             "resumeRecordsDesc": "Les transferències multipart interrompudes guarden un petit registre per poder reprendre's. El magatzem té un límit, així que la transferència reprenible més antiga es descarta quan s'omple. Faci lloc esborrant un servidor que ja no faci servir.",
             "resumeRecordsEmpty": "No hi ha transferències interrompudes desades.",
+            "resumeUnknownS3": "Servidor S3 que no utilitza cap perfil desat d'aquest compte",
             "resumeColumnDestination": "Destinació",
             "resumeColumnRecords": "Registres",
             "resumeForget": "Oblida aquesta destinació",
@@ -1348,6 +1353,8 @@
                 "stopShell": "Aturar shell",
                 "closed": "Terminal tancat.",
                 "commandInsertedReview": "Ordre inserida al Terminal. Premi Enter per executar.",
+                "commandNotSent": "L'ordre no s'ha enviat al terminal.",
+                "commandUnconfirmed": "És possible que l'ordre hagi arribat al terminal només en part, o gens. Comprova el terminal abans de tornar-la a enviar.",
                 "decreaseFont": "Redueix la mida de la lletra (Ctrl+-)",
                 "emptyClickPlus": "Faci clic a {plus} per obrir un terminal",
                 "emptySshHint": "o {ssh} per a un intèrpret remot a {host}",
@@ -1666,7 +1673,8 @@
             "saveOnAnotherServer": "No desat: aquest fitxer es va obrir des d'un servidor, compte o superposició xifrada que ara no és actiu. Torna a la seva pestanya i desa de nou.",
             "openedOnAnotherServer": "No s'ha obert: el servidor ha canviat mentre es llegia el fitxer. Torna a obrir-lo.",
             "remoteTargetChanged": "No s'ha canviat res: el servidor, el compte o la capa xifrada ha canviat des que l'acció va començar, o encara s'està reconnectant. Torna-ho a provar amb la connexió actual.",
-            "connectEarlierNotStopped": "No s'ha pogut aturar un intent de connexió anterior i encara s'està executant, per això aquesta connexió no s'ha iniciat. Torneu-ho a provar quan acabi."
+            "connectEarlierNotStopped": "No s'ha pogut aturar un intent de connexió anterior i encara s'està executant, per això aquesta connexió no s'ha iniciat. Torneu-ho a provar quan acabi.",
+            "copyStopped": "Còpia aturada"
         },
         "about": {
             "tagline": "Més que FTP. Un conjunt complet d'eines per a desenvolupadors.",
@@ -1979,7 +1987,9 @@
             "download_details": "({size} en {seconds} s)",
             "transfer_details": "({size} en {time})",
             "download_error_reason": "La baixada de {filename} ha fallat: {reason}",
-            "upload_error_reason": "La pujada de {filename} ha fallat: {reason}"
+            "upload_error_reason": "La pujada de {filename} ha fallat: {reason}",
+            "servercopy_start": "[Còpia remota] Copiant {source} a {dest}",
+            "servercopy_progress": "[Còpia remota] Copiant {source} a {dest} (objectes: {done}/{total})"
         },
         "protocol": {
             "selectProtocol": "Seleccioni protocol...",
@@ -2288,7 +2298,8 @@
             "discoverMegacmdWebdav": "Pont WebDAV local cap a MEGA mitjançant la CLI oficial MEGAcmd. Anònim, s'executa a 127.0.0.1.",
             "discoverOpenDriveWebdav": "Emmagatzematge al núvol OpenDrive via WebDAV",
             "discoverS3Drive": "Núvol compatible amb S3 construït sobre Storj (12 GB gratuïts). L'API S3 estàndard no exposa la quota d'emmagatzematge.",
-            "discoverYandexDiskWebdav": "Emmagatzematge al núvol Yandex Disk via WebDAV (5 GB gratuïts)"
+            "discoverYandexDiskWebdav": "Emmagatzematge al núvol Yandex Disk via WebDAV (5 GB gratuïts)",
+            "sponsorProgram": "{provider} dona suport a AeroFTP a través del programa {program}."
         },
         "shortcuts": {
             "title": "Dreceres de Teclat",

@@ -3438,7 +3438,11 @@ fn scan_local_files(
             if e.depth() == 0 {
                 return true;
             }
-            if exclude.is_excluded(&relative_of(e.path())) {
+            // A download's private stage folder is not content yet.
+            if e.file_type().is_dir()
+                && crate::providers::atomic_write::is_download_staging_name(e.file_name())
+                || exclude.is_excluded(&relative_of(e.path()))
+            {
                 return false;
             }
             if policy.refuses(e.path()) {
@@ -3484,6 +3488,30 @@ fn scan_local_files(
         files.insert(rel, (metadata.len(), mtime_secs));
     }
     (files, completeness, protected_skipped.get())
+}
+
+/// Drops the remote files at or below a local download stage folder. The
+/// local scan leaves a stage out with what it holds, so these have no
+/// counterpart there and would read as missing locally, in `reconcile` and
+/// in the counts of `sync_doctor`, which sync does not do. A remote file or
+/// folder of a stage-like name with no local stage folder is compared.
+fn drop_remote_under_local_stages(local_root: &std::path::Path, remote: &mut ScannedRemoteFiles) {
+    let mut is_stage: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
+    remote.retain(|rel, _| {
+        let mut prefix_ends = rel
+            .match_indices('/')
+            .map(|(end, _)| end)
+            .chain(std::iter::once(rel.len()));
+        !prefix_ends.any(|end| {
+            let prefix = &rel[..end];
+            let name = prefix.rsplit('/').next().unwrap_or(prefix);
+            crate::providers::atomic_write::is_download_staging_dir_name(name)
+                && *is_stage.entry(prefix.to_string()).or_insert_with(|| {
+                    std::fs::symlink_metadata(local_root.join(prefix))
+                        .is_ok_and(|meta| meta.is_dir())
+                })
+        })
+    });
 }
 
 /// The files under `remote_dir` a sync would read, each path once, and
@@ -4032,7 +4060,7 @@ async fn sync_doctor(ctx: &dyn ToolCtx, args: &Value) -> Result<Value, ToolError
 
     let backend = ctx.remote_backend(&server).await.map_err(backend_error)?;
     let remote_root_ok = backend.list(&remote_dir).await.is_ok();
-    let (remote_map, remote_scan) = if remote_root_ok {
+    let (mut remote_map, remote_scan) = if remote_root_ok {
         scan_remote_files(
             ctx,
             backend.as_ref(),
@@ -4047,6 +4075,7 @@ async fn sync_doctor(ctx: &dyn ToolCtx, args: &Value) -> Result<Value, ToolError
             crate::sync_core::ScanCompleteness::default(),
         )
     };
+    drop_remote_under_local_stages(local_path, &mut remote_map);
     let remote_files = remote_map.len();
     let remote_bytes = remote_map
         .values()
@@ -4589,7 +4618,7 @@ async fn reconcile(ctx: &dyn ToolCtx, args: &Value) -> Result<Value, ToolError> 
     // never seen reads as missing on that side.
     let (local_map, local_scan, local_protected) = scan_local_files(local_path, &exclude_matchers);
     let backend = ctx.remote_backend(&server).await.map_err(backend_error)?;
-    let (remote_map, remote_scan) = scan_remote_files(
+    let (mut remote_map, remote_scan) = scan_remote_files(
         ctx,
         backend.as_ref(),
         &remote_dir,
@@ -4597,6 +4626,7 @@ async fn reconcile(ctx: &dyn ToolCtx, args: &Value) -> Result<Value, ToolError> 
         "reconcile",
     )
     .await?;
+    drop_remote_under_local_stages(local_path, &mut remote_map);
 
     // Compare.
     let mut matches_g: Vec<Value> = Vec::new();
@@ -4800,6 +4830,49 @@ mod tests {
         }
     }
 
+    /// CodeRabbit on #1666 (review 6431368305): the remote files of a local
+    /// download stage's place, the file of the stage's own name and the
+    /// files below it, leave the comparison as their local counterparts do,
+    /// so `reconcile` and `sync_doctor` do not report them missing locally.
+    /// A stage-like name with no local stage folder, and an ordinary file
+    /// with the reserved prefix, stay.
+    #[test]
+    fn remote_files_at_a_local_stage_folder_leave_the_comparison() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("d/.aeroftp-fallback-dl-a")).unwrap();
+        std::fs::write(dir.path().join(".aeroftp-fallback-dl-notes.txt"), b"n").unwrap();
+        let mut remote: ScannedRemoteFiles = [
+            "d/.aeroftp-fallback-dl-a",
+            "d/.aeroftp-fallback-dl-a/partial",
+            "d/.aeroftp-fallback-dl-a/deep/x",
+            ".aeroftp-fallback-dl-notes.txt",
+            "e/.aeroftp-fallback-dl-b/y",
+            "d/kept.txt",
+        ]
+        .into_iter()
+        .map(|rel| {
+            (
+                rel.to_string(),
+                ScannedRemoteFile {
+                    size: 1,
+                    path: format!("/r/{rel}"),
+                },
+            )
+        })
+        .collect();
+        drop_remote_under_local_stages(dir.path(), &mut remote);
+        let mut left: Vec<&str> = remote.keys().map(String::as_str).collect();
+        left.sort_unstable();
+        assert_eq!(
+            left,
+            [
+                ".aeroftp-fallback-dl-notes.txt",
+                "d/kept.txt",
+                "e/.aeroftp-fallback-dl-b/y"
+            ]
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn literal_unix_paths_agent_scan_keeps_distinct_entries() {
@@ -4823,6 +4896,26 @@ mod tests {
         for (rel, bytes) in entries {
             assert_eq!(files[rel].0, bytes.len() as u64);
         }
+    }
+
+    /// Codex L2 3536: the agent's local scan leaves a download's private
+    /// stage folder out at any depth, with no exclude, and stays complete.
+    #[test]
+    fn the_local_scan_skips_a_download_stage_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let stage = dir.path().join("sub").join(".aeroftp-fallback-dl-Ab12");
+        std::fs::create_dir_all(stage.join("nested")).unwrap();
+        std::fs::write(stage.join("file.bin"), b"staged").unwrap();
+        std::fs::write(stage.join("nested").join("deep.bin"), b"staged").unwrap();
+        std::fs::write(dir.path().join("sub").join("file.bin"), b"published").unwrap();
+        let (files, complete, protected) =
+            scan_local_files(dir.path(), &crate::sync_exclude::ExcludeMatcher::default());
+        assert!(complete.is_complete());
+        assert_eq!(protected, 0);
+        assert_eq!(
+            files.keys().map(String::as_str).collect::<Vec<_>>(),
+            vec!["sub/file.bin"]
+        );
     }
 
     // A reconcile or sync doctor of the home lists, sizes and checksums what
@@ -7828,6 +7921,65 @@ mod tests {
             "got: {}",
             uploaded[0].0
         );
+    }
+
+    /// The agent tools reach the provider without asking for its capability
+    /// flags, so a service with no versions has to refuse the calls itself.
+    /// Without that, Neon answers a list with one `null` version, which reads
+    /// as a history.
+    #[tokio::test]
+    async fn versions_and_trash_tools_say_when_the_service_has_no_versions() {
+        use crate::providers::s3::S3Provider;
+        use crate::providers::S3Config;
+
+        for (service, endpoint) in [
+            ("MEGA S4", "https://s3.eu-central-1.megas4.com"),
+            ("Filebase", "https://s3.filebase.io"),
+            ("Fastly", "https://us-east.object.fastlystorage.app"),
+            ("Neon", "https://br-x.storage.c-1.us-east-1.aws.neon.tech"),
+        ] {
+            let provider = S3Provider::new(S3Config {
+                endpoint: Some(endpoint.to_string()),
+                region: "us-east-1".to_string(),
+                access_key_id: "key".to_string(),
+                secret_access_key: secrecy::SecretString::from("secret".to_string()),
+                session_token: None,
+                role_arn: None,
+                role_external_id: None,
+                role_session_name: None,
+                role_duration_seconds: None,
+                role_mfa_serial: None,
+                role_mfa_token_code: None,
+                bucket: "test-bucket".to_string(),
+                prefix: None,
+                path_style: true,
+                storage_class: None,
+                sse_mode: None,
+                sse_kms_key_id: None,
+                verify_cert: true,
+                allow_cleartext_endpoint: false,
+                skip_dir_markers: false,
+                filen_desktop_bridge: false,
+            })
+            .unwrap();
+            let ctx = TestCtx {
+                backend: Arc::new(crate::ai_core::tauri_impl::TauriRemoteBackend::Temp {
+                    provider: tokio::sync::Mutex::new(Box::new(provider)),
+                }),
+                sink: NoopSink,
+                creds: NoopCreds::default(),
+                cancel: None,
+            };
+            let versions = remote_versions(&ctx, &json!({"server": "s", "path": "/a.txt"})).await;
+            let trash = remote_trash(&ctx, &json!({"server": "s"})).await;
+            for result in [versions, trash] {
+                let error = result.unwrap_err().to_string();
+                assert!(
+                    error.contains(service) && error.contains("versioning"),
+                    "{endpoint}: {error}"
+                );
+            }
+        }
     }
 
     #[tokio::test]

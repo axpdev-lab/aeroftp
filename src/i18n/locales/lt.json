@@ -708,7 +708,10 @@
             "queuedOverlayChanged": "Nepradėta: užšifruotas sluoksnis, kuriame šis perdavimas buvo įtrauktas į eilę, yra užrakintas arba nebedengia šio aplanko. Atrakinkite jį tame serveryje ir bandykite dar kartą.",
             "pasteFromAnotherServer": "Neįklijuota: šie failai buvo iškirpti arba nukopijuoti serveryje, paskyroje ar šifruotame sluoksnyje, kuris dabar neaktyvus. Grįžkite į jo skirtuką ir įklijuokite dar kartą.",
             "resumeConnectConfirm_one": "Prisijungti prie „{name}“ ir tęsti {count} perdavimą?",
-            "resumeConnectConfirm_many": "Prisijungti prie „{name}“ ir tęsti perdavimus ({count})?"
+            "resumeConnectConfirm_many": "Prisijungti prie „{name}“ ir tęsti perdavimus ({count})?",
+            "badgeServerCopy": "KOPIJA SERVERYJE",
+            "serverCopyObjectsProgress": "Objektai: {done}/{total}",
+            "resumeEndedByUnlock": "Kol buvo tęsiami perdavimai, programa buvo atrakinta arba buvo perjungta paskyra. Likusieji nepradėti. Tęskite juos dar kartą."
         },
         "settings": {
             "title": "Nustatymai",
@@ -813,6 +816,8 @@
             "lockScreenPattern": "Užrakinimo ekrano fonas",
             "saved": "Išsaugota",
             "saving": "Saugoma...",
+            "oauthAddProvider": "Pridėti teikėją",
+            "oauthKeysShared": "Jūsų pačių kūrėjo programos raktai kiekvienam teikėjui. Viena raktų pora tinka visiems to teikėjo profiliams; „Google Drive“ ir „Google Photos“ naudoja tą pačią porą.",
             "oauthNote": "OAuth2 prisijungimo duomenys saugomi lokaliai jūsų užšifruotoje saugykloje ir niekada nesiunčiami į AeroFTP serverius.",
             "appBackgroundPattern": "Programos fono raštas",
             "appBackgroundPatternDesc": "Pasirinkite subtilų raštą pagrindiniam programos fonui",
@@ -928,7 +933,6 @@
             "nFilesAtATime": "Failai vienu metu: {n}",
             "retryCountOnError": "Pakartojimų skaičius įvykus klaidai",
             "cloudProviderSettings": "Debesies paslaugų nustatymai",
-            "cloudProviderDesc": "Konfigūruokite debesų saugyklos teikėjus. AeroCloud bet kurį palaikomą serverį paverčia jūsų asmeniniu debesimi (FTP, FTPS, SFTP, WebDAV ir savieji debesų teikėjai); OAuth2 teikėjams reikia API prisijungimo duomenų.",
             "hideSecrets": "Slėpti slaptažodžius",
             "showSecrets": "Rodyti slaptažodžius",
             "aerocloudName": "AeroCloud",
@@ -1184,6 +1188,7 @@
             "resumeRecords": "Tęsimo įrašai",
             "resumeRecordsDesc": "Nutrūkę kelių dalių perdavimai išsaugo nedidelį įrašą, kad juos būtų galima tęsti. Saugykla turi viršutinę ribą, todėl jai užsipildžius seniausias tęsiamas perdavimas atmetamas. Atlaisvinkite vietos ištrindami serverį, kurio nebenaudojate.",
             "resumeRecordsEmpty": "Nutrūkusių perdavimų nėra išsaugota.",
+            "resumeUnknownS3": "S3 serveris, kurio nenaudoja nė vienas išsaugotas šios paskyros profilis",
             "resumeColumnDestination": "Paskirtis",
             "resumeColumnRecords": "Įrašai",
             "resumeForget": "Pamiršti šią paskirtį",
@@ -1348,6 +1353,8 @@
                 "stopShell": "Sustabdyti apvalkalą",
                 "closed": "Terminalas uždarytas.",
                 "commandInsertedReview": "Komanda įterpta į terminalą. Paspauskite Enter, kad paleistumėte.",
+                "commandNotSent": "Komanda į terminalą neišsiųsta.",
+                "commandUnconfirmed": "Komanda galėjo pasiekti terminalą tik iš dalies arba visai nepasiekti. Prieš siųsdami ją dar kartą, patikrinkite terminalą.",
                 "decreaseFont": "Sumažinti šrifto dydį (Ctrl+-)",
                 "emptyClickPlus": "Spustelėkite {plus}, kad atidarytumėte terminalą",
                 "emptySshHint": "arba {ssh} nuotoliniam apvalkalui į {host}",
@@ -1666,7 +1673,8 @@
             "saveOnAnotherServer": "Neišsaugota: šis failas buvo atidarytas iš serverio, paskyros ar šifruoto sluoksnio, kuris dabar neaktyvus. Grįžkite į jo skirtuką ir išsaugokite dar kartą.",
             "openedOnAnotherServer": "Neatidaryta: skaitant failą serveris pasikeitė. Atidarykite jį iš naujo.",
             "remoteTargetChanged": "Nieko nepakeista: serveris, paskyra ar šifruotas sluoksnis pasikeitė nuo veiksmo pradžios arba dar jungiasi iš naujo. Bandykite dar kartą dabartiniu ryšiu.",
-            "connectEarlierNotStopped": "Ankstesnio prisijungimo bandymo nepavyko sustabdyti ir jis vis dar vykdomas, todėl šis prisijungimas nebuvo pradėtas. Bandykite dar kartą, kai jis baigsis."
+            "connectEarlierNotStopped": "Ankstesnio prisijungimo bandymo nepavyko sustabdyti ir jis vis dar vykdomas, todėl šis prisijungimas nebuvo pradėtas. Bandykite dar kartą, kai jis baigsis.",
+            "copyStopped": "Kopijavimas sustabdytas"
         },
         "about": {
             "tagline": "Daugiau nei FTP. Pilnas kūrėjų įrankių rinkinys.",
@@ -1979,7 +1987,9 @@
             "download_details": "({size} per {seconds} s)",
             "transfer_details": "({size} per {time})",
             "download_error_reason": "[Vietinis] Nepavyko atsisiųsti {filename}: {reason}",
-            "upload_error_reason": "[Nuotolinis] Nepavyko įkelti {filename}: {reason}"
+            "upload_error_reason": "[Nuotolinis] Nepavyko įkelti {filename}: {reason}",
+            "servercopy_start": "[Nuotolinė kopija] Kopijuojama {source} į {dest}",
+            "servercopy_progress": "[Nuotolinė kopija] Kopijuojama {source} į {dest} (objektai: {done}/{total})"
         },
         "protocol": {
             "selectProtocol": "Pasirinkti protokolą...",
@@ -2288,7 +2298,8 @@
             "discoverMegacmdWebdav": "Vietinis WebDAV tiltas į MEGA per oficialų MEGAcmd CLI. Anoniminis, veikia 127.0.0.1.",
             "discoverOpenDriveWebdav": "OpenDrive debesų saugykla per WebDAV",
             "discoverS3Drive": "Su S3 suderinamas debesis, sukurtas Storj pagrindu (12 GB nemokamai). Standartinė S3 API nepateikia saugyklos kvotos.",
-            "discoverYandexDiskWebdav": "Yandex Disk debesų saugykla per WebDAV (5 GB nemokamai)"
+            "discoverYandexDiskWebdav": "Yandex Disk debesų saugykla per WebDAV (5 GB nemokamai)",
+            "sponsorProgram": "{provider} remia AeroFTP per programą {program}."
         },
         "shortcuts": {
             "title": "Spartieji klavišai",
@@ -4716,8 +4727,8 @@
             "deleteFile": "Ištrinti \"{name}\"?",
             "newFolder": "Naujas aplankas",
             "selectFilesToUpload": "Pasirinkite failus įkėlimui",
-            "deleteOneFile": "Ar ištrinti failą „{name}\"?",
-            "deleteOneFolder": "Ar ištrinti aplanką „{name}\"?",
+            "deleteOneFile": "Ar ištrinti failą „{name}“?",
+            "deleteOneFolder": "Ar ištrinti aplanką „{name}“?",
             "deleteFiles": "Ar ištrinti failus ({count})?",
             "deleteFolders": "Ar ištrinti aplankus ({count})?",
             "deleteFilesAndFolders": "Ar ištrinti failus ({files}) ir aplankus ({folders})?"

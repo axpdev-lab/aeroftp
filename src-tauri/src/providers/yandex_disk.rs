@@ -34,6 +34,18 @@ const API_BASE: &str = "https://cloud-api.yandex.net/v1/disk";
 /// trash). These finish server-side in seconds; a longer wait means the
 /// operation is stuck, not slow.
 const YANDEX_OPERATION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+/// How long a copy is followed once the provider was given back: nothing
+/// waits for it but the copy itself.
+const YANDEX_COPY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+/// How long the body of an accepted copy may take: it names the operation in a
+/// few bytes, and no Stop is seen while it is read.
+const YANDEX_COPY_ANSWER_TIMEOUT: std::time::Duration = if cfg!(test) {
+    std::time::Duration::from_millis(200)
+} else {
+    std::time::Duration::from_secs(60)
+};
+/// Failed status reads in a row after which a copy is no longer followed.
+const YANDEX_COPY_FAILED_READS: u32 = 5;
 
 /// Budget for upload-by-url, where the queued operation is Yandex fetching a
 /// third-party URL. Sized for a real download, not for an API round trip.
@@ -83,6 +95,50 @@ fn yd_log(_msg: &str) {}
 fn is_yandex_upload_retryable_status(status: reqwest::StatusCode) -> bool {
     let code = status.as_u16();
     status.is_server_error() || code == 408 || code == 425 || code == 429
+}
+
+/// Whether Yandex turned the upload away before storing it. After a server
+/// error the file may already be there.
+fn yandex_upload_refused(status: reqwest::StatusCode) -> bool {
+    matches!(status.as_u16(), 408 | 425 | 429)
+}
+
+/// Whether an attempt to send the chunk ending at `chunk_end` cannot have
+/// stored the file: it was turned away, or bytes of the file still follow.
+/// Measured on Yandex Disk on 2026-12-23: an upload over an existing file,
+/// killed after three chunks of five, left that file as it was.
+fn chunk_stored_nothing(refused: bool, chunk_end: u64, total: u64) -> bool {
+    refused || chunk_end + 1 < total
+}
+
+/// How an upload ends when it is stopped before it is sent again: `Cancelled`
+/// when no attempt can have stored the file, else what may be there.
+fn stopped_upload(maybe_stored: Option<ProviderError>) -> ProviderError {
+    match maybe_stored {
+        None => ProviderError::Cancelled,
+        Some(error) => ProviderError::PartialCopy(format!(
+            "The upload was stopped after an attempt whose outcome is unknown ({error}): the file may already be at the destination, check it before copying again"
+        )),
+    }
+}
+
+/// Wait before a failed upload is sent again. An `error` after which the file
+/// may have arrived is kept in `maybe_stored` for the rest of the upload: a
+/// Stop then says so, also when a later attempt was refused.
+async fn wait_to_repeat_upload(
+    backoff_ms: u64,
+    refused: bool,
+    error: ProviderError,
+    maybe_stored: &mut Option<ProviderError>,
+) -> Result<(), ProviderError> {
+    if !refused {
+        *maybe_stored = Some(error);
+    }
+    let delay = std::time::Duration::from_millis(backoff_ms);
+    if super::copy_stop::stopped_during(delay).await {
+        return Err(stopped_upload(maybe_stored.take()));
+    }
+    Ok(())
 }
 
 /// ProviderError variants raised during the GET upload-target step that
@@ -399,6 +455,7 @@ pub struct YandexDiskProvider {
     client: reqwest::Client,
     resume_account: String,
     authenticated_account: Option<String>,
+    authenticated_uid: Option<String>,
     authenticated_login: Option<String>,
     access_token: SecretString,
     connected: bool,
@@ -426,6 +483,7 @@ impl YandexDiskProvider {
             client,
             resume_account: uuid::Uuid::new_v4().to_string(),
             authenticated_account: None,
+            authenticated_uid: None,
             authenticated_login: None,
             access_token: SecretString::from(access_token),
             connected: false,
@@ -471,6 +529,7 @@ impl YandexDiskProvider {
         match op(self).await {
             Err(err) if is_yandex_retryable_auth_error(&err) => {
                 self.reauth().await?;
+                super::copy_stop::stop_if_requested()?;
                 op(self).await
             }
             other => other,
@@ -523,6 +582,62 @@ impl YandexDiskProvider {
     fn resolve_path(&self, path: &str) -> String {
         self.resolve_path_safe(path)
             .unwrap_or_else(|_| "/".to_string())
+    }
+
+    /// The copy request, up to the operation Yandex may answer with (202).
+    async fn queue_copy(
+        &mut self,
+        from: &str,
+        to: &str,
+    ) -> Result<Option<YandexCopyJob>, ProviderError> {
+        if !self.connected {
+            return Err(ProviderError::NotConnected);
+        }
+        let from_resolved = self.resolve_path(from);
+        let to_resolved = self.resolve_path(to);
+        let from_encoded = encode_yd_path(&from_resolved);
+        let to_encoded = encode_yd_path(&to_resolved);
+        let url = format!(
+            "{}/resources/copy?from={}&path={}",
+            self.api_base(),
+            from_encoded,
+            to_encoded
+        );
+        yd_log(&format!("copy: {} -> {}", from_resolved, to_resolved));
+
+        let resp = self
+            .send_with_reauth(|this| {
+                this.client
+                    .post(&url)
+                    .header(AUTHORIZATION, this.auth_header())
+            })
+            .await?;
+
+        if resp.status() != reqwest::StatusCode::ACCEPTED {
+            self.finish_resource_operation(resp).await?;
+            return Ok(None);
+        }
+        // Accepted: from here on the copy may be made, whatever fails.
+        let followed = async {
+            let link = tokio::time::timeout(YANDEX_COPY_ANSWER_TIMEOUT, resp.json::<YdLink>())
+                .await
+                .map_err(|_| ProviderError::Timeout)?
+                .map_http_err(|e| ProviderError::ParseError(e.to_string()))?;
+            yandex_operation_url(&link.href)
+        }
+        .await;
+        match followed {
+            Ok(url) => Ok(Some(YandexCopyJob {
+                client: self.client.clone(),
+                auth: self.auth_header(),
+                url,
+                budget: YANDEX_COPY_TIMEOUT,
+            })),
+            Err(error) => Err(ProviderError::PartialCopy(format!(
+                "Yandex Disk accepted the copy, but it cannot be followed ({error}); it may \
+                 still complete, check the destination before copying again"
+            ))),
+        }
     }
 
     /// Parse an API error response into a ProviderError.
@@ -850,6 +965,15 @@ impl YandexDiskProvider {
     /// upload after a transient failure must re-acquire a new one rather than
     /// re-PUT to the same href.
     async fn acquire_upload_target(&mut self, encoded: &str) -> Result<YdLink, ProviderError> {
+        // A test double is plain HTTP on this machine, which the check of the
+        // real target below refuses.
+        #[cfg(test)]
+        if let Some(base) = &self.api_base_override {
+            return Ok(serde_json::from_value(
+                serde_json::json!({ "href": format!("{base}/target") }),
+            )
+            .unwrap());
+        }
         let url = format!(
             "{}/resources/upload?path={}&overwrite=true",
             API_BASE, encoded
@@ -916,8 +1040,14 @@ impl YandexDiskProvider {
             };
         }
 
+        let mut maybe_stored: Option<ProviderError> = None;
         for session in 0..=YANDEX_UPLOAD_MAX_SESSION_RESTARTS {
-            let link = self.acquire_upload_target(encoded).await?;
+            let link = match self.acquire_upload_target(encoded).await {
+                Err(_) if maybe_stored.is_some() && super::copy_stop::stop_requested() => {
+                    return Err(stopped_upload(maybe_stored));
+                }
+                link => link?,
+            };
             yd_log(&format!(
                 "chunked upload session {}/{}: target acquired ({} bytes total, chunk {})",
                 session + 1,
@@ -1008,8 +1138,22 @@ impl YandexDiskProvider {
                                     YANDEX_UPLOAD_CHUNK_MAX_RETRIES,
                                     backoff_ms
                                 ));
-                                tokio::time::sleep(std::time::Duration::from_millis(backoff_ms))
-                                    .await;
+                                let error = ProviderError::TransferFailed(format!(
+                                    "Upload failed at byte {}: HTTP {}",
+                                    uploaded, status
+                                ));
+                                let refused = chunk_stored_nothing(
+                                    yandex_upload_refused(status),
+                                    chunk_end,
+                                    total,
+                                );
+                                wait_to_repeat_upload(
+                                    backoff_ms,
+                                    refused,
+                                    error,
+                                    &mut maybe_stored,
+                                )
+                                .await?;
                                 continue;
                             } else {
                                 return Err(ProviderError::TransferFailed(format!(
@@ -1031,8 +1175,18 @@ impl YandexDiskProvider {
                                     e,
                                     backoff_ms
                                 ));
-                                tokio::time::sleep(std::time::Duration::from_millis(backoff_ms))
-                                    .await;
+                                let refused =
+                                    chunk_stored_nothing(e.is_connect(), chunk_end, total);
+                                let error = crate::providers::http_send_error(e, |e| {
+                                    ProviderError::TransferFailed(e.to_string())
+                                });
+                                wait_to_repeat_upload(
+                                    backoff_ms,
+                                    refused,
+                                    error,
+                                    &mut maybe_stored,
+                                )
+                                .await?;
                                 continue;
                             }
                             return Err(crate::providers::http_send_error(e, |e| {
@@ -1070,6 +1224,105 @@ impl YandexDiskProvider {
 
 // ─── StorageProvider Trait Implementation ─────────────────────────────
 
+/// A copy Yandex Disk runs as an operation of its own. It keeps the token it
+/// was accepted with, and nothing of the provider.
+struct YandexCopyJob {
+    client: reqwest::Client,
+    auth: HeaderValue,
+    url: reqwest::Url,
+    budget: std::time::Duration,
+}
+
+impl YandexCopyJob {
+    /// Follow the operation to its end. A status read that failed in
+    /// transport, or for a busy server, says nothing of the copy: it is read
+    /// again, up to `YANDEX_COPY_FAILED_READS` times in a row. A 401 is read
+    /// once more after a pause, as the provider's `with_reauth` does: the
+    /// token is the user's own and has no refresh.
+    async fn finished(&self) -> Result<(), ProviderError> {
+        let mut failed_reads = 0;
+        let mut login_retried = false;
+        loop {
+            match self.read_status().await {
+                Ok(Err(error)) if !login_retried && is_yandex_retryable_auth_error(&error) => {
+                    login_retried = true;
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                    continue;
+                }
+                Ok(done) => {
+                    if done? {
+                        return Ok(());
+                    }
+                    failed_reads = 0;
+                }
+                Err(error) => {
+                    failed_reads += 1;
+                    if failed_reads >= YANDEX_COPY_FAILED_READS {
+                        return Err(error);
+                    }
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
+    }
+
+    /// Whether the operation ended, as one read says; the outer error is a
+    /// read worth repeating.
+    async fn read_status(&self) -> Result<Result<bool, ProviderError>, ProviderError> {
+        let response = self
+            .client
+            .get(self.url.clone())
+            .header(AUTHORIZATION, self.auth.clone())
+            .send()
+            .await
+            .map_http_err(|e| ProviderError::NetworkError(e.to_string()))?;
+        let status = response.status();
+        if !status.is_success() {
+            let body = response.text().await.unwrap_or_default();
+            let error = YandexDiskProvider::classify_yandex_error(status.as_u16(), &body);
+            let busy = status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS;
+            return if busy { Err(error) } else { Ok(Err(error)) };
+        }
+        let result: serde_json::Value = response
+            .json()
+            .await
+            .map_http_err(|e| ProviderError::ParseError(e.to_string()))?;
+        Ok(yandex_operation_done(
+            result.get("status").and_then(|v| v.as_str()).unwrap_or(""),
+        ))
+    }
+}
+
+#[async_trait]
+impl super::ServerCopyJob for YandexCopyJob {
+    async fn wait(
+        self: Box<Self>,
+        observer: &dyn super::ServerCopyObserver,
+    ) -> Result<(), ProviderError> {
+        // Only reads are dropped when the wait ends early.
+        let outcome = tokio::select! {
+            biased;
+            () = super::copy_stop::stop_asked(observer) => {
+                observer.server_job_continues();
+                return Err(ProviderError::Cancelled);
+            }
+            outcome = tokio::time::timeout(self.budget, self.finished()) => outcome,
+        };
+        match outcome {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(error)) => Err(ProviderError::PartialCopy(format!(
+                "Yandex Disk accepted the copy, but its end was not confirmed ({error}); check \
+                 the destination before copying again"
+            ))),
+            Err(_) => Err(ProviderError::PartialCopy(format!(
+                "Yandex Disk is still copying after {} s; it may complete later, check the \
+                 destination before copying again",
+                self.budget.as_secs()
+            ))),
+        }
+    }
+}
+
 #[async_trait]
 impl StorageProvider for YandexDiskProvider {
     fn account_email(&self) -> Option<String> {
@@ -1082,6 +1335,27 @@ impl StorageProvider for YandexDiskProvider {
         self.connected
             .then(|| self.authenticated_account.clone())
             .flatten()
+    }
+
+    fn durable_account_identity(&self) -> Option<String> {
+        if !self.connected {
+            return None;
+        }
+        self.authenticated_uid
+            .clone()
+            .or_else(|| self.authenticated_login.clone())
+    }
+
+    fn endpoint_identity(&self) -> crate::transfer_dag::EndpointIdentity {
+        let mut endpoint = crate::transfer_dag::EndpointIdentity::new(
+            self.provider_type().to_string(),
+            self.display_name(),
+            self.account_email().unwrap_or_default(),
+        );
+        if let Some(identity) = self.durable_account_identity() {
+            endpoint.account = identity;
+        }
+        endpoint
     }
 
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
@@ -1097,10 +1371,13 @@ impl StorageProvider for YandexDiskProvider {
     }
 
     async fn connect(&mut self) -> Result<(), ProviderError> {
+        self.connected = false;
         yd_log("Connecting: verifying token via GET /v1/disk/");
 
         self.authenticated_account = None;
+        self.authenticated_uid = None;
         self.authenticated_login = None;
+        self.resume_account = uuid::Uuid::new_v4().to_string();
         let resp = self
             .client
             .get(format!("{}/", self.api_base()))
@@ -1118,15 +1395,15 @@ impl StorageProvider for YandexDiskProvider {
             ProviderError::ConnectionFailed(format!("Failed to parse disk info: {}", e))
         })?;
         if let Some(user) = info.user {
-            self.authenticated_login = (!user.login.is_empty()).then(|| user.login.clone());
-            let account = if user.uid.is_empty() {
-                user.login
-            } else {
-                user.uid
-            };
-            if !account.is_empty() {
-                self.resume_account = account.clone();
-                self.authenticated_account = Some(account);
+            let has_uid = !user.uid.is_empty();
+            let has_login = !user.login.is_empty();
+            self.authenticated_login = has_login.then(|| user.login.clone());
+            if has_uid {
+                self.authenticated_uid = Some(user.uid.clone());
+                self.resume_account = user.uid;
+            }
+            if has_uid || has_login {
+                self.authenticated_account = Some(self.resume_account.clone());
             }
         }
 
@@ -1406,7 +1683,7 @@ impl StorageProvider for YandexDiskProvider {
                 .await;
         }
 
-        let mut last_error: Option<ProviderError> = None;
+        let mut maybe_stored: Option<ProviderError> = None;
         for attempt in 1..=YANDEX_UPLOAD_MAX_ATTEMPTS {
             // Step 1: acquire a fresh upload-target on every attempt. Yandex
             // upload-target URLs are short-lived (signed with TTL); reusing
@@ -1414,6 +1691,9 @@ impl StorageProvider for YandexDiskProvider {
             // through send_with_reauth which already handles 401-once.
             let link = match self.acquire_upload_target(&encoded).await {
                 Ok(link) => link,
+                Err(_) if maybe_stored.is_some() && super::copy_stop::stop_requested() => {
+                    return Err(stopped_upload(maybe_stored));
+                }
                 Err(e)
                     if is_yandex_upload_retryable_error(&e)
                         && attempt < YANDEX_UPLOAD_MAX_ATTEMPTS =>
@@ -1423,8 +1703,13 @@ impl StorageProvider for YandexDiskProvider {
                         "acquire upload-target failed on attempt {}/{}: {}. Retry in {} ms",
                         attempt, YANDEX_UPLOAD_MAX_ATTEMPTS, e, backoff_ms,
                     ));
-                    last_error = Some(e);
-                    tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
+                    if super::copy_stop::stopped_during(std::time::Duration::from_millis(
+                        backoff_ms,
+                    ))
+                    .await
+                    {
+                        return Err(stopped_upload(maybe_stored));
+                    }
                     continue;
                 }
                 Err(e) => return Err(e),
@@ -1484,14 +1769,15 @@ impl StorageProvider for YandexDiskProvider {
                             "upload HTTP {} on attempt {}/{}, retry in {} ms with fresh upload-target",
                             status, attempt, YANDEX_UPLOAD_MAX_ATTEMPTS, backoff_ms,
                         ));
-                        last_error = Some(err);
-                        tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
+                        let refused = yandex_upload_refused(status);
+                        wait_to_repeat_upload(backoff_ms, refused, err, &mut maybe_stored).await?;
                         continue;
                     }
                     return Err(err);
                 }
                 Err(e) => {
                     let detail = e.to_string();
+                    let refused = e.is_connect();
                     let err = crate::providers::http_send_error(e, |e| {
                         ProviderError::TransferFailed(e.to_string())
                     });
@@ -1501,8 +1787,7 @@ impl StorageProvider for YandexDiskProvider {
                             "upload network error on attempt {}/{}: {}. Retry in {} ms with fresh upload-target",
                             attempt, YANDEX_UPLOAD_MAX_ATTEMPTS, detail, backoff_ms,
                         ));
-                        last_error = Some(err);
-                        tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
+                        wait_to_repeat_upload(backoff_ms, refused, err, &mut maybe_stored).await?;
                         continue;
                     }
                     return Err(err);
@@ -1510,7 +1795,7 @@ impl StorageProvider for YandexDiskProvider {
             }
         }
 
-        Err(last_error.unwrap_or_else(|| {
+        Err(maybe_stored.unwrap_or_else(|| {
             ProviderError::TransferFailed("Upload exhausted retries".to_string())
         }))
     }
@@ -1827,28 +2112,23 @@ impl StorageProvider for YandexDiskProvider {
     }
 
     async fn server_side_copy(&mut self, from: &str, to: &str) -> Result<(), ProviderError> {
-        if !self.connected {
-            return Err(ProviderError::NotConnected);
-        }
-        let from_resolved = self.resolve_path(from);
-        let to_resolved = self.resolve_path(to);
-        let from_encoded = encode_yd_path(&from_resolved);
-        let to_encoded = encode_yd_path(&to_resolved);
-        let url = format!(
-            "{}/resources/copy?from={}&path={}",
-            API_BASE, from_encoded, to_encoded
-        );
-        yd_log(&format!("copy: {} -> {}", from_resolved, to_resolved));
+        let Some(mut job) = self.queue_copy(from, to).await? else {
+            return Ok(());
+        };
+        // This call holds the provider while it waits, so it waits less.
+        job.budget = YANDEX_OPERATION_TIMEOUT;
+        super::ServerCopyJob::wait(Box::new(job), &super::NoopServerCopyObserver).await
+    }
 
-        let resp = self
-            .send_with_reauth(|this| {
-                this.client
-                    .post(&url)
-                    .header(AUTHORIZATION, this.auth_header())
-            })
-            .await?;
-
-        self.finish_resource_operation(resp).await
+    async fn start_server_side_copy(
+        &mut self,
+        from: &str,
+        to: &str,
+        observer: &dyn super::ServerCopyObserver,
+    ) -> Result<Option<Box<dyn super::ServerCopyJob>>, ProviderError> {
+        super::server_copy_progress::stop_before_write(observer)?;
+        let job = self.queue_copy(from, to).await?;
+        Ok(job.map(|job| Box::new(job) as Box<dyn super::ServerCopyJob>))
     }
 
     fn supports_remote_upload(&self) -> bool {
@@ -2104,6 +2384,75 @@ mod tests {
         provider.connect().await.unwrap();
         assert!(provider.account_email().is_none());
         assert!(provider.sync_namespace_identity().is_none());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn sync_namespace_uses_uid_or_a_connection_id_never_login() {
+        use super::*;
+        let body = std::sync::Arc::new(std::sync::Mutex::new(serde_json::json!({
+            "user": {"uid": "uid-1", "login": "shared@example.test"}
+        })));
+        let response = body.clone();
+        let app = axum::Router::new().route(
+            "/",
+            axum::routing::get(move || {
+                let response = response.clone();
+                async move { axum::Json(response.lock().unwrap().clone()) }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut provider =
+            YandexDiskProvider::new("token".into(), None).with_test_api_base(&endpoint);
+
+        provider.connect().await.unwrap();
+        assert_eq!(provider.sync_namespace_identity().as_deref(), Some("uid-1"));
+        assert_eq!(
+            provider.durable_account_identity().as_deref(),
+            Some("uid-1")
+        );
+        provider.connect().await.unwrap();
+        assert_eq!(provider.sync_namespace_identity().as_deref(), Some("uid-1"));
+        assert_eq!(
+            provider.durable_account_identity().as_deref(),
+            Some("uid-1")
+        );
+
+        body.lock().unwrap()["user"]["uid"] = serde_json::json!("");
+        provider.connect().await.unwrap();
+        let first_connection = provider.sync_namespace_identity().unwrap();
+        assert_ne!(first_connection, "uid-1");
+        assert!(!first_connection.contains("shared@example.test"));
+        assert_eq!(
+            provider.account_email().as_deref(),
+            Some("shared@example.test")
+        );
+        assert_eq!(
+            provider.durable_account_identity().as_deref(),
+            Some("shared@example.test")
+        );
+        assert_eq!(provider.endpoint_identity().account, "shared@example.test");
+        provider.connect().await.unwrap();
+        assert_ne!(
+            provider.sync_namespace_identity().unwrap(),
+            first_connection
+        );
+        assert_eq!(
+            provider.durable_account_identity().as_deref(),
+            Some("shared@example.test")
+        );
+
+        body.lock().unwrap()["user"]["login"] = serde_json::json!("renamed@example.test");
+        provider.connect().await.unwrap();
+        let second_connection = provider.sync_namespace_identity().unwrap();
+        assert_ne!(first_connection, second_connection);
+        assert!(!second_connection.contains("renamed@example.test"));
+        assert_eq!(
+            provider.account_email().as_deref(),
+            Some("renamed@example.test")
+        );
         server.abort();
     }
 
@@ -2637,5 +2986,255 @@ mod tests {
         assert_eq!(hints.multipart_max_parallel, 1);
         assert!(hints.supports_resume_download);
         assert!(hints.supports_resume_upload);
+    }
+
+    /// A Stop before a failed upload is repeated says "stopped" only when the
+    /// file cannot have arrived in any attempt so far: a server error or a lost
+    /// answer is still told after a later refusal (CodeRabbit on #1752).
+    #[tokio::test]
+    async fn a_stop_before_a_repeated_upload_tells_of_a_file_that_may_be_there() {
+        use crate::providers::copy_stop::{fixture, stoppable};
+        let (_, seen) = fixture::serve(|_, _| fixture::reply(200, "")).await;
+        for (statuses, refused) in [
+            (&[408][..], true),
+            (&[425], true),
+            (&[429], true),
+            (&[429, 429], true),
+            (&[500], false),
+            (&[502], false),
+            (&[503], false),
+            (&[504], false),
+            (&[500, 429], false),
+            (&[500, 429, 429], false),
+        ] {
+            seen.stop_on(None);
+            let mut maybe_stored = None;
+            let last = statuses.len() - 1;
+            for (nth, status) in statuses.iter().enumerate() {
+                let status = reqwest::StatusCode::from_u16(*status).unwrap();
+                assert!(is_yandex_upload_retryable_status(status));
+                if nth == last {
+                    seen.press_stop();
+                }
+                let wait = wait_to_repeat_upload(
+                    if nth == last { 60_000 } else { 1 },
+                    yandex_upload_refused(status),
+                    ProviderError::TransferFailed(format!("HTTP {status}")),
+                    &mut maybe_stored,
+                );
+                match stoppable(seen.as_ref(), wait).await {
+                    Ok(()) => assert!(nth < last, "{statuses:?}"),
+                    Err(ProviderError::Cancelled) => assert!(refused, "{statuses:?}"),
+                    Err(ProviderError::PartialCopy(message)) => {
+                        assert!(!refused, "{statuses:?}");
+                        assert!(message.contains("HTTP 5"), "{message}");
+                    }
+                    other => panic!("{statuses:?}: {other:?}"),
+                }
+            }
+        }
+    }
+
+    /// CodeRabbit on #1752: only an attempt at the closing chunk can have
+    /// stored a chunked upload, in this session or in one before it.
+    #[tokio::test]
+    async fn a_stopped_chunked_upload_is_partial_only_after_a_closing_chunk() {
+        use crate::providers::copy_stop::{fixture, stoppable};
+        // The answer that drops the connection.
+        const LOST: u16 = 0;
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mut contents = vec![b'.'; YANDEX_UPLOAD_CHUNK_SIZE_BYTES as usize];
+        contents.extend_from_slice(b"closing");
+        std::fs::write(file.path(), &contents).unwrap();
+        let total = contents.len() as u64;
+
+        // Answers to the first chunk, to the closing one, and whether the
+        // file may be there once Stop follows the last answer.
+        for (first, closing, stored) in [
+            (&[500, 202][..], &[429][..], false),
+            (&[LOST, 202], &[429], false),
+            (&[202], &[500, 429], true),
+            (&[202], &[LOST, 429], true),
+            (&[202, 202], &[500, 410, 429], true),
+        ] {
+            let (base, seen) = fixture::serve(move |request, nth| {
+                let answers = if request.ends_with("closing") {
+                    closing
+                } else {
+                    first
+                };
+                match answers[nth.min(answers.len()) - 1] {
+                    LOST => panic!("the test drops this connection"),
+                    status => fixture::reply(status, ""),
+                }
+            })
+            .await;
+            let mut provider = YandexDiskProvider::new("t".to_string(), None);
+            provider.connected = true;
+            provider.api_base_override = Some(base);
+            let path = file.path().to_str().unwrap();
+            let upload = provider.upload_chunked(path, "f", total, None);
+            let press = async {
+                while seen.count("closing") < closing.len() {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+                seen.press_stop();
+            };
+            let (outcome, ()) = tokio::join!(stoppable(seen.as_ref(), upload), press);
+            match outcome {
+                Err(ProviderError::Cancelled) => assert!(!stored, "{first:?} {closing:?}"),
+                Err(ProviderError::PartialCopy(_)) => assert!(stored, "{first:?} {closing:?}"),
+                other => panic!("{first:?} {closing:?}: {other:?}"),
+            }
+        }
+    }
+
+    /// CodeRabbit on #1752: Yandex accepts the copy and its answer never ends.
+    /// The copy may be made, so it is partial, and the wait is bounded.
+    #[tokio::test]
+    async fn an_accepted_copy_whose_answer_never_ends_is_partial() {
+        use crate::providers::copy_stop::fixture;
+        let (base, _) = fixture::serve(|_, _| {
+            let mut answer = fixture::reply(202, "");
+            *answer.body_mut() = axum::body::Body::from_stream(futures_util::stream::pending::<
+                Result<bytes::Bytes, std::io::Error>,
+            >());
+            answer
+        })
+        .await;
+        let mut provider = YandexDiskProvider::new("t".to_string(), None);
+        provider.connected = true;
+        provider.api_base_override = Some(base);
+        let copy = provider.server_side_copy("/a", "/b");
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(20), copy)
+            .await
+            .expect("bounded");
+        assert!(
+            matches!(outcome, Err(ProviderError::PartialCopy(_))),
+            "{outcome:?}"
+        );
+    }
+
+    /// A Stop pressed while Yandex refuses the token does not send the copy
+    /// again after the wait; without one it is sent again.
+    #[tokio::test]
+    async fn a_stop_during_a_refused_login_sends_no_copy() {
+        use crate::providers::copy_stop::{fixture, stoppable};
+        use crate::providers::ProviderError;
+        for (stop_on, sent) in [(None, 2), (Some("POST"), 1)] {
+            let (base, seen) = fixture::serve(|_, nth| match nth {
+                1 => fixture::reply(401, r#"{"error":"UnauthorizedError","description":"no"}"#),
+                _ => fixture::reply(201, "{}"),
+            })
+            .await;
+            let mut provider = YandexDiskProvider::new("t".to_string(), None);
+            provider.connected = true;
+            provider.api_base_override = Some(base);
+            seen.stop_on(stop_on);
+            let copy = provider.server_side_copy("/a", "/b");
+            let outcome = stoppable(seen.as_ref(), copy).await;
+            assert_eq!(seen.count("POST"), sent, "{outcome:?}");
+            assert_eq!(
+                matches!(outcome, Err(ProviderError::Cancelled)),
+                sent == 1,
+                "{outcome:?}"
+            );
+        }
+    }
+
+    /// A copy Yandex runs as an operation is followed to its end; a Stop ends
+    /// the wait and says that the copy goes on, and a wait that runs out is a
+    /// partial copy.
+    #[tokio::test]
+    async fn a_queued_copy_is_followed_and_a_stop_ends_the_wait() {
+        use crate::providers::copy_stop::fixture;
+        use crate::providers::{ProviderError, ServerCopyJob};
+        use std::sync::atomic::Ordering;
+        let (base, seen) = fixture::serve(|request, nth| {
+            let done = request.contains("/ends") && nth > 1;
+            let status = if done { "success" } else { "in-progress" };
+            fixture::reply(200, format!(r#"{{"status":"{status}"}}"#))
+        })
+        .await;
+        let job = |path: &str, secs: u64| {
+            Box::new(super::YandexCopyJob {
+                client: reqwest::Client::new(),
+                auth: reqwest::header::HeaderValue::from_static("OAuth t"),
+                url: format!("{base}{path}").parse().unwrap(),
+                budget: std::time::Duration::from_secs(secs),
+            })
+        };
+        seen.stop_on(None);
+        job("/ends", 30).wait(seen.as_ref()).await.expect("ended");
+        assert_eq!(seen.count("/ends"), 2);
+        let outcome = job("/runs", 0).wait(seen.as_ref()).await;
+        assert!(
+            matches!(outcome, Err(ProviderError::PartialCopy(_))),
+            "{outcome:?}"
+        );
+        assert_eq!(seen.continues.load(Ordering::SeqCst), 0);
+        seen.stop_on(Some("/runs"));
+        let outcome = job("/runs", 30).wait(seen.as_ref()).await;
+        assert!(
+            matches!(outcome, Err(ProviderError::Cancelled)),
+            "{outcome:?}"
+        );
+        assert_eq!(seen.continues.load(Ordering::SeqCst), 1);
+    }
+
+    /// A copy is still followed after a few failed status reads, and given up
+    /// as partial when they go on.
+    #[tokio::test]
+    async fn a_queued_copy_survives_a_few_failed_reads() {
+        use crate::providers::copy_stop::fixture;
+        use crate::providers::{ProviderError, ServerCopyJob};
+        let (base, seen) = fixture::serve(|request, nth| {
+            if request.contains("/recovers") && nth > 2 {
+                return fixture::reply(200, r#"{"status":"success"}"#);
+            }
+            fixture::reply(503, "")
+        })
+        .await;
+        for (path, reads, copied) in [("/recovers", 3, true), ("/down", 5, false)] {
+            let job = Box::new(super::YandexCopyJob {
+                client: reqwest::Client::new(),
+                auth: reqwest::header::HeaderValue::from_static("OAuth t"),
+                url: format!("{base}{path}").parse().unwrap(),
+                budget: std::time::Duration::from_secs(30),
+            });
+            let outcome = job.wait(seen.as_ref()).await;
+            assert_eq!(seen.count(path), reads);
+            assert_eq!(outcome.is_ok(), copied, "{outcome:?}");
+            assert!(copied || matches!(outcome, Err(ProviderError::PartialCopy(_))));
+        }
+    }
+
+    /// Greptile on #1752: one refused login ended the wait of a copy that went
+    /// on. It is read once more, as every other request of the provider is;
+    /// a second refusal is final.
+    #[tokio::test]
+    async fn a_queued_copy_survives_one_refused_login() {
+        use crate::providers::copy_stop::fixture;
+        use crate::providers::{ProviderError, ServerCopyJob};
+        let refused = r#"{"error":"UnauthorizedError","description":"no"}"#;
+        let (base, seen) = fixture::serve(move |request, nth| {
+            if nth == 1 || request.contains("/refused") {
+                return fixture::reply(401, refused);
+            }
+            fixture::reply(200, r#"{"status":"success"}"#)
+        })
+        .await;
+        for (path, copied) in [("/once", true), ("/refused", false)] {
+            let job = Box::new(super::YandexCopyJob {
+                client: reqwest::Client::new(),
+                auth: reqwest::header::HeaderValue::from_static("OAuth t"),
+                url: format!("{base}{path}").parse().unwrap(),
+                budget: std::time::Duration::from_secs(30),
+            });
+            let outcome = job.wait(seen.as_ref()).await;
+            assert_eq!(seen.count(path), 2);
+            assert_eq!(outcome.is_ok(), copied, "{outcome:?}");
+            assert!(copied || matches!(outcome, Err(ProviderError::PartialCopy(_))));
+        }
     }
 }

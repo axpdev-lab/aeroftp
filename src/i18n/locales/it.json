@@ -690,6 +690,7 @@
             "developerInfoLine1": "Integrazioni per flussi di lavoro di sviluppo. Esplora repository, gestisci release e carica file direttamente su piattaforme di hosting.",
             "developerInfoLine2": "Richiede un personal access token (PAT) o una chiave SSH per l'autenticazione.",
             "independentProject": "AeroFTP è un progetto indipendente. L'integrazione con {provider} è mantenuta tramite la documentazione ufficiale.",
+            "sponsorProgram": "{provider} sostiene AeroFTP con il {program}.",
             "independentProjectContact": "AeroFTP e un progetto indipendente in contatto diretto con {provider} per garantire un'integrazione affidabile e supporto diretto.",
             "advanced": "Avanzate",
             "advancedWarning": "Questi campi sono preconfigurati per questo provider. Modificarli potrebbe impedire il corretto funzionamento della connessione.",
@@ -1162,8 +1163,10 @@
             "badgeLive": "IN DIRETTA",
             "badgeStream": "FLUSSO",
             "badgeUpload": "UPLOAD",
+            "badgeServerCopy": "COPIA SUL SERVER",
             "earlierItemsHidden": "{count} elementi precedenti nascosti",
             "folderFilesProgress": "{done}/{total} file",
+            "serverCopyObjectsProgress": "Oggetti: {done}/{total}",
             "laneDone": "completato",
             "laneError": "errore",
             "unifiedPlan": {
@@ -1200,7 +1203,8 @@
             "failedCount": "Non riusciti: {count}",
             "queuedForAnotherServer": "Non avviato: questo trasferimento era in coda per un altro server o account. Torna alla sua scheda, poi riprova.",
             "queuedOverlayChanged": "Non avviato: l'overlay cifrato sotto cui era in coda questo trasferimento è bloccato o non copre più questa cartella. Sbloccalo su quel server, poi riprova.",
-            "pasteFromAnotherServer": "Non incollato: questi file sono stati tagliati o copiati su un server, account o overlay cifrato che ora non è attivo. Torna alla sua scheda, poi incolla di nuovo."
+            "pasteFromAnotherServer": "Non incollato: questi file sono stati tagliati o copiati su un server, account o overlay cifrato che ora non è attivo. Torna alla sua scheda, poi incolla di nuovo.",
+            "resumeEndedByUnlock": "L'app è stata sbloccata o l'account è stato cambiato mentre i trasferimenti venivano ripresi. Quelli rimasti non sono stati avviati. Riprendili di nuovo."
         },
         "scanning": {
             "deleting": "Eliminazione",
@@ -1329,6 +1333,8 @@
             "imagePreviewBgCustom": "Personalizzato",
             "appBackgroundPattern": "Pattern sfondo app",
             "appBackgroundPatternDesc": "Scegli un pattern sottile per lo sfondo dell'applicazione",
+            "oauthAddProvider": "Aggiungi un provider",
+            "oauthKeysShared": "Le chiavi della tua app sviluppatore per ogni provider. Una coppia di chiavi vale per tutti i profili di quel provider; Google Drive e Google Photos usano la stessa coppia.",
             "oauthNote": "Le credenziali OAuth2 sono salvate localmente nel vault crittografato e non vengono mai inviate ai server di AeroFTP.",
             "keystoreBackup": "Backup Vault",
             "exportKeystore": "Esporta Keystore",
@@ -1480,7 +1486,6 @@
             "nFilesAtATime": "{n} file alla volta",
             "retryCountOnError": "Tentativi in Caso di Errore",
             "cloudProviderSettings": "Impostazioni Provider Cloud",
-            "cloudProviderDesc": "Configura i provider di cloud storage. AeroCloud trasforma qualsiasi server supportato nel tuo cloud personale (FTP, FTPS, SFTP, WebDAV e i provider cloud nativi); i provider OAuth2 richiedono credenziali API.",
             "hideSecrets": "Nascondi segreti",
             "showSecrets": "Mostra segreti",
             "aerocloudName": "AeroCloud",
@@ -1682,6 +1687,7 @@
             "resumeRecords": "Record di ripresa",
             "resumeRecordsDesc": "I trasferimenti multipart interrotti conservano un piccolo record per poter riprendere. L'archivio ha un tetto, quindi quando si riempie viene scartato il trasferimento riprendibile più vecchio. Libera spazio cancellando un server che non usi più.",
             "resumeRecordsEmpty": "Nessun trasferimento interrotto in archivio.",
+            "resumeUnknownS3": "Server S3 non usato da nessun profilo salvato di questo account",
             "resumeColumnDestination": "Destinazione",
             "resumeColumnRecords": "Record",
             "resumeForget": "Dimentica questa destinazione",
@@ -1855,6 +1861,8 @@
                 "launchPrompt": "Clicca \"Avvia\" per avviare la shell.",
                 "newShellPrompt": "Clicca \"Avvia\" per avviare una nuova shell.",
                 "commandInsertedReview": "Comando inserito nel terminale. Premi Invio per eseguirlo.",
+                "commandNotSent": "Il comando non è stato inviato al terminale.",
+                "commandUnconfirmed": "Il comando potrebbe essere arrivato al terminale solo in parte, o per niente. Controlla il terminale prima di inviarlo di nuovo.",
                 "remoteServer": "server remoto",
                 "restart": "Riavvia shell",
                 "start": "Avvia",
@@ -2217,6 +2225,7 @@
             "emptyTrashFailed": "Svuotamento cestino fallito",
             "sizeFailed": "Calcolo dimensione fallito",
             "copyFailed": "Copia fallita",
+            "copyStopped": "Copia interrotta",
             "cutPartial": "Spostati {moved} elementi su {total}; gli altri restano dove sono",
             "fileSkipped": "{count} file ignorati",
             "fileUnlocked": "File sbloccato",
@@ -2352,6 +2361,7 @@
             "crossprofile_start": "[Cross-profile] Avvio trasferimento di {count} da {source} a {dest}",
             "crossprofile_file_success": "[Cross-profile] Copiato {filename} ({index}/{total})",
             "crossprofile_file_error": "[Cross-profile] Errore su {filename}: {error}",
+            "servercopy_start": "[Copia remota] Copia di {source} in {dest}",
             "upload_error": "[Remoto] Caricamento fallito: {filename}",
             "upload_error_reason": "[Remoto] Caricamento di {filename} fallito: {reason}",
             "upload_skipped": "[Remoto] Saltato (file esistente): {filename}",
@@ -2577,7 +2587,8 @@
             "compress_details_grew": "{input} → {output} (cresciuto {percent}%)",
             "extract_details": "{input} → {output} (estratto)",
             "download_details": "({size} in {seconds}s)",
-            "transfer_details": "({size} in {time})"
+            "transfer_details": "({size} in {time})",
+            "servercopy_progress": "[Copia remota] Copia di {source} in {dest} (oggetti: {done}/{total})"
         },
         "folderOverwrite": {
             "title": "Cartella già esistente",

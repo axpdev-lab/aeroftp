@@ -648,7 +648,8 @@ impl StorageProvider for DirectoryProvider {
                     .map_err(ProviderError::IoError)?;
             }
         }
-        let mut writer = tokio::fs::File::create(local_path)
+        // Counted, so a Ctrl-C cleanup waits for this truncating open.
+        let mut writer = crate::providers::atomic_write::open_to_write_whole(Path::new(local_path))
             .await
             .map_err(ProviderError::IoError)?;
         let mut buf = vec![0u8; 1024 * 1024];
@@ -1186,6 +1187,16 @@ impl StorageProvider for DirectoryProvider {
         self.is_local()
     }
 
+    fn resume_target(&self) -> Option<crate::transfer_dag::EndpointIdentity> {
+        // Debug, not `display`: a root that is not UTF-8 keeps its own name.
+        let root = self.root.as_ref().filter(|_| self.is_local())?;
+        Some(crate::transfer_dag::EndpointIdentity {
+            protocol: "local".to_string(),
+            host: format!("{root:?}"),
+            account: String::new(),
+        })
+    }
+
     /// Append the file from `offset` to the local copy, which must hold
     /// exactly `offset` bytes: a shorter or longer one is not the beginning
     /// of this file, and appending to it would build a wrong file silently.
@@ -1211,18 +1222,16 @@ impl StorageProvider for DirectoryProvider {
 
     /// Append the local file from `offset` to the stored one, which must hold
     /// exactly `offset` bytes, for the same reason.
-    async fn resume_upload(
+    async fn append_tail(
         &mut self,
-        local_path: &str,
+        source: std::fs::File,
         remote_path: &str,
         offset: u64,
         on_progress: Option<Box<dyn Fn(u64, u64) + Send>>,
     ) -> Result<(), ProviderError> {
-        self.local_only("resume_upload")?;
+        self.local_only("append_tail")?;
         let (vpath, dest) = self.resolve_file(remote_path)?;
-        let reader = tokio::fs::File::open(local_path)
-            .await
-            .map_err(ProviderError::IoError)?;
+        let reader = tokio::fs::File::from_std(source);
         // Appended through the file that was opened and checked: a link
         // swapped in at the name or above it is refused (deep-scan 51).
         let mut append = tokio::fs::OpenOptions::new();

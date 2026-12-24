@@ -40,6 +40,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::process::Command;
 use tracing_subscriber::fmt::MakeWriter;
 
+#[path = "support/log_capture.rs"]
+mod log_capture;
+
 /// Path to the bundled fixture directory (relative to workspace root).
 fn fixture_dir() -> PathBuf {
     // CARGO_MANIFEST_DIR == src-tauri/
@@ -372,7 +375,7 @@ fn capture_tracing_logs() -> (Arc<Mutex<Vec<u8>>>, tracing::subscriber::DefaultG
         .without_time()
         .finish();
 
-    (buf, tracing::subscriber::set_default(subscriber))
+    (buf, log_capture::set_default(subscriber))
 }
 
 fn captured_text(buf: &Arc<Mutex<Vec<u8>>>) -> String {
@@ -825,8 +828,8 @@ fn hard_rejection_string_contract_is_pinned_offline() {
         "sync.rs must preserve the hard rejection error prefix"
     );
     assert!(
-        delta_source.contains("hard_error: Some(reason.into())"),
-        "delta_sync_rsync.rs must keep hard_error as the dedicated channel"
+        delta_source.contains("hard_error: Some(sanitize_rsync_message(reason.as_ref()))"),
+        "delta_sync_rsync.rs must keep hard_error as the dedicated, redacted channel"
     );
     assert!(
         delta_source.contains("fallback_reason: None"),

@@ -708,7 +708,10 @@
             "queuedOverlayChanged": "Inte startad: det krypterade overlayet som den här överföringen köades under är låst eller täcker inte längre den här mappen. Lås upp det på den servern och försök igen.",
             "pasteFromAnotherServer": "Inte inklistrad: de här filerna klipptes ut eller kopierades på en server, ett konto eller ett krypterat överlägg som inte är aktivt nu. Växla tillbaka till dess flik och klistra in igen.",
             "resumeConnectConfirm_one": "Anslut till \"{name}\" och återuppta {count} överföring?",
-            "resumeConnectConfirm_many": "Anslut till \"{name}\" och återuppta {count} överföringar?"
+            "resumeConnectConfirm_many": "Anslut till \"{name}\" och återuppta {count} överföringar?",
+            "badgeServerCopy": "SERVERKOPIA",
+            "serverCopyObjectsProgress": "Objekt: {done}/{total}",
+            "resumeEndedByUnlock": "Appen låstes upp eller så byttes kontot medan överföringar återupptogs. De återstående startades inte. Återuppta dem igen."
         },
         "settings": {
             "title": "Inställningar",
@@ -813,6 +816,8 @@
             "lockScreenPattern": "Låsskärmsbakgrund",
             "saved": "Sparat",
             "saving": "Sparar...",
+            "oauthAddProvider": "Lägg till en leverantör",
+            "oauthKeysShared": "Nycklarna för din egen utvecklarapp hos varje leverantör. Ett nyckelpar gäller för alla profiler hos den leverantören; Google Drive och Google Photos delar samma par.",
             "oauthNote": "OAuth2-uppgifter lagras lokalt i ditt krypterade valv och skickas aldrig till AeroFTP-servrar.",
             "appBackgroundPattern": "Appens bakgrundsmönster",
             "appBackgroundPatternDesc": "Välj ett subtilt mönster för appens huvudbakgrund",
@@ -928,7 +933,6 @@
             "nFilesAtATime": "{n} filer åt gången",
             "retryCountOnError": "Försöksantal vid fel",
             "cloudProviderSettings": "Inställningar för molnleverantörer",
-            "cloudProviderDesc": "Konfigurera molnlagringsleverantörer. AeroCloud förvandlar vilken stödd server som helst till ditt personliga moln (FTP, FTPS, SFTP, WebDAV och de inbyggda molnleverantörerna); OAuth2-leverantörer kräver API-autentiseringsuppgifter.",
             "hideSecrets": "Dölj hemligheter",
             "showSecrets": "Visa hemligheter",
             "aerocloudName": "AeroCloud",
@@ -1184,6 +1188,7 @@
             "resumeRecords": "Återupptagningsposter",
             "resumeRecordsDesc": "Avbrutna multipart-överföringar sparar en liten post så att de kan återupptas. Lagringen har en övre gräns, så den äldsta överföring som kan återupptas kastas när den fylls. Frigör plats genom att radera en server du inte längre använder.",
             "resumeRecordsEmpty": "Inga avbrutna överföringar är sparade.",
+            "resumeUnknownS3": "S3-server som ingen sparad profil på det här kontot använder",
             "resumeColumnDestination": "Mål",
             "resumeColumnRecords": "Poster",
             "resumeForget": "Glöm detta mål",
@@ -1348,6 +1353,8 @@
                 "stopShell": "Stoppa skal",
                 "closed": "Terminalen stängd.",
                 "commandInsertedReview": "Kommando infogat i Terminal. Tryck Enter för att köra.",
+                "commandNotSent": "Kommandot skickades inte till terminalen.",
+                "commandUnconfirmed": "Kommandot kan ha nått terminalen bara delvis, eller inte alls. Kontrollera terminalen innan du skickar det igen.",
                 "decreaseFont": "Minska teckenstorlek (Ctrl+-)",
                 "emptyClickPlus": "Klicka på {plus} för att öppna en terminal",
                 "emptySshHint": "eller {ssh} för fjärrskal till {host}",
@@ -1666,7 +1673,8 @@
             "saveOnAnotherServer": "Inte sparad: den här filen öppnades från en server, ett konto eller ett krypterat överlägg som inte är aktivt nu. Växla tillbaka till dess flik och spara igen.",
             "openedOnAnotherServer": "Inte öppnad: servern ändrades medan filen lästes. Öppna den igen.",
             "remoteTargetChanged": "Ingenting ändrades: servern, kontot eller det krypterade lagret har ändrats sedan åtgärden startade, eller ansluter fortfarande på nytt. Försök igen på den aktuella anslutningen.",
-            "connectEarlierNotStopped": "Ett tidigare anslutningsförsök kunde inte stoppas och pågår fortfarande, så den här anslutningen startades inte. Försök igen när det har avslutats."
+            "connectEarlierNotStopped": "Ett tidigare anslutningsförsök kunde inte stoppas och pågår fortfarande, så den här anslutningen startades inte. Försök igen när det har avslutats.",
+            "copyStopped": "Kopieringen stoppad"
         },
         "about": {
             "tagline": "Mer än FTP. En komplett utvecklarverktygslåda.",
@@ -1979,7 +1987,9 @@
             "download_details": "({size} på {seconds} s)",
             "transfer_details": "({size} på {time})",
             "download_error_reason": "Nedladdning av {filename} misslyckades: {reason}",
-            "upload_error_reason": "Uppladdning av {filename} misslyckades: {reason}"
+            "upload_error_reason": "Uppladdning av {filename} misslyckades: {reason}",
+            "servercopy_start": "[Fjärrkopia] Kopierar {source} till {dest}",
+            "servercopy_progress": "[Fjärrkopia] Kopierar {source} till {dest} (objekt: {done}/{total})"
         },
         "protocol": {
             "selectProtocol": "Välj protokoll...",
@@ -2288,7 +2298,8 @@
             "discoverMegacmdWebdav": "Lokal WebDAV-brygga till MEGA via det officiella MEGAcmd CLI. Anonym, körs på 127.0.0.1.",
             "discoverOpenDriveWebdav": "OpenDrive molnlagring via WebDAV",
             "discoverS3Drive": "S3-kompatibelt moln byggt på Storj (12 GB gratis). Lagringskvoten exponeras inte av standard-S3 API:t.",
-            "discoverYandexDiskWebdav": "Yandex Disk molnlagring via WebDAV (5 GB gratis)"
+            "discoverYandexDiskWebdav": "Yandex Disk molnlagring via WebDAV (5 GB gratis)",
+            "sponsorProgram": "{provider} stöder AeroFTP genom {program}."
         },
         "shortcuts": {
             "title": "Kortkommandon",

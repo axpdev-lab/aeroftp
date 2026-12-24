@@ -416,6 +416,9 @@ pub(crate) mod proxied {
     }
 }
 
+/// What a bridge can speak, in the order it is probed.
+const BRIDGE_SCHEMES: [&str; 2] = ["https", "http"];
+
 /// Probe a loopback bridge port to learn whether it speaks HTTPS or plain HTTP.
 ///
 /// The local mount apps let the user pick the protocol (HTTP/HTTPS) inside the
@@ -426,7 +429,7 @@ pub(crate) mod proxied {
 /// live scheme. Returns `None` when neither answered (bridge down / not yet
 /// started), so the caller keeps the saved URL and the normal flow proceeds.
 pub async fn detect_bridge_scheme(host: &str, port: u16) -> Option<&'static str> {
-    for scheme in ["https", "http"] {
+    for scheme in BRIDGE_SCHEMES {
         // The answer must come from the bridge itself: no system proxy may
         // answer in its place, and no redirect may hand the probe to another
         // server. A redirect is an HTTP response, so it proves the scheme.
@@ -461,9 +464,32 @@ pub async fn detect_bridge_scheme(host: &str, port: u16) -> Option<&'static str>
 /// #389.
 pub async fn detected_bridge_url(url: &str) -> Option<String> {
     let (host, port, tail) = bridge_authority(url)?;
-    let ip = if host == "::1" { "[::1]" } else { "127.0.0.1" };
+    let ip = bridge_ip(host);
     let scheme = detect_bridge_scheme(ip, port).await?;
     Some(format!("{scheme}://{ip}:{port}{tail}"))
+}
+
+/// Every address [`detected_bridge_url`] can answer for `url`, without asking
+/// the bridge: its loopback IP under either scheme. Empty when `url` is not a
+/// known bridge. For telling which profile a past connection belongs to.
+pub fn possible_bridge_urls(url: &str) -> Vec<String> {
+    let Some((host, port, tail)) = bridge_authority(url) else {
+        return Vec::new();
+    };
+    let ip = bridge_ip(host);
+    BRIDGE_SCHEMES
+        .iter()
+        .map(|scheme| format!("{scheme}://{ip}:{port}{tail}"))
+        .collect()
+}
+
+/// The loopback address a bridge named `host` is reached at.
+fn bridge_ip(host: &str) -> &'static str {
+    if host == "::1" {
+        "[::1]"
+    } else {
+        "127.0.0.1"
+    }
 }
 
 /// The port and the path/query/fragment tail (verbatim) of `url` when its

@@ -1360,7 +1360,9 @@ impl DrimeCloudProvider {
                         attempt + 1,
                         MAX_RETRIES
                     );
-                    tokio::time::sleep(wait).await;
+                    if super::copy_stop::stopped_during(wait).await {
+                        return Err(ProviderError::Cancelled);
+                    }
                     delay *= 2; // exponential backoff: 1s, 2s, 4s
                     continue;
                 }
@@ -2301,6 +2303,7 @@ impl StorageProvider for DrimeCloudProvider {
             dup_body["destinationId"] = dest_id;
         }
 
+        super::copy_stop::stop_if_requested()?;
         let resp = self
             .client
             .post(Self::api_url("/file-entries/duplicate?workspaceId=0"))
@@ -5138,5 +5141,58 @@ mod tests {
             drime_last_page(None, 1, 100, 100),
             Err(ProviderError::ParseError(_))
         ));
+    }
+
+    /// A Stop while a refused request waits to be sent again ends the wait;
+    /// without one the request is sent again.
+    #[tokio::test]
+    async fn a_stop_during_a_refused_request_does_not_send_it_again() {
+        use crate::providers::copy_stop::{fixture, stoppable};
+        let (base, seen) =
+            fixture::serve(|_, nth| fixture::reply(if nth == 1 { 429 } else { 200 }, "")).await;
+        let provider = test_provider();
+        for (stop_on, sent) in [(None, 2), (Some("GET"), 1)] {
+            seen.stop_on(stop_on);
+            let request = provider.request_with_retry(|| provider.client.get(&base));
+            let outcome = stoppable(seen.as_ref(), request).await;
+            assert_eq!(seen.count("GET"), sent, "{outcome:?}");
+            assert_eq!(
+                matches!(outcome, Err(ProviderError::Cancelled)),
+                stop_on.is_some(),
+                "{outcome:?}"
+            );
+        }
+    }
+
+    /// A Stop pressed while the copy still looks things up sends no write;
+    /// without one the same copy is sent.
+    #[tokio::test]
+    async fn a_stop_during_the_lookup_sends_no_copy() {
+        use crate::providers::copy_stop::{fixture, stoppable};
+        let (base, seen) = fixture::serve(|request, _| {
+            if request.starts_with("POST") {
+                fixture::reply(200, r#"{"status":"success","entries":[]}"#)
+            } else {
+                fixture::reply(200, r#"{"data":[{"id":7,"name":"a.txt","type":"text"}],"current_page":1,"last_page":1}"#)
+            }
+        })
+        .await;
+        TEST_API_BASE.with(|cell| *cell.borrow_mut() = Some(base));
+        let mut provider = test_provider();
+        provider.connected = true;
+        for (stop_on, copies) in [(None, 1), (Some("GET"), 0)] {
+            seen.stop_on(stop_on);
+            let copy = provider.server_side_copy("/a.txt", "/b.txt");
+            let outcome = stoppable(seen.as_ref(), copy).await;
+            assert_eq!(seen.count("POST"), copies, "{outcome:?}");
+            assert_eq!(outcome.is_ok(), copies == 1, "{outcome:?}");
+            if copies == 0 {
+                assert!(
+                    matches!(outcome, Err(ProviderError::Cancelled)),
+                    "{outcome:?}"
+                );
+            }
+        }
+        TEST_API_BASE.with(|cell| *cell.borrow_mut() = None);
     }
 }

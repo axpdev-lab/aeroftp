@@ -708,7 +708,10 @@
             "queuedOverlayChanged": "Niet gestart: de versleutelde overlay waaronder deze overdracht in de wachtrij was gezet, is vergrendeld of dekt deze map niet meer. Ontgrendel hem op die server en probeer het opnieuw.",
             "pasteFromAnotherServer": "Niet geplakt: deze bestanden zijn geknipt of gekopieerd op een server, account of versleutelde overlay die nu niet actief is. Ga terug naar het tabblad ervan en plak opnieuw.",
             "resumeConnectConfirm_one": "Verbinden met \"{name}\" en {count} overdracht hervatten?",
-            "resumeConnectConfirm_many": "Verbinden met \"{name}\" en {count} overdrachten hervatten?"
+            "resumeConnectConfirm_many": "Verbinden met \"{name}\" en {count} overdrachten hervatten?",
+            "badgeServerCopy": "SERVERKOPIE",
+            "serverCopyObjectsProgress": "Objecten: {done}/{total}",
+            "resumeEndedByUnlock": "De app werd ontgrendeld of er werd van account gewisseld terwijl overdrachten werden hervat. De resterende zijn niet gestart. Hervat ze opnieuw."
         },
         "settings": {
             "title": "Instellingen",
@@ -813,6 +816,8 @@
             "lockScreenPattern": "Achtergrond vergrendelscherm",
             "saved": "Opgeslagen",
             "saving": "Opslaan...",
+            "oauthAddProvider": "Provider toevoegen",
+            "oauthKeysShared": "De sleutels van uw eigen ontwikkelaarsapp voor elke provider. Eén sleutelpaar geldt voor alle profielen van die provider; Google Drive en Google Photos delen hetzelfde paar.",
             "oauthNote": "OAuth2-inloggegevens worden lokaal opgeslagen in uw versleutelde kluis en nooit naar AeroFTP-servers verzonden.",
             "appBackgroundPattern": "App-achtergrondpatroon",
             "appBackgroundPatternDesc": "Kies een subtiel patroon voor de hoofdachtergrond van de app",
@@ -928,7 +933,6 @@
             "nFilesAtATime": "{n} bestanden tegelijk",
             "retryCountOnError": "Aantal herhalingen bij fout",
             "cloudProviderSettings": "Cloud Provider-instellingen",
-            "cloudProviderDesc": "Configureer cloudopslagproviders. AeroCloud verandert elke ondersteunde server in uw persoonlijke cloud (FTP, FTPS, SFTP, WebDAV en de native cloudproviders); OAuth2-providers hebben API-referenties nodig.",
             "hideSecrets": "Geheimen verbergen",
             "showSecrets": "Geheimen weergeven",
             "aerocloudName": "AeroCloud",
@@ -1184,6 +1188,7 @@
             "resumeRecords": "Hervattingsgegevens",
             "resumeRecordsDesc": "Onderbroken multipart-overdrachten bewaren een klein record om te kunnen hervatten. De opslag heeft een limiet, dus de oudste hervatbare overdracht vervalt zodra die vol is. Maak ruimte door een server te wissen die u niet meer gebruikt.",
             "resumeRecordsEmpty": "Geen onderbroken overdrachten opgeslagen.",
+            "resumeUnknownS3": "S3-server die door geen enkel opgeslagen profiel van dit account wordt gebruikt",
             "resumeColumnDestination": "Bestemming",
             "resumeColumnRecords": "Records",
             "resumeForget": "Deze bestemming vergeten",
@@ -1348,6 +1353,8 @@
                 "stopShell": "Shell stoppen",
                 "closed": "Terminal gesloten.",
                 "commandInsertedReview": "Opdracht ingevoegd in Terminal. Druk op Enter om uit te voeren.",
+                "commandNotSent": "De opdracht is niet naar de terminal verzonden.",
+                "commandUnconfirmed": "De opdracht is mogelijk maar gedeeltelijk of helemaal niet in de terminal aangekomen. Controleer de terminal voordat u deze opnieuw verzendt.",
                 "decreaseFont": "Lettergrootte verkleinen (Ctrl+-)",
                 "emptyClickPlus": "Klik op {plus} om een terminal te openen",
                 "emptySshHint": "of {ssh} voor een externe shell naar {host}",
@@ -1666,7 +1673,8 @@
             "saveOnAnotherServer": "Niet opgeslagen: dit bestand is geopend vanaf een server, account of versleutelde overlay die nu niet actief is. Ga terug naar het tabblad ervan en sla opnieuw op.",
             "openedOnAnotherServer": "Niet geopend: de server is gewijzigd tijdens het lezen van het bestand. Open het opnieuw.",
             "remoteTargetChanged": "Er is niets gewijzigd: de server, het account of de versleutelde overlay is veranderd sinds de actie begon, of maakt nog opnieuw verbinding. Probeer het opnieuw op de huidige verbinding.",
-            "connectEarlierNotStopped": "Een eerdere verbindingspoging kon niet worden gestopt en loopt nog, dus deze verbinding is niet gestart. Probeer het opnieuw zodra die is beëindigd."
+            "connectEarlierNotStopped": "Een eerdere verbindingspoging kon niet worden gestopt en loopt nog, dus deze verbinding is niet gestart. Probeer het opnieuw zodra die is beëindigd.",
+            "copyStopped": "Kopiëren gestopt"
         },
         "about": {
             "tagline": "Meer dan FTP. Een complete ontwikkelaarstoolkit.",
@@ -1979,7 +1987,9 @@
             "download_details": "({size} in {seconds} s)",
             "transfer_details": "({size} in {time})",
             "download_error_reason": "Downloaden van {filename} mislukt: {reason}",
-            "upload_error_reason": "Uploaden van {filename} mislukt: {reason}"
+            "upload_error_reason": "Uploaden van {filename} mislukt: {reason}",
+            "servercopy_start": "[Externe kopie] {source} wordt gekopieerd naar {dest}",
+            "servercopy_progress": "[Externe kopie] {source} wordt gekopieerd naar {dest} (objecten: {done}/{total})"
         },
         "protocol": {
             "selectProtocol": "Selecteer protocol...",
@@ -2288,7 +2298,8 @@
             "discoverMegacmdWebdav": "Lokale WebDAV-brug naar MEGA via de officiële MEGAcmd CLI. Anoniem, draait op 127.0.0.1.",
             "discoverOpenDriveWebdav": "OpenDrive-cloudopslag via WebDAV",
             "discoverS3Drive": "S3-compatibele cloud gebouwd op Storj (12 GB gratis). Het opslagquotum wordt niet weergegeven door de standaard S3 API.",
-            "discoverYandexDiskWebdav": "Yandex Disk-cloudopslag via WebDAV (5 GB gratis)"
+            "discoverYandexDiskWebdav": "Yandex Disk-cloudopslag via WebDAV (5 GB gratis)",
+            "sponsorProgram": "{provider} ondersteunt AeroFTP via het {program}."
         },
         "shortcuts": {
             "title": "Sneltoetsen",

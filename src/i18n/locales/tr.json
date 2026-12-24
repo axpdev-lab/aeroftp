@@ -708,7 +708,10 @@
             "queuedOverlayChanged": "Başlatılmadı: bu aktarımın kuyruğa alındığı şifreli overlay kilitli veya artık bu klasörü kapsamıyor. Onu o sunucuda kilidini açın, ardından tekrar deneyin.",
             "pasteFromAnotherServer": "Yapıştırılmadı: bu dosyalar şu anda etkin olmayan bir sunucuda, hesapta veya şifreli katmanda kesildi ya da kopyalandı. Sekmesine geri dönün, ardından yeniden yapıştırın.",
             "resumeConnectConfirm_one": "\"{name}\" adresine bağlan ve {count} aktarımı sürdür?",
-            "resumeConnectConfirm_many": "\"{name}\" adresine bağlan ve {count} aktarımı sürdür?"
+            "resumeConnectConfirm_many": "\"{name}\" adresine bağlan ve {count} aktarımı sürdür?",
+            "badgeServerCopy": "SUNUCU KOPYASI",
+            "serverCopyObjectsProgress": "Nesneler: {done}/{total}",
+            "resumeEndedByUnlock": "Aktarımlar devam ettirilirken uygulamanın kilidi açıldı veya hesap değiştirildi. Kalan aktarımlar başlatılmadı. Bunları yeniden devam ettirin."
         },
         "settings": {
             "title": "Ayarlar",
@@ -813,6 +816,8 @@
             "lockScreenPattern": "Kilit Ekranı Arka Planı",
             "saved": "Kaydedildi",
             "saving": "Kaydediliyor...",
+            "oauthAddProvider": "Sağlayıcı ekle",
+            "oauthKeysShared": "Her sağlayıcı için kendi geliştirici uygulamanızın anahtarları. Bir anahtar çifti o sağlayıcının tüm profilleri için geçerlidir; Google Drive ve Google Photos aynı çifti kullanır.",
             "oauthNote": "OAuth2 kimlik bilgileri şifreli kasanızda yerel olarak saklanır ve asla AeroFTP sunucularına gönderilmez.",
             "appBackgroundPattern": "Uygulama Arka Plan Deseni",
             "appBackgroundPatternDesc": "Ana uygulama arka planı için zarif bir desen seçin",
@@ -928,7 +933,6 @@
             "nFilesAtATime": "Aynı anda {n} dosya",
             "retryCountOnError": "Hata Durumunda Yeniden Deneme Sayısı",
             "cloudProviderSettings": "Bulut Sağlayıcı Ayarları",
-            "cloudProviderDesc": "Bulut depolama sağlayıcılarını yapılandırın. AeroCloud, desteklenen herhangi bir sunucuyu kişisel bulutunuza dönüştürür (FTP, FTPS, SFTP, WebDAV ve yerel bulut sağlayıcıları); OAuth2 sağlayıcıları API kimlik bilgileri gerektirir.",
             "hideSecrets": "Gizli bilgileri gizle",
             "showSecrets": "Gizli bilgileri göster",
             "aerocloudName": "AeroCloud",
@@ -1184,6 +1188,7 @@
             "resumeRecords": "Sürdürme kayıtları",
             "resumeRecordsDesc": "Kesintiye uğrayan çok parçalı aktarımlar, sürdürülebilmeleri için küçük bir kayıt tutar. Deponun bir üst sınırı vardır, dolduğunda en eski sürdürülebilir aktarım atılır. Artık kullanmadığınız bir sunucuyu silerek yer açın.",
             "resumeRecordsEmpty": "Depoda kesintiye uğramış aktarım yok.",
+            "resumeUnknownS3": "Bu hesabın kayıtlı profillerinden hiçbirinin kullanmadığı S3 sunucusu",
             "resumeColumnDestination": "Hedef",
             "resumeColumnRecords": "Kayıtlar",
             "resumeForget": "Bu hedefi unut",
@@ -1348,6 +1353,8 @@
                 "stopShell": "Kabuğu durdur",
                 "closed": "Terminal kapatıldı.",
                 "commandInsertedReview": "Komut Terminal'a eklendi. Çalıştırmak için Enter'a basın.",
+                "commandNotSent": "Komut terminale gönderilmedi.",
+                "commandUnconfirmed": "Komut terminale yalnızca kısmen ulaşmış veya hiç ulaşmamış olabilir. Yeniden göndermeden önce terminali kontrol edin.",
                 "decreaseFont": "Yazı tipini küçült (Ctrl+-)",
                 "emptyClickPlus": "Terminal açmak için {plus} öğesine tıklayın",
                 "emptySshHint": "veya {host} üzerinde uzak kabuk için {ssh}",
@@ -1666,7 +1673,8 @@
             "saveOnAnotherServer": "Kaydedilmedi: bu dosya şu anda etkin olmayan bir sunucudan, hesaptan veya şifreli katmandan açıldı. Sekmesine geri dönün, ardından yeniden kaydedin.",
             "openedOnAnotherServer": "Açılmadı: dosya okunurken sunucu değişti. Tekrar açın.",
             "remoteTargetChanged": "Hiçbir şey değiştirilmedi: sunucu, hesap veya şifreli katman işlem başladığından beri değişti ya da hâlâ yeniden bağlanıyor. Geçerli bağlantıda tekrar deneyin.",
-            "connectEarlierNotStopped": "Önceki bir bağlantı denemesi durdurulamadı ve hâlâ çalışıyor, bu nedenle bu bağlantı başlatılmadı. Sona erdiğinde tekrar deneyin."
+            "connectEarlierNotStopped": "Önceki bir bağlantı denemesi durdurulamadı ve hâlâ çalışıyor, bu nedenle bu bağlantı başlatılmadı. Sona erdiğinde tekrar deneyin.",
+            "copyStopped": "Kopyalama durduruldu"
         },
         "about": {
             "tagline": "FTP'den fazlası. Tam bir geliştirici araç seti.",
@@ -1979,7 +1987,9 @@
             "download_details": "({size}, {seconds} sn'de)",
             "transfer_details": "({time} içinde {size})",
             "download_error_reason": "{filename} indirilemedi: {reason}",
-            "upload_error_reason": "{filename} yüklenemedi: {reason}"
+            "upload_error_reason": "{filename} yüklenemedi: {reason}",
+            "servercopy_start": "[Uzak kopya] {source}, {dest} konumuna kopyalanıyor",
+            "servercopy_progress": "[Uzak kopya] {source}, {dest} konumuna kopyalanıyor (nesneler: {done}/{total})"
         },
         "protocol": {
             "selectProtocol": "Protokol seç...",
@@ -2288,7 +2298,8 @@
             "discoverMegacmdWebdav": "Resmi MEGAcmd CLI aracılığıyla MEGA'ya yerel WebDAV köprüsü. Anonim, 127.0.0.1 adresinde çalışır.",
             "discoverOpenDriveWebdav": "WebDAV üzerinden OpenDrive bulut depolama",
             "discoverS3Drive": "Storj üzerine kurulu S3 uyumlu bulut (12 GB ücretsiz). Depolama kotası standart S3 API tarafından sunulmaz.",
-            "discoverYandexDiskWebdav": "WebDAV üzerinden Yandex Disk bulut depolama (5 GB ücretsiz)"
+            "discoverYandexDiskWebdav": "WebDAV üzerinden Yandex Disk bulut depolama (5 GB ücretsiz)",
+            "sponsorProgram": "{provider}, {program} aracılığıyla AeroFTP'yi destekliyor."
         },
         "shortcuts": {
             "title": "Klavye Kısayolları",

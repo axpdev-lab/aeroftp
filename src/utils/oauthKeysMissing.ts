@@ -7,7 +7,8 @@ import type { TranslationFunction } from '../i18n';
  * Event that asks App to open Settings on the OAuth Providers tab. Dispatched
  * by the action button of the "app keys missing" toast below, so a component
  * outside App (the My Servers panel) can send the user to the keys without
- * plumbing a settings opener through props.
+ * plumbing a settings opener through props. `detail.provider` is the protocol
+ * whose card the tab opens, since it lists only the providers in use.
  */
 export const OPEN_OAUTH_SETTINGS_EVENT = 'aeroftp-open-oauth-settings';
 
@@ -89,7 +90,7 @@ export function notifyOAuthKeysUnavailable(
             important: true,
             action: {
                 label: t('connection.oauthKeysOpenSettings'),
-                onClick: () => window.dispatchEvent(new CustomEvent(OPEN_OAUTH_SETTINGS_EVENT)),
+                onClick: () => window.dispatchEvent(new CustomEvent(OPEN_OAUTH_SETTINGS_EVENT, { detail: { provider: protocol } })),
             },
         },
     }));

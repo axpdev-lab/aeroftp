@@ -708,7 +708,10 @@
             "queuedOverlayChanged": "Belum dimulai: overlay terenkripsi tempat transfer ini diantrekan terkunci atau tidak lagi mencakup folder ini. Buka kunci di server tersebut, lalu coba lagi.",
             "pasteFromAnotherServer": "Tidak ditempel: file ini dipotong atau disalin di server, akun, atau overlay terenkripsi yang tidak aktif saat ini. Kembali ke tab-nya, lalu tempel lagi.",
             "resumeConnectConfirm_one": "Hubungkan ke \"{name}\" dan lanjutkan {count} transfer?",
-            "resumeConnectConfirm_many": "Hubungkan ke \"{name}\" dan lanjutkan {count} transfer?"
+            "resumeConnectConfirm_many": "Hubungkan ke \"{name}\" dan lanjutkan {count} transfer?",
+            "badgeServerCopy": "SALINAN SERVER",
+            "serverCopyObjectsProgress": "Objek: {done}/{total}",
+            "resumeEndedByUnlock": "Aplikasi dibuka kuncinya atau akun diganti saat transfer sedang dilanjutkan. Transfer yang tersisa tidak dimulai. Lanjutkan lagi."
         },
         "settings": {
             "title": "Pengaturan",
@@ -813,6 +816,8 @@
             "lockScreenPattern": "Latar Belakang Layar Kunci",
             "saved": "Disimpan",
             "saving": "Menyimpan...",
+            "oauthAddProvider": "Tambahkan penyedia",
+            "oauthKeysShared": "Kunci aplikasi pengembang Anda sendiri untuk setiap penyedia. Satu pasang kunci berlaku untuk semua profil penyedia tersebut; Google Drive dan Google Photos memakai pasangan yang sama.",
             "oauthNote": "Kredensial OAuth2 disimpan secara lokal di vault terenkripsi Anda dan tidak pernah dikirim ke server AeroFTP.",
             "appBackgroundPattern": "Pola Latar Belakang Aplikasi",
             "appBackgroundPatternDesc": "Pilih pola halus untuk latar belakang utama aplikasi",
@@ -928,7 +933,6 @@
             "nFilesAtATime": "{n} file sekaligus",
             "retryCountOnError": "Jumlah Percobaan Ulang saat Kesalahan",
             "cloudProviderSettings": "Pengaturan Penyedia Cloud",
-            "cloudProviderDesc": "Konfigurasikan penyedia penyimpanan cloud. AeroCloud mengubah server apa pun yang didukung menjadi cloud pribadi Anda (FTP, FTPS, SFTP, WebDAV, dan penyedia cloud bawaan); penyedia OAuth2 memerlukan kredensial API.",
             "hideSecrets": "Sembunyikan rahasia",
             "showSecrets": "Tampilkan rahasia",
             "aerocloudName": "AeroCloud",
@@ -1184,6 +1188,7 @@
             "resumeRecords": "Catatan pelanjutan",
             "resumeRecordsDesc": "Transfer multipart yang terputus menyimpan catatan kecil agar dapat dilanjutkan. Penyimpanan ini memiliki batas atas, sehingga transfer terlama yang dapat dilanjutkan akan dibuang saat penuh. Kosongkan ruang dengan menghapus server yang tidak Anda gunakan lagi.",
             "resumeRecordsEmpty": "Tidak ada transfer terputus yang tersimpan.",
+            "resumeUnknownS3": "Server S3 yang tidak digunakan oleh satu pun profil tersimpan di akun ini",
             "resumeColumnDestination": "Tujuan",
             "resumeColumnRecords": "Catatan",
             "resumeForget": "Lupakan tujuan ini",
@@ -1348,6 +1353,8 @@
                 "stopShell": "Hentikan shell",
                 "closed": "Terminal ditutup.",
                 "commandInsertedReview": "Perintah disisipkan di Terminal. Tekan Enter untuk menjalankan.",
+                "commandNotSent": "Perintah tidak dikirim ke terminal.",
+                "commandUnconfirmed": "Perintah mungkin hanya sampai sebagian ke terminal, atau tidak sampai sama sekali. Periksa terminal sebelum mengirimnya lagi.",
                 "decreaseFont": "Perkecil ukuran font (Ctrl+-)",
                 "emptyClickPlus": "Klik {plus} untuk membuka terminal",
                 "emptySshHint": "atau {ssh} untuk shell jarak jauh ke {host}",
@@ -1666,7 +1673,8 @@
             "saveOnAnotherServer": "Tidak disimpan: file ini dibuka dari server, akun, atau overlay terenkripsi yang tidak aktif saat ini. Kembali ke tab-nya, lalu simpan lagi.",
             "openedOnAnotherServer": "Tidak dibuka: server berubah saat file sedang dibaca. Buka lagi.",
             "remoteTargetChanged": "Tidak ada yang diubah: server, akun, atau lapisan terenkripsi berubah sejak tindakan dimulai, atau masih menyambung ulang. Coba lagi pada koneksi saat ini.",
-            "connectEarlierNotStopped": "Upaya koneksi sebelumnya tidak dapat dihentikan dan masih berjalan, sehingga koneksi ini tidak dimulai. Coba lagi setelah selesai."
+            "connectEarlierNotStopped": "Upaya koneksi sebelumnya tidak dapat dihentikan dan masih berjalan, sehingga koneksi ini tidak dimulai. Coba lagi setelah selesai.",
+            "copyStopped": "Penyalinan dihentikan"
         },
         "about": {
             "tagline": "Lebih dari FTP. Perangkat lengkap untuk pengembang.",
@@ -1979,7 +1987,9 @@
             "download_details": "({size} dalam {seconds} dtk)",
             "transfer_details": "({size} dalam {time})",
             "download_error_reason": "Gagal mengunduh {filename}: {reason}",
-            "upload_error_reason": "Gagal mengunggah {filename}: {reason}"
+            "upload_error_reason": "Gagal mengunggah {filename}: {reason}",
+            "servercopy_start": "[Salinan jarak jauh] Menyalin {source} ke {dest}",
+            "servercopy_progress": "[Salinan jarak jauh] Menyalin {source} ke {dest} (objek: {done}/{total})"
         },
         "protocol": {
             "selectProtocol": "Pilih protokol...",
@@ -2288,7 +2298,8 @@
             "discoverMegacmdWebdav": "Jembatan WebDAV lokal ke MEGA melalui CLI resmi MEGAcmd. Anonim, berjalan di 127.0.0.1.",
             "discoverOpenDriveWebdav": "Penyimpanan cloud OpenDrive melalui WebDAV",
             "discoverS3Drive": "Cloud kompatibel S3 yang dibangun di atas Storj (12 GB gratis). Kuota penyimpanan tidak tersedia melalui API S3 standar.",
-            "discoverYandexDiskWebdav": "Penyimpanan cloud Yandex Disk melalui WebDAV (5 GB gratis)"
+            "discoverYandexDiskWebdav": "Penyimpanan cloud Yandex Disk melalui WebDAV (5 GB gratis)",
+            "sponsorProgram": "{provider} mendukung AeroFTP melalui {program}."
         },
         "shortcuts": {
             "title": "Pintasan Keyboard",

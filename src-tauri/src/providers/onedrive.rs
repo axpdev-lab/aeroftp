@@ -381,6 +381,8 @@ pub struct OneDriveProvider {
     plain_folders: std::sync::RwLock<std::collections::HashSet<String>>,
     /// Authenticated user email
     account_email: Option<String>,
+    account_id: Option<String>,
+    drive_id: Option<String>,
     /// Graph `driveType` from `/me/drive` at connect: `personal`, `business`
     /// or `documentLibrary`. Names the account kind in the recycle-bin
     /// limit below, so the message says which kind of OneDrive this is.
@@ -406,12 +408,17 @@ pub struct OneDriveProvider {
     /// `organization`, `users`. Validation is permissive: Graph rejects
     /// unknown scopes at the API level.
     link_scope_override: Option<String>,
+    /// The times a server-side copy's monitor is followed by.
+    monitor_pace: MonitorPace,
     /// Scheme and host of a local Graph double, in tests.
     #[cfg(test)]
     api_origin_override: Option<String>,
     /// Bearer token for the double, instead of the OAuth manager's.
     #[cfg(test)]
     test_access_token: Option<String>,
+    /// How many times the authorization header was read.
+    #[cfg(test)]
+    test_token_reads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 /// Characters a OneDrive name cannot hold.
@@ -440,15 +447,20 @@ impl OneDriveProvider {
             remote_roots: std::sync::RwLock::new(HashMap::new()),
             plain_folders: std::sync::RwLock::new(std::collections::HashSet::new()),
             account_email: None,
+            account_id: None,
+            drive_id: None,
             drive_type: None,
             profile_id: String::new(),
             no_versions: false,
             list_chunk_override: None,
             link_scope_override: None,
+            monitor_pace: COPY_MONITOR_PACE,
             #[cfg(test)]
             api_origin_override: None,
             #[cfg(test)]
             test_access_token: None,
+            #[cfg(test)]
+            test_token_reads: Default::default(),
         }
     }
 
@@ -649,6 +661,8 @@ impl OneDriveProvider {
         use secrecy::ExposeSecret;
         #[cfg(test)]
         if let Some(token) = &self.test_access_token {
+            self.test_token_reads
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             return HeaderValue::from_str(&format!("Bearer {token}"))
                 .map_err(|e| ProviderError::Other(format!("Invalid token: {}", e)));
         }
@@ -1778,6 +1792,33 @@ impl OneDriveProvider {
     }
 }
 
+impl OneDriveProvider {
+    fn apply_drive_response(&mut self, body: &serde_json::Value) {
+        if let Some(email) = body["owner"]["user"]["email"].as_str() {
+            self.account_email = Some(email.to_string());
+        }
+        self.account_id = body["owner"]["user"]["id"].as_str().map(str::to_string);
+        self.drive_id = body["id"].as_str().map(str::to_string);
+        self.drive_type = body["driveType"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+    }
+
+    fn resume_account(&self) -> Option<String> {
+        self.sync_namespace_identity()
+            .or_else(|| self.account_email.clone())
+    }
+
+    fn resume_account_for_drive(&self, drive_id: Option<&str>) -> Option<String> {
+        drive_id
+            .filter(|drive_id| !drive_id.is_empty())
+            .map(str::to_string)
+            .or_else(|| self.resume_account())
+    }
+}
+
 #[async_trait]
 impl StorageProvider for OneDriveProvider {
     fn sync_owner_identity(&self) -> Result<Option<zeroize::Zeroizing<String>>, ProviderError> {
@@ -1802,7 +1843,24 @@ impl StorageProvider for OneDriveProvider {
         self.account_email.clone()
     }
 
+    fn sync_namespace_identity(&self) -> Option<String> {
+        let account_id = self
+            .account_id
+            .as_deref()
+            .filter(|account_id| !account_id.trim().is_empty())?;
+        let drive_id = self
+            .drive_id
+            .as_deref()
+            .filter(|drive_id| !drive_id.trim().is_empty())?;
+        self.connected
+            .then(|| serde_json::json!(["onedrive", account_id, drive_id]).to_string())
+    }
+
     async fn connect(&mut self) -> Result<(), ProviderError> {
+        self.connected = false;
+        self.account_id = None;
+        self.drive_id = None;
+        self.account_email = None;
         if !self.is_authenticated() {
             return Err(ProviderError::AuthenticationFailed(
                 "Not authenticated. Call start_auth() first.".to_string(),
@@ -1826,16 +1884,9 @@ impl StorageProvider for OneDriveProvider {
             ));
         }
 
-        // Parse owner email from drive info
+        // Parse owner and drive identity from drive info
         if let Ok(body) = response.json::<serde_json::Value>().await {
-            if let Some(email) = body["owner"]["user"]["email"].as_str() {
-                self.account_email = Some(email.to_string());
-            }
-            self.drive_type = body["driveType"]
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
+            self.apply_drive_response(&body);
             // #128-D: persist the Graph drive id + driveType so an rclone export
             // can emit a usable remote. rclone's `onedrive` backend needs
             // `drive_id` + `drive_type` (it fails at use with "unable to get
@@ -1884,6 +1935,9 @@ impl StorageProvider for OneDriveProvider {
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
+        self.account_id = None;
+        self.drive_id = None;
+        self.account_email = None;
         info!("Disconnected from OneDrive");
         Ok(())
     }
@@ -2058,16 +2112,15 @@ impl StorageProvider for OneDriveProvider {
         let item = self.get_item(&path).await?;
 
         // Get download URL (same logic as download())
+        let account = self.resume_account_for_drive(
+            item.parent_reference
+                .as_ref()
+                .and_then(|parent| parent.drive_id.as_deref()),
+        );
         let source = super::atomic_write::ResumeSource::new(
             "onedrive",
             &self.graph_api(),
-            &super::atomic_write::ResumeSource::account(
-                &self.profile_id,
-                item.parent_reference
-                    .as_ref()
-                    .and_then(|parent| parent.drive_id.as_deref())
-                    .or(self.account_email.as_deref()),
-            ),
+            &super::atomic_write::ResumeSource::account(&self.profile_id, account.as_deref()),
             &item.id,
         );
         let download_url = if let Some(url) = item.download_url {
@@ -2732,6 +2785,32 @@ impl StorageProvider for OneDriveProvider {
     }
 
     async fn server_side_copy(&mut self, from: &str, to: &str) -> Result<(), ProviderError> {
+        self.server_side_copy_observed(from, to, &super::NoopServerCopyObserver)
+            .await
+    }
+
+    async fn server_side_copy_observed(
+        &mut self,
+        from: &str,
+        to: &str,
+        observer: &dyn super::ServerCopyObserver,
+    ) -> Result<(), ProviderError> {
+        if let Some(job) = self.start_server_side_copy(from, to, observer).await? {
+            job.wait(observer).await?;
+        }
+        info!("Copied {} to {}", from, to);
+        Ok(())
+    }
+
+    /// Graph copies asynchronously: the 202 carries a monitor URL, and the
+    /// copy is done only when the monitor says so. Returning at the 202 let
+    /// a refresh miss the copy and hid a copy the server then failed.
+    async fn start_server_side_copy(
+        &mut self,
+        from: &str,
+        to: &str,
+        observer: &dyn super::ServerCopyObserver,
+    ) -> Result<Option<Box<dyn super::ServerCopyJob>>, ProviderError> {
         let from_path = if from.starts_with('/') {
             from.to_string()
         } else {
@@ -2752,10 +2831,18 @@ impl StorageProvider for OneDriveProvider {
 
         let url = format!("{}/copy", self.api_item(&from_id));
 
+        // Read first: it can refresh the token over the network, and a Stop
+        // pressed meanwhile must be seen below.
+        let auth = self.auth_header().await?;
+
+        // A Stop raised while the copy waited (a job slot, the provider lock,
+        // the lookups above) ends it before Graph is asked: nothing starts.
+        super::server_copy_progress::stop_before_write(observer)?;
+
         let response = self
             .client
             .post(&url)
-            .header(AUTHORIZATION, self.auth_header().await?)
+            .header(AUTHORIZATION, auth)
             .header(CONTENT_TYPE, "application/json")
             .body(body.to_string())
             .send()
@@ -2770,9 +2857,22 @@ impl StorageProvider for OneDriveProvider {
                 sanitize_api_error(&text)
             )));
         }
-
-        info!("Copied {} to {}", from, to);
-        Ok(())
+        // Accepted: from here on Graph may make the copy, so one that cannot
+        // be followed is neither done nor refused.
+        let monitor = response
+            .headers()
+            .get("Location")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|location| copy_monitor_url(location, &self.graph_api()));
+        match monitor {
+            Some(monitor) => Ok(Some(Box::new(GraphCopyJob {
+                monitor,
+                pace: self.monitor_pace,
+            }))),
+            None => Err(ProviderError::PartialCopy(
+                "OneDrive accepted the copy, but did not say where on a Microsoft server its progress can be read, so its end was not confirmed; check the destination before copying again".to_string(),
+            )),
+        }
     }
 
     fn supports_find(&self) -> bool {
@@ -3581,6 +3681,283 @@ fn keep_drive_hint(
     }
 }
 
+/// The times a copy's monitor is followed by.
+#[derive(Clone, Copy)]
+struct MonitorPace {
+    /// How often the monitor is read.
+    poll: std::time::Duration,
+    /// The longest one read may take, its body included. A read that stalls
+    /// counts as an unreadable answer; it never holds the wait.
+    read: std::time::Duration,
+    /// How long the monitor may answer the same thing (status and percentage)
+    /// before the wait ends. A copy that moves keeps the wait open however
+    /// long it runs; a job stuck in one state, or in a status Graph adds
+    /// later, does not hold the paste forever.
+    stall: std::time::Duration,
+}
+const COPY_MONITOR_PACE: MonitorPace = MonitorPace {
+    poll: std::time::Duration::from_secs(1),
+    read: std::time::Duration::from_secs(30),
+    stall: std::time::Duration::from_secs(600),
+};
+/// Monitor reads in a row that may fail (network, 5xx) before the wait ends.
+const COPY_MONITOR_FAILURES: u32 = 5;
+/// How often a Stop is looked for while a monitor read is pending.
+const COPY_MONITOR_STOP_CHECK: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// One read of the copy monitor.
+enum MonitorRead {
+    /// A redirect, with the `Location` it names and its JSON body, if any:
+    /// Graph can end a finished copy with a 303 whose body says `completed`.
+    Redirect(Option<String>, Option<serde_json::Value>),
+    /// A JSON answer, or `None` when it could not be read in time.
+    Answer(Option<serde_json::Value>),
+    /// Graph asked for this wait (`Retry-After`) before the next read.
+    Throttled(std::time::Duration),
+}
+
+/// Whether a monitor redirect goes to a drive item: its path, whatever the
+/// host (Graph, `api.onedrive.com` or a SharePoint `_api`), is an API version
+/// followed by `drive/items/{id}` or `drives/{id}/items/{id}` at the end. A
+/// query that names such a path, as a sign-in page does, is not one.
+fn redirects_to_an_item(location: Option<&str>) -> bool {
+    let Some(url) = location.and_then(|location| {
+        let base = reqwest::Url::parse("https://graph.microsoft.com/").ok()?;
+        base.join(location).ok()
+    }) else {
+        return false;
+    };
+    let segments: Vec<&str> = url.path().split('/').filter(|s| !s.is_empty()).collect();
+    let api = match segments.as_slice() {
+        [api @ .., "drive", "items", _] | [api @ .., "drives", _, "items", _] => api,
+        _ => return false,
+    };
+    api.iter().any(|segment| {
+        segment
+            .strip_prefix('v')
+            .is_some_and(|version| version.starts_with(|c: char| c.is_ascii_digit()))
+    })
+}
+
+/// Wait as long as Graph `asked` before the monitor is read again, never less
+/// than the usual pace. A wait that does not fit in what is left of
+/// `pace.stall`, `waited` of it gone, ends the copy's wait at once:
+/// the monitor is not read before the time Graph named, up to the 300 seconds
+/// `parse_retry_after` keeps of a longer one.
+async fn wait_out_throttle(
+    pace: MonitorPace,
+    asked: std::time::Duration,
+    waited: std::time::Duration,
+    observer: &dyn super::ServerCopyObserver,
+) -> Result<(), ProviderError> {
+    let delay = asked.max(pace.poll);
+    if waited + delay > pace.stall {
+        return Err(ProviderError::Other(
+            "Stopped waiting for the copy: the server does not let its progress be read again in time, and may still complete it".to_string(),
+        ));
+    }
+    tokio::select! {
+        () = super::copy_stop::stop_asked(observer) => {
+            observer.server_job_continues();
+            Err(ProviderError::Cancelled)
+        }
+        () = tokio::time::sleep(delay) => Ok(()),
+    }
+}
+
+/// The domains Graph serves copy monitors from: the tenant's SharePoint, the
+/// consumer OneDrive hosts and Graph itself, national clouds included.
+const COPY_MONITOR_DOMAINS: &[&str] = &[
+    "sharepoint.com",
+    "sharepoint.us",
+    "sharepoint-mil.us",
+    "sharepoint.cn",
+    "sharepoint.de",
+    "microsoftpersonalcontent.com",
+    "onedrive.com",
+    "live.com",
+    "live.net",
+    "microsoft.com",
+    "microsoft.us",
+    "microsoftgraph.chinacloudapi.cn",
+];
+
+/// The monitor URL a copy's `Location` names, when it is on the API's own
+/// origin or, over https, on a Microsoft host: an answer must not be able to
+/// send this computer's request to an unrelated or a local service.
+fn copy_monitor_url(location: &str, api: &str) -> Option<String> {
+    let api = reqwest::Url::parse(api).ok()?;
+    let url = api.join(location).ok()?;
+    let host = url.host_str()?;
+    let on_microsoft = url.scheme() == "https"
+        && url.port_or_known_default() == Some(443)
+        && COPY_MONITOR_DOMAINS.iter().any(|domain| {
+            host == *domain
+                || host
+                    .strip_suffix(domain)
+                    .is_some_and(|sub| sub.ends_with('.'))
+        });
+    (url.origin() == api.origin() || on_microsoft).then(|| url.to_string())
+}
+
+/// A copy Graph accepted, known by its monitor URL.
+struct GraphCopyJob {
+    monitor: String,
+    pace: MonitorPace,
+}
+
+#[async_trait]
+impl super::ServerCopyJob for GraphCopyJob {
+    /// Whatever ends the wait, the job may have written the destination, so
+    /// no failure is retried another way (a download and upload, or file by
+    /// file).
+    async fn wait(
+        self: Box<Self>,
+        observer: &dyn super::ServerCopyObserver,
+    ) -> Result<(), ProviderError> {
+        wait_for_copy_monitor(&self.monitor, self.pace, observer)
+            .await
+            .map_err(|error| match error {
+                ProviderError::Cancelled => ProviderError::Cancelled,
+                other => ProviderError::PartialCopy(other.to_string()),
+            })
+    }
+}
+
+/// Wait until the Graph copy behind `monitor` ends. The monitor URL is
+/// pre-authenticated and may be on another host, so no token is sent to
+/// it; it is read without following redirects, because a finished copy may
+/// answer with a redirect to the new item, which needs a token. A Stop ends
+/// the wait, even during a read: the server may still finish the copy, which
+/// the observer is told so the end of the copy says it. Each read is bounded,
+/// its body included.
+async fn wait_for_copy_monitor(
+    monitor: &str,
+    pace: MonitorPace,
+    observer: &dyn super::ServerCopyObserver,
+) -> Result<(), ProviderError> {
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| ProviderError::ConnectionFailed(e.to_string()))?;
+    let mut failures = 0;
+    // Progress is a status not seen before in this wait or a percentage
+    // above the highest seen: a job that only repeats itself, or reports
+    // progress that goes back and never converges, is not moving.
+    let mut seen_statuses: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut best_percentage = f64::NEG_INFINITY;
+    let mut unchanged_since = std::time::Instant::now();
+    loop {
+        if observer.should_stop() {
+            observer.server_job_continues();
+            return Err(ProviderError::Cancelled);
+        }
+        let attempt = async {
+            match client.get(monitor).send().await {
+                Ok(response) if response.status().is_redirection() => {
+                    let location = response
+                        .headers()
+                        .get(reqwest::header::LOCATION)
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_string);
+                    // One that names the item is complete as it stands: its
+                    // body is not waited for.
+                    let body = if redirects_to_an_item(location.as_deref()) {
+                        None
+                    } else {
+                        response.json::<serde_json::Value>().await.ok()
+                    };
+                    MonitorRead::Redirect(location, body)
+                }
+                Ok(response) if response.status().is_success() => {
+                    MonitorRead::Answer(response.json::<serde_json::Value>().await.ok())
+                }
+                Ok(response) if onedrive_is_rate_limited(response.status().as_u16()) => {
+                    match super::http_retry::parse_retry_after(&response) {
+                        Some(delay) => MonitorRead::Throttled(delay),
+                        None => MonitorRead::Answer(None),
+                    }
+                }
+                Ok(_) | Err(_) => MonitorRead::Answer(None),
+            }
+        };
+        let stop_requested = async {
+            while !observer.should_stop() {
+                tokio::time::sleep(COPY_MONITOR_STOP_CHECK).await;
+            }
+        };
+        // A read that stalls on its headers or its body ends at its own
+        // bound, and a Stop is honoured while it is pending.
+        let read = tokio::select! {
+            () = stop_requested => {
+                observer.server_job_continues();
+                return Err(ProviderError::Cancelled);
+            }
+            read = tokio::time::timeout(pace.read, attempt) => {
+                read.unwrap_or(MonitorRead::Answer(None))
+            }
+        };
+        let answer = match read {
+            // Graph ends a finished copy with a redirect to the new item;
+            // any other redirect proves nothing and reads as unreadable.
+            MonitorRead::Redirect(location, _) if redirects_to_an_item(location.as_deref()) => {
+                return Ok(());
+            }
+            // Any other redirect is read by its body: a `completed` status
+            // there completes the copy, and no status reads as unreadable.
+            MonitorRead::Redirect(_, body) => body,
+            MonitorRead::Answer(answer) => answer,
+            // Not a failed read: it is repeated when Graph says so, for as
+            // long as a job that does not move is waited for.
+            MonitorRead::Throttled(asked) => {
+                wait_out_throttle(pace, asked, unchanged_since.elapsed(), observer).await?;
+                continue;
+            }
+        };
+        match answer.as_ref().and_then(|a| a["status"].as_str()) {
+            Some("completed") => return Ok(()),
+            Some("failed") => {
+                let reason = answer
+                    .as_ref()
+                    .and_then(|a| a["error"]["message"].as_str())
+                    .unwrap_or("no reason given");
+                return Err(ProviderError::Other(format!(
+                    "Copy failed on the server: {}",
+                    sanitize_api_error(reason)
+                )));
+            }
+            Some(status) => {
+                failures = 0;
+                let percentage = answer
+                    .as_ref()
+                    .and_then(|a| a["percentageComplete"].as_f64());
+                let new_status = seen_statuses.insert(status.to_string());
+                let new_high = percentage.is_some_and(|p| p > best_percentage);
+                if let Some(p) = percentage.filter(|_| new_high) {
+                    best_percentage = p;
+                }
+                if new_status || new_high {
+                    unchanged_since = std::time::Instant::now();
+                } else if unchanged_since.elapsed() >= pace.stall {
+                    return Err(ProviderError::Other(format!(
+                        "Stopped waiting for the copy: the server has reported it as {status} without progress for {} minutes, and may still complete it",
+                        pace.stall.as_secs() / 60
+                    )));
+                }
+            }
+            None => {
+                failures += 1;
+                if failures >= COPY_MONITOR_FAILURES {
+                    return Err(ProviderError::Other(
+                        "Could not learn whether the copy finished: its progress could not be read, and the server may still complete it".to_string(),
+                    ));
+                }
+            }
+        }
+        tokio::time::sleep(pace.poll).await;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[tokio::test]
@@ -3718,6 +4095,85 @@ mod tests {
         OneDriveProvider::new(OneDriveConfig::new("cid", "csec"))
     }
 
+    fn connect_account_for_test(provider: &mut OneDriveProvider, user_id: &str, drive_id: &str) {
+        provider.connected = true;
+        provider.apply_drive_response(&serde_json::json!({
+            "id": drive_id,
+            "driveType": "personal",
+            "owner": {"user": {"id": user_id, "email": "shared@example.test"}}
+        }));
+    }
+
+    #[tokio::test]
+    async fn onedrive_identity_uses_user_and_drive_ids_and_resume_prefers_item_drive() {
+        let mut provider = test_provider();
+        assert!(provider.sync_namespace_identity().is_none());
+
+        connect_account_for_test(&mut provider, "user-a", "drive-a");
+        let stable = serde_json::json!(["onedrive", "user-a", "drive-a"]).to_string();
+        assert_eq!(
+            provider.sync_namespace_identity().as_deref(),
+            Some(stable.as_str())
+        );
+        assert_eq!(provider.resume_account().as_deref(), Some(stable.as_str()));
+        assert_eq!(
+            provider
+                .resume_account_for_drive(Some("item-drive"))
+                .as_deref(),
+            Some("item-drive")
+        );
+        assert!(!stable.contains("shared@example.test"));
+
+        connect_account_for_test(&mut provider, "user-a", "drive-a");
+        assert_eq!(
+            provider.sync_namespace_identity().as_deref(),
+            Some(stable.as_str())
+        );
+        provider.account_email = Some("renamed@example.test".to_string());
+        assert_eq!(provider.resume_account().as_deref(), Some(stable.as_str()));
+
+        connect_account_for_test(&mut provider, "user-b", "drive-a");
+        assert_ne!(
+            provider.sync_namespace_identity().as_deref(),
+            Some(stable.as_str())
+        );
+        connect_account_for_test(&mut provider, "user-a", "drive-b");
+        assert_ne!(
+            provider.sync_namespace_identity().as_deref(),
+            Some(stable.as_str())
+        );
+
+        provider.apply_drive_response(&serde_json::json!({
+            "owner": {"user": {"email": "fallback@example.test"}}
+        }));
+        assert!(provider.sync_namespace_identity().is_none());
+        assert_eq!(
+            provider.resume_account_for_drive(None).as_deref(),
+            Some("fallback@example.test")
+        );
+
+        provider.disconnect().await.unwrap();
+        assert!(provider.account_id.is_none());
+        assert!(provider.drive_id.is_none());
+        assert!(provider.account_email.is_none());
+        assert!(provider.sync_namespace_identity().is_none());
+    }
+
+    #[tokio::test]
+    async fn onedrive_unauthenticated_reconnect_clears_identity() {
+        let mut provider = test_provider().with_profile_id("missing-onedrive-stable-identity");
+        connect_account_for_test(&mut provider, "user-a", "drive-a");
+        assert!(!provider.is_authenticated());
+
+        assert!(provider.connect().await.is_err());
+        assert!(!provider.is_connected());
+        assert!(provider.account_id.is_none());
+        assert!(provider.drive_id.is_none());
+        assert!(provider.account_email.is_none());
+        assert!(provider.sync_namespace_identity().is_none());
+        assert!(provider.resume_account().is_none());
+    }
+
     /// A Graph double holding the files `/a.txt` (id `A`) and `/b.txt` (id
     /// `B`) and the folder `/d` (id `D`). A PATCH of an item answers 409
     /// `nameAlreadyExists` when `patch_conflicts` and no
@@ -3799,6 +4255,739 @@ mod tests {
         provider.api_origin_override = Some(format!("http://{addr}"));
         provider.test_access_token = Some("t".to_string());
         (provider, patches)
+    }
+
+    /// The pace of the copies made here: read often, with the bounds of the
+    /// app, so that a slow machine does not end a wait by itself. A test of a
+    /// bound shortens that one alone.
+    const TEST_PACE: MonitorPace = MonitorPace {
+        poll: std::time::Duration::from_millis(5),
+        ..COPY_MONITOR_PACE
+    };
+    /// A job that does not move is given up soon.
+    const SHORT_STALL: MonitorPace = MonitorPace {
+        stall: std::time::Duration::from_millis(150),
+        ..TEST_PACE
+    };
+
+    /// A Graph double for a copy of `/a.txt` (id A): the copy answers 202 with
+    /// a monitor URL, and the monitor answers `answers` in turn (the last one
+    /// repeats). Returns the provider, the monitor reads and the
+    /// Authorization headers the monitor received.
+    async fn copy_double(
+        answers: Vec<(u16, &'static str)>,
+    ) -> (
+        OneDriveProvider,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    ) {
+        use axum::response::IntoResponse;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let reads = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&reads);
+        let auth: Arc<Mutex<Vec<String>>> = Arc::default();
+        let monitor_auth = Arc::clone(&auth);
+        let app =
+            axum::Router::new().fallback(axum::routing::any(move |req: axum::extract::Request| {
+                let counted = Arc::clone(&counted);
+                let monitor_auth = Arc::clone(&monitor_auth);
+                let answers = answers.clone();
+                async move {
+                    let method = req.method().as_str().to_string();
+                    let path = req.uri().path().to_string();
+                    match (method.as_str(), path.as_str()) {
+                        ("GET", "/v1.0/me/drive/root:/a.txt") => axum::Json(serde_json::json!({
+                            "id": "A", "name": "a.txt", "size": 3, "file": {},
+                            "parentReference": { "path": "/drive/root:" },
+                        }))
+                        .into_response(),
+                        ("POST", "/v1.0/me/drive/items/A/copy") => (
+                            axum::http::StatusCode::ACCEPTED,
+                            [("Location", format!("http://{addr}/monitor/job"))],
+                        )
+                            .into_response(),
+                        ("GET", "/monitor/job") => {
+                            if let Some(value) = req.headers().get("authorization") {
+                                monitor_auth
+                                    .lock()
+                                    .unwrap()
+                                    .push(value.to_str().unwrap_or_default().to_string());
+                            }
+                            let n = counted.fetch_add(1, Ordering::SeqCst);
+                            let (status, body) = answers[n.min(answers.len() - 1)];
+                            match status {
+                                // A read that never answers its headers.
+                                STALL_HEADERS => std::future::pending().await,
+                                // Headers, then a body that never ends.
+                                STALL_BODY => axum::response::Response::builder()
+                                    .status(200)
+                                    .body(axum::body::Body::from_stream(
+                                        futures_util::stream::pending::<
+                                            Result<bytes::Bytes, std::io::Error>,
+                                        >(),
+                                    ))
+                                    .unwrap(),
+                                // The redirect to the item, then the same.
+                                ITEM_THEN_STALL => axum::response::Response::builder()
+                                    .status(303)
+                                    .header("Location", "/v1.0/me/drive/items/NEW")
+                                    .body(axum::body::Body::from_stream(
+                                        futures_util::stream::pending::<
+                                            Result<bytes::Bytes, std::io::Error>,
+                                        >(),
+                                    ))
+                                    .unwrap(),
+                                // Throttled, with the wait Graph asks for: the
+                                // seconds in `body`, or one.
+                                429 => axum::response::Response::builder()
+                                    .status(429)
+                                    .header("Retry-After", if body.is_empty() { "1" } else { body })
+                                    .body(axum::body::Body::empty())
+                                    .unwrap(),
+                                // A redirect with a body and no `Location`.
+                                NO_LOCATION => axum::response::Response::builder()
+                                    .status(303)
+                                    .header("Content-Type", "application/json")
+                                    .body(axum::body::Body::from(body))
+                                    .unwrap(),
+                                _ => {
+                                    let status = axum::http::StatusCode::from_u16(status).unwrap();
+                                    if status.is_redirection() && body.starts_with('{') {
+                                        // A redirect elsewhere that carries
+                                        // the job status in its body.
+                                        (
+                                            status,
+                                            [
+                                                ("Location", "/somewhere/else"),
+                                                ("Content-Type", "application/json"),
+                                            ],
+                                            body.to_string(),
+                                        )
+                                            .into_response()
+                                    } else if status.is_redirection() {
+                                        let location = if body.is_empty() {
+                                            "/v1.0/me/drive/items/NEW"
+                                        } else {
+                                            body
+                                        };
+                                        (status, [("Location", location)]).into_response()
+                                    } else {
+                                        (status, body.to_string()).into_response()
+                                    }
+                                }
+                            }
+                        }
+                        _ => axum::http::StatusCode::NOT_FOUND.into_response(),
+                    }
+                }
+            }));
+        tokio::spawn(async move { axum::serve(listener, app).await.ok() });
+        let mut provider = test_provider();
+        provider.connected = true;
+        provider.api_origin_override = Some(format!("http://{addr}"));
+        provider.monitor_pace = TEST_PACE;
+        provider.test_access_token = Some("t".to_string());
+        (provider, reads, auth)
+    }
+
+    const IN_PROGRESS: (u16, &str) = (202, r#"{"status":"inProgress","percentageComplete":40.0}"#);
+    /// [`copy_double`] answers: a monitor read that stalls on its headers,
+    /// or sends headers and then stalls on its body.
+    const STALL_HEADERS: u16 = 599;
+    const STALL_BODY: u16 = 598;
+    /// A 303 to the new item whose body never ends, and a 303 without a
+    /// `Location`.
+    const ITEM_THEN_STALL: u16 = 597;
+    const NO_LOCATION: u16 = 596;
+
+    /// Greptile on #1752: the monitor is read only on the API's own origin or,
+    /// over https, on a Microsoft host.
+    #[test]
+    fn a_copy_monitor_is_followed_only_on_a_microsoft_host() {
+        let api = "https://graph.microsoft.com/v1.0";
+        for followed in [
+            "https://contoso.sharepoint.com/_api/v2.0/monitor/4A3407B5?tempauth=x",
+            "https://api.onedrive.com/monitor/4sCRX",
+            "https://my.microsoftpersonalcontent.com/_api/v2.0/monitor/1",
+            "https://graph.microsoft.com/v1.0/monitor/1",
+            "/v1.0/monitor/1",
+        ] {
+            assert!(
+                super::copy_monitor_url(followed, api).is_some(),
+                "{followed}"
+            );
+        }
+        for refused in [
+            "http://contoso.sharepoint.com/monitor/1",
+            "http://contoso.sharepoint.com:443/monitor/1",
+            "https://contoso.sharepoint.com:8443/monitor/1",
+            "https://evilsharepoint.com/monitor/1",
+            "https://sharepoint.com.example.org/monitor/1",
+            "https://user@example.org/monitor/1",
+            "https://contoso.sharepoint.com@example.org/monitor/1",
+            "http://127.0.0.1:8080/monitor/1",
+            "https://169.254.169.254/latest/meta-data",
+            "file:///etc/passwd",
+            "https://",
+        ] {
+            assert_eq!(super::copy_monitor_url(refused, api), None, "{refused}");
+        }
+    }
+
+    /// Greptile on #1752: a copy Graph accepted without a monitor that can be
+    /// followed was a success nobody had confirmed. It is a partial copy,
+    /// never retried another way, and no unknown host is asked.
+    #[tokio::test]
+    async fn an_accepted_copy_that_cannot_be_followed_is_not_a_success() {
+        use crate::providers::copy_stop::fixture;
+        let (elsewhere, strangers) =
+            fixture::serve(|_, _| fixture::reply(200, r#"{"status":"completed"}"#)).await;
+        for location in [None, Some(format!("{elsewhere}/monitor/1"))] {
+            let (base, _) = fixture::serve(move |request, _| {
+                if request.starts_with("POST") {
+                    let mut accepted = fixture::reply(202, "");
+                    if let Some(location) = &location {
+                        accepted
+                            .headers_mut()
+                            .insert("Location", location.parse().unwrap());
+                    }
+                    return accepted;
+                }
+                let mut item = fixture::reply(
+                    200,
+                    r#"{"id":"A","name":"a.txt","size":3,"file":{},"parentReference":{"path":"/drive/root:"}}"#,
+                );
+                item.headers_mut()
+                    .insert("Content-Type", "application/json".parse().unwrap());
+                item
+            })
+            .await;
+            let mut provider = test_provider();
+            provider.connected = true;
+            provider.api_origin_override = Some(base);
+            provider.test_access_token = Some("t".to_string());
+            let error = provider
+                .server_side_copy("/a.txt", "/b.txt")
+                .await
+                .unwrap_err();
+            assert!(matches!(error, ProviderError::PartialCopy(_)), "{error:?}");
+            assert!(!crate::copy_fallback::should_attempt_copy_fallback(&error));
+        }
+        assert_eq!(strangers.count("GET"), 0);
+    }
+
+    /// CodeRabbit on #1752: a monitor read that stalls, on its headers or on
+    /// its body, ends at its own bound and counts as unreadable; the wait
+    /// ends after the unreadable reads it allows instead of hanging.
+    #[tokio::test]
+    async fn a_stalled_monitor_read_is_bounded_on_its_headers_and_its_body() {
+        for stall in [STALL_HEADERS, STALL_BODY] {
+            let (mut p, reads, _) = copy_double(vec![(stall, "")]).await;
+            p.monitor_pace.read = std::time::Duration::from_millis(80);
+            // Without the bound the first read never ends.
+            let copy = p.server_side_copy("/a.txt", "/b.txt");
+            let error = tokio::time::timeout(std::time::Duration::from_secs(60), copy)
+                .await
+                .expect("each read is bounded")
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("Could not learn whether the copy finished"),
+                "{stall}: {error}"
+            );
+            // On a slow machine a read can end before the double sees it.
+            let reads = reads.load(std::sync::atomic::Ordering::SeqCst);
+            assert!(
+                reads <= super::COPY_MONITOR_FAILURES as usize,
+                "{stall}: {reads}"
+            );
+        }
+    }
+
+    /// CodeRabbit on #1752: a Stop is honoured while a monitor read is still
+    /// pending, and the copy then ends saying the server may still complete
+    /// it (the message the GUI shows), not that its writes stopped.
+    #[tokio::test]
+    async fn a_stop_during_a_stalled_read_ends_the_wait_and_says_the_job_may_complete() {
+        struct Quiet;
+        impl crate::transfer_event_sink::TransferEventSink for Quiet {
+            fn emit_transfer_event(&self, _: crate::TransferEvent) {}
+        }
+        let (mut p, reads, _) = copy_double(vec![(STALL_HEADERS, "")]).await;
+        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let events = crate::server_copy_events::ServerCopyEvents::new(
+            std::sync::Arc::new(Quiet),
+            "copy-1".to_string(),
+            "/a.txt",
+            "/b.txt",
+            std::sync::Arc::clone(&flag),
+        );
+        let raise = async {
+            while reads.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+            // From here on time moves only from one timer to the next, however
+            // slow the machine is: the read never answers.
+            tokio::time::pause();
+            let pressed = tokio::time::Instant::now();
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            pressed
+        };
+        let (outcome, pressed) = tokio::join!(
+            p.server_side_copy_observed("/a.txt", "/b.txt", &events),
+            raise
+        );
+        assert!(
+            matches!(outcome, Err(ProviderError::Cancelled)),
+            "{outcome:?}"
+        );
+        assert!(
+            pressed.elapsed() <= super::COPY_MONITOR_STOP_CHECK * 2,
+            "the Stop waited for the read: {:?}",
+            pressed.elapsed()
+        );
+        let message = events
+            .finished(Err(ProviderError::Cancelled))
+            .expect_err("a stop is not a success");
+        assert!(message.starts_with("Copy of /a.txt stopped"), "{message}");
+        assert!(message.contains("may still complete it"), "{message}");
+        assert!(!message.contains("remove "), "{message}");
+    }
+
+    /// CodeRabbit on #1752: Graph can end a finished copy with a 303 whose
+    /// body says `completed`, wherever its `Location` points, or without one.
+    #[tokio::test]
+    async fn a_redirect_whose_body_says_completed_completes_the_copy() {
+        for status in [303, NO_LOCATION] {
+            let (mut p, reads, _) = copy_double(vec![(status, r#"{"status":"completed"}"#)]).await;
+            p.server_side_copy("/a.txt", "/b.txt")
+                .await
+                .expect("a 303 whose body says completed");
+            assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 1);
+        }
+    }
+
+    /// CodeRabbit on #1752: a 303 whose body holds another status is not a
+    /// finished copy: a failed job fails with its reason.
+    #[tokio::test]
+    async fn a_redirect_whose_body_says_failed_fails_the_copy() {
+        for status in [303, NO_LOCATION] {
+            let (mut p, _, _) = copy_double(vec![(
+                status,
+                r#"{"status":"failed","error":{"message":"quota reached"}}"#,
+            )])
+            .await;
+            let outcome = p.server_side_copy("/a.txt", "/b.txt").await;
+            assert!(
+                matches!(outcome, Err(ProviderError::PartialCopy(ref m)) if m.contains("quota reached")),
+                "{outcome:?}"
+            );
+        }
+    }
+
+    /// Review of #1752: the redirect to the new item ends the wait at once,
+    /// without waiting for a body that never ends.
+    #[tokio::test]
+    async fn a_redirect_to_the_item_does_not_wait_for_its_body() {
+        let (mut p, reads, _) = copy_double(vec![(ITEM_THEN_STALL, "")]).await;
+        p.server_side_copy("/a.txt", "/b.txt")
+            .await
+            .expect("a 303 to the copied item");
+        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// CodeRabbit on #1752: once Graph accepted the copy, a failure of the
+    /// job, even one whose reason holds a capability phrase, is a partial
+    /// copy that the copy pipeline never replays as a download and upload.
+    #[tokio::test]
+    async fn a_failure_after_graph_accepted_the_copy_never_falls_back() {
+        let (mut p, _, _) = copy_double(vec![(
+            200,
+            r#"{"status":"failed","error":{"message":"server-side copy not supported for this item"}}"#,
+        )])
+        .await;
+        let outcome =
+            crate::copy_fallback::server_side_copy_with_fallback(&mut p, "/a.txt", "/b.txt").await;
+        let Err(ProviderError::PartialCopy(message)) = outcome else {
+            panic!("{outcome:?}");
+        };
+        assert!(message.contains("Copy failed on the server"), "{message}");
+    }
+
+    /// CodeRabbit on #1752: a Stop raised before Graph is asked starts no
+    /// copy at all.
+    #[tokio::test]
+    async fn a_stop_before_the_copy_request_starts_nothing() {
+        // A copy Graph accepted reports that its job goes on: the monitor
+        // reads alone would not tell, the wait checks the Stop before them.
+        #[derive(Default)]
+        struct Stopped(std::sync::atomic::AtomicBool);
+        impl crate::providers::ServerCopyObserver for Stopped {
+            fn planned(&self, _: u64, _: Option<u64>) {}
+            fn object_done(&self, _: &str, _: Option<u64>) {}
+            fn should_stop(&self) -> bool {
+                true
+            }
+            fn server_job_continues(&self) {
+                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let observer = Stopped::default();
+        let (mut p, reads, _) = copy_double(vec![IN_PROGRESS]).await;
+        let outcome = p
+            .server_side_copy_observed("/a.txt", "/b.txt", &observer)
+            .await;
+        assert!(
+            matches!(outcome, Err(ProviderError::Cancelled)),
+            "{outcome:?}"
+        );
+        assert!(
+            !observer.0.load(std::sync::atomic::Ordering::SeqCst),
+            "Graph was asked and accepted the copy"
+        );
+        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// Review of #1752: reading the token can refresh it over the network. A
+    /// Stop pressed during the read made for the copy request itself is seen
+    /// before that request is sent.
+    #[tokio::test]
+    async fn a_stop_during_the_token_read_of_the_copy_starts_nothing() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+        // The last token read of a whole copy is the copy request's own.
+        let (mut p, _, _) = copy_double(vec![(303, "")]).await;
+        p.server_side_copy("/a.txt", "/b.txt").await.expect("copy");
+        let last_read = p.test_token_reads.load(Ordering::SeqCst);
+
+        struct StopAtRead {
+            reads: Arc<AtomicUsize>,
+            at: usize,
+            accepted: AtomicBool,
+        }
+        impl crate::providers::ServerCopyObserver for StopAtRead {
+            fn planned(&self, _: u64, _: Option<u64>) {}
+            fn object_done(&self, _: &str, _: Option<u64>) {}
+            fn should_stop(&self) -> bool {
+                self.reads.load(Ordering::SeqCst) >= self.at
+            }
+            fn server_job_continues(&self) {
+                self.accepted.store(true, Ordering::SeqCst);
+            }
+        }
+        let (mut p, _, _) = copy_double(vec![IN_PROGRESS]).await;
+        let observer = StopAtRead {
+            reads: Arc::clone(&p.test_token_reads),
+            at: last_read,
+            accepted: AtomicBool::new(false),
+        };
+        let outcome = p
+            .server_side_copy_observed("/a.txt", "/b.txt", &observer)
+            .await;
+        assert!(
+            matches!(outcome, Err(ProviderError::Cancelled)),
+            "{outcome:?}"
+        );
+        assert!(
+            !observer.accepted.load(Ordering::SeqCst),
+            "Graph was asked and accepted the copy"
+        );
+    }
+
+    /// CodeRabbit on #1752: a redirect that names neither the item nor a
+    /// completed status is unreadable; one to the item completes.
+    #[tokio::test]
+    async fn only_a_redirect_to_the_copied_item_completes_the_copy() {
+        for elsewhere in ["/somewhere/else", "/login?next=/v1.0/me/drive/items/NEW"] {
+            let (mut p, _, _) = copy_double(vec![(303, elsewhere)]).await;
+            let error = p
+                .server_side_copy("/a.txt", "/b.txt")
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("Could not learn whether the copy finished"),
+                "{elsewhere}: {error}"
+            );
+        }
+        let (mut p, _, _) = copy_double(vec![(303, "")]).await;
+        p.server_side_copy("/a.txt", "/b.txt")
+            .await
+            .expect("redirect to the item");
+    }
+
+    /// CodeRabbit on #1752: the path of the redirect must be a drive item's.
+    #[test]
+    fn a_redirect_is_to_an_item_only_by_its_path() {
+        for item in [
+            "/v1.0/me/drive/items/NEW",
+            "https://graph.microsoft.com/v1.0/drives/b!1/items/NEW",
+            "https://api.onedrive.com/v1.0/drive/items/NEW?select=id",
+            "https://contoso.sharepoint.com/sites/s/_api/v2.0/drives/b!1/items/NEW",
+        ] {
+            assert!(redirects_to_an_item(Some(item)), "{item}");
+        }
+        for other in [
+            "",
+            "/login?next=/items/",
+            "/login?next=/v1.0/me/drive/items/NEW",
+            "/login#/v1.0/me/drive/items/NEW",
+            "/login/items/NEW",
+            "/login/drive/items/NEW",
+            "/v1.0/me/drive/items/",
+            "/v1.0/me/drive/items/NEW/content",
+            "/v1.0/me/lists/items/NEW",
+            "https://[bad/v1.0/me/drive/items/NEW",
+        ] {
+            assert!(!redirects_to_an_item(Some(other)), "{other}");
+        }
+        assert!(!redirects_to_an_item(None));
+    }
+
+    /// #1633 follow-up: a copy is done when its monitor says so, not at the
+    /// 202; the monitor gets no token.
+    #[tokio::test]
+    async fn a_copy_waits_for_its_monitor_to_complete() {
+        let (mut p, reads, auth) = copy_double(vec![
+            IN_PROGRESS,
+            IN_PROGRESS,
+            (200, r#"{"status":"completed","resourceId":"NEW"}"#),
+        ])
+        .await;
+        p.server_side_copy("/a.txt", "/b.txt").await.unwrap();
+        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 3);
+        assert!(
+            auth.lock().unwrap().is_empty(),
+            "{:?}",
+            auth.lock().unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_copy_that_ends_in_a_redirect_to_the_item_is_complete() {
+        let (mut p, reads, _) = copy_double(vec![IN_PROGRESS, (303, "")]).await;
+        p.server_side_copy("/a.txt", "/b.txt").await.unwrap();
+        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn a_copy_the_server_fails_is_an_error_with_its_reason() {
+        let (mut p, _, _) = copy_double(vec![
+            IN_PROGRESS,
+            (200, r#"{"status":"failed","error":{"code":"nameAlreadyExists","message":"An item with this name exists"}}"#),
+        ])
+        .await;
+        let error = p
+            .server_side_copy("/a.txt", "/b.txt")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("Copy failed on the server: An item with this name exists"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_monitor_that_cannot_be_read_ends_the_wait_saying_so() {
+        let (mut p, reads, _) = copy_double(vec![(500, "")]).await;
+        let error = p
+            .server_side_copy("/a.txt", "/b.txt")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("Could not learn whether the copy finished"),
+            "{error}"
+        );
+        assert_eq!(
+            reads.load(std::sync::atomic::Ordering::SeqCst),
+            super::COPY_MONITOR_FAILURES as usize
+        );
+    }
+
+    /// CodeRabbit on #1752: a throttled monitor is not read again before the
+    /// wait Graph asks for, and never without a pause. A wait that does not
+    /// fit in the bound ends the copy's wait, with no further read.
+    #[tokio::test]
+    async fn a_throttled_monitor_is_read_again_when_graph_says_so() {
+        use std::sync::atomic::Ordering;
+        let done = (200, r#"{"status":"completed"}"#);
+        let (mut p, reads, _) = copy_double(vec![(429, "0"), done]).await;
+        p.server_side_copy("/a.txt", "/b.txt")
+            .await
+            .expect("completed after the throttle");
+        assert_eq!(reads.load(Ordering::SeqCst), 2);
+
+        // One second asked for, more than the whole bound; then no wait asked
+        // for, again and again.
+        let paced = SHORT_STALL.stall.as_millis() / SHORT_STALL.poll.as_millis() + 1;
+        for (answers, most_reads) in [(vec![(429, ""), done], 1), (vec![(429, "0")], paced)] {
+            let (mut p, reads, _) = copy_double(answers).await;
+            p.monitor_pace = SHORT_STALL;
+            let error = p
+                .server_side_copy("/a.txt", "/b.txt")
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("Stopped waiting for the copy"), "{error}");
+            assert!(error.contains("may still complete it"), "{error}");
+            let reads = reads.load(Ordering::SeqCst);
+            assert!(reads as u128 <= most_reads, "{reads} of {most_reads} reads");
+        }
+    }
+
+    /// The wait itself: as long as asked when it fits, and a Stop ends it.
+    #[tokio::test]
+    async fn the_wait_of_a_throttled_monitor_is_the_one_asked_for() {
+        use crate::providers::copy_stop::fixture;
+        use std::sync::atomic::Ordering;
+        use std::time::{Duration, Instant};
+        let (_, seen) = fixture::serve(|_, _| fixture::reply(200, "")).await;
+        let pace = SHORT_STALL;
+        let asked = pace.stall - pace.poll;
+        for (asked, least) in [(asked, asked), (Duration::ZERO, pace.poll)] {
+            let started = Instant::now();
+            wait_out_throttle(pace, asked, Duration::ZERO, seen.as_ref())
+                .await
+                .expect("it fits");
+            assert!(started.elapsed() >= least, "{:?}", started.elapsed());
+        }
+        let late = wait_out_throttle(pace, asked, pace.poll * 2, seen.as_ref()).await;
+        assert!(matches!(late, Err(ProviderError::Other(_))), "{late:?}");
+
+        assert_eq!(seen.continues.load(Ordering::SeqCst), 0);
+        let stop = async { seen.press_stop() };
+        let wait = wait_out_throttle(pace, asked, Duration::ZERO, seen.as_ref());
+        let ((), outcome) = tokio::join!(stop, wait);
+        assert!(
+            matches!(outcome, Err(ProviderError::Cancelled)),
+            "{outcome:?}"
+        );
+        assert_eq!(seen.continues.load(Ordering::SeqCst), 1);
+    }
+
+    /// Quick F8: a job that keeps answering the same non-final state ends
+    /// the wait instead of holding the paste forever; a copy that moves
+    /// is waited for however long it runs.
+    #[tokio::test]
+    async fn a_copy_stuck_in_one_state_ends_the_wait_saying_so() {
+        let (mut p, _, _) = copy_double(vec![(202, r#"{"status":"waiting"}"#)]).await;
+        p.monitor_pace = SHORT_STALL;
+        let error = p
+            .server_side_copy("/a.txt", "/b.txt")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("Stopped waiting for the copy"), "{error}");
+        assert!(error.contains("may still complete it"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_copy_that_keeps_moving_is_waited_for_past_the_stall_bound() {
+        // 40 reads at 5 ms each outlast the 150 ms bound, but every one moves.
+        let mut answers: Vec<(u16, &'static str)> = (0..40)
+            .map(|n| {
+                (
+                    202,
+                    &*Box::leak(
+                        format!(r#"{{"status":"inProgress","percentageComplete":{n}}}"#)
+                            .into_boxed_str(),
+                    ),
+                )
+            })
+            .collect();
+        answers.push((200, r#"{"status":"completed"}"#));
+        let (mut p, reads, _) = copy_double(answers).await;
+        p.monitor_pace = SHORT_STALL;
+        p.server_side_copy("/a.txt", "/b.txt").await.unwrap();
+        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 41);
+    }
+
+    /// Quick closure note on F8: progress that keeps changing but never
+    /// rises past its best (a job restarting over and over) is not
+    /// progress, and ends the wait like a job stuck in one state.
+    #[tokio::test]
+    async fn a_copy_whose_progress_keeps_going_back_ends_the_wait() {
+        let answers: Vec<(u16, &'static str)> = (0..400)
+            .map(|n| {
+                (
+                    202,
+                    if n % 2 == 0 {
+                        r#"{"status":"inProgress","percentageComplete":40}"#
+                    } else {
+                        r#"{"status":"inProgress","percentageComplete":10}"#
+                    },
+                )
+            })
+            .collect();
+        let (mut p, _, _) = copy_double(answers).await;
+        p.monitor_pace = SHORT_STALL;
+        let error = p
+            .server_side_copy("/a.txt", "/b.txt")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("Stopped waiting for the copy"), "{error}");
+    }
+
+    /// CodeRabbit on #1752: while Graph runs the copy, the connection's
+    /// provider is free for a listing or a disconnect.
+    #[tokio::test]
+    async fn the_wait_for_graph_leaves_the_provider_free() {
+        use std::sync::atomic::Ordering;
+        let (p, reads, _) = copy_double(vec![(STALL_HEADERS, "")]).await;
+        let provider = std::sync::Arc::new(tokio::sync::Mutex::new(
+            Box::new(p) as Box<dyn StorageProvider>
+        ));
+        let copy = tokio::spawn(crate::transfer_dag_single_file::execute_copy_dag(
+            crate::transfer_dag_single_file::CopyProviderHandle::required(std::sync::Arc::clone(
+                &provider,
+            )),
+            "/a.txt".to_string(),
+            "/b.txt".to_string(),
+            std::sync::Arc::new(crate::transfer_dag::NoopDagObserver),
+        ));
+        while reads.load(Ordering::SeqCst) == 0 {
+            assert!(!copy.is_finished(), "the monitor was never read");
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        let free = provider.try_lock().is_ok();
+        assert!(!copy.is_finished(), "the copy is still waited for");
+        assert!(free, "the wait holds the provider");
+        // An unreadable monitor still ends the copy as a partial one. Its
+        // reads never answer: their bounds are not waited for in real time.
+        tokio::time::pause();
+        let outcome = copy.await.unwrap();
+        assert!(
+            matches!(outcome, Err(ProviderError::PartialCopy(_))),
+            "{outcome:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stop_ends_the_wait_for_the_monitor() {
+        struct StopAfterOneRead(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+        impl crate::providers::ServerCopyObserver for StopAfterOneRead {
+            fn planned(&self, _: u64, _: Option<u64>) {}
+            fn object_done(&self, _: &str, _: Option<u64>) {}
+            fn should_stop(&self) -> bool {
+                self.0.load(std::sync::atomic::Ordering::SeqCst) >= 1
+            }
+        }
+        let (mut p, reads, _) = copy_double(vec![IN_PROGRESS]).await;
+        let observer = StopAfterOneRead(std::sync::Arc::clone(&reads));
+        let outcome = p
+            .server_side_copy_observed("/a.txt", "/b.txt", &observer)
+            .await;
+        assert!(
+            matches!(outcome, Err(ProviderError::Cancelled)),
+            "{outcome:?}"
+        );
+        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     /// A share link is handed out only when what Graph states of it holds

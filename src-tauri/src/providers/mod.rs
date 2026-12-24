@@ -30,6 +30,7 @@ pub mod bulk;
 pub mod checksum_matrix;
 pub mod cloudinary;
 pub mod content_check;
+pub mod copy_stop;
 pub mod directory;
 pub mod drime_cloud;
 pub mod dropbox;
@@ -80,6 +81,7 @@ pub mod s3_delta_plan;
 pub(crate) mod s3_vendor_limits;
 pub mod scp;
 pub mod served_file;
+pub mod server_copy_progress;
 pub mod sftp;
 #[cfg(test)]
 mod share_link_capability_guard;
@@ -129,6 +131,7 @@ pub(crate) use proton_sign_in_hint;
 /// [`proton_sign_in_hint!`] for texts built at run time.
 pub const PROTON_SIGN_IN_HINT: &str = proton_sign_in_hint!();
 
+pub use server_copy_progress::{NoopServerCopyObserver, ServerCopyJob, ServerCopyObserver};
 pub use types::*;
 // GAP-A01: retry infrastructure ready: integration into providers deferred to v2.5.0
 pub use azure::AzureProvider;
@@ -3378,10 +3381,19 @@ pub trait StorageProvider: Send + Sync {
         None
     }
 
-    /// Non-secret authenticated namespace for persistent sync authority, when an
-    /// account label alone omits the actual device, mount or client namespace.
+    /// Non-secret authenticated namespace for sync, resume and transfer authority,
+    /// when an account label alone omits the actual account, device, mount or
+    /// client namespace.
     fn sync_namespace_identity(&self) -> Option<String> {
         None
+    }
+
+    /// Account identity that survives reconnects and can scope AeroCloud
+    /// transfer receipts. A connection-local sync identity is not sufficient:
+    /// providers with no durable provider ID must return their documented
+    /// account compatibility key, or `None` when no such key exists.
+    fn durable_account_identity(&self) -> Option<String> {
+        self.sync_namespace_identity()
     }
 
     /// Raised once the tree this session reads and writes is no longer the
@@ -3398,16 +3410,20 @@ pub trait StorageProvider: Send + Sync {
         None
     }
 
-    /// Stable identity for the process-global transfer governor. Direct
-    /// providers normally expose a `user@host` display name; cloud providers
-    /// expose their account or tenant label. Implementations with richer
-    /// authority data may override this default.
+    /// Stable identity for the process-global transfer governor. Prefer the
+    /// case-sensitive authenticated namespace, then fall back to the account
+    /// display label. Implementations with richer authority data may override
+    /// this default.
     fn endpoint_identity(&self) -> crate::transfer_dag::EndpointIdentity {
-        crate::transfer_dag::EndpointIdentity::new(
+        let mut endpoint = crate::transfer_dag::EndpointIdentity::new(
             self.provider_type().to_string(),
             self.display_name(),
             self.account_email().unwrap_or_default(),
-        )
+        );
+        if let Some(identity) = self.sync_namespace_identity() {
+            endpoint.account = identity;
+        }
+        endpoint
     }
 
     /// Connect to the storage backend
@@ -3431,6 +3447,22 @@ pub trait StorageProvider: Send + Sync {
 
     /// Get current working directory
     async fn pwd(&mut self) -> Result<String, ProviderError>;
+
+    /// The absolute path this session opens for `path`, as the server
+    /// resolves it. A second channel to the same server (the native rsync
+    /// exec of a delta transfer) resolves a relative name against its own
+    /// login folder, not this session's working directory, so it must be
+    /// handed this path to read the same file. An absolute `path` comes back
+    /// as is; a provider that cannot resolve a relative one says so.
+    async fn server_absolute_path(&mut self, path: &str) -> Result<String, ProviderError> {
+        if path.starts_with('/') {
+            Ok(path.to_string())
+        } else {
+            Err(ProviderError::NotSupported(format!(
+                "resolve the relative remote path {path}"
+            )))
+        }
+    }
 
     /// The login folder the connect observed, when the protocol has one the
     /// client can name without asking the server (`~` is unreliable on FTP,
@@ -4278,6 +4310,53 @@ pub trait StorageProvider: Send + Sync {
         self.server_copy(from, to).await
     }
 
+    /// [`Self::server_side_copy`] that reports its progress to `observer`
+    /// and stops between objects when `observer` asks it to, with
+    /// [`ProviderError::Cancelled`].
+    ///
+    /// The default runs the copy as one opaque operation and reports nothing:
+    /// right for a provider whose copy is one server request (WebDAV `COPY`,
+    /// Dropbox `copy_v2`). A provider that copies a folder object by object in
+    /// our code overrides it (S3).
+    async fn server_side_copy_observed(
+        &mut self,
+        from: &str,
+        to: &str,
+        observer: &dyn ServerCopyObserver,
+    ) -> Result<(), ProviderError> {
+        // A Stop pressed while the copy waited (its preflight, a job slot,
+        // the provider lock) ends it before the one request is sent.
+        if observer.should_stop() {
+            return Err(ProviderError::Cancelled);
+        }
+        self.server_side_copy(from, to).await
+    }
+
+    /// The values this session sent its server that a diagnostic must not
+    /// show: a path can hold any text, one of them included. `None` when one
+    /// of them is no longer known, so no text can be checked for it. Read once
+    /// when a copy starts, for the messages composed outside the provider.
+    fn session_values(&self) -> Option<Vec<String>> {
+        Some(Vec::new())
+    }
+
+    /// [`Self::server_side_copy_observed`] up to the point where only a job
+    /// the server accepted is left to wait for: that job is returned, for the
+    /// caller to wait on without holding this provider. `None` means the copy
+    /// is complete.
+    ///
+    /// The default runs the whole copy. A provider whose copy goes on after
+    /// the server's answer overrides it (OneDrive, Azure).
+    async fn start_server_side_copy(
+        &mut self,
+        from: &str,
+        to: &str,
+        observer: &dyn ServerCopyObserver,
+    ) -> Result<Option<Box<dyn ServerCopyJob>>, ProviderError> {
+        self.server_side_copy_observed(from, to, observer).await?;
+        Ok(None)
+    }
+
     /// Check if provider supports share links
     fn supports_share_links(&self) -> bool {
         false
@@ -4388,12 +4467,30 @@ pub trait StorageProvider: Send + Sync {
     /// bytes from a given offset (the GUI "Resume" action on the overwrite
     /// dialog). Kept deliberately separate from the DAG `transfer_capabilities`
     /// hints so enabling append-resume never reshapes DAG upload planning.
-    /// Default false; only providers with a real append path (currently SFTP)
-    /// override it. Crypt overlay providers MUST leave it false: a partial
-    /// ciphertext is not byte-resumable (per-file nonce / AEAD framing), so a
-    /// crypt-bound resume falls back to a full re-encrypt instead.
+    /// Default false; only providers with a real append path (SFTP, FTP and
+    /// the local folder) override it. Answering true only says the wire can
+    /// append: every caller that resumes must still prove the remote partial
+    /// is this upload's own bytes (`upload_resume::plan_upload`), because a
+    /// size check alone appends the local tail to whatever shorter file
+    /// happens to sit at the destination. Crypt overlay providers MUST leave
+    /// it false: a partial ciphertext is not byte-resumable (per-file nonce /
+    /// AEAD framing), so a crypt-bound resume falls back to a full re-encrypt
+    /// instead. OneDrive also stays false: its `resume_upload` opens a NEW
+    /// session at a middle offset and must never receive one from an
+    /// unproven source.
     fn supports_resume_upload_append(&self) -> bool {
         false
+    }
+
+    /// The exact storage an append would write to, for the record that proves
+    /// a remote partial is this upload's own. Unlike [`Self::endpoint_identity`],
+    /// a key for sharing a transfer budget that folds case and leaves the port
+    /// out, two different targets must never answer the same here: the host
+    /// with its port, the account as the server reads it, a local folder by
+    /// its real root. `None` (the default) means it cannot be told, and the
+    /// upload goes whole. Every provider that can append overrides it.
+    fn resume_target(&self) -> Option<crate::transfer_dag::EndpointIdentity> {
+        None
     }
 
     /// Resume a download from a given byte offset
@@ -4407,15 +4504,38 @@ pub trait StorageProvider: Send + Sync {
         Err(ProviderError::NotSupported("resume_download".to_string()))
     }
 
-    /// Resume an upload from a given byte offset
-    async fn resume_upload(
+    /// Append `source` from `offset` on to a remote file that holds exactly
+    /// `offset` bytes. The caller proved that offset, so any other length
+    /// found here is an error before a byte is written, never a reason to
+    /// write somewhere else or to send the whole file: that is the caller's
+    /// decision. `source` is the open file the caller checked, not a path
+    /// another file can take meanwhile. Every provider that answers
+    /// [`Self::supports_resume_upload_append`] with true implements it.
+    async fn append_tail(
         &mut self,
-        _local_path: &str,
+        _source: std::fs::File,
         _remote_path: &str,
         _offset: u64,
         _on_progress: Option<Box<dyn Fn(u64, u64) + Send>>,
     ) -> Result<(), ProviderError> {
-        Err(ProviderError::NotSupported("resume_upload".to_string()))
+        Err(ProviderError::NotSupported("append_tail".to_string()))
+    }
+
+    /// Resume an upload from a given byte offset: [`Self::append_tail`] of the
+    /// file at `local_path`, where there is one.
+    async fn resume_upload(
+        &mut self,
+        local_path: &str,
+        remote_path: &str,
+        offset: u64,
+        on_progress: Option<Box<dyn Fn(u64, u64) + Send>>,
+    ) -> Result<(), ProviderError> {
+        if !self.supports_resume_upload_append() {
+            return Err(ProviderError::NotSupported("resume_upload".to_string()));
+        }
+        let source = std::fs::File::open(local_path).map_err(ProviderError::IoError)?;
+        self.append_tail(source, remote_path, offset, on_progress)
+            .await
     }
 
     /// Whether [`Self::delete_version`] removes a single version here: the
@@ -9427,6 +9547,10 @@ mod http_timeout_class_tests {
     /// why. A best-effort cleanup or discovery logs and gives up; a probe
     /// falls back to the path that reports its own failure.
     const ARM_OUTSIDE: &[(&str, &str)] = &[
+        // A failed read of a copy monitor, a timeout included, is one of the
+        // unreadable reads the wait allows; the wait's own end says whether
+        // the copy finished, not the request's error.
+        ("onedrive.rs", "wait_for_copy_monitor"),
         // Logs and moves on; the upload it follows has already succeeded.
         ("onedrive.rs", "purge_old_versions"),
         // Optional discovery: the listing goes on without team folders.

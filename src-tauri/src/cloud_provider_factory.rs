@@ -153,6 +153,22 @@ impl OpenedCloudProvider {
     }
 }
 
+/// Whether a connection option is a secret: how a connection logs in, not
+/// where it goes.
+pub(crate) fn is_secret_option(key: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    [
+        "pass",
+        "secret",
+        "token",
+        "private_key",
+        "api_key",
+        "credential",
+    ]
+    .iter()
+    .any(|word| key.contains(word))
+}
+
 /// What a direct-auth connection connects to: protocol, host, port, user,
 /// starting folder and every endpoint option (base path, bucket, region,
 /// share), as the builder receives them before the connect. Secrets are left
@@ -160,16 +176,10 @@ impl OpenedCloudProvider {
 /// memory only, to tell whether the saved settings still name the endpoint a
 /// session connected to.
 fn endpoint_fingerprint(config: &ProviderConfig) -> String {
-    let secret = |key: &str| {
-        let key = key.to_ascii_lowercase();
-        ["pass", "secret", "token", "private_key", "credential"]
-            .iter()
-            .any(|word| key.contains(word))
-    };
     let options: std::collections::BTreeMap<&str, &str> = config
         .extra
         .iter()
-        .filter(|(key, _)| !secret(key))
+        .filter(|(key, _)| !is_secret_option(key))
         .map(|(key, value)| (key.as_str(), value.as_str()))
         .collect();
     identity_digest(serde_json::json!({
@@ -1608,10 +1618,7 @@ async fn create_via_factory(
     let identity = resolved_target_identity(
         &provider_config,
         &identity_overlay_binding(profile.as_ref(), &config.remote_folder, &binding),
-        provider
-            .sync_namespace_identity()
-            .or_else(|| provider.account_email())
-            .as_deref(),
+        provider.durable_account_identity().as_deref(),
     );
     Ok(OpenedCloudProvider {
         provider,
@@ -1711,8 +1718,7 @@ async fn open_yandex_oauth(
     enter_profile_root(&mut provider, root.as_deref()).await?;
     let binding = overlay_binding(profile);
     let identity = provider
-        .sync_namespace_identity()
-        .or_else(|| provider.account_email())
+        .durable_account_identity()
         .filter(|account| !account.trim().is_empty())
         .map(|account| {
             let identity_binding = identity_overlay_binding(profile, remote_folder, &binding);
@@ -1821,8 +1827,7 @@ fn oauth_app(
 /// OAuth receipts require a stable authenticated account, not merely a reusable token slot.
 fn opened_oauth(provider: Box<dyn StorageProvider>, app: &OAuthApp) -> OpenedCloudProvider {
     let account = provider
-        .sync_namespace_identity()
-        .or_else(|| provider.account_email())
+        .durable_account_identity()
         .filter(|value| !value.trim().is_empty());
     let endpoint = provider.endpoint_identity();
     let identity = account.map(|account| {
@@ -1843,6 +1848,15 @@ fn opened_oauth(provider: Box<dyn StorageProvider>, app: &OAuthApp) -> OpenedClo
     }
 }
 
+fn warn_google_drive_without_cleanup_identity(provider: &GoogleDriveProvider) {
+    if provider.durable_account_identity().is_some() || provider.account_email().is_none() {
+        return;
+    }
+    let message = "AeroCloud: Google Drive returned no usable permissionId; transfers can proceed, but One-way Update cleanup receipts are disabled for this connection. Review remote orphans manually.".to_string();
+    tracing::warn!("{message}");
+    crate::providers::report_warning(message);
+}
+
 async fn create_google_drive(
     config: &CloudConfig,
     account: Option<i64>,
@@ -1856,6 +1870,7 @@ async fn create_google_drive(
         .await
         .map_err(|e| format!("Google Drive: {}", e))?;
     enter_profile_root(&mut p, app.root.as_deref()).await?;
+    warn_google_drive_without_cleanup_identity(&p);
     info!("AeroCloud: connected to Google Drive");
     Ok(opened_oauth(Box::new(p), &app))
 }
@@ -1975,7 +1990,7 @@ async fn create_fourshared(
         access_token_secret: SecretString::from(access_token_secret),
     };
 
-    let mut p = FourSharedProvider::new(fs_config);
+    let mut p = FourSharedProvider::new(fs_config).with_profile_id(&app.profile_id);
     p.connect().await.map_err(|e| format!("4shared: {}", e))?;
     enter_profile_root(&mut p, app.root.as_deref()).await?;
     info!("AeroCloud: connected to 4shared");
@@ -3489,6 +3504,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn google_drive_without_permission_id_warns_that_cleanup_receipts_are_disabled() {
+        let warnings = crate::providers::CallWarnings::default();
+        let mut provider = GoogleDriveProvider::new(GoogleDriveConfig::new("cid", "csec"));
+        provider.set_connected_account_for_test(None);
+        warnings
+            .scope(async {
+                warn_google_drive_without_cleanup_identity(&provider);
+                provider.set_connected_account_for_test(Some("permission-one"));
+                warn_google_drive_without_cleanup_identity(&provider);
+            })
+            .await;
+        let messages = warnings.take();
+        assert_eq!(messages.len(), 1, "{messages:?}");
+        assert!(messages[0].contains("permissionId"));
+        assert!(messages[0].contains("cleanup receipts are disabled"));
+    }
+
+    #[tokio::test]
     async fn opened_yandex_and_oauth_use_authenticated_identity_and_preserve_unknown_as_none() {
         use std::sync::{Arc, Mutex};
         let user = Arc::new(Mutex::new(
@@ -3536,6 +3569,23 @@ mod tests {
             opened_oauth(second.provider, &oauth).identity,
             generic.identity
         );
+        *user.lock().unwrap() = serde_json::json!({"uid":"","login":"durable"});
+        let durable_first =
+            open_yandex_oauth(open(&endpoint), "same-slot", Some(&profile), "/cloud/")
+                .await
+                .unwrap();
+        let durable_second =
+            open_yandex_oauth(open(&endpoint), "same-slot", Some(&profile), "/cloud/")
+                .await
+                .unwrap();
+        assert_ne!(
+            durable_first.provider.sync_namespace_identity(),
+            durable_second.provider.sync_namespace_identity()
+        );
+        assert_eq!(durable_second.identity, durable_first.identity);
+        let first_generic = opened_oauth(durable_first.provider, &oauth).identity;
+        let second_generic = opened_oauth(durable_second.provider, &oauth).identity;
+        assert_eq!(second_generic, first_generic);
         *user.lock().unwrap() = serde_json::Value::Null;
         let unknown = open_yandex_oauth(open(&endpoint), "same-slot", Some(&profile), "/cloud/")
             .await
@@ -3543,6 +3593,128 @@ mod tests {
         assert!(unknown.identity.is_none());
         assert!(opened_oauth(unknown.provider, &oauth).identity.is_none());
         server.abort();
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn direct_factory_keeps_durable_identity_for_compatibility_providers() {
+        use crate::credential_store::CredentialStore;
+        use crate::user_partitions as partitions;
+        if !crate::provider_commands::isolated_account_fixture::in_isolated_child(
+            "cloud_provider_factory::tests::direct_factory_keeps_durable_identity_for_compatibility_providers",
+        ) {
+            return;
+        }
+        let _env = crate::test_env::lock();
+        let _partition = partitions::test_lock();
+        let temporary = tempfile::TempDir::new().expect("temporary config");
+        std::env::set_var("XDG_CONFIG_HOME", temporary.path());
+        std::env::remove_var("AEROFTP_USER_PASSPHRASE");
+        CredentialStore::clear_cache();
+        CredentialStore::bootstrap_master_password("factory-durable-test-pass")
+            .expect("bootstrap vault");
+        CredentialStore::unlock_with_master("factory-durable-test-pass", None)
+            .expect("unlock vault");
+        let store = CredentialStore::from_cache().expect("cached vault");
+        partitions::init_or_migrate_cli(&store).expect("init partitions");
+        let user = partitions::cli_get_active_user(&store)
+            .expect("active user")
+            .expect("fixture account")
+            .id;
+
+        let app = axum::Router::new()
+            .route(
+                "/api/account/info",
+                axum::routing::get(|| async {
+                    axum::Json(serde_json::json!({
+                        "status": 200,
+                        "result": {"email": "actual@example.test"}
+                    }))
+                }),
+            )
+            .route(
+                "/v1_1/actual/usage",
+                axum::routing::get(|| async { axum::Json(serde_json::json!({})) }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        for profile in ["filelu-compat", "cloudinary-compat", "proton-compat"] {
+            partitions::store_credential_for_user(
+                &store,
+                user,
+                &format!("server_{profile}"),
+                "server",
+                &serde_json::json!({
+                    "server": origin,
+                    "username": "key",
+                    "password": "secret"
+                })
+                .to_string(),
+            )
+            .expect("store provider credential");
+        }
+
+        crate::providers::filelu::set_api_origin_override_for_test(Some(origin.clone()));
+        let filelu_config = CloudConfig {
+            protocol_type: "filelu".into(),
+            server_profile: "filelu-compat".into(),
+            remote_folder: "/".into(),
+            ..CloudConfig::default()
+        };
+        let first = create_via_factory(&filelu_config, ProviderType::FileLu, Some(user))
+            .await
+            .unwrap();
+        let second = create_via_factory(&filelu_config, ProviderType::FileLu, Some(user))
+            .await
+            .unwrap();
+        assert!(first.identity.is_some());
+        assert_eq!(first.identity, second.identity);
+        crate::providers::filelu::set_api_origin_override_for_test(None);
+
+        crate::providers::cloudinary::set_api_origin_override_for_test(Some(format!(
+            "{origin}/v1_1/actual"
+        )));
+        let cloudinary_config = CloudConfig {
+            protocol_type: "cloudinary".into(),
+            server_profile: "cloudinary-compat".into(),
+            remote_folder: "/".into(),
+            connection_params: serde_json::json!({"cloud_name": "actual"}),
+            ..CloudConfig::default()
+        };
+        let first = create_via_factory(&cloudinary_config, ProviderType::Cloudinary, Some(user))
+            .await
+            .unwrap();
+        let second = create_via_factory(&cloudinary_config, ProviderType::Cloudinary, Some(user))
+            .await
+            .unwrap();
+        assert!(first.identity.is_some());
+        assert_eq!(first.identity, second.identity);
+        crate::providers::cloudinary::set_api_origin_override_for_test(None);
+
+        #[cfg(unix)]
+        {
+            let script = crate::providers::proton::link_reconnect_shim(temporary.path());
+            std::fs::write(temporary.path().join("constant-email"), b"").unwrap();
+            std::env::set_var("AEROFTP_PROTON_CLI", &script);
+            let proton_config = CloudConfig {
+                protocol_type: "proton".into(),
+                server_profile: "proton-compat".into(),
+                remote_folder: "/".into(),
+                ..CloudConfig::default()
+            };
+            let first = create_via_factory(&proton_config, ProviderType::Proton, Some(user))
+                .await
+                .unwrap();
+            let second = create_via_factory(&proton_config, ProviderType::Proton, Some(user))
+                .await
+                .unwrap();
+            assert!(first.identity.is_some());
+            assert_eq!(first.identity, second.identity);
+            std::env::remove_var("AEROFTP_PROTON_CLI");
+        }
+        server.abort();
+        CredentialStore::clear_cache();
     }
 
     /// A full URL keeps its port inside its authority: the WebDAV builder

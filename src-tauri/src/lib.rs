@@ -11,6 +11,7 @@ use semver::Version;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sigstore::bundle::verify::{blocking::Verifier as SigstoreVerifier, policy};
+use sigstore::trust::sigstore::SigstoreTrustRoot;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -551,6 +552,11 @@ mod parent_step_save_tests {
                     enabled: false,
                     ..placed.clone()
                 },
+                // Disabled and set up again on the same profile and folders.
+                cloud_config::CloudConfig {
+                    setup_id: Some("again".to_string()),
+                    ..placed.clone()
+                },
             ] {
                 cloud_config::save_cloud_config(&replaced).unwrap();
                 let bytes = std::fs::read(cloud_config::get_config_path()).unwrap();
@@ -569,6 +575,255 @@ mod parent_step_save_tests {
         });
         match prev_xdg {
             Some(v) => std::env::set_var("XDG_CONFIG_HOME", v),
+            None => std::env::remove_var("XDG_CONFIG_HOME"),
+        }
+        if let Err(panic) = outcome {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    /// A pair that is added is a new setup, whatever id it comes with: the one
+    /// of a pair removed before would bring its old index back.
+    #[test]
+    fn an_added_pair_is_a_new_setup() {
+        let _env = crate::test_env::lock();
+        let data = tempfile::tempdir().unwrap();
+        let prev_xdg = std::env::var_os("XDG_CONFIG_HOME");
+        std::env::set_var("XDG_CONFIG_HOME", data.path());
+        let outcome = std::panic::catch_unwind(|| {
+            let mut seen = std::collections::HashSet::from([String::new()]);
+            for (at, came_with) in [None, Some("one".to_string())].into_iter().enumerate() {
+                let pair = cloud_pairs::CloudPathPair {
+                    id: format!("p{at}"),
+                    local_path: format!("/sync/{at}").into(),
+                    remote_path: format!("/srv/{at}"),
+                    setup_id: came_with.clone(),
+                    ..cloud_pairs::CloudPathPair::from_legacy(&cloud_config::CloudConfig::default())
+                };
+                let mut returned = add_cloud_pair_blocking(pair.clone()).unwrap().pairs;
+                let mut added = returned.pop().unwrap();
+                assert_eq!(pairs_on_disk().pairs[at].setup_id, added.setup_id);
+                assert_ne!(added.setup_id, came_with);
+                assert!(
+                    seen.insert(added.setup_id.clone().unwrap()),
+                    "never used before"
+                );
+                added.setup_id = came_with;
+                assert_eq!(
+                    serde_json::to_value(&added).unwrap(),
+                    serde_json::to_value(&pair).unwrap()
+                );
+            }
+        });
+        match prev_xdg {
+            Some(value) => std::env::set_var("XDG_CONFIG_HOME", value),
+            None => std::env::remove_var("XDG_CONFIG_HOME"),
+        }
+        if let Err(panic) = outcome {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    /// Disable resets the single config and leaves the pair list, which the
+    /// sync then runs on again: a new setup is new for every pair too, and
+    /// nothing else of a pair changes. A list that cannot be read may hold
+    /// pairs of the old setup, so nothing is turned on.
+    #[test]
+    fn a_new_setup_is_new_for_the_pairs_that_were_kept() {
+        let _env = crate::test_env::lock();
+        let data = tempfile::tempdir().unwrap();
+        let prev_xdg = std::env::var_os("XDG_CONFIG_HOME");
+        std::env::set_var("XDG_CONFIG_HOME", data.path());
+        let outcome = std::panic::catch_unwind(|| {
+            let setup = |id: &str| cloud_config::CloudConfig {
+                enabled: true,
+                setup_id: Some(id.to_string()),
+                ..Default::default()
+            };
+            let mut old = cloud_pairs::CloudPathPair::from_legacy(&setup("one"));
+            old.id = "a".to_string();
+            let older = cloud_pairs::CloudPathPair {
+                id: "b".to_string(),
+                setup_id: None,
+                ..old.clone()
+            };
+            cloud_pairs::save_cloud_pairs_config(&cloud_pairs::CloudPairsConfig {
+                pairs: vec![old, older],
+                ..Default::default()
+            })
+            .unwrap();
+            let before = pairs_on_disk();
+            save_new_setup(&setup("two")).unwrap();
+            let mut after = pairs_on_disk();
+            for (pair, was) in after.pairs.iter_mut().zip(&before.pairs) {
+                assert!(pair.setup_id.is_some());
+                assert_ne!(pair.setup_id, was.setup_id);
+                pair.setup_id = was.setup_id.clone();
+            }
+            assert_eq!(
+                serde_json::to_value(&after).unwrap(),
+                serde_json::to_value(&before).unwrap()
+            );
+
+            cloud_config::with_cloud_config_mut(|stored| {
+                *stored = Default::default();
+                Ok(())
+            })
+            .unwrap();
+            std::fs::write(cloud_pairs::get_pairs_path(), b"{").unwrap();
+            assert!(save_new_setup(&setup("three")).is_err());
+            assert!(!cloud_config::load_cloud_config().enabled);
+        });
+        match prev_xdg {
+            Some(value) => std::env::set_var("XDG_CONFIG_HOME", value),
+            None => std::env::remove_var("XDG_CONFIG_HOME"),
+        }
+        if let Err(panic) = outcome {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    /// The pairs are renewed before the config is saved. When that save fails,
+    /// in the wizard, in Disable or in an edit that starts a new setup, the
+    /// config is the one of before, and so is the setup of every pair: their
+    /// deletions still count. The error is the one of the config.
+    #[test]
+    fn a_setup_that_cannot_be_saved_leaves_the_pairs_in_theirs() {
+        let _env = crate::test_env::lock();
+        let data = tempfile::tempdir().unwrap();
+        let prev_xdg = std::env::var_os("XDG_CONFIG_HOME");
+        std::env::set_var("XDG_CONFIG_HOME", data.path());
+        let outcome = std::panic::catch_unwind(|| {
+            let running = cloud_config::CloudConfig {
+                enabled: true,
+                server_profile: "nas".to_string(),
+                local_folder: "/sync".into(),
+                setup_id: Some("one".to_string()),
+                ..Default::default()
+            };
+            let mut first = cloud_pairs::CloudPathPair::from_legacy(&running);
+            first.id = "a".to_string();
+            let older = cloud_pairs::CloudPathPair {
+                id: "b".to_string(),
+                setup_id: None,
+                ..first.clone()
+            };
+            cloud_pairs::save_cloud_pairs_config(&cloud_pairs::CloudPairsConfig {
+                pairs: vec![first, older],
+                ..Default::default()
+            })
+            .unwrap();
+            cloud_config::save_cloud_config(&running).unwrap();
+            let read_as = on_disk();
+            let config = std::fs::read(cloud_config::get_config_path()).unwrap();
+            let pairs = serde_json::to_value(pairs_on_disk()).unwrap();
+            // The save writes there first: it fails, the reads do not.
+            let blocked = cloud_config::get_config_path().with_extension("tmp");
+            std::fs::create_dir(&blocked).unwrap();
+            let edit = || {
+                let mut draft = read_as.clone();
+                draft.local_folder = "/other".into();
+                cloud_config::save_settings_edit(draft, &read_as).map(|_| ())
+            };
+            type Save<'a> = (&'a str, Box<dyn Fn() -> Result<(), String> + 'a>);
+            let saves: [Save; 3] = [
+                ("the wizard", Box::new(|| save_new_setup(&running))),
+                ("Disable", Box::new(end_setup)),
+                ("an edit", Box::new(edit)),
+            ];
+            let mut wrong = Vec::new();
+            for (name, save) in &saves {
+                let err = save().expect_err(name);
+                assert!(!err.contains("pairs"), "{name}: {err}");
+                assert_eq!(
+                    std::fs::read(cloud_config::get_config_path()).unwrap(),
+                    config,
+                    "{name}"
+                );
+                if serde_json::to_value(pairs_on_disk()).unwrap() != pairs {
+                    wrong.push(*name);
+                }
+            }
+            assert!(wrong.is_empty(), "the pairs changed setup: {wrong:?}");
+            std::fs::remove_dir(&blocked).unwrap();
+            edit().unwrap();
+            assert_ne!(serde_json::to_value(pairs_on_disk()).unwrap(), pairs);
+        });
+        match prev_xdg {
+            Some(value) => std::env::set_var("XDG_CONFIG_HOME", value),
+            None => std::env::remove_var("XDG_CONFIG_HOME"),
+        }
+        if let Err(panic) = outcome {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    /// The pair list outlives Disable, and the CLI turns AeroCloud on again
+    /// without the wizard. Whatever ends a setup or starts one makes each pair
+    /// a new one: Disable itself, `aerocloud set` on other folders, and
+    /// `aerocloud enable`, also after a Disable by a version that left the pairs
+    /// as they were. An edit of a setup that goes on leaves them alone. With a
+    /// list that cannot be read, nothing is turned on.
+    #[test]
+    fn a_setup_started_from_the_cli_is_new_for_the_pairs_that_were_kept() {
+        let _env = crate::test_env::lock();
+        let data = tempfile::tempdir().unwrap();
+        let prev_xdg = std::env::var_os("XDG_CONFIG_HOME");
+        std::env::set_var("XDG_CONFIG_HOME", data.path());
+        let outcome = std::panic::catch_unwind(|| {
+            let running = cloud_config::CloudConfig {
+                enabled: true,
+                server_profile: "nas".to_string(),
+                setup_id: Some("one".to_string()),
+                ..Default::default()
+            };
+            let mut pair = cloud_pairs::CloudPathPair::from_legacy(&running);
+            pair.id = "a".to_string();
+            cloud_pairs::save_cloud_pairs_config(&cloud_pairs::CloudPairsConfig {
+                pairs: vec![pair],
+                ..Default::default()
+            })
+            .unwrap();
+            let setup_of_the_pair = || pairs_on_disk().pairs[0].setup_id.clone();
+            let edit = |change: &dyn Fn(&mut cloud_config::CloudConfig)| {
+                let read_as = cloud_config::load_cloud_config_strict().unwrap();
+                let mut draft = read_as.clone();
+                change(&mut draft);
+                cloud_config::save_settings_edit(draft, &read_as)
+            };
+
+            cloud_config::save_cloud_config(&running).unwrap();
+            edit(&|c| c.sync_interval_secs = 60).unwrap();
+            assert_eq!(setup_of_the_pair().as_deref(), Some("one"), "goes on");
+
+            let mut wrong = Vec::new();
+            let mut before = setup_of_the_pair();
+            let mut renewed = |step: &str| {
+                let now = setup_of_the_pair();
+                if now.is_none() || now == before {
+                    wrong.push(step.to_string());
+                }
+                before = now;
+            };
+            end_setup().unwrap();
+            renewed("Disable");
+            edit(&|c| c.local_folder = "/sync".into()).unwrap();
+            renewed("aerocloud set");
+            edit(&|c| c.enabled = true).unwrap();
+            renewed("aerocloud enable");
+            assert!(wrong.is_empty(), "the pairs kept their setup: {wrong:?}");
+
+            end_setup().unwrap();
+            std::fs::write(cloud_pairs::get_pairs_path(), b"{").unwrap();
+            assert!(edit(&|c| c.enabled = true).is_err());
+            assert!(!cloud_config::load_cloud_config().enabled);
+            // A setup can always be ended.
+            cloud_config::save_cloud_config(&running).unwrap();
+            end_setup().unwrap();
+            assert!(!cloud_config::load_cloud_config().enabled);
+        });
+        match prev_xdg {
+            Some(value) => std::env::set_var("XDG_CONFIG_HOME", value),
             None => std::env::remove_var("XDG_CONFIG_HOME"),
         }
         if let Err(panic) = outcome {
@@ -935,6 +1190,13 @@ mod provider_commands;
 // break (visibility only widens).
 pub mod copy_fallback;
 pub mod local_download_target;
+/// How a test captures `tracing` output without losing a line to a parallel test.
+#[cfg(test)]
+#[path = "../tests/support/log_capture.rs"]
+pub(crate) mod log_capture;
+/// Class-level pin: every test that captures logs does it through `log_capture`.
+#[cfg(test)]
+mod log_capture_audit;
 /// Class-level pin: every consumer of a provider time uses the single parser.
 #[cfg(test)]
 mod mtime_parse_audit;
@@ -949,6 +1211,7 @@ pub mod rclone_filter;
 pub mod rclone_import;
 pub mod restic_import;
 pub mod restricted_chars;
+pub mod server_copy_events;
 pub mod shell_quote;
 #[cfg(all(not(target_os = "macos"), feature = "local-stt"))]
 mod speech;
@@ -990,6 +1253,7 @@ pub mod transfer_router;
 pub mod transfer_settings;
 pub mod transfer_speed;
 mod tray_badge;
+pub mod upload_resume;
 mod vault_remote;
 mod windows_acl;
 pub mod winscp_import;
@@ -1062,7 +1326,8 @@ use ftp::{FtpManager, RemoteFile};
 use host_key_check::{sftp_accept_host_key, sftp_check_host_key, sftp_remove_host_key};
 use pty::{create_pty_state, pty_close, pty_resize, pty_write, spawn_shell};
 use ssh_shell::{
-    create_ssh_shell_state, ssh_shell_close, ssh_shell_open, ssh_shell_resize, ssh_shell_write,
+    create_ssh_shell_state, ssh_shell_close, ssh_shell_open, ssh_shell_ready, ssh_shell_resize,
+    ssh_shell_write,
 };
 
 struct AeroVaultOverlaySessionRuntime {
@@ -2599,7 +2864,7 @@ fn exit_app(app: &tauri::AppHandle) {
                     &EXIT_ACTIVE,
                     std::time::Duration::from_secs(2),
                     move |stop_epoch| {
-                        restart_background_sync_after_refused_quit(app_for_recover, stop_epoch);
+                        restart_background_sync_after_refusal(app_for_recover, stop_epoch);
                     },
                     run_exit_teardown,
                     move |prepared_state| {
@@ -3571,6 +3836,79 @@ struct DownloadUpdateResponse {
     verification: UpdateVerificationInfo,
 }
 
+/// A file the Sigstore TUF repository always serves, used to tell an
+/// unreachable repository from an unusable one.
+const SIGSTORE_TUF_PROBE_URL: &str = "https://tuf-repo-cdn.sigstore.dev/timestamp.json";
+
+/// HTTP client for the Sigstore TUF repository, on rustls on every platform.
+///
+/// The repository accepts TLS 1.3 only. reqwest's default backend in this
+/// build is native-tls (the `sigstore` feature turns it on), which on Windows
+/// is SChannel, and SChannel on Windows 10 stops at TLS 1.2.
+fn sigstore_http_client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .tls_backend_rustls()
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .map_err(|error| format!("Failed to create the Sigstore HTTP client: {}", error))
+}
+
+/// Load the Sigstore public-good trust root.
+///
+/// `SigstoreVerifier::production()` does the same with reqwest's default
+/// client, see [`sigstore_http_client`]. Runs its own runtime because the
+/// caller is a blocking task.
+fn load_sigstore_trust_root() -> Result<SigstoreTrustRoot, String> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| format!("Failed to start the Sigstore runtime: {}", error))?;
+    runtime.block_on(async {
+        let client = sigstore_http_client()?;
+        match SigstoreTrustRoot::with_client(None, client.clone()).await {
+            Ok(trust_root) => Ok(trust_root),
+            Err(error) => {
+                Err(
+                    describe_trust_root_error(&client, SIGSTORE_TUF_PROBE_URL, &error.to_string())
+                        .await,
+                )
+            }
+        }
+    })
+}
+
+/// Say whether a trust root failed to load because Sigstore is unreachable.
+///
+/// The TUF client takes any failed request for a newer root as "there is no
+/// newer root", so with no connection it reports the root shipped in the
+/// binary as expired. Asking the repository directly gives the real cause.
+async fn describe_trust_root_error(
+    client: &reqwest::Client,
+    probe_url: &str,
+    error: &str,
+) -> String {
+    let probe = client
+        .get(probe_url)
+        .send()
+        .await
+        .and_then(|response| response.error_for_status());
+    match probe {
+        Ok(_) => format!("Failed to initialize Sigstore trust root: {}", error),
+        Err(network) => {
+            let mut detail = network.to_string();
+            let mut source = std::error::Error::source(&network);
+            while let Some(cause) = source {
+                detail.push_str(&format!(": {}", cause));
+                source = cause.source();
+            }
+            format!(
+                "Could not reach Sigstore to verify the update, so it was not installed: {}",
+                detail
+            )
+        }
+    }
+}
+
 /// Verify a Sigstore bundle against a downloaded artifact.
 ///
 /// # Return value contract
@@ -3659,8 +3997,8 @@ fn verify_sigstore_bundle(
     let mut artifact_file = std::fs::File::open(artifact_path)
         .map_err(|error| format!("Failed to open downloaded artifact: {}", error))?;
 
-    let verifier = SigstoreVerifier::production()
-        .map_err(|error| format!("Failed to initialize Sigstore trust root: {}", error))?;
+    let verifier = SigstoreVerifier::new(Default::default(), load_sigstore_trust_root()?)
+        .map_err(|error| format!("Failed to initialize the Sigstore verifier: {}", error))?;
     let identity = format!("{}{}", SIGSTORE_WORKFLOW_IDENTITY_PREFIX, tag);
     let verification_policy = policy::Identity::new(identity.clone(), SIGSTORE_OIDC_ISSUER);
 
@@ -3700,6 +4038,49 @@ fn verify_sigstore_bundle(
             })
         }
     }
+}
+
+/// Pass a verified download on, delete one that is not.
+///
+/// A verification that failed and one that could not run (no trust root, for
+/// example) both leave an artifact nobody vouched for, and both delete it with
+/// its bundle.
+async fn keep_only_verified_download(
+    outcome: Result<UpdateVerificationInfo, String>,
+    artifact_path: &Path,
+    bundle_path: &Path,
+) -> Result<UpdateVerificationInfo, String> {
+    keep_only_verified_download_with(outcome, artifact_path, bundle_path, |path| async move {
+        let _ = tokio::fs::remove_file(path).await;
+    })
+    .await
+}
+
+/// [`keep_only_verified_download`] with the unlink step supplied by the
+/// caller, so a test can see the order of the two removals.
+async fn keep_only_verified_download_with<R, RFut>(
+    outcome: Result<UpdateVerificationInfo, String>,
+    artifact_path: &Path,
+    bundle_path: &Path,
+    mut remove: R,
+) -> Result<UpdateVerificationInfo, String>
+where
+    R: FnMut(PathBuf) -> RFut,
+    RFut: std::future::Future<Output = ()>,
+{
+    let refusal = match outcome {
+        Ok(info) if !matches!(info.mode, VerificationMode::VerificationFailed) => return Ok(info),
+        Ok(info) => info.message,
+        Err(error) => error,
+    };
+    // The bundle goes first. A concurrent attempt for the same release picks
+    // its artifact name with `unique_download_path` and derives the bundle
+    // name from it, so the artifact name must stay taken until the sidecar
+    // that belongs to it is gone; otherwise the new attempt could reuse the
+    // name and lose its fresh bundle to this cleanup.
+    remove(bundle_path.to_path_buf()).await;
+    remove(artifact_path.to_path_buf()).await;
+    Err(refusal)
 }
 
 /// True on Arch and its pacman-based derivatives. `/etc/arch-release` covers
@@ -4001,48 +4382,30 @@ async fn copy_to_clipboard(text: String) -> Result<(), String> {
 }
 
 /// The body of `copy_to_clipboard`, kept synchronous and run on the blocking pool.
+///
+/// One write, finished when the command answers: a second one from a thread of
+/// its own could put a copied secret back after the user had replaced it.
 fn copy_to_clipboard_blocking(text: String) -> Result<(), String> {
-    let mut clipboard =
-        arboard::Clipboard::new().map_err(|e| format!("Clipboard init failed: {}", e))?;
-    #[cfg(target_os = "linux")]
-    {
-        // On Linux/X11, spawn the clipboard operation in a separate thread.
-        // Using .wait() blocks until a clipboard manager reads the content,
-        // which can hang indefinitely if no manager is active.
-        // We spawn a detached thread to handle this without blocking the UI.
-        use arboard::SetExtLinux;
-        let text_clone = text.clone();
-        std::thread::spawn(move || {
-            if let Ok(mut cb) = arboard::Clipboard::new() {
-                let _ = cb.set().wait().text(text_clone);
-            }
-        });
-        // Also set without wait as immediate fallback
-        clipboard
-            .set_text(text)
-            .map_err(|e| format!("Clipboard write failed: {}", e))?;
+    // Kept for the life of the app: on X11 the text is served by the process
+    // that copied it and is lost with its last `Clipboard`.
+    static CLIPBOARD: std::sync::Mutex<Option<arboard::Clipboard>> = std::sync::Mutex::new(None);
+    let mut kept = CLIPBOARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let clipboard = match kept.as_mut() {
+        Some(clipboard) => clipboard,
+        None => kept.insert(
+            arboard::Clipboard::new().map_err(|e| format!("Clipboard init failed: {}", e))?,
+        ),
+    };
+    let written = clipboard
+        .set_text(text)
+        .map_err(|e| format!("Clipboard write failed: {}", e));
+    if written.is_err() {
+        // The next copy starts from a new connection.
+        *kept = None;
     }
-    #[cfg(target_os = "windows")]
-    {
-        // On Windows, spawn clipboard write in a separate thread to avoid
-        // potential UI freeze when Credential Manager or Windows Hello is active
-        let text_clone = text.clone();
-        std::thread::spawn(move || {
-            if let Ok(mut cb) = arboard::Clipboard::new() {
-                let _ = cb.set_text(text_clone);
-            }
-        });
-        clipboard
-            .set_text(text)
-            .map_err(|e| format!("Clipboard write failed: {}", e))?;
-    }
-    #[cfg(target_os = "macos")]
-    {
-        clipboard
-            .set_text(text)
-            .map_err(|e| format!("Clipboard write failed: {}", e))?;
-    }
-    Ok(())
+    written
 }
 
 #[tauri::command]
@@ -4325,22 +4688,20 @@ async fn download_update(app: AppHandle, url: String) -> Result<DownloadUpdateRe
     let verify_destination = destination.clone();
     let verify_bundle = bundle_path.clone();
     let verify_tag = asset.tag.clone();
-    let mut verification_info = tokio::task::spawn_blocking(move || {
+    let outcome = tokio::task::spawn_blocking(move || {
         verify_sigstore_bundle(&verify_destination, &verify_bundle, &verify_tag)
     })
     .await
-    .map_err(|error| format!("Sigstore verification task failed: {}", error))??;
-
-    if let Some(error) = bundle_fetch_error {
-        verification_info.bundle_fetch_failed = true;
-        verification_info.message = format!("Sigstore bundle download failed: {error}");
-    }
-
-    if matches!(verification_info.mode, VerificationMode::VerificationFailed) {
-        let _ = tokio::fs::remove_file(&destination).await;
-        let _ = tokio::fs::remove_file(&bundle_path).await;
-        return Err(verification_info.message);
-    }
+    .unwrap_or_else(|error| Err(format!("Sigstore verification task failed: {}", error)))
+    .map(|mut info| {
+        if let Some(error) = bundle_fetch_error {
+            info.bundle_fetch_failed = true;
+            info.message = format!("Sigstore bundle download failed: {error}");
+        }
+        info
+    });
+    let verification_info =
+        keep_only_verified_download(outcome, &destination, &bundle_path).await?;
 
     validate_update_path(destination.to_string_lossy().as_ref())?;
     emit_update_download_progress(
@@ -7110,6 +7471,12 @@ async fn prepare_ftp_upload_entries<R: tauri::Runtime>(
                 }
             };
 
+            // A download's private stage folder is not content yet.
+            if file_type.is_dir()
+                && crate::providers::atomic_write::is_download_staging_dir_name(&name)
+            {
+                continue;
+            }
             if file_type.is_symlink() {
                 result.files_skipped += 1;
                 crate::transfer_event_sink::emit_gui_transfer_event(
@@ -9927,53 +10294,756 @@ fn is_cross_device_rename_error(err: &std::io::Error) -> bool {
 
 /// Copy `from` to `to`, then remove `from`. Used when rename hits EXDEV.
 /// Same-FS rename remains preferred (atomic); this path is for FUSE↔ext4 etc.
+///
+/// Three steps, each finished before the next starts. The whole source is
+/// first copied into a private folder beside `to`, on the destination's
+/// volume ([`MovePreparation`]): until it is complete nothing at `to` has
+/// changed, a link there included, and a copy that fails, or meets a
+/// download stage (in the copy's walk, or in a second walk of the source
+/// once the copy is complete), removes only that folder. The copy is then published at
+/// `to` by renames on that volume ([`publish_moved`]): with `NoReplace` it
+/// never replaces anything another writer put at `to` meanwhile, and is
+/// refused where the volume cannot promise that; with `Replace` a folder is
+/// merged into one already there, whose other entries stay. Last, the source
+/// is removed, each entry only while it is the one the copy read
+/// ([`SourceTaker`]). Two volumes have no common commit: a failure while
+/// publishing leaves `to` partly merged (what it already replaced is not
+/// restored) and the source whole.
 async fn copy_then_delete_local(
     from: &std::path::Path,
     to: &std::path::Path,
+    publish: LocalPublish,
 ) -> Result<(), String> {
-    // What stands at the destination is replaced as rename replaces it: a
-    // link there is removed as itself, never written through to the file it
-    // names (deep-scan 39, 40).
-    if std::fs::symlink_metadata(to).is_ok_and(|meta| meta.file_type().is_symlink()) {
-        remove_local_file_or_link(to)
-            .await
-            .map_err(|e| format!("Failed to replace the link at the destination: {}", e))?;
+    // What an earlier move of an entry of this folder set aside and left
+    // when it stopped goes back first ([`SetAsideRecord`]).
+    restore_set_aside(&folder_of(from));
+    // A move refuses a folder that holds a download stage, before anything
+    // changes at either end. A stage made after this walk stops the copy
+    // into the private folder, still before anything changes at `to`.
+    if local_delete_walks_into(from) {
+        if let Some(stage) = find_download_stage(from, 0, None).await? {
+            return Err(format!(
+                "Cannot move a directory containing a download stage: {}",
+                stage.display()
+            ));
+        }
+    }
+    if to.starts_with(from) {
+        return Err(format!("Cannot move {} into itself", from.display()));
     }
     let source = std::fs::symlink_metadata(from)
         .map_err(|e| format!("Failed to read the source of a cross-device move: {}", e))?;
-    // A link is moved as rename moves it: the same link at the destination,
-    // never a copy of what it points to.
+    if publish == LocalPublish::NoReplace && local_entry_present(to) {
+        return Err(format!("{DEST_EXISTS_MARKER}: {}", to.display()));
+    }
+    let prepared = MovePreparation::beside(to)?;
+    let staged = prepared.entry();
+    let mut copied = MovedSources::default();
     if source.file_type().is_symlink() {
+        // A link is moved as rename moves it: the same link at the
+        // destination, never a copy of what it points to.
         let target = tokio::fs::read_link(from)
             .await
             .map_err(|e| format!("Failed to read the link for a cross-device move: {}", e))?;
-        if std::fs::symlink_metadata(to).is_ok_and(|meta| meta.is_file()) {
-            tokio::fs::remove_file(to)
-                .await
-                .map_err(|e| format!("Failed to replace the destination: {}", e))?;
-        }
-        recreate_link(&source, &target, to).await?;
-        remove_local_file_or_link(from)
-            .await
-            .map_err(|e| format!("Failed to remove source after cross-device move: {}", e))?;
-        return Ok(());
-    }
-    if local_delete_walks_into(from) {
-        // The links inside the folder move with it, as rename moves them: the
-        // copy recreates each, and the source is removed only after.
-        copy_dir_recursive(from, to, 0, NestedLinks::Recreate).await?;
-        tokio::fs::remove_dir_all(from)
-            .await
-            .map_err(|e| format!("Failed to remove source after cross-device move: {}", e))?;
+        recreate_link(&source, &target, &staged).await?;
+        copied
+            .entries
+            .insert(from.to_path_buf(), SourceStamp::of(&source));
+    } else if source.is_dir() {
+        // The links inside the folder move with it, as rename moves them.
+        copied = copy_dir_for_move(from, &staged).await?;
     } else {
-        tokio::fs::copy(from, to)
+        copy_file_for_move(from, &staged)
             .await
             .map_err(|e| format!("Failed to copy for cross-device move: {}", e))?;
-        tokio::fs::remove_file(from)
-            .await
-            .map_err(|e| format!("Failed to remove source after cross-device move: {}", e))?;
+        copied
+            .entries
+            .insert(from.to_path_buf(), SourceStamp::of(&source));
+    }
+    #[cfg(test)]
+    move_hook::at("before the publication", &staged);
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    give_destination_access(&staged, to, to, publish, true, 0).map_err(|e| {
+        format!(
+            "Failed to publish the move to {}: the access its destination gives could not be set on the copy, so nothing was published: {e}",
+            to.display()
+        )
+    })?;
+    // A stage made in a folder the copy had already passed is seen here,
+    // right before the publication and still before anything changes at
+    // `to`, also one made while this walk runs ([`find_settled_download_stage`]).
+    // One made once its last check has started is made after the move's
+    // commit point: the source removal leaves it, and the move names what of
+    // the source it kept.
+    if local_delete_walks_into(from) {
+        if let Some(stage) = find_settled_download_stage(from).await? {
+            return Err(format!(
+                "Cannot move a directory containing a download stage: {}",
+                stage.display()
+            ));
+        }
+    }
+    publish_moved(&staged, to, publish).await?;
+    drop(prepared);
+
+    let mut taker = SourceTaker::beside(from);
+    let removal = if source.is_dir() {
+        remove_moved_source(from, to, &copied, &mut taker, 0).await
+    } else {
+        match copied.entries.get(from) {
+            Some(stamp) => taker.take(from, stamp).await,
+            None => Ok(false),
+        }
+    };
+    let (kept_aside, untaken) = (std::mem::take(&mut taker.kept), taker.untaken);
+    drop(taker);
+    // The copy is published whatever happens below: each note says what of
+    // the source is still there, and why.
+    let mut notes = Vec::new();
+    match removal {
+        Err(e) => notes.push(format!("removing the source failed: {e}")),
+        Ok(false) => notes.push(
+            "part of the source was kept: a download stage, or an entry that appeared, changed, or could not be set aside to be removed safely, is still in it"
+                .to_string(),
+        ),
+        Ok(true) => {}
+    }
+    if untaken > 0 {
+        notes.push(format!(
+            "{untaken} source entries could not be set aside on their volume, and were kept rather than removed by name"
+        ));
+    }
+    if !kept_aside.is_empty() {
+        notes.push(format!(
+            "what was set aside during the move, and could not go back or be removed, is kept at {}",
+            kept_aside
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    if notes.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "Copied to {}, but {}",
+        to.display(),
+        notes.join("; ")
+    ))
+}
+
+/// The private folder a cross-device move copies its source into, beside
+/// the destination and on its volume, so that publishing is a rename there.
+/// Its name is a reserved one ([`crate::providers::atomic_write::is_download_staging_dir_name`]):
+/// watchers and scans never take it, or what it holds, for content. Removed
+/// with what is left in it when dropped.
+struct MovePreparation {
+    dir: tempfile::TempDir,
+    name: std::ffi::OsString,
+}
+
+impl MovePreparation {
+    const DIR_PREFIX: &'static str = ".aeroftp-move-";
+
+    fn beside(to: &std::path::Path) -> Result<Self, String> {
+        let name = to
+            .file_name()
+            .ok_or_else(|| format!("Cannot move to {}: no file name", to.display()))?
+            .to_os_string();
+        let parent = match to.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent,
+            _ => std::path::Path::new("."),
+        };
+        let mut builder = tempfile::Builder::new();
+        builder.prefix(Self::DIR_PREFIX);
+        // Private from its creation (0700), as a download stage is.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(std::fs::Permissions::from_mode(0o700));
+        }
+        let dir = builder
+            .tempdir_in(parent)
+            .map_err(|e| format!("Failed to prepare the move to {}: {}", to.display(), e))?;
+        // The ACL entries a macOS folder inherits are evaluated before its
+        // mode: they are removed while the folder is empty, as for a stage.
+        #[cfg(target_os = "macos")]
+        std::fs::File::open(dir.path())
+            .and_then(|folder| crate::macos_acl::clear(&folder))
+            .map_err(|e| {
+                format!(
+                    "Failed to prepare the move to {}: the folder could not be kept private: {}",
+                    to.display(),
+                    e
+                )
+            })?;
+        Ok(Self { dir, name })
+    }
+
+    /// Where the copy of the source goes.
+    fn entry(&self) -> PathBuf {
+        self.dir.path().join(&self.name)
+    }
+}
+
+/// Gives each entry of the copy `staged` the access list it would have had
+/// made at its destination `dest`, as the copy did before it was prepared
+/// in a folder of its own ([`MovePreparation`]), whose entries are renamed
+/// into folders already at the destination and keep what they inherited
+/// where they were made.
+///
+/// Linux: the POSIX ACL a new entry takes from the default ACL of the folder
+/// it is made in ([`linux_acl::take_from_probe`]): a file the access list a
+/// new file has there, its mode then set back to the one the copy gave it,
+/// as `std::fs::copy` sets it on a file made there; a folder the access and
+/// default lists and the mode a new folder has there, as `create_dir` gives.
+///
+/// Windows: the DACL a new entry inherits in the folder it is made in
+/// ([`windows_dacl::take_from_probe`]), its inherited entries marked as
+/// such, as a rename on the volume keeps the DACL an entry had where it was
+/// made. A link too, which has a DACL of its own there.
+///
+/// macOS: the copy was prepared in a folder that holds no ACL entry: a
+/// file the source's own entries and those a new file inherits where it
+/// will be published, as `fcopyfile` with `COPYFILE_ALL` gives
+/// ([`macos_acl::copy_from`]), a folder only those a new folder inherits
+/// there, as `create_dir` gives. The source's own entries are read from the
+/// copy, never from the source's name again: the copy took them from the
+/// descriptor its bytes came from, in a folder with none to inherit, so they
+/// are those of the file whose bytes it holds, even when another file has
+/// taken the source's name since (a download published over it). What it inherits is read from a probe made
+/// beside `probe_at`: in the folder at the destination where the entry goes
+/// into one already there (a merge, or the top of the move), otherwise in
+/// the prepared folder above it, which already holds what it will have, so
+/// the probe inherits as one made under it at the destination would. A
+/// folder merged into one already there is not published, and only its
+/// entries are given access. Only the entries of a folder merged into one
+/// already there are looked up at the destination (`may_merge`): below the
+/// first folder that is new, every entry is new, with its probe in the
+/// prepared folder above it, so a link at the destination, which the
+/// publication replaces, is never looked through. Each list is read back.
+/// Links have none.
+/// A probe is made and removed for each entry: one whose removal fails is
+/// the one thing a refused move leaves at the destination. Declared: a
+/// destination folder replaced or removed while the move publishes is not
+/// read again; on macOS the group is the one the copy gave (the source's,
+/// where this account may set it, as `copyfile` tries), so only a file whose
+/// source group this account may not set keeps the prepared folder's group,
+/// not the destination folder's.
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+fn give_destination_access(
+    staged: &std::path::Path,
+    dest: &std::path::Path,
+    probe_at: &std::path::Path,
+    publish: LocalPublish,
+    may_merge: bool,
+    depth: u32,
+) -> std::io::Result<()> {
+    if depth > 50 {
+        return Err(std::io::Error::other(
+            "Directory nesting too deep (max 50 levels)",
+        ));
+    }
+    let meta = std::fs::symlink_metadata(staged)?;
+    #[cfg(windows)]
+    if meta.file_type().is_symlink() {
+        use std::os::windows::fs::FileTypeExt;
+        return windows_dacl::take_from_probe(
+            staged,
+            true,
+            meta.file_type().is_symlink_dir(),
+            probe_at,
+        );
+    }
+    #[cfg(not(windows))]
+    if meta.file_type().is_symlink() {
+        return Ok(());
+    }
+    let merged = merges_into(publish, meta.is_dir(), dest, may_merge);
+    #[cfg(windows)]
+    if !merged {
+        windows_dacl::take_from_probe(staged, false, meta.is_dir(), probe_at)?;
+    }
+    #[cfg(target_os = "linux")]
+    if !merged {
+        linux_acl::take_from_probe(&open_staged(staged)?, meta.is_dir(), probe_at)?;
+    }
+    #[cfg(target_os = "macos")]
+    if !merged {
+        let target = open_staged(staged)?;
+        if meta.is_dir() {
+            macos_acl::copy_from(
+                None,
+                &target,
+                macos_acl::inherited_by_a_new_folder(probe_at)?,
+            )?;
+        } else {
+            macos_acl::copy_from(
+                Some(&target),
+                &target,
+                macos_acl::inherited_by_a_new_file(probe_at)?,
+            )?;
+        }
+    }
+    if meta.is_dir() {
+        for entry in std::fs::read_dir(staged)? {
+            let name = entry?.file_name();
+            let probe_at = if merged {
+                dest.join(&name)
+            } else {
+                staged.join(&name)
+            };
+            give_destination_access(
+                &staged.join(&name),
+                &dest.join(&name),
+                &probe_at,
+                publish,
+                merged,
+                depth + 1,
+            )?;
+        }
     }
     Ok(())
+}
+
+/// Opens the prepared entry `staged` for the access step. The copy keeps
+/// each file's source mode, so a file without its owner's read bit (a 0040
+/// file of another account, read through its group) is this account's own
+/// and refuses a read open, where the move worked before it took the access
+/// of its destination (CodeRabbit review 6434452413 on #1666). There, and
+/// only for an entry of this account, its owner's read bit is given for the
+/// open and taken back on the new descriptor before anything reads or sets
+/// its access: the access step runs as for any other file, and the mode it
+/// keeps is the source's. The entry is in the move's private folder
+/// (owner-only, and on macOS with no ACL entry), so no other account can
+/// reach it meanwhile, and nothing is published in between.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn open_staged(staged: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let refused = match std::fs::File::open(staged) {
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => e,
+        opened => return opened,
+    };
+    let meta = std::fs::symlink_metadata(staged)?;
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let mine = meta.uid() == unsafe { libc::geteuid() };
+    let mode = meta.permissions().mode() & 0o7777;
+    if !mine || !(meta.is_file() || meta.is_dir()) || mode & 0o400 != 0 {
+        return Err(refused);
+    }
+    std::fs::set_permissions(staged, std::fs::Permissions::from_mode(mode | 0o400))?;
+    let opened = std::fs::File::open(staged);
+    let taken_back = match &opened {
+        Ok(file) => file.set_permissions(std::fs::Permissions::from_mode(mode)),
+        Err(_) => std::fs::set_permissions(staged, std::fs::Permissions::from_mode(mode)),
+    };
+    let file = opened?;
+    taken_back?;
+    Ok(file)
+}
+
+/// Whether a prepared entry is merged into a folder already at `dest`
+/// rather than published as new: only a folder, with `Replace`, into a
+/// folder there (not a link to one), and only where the folder above it was
+/// merged too (`may_merge`; true for the top of the move). Below a folder
+/// that is new nothing at the destination is read: `dest` may run through
+/// a link there that the publication replaces.
+#[cfg(any(target_os = "macos", target_os = "linux", windows, all(test, unix)))]
+fn merges_into(
+    publish: LocalPublish,
+    staged_is_dir: bool,
+    dest: &std::path::Path,
+    may_merge: bool,
+) -> bool {
+    may_merge
+        && publish == LocalPublish::Replace
+        && staged_is_dir
+        && std::fs::symlink_metadata(dest).is_ok_and(|dest| dest.is_dir())
+}
+
+/// Publishes the copy `staged` of a cross-device move at `to`, by renames
+/// on `to`'s volume. Nothing at `to`: the copy takes the name with the
+/// rename that refuses an existing one, and with `NoReplace` an entry that
+/// appeared there meanwhile stays (`DEST_EXISTS`), as does any entry where
+/// the volume has no such rename (refused, nothing changed). With `Replace`
+/// a file or a link replaces what is at `to`, a link there as itself; a
+/// folder is merged into a folder there ([`merge_moved`]), after a check of
+/// the whole tree, so a file meeting a folder (or the reverse) is refused
+/// before anything changes.
+async fn publish_moved(
+    staged: &std::path::Path,
+    to: &std::path::Path,
+    publish: LocalPublish,
+) -> Result<(), String> {
+    let staged_dir = local_delete_walks_into(staged);
+    for _ in 0..2 {
+        let dest = match std::fs::symlink_metadata(to) {
+            Ok(dest) => Some(dest),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(format!("Failed to read the destination: {}", e)),
+        };
+        let Some(dest) = dest else {
+            match rename_no_replace(staged, to) {
+                Ok(()) => return Ok(()),
+                // Taken meanwhile: kept with `NoReplace`, looked at again
+                // with `Replace`.
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if publish == LocalPublish::NoReplace {
+                        return Err(format!("{DEST_EXISTS_MARKER}: {}", to.display()));
+                    }
+                    continue;
+                }
+                Err(e) if is_no_replace_unavailable(&e) => {
+                    if publish == LocalPublish::NoReplace {
+                        return Err(format!(
+                            "{NO_REPLACE_UNAVAILABLE_MARKER}: {}: this volume can only add an entry by replacing what is at its name, so a move that must not overwrite is refused there",
+                            to.display()
+                        ));
+                    }
+                    return tokio::fs::rename(staged, to)
+                        .await
+                        .map_err(|e| format!("Failed to publish the move: {}", e));
+                }
+                Err(e) => return Err(format!("Failed to publish the move: {}", e)),
+            }
+        };
+        if publish == LocalPublish::NoReplace {
+            return Err(format!("{DEST_EXISTS_MARKER}: {}", to.display()));
+        }
+        if dest.file_type().is_symlink() {
+            // A link at the destination is replaced as itself, never
+            // written through.
+            if staged_dir {
+                remove_local_file_or_link(to)
+                    .await
+                    .map_err(|e| format!("Failed to replace the link at the destination: {}", e))?;
+                continue;
+            }
+        } else if dest.is_dir() != staged_dir {
+            return Err(format!(
+                "Cannot move a {} over the {} at {}",
+                if staged_dir { "folder" } else { "file" },
+                if dest.is_dir() { "folder" } else { "file" },
+                to.display()
+            ));
+        } else if staged_dir {
+            check_merge(staged, to, 0)?;
+            return merge_moved(staged, to, 0).await;
+        }
+        return tokio::fs::rename(staged, to)
+            .await
+            .map_err(|e| format!("Failed to publish the move: {}", e));
+    }
+    Err(format!(
+        "The destination {} kept changing during the move",
+        to.display()
+    ))
+}
+
+/// Whether the copy `staged` can be merged into the folder `dest` without
+/// meeting a file where it has a folder, a folder where it has a file, or a
+/// link inside `dest`, which a merge never goes through. Read before any
+/// change, so such a move is refused with `dest` as it was.
+fn check_merge(staged: &std::path::Path, dest: &std::path::Path, depth: u32) -> Result<(), String> {
+    if depth > 50 {
+        return Err("Directory nesting too deep (max 50 levels)".to_string());
+    }
+    let entries =
+        std::fs::read_dir(staged).map_err(|e| format!("Failed to read directory: {}", e))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("Failed to read entry: {}", e))?;
+        let ours = entry.path();
+        let theirs = dest.join(entry.file_name());
+        let theirs_meta = match std::fs::symlink_metadata(&theirs) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("Failed to read the destination: {}", e)),
+        };
+        refuse_link_destination(&theirs)?;
+        let ours_dir = local_delete_walks_into(&ours);
+        if ours_dir != theirs_meta.is_dir() {
+            return Err(format!(
+                "Cannot move a {} over the {} at {}",
+                if ours_dir { "folder" } else { "file" },
+                if theirs_meta.is_dir() {
+                    "folder"
+                } else {
+                    "file"
+                },
+                theirs.display()
+            ));
+        }
+        if ours_dir {
+            check_merge(&ours, &theirs, depth + 1)?;
+        }
+    }
+    Ok(())
+}
+
+/// Moves every entry of the copy `staged` into the folder `dest`, which
+/// [`check_merge`] read: a new name with the rename that refuses an existing
+/// one, a file or a link over the file of the same name, a folder into the
+/// folder of the same name. The entries of `dest` the copy does not name
+/// stay.
+async fn merge_moved(
+    staged: &std::path::Path,
+    dest: &std::path::Path,
+    depth: u32,
+) -> Result<(), String> {
+    if depth > 50 {
+        return Err("Directory nesting too deep (max 50 levels)".to_string());
+    }
+    let mut entries = tokio::fs::read_dir(staged)
+        .await
+        .map_err(|e| format!("Failed to read directory: {}", e))?;
+    while let Some(entry) = entries
+        .next_entry()
+        .await
+        .map_err(|e| format!("Failed to read entry: {}", e))?
+    {
+        let ours = entry.path();
+        let theirs = dest.join(entry.file_name());
+        let ours_dir = local_delete_walks_into(&ours);
+        match std::fs::symlink_metadata(&theirs) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                match rename_no_replace(&ours, &theirs) {
+                    Ok(()) => continue,
+                    Err(e) if is_no_replace_unavailable(&e) => {
+                        tokio::fs::rename(&ours, &theirs)
+                            .await
+                            .map_err(|e| format!("Failed to publish the move: {}", e))?;
+                        continue;
+                    }
+                    Err(e) => {
+                        return Err(format!(
+                            "Failed to publish the move at {}: {}",
+                            theirs.display(),
+                            e
+                        ))
+                    }
+                }
+            }
+            Err(e) => return Err(format!("Failed to read the destination: {}", e)),
+            Ok(meta) if meta.is_dir() && ours_dir => {
+                Box::pin(merge_moved(&ours, &theirs, depth + 1)).await?;
+            }
+            Ok(meta) if !meta.is_dir() && !ours_dir && !meta.file_type().is_symlink() => {
+                tokio::fs::rename(&ours, &theirs)
+                    .await
+                    .map_err(|e| format!("Failed to publish the move: {}", e))?;
+            }
+            Ok(_) => {
+                return Err(format!(
+                    "{} changed during the move, and the move stopped there",
+                    theirs.display()
+                ))
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Removes the source entries of a cross-device move. An entry is taken
+/// first: renamed, as whatever is at its name at that instant, into a
+/// private folder beside the source, on its volume, where nothing else can
+/// name it. What was taken is then compared with what the copy read: the
+/// same entry is removed there; another one (a download published over the
+/// name, a write since) goes back to its name with the rename that refuses
+/// an existing one, and, if the name was taken again meanwhile, stays in
+/// the private folder, which is then kept and named to the user. An entry
+/// that cannot be taken (the folder cannot be made, or the volume refuses
+/// the rename: another device mounted inside the source, a FUSE mount
+/// without renames across folders) is kept, never removed by name: the move
+/// then reports a copy with its source kept.
+///
+/// The private folder is never removed recursively: only with `remove_dir`
+/// once it is empty, when the taker is dropped, so an error later in the
+/// removal, or a cancelled move, keeps what it holds.
+///
+/// Each take is recorded before the entry moves ([`SetAsideRecord`]): a
+/// process that stops while it holds an entry (between the take and the
+/// removal or the way back) leaves it with its record, and the next move
+/// from the source's folder puts it back at its name before it copies
+/// anything ([`restore_set_aside`]), the entry the copy read as well as one
+/// published over it since: nothing is lost, and the move goes on from
+/// there. Declared limit: where the claims take no lock (every platform but
+/// Linux, and network shares on Linux) that is not done, and the record
+/// names the entry's origin for whoever moves it back by hand. A record
+/// that cannot be written keeps the entry, as an entry that cannot be taken.
+struct SourceTaker {
+    parent: PathBuf,
+    area: Option<PathBuf>,
+    unavailable: bool,
+    next: u64,
+    kept: Vec<PathBuf>,
+    untaken: usize,
+}
+
+impl SourceTaker {
+    fn beside(source: &std::path::Path) -> Self {
+        let parent = match source.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+            _ => PathBuf::from("."),
+        };
+        Self {
+            parent,
+            area: None,
+            unavailable: false,
+            next: 0,
+            kept: Vec::new(),
+            untaken: 0,
+        }
+    }
+
+    /// A new name in the private folder, made on first use; `None` where it
+    /// cannot be made.
+    fn aside(&mut self) -> Option<PathBuf> {
+        #[cfg(test)]
+        if move_hook::denied("the area") {
+            self.unavailable = true;
+        }
+        if self.unavailable {
+            return None;
+        }
+        if self.area.is_none() {
+            match private_folder_beside(&self.parent) {
+                // Removed only once empty (`Drop`).
+                Ok(area) => self.area = Some(area),
+                Err(_) => {
+                    self.unavailable = true;
+                    return None;
+                }
+            }
+        }
+        let area = self.area.as_ref()?;
+        self.next += 1;
+        Some(area.join(self.next.to_string()))
+    }
+
+    /// Removes the source entry `path` if it is the one `stamp` describes:
+    /// `Ok(true)` when it is gone, `Ok(false)` when it was kept.
+    async fn take(&mut self, path: &std::path::Path, stamp: &SourceStamp) -> Result<bool, String> {
+        #[cfg(test)]
+        move_hook::at("before the take", path);
+        let Some(aside) = self.aside() else {
+            self.untaken += 1;
+            return Ok(false);
+        };
+        // Written before the entry moves: a process that stops while it
+        // holds the entry leaves it with the name it came from.
+        let Ok(record) = SetAsideRecord::write(&aside, &self.parent, path, None) else {
+            self.untaken += 1;
+            return Ok(false);
+        };
+        #[cfg(test)]
+        let taken = if move_hook::denied("the take") {
+            Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+        } else {
+            std::fs::rename(path, &aside)
+        };
+        #[cfg(not(test))]
+        let taken = std::fs::rename(path, &aside);
+        match taken {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                record.discard();
+                return Ok(true);
+            }
+            Err(_) => {
+                record.discard();
+                self.untaken += 1;
+                return Ok(false);
+            }
+        }
+        #[cfg(test)]
+        move_hook::at("after the take", path);
+        let same =
+            std::fs::symlink_metadata(&aside).is_ok_and(|taken| SourceStamp::of(&taken) == *stamp);
+        if !same {
+            if rename_no_replace(&aside, path).is_err() {
+                self.kept.push(aside);
+                record.keep();
+            } else {
+                record.discard();
+            }
+            return Ok(false);
+        }
+        #[cfg(test)]
+        let removed = if move_hook::denied("the removal") {
+            Err(std::io::Error::other("refused by the test"))
+        } else {
+            remove_local_file_or_link(&aside).await
+        };
+        #[cfg(not(test))]
+        let removed = remove_local_file_or_link(&aside).await;
+        if let Err(e) = removed {
+            self.kept.push(aside);
+            record.keep();
+            return Err(format!(
+                "Failed to remove source after cross-device move: {}",
+                e
+            ));
+        }
+        record.discard();
+        Ok(true)
+    }
+}
+
+impl Drop for SourceTaker {
+    fn drop(&mut self) {
+        if let Some(area) = &self.area {
+            let _ = std::fs::remove_dir(area);
+        }
+    }
+}
+
+/// The seams of a cross-device move, where a test puts what comes in a
+/// window (after a file of the copy, before the publication, around the
+/// take of a source entry), with the path at hand, and the steps it makes
+/// fail. Only the Unix tests set them (`local_link_tests`).
+#[cfg(test)]
+mod move_hook {
+    use std::cell::RefCell;
+    use std::collections::{HashMap, HashSet};
+    use std::path::Path;
+
+    type Hooks = HashMap<&'static str, Box<dyn FnOnce(&Path)>>;
+
+    thread_local! {
+        static HOOKS: RefCell<Hooks> = RefCell::new(HashMap::new());
+        static DENIED: RefCell<HashSet<&'static str>> = RefCell::new(HashSet::new());
+    }
+
+    /// Runs `hook` once, on this thread, at the next `point`.
+    #[cfg(unix)]
+    pub(super) fn set(point: &'static str, hook: impl FnOnce(&Path) + 'static) {
+        HOOKS.with(|hooks| hooks.borrow_mut().insert(point, Box::new(hook)));
+    }
+
+    pub(super) fn at(point: &'static str, path: &Path) {
+        if let Some(hook) = HOOKS.with(|hooks| hooks.borrow_mut().remove(point)) {
+            hook(path);
+        }
+    }
+
+    /// Makes the step `step` fail on this thread until [`allow_all`].
+    #[cfg(unix)]
+    pub(super) fn deny(step: &'static str) {
+        DENIED.with(|denied| denied.borrow_mut().insert(step));
+    }
+
+    pub(super) fn denied(step: &'static str) -> bool {
+        DENIED.with(|denied| denied.borrow().contains(step))
+    }
+
+    #[cfg(unix)]
+    /// Ends the step failures and drops the hooks not reached, so nothing
+    /// set by one test is left on its thread for the next.
+    pub(super) fn allow_all() {
+        DENIED.with(|denied| denied.borrow_mut().clear());
+        HOOKS.with(|hooks| hooks.borrow_mut().clear());
+    }
 }
 
 /// Rename or move a local file or folder; its file tags (and those of
@@ -9988,6 +11058,14 @@ async fn rename_local_file(
     rename_local_file_inner(&from, &to, overwrite).await?;
     file_tags::follow_move(&app, &from, &to);
     Ok(())
+}
+
+/// The folder `path` is in: `.` for a bare name.
+fn folder_of(path: &std::path::Path) -> PathBuf {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+        _ => PathBuf::from("."),
+    }
 }
 
 async fn rename_local_file_inner(
@@ -10023,6 +11101,12 @@ async fn rename_local_file_admitted(
         }
     }
 
+    // What an earlier move from this folder set aside and left when it
+    // stopped goes back before anything reads `from` or `to`: a move
+    // retried after one that stopped finds its source at its name again
+    // ([`SetAsideRecord`]).
+    restore_set_aside(&folder_of(std::path::Path::new(&from)));
+
     // `tokio::fs::rename` overwrites an existing destination atomically and
     // irreversibly (no trash). When the caller explicitly opts out of clobbering
     // (cross-panel move, inline/batch rename), refuse if `to` already exists so
@@ -10032,14 +11116,43 @@ async fn rename_local_file_admitted(
         return Err(format!("{DEST_EXISTS_MARKER}: {to}"));
     }
 
-    match tokio::fs::rename(&from, &to).await {
+    // The check above leaves a window: without overwrite the rename itself
+    // refuses an entry that appeared at `to` since ([`move_no_replace`]). A
+    // volume with no such rename and no hard links keeps the check alone, as
+    // before.
+    let renamed = if overwrite == Some(false) {
+        match move_no_replace(std::path::Path::new(&from), std::path::Path::new(&to)) {
+            // Terminal, before the kinds and texts below: what is at `from`
+            // now is not the source.
+            Err(e) if is_source_set_aside(&e) => return Err(format!("Failed to rename: {e}")),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Err(format!("{DEST_EXISTS_MARKER}: {to}"));
+            }
+            other => other,
+        }
+    } else {
+        #[cfg(test)]
+        let renamed = if move_hook::denied("the rename") {
+            Err(std::io::Error::from(std::io::ErrorKind::CrossesDevices))
+        } else {
+            tokio::fs::rename(&from, &to).await
+        };
+        #[cfg(not(test))]
+        let renamed = tokio::fs::rename(&from, &to).await;
+        renamed
+    };
+    match renamed {
         Ok(()) => Ok(()),
         // FUSE MTP (gvfs) ↔ disk, bind mounts, etc.: rename is EXDEV.
         // Live case: phone path under /run/user/.../gvfs/mtp:host=... → $HOME.
         Err(e) if is_cross_device_rename_error(&e) => {
-            copy_then_delete_local(std::path::Path::new(&from), std::path::Path::new(&to))
-                .await
-                .map_err(|msg| format!("Failed to rename (cross-device fallback): {}", msg))?;
+            copy_then_delete_local(
+                std::path::Path::new(&from),
+                std::path::Path::new(&to),
+                LocalPublish::for_overwrite(overwrite),
+            )
+            .await
+            .map_err(|msg| format!("Failed to rename (cross-device fallback): {}", msg))?;
             Ok(())
         }
         Err(e) => Err(format!("Failed to rename: {}", e)),
@@ -10117,6 +11230,7 @@ async fn copy_local_file_admitted(
                     NestedLinks::Skip,
                     Some(&cancel),
                     publish,
+                    None,
                 ))
                 .map_err(crate::sync::IpcError::from)
         } else {
@@ -10352,6 +11466,368 @@ type InheritedAccess = Option<macos_acl::Acl>;
 #[cfg(not(target_os = "macos"))]
 type InheritedAccess = ();
 
+/// The DACL of a file, a folder or a link on Windows, read and written whole
+/// through a handle as the self-relative security descriptor the kernel
+/// returns, never parsed.
+#[cfg(windows)]
+mod windows_dacl {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::BOOL;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Security::{
+        GetKernelObjectSecurity, GetSecurityDescriptorControl, GetSecurityDescriptorDacl,
+        SetKernelObjectSecurity, SetSecurityDescriptorControl, ACL, DACL_SECURITY_INFORMATION,
+        PSECURITY_DESCRIPTOR, SE_DACL_AUTO_INHERITED, SE_DACL_AUTO_INHERIT_REQ, SE_DACL_PROTECTED,
+    };
+
+    const READ_CONTROL: u32 = 0x0002_0000;
+    const WRITE_DAC: u32 = 0x0004_0000;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    /// Opens a folder as well as a file.
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    /// Opens a link itself, never what it points to.
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+    fn open(path: &std::path::Path, access: u32, link: bool) -> std::io::Result<std::fs::File> {
+        let mut flags = FILE_FLAG_BACKUP_SEMANTICS;
+        if link {
+            flags |= FILE_FLAG_OPEN_REPARSE_POINT;
+        }
+        std::fs::OpenOptions::new()
+            .access_mode(access)
+            .custom_flags(flags)
+            .open(path)
+    }
+
+    /// The security descriptor of `file` with its DACL only, in a buffer
+    /// aligned for it (`u64`), and its length in bytes.
+    fn read(file: &std::fs::File) -> std::io::Result<(Vec<u64>, usize)> {
+        let handle = HANDLE(file.as_raw_handle());
+        let mut needed = 0u32;
+        // SAFETY: a size query: no buffer, length 0; `needed` is writable.
+        // It fails with ERROR_INSUFFICIENT_BUFFER and sets `needed`.
+        let _ = unsafe {
+            GetKernelObjectSecurity(
+                handle,
+                DACL_SECURITY_INFORMATION.0,
+                PSECURITY_DESCRIPTOR(std::ptr::null_mut()),
+                0,
+                &mut needed,
+            )
+        };
+        if needed == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut buffer = vec![0u64; (needed as usize).div_ceil(8)];
+        // SAFETY: `buffer` is writable for at least `needed` bytes and
+        // aligned for a security descriptor; `handle` is open for the call.
+        unsafe {
+            GetKernelObjectSecurity(
+                handle,
+                DACL_SECURITY_INFORMATION.0,
+                PSECURITY_DESCRIPTOR(buffer.as_mut_ptr().cast()),
+                needed,
+                &mut needed,
+            )
+        }
+        .map_err(std::io::Error::from)?;
+        Ok((buffer, needed as usize))
+    }
+
+    /// What decides the access an entry gives and hands down: its DACL as
+    /// stored (its entries in order, each with its inherited mark; `None`
+    /// where it has none, an empty `Some` for a null one), whether it is
+    /// protected from what its folder hands down, and whether it is marked
+    /// auto-inherited. That mark decides what a new entry made in a folder
+    /// inherits: without it, Windows gives the new entry copies of the
+    /// folder's inheritable entries as its own, not marked inherited (seen
+    /// on CI, #1666). The descriptor's other control bits are not compared.
+    type Access = (Option<Vec<u8>>, bool, bool);
+
+    fn access(descriptor: &(Vec<u64>, usize)) -> std::io::Result<Access> {
+        let held = PSECURITY_DESCRIPTOR(descriptor.0.as_ptr().cast_mut().cast());
+        let mut present = BOOL(0);
+        let mut defaulted = BOOL(0);
+        let mut list: *mut ACL = std::ptr::null_mut();
+        // SAFETY: `held` is the self-relative descriptor the kernel wrote
+        // in `descriptor.0`, alive for this call; the outputs are writable.
+        unsafe { GetSecurityDescriptorDacl(held, &mut present, &mut list, &mut defaulted) }
+            .map_err(std::io::Error::from)?;
+        let mut control = 0u16;
+        let mut revision = 0u32;
+        // SAFETY: as above.
+        unsafe { GetSecurityDescriptorControl(held, &mut control, &mut revision) }
+            .map_err(std::io::Error::from)?;
+        let list = if !present.as_bool() {
+            None
+        } else if list.is_null() {
+            Some(Vec::new())
+        } else {
+            // SAFETY: `list` points into `descriptor.0`, at a DACL the
+            // kernel wrote whole there, `AclSize` bytes long.
+            let size = usize::from(unsafe { (*list).AclSize });
+            // SAFETY: as above: `size` bytes from `list` are in the buffer.
+            Some(unsafe { std::slice::from_raw_parts(list.cast::<u8>(), size) }.to_vec())
+        };
+        Ok((
+            list,
+            control & SE_DACL_PROTECTED.0 != 0,
+            control & SE_DACL_AUTO_INHERITED.0 != 0,
+        ))
+    }
+
+    /// The access of `path` (a link itself where `link`), as [`Access`].
+    #[cfg(test)]
+    pub(super) fn of(path: &std::path::Path, link: bool) -> std::io::Result<Access> {
+        access(&read(&open(path, READ_CONTROL, link)?)?)
+    }
+
+    /// Gives `staged` (a link itself where `link`, a folder or a link to one
+    /// where `container`) the DACL a new entry of its kind made next to
+    /// `probe_at` has, read from a probe made there (a file or a folder,
+    /// which inherit as a link of that kind does) and removed at once.
+    /// `SetKernelObjectSecurity` stores the list as given, its inherited
+    /// entries still marked inherited, where `SetSecurityInfo` would compute
+    /// them again from the folder `staged` is in now. That set leaves the
+    /// list without its auto-inherited mark (an observed read-back, #1666),
+    /// so where the probe's has it the same list is set a second time with
+    /// the mark and the request for it: whether the system keeps the
+    /// inherited entries given or those the entry holds, after the first
+    /// set they are the same, the probe's. Read back: a list, a protection
+    /// or a mark that does not read as the probe's is an error, never
+    /// published (see [`Access`] for what is compared).
+    pub(super) fn take_from_probe(
+        staged: &std::path::Path,
+        link: bool,
+        container: bool,
+        probe_at: &std::path::Path,
+    ) -> std::io::Result<()> {
+        let probe = super::local_copy_temp(probe_at);
+        let wanted = if container {
+            std::fs::create_dir(&probe)?;
+            let read = open(&probe, READ_CONTROL, false).and_then(|folder| read(&folder));
+            let removed = std::fs::remove_dir(&probe);
+            let read = read?;
+            removed?;
+            read
+        } else {
+            // Removed only once made here: a name taken first is not ours.
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .access_mode(GENERIC_WRITE | READ_CONTROL)
+                .open(&probe)?;
+            let read = read(&file);
+            drop(file);
+            let removed = std::fs::remove_file(&probe);
+            let read = read?;
+            removed?;
+            read
+        };
+        let target = open(staged, READ_CONTROL | WRITE_DAC, link)?;
+        let mut given = wanted.0.clone();
+        // SAFETY: `given` holds the self-relative descriptor the kernel
+        // returned for the probe; `target` is open with WRITE_DAC.
+        unsafe {
+            SetKernelObjectSecurity(
+                HANDLE(target.as_raw_handle()),
+                DACL_SECURITY_INFORMATION,
+                PSECURITY_DESCRIPTOR(given.as_mut_ptr().cast()),
+            )
+        }
+        .map_err(std::io::Error::from)?;
+        let wanted_access = access(&wanted)?;
+        if wanted_access.2 {
+            let marked = SE_DACL_AUTO_INHERIT_REQ | SE_DACL_AUTO_INHERITED;
+            // SAFETY: `given` is the probe's self-relative descriptor, owned
+            // and writable here; only its control bits change.
+            unsafe {
+                SetSecurityDescriptorControl(
+                    PSECURITY_DESCRIPTOR(given.as_mut_ptr().cast()),
+                    marked,
+                    marked,
+                )
+            }
+            .map_err(std::io::Error::from)?;
+            // SAFETY: as for the first set: `given` is a valid self-relative
+            // descriptor and `target` is open with WRITE_DAC.
+            unsafe {
+                SetKernelObjectSecurity(
+                    HANDLE(target.as_raw_handle()),
+                    DACL_SECURITY_INFORMATION,
+                    PSECURITY_DESCRIPTOR(given.as_mut_ptr().cast()),
+                )
+            }
+            .map_err(std::io::Error::from)?;
+        }
+        if access(&read(&target)?)? != wanted_access {
+            return Err(std::io::Error::other(
+                "its access list does not read back as the one an entry made at its destination has",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// The POSIX ACLs of a file or folder on Linux, read and written whole as
+/// the extended attributes the kernel keeps them in, never parsed: the
+/// lists a new entry takes where it is made are read from a probe made
+/// there, and given as they are.
+#[cfg(target_os = "linux")]
+mod linux_acl {
+    use std::ffi::CStr;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::PermissionsExt;
+
+    const ACCESS: &CStr = c"system.posix_acl_access";
+    const DEFAULT: &CStr = c"system.posix_acl_default";
+
+    /// The list `name` of `file`, `None` when it has none or its file
+    /// system keeps none.
+    fn get(file: &std::fs::File, name: &CStr) -> std::io::Result<Option<Vec<u8>>> {
+        let absent = |error: &std::io::Error| {
+            matches!(error.raw_os_error(), Some(libc::ENODATA | libc::EOPNOTSUPP))
+        };
+        loop {
+            // SAFETY: `file` owns the descriptor and `name` is NUL-terminated;
+            // a null buffer of size 0 asks only for the size.
+            let size = unsafe {
+                libc::fgetxattr(file.as_raw_fd(), name.as_ptr(), std::ptr::null_mut(), 0)
+            };
+            if size < 0 {
+                let error = std::io::Error::last_os_error();
+                return if absent(&error) { Ok(None) } else { Err(error) };
+            }
+            let mut value = vec![0u8; size as usize];
+            // SAFETY: as above, with a writable buffer of `value.len()` bytes.
+            let read = unsafe {
+                libc::fgetxattr(
+                    file.as_raw_fd(),
+                    name.as_ptr(),
+                    value.as_mut_ptr().cast(),
+                    value.len(),
+                )
+            };
+            if read < 0 {
+                let error = std::io::Error::last_os_error();
+                match error.raw_os_error() {
+                    // Grown since its size was read: asked again.
+                    Some(libc::ERANGE) => continue,
+                    _ if absent(&error) => return Ok(None),
+                    _ => return Err(error),
+                }
+            }
+            value.truncate(read as usize);
+            return Ok(Some(value));
+        }
+    }
+
+    /// Gives `file` the list `name` as `value`, or none: `false` when there
+    /// was nothing to remove (none there, or a file system that keeps none),
+    /// so nothing changed.
+    fn put(file: &std::fs::File, name: &CStr, value: Option<&[u8]>) -> std::io::Result<bool> {
+        let done = match value {
+            // SAFETY: `file` owns the descriptor, `name` is NUL-terminated,
+            // and `value` is a readable buffer of its length.
+            Some(value) => unsafe {
+                libc::fsetxattr(
+                    file.as_raw_fd(),
+                    name.as_ptr(),
+                    value.as_ptr().cast(),
+                    value.len(),
+                    0,
+                )
+            },
+            // SAFETY: `file` owns the descriptor and `name` is NUL-terminated.
+            None => unsafe { libc::fremovexattr(file.as_raw_fd(), name.as_ptr()) },
+        };
+        if done == 0 {
+            return Ok(true);
+        }
+        let error = std::io::Error::last_os_error();
+        match (value, error.raw_os_error()) {
+            (None, Some(libc::ENODATA | libc::EOPNOTSUPP)) => Ok(false),
+            _ => Err(error),
+        }
+    }
+
+    /// Gives `target`, a file or a folder of a move's copy, what a new one
+    /// made next to `probe_at` has there, read from a probe made there and
+    /// removed at once: a file its access list, made as the copy makes its
+    /// temporary (new, 0600), then its own mode again (the one the copy set,
+    /// which sets the list's owner, mask and other entries, as `fchmod` does
+    /// on a file made there); a folder its access and default lists and its
+    /// mode, made as `create_dir` makes one (0777, masked there). Both also
+    /// the group a new entry gets there (a setgid folder's own), which the
+    /// copy never sets; one that cannot be given is an error. The mode is
+    /// set only where the group or a list changed or a folder's differs:
+    /// where the file system keeps no ACL (FAT, most FUSE mounts) nothing
+    /// is changed.
+    pub(super) fn take_from_probe(
+        target: &std::fs::File,
+        is_dir: bool,
+        probe_at: &std::path::Path,
+    ) -> std::io::Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let probe = super::local_copy_temp(probe_at);
+        // The group goes first: a change of group clears the set-id bits,
+        // which the mode set after it gives back.
+        let regroup = |gid: u32| -> std::io::Result<bool> {
+            if target.metadata()?.gid() == gid {
+                return Ok(false);
+            }
+            std::os::unix::fs::fchown(target, None, Some(gid))?;
+            Ok(true)
+        };
+        if is_dir {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new().mode(0o777).create(&probe)?;
+            let read = std::fs::File::open(&probe).and_then(|folder| {
+                let meta = folder.metadata()?;
+                Ok((
+                    get(&folder, ACCESS)?,
+                    get(&folder, DEFAULT)?,
+                    meta.permissions().mode() & 0o7777,
+                    meta.gid(),
+                ))
+            });
+            let removed = std::fs::remove_dir(&probe);
+            let (access, default, mode, gid) = read?;
+            removed?;
+            let current = target.metadata()?.permissions().mode() & 0o7777;
+            let regrouped = regroup(gid)?;
+            let changed = put(target, ACCESS, access.as_deref())? || regrouped;
+            let changed = put(target, DEFAULT, default.as_deref())? || changed;
+            if changed || current != mode {
+                target.set_permissions(std::fs::Permissions::from_mode(mode))?;
+            }
+            Ok(())
+        } else {
+            use std::os::unix::fs::OpenOptionsExt;
+            let mode = target.metadata()?.permissions().mode() & 0o7777;
+            #[cfg(test)]
+            super::move_hook::at("before the probe", &probe);
+            // Removed only once made here: a name taken first is not ours.
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&probe)?;
+            let read = get(&file, ACCESS).and_then(|access| Ok((access, file.metadata()?.gid())));
+            drop(file);
+            let removed = std::fs::remove_file(&probe);
+            let (access, gid) = read?;
+            removed?;
+            let regrouped = regroup(gid)?;
+            if put(target, ACCESS, access.as_deref())? || regrouped {
+                target.set_permissions(std::fs::Permissions::from_mode(mode))?;
+            }
+            Ok(())
+        }
+    }
+}
+
 /// The extended ACL of a file (`<sys/acl.h>`; not in the `libc` crate).
 #[cfg(target_os = "macos")]
 mod macos_acl {
@@ -10487,9 +11963,11 @@ mod macos_acl {
     /// staged (`copyfile_security` in Apple's copyfile.c): the source's own entries,
     /// then the entries a new file next to the destination inherits
     /// (`inherits`). Read back: an entry that did not take is an error, never
-    /// a copy wider than its source (`copyfile` only logs it).
+    /// a copy wider than its source (`copyfile` only logs it). With no
+    /// `source` (a folder a move made, as `create_dir` there would), only
+    /// the inherited entries.
     pub(super) fn copy_from(
-        source: &std::fs::File,
+        source: Option<&std::fs::File>,
         target: &std::fs::File,
         inherits: Option<Acl>,
     ) -> std::io::Result<()> {
@@ -10499,7 +11977,11 @@ mod macos_acl {
             return Err(std::io::Error::last_os_error());
         }
         let mut merged = Acl(empty);
-        append(&mut merged, read(source)?.as_ref(), false)?;
+        let own = match source {
+            Some(source) => read(source)?,
+            None => None,
+        };
+        append(&mut merged, own.as_ref(), false)?;
         append(&mut merged, inherits.as_ref(), true)?;
         let mut first: AclEntryT = std::ptr::null_mut();
         // SAFETY: a live ACL and a writable entry pointer.
@@ -10551,6 +12033,20 @@ mod macos_acl {
         let inherited = read(&file);
         drop(file);
         let removed = std::fs::remove_file(&probe);
+        let inherited = inherited?;
+        removed?;
+        Ok(inherited)
+    }
+
+    /// [`inherited_by_a_new_file`] for a folder: the entries a new folder
+    /// made next to `to` inherits (those marked for folders), read from a
+    /// probe folder made there, empty, and removed at once.
+    pub(super) fn inherited_by_a_new_folder(to: &std::path::Path) -> std::io::Result<Option<Acl>> {
+        use std::os::unix::fs::DirBuilderExt;
+        let probe = super::local_copy_temp(to);
+        std::fs::DirBuilder::new().mode(0o700).create(&probe)?;
+        let inherited = std::fs::File::open(&probe).and_then(|folder| read(&folder));
+        let removed = std::fs::remove_dir(&probe);
         let inherited = inherited?;
         removed?;
         Ok(inherited)
@@ -10884,50 +12380,10 @@ pub(crate) fn rename_no_replace(
     temp: &std::path::Path,
     to: &std::path::Path,
 ) -> std::io::Result<()> {
-    #[cfg(test)]
-    let unsupported = NEITHER_NO_REPLACE_NOR_LINK.with(std::cell::Cell::get);
-    #[cfg(not(test))]
-    let unsupported = false;
-    #[cfg(target_os = "linux")]
-    if !unsupported {
-        use std::os::unix::ffi::OsStrExt;
-        let source = std::ffi::CString::new(temp.as_os_str().as_bytes())?;
-        let target = std::ffi::CString::new(to.as_os_str().as_bytes())?;
-        // SAFETY: both NUL-terminated paths live for the syscall.
-        let result = unsafe {
-            libc::renameat2(
-                libc::AT_FDCWD,
-                source.as_ptr(),
-                libc::AT_FDCWD,
-                target.as_ptr(),
-                libc::RENAME_NOREPLACE,
-            )
-        };
-        if result == 0 {
-            return Ok(());
-        }
-        let error = std::io::Error::last_os_error();
-        if !matches!(error.raw_os_error(), Some(libc::EINVAL | libc::ENOSYS)) {
-            return Err(error);
-        }
+    if let Some(renamed) = native_rename_no_replace(temp, to) {
+        return renamed;
     }
-    #[cfg(target_os = "macos")]
-    if !unsupported {
-        use std::os::unix::ffi::OsStrExt;
-        let source = std::ffi::CString::new(temp.as_os_str().as_bytes())?;
-        let target = std::ffi::CString::new(to.as_os_str().as_bytes())?;
-        // SAFETY: both NUL-terminated paths live for the call.
-        let result =
-            unsafe { libc::renamex_np(source.as_ptr(), target.as_ptr(), libc::RENAME_EXCL) };
-        if result == 0 {
-            return Ok(());
-        }
-        let error = std::io::Error::last_os_error();
-        if !matches!(error.raw_os_error(), Some(libc::EINVAL | libc::ENOTSUP)) {
-            return Err(error);
-        }
-    }
-    let linked = if unsupported {
+    let linked = if no_hard_links() {
         Err(std::io::Error::from_raw_os_error(libc::EPERM))
     } else {
         std::fs::hard_link(temp, to)
@@ -10939,16 +12395,7 @@ pub(crate) fn rename_no_replace(
             }
             Ok(())
         }
-        // link(2): EPERM where the filesystem has no hard links (FAT, exFAT),
-        // ENOTSUP / EOPNOTSUPP / ENOSYS from macOS volumes, SMB and FUSE.
-        Err(e)
-            if e.raw_os_error().is_some_and(|code| {
-                code == libc::EPERM
-                    || code == libc::ENOTSUP
-                    || code == libc::EOPNOTSUPP
-                    || code == libc::ENOSYS
-            }) =>
-        {
+        Err(e) if is_no_hard_link_error(&e) => {
             #[cfg(test)]
             if let Some(meanwhile) = WHERE_NEITHER_STEP_EXISTS.with(|hook| hook.borrow_mut().take())
             {
@@ -10958,6 +12405,753 @@ pub(crate) fn rename_no_replace(
         }
         Err(e) => Err(e),
     }
+}
+
+/// The rename that refuses an existing name, where the volume has it:
+/// `None` where it does not, and the caller takes the hard link.
+#[cfg(not(windows))]
+fn native_rename_no_replace(
+    from: &std::path::Path,
+    to: &std::path::Path,
+) -> Option<std::io::Result<()>> {
+    #[cfg(test)]
+    let unsupported = NEITHER_NO_REPLACE_NOR_LINK.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    let unsupported = false;
+    #[cfg(test)]
+    let native = !unsupported && !ONLY_HARD_LINKS.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    let native = !unsupported;
+    #[cfg(target_os = "linux")]
+    if native {
+        let (source, target) = match c_paths(from, to) {
+            Ok(paths) => paths,
+            Err(e) => return Some(Err(e)),
+        };
+        // SAFETY: both NUL-terminated paths live for the syscall.
+        let result = unsafe {
+            libc::renameat2(
+                libc::AT_FDCWD,
+                source.as_ptr(),
+                libc::AT_FDCWD,
+                target.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            )
+        };
+        if result == 0 {
+            return Some(Ok(()));
+        }
+        let error = std::io::Error::last_os_error();
+        if !matches!(error.raw_os_error(), Some(libc::EINVAL | libc::ENOSYS)) {
+            return Some(Err(error));
+        }
+    }
+    #[cfg(target_os = "macos")]
+    if native {
+        let (source, target) = match c_paths(from, to) {
+            Ok(paths) => paths,
+            Err(e) => return Some(Err(e)),
+        };
+        // SAFETY: both NUL-terminated paths live for the call.
+        let result =
+            unsafe { libc::renamex_np(source.as_ptr(), target.as_ptr(), libc::RENAME_EXCL) };
+        if result == 0 {
+            return Some(Ok(()));
+        }
+        let error = std::io::Error::last_os_error();
+        if !matches!(error.raw_os_error(), Some(libc::EINVAL | libc::ENOTSUP)) {
+            return Some(Err(error));
+        }
+    }
+    None
+}
+
+/// `from` and `to` as C strings, for the rename calls.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn c_paths(
+    from: &std::path::Path,
+    to: &std::path::Path,
+) -> std::io::Result<(std::ffi::CString, std::ffi::CString)> {
+    use std::os::unix::ffi::OsStrExt;
+    Ok((
+        std::ffi::CString::new(from.as_os_str().as_bytes())?,
+        std::ffi::CString::new(to.as_os_str().as_bytes())?,
+    ))
+}
+
+/// Whether the volume under a test has no hard links.
+#[cfg(all(test, not(windows)))]
+fn no_hard_links() -> bool {
+    NEITHER_NO_REPLACE_NOR_LINK.with(std::cell::Cell::get)
+}
+
+#[cfg(all(not(test), not(windows)))]
+const fn no_hard_links() -> bool {
+    false
+}
+
+/// The rename without overwrite of a move the user asked for, `from` to
+/// `to` on one volume. Where the volume has the rename that refuses an
+/// existing name, that rename. Where it has only hard links, the link to
+/// `to` refuses an existing name the same way, but leaves the old name to
+/// remove, and by then another entry may stand at `from` (a download
+/// published there): removing that name would delete it. So `from` is first
+/// renamed, as whatever is there at that instant, into a private folder
+/// beside it, where nothing else can name it, linked to `to` from there and
+/// removed there. If `to` refuses it (taken, another volume), it goes back
+/// to `from` without replacing, and the caller reads the refusal as before;
+/// if it cannot go back, it stays in the folder, which is kept and named in
+/// an error of its own type ([`SourceSetAside`]) that ends the move. Where no hard link can be made (a folder, a
+/// volume with neither step) that is known before anything moves, with a
+/// probe link beside the source, and the caller's check alone stays, as
+/// before: the plain rename, with no private folder and no extra rename
+/// (which a folder without write permission, or a FUSE mount without
+/// renames across folders, would refuse). The set-aside is recorded first
+/// ([`SetAsideRecord`]): a process killed between the set-aside and the
+/// unlink leaves the file in the private folder with its record, and the
+/// next move from that folder (`rename_local_file`, before it reads `from`)
+/// puts it back, or only drops its second name once it is linked at `to`
+/// ([`restore_set_aside`]). Declared limit:
+/// where the claims take no lock (every platform but Linux, and network
+/// shares on Linux) that is not done, and the record names the file's
+/// origin for whoever moves it back by hand.
+#[cfg(not(windows))]
+pub(crate) fn move_no_replace(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    if let Some(renamed) = native_rename_no_replace(from, to) {
+        return renamed;
+    }
+    let parent = match from.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => std::path::Path::new("."),
+    };
+    if !hard_link_possible(from, parent)? {
+        return std::fs::rename(from, to);
+    }
+    let folder = private_folder_beside(parent)?;
+    let aside = folder.join("1");
+    let record = match SetAsideRecord::write(&aside, parent, from, Some(to)) {
+        Ok(record) => record,
+        Err(e) => {
+            let _ = std::fs::remove_dir(&folder);
+            return Err(e);
+        }
+    };
+    if let Err(e) = std::fs::rename(from, &aside) {
+        record.discard();
+        let _ = std::fs::remove_dir(&folder);
+        return Err(e);
+    }
+    #[cfg(test)]
+    move_hook::at("after the set-aside", from);
+    #[cfg(test)]
+    let linked = if move_hook::denied("the link") {
+        Err(std::io::Error::from_raw_os_error(libc::EXDEV))
+    } else {
+        std::fs::hard_link(&aside, to)
+    };
+    #[cfg(not(test))]
+    let linked = std::fs::hard_link(&aside, to);
+    match linked {
+        Ok(()) => {
+            // Said before anything acts on the link: a recovery drops the
+            // held name only for a record that says this move made it (a
+            // stop before the mark puts the source back, and the file then
+            // has both names: nothing is lost).
+            if let Err(e) = record.mark_linked() {
+                warn!(
+                    "Moved to {}, but the record of the source set aside at {} could not say so: {e}",
+                    to.display(),
+                    aside.display()
+                );
+            }
+            #[cfg(test)]
+            move_hook::at("after the link", from);
+            #[cfg(test)]
+            let unlinked = if move_hook::denied("the unlink") {
+                Err(std::io::Error::from_raw_os_error(libc::EACCES))
+            } else {
+                std::fs::remove_file(&aside)
+            };
+            #[cfg(not(test))]
+            let unlinked = std::fs::remove_file(&aside);
+            match unlinked {
+                Ok(()) => {
+                    record.discard();
+                    let _ = std::fs::remove_dir(&folder);
+                }
+                Err(e) => {
+                    record.keep();
+                    warn!(
+                        "Moved to {}, but a second name of the file is left at {}: {}",
+                        to.display(),
+                        aside.display(),
+                        e
+                    )
+                }
+            }
+            Ok(())
+        }
+        // Refused at `to` (taken, another volume, anything else): the source
+        // goes back only with the rename that refuses an existing name, never
+        // with one that replaces; one that cannot go back is kept, and the
+        // error says so in its type, read before anything else the caller
+        // does with the error (a cross-device copy would take whatever is
+        // at `from` now).
+        Err(refused) => match rename_no_replace(&aside, from) {
+            Ok(()) => {
+                record.discard();
+                let _ = std::fs::remove_dir(&folder);
+                Err(refused)
+            }
+            Err(_) => {
+                record.keep();
+                Err(std::io::Error::other(SourceSetAside {
+                    refused,
+                    kept: aside,
+                }))
+            }
+        },
+    }
+}
+
+/// What [`move_no_replace`] returns when the source it set aside could not
+/// go back to its name: the move is over, and the source is at `kept`.
+#[derive(Debug)]
+#[cfg_attr(windows, allow(dead_code))]
+struct SourceSetAside {
+    refused: std::io::Error,
+    kept: PathBuf,
+}
+
+impl std::fmt::Display for SourceSetAside {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}; the source was set aside and could not go back to its name: it is kept at {}",
+            self.refused,
+            self.kept.display()
+        )
+    }
+}
+
+impl std::error::Error for SourceSetAside {}
+
+fn is_source_set_aside(error: &std::io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|inner| inner.is::<SourceSetAside>())
+}
+
+#[cfg(windows)]
+pub(crate) fn move_no_replace(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    rename_no_replace(from, to)
+}
+
+/// Whether `from` can take a hard link on its volume, asked with a link at
+/// a new name beside it, removed at once: `false` for a folder and where the
+/// volume has none, an error for anything else the link meets. Only on a
+/// volume without the native no-replace rename. The probe is a file of the
+/// private prefix, so a watched folder sees it come and go (one change, or a
+/// rescan where the backend does not type its removal); a probe that cannot
+/// be removed is warned, a second name of the file left beside it.
+#[cfg(not(windows))]
+fn hard_link_possible(from: &std::path::Path, parent: &std::path::Path) -> std::io::Result<bool> {
+    if std::fs::symlink_metadata(from)?.is_dir() {
+        return Ok(false);
+    }
+    static PROBES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    loop {
+        let probe = parent.join(format!(
+            "{}probe-{}-{}",
+            MovePreparation::DIR_PREFIX,
+            std::process::id(),
+            PROBES.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let linked = if no_hard_links() {
+            Err(std::io::Error::from_raw_os_error(libc::EPERM))
+        } else {
+            std::fs::hard_link(from, &probe)
+        };
+        match linked {
+            Ok(()) => {
+                if let Err(e) = std::fs::remove_file(&probe) {
+                    warn!(
+                        "A second name of {} is left at {}: {}",
+                        from.display(),
+                        probe.display(),
+                        e
+                    );
+                }
+                return Ok(true);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) if is_no_hard_link_error(&e) => return Ok(false),
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// link(2): EPERM where the filesystem has no hard links (FAT, exFAT),
+/// ENOTSUP / EOPNOTSUPP / ENOSYS from macOS volumes, SMB and FUSE.
+#[cfg(not(windows))]
+fn is_no_hard_link_error(e: &std::io::Error) -> bool {
+    e.raw_os_error().is_some_and(|code| {
+        code == libc::EPERM
+            || code == libc::ENOTSUP
+            || code == libc::EOPNOTSUPP
+            || code == libc::ENOSYS
+    })
+}
+
+/// A new private folder in `parent` for what a move sets aside there: 0700
+/// from its creation and, on macOS, without the ACL entries it inherits,
+/// which are evaluated before the mode (removed while it is empty, and the
+/// folder refused when they cannot be), so an entry set aside is never
+/// reachable by an account its own folder kept out. It is not removed on
+/// drop: its user removes it with `remove_dir`, once it is empty.
+fn private_folder_beside(parent: &std::path::Path) -> std::io::Result<PathBuf> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(MovePreparation::DIR_PREFIX);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    let folder = builder.tempdir_in(parent)?.keep();
+    #[cfg(target_os = "macos")]
+    if let Err(e) = std::fs::File::open(&folder).and_then(|open| crate::macos_acl::clear(&open)) {
+        let _ = std::fs::remove_dir(&folder);
+        return Err(e);
+    }
+    Ok(folder)
+}
+
+/// The record of an entry a move sets aside at `aside` in its private folder
+/// ([`private_folder_beside`] of `parent`), whose name is a number: `aside`
+/// with `.origin` added, holding a fixed first line ([`Self::MAGIC`]), then
+/// three fields each ended by a NUL (no path holds one, and a record cut
+/// short has no last NUL): the identity of the private folder it was made
+/// in (device and inode on Unix), the name the entry came from relative to
+/// `parent`, and, for a move on one volume, the absolute name it is going
+/// to (empty otherwise); a fourth, `linked`, is appended once that move has
+/// linked the entry there ([`Self::mark_linked`]). The first line, the number, the folder's identity
+/// and the last NUL together tell a record from a user's file of that name
+/// in a move's prepared copy, which has the same prefix, or from one copied
+/// in from another folder; the origin is put back only below the folder the
+/// record was found beside, never at a name read whole from the file. It is
+/// made, synced and named before the entry moves, and claimed by the move
+/// for as long as it handles the entry ([`temp_claim`]); it goes once the
+/// entry has left the folder. A process that stops in between (killed, a
+/// crash) leaves the entry with its record, no longer claimed, and the next
+/// move from the same folder puts the entry back at its name
+/// ([`restore_set_aside`]). The tests stop the process with a panic; what a
+/// power cut leaves depends on the file system, and is not claimed here.
+struct SetAsideRecord {
+    path: PathBuf,
+    claim: crate::providers::atomic_write::temp_claim::Claimed,
+}
+
+impl SetAsideRecord {
+    const SUFFIX: &'static str = ".origin";
+    const MAGIC: &'static [u8] = b"aeroftp set-aside record 2\n";
+
+    fn path_for(aside: &std::path::Path) -> PathBuf {
+        let mut name = aside.as_os_str().to_os_string();
+        name.push(Self::SUFFIX);
+        PathBuf::from(name)
+    }
+
+    /// The identity of the private folder `area`, as a record holds it.
+    fn area_identity(area: &std::path::Path) -> std::io::Result<Vec<u8>> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let meta = std::fs::symlink_metadata(area)?;
+            Ok(format!("{}:{}", meta.dev(), meta.ino()).into_bytes())
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = area;
+            Ok(Vec::new())
+        }
+    }
+
+    /// `origin` relative to `parent`, as only plain names: anything else
+    /// (a `..`, a root) cannot be recorded, and the entry is not set aside.
+    fn origin_below(
+        parent: &std::path::Path,
+        origin: &std::path::Path,
+    ) -> std::io::Result<PathBuf> {
+        let relative = match origin.strip_prefix(parent) {
+            Ok(relative) => relative,
+            Err(_) if parent == std::path::Path::new(".") && origin.is_relative() => origin,
+            Err(_) => {
+                return Err(std::io::Error::other(format!(
+                    "{} is not below {}",
+                    origin.display(),
+                    parent.display()
+                )))
+            }
+        };
+        let plain = relative.components().count() > 0
+            && relative
+                .components()
+                .all(|part| matches!(part, std::path::Component::Normal(_)));
+        if !plain {
+            return Err(std::io::Error::other(format!(
+                "{} is not a plain name below {}",
+                origin.display(),
+                parent.display()
+            )));
+        }
+        Ok(relative.to_path_buf())
+    }
+
+    fn write(
+        aside: &std::path::Path,
+        parent: &std::path::Path,
+        origin: &std::path::Path,
+        going_to: Option<&std::path::Path>,
+    ) -> std::io::Result<Self> {
+        use std::io::Write;
+        let area = aside
+            .parent()
+            .ok_or_else(|| std::io::Error::other("a set-aside name has a folder"))?;
+        let mut bytes = Self::MAGIC.to_vec();
+        bytes.extend_from_slice(&Self::area_identity(area)?);
+        bytes.push(0);
+        bytes.extend_from_slice(
+            Self::origin_below(parent, origin)?
+                .as_os_str()
+                .as_encoded_bytes(),
+        );
+        bytes.push(0);
+        if let Some(going_to) = going_to {
+            bytes.extend_from_slice(
+                std::path::absolute(going_to)?
+                    .as_os_str()
+                    .as_encoded_bytes(),
+            );
+        }
+        bytes.push(0);
+        let path = Self::path_for(aside);
+        let claim = crate::providers::atomic_write::temp_claim::create(&path)?;
+        let written = (|| {
+            let mut file = claim.file();
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            #[cfg(unix)]
+            std::fs::File::open(area)?.sync_all()?;
+            Ok(())
+        })();
+        let record = Self { path, claim };
+        match written {
+            Ok(()) => Ok(record),
+            Err(e) => {
+                record.discard();
+                Err(e)
+            }
+        }
+    }
+
+    /// What [`Self::mark_linked`] appends, the field and its NUL in one
+    /// write: the move on one volume linked the entry at its destination
+    /// itself. Only the moves that link (every platform but Windows) write it.
+    #[cfg(not(windows))]
+    const LINKED: &'static [u8] = b"linked\0";
+
+    /// The entry is now also at the destination the record names, by the
+    /// link this move made: said in the record, synced, before the entry
+    /// leaves the folder. Only a record that says so lets the recovery drop
+    /// the entry as a second name: a link to the same file made there by
+    /// someone else does not prove the move published it.
+    #[cfg(not(windows))]
+    fn mark_linked(&self) -> std::io::Result<()> {
+        use std::io::Write;
+        let mut file = self.claim.file();
+        file.write_all(Self::LINKED)?;
+        file.sync_all()
+    }
+
+    /// The entry left the folder: its record goes, while still claimed.
+    fn discard(self) {
+        let _ = std::fs::remove_file(&self.path);
+        drop(self.claim);
+    }
+
+    /// The entry stays in the folder: its record stays beside it, no longer
+    /// claimed, so a later move from that folder may put it back.
+    fn keep(self) {
+        drop(self.claim);
+    }
+}
+
+/// Puts back the entries a move set aside beside `parent` and left behind
+/// when it stopped before handling them: each one whose record
+/// ([`SetAsideRecord`]) no process still claims. Only a private folder of
+/// this account (owner-only, not a link) is read, and only a record that
+/// names that very folder; the origin is rebuilt below `parent`, through
+/// folders that are still folders (never a link put in their place). An
+/// entry goes back to its name only with the rename that refuses an
+/// existing one; one whose name was taken since stays with its record,
+/// warned. An entry whose record says the move linked it at the absolute
+/// name it was going to (a move on one volume that stopped after its link)
+/// only loses that second name, and only while the file still has that
+/// one; without the mark (a link there made by someone else) it goes back
+/// to its name like any other. A
+/// record that reads as one but does not hold (another folder, a name
+/// outside `parent`, a relative destination) is kept, warned, and nothing
+/// is moved for it. Where the claims take no lock (every platform but
+/// Linux, and network shares on Linux) nothing can tell a record left
+/// behind from one in use, and nothing is moved: each such entry is
+/// warned, with its record, its origin and the safe way back
+/// ([`set_aside_notice`]); the notices are also returned.
+#[cfg(unix)]
+fn restore_set_aside(parent: &std::path::Path) -> Vec<String> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let me = unsafe { libc::geteuid() };
+    let mut notices = Vec::new();
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return notices;
+    };
+    for entry in entries.flatten() {
+        let area = entry.path();
+        if !entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(MovePreparation::DIR_PREFIX)
+        {
+            continue;
+        }
+        let Ok(area_meta) = std::fs::symlink_metadata(&area) else {
+            continue;
+        };
+        let private = area_meta.is_dir()
+            && area_meta.uid() == me
+            && area_meta.permissions().mode() & 0o077 == 0;
+        if !private {
+            continue;
+        }
+        let area_identity = format!("{}:{}", area_meta.dev(), area_meta.ino()).into_bytes();
+        let Ok(records) = std::fs::read_dir(&area) else {
+            continue;
+        };
+        let mut restored = false;
+        for record in records.flatten() {
+            let name = record.file_name();
+            let Some(number) = name
+                .as_bytes()
+                .strip_suffix(SetAsideRecord::SUFFIX.as_bytes())
+                .filter(|number| !number.is_empty() && number.iter().all(u8::is_ascii_digit))
+            else {
+                continue;
+            };
+            let held = area.join(std::ffi::OsStr::from_bytes(number));
+            let record = record.path();
+            let put_back = || {
+                let ours = std::fs::symlink_metadata(&record)
+                    .is_ok_and(|meta| meta.is_file() && meta.uid() == me);
+                if !ours {
+                    return false;
+                }
+                let Ok(bytes) = std::fs::read(&record) else {
+                    return false;
+                };
+                let Some(fields) = bytes.strip_prefix(SetAsideRecord::MAGIC) else {
+                    // Not a record: a file of that name.
+                    return false;
+                };
+                let kept = |why: &str| {
+                    warn!(
+                        "{} reads as the record of an entry a move set aside, but {why}: it is kept, and nothing is moved for it",
+                        record.display()
+                    );
+                    false
+                };
+                let fields: Vec<&[u8]> = match fields.strip_suffix(&[0]) {
+                    Some(fields) => fields.split(|byte| *byte == 0).collect(),
+                    None => return kept("it is cut short"),
+                };
+                let (identity, origin, going_to, linked) = match fields.as_slice() {
+                    [identity, origin, going_to] => (identity, origin, going_to, false),
+                    [identity, origin, going_to, mark]
+                        if Some(*mark) == SetAsideRecord::LINKED.strip_suffix(&[0]) =>
+                    {
+                        (identity, origin, going_to, true)
+                    }
+                    _ => return kept("it does not hold its fields"),
+                };
+                if *identity != area_identity.as_slice() {
+                    return kept("it was not made in this folder");
+                }
+                let origin = std::path::Path::new(std::ffi::OsStr::from_bytes(origin));
+                let plain = origin.components().count() > 0
+                    && origin
+                        .components()
+                        .all(|part| matches!(part, std::path::Component::Normal(_)));
+                if !plain {
+                    return kept("its origin is not a name below the folder it is in");
+                }
+                let origin = parent.join(origin);
+                // The folders down to the origin are still folders: one
+                // replaced by a link since would put the entry elsewhere.
+                let mut folder = parent.to_path_buf();
+                if let Some(within) = origin.strip_prefix(parent).ok().and_then(|o| o.parent()) {
+                    for part in within.components() {
+                        folder.push(part);
+                        let still = std::fs::symlink_metadata(&folder)
+                            .is_ok_and(|meta| meta.file_type().is_dir());
+                        if !still {
+                            return kept("a folder on the way to its origin is no longer one");
+                        }
+                    }
+                }
+                let going_to = match going_to {
+                    [] => None,
+                    going_to => {
+                        let going_to = PathBuf::from(std::ffi::OsStr::from_bytes(going_to));
+                        if !going_to.is_absolute() {
+                            return kept("the name it was going to is not absolute");
+                        }
+                        Some(going_to)
+                    }
+                };
+                let held_meta = match std::fs::symlink_metadata(&held) {
+                    Ok(meta) => meta,
+                    // The entry left before its record: only the record is left.
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return true,
+                    Err(_) => return false,
+                };
+                // A second name only: the move linked it at the name it was
+                // going to (said in the record), the file has that name,
+                // and it is not the entry held here.
+                let second_name = linked
+                    && held_meta.nlink() >= 2
+                    && going_to.as_ref().is_some_and(|going_to| {
+                        going_to != &held
+                            && std::fs::symlink_metadata(going_to).is_ok_and(|there| {
+                                there.dev() == held_meta.dev() && there.ino() == held_meta.ino()
+                            })
+                    });
+                let done = if second_name {
+                    std::fs::remove_file(&held)
+                } else {
+                    rename_no_replace(&held, &origin)
+                };
+                match done {
+                    Ok(()) => true,
+                    Err(e) => {
+                        warn!(
+                            "{} was set aside by a move that stopped, and could not go back to {}: {e}",
+                            held.display(),
+                            origin.display()
+                        );
+                        false
+                    }
+                }
+            };
+            use crate::providers::atomic_write::temp_claim::{
+                remove_if_abandoned_or_keep, Abandoned,
+            };
+            match remove_if_abandoned_or_keep(&record, put_back) {
+                Ok(Abandoned::Removed) => restored = true,
+                Ok(Abandoned::CannotTell) if std::fs::symlink_metadata(&held).is_ok() => {
+                    let notice = set_aside_notice(&held, &record, parent);
+                    warn!("{notice}");
+                    notices.push(notice);
+                }
+                _ => {}
+            }
+        }
+        if restored {
+            // Only once empty: a move that is still running, or what could
+            // not go back, keeps it.
+            let _ = std::fs::remove_dir(&area);
+        }
+    }
+    notices
+}
+
+/// Windows claims take no lock a later move could test, so nothing can
+/// tell an entry a stopped move left from one a running move holds, and
+/// nothing is put back: each entry beside `parent` that a record names
+/// is warned, with its record, its origin and the safe way back
+/// ([`set_aside_notice`]); the notices are also returned.
+#[cfg(not(unix))]
+fn restore_set_aside(parent: &std::path::Path) -> Vec<String> {
+    let mut notices = Vec::new();
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return notices;
+    };
+    for entry in entries.flatten() {
+        let area = entry.path();
+        let named = entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(MovePreparation::DIR_PREFIX);
+        if !named || !std::fs::symlink_metadata(&area).is_ok_and(|meta| meta.is_dir()) {
+            continue;
+        }
+        let Ok(records) = std::fs::read_dir(&area) else {
+            continue;
+        };
+        for record in records.flatten() {
+            let name = record.file_name();
+            let name = name.to_string_lossy();
+            let Some(number) = name
+                .strip_suffix(SetAsideRecord::SUFFIX)
+                .filter(|number| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
+            else {
+                continue;
+            };
+            let held = area.join(number);
+            let record = record.path();
+            let is_record =
+                std::fs::read(&record).is_ok_and(|bytes| bytes.starts_with(SetAsideRecord::MAGIC));
+            if is_record && std::fs::symlink_metadata(&held).is_ok() {
+                let notice = set_aside_notice(&held, &record, parent);
+                warn!("{notice}");
+                notices.push(notice);
+            }
+        }
+    }
+    notices
+}
+
+/// What the next move from `parent` says about an entry a move set aside
+/// and that is not put back there, because nothing can tell whether the
+/// move that set it aside is still running: the entry, its record, the
+/// origin the record names (read for this message only, nothing is moved
+/// on it), and the safe manual way back, which never overwrites what now
+/// holds the origin.
+fn set_aside_notice(
+    held: &std::path::Path,
+    record: &std::path::Path,
+    parent: &std::path::Path,
+) -> String {
+    let origin = std::fs::read(record)
+        .ok()
+        .and_then(|bytes| {
+            let fields = bytes
+                .strip_prefix(SetAsideRecord::MAGIC)?
+                .strip_suffix(&[0])?;
+            let origin = fields.split(|byte| *byte == 0).nth(1)?;
+            Some(
+                parent
+                    .join(&*String::from_utf8_lossy(origin))
+                    .display()
+                    .to_string(),
+            )
+        })
+        .unwrap_or_else(|| "the name its record holds".to_string());
+    format!(
+        "{} was set aside by a move that did not finish, and is not put back here, because this system cannot tell whether that move is still running. Its record {} names where it came from: {origin}. To recover it once no move from {} is running: if {origin} is free, move the entry back there; if something is there now, keep both and compare them, never overwriting it; then delete the record, and its folder once empty.",
+        held.display(),
+        record.display(),
+        parent.display()
+    )
 }
 
 /// What a copy that must not overwrite meets on a volume with neither atomic
@@ -10993,6 +13187,9 @@ thread_local! {
     /// The filesystem under the test has neither a no-replace rename nor
     /// hard links.
     pub(crate) static NEITHER_NO_REPLACE_NOR_LINK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The filesystem under the test has hard links but no native no-replace
+    /// rename.
+    static ONLY_HARD_LINKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Run once where a publication finds neither atomic step, the moment
     /// another writer can reach the name.
     static WHERE_NEITHER_STEP_EXISTS: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
@@ -11266,7 +13463,7 @@ fn secure_macos_copy(
                 .set_modified(original.modified()?),
         )
         .map_err(|e| std::io::Error::other(format!("its dates could not be copied: {e}")))?;
-    macos_acl::copy_from(source, target, inherits)?;
+    macos_acl::copy_from(Some(source), target, inherits)?;
     let _ = std::os::unix::fs::fchown(target, Some(original.uid()), Some(original.gid()));
     target.set_permissions(permissions.clone())?;
     let held = target.metadata()?.permissions().mode() & 0o7777;
@@ -12565,6 +14762,7 @@ mod native_local_copy_tests {
             NestedLinks::Skip,
             Some(&AtomicBool::new(false)),
             LocalPublish::NoReplace,
+            None,
         )
         .await;
         let error = copied.expect_err("the folder is there");
@@ -12592,6 +14790,7 @@ mod native_local_copy_tests {
             NestedLinks::Skip,
             Some(&AtomicBool::new(false)),
             LocalPublish::NoReplace,
+            None,
         )
         .await;
         NEITHER_NO_REPLACE_NOR_LINK.with(|unsupported| unsupported.set(false));
@@ -12653,18 +14852,316 @@ async fn recreate_link(
     made.map_err(|e| format!("Failed to recreate the link for a cross-device move: {}", e))
 }
 
-async fn copy_dir_recursive(
-    src: &std::path::Path,
-    dst: &std::path::Path,
-    depth: u32,
-    links: NestedLinks,
-) -> Result<(), String> {
-    copy_dir_recursive_cancellable(src, dst, depth, links, None, LocalPublish::Replace).await
+/// What the copy of a cross-device folder move read at its source, before
+/// copying it: the folders it made at the destination, and a stamp of each
+/// file and link. The removal of the source takes only what is still as the
+/// copy read it.
+#[derive(Default)]
+struct MovedSources {
+    dirs: HashSet<PathBuf>,
+    entries: HashMap<PathBuf, SourceStamp>,
 }
 
-/// [`copy_dir_recursive`] that observes `cancel` between entries and copies
-/// each file with [`copy_file_cancellable`] (run on the blocking pool by its
-/// caller, `copy_local_file`).
+/// The identity of a source entry as the copy read it. A file replaced
+/// since (a download publishes by renaming a new file over the name), or
+/// written to, differs in one of these: on Unix its device and inode, and
+/// everywhere its length or its modification or creation time. A platform
+/// that does not report a time leaves it out of the comparison.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SourceStamp {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    created: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    file: (u64, u64),
+}
+
+impl SourceStamp {
+    fn of(meta: &std::fs::Metadata) -> Self {
+        Self {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            created: meta.created().ok(),
+            #[cfg(unix)]
+            file: {
+                use std::os::unix::fs::MetadataExt;
+                (meta.dev(), meta.ino())
+            },
+        }
+    }
+}
+
+impl MovedSources {
+    /// Whether the entry at `path`, now `meta`, is the one the copy read.
+    fn still_copied(&self, path: &std::path::Path, meta: &std::fs::Metadata) -> bool {
+        self.entries
+            .get(path)
+            .is_some_and(|stamp| *stamp == SourceStamp::of(meta))
+    }
+}
+
+/// Copies one file of a cross-device move to its prepared place `to`. On
+/// macOS with the native copy ([`copy_file_cancellable`]: `fcopyfile`, then
+/// the source's own access list taken from the descriptor its bytes came
+/// from), because std's copy clones on one APFS volume, and a clone made
+/// without `CLONE_ACL` holds none of the source's ACL entries (seen on CI,
+/// #1666); across volumes std falls back to `fcopyfile` with
+/// `COPYFILE_ALL`, which the native copy matches. Elsewhere std's copy, as
+/// before.
+async fn copy_file_for_move(from: &std::path::Path, to: &std::path::Path) -> Result<(), String> {
+    if cfg!(target_os = "macos") {
+        return copy_file_cancellable(from, to, &AtomicBool::new(false), LocalPublish::Replace)
+            .map_err(|e| match e {
+                crate::sync::IpcError::Other(text) => text,
+                other => format!("{other:?}"),
+            });
+    }
+    tokio::fs::copy(from, to)
+        .await
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+/// [`copy_dir_recursive_cancellable`] for a move: links are recreated, and
+/// the copy returns what it read at the source for [`remove_moved_source`].
+async fn copy_dir_for_move(
+    src: &std::path::Path,
+    dst: &std::path::Path,
+) -> Result<MovedSources, String> {
+    let mut copied = MovedSources::default();
+    copy_dir_recursive_cancellable(
+        src,
+        dst,
+        0,
+        NestedLinks::Recreate,
+        None,
+        LocalPublish::Replace,
+        Some(&mut copied),
+    )
+    .await?;
+    Ok(copied)
+}
+
+/// Removes the source of a cross-device folder move once its copy is at
+/// `dst`. Only an entry the copy read (`copied`) and put at the destination
+/// is removed, and only while it is still the entry the copy read; a folder
+/// only if the copy made it, and once it is empty (`remove_dir`, never a
+/// recursive delete). So nothing that appeared or changed after the copy
+/// went by is lost with the source: a download stage made in a folder
+/// already copied, a file a download published over a copied one, a new
+/// file or folder, a new file whose name was already at a destination the
+/// copy merged into. A stage met here is left alone with what it holds.
+/// `Ok(false)` when something was kept, and with it the folders above it.
+async fn remove_moved_source(
+    src: &std::path::Path,
+    dst: &std::path::Path,
+    copied_sources: &MovedSources,
+    taker: &mut SourceTaker,
+    depth: u32,
+) -> Result<bool, String> {
+    if depth > 50 {
+        return Err("Directory nesting too deep (max 50 levels)".to_string());
+    }
+    let mut whole = true;
+    let mut entries = tokio::fs::read_dir(src)
+        .await
+        .map_err(|e| format!("Failed to read directory: {}", e))?;
+    while let Some(entry) = entries
+        .next_entry()
+        .await
+        .map_err(|e| format!("Failed to read entry: {}", e))?
+    {
+        let path = entry.path();
+        let copied = dst.join(entry.file_name());
+        let metadata = tokio::fs::symlink_metadata(&path)
+            .await
+            .map_err(|e| format!("Failed to read metadata: {}", e))?;
+        if metadata.is_dir() {
+            if crate::providers::atomic_write::is_download_staging_name(&entry.file_name()) {
+                whole = false;
+                continue;
+            }
+            if !copied_sources.dirs.contains(&path) {
+                whole = false;
+                continue;
+            }
+            whole &= Box::pin(remove_moved_source(
+                &path,
+                &copied,
+                copied_sources,
+                taker,
+                depth + 1,
+            ))
+            .await?;
+        } else if let Some(stamp) = copied_sources
+            .entries
+            .get(&path)
+            .filter(|_| copied_sources.still_copied(&path, &metadata))
+            .filter(|_| std::fs::symlink_metadata(&copied).is_ok())
+        {
+            whole &= taker.take(&path, stamp).await?;
+        } else {
+            whole = false;
+        }
+    }
+    if !whole {
+        return Ok(false);
+    }
+    match tokio::fs::remove_dir(src).await {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty => Ok(false),
+        Err(e) => Err(format!(
+            "Failed to remove source after cross-device move: {}",
+            e
+        )),
+    }
+}
+
+/// The first download stage folder below `dir`, without following links.
+/// With `read`, notes each folder it reads with its depth and its stamp,
+/// taken before it is read ([`FolderStamp`]).
+async fn find_download_stage(
+    dir: &std::path::Path,
+    depth: u32,
+    mut read: Option<&mut Vec<ReadFolder>>,
+) -> Result<Option<std::path::PathBuf>, String> {
+    if depth > 50 {
+        return Err("Directory nesting too deep (max 50 levels)".to_string());
+    }
+    if let Some(read) = read.as_deref_mut() {
+        let stamp = FolderStamp::of(dir).map_err(|e| format!("Failed to read directory: {}", e))?;
+        read.push((dir.to_path_buf(), depth, stamp));
+    }
+    let mut entries = tokio::fs::read_dir(dir)
+        .await
+        .map_err(|e| format!("Failed to read directory: {}", e))?;
+    while let Some(entry) = entries
+        .next_entry()
+        .await
+        .map_err(|e| format!("Failed to read entry: {}", e))?
+    {
+        let path = entry.path();
+        let metadata = tokio::fs::symlink_metadata(&path)
+            .await
+            .map_err(|e| format!("Failed to read metadata: {}", e))?;
+        if !metadata.is_dir() {
+            continue;
+        }
+        if crate::providers::atomic_write::is_download_staging_name(&entry.file_name()) {
+            return Ok(Some(path));
+        }
+        if let Some(stage) =
+            Box::pin(find_download_stage(&path, depth + 1, read.as_deref_mut())).await?
+        {
+            return Ok(Some(stage));
+        }
+        #[cfg(test)]
+        move_hook::at("after a walked folder", &path);
+    }
+    Ok(None)
+}
+
+/// A folder a walk read: its path, its depth below the walk's root, and its
+/// stamp from before the read.
+type ReadFolder = (std::path::PathBuf, u32, FolderStamp);
+
+/// What a folder's own metadata says of its entries, compared before and
+/// after a walk: its modified time, and on Unix also its inode, link count
+/// and change time, which an entry made, removed or renamed in it moves.
+/// Off Unix (Windows) it is the modified time alone. Declared: on a volume
+/// whose folder times are coarser than the walk and whose folders keep no
+/// link count (on Windows, any volume with coarse times), an entry made in
+/// the same tick a folder was read leaves its stamp as it was; and a stage
+/// brought in by a rename inside one folder, which leaves its link count as
+/// it was, is seen through that folder's times alone, also where folders
+/// keep a link count.
+#[derive(PartialEq)]
+struct FolderStamp {
+    modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    unix: (u64, u64, i64, i64),
+}
+
+impl FolderStamp {
+    fn of(dir: &std::path::Path) -> std::io::Result<Self> {
+        Ok(Self::from(&std::fs::symlink_metadata(dir)?))
+    }
+
+    fn from(meta: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            modified: meta.modified().ok(),
+            #[cfg(unix)]
+            unix: (meta.ino(), meta.nlink(), meta.ctime(), meta.ctime_nsec()),
+        }
+    }
+}
+
+/// [`find_download_stage`] for the last check of a move before it
+/// publishes: when the walk finds no stage, the stamp of every folder it
+/// read is checked again ([`FolderStamp`]), and only the folders whose stamp
+/// moved are walked again, with what is below them, then checked again:
+/// a change in one folder costs a read of that folder, not of the whole
+/// source. A folder made meanwhile moves the stamp of the folder above it,
+/// so it is read too. A folder gone is dropped, and the check that found it
+/// gone is not the last: the folder above it, or the one it was renamed
+/// into, may have been compared before it went, so the next check finds
+/// them moved and reads them. So a stage that is there when the last of those checks starts is
+/// found, also one made in a folder the walk had already passed, by this
+/// process or any other; one made after that (also while that check runs,
+/// in a folder it had already compared) is made after the move's commit
+/// point. Declared: a source where some folder still changes at the eighth
+/// check is refused, with nothing published and the copy discarded.
+async fn find_settled_download_stage(
+    from: &std::path::Path,
+) -> Result<Option<std::path::PathBuf>, String> {
+    let mut read = Vec::new();
+    if let Some(stage) = find_download_stage(from, 0, Some(&mut read)).await? {
+        return Ok(Some(stage));
+    }
+    for _ in 0..8 {
+        let mut kept = Vec::with_capacity(read.len());
+        let mut moved = Vec::new();
+        let mut gone = false;
+        for (dir, depth, stamp) in read {
+            let now = tokio::fs::symlink_metadata(&dir).await;
+            #[cfg(test)]
+            move_hook::at("after a compared folder", &dir);
+            match now {
+                Ok(meta) if FolderStamp::from(&meta) == stamp => kept.push((dir, depth, stamp)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => gone = true,
+                _ => moved.push((dir, depth)),
+            }
+        }
+        if moved.is_empty() && !gone {
+            return Ok(None);
+        }
+        read = kept;
+        // A folder sorts before the folders below it: one walk of it reads them.
+        moved.sort();
+        let mut walked: Vec<std::path::PathBuf> = Vec::new();
+        for (dir, depth) in moved {
+            if walked.iter().any(|above| dir.starts_with(above)) {
+                continue;
+            }
+            read.retain(|(path, ..)| !path.starts_with(&dir));
+            if let Some(stage) = find_download_stage(&dir, depth, Some(&mut read)).await? {
+                return Ok(Some(stage));
+            }
+            walked.push(dir);
+        }
+    }
+    Err(format!(
+        "Cannot move {}: its folders kept changing while the move checked them for a download stage, so nothing was published",
+        from.display()
+    ))
+}
+
+/// Copies the folder `src` to `dst`. With `cancel`, observes it between
+/// entries and copies each file with [`copy_file_cancellable`] (run on the
+/// blocking pool by its caller, `copy_local_file`). With `record`, notes what
+/// it read at the source for a move ([`copy_dir_for_move`]).
 async fn copy_dir_recursive_cancellable(
     src: &std::path::Path,
     dst: &std::path::Path,
@@ -12672,10 +15169,14 @@ async fn copy_dir_recursive_cancellable(
     links: NestedLinks,
     cancel: Option<&AtomicBool>,
     publish: LocalPublish,
+    mut record: Option<&mut MovedSources>,
 ) -> Result<(), String> {
     if depth > 50 {
         return Err("Directory nesting too deep (max 50 levels)".to_string());
     }
+    // A move refused a folder holding a download stage before calling this
+    // (`copy_then_delete_local`); the check in the loop below catches a
+    // stage made since.
     refuse_link_destination(dst)?;
     match publish {
         LocalPublish::Replace => tokio::fs::create_dir_all(dst)
@@ -12727,10 +15228,27 @@ async fn copy_dir_recursive_cancellable(
                     .await
                     .map_err(|e| format!("Failed to read link: {}", e))?;
                 recreate_link(&metadata, &target, &dst_path).await?;
+                if let Some(record) = record.as_deref_mut() {
+                    record
+                        .entries
+                        .insert(src_path.clone(), SourceStamp::of(&metadata));
+                }
             }
             continue;
         }
         if metadata.is_dir() {
+            if crate::providers::atomic_write::is_download_staging_name(&entry.file_name()) {
+                if links == NestedLinks::Recreate {
+                    return Err(format!(
+                        "Cannot move a directory containing a download stage: {}",
+                        src_path.display()
+                    ));
+                }
+                continue;
+            }
+            if let Some(record) = record.as_deref_mut() {
+                record.dirs.insert(src_path.clone());
+            }
             Box::pin(copy_dir_recursive_cancellable(
                 &src_path,
                 &dst_path,
@@ -12738,6 +15256,7 @@ async fn copy_dir_recursive_cancellable(
                 links,
                 cancel,
                 publish,
+                record.as_deref_mut(),
             ))
             .await?;
         } else if let Some(cancel) = cancel {
@@ -12751,11 +15270,23 @@ async fn copy_dir_recursive_cancellable(
                 }
                 _ => format!("Failed to copy file: {}", src_path.display()),
             })?;
+        } else if record.is_some() {
+            refuse_link_destination(&dst_path)?;
+            copy_file_for_move(&src_path, &dst_path)
+                .await
+                .map_err(|e| format!("Failed to copy file: {}", e))?;
         } else {
             refuse_link_destination(&dst_path)?;
             tokio::fs::copy(&src_path, &dst_path)
                 .await
                 .map_err(|e| format!("Failed to copy file: {}", e))?;
+        }
+        // The stamp is the one read before the copy: a change during the
+        // copy makes the source differ from it, and the source is kept.
+        if let Some(record) = record.as_deref_mut().filter(|_| !metadata.is_dir()) {
+            #[cfg(test)]
+            move_hook::at("after a copied file", &src_path);
+            record.entries.insert(src_path, SourceStamp::of(&metadata));
         }
     }
     Ok(())
@@ -12764,10 +15295,1354 @@ async fn copy_dir_recursive_cancellable(
 /// Deep-scan 38, 39, 40: local delete and copy never act through a link.
 #[cfg(all(test, unix))]
 mod local_link_tests {
+    #[cfg(unix)]
+    use super::merges_into;
     use super::{
-        copy_dir_recursive, copy_local_file_with, copy_then_delete_local, local_delete_walks_into,
-        remove_local_file_or_link,
+        copy_dir_recursive_cancellable, copy_local_file_with, copy_then_delete_local,
+        local_delete_walks_into, remove_local_file_or_link, remove_moved_source,
     };
+
+    /// CodeRabbit on #1666 (review 6431368305): a cross-device move onto a
+    /// link, of a folder that holds a download stage, is refused before the
+    /// link is removed. The link and what it names stay as they were.
+    #[tokio::test]
+    async fn a_move_refused_for_a_stage_keeps_the_link_at_the_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        let stage = source.join(".aeroftp-fallback-dl-active");
+        std::fs::create_dir_all(&stage).unwrap();
+        std::fs::write(stage.join("partial"), b"pending").unwrap();
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        std::fs::write(elsewhere.join("kept.txt"), b"kept").unwrap();
+        let link = dir.path().join("moved");
+        std::os::unix::fs::symlink(&elsewhere, &link).unwrap();
+
+        let refused = copy_then_delete_local(&source, &link, crate::LocalPublish::Replace).await;
+        assert!(
+            refused
+                .as_ref()
+                .is_err_and(|e| e.contains("download stage")),
+            "{refused:?}"
+        );
+        assert!(std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(std::fs::read_link(&link).unwrap(), elsewhere);
+        assert_eq!(std::fs::read(elsewhere.join("kept.txt")).unwrap(), b"kept");
+        assert_eq!(std::fs::read(stage.join("partial")).unwrap(), b"pending");
+    }
+
+    /// CodeRabbit on #1666 (review 6431368305): the source of a move is
+    /// removed only as far as its copy went. A download stage made in a
+    /// folder the copy had already passed, a file that appeared there, a file
+    /// a download published over a copied one (same length and times, a new
+    /// file under the name), a new file whose name the destination already
+    /// held, and a new empty folder all stay with the source; what was
+    /// copied goes. A source copied whole goes whole.
+    #[tokio::test]
+    async fn the_source_of_a_move_keeps_what_appeared_after_its_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        let moved = dir.path().join("moved");
+        std::fs::create_dir_all(source.join("sub")).unwrap();
+        std::fs::write(source.join("sub/a.txt"), b"a").unwrap();
+        std::fs::write(source.join("top.txt"), b"top").unwrap();
+        std::fs::write(source.join("published.txt"), b"old").unwrap();
+        std::fs::create_dir_all(&moved).unwrap();
+        std::fs::write(moved.join("theirs.txt"), b"theirs").unwrap();
+        let copied = super::copy_dir_for_move(&source, &moved).await.unwrap();
+        let stage = source.join("sub/.aeroftp-fallback-dl-late");
+        std::fs::create_dir(&stage).unwrap();
+        std::fs::write(stage.join("partial"), b"pending").unwrap();
+        std::fs::write(source.join("new.txt"), b"new").unwrap();
+        std::fs::write(source.join("theirs.txt"), b"ours").unwrap();
+        std::fs::create_dir(source.join("empty")).unwrap();
+        // A download publishes by renaming a new file over the name, with
+        // the length and the times of the one the copy read.
+        let before = std::fs::metadata(source.join("published.txt")).unwrap();
+        let fresh = dir.path().join("fresh.tmp");
+        std::fs::write(&fresh, b"new").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&fresh)
+            .unwrap()
+            .set_modified(before.modified().unwrap())
+            .unwrap();
+        std::fs::rename(&fresh, source.join("published.txt")).unwrap();
+
+        assert!(!remove_moved_source(
+            &source,
+            &moved,
+            &copied,
+            &mut super::SourceTaker::beside(&source),
+            0,
+        )
+        .await
+        .unwrap());
+        assert_eq!(std::fs::read(stage.join("partial")).unwrap(), b"pending");
+        assert_eq!(std::fs::read(source.join("new.txt")).unwrap(), b"new");
+        assert_eq!(
+            std::fs::read(source.join("published.txt")).unwrap(),
+            b"new",
+            "the published file is kept, its copy is the old one"
+        );
+        assert_eq!(std::fs::read(source.join("theirs.txt")).unwrap(), b"ours");
+        assert_eq!(std::fs::read(moved.join("theirs.txt")).unwrap(), b"theirs");
+        assert!(
+            source.join("empty").is_dir(),
+            "a folder the copy never made"
+        );
+        assert!(!source.join("sub/a.txt").exists(), "what was copied goes");
+        assert!(!source.join("top.txt").exists(), "what was copied goes");
+        assert_eq!(std::fs::read(moved.join("sub/a.txt")).unwrap(), b"a");
+        assert_eq!(std::fs::read(moved.join("published.txt")).unwrap(), b"old");
+
+        let whole = dir.path().join("whole");
+        let copy = dir.path().join("copy");
+        std::fs::create_dir_all(whole.join("d")).unwrap();
+        std::fs::write(whole.join("d/f.txt"), b"f").unwrap();
+        let copied = super::copy_dir_for_move(&whole, &copy).await.unwrap();
+        assert!(remove_moved_source(
+            &whole,
+            &copy,
+            &copied,
+            &mut super::SourceTaker::beside(&whole),
+            0,
+        )
+        .await
+        .unwrap());
+        assert!(!whole.exists());
+    }
+
+    /// A download publishing over `path`: a new file renamed over the name,
+    /// with the length and time of the one there when they match `bytes`.
+    fn publish_over(path: &std::path::Path, bytes: &[u8]) {
+        let before = std::fs::metadata(path).ok();
+        let fresh = path.with_extension("fresh");
+        std::fs::write(&fresh, bytes).unwrap();
+        if let Some(before) = before {
+            std::fs::File::options()
+                .write(true)
+                .open(&fresh)
+                .unwrap()
+                .set_modified(before.modified().unwrap())
+                .unwrap();
+        }
+        std::fs::rename(&fresh, path).unwrap();
+    }
+
+    /// Ends the step failures a test asked for, however the test ends.
+    struct AllowAll;
+    impl Drop for AllowAll {
+        fn drop(&mut self) {
+            super::move_hook::allow_all();
+        }
+    }
+
+    /// No private folder of a move is left beside `dir`'s entries.
+    fn no_move_leftover(dir: &std::path::Path) {
+        let left: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .filter(|name| name.to_string_lossy().starts_with(".aeroftp-move-"))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+    }
+
+    /// Review of #1666 (F15a): a stage made in the source after the first
+    /// file of the copy, before the next. The copy goes into a private
+    /// folder beside the destination, so it stops before anything changes
+    /// there: a link at the destination stays a link to what it named, a
+    /// folder it merges into keeps its old bytes and gains nothing, the
+    /// source is whole, and the private folder is gone. Without the stage,
+    /// the same move merges and keeps the destination's other files.
+    /// CodeRabbit review 6432985200 (reassessed from 6431368305): a stage
+    /// made in a folder the copy had already passed was seen only by the
+    /// source removal, after the merge had replaced the destination's file.
+    /// The source is walked again once the copy is complete, before the
+    /// publication: such a stage stops the move the same way. Review of
+    /// #1666 (Onda, R3): a stage made in a folder that walk had already
+    /// read, while it read the next, was missed and the merge went ahead.
+    /// The folders the walk read are checked again after it and the walk is
+    /// made again when one changed: the stage made as the walk leaves the
+    /// first folder it read, whichever read_dir gives first, stops the move.
+    #[tokio::test]
+    async fn a_move_stopped_by_a_late_stage_leaves_both_ends_as_they_were() {
+        for (onto_link, with_stage, when) in [
+            (true, true, "after a copied file"),
+            (false, true, "after a copied file"),
+            (true, true, "before the publication"),
+            (false, true, "before the publication"),
+            (true, true, "during the last walk"),
+            (false, true, "during the last walk"),
+            (false, false, ""),
+        ] {
+            let label = format!("onto_link {onto_link}, with_stage {with_stage}, {when}");
+            let dir = tempfile::tempdir().unwrap();
+            let source = dir.path().join("source");
+            for sub in ["one", "two"] {
+                std::fs::create_dir_all(source.join(sub)).unwrap();
+            }
+            std::fs::write(source.join("one/x.txt"), b"new").unwrap();
+            std::fs::write(source.join("two/y.txt"), b"new").unwrap();
+            let elsewhere = dir.path().join("elsewhere");
+            std::fs::create_dir(&elsewhere).unwrap();
+            std::fs::write(elsewhere.join("kept.txt"), b"kept").unwrap();
+            let moved = dir.path().join("moved");
+            if onto_link {
+                std::os::unix::fs::symlink(&elsewhere, &moved).unwrap();
+            } else {
+                std::fs::create_dir_all(moved.join("one")).unwrap();
+                std::fs::write(moved.join("one/x.txt"), b"old").unwrap();
+                std::fs::write(moved.join("theirs.txt"), b"theirs").unwrap();
+            }
+            if when == "during the last walk" {
+                super::move_hook::set("before the publication", |_| {
+                    super::move_hook::set("after a walked folder", |walked| {
+                        std::fs::create_dir(walked.join(".aeroftp-fallback-dl-late")).unwrap();
+                    });
+                });
+            } else if with_stage {
+                let source = source.clone();
+                super::move_hook::set(when, move |_| {
+                    for sub in ["one", "two"] {
+                        std::fs::create_dir(source.join(sub).join(".aeroftp-fallback-dl-late"))
+                            .unwrap();
+                    }
+                });
+            }
+            let result =
+                copy_then_delete_local(&source, &moved, crate::LocalPublish::Replace).await;
+            no_move_leftover(dir.path());
+            if !with_stage {
+                result.unwrap();
+                assert!(!source.exists(), "{label}");
+                assert_eq!(std::fs::read(moved.join("one/x.txt")).unwrap(), b"new");
+                assert_eq!(std::fs::read(moved.join("two/y.txt")).unwrap(), b"new");
+                assert_eq!(std::fs::read(moved.join("theirs.txt")).unwrap(), b"theirs");
+                continue;
+            }
+            assert!(
+                result.as_ref().is_err_and(|e| e.contains("download stage")),
+                "{label}: {result:?}"
+            );
+            if onto_link {
+                assert_eq!(std::fs::read_link(&moved).unwrap(), elsewhere, "{label}");
+                let names: Vec<_> = std::fs::read_dir(&elsewhere).unwrap().collect();
+                assert_eq!(names.len(), 1, "{label}: nothing written through");
+            } else {
+                assert_eq!(std::fs::read(moved.join("one/x.txt")).unwrap(), b"old");
+                assert_eq!(std::fs::read(moved.join("theirs.txt")).unwrap(), b"theirs");
+                assert!(!moved.join("two").exists(), "{label}");
+            }
+            assert_eq!(std::fs::read(elsewhere.join("kept.txt")).unwrap(), b"kept");
+            assert_eq!(std::fs::read(source.join("one/x.txt")).unwrap(), b"new");
+            assert_eq!(std::fs::read(source.join("two/y.txt")).unwrap(), b"new");
+        }
+    }
+
+    /// Review of #1666 (Moon, on the check above): a folder found gone by a
+    /// check was dropped and that check could be the last, though the
+    /// folder it went into had been compared before it went. A stage made
+    /// after the walk read its folder `e`, then `d` (above it) moved from
+    /// `p` into `q`, once `p` was compared: the check found `d` and `e`
+    /// gone and nothing moved, and the move published with the stage at
+    /// `q/d/e`. A folder gone now makes the next check run: `p` and `q` have
+    /// moved (their link counts, whatever the clock's tick, and whichever
+    /// was compared first), are read again, and the stage stops the move
+    /// with both ends as they were.
+    #[tokio::test]
+    async fn a_stage_renamed_into_a_compared_folder_stops_the_move() {
+        fn rename_after(p: std::path::PathBuf, q: std::path::PathBuf) {
+            super::move_hook::set("after a compared folder", move |compared| {
+                if compared == p {
+                    std::fs::rename(p.join("d"), q.join("d")).unwrap();
+                } else {
+                    rename_after(p, q);
+                }
+            });
+        }
+        fn stage_in_e() {
+            super::move_hook::set("after a walked folder", |walked| {
+                if walked.ends_with("d/e") {
+                    std::fs::create_dir(walked.join(".aeroftp-fallback-dl-late")).unwrap();
+                } else {
+                    stage_in_e();
+                }
+            });
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        let p = source.join("p");
+        let q = source.join("q");
+        std::fs::create_dir_all(p.join("d/e")).unwrap();
+        std::fs::create_dir(&q).unwrap();
+        std::fs::write(p.join("d/e/x.txt"), b"new").unwrap();
+        let moved = dir.path().join("moved");
+        super::move_hook::set("before the publication", move |_| {
+            stage_in_e();
+            rename_after(p, q);
+        });
+        let result = copy_then_delete_local(&source, &moved, crate::LocalPublish::Replace).await;
+        super::move_hook::allow_all();
+        no_move_leftover(dir.path());
+        assert!(
+            result.as_ref().is_err_and(
+                |e| e.starts_with("Cannot move a directory containing a download stage")
+            ),
+            "{result:?}"
+        );
+        assert!(!moved.exists(), "nothing published");
+        assert_eq!(std::fs::read(source.join("q/d/e/x.txt")).unwrap(), b"new");
+        assert!(source.join("q/d/e/.aeroftp-fallback-dl-late").is_dir());
+    }
+
+    /// Review of #1666 (Moon, on the check above): a source where an
+    /// unrelated entry is made in a folder each time the whole source was
+    /// walked again was refused after three walks, a move that went through
+    /// before the check. Only the folders whose stamp moved are read again
+    /// now, so the same source settles: the move publishes, and the entries
+    /// made during it stay at the source, which the move names as kept.
+    #[tokio::test]
+    async fn a_source_changing_during_the_last_check_still_moves() {
+        fn churn(left: u32) {
+            super::move_hook::set("after a walked folder", move |walked| {
+                std::fs::write(walked.join(format!("churn-{left}.txt")), b"").unwrap();
+                if left > 0 {
+                    churn(left - 1);
+                }
+            });
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        for sub in ["one", "two"] {
+            std::fs::create_dir_all(source.join(sub)).unwrap();
+        }
+        std::fs::write(source.join("one/x.txt"), b"new").unwrap();
+        std::fs::write(source.join("two/y.txt"), b"new").unwrap();
+        let moved = dir.path().join("moved");
+        super::move_hook::set("before the publication", |_| churn(20));
+        let result = copy_then_delete_local(&source, &moved, crate::LocalPublish::Replace).await;
+        super::move_hook::allow_all();
+        no_move_leftover(dir.path());
+        // Published, with the entries made during the move kept at the
+        // source: never the refusal of a source that kept changing.
+        let error = result.unwrap_err();
+        assert!(error.starts_with("Copied to"), "{error}");
+        assert!(error.contains("part of the source was kept"), "{error}");
+        assert_eq!(std::fs::read(moved.join("one/x.txt")).unwrap(), b"new");
+        assert_eq!(std::fs::read(moved.join("two/y.txt")).unwrap(), b"new");
+        let churned = ["one", "two"]
+            .iter()
+            .flat_map(|sub| std::fs::read_dir(source.join(sub)).into_iter().flatten())
+            .filter(|entry| {
+                entry
+                    .as_ref()
+                    .is_ok_and(|e| e.file_name().to_string_lossy().starts_with("churn-"))
+            })
+            .count();
+        assert!(
+            churned >= 2,
+            "the entries made during the move stay: {churned}"
+        );
+    }
+
+    /// Review of #1666: a move without overwrite checked that nothing was at
+    /// the destination, then a cross-device move replaced what appeared
+    /// there after the check. The prepared copy now takes the name only with
+    /// the rename that refuses an existing one: a file or a folder that
+    /// appeared before the publication stays as it is, and the source too.
+    #[tokio::test]
+    async fn a_move_without_overwrite_keeps_what_appeared_at_the_destination() {
+        for folder in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let source = dir.path().join("source");
+            if folder {
+                std::fs::create_dir(&source).unwrap();
+                std::fs::write(source.join("a.txt"), b"ours").unwrap();
+            } else {
+                std::fs::write(&source, b"ours").unwrap();
+            }
+            let moved = dir.path().join("moved");
+            {
+                let moved = moved.clone();
+                super::move_hook::set("before the publication", move |_| {
+                    if folder {
+                        std::fs::create_dir(&moved).unwrap();
+                        std::fs::write(moved.join("sentinel"), b"theirs").unwrap();
+                    } else {
+                        std::fs::write(&moved, b"theirs").unwrap();
+                    }
+                });
+            }
+            let refused =
+                copy_then_delete_local(&source, &moved, crate::LocalPublish::NoReplace).await;
+            assert!(
+                refused
+                    .as_ref()
+                    .is_err_and(|e| e.starts_with(super::DEST_EXISTS_MARKER)),
+                "folder {folder}: {refused:?}"
+            );
+            if folder {
+                assert_eq!(std::fs::read(moved.join("sentinel")).unwrap(), b"theirs");
+                assert!(!moved.join("a.txt").exists());
+                assert_eq!(std::fs::read(source.join("a.txt")).unwrap(), b"ours");
+            } else {
+                assert_eq!(std::fs::read(&moved).unwrap(), b"theirs");
+                assert_eq!(std::fs::read(&source).unwrap(), b"ours");
+            }
+            no_move_leftover(dir.path());
+        }
+    }
+
+    /// Review of #1666 (F15b): the source is removed only as the copy read
+    /// it, also when it is replaced between the last look and the removal.
+    /// A file published over the name before the take (same length and
+    /// time, a new file) is taken, found to differ, and goes back with its
+    /// new bytes; one published after the take is a new entry the removal
+    /// never sees. When the name is taken again while the replaced file is
+    /// out, that file stays in the private folder, and the error names it.
+    #[tokio::test]
+    async fn the_source_of_a_move_is_removed_only_as_the_copy_read_it() {
+        for (before_take, after_take) in [(true, false), (false, true), (true, true)] {
+            for folder in [false, true] {
+                let label = format!("before {before_take}, after {after_take}, folder {folder}");
+                let dir = tempfile::tempdir().unwrap();
+                let source = dir.path().join("source");
+                let file = if folder {
+                    std::fs::create_dir(&source).unwrap();
+                    source.join("f.txt")
+                } else {
+                    source.clone()
+                };
+                std::fs::write(&file, b"old").unwrap();
+                let moved = dir.path().join("moved");
+                if before_take {
+                    let file = file.clone();
+                    super::move_hook::set("before the take", move |_| publish_over(&file, b"new"));
+                }
+                if after_take {
+                    let file = file.clone();
+                    super::move_hook::set("after the take", move |_| {
+                        std::fs::write(&file, b"later").unwrap()
+                    });
+                }
+                let result =
+                    copy_then_delete_local(&source, &moved, crate::LocalPublish::Replace).await;
+                let copy = if folder {
+                    moved.join("f.txt")
+                } else {
+                    moved.clone()
+                };
+                assert_eq!(std::fs::read(&copy).unwrap(), b"old", "{label}");
+                match (before_take, after_take) {
+                    (true, false) => {
+                        assert!(result.is_err(), "{label}: {result:?}");
+                        assert_eq!(std::fs::read(&file).unwrap(), b"new", "{label}");
+                        no_move_leftover(dir.path());
+                    }
+                    (false, true) => {
+                        assert_eq!(std::fs::read(&file).unwrap(), b"later", "{label}");
+                        assert_eq!(result.is_err(), folder, "{label}: {result:?}");
+                        no_move_leftover(dir.path());
+                    }
+                    _ => {
+                        let error = result.unwrap_err();
+                        assert!(error.contains("is kept at"), "{label}: {error}");
+                        assert_eq!(std::fs::read(&file).unwrap(), b"later", "{label}");
+                        let kept = error.rsplit("is kept at ").next().unwrap();
+                        assert_eq!(std::fs::read(kept).unwrap(), b"new", "{label}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// CodeRabbit review 6432505740 on #1666 (architecture finding): the
+    /// folder a move sets source entries aside in was made with mode 0700
+    /// but kept the ACL entries its parent grants for inheritance, which
+    /// macOS evaluates before the mode, so an entry set aside could be
+    /// reached by an account its own folder kept out. It now holds none.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_holding_folder_inherits_no_access() {
+        let dir = tempfile::tempdir().unwrap();
+        let granted = std::process::Command::new("/bin/chmod")
+            .args([
+                "+a",
+                "user:nobody allow read,list,file_inherit,directory_inherit",
+            ])
+            .arg(dir.path())
+            .output()
+            .expect("chmod runs");
+        assert!(
+            granted.status.success(),
+            "chmod +a refused: {}",
+            String::from_utf8_lossy(&granted.stderr)
+        );
+        let source = dir.path().join("source.txt");
+        std::fs::write(&source, b"private").unwrap();
+        let mut taker = super::SourceTaker::beside(&source);
+        let aside = taker.aside().expect("a holding folder");
+        let folder = aside.parent().unwrap();
+        assert!(
+            crate::macos_acl::read(&std::fs::File::open(folder).unwrap())
+                .unwrap()
+                .is_none(),
+            "the holding folder holds no ACL entry"
+        );
+        drop(taker);
+        assert!(!folder.exists(), "removed once empty");
+    }
+
+    /// Review of #1666 (Onda, R3): the access pass of a move onto a link to
+    /// a folder looked up the entries below it through that link: a folder
+    /// of the same name at the link's target counted as a merge, so the new
+    /// folder that replaces the link took no access of its own and its files
+    /// took what a file made at the target inherits. Only a folder merged
+    /// into one already there now has its entries looked up at the
+    /// destination: the link is not merged into, so nothing below it is.
+    #[cfg(unix)]
+    #[test]
+    fn a_move_onto_a_link_looks_nothing_up_through_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::create_dir_all(elsewhere.join("sub")).unwrap();
+        let dest = dir.path().join("dest");
+        std::fs::create_dir_all(dest.join("real/sub")).unwrap();
+        let linked = dest.join("linked");
+        std::os::unix::fs::symlink(&elsewhere, &linked).unwrap();
+        let replace = crate::LocalPublish::Replace;
+        assert!(
+            std::fs::symlink_metadata(linked.join("sub")).is_ok_and(|m| m.is_dir()),
+            "the path below the link reaches a folder"
+        );
+        assert!(!merges_into(replace, true, &linked, true), "the link");
+        assert!(
+            !merges_into(replace, true, &linked.join("sub"), false),
+            "below the link"
+        );
+        assert!(merges_into(replace, true, &dest.join("real"), true));
+        assert!(merges_into(replace, true, &dest.join("real/sub"), true));
+        assert!(!merges_into(replace, true, &dest.join("real/sub"), false));
+        assert!(!merges_into(replace, false, &dest.join("real"), true));
+        assert!(!merges_into(
+            crate::LocalPublish::NoReplace,
+            true,
+            &dest.join("real"),
+            true
+        ));
+    }
+
+    /// CodeRabbit review 6432985200 on #1666: a cross-device move prepares
+    /// its copy in a folder that holds no ACL entry, so what it published
+    /// had none of the entries its destination folder hands down (here a
+    /// deny for another account): the merge base made them at the
+    /// destination, where they inherited them. Each entry of the copy now
+    /// gets, before the publication, the list an entry made there has: the
+    /// moved folder, a folder in it, and the files in both read the same as
+    /// a folder and files made at the destination. Then the same move into
+    /// a folder already there (a merge) gives its new entries the same.
+    /// Review of #1666 (Onda, R3): the same move onto a link to a folder
+    /// outside the destination, holding a folder of the same name with no
+    /// such entry, gives the tree that replaces the link what is made at
+    /// the destination, not what is made at the link's target.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn a_moved_folder_takes_the_access_its_destination_hands_down() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("dest");
+        std::fs::create_dir(&dest).unwrap();
+        let denied = std::process::Command::new("/bin/chmod")
+            .args([
+                "+a",
+                "user:nobody deny read,list,file_inherit,directory_inherit",
+            ])
+            .arg(&dest)
+            .output()
+            .expect("chmod runs");
+        assert!(
+            denied.status.success(),
+            "chmod +a refused: {}",
+            String::from_utf8_lossy(&denied.stderr)
+        );
+        let reference = dest.join("reference");
+        std::fs::create_dir_all(reference.join("sub")).unwrap();
+        std::fs::write(reference.join("g.txt"), b"made here").unwrap();
+        std::fs::write(reference.join("sub/f.txt"), b"made here").unwrap();
+        let acl = |path: &std::path::Path| {
+            crate::macos_acl::read(&std::fs::File::open(path).unwrap())
+                .unwrap()
+                .map(|acl| crate::macos_acl::text(&acl).unwrap())
+        };
+        let source = dir.path().join("source");
+        std::fs::create_dir_all(source.join("sub")).unwrap();
+        std::fs::write(source.join("g.txt"), b"moved").unwrap();
+        std::fs::write(source.join("sub/f.txt"), b"moved").unwrap();
+        let moved = dest.join("moved");
+        copy_then_delete_local(&source, &moved, crate::LocalPublish::Replace)
+            .await
+            .unwrap();
+        for entry in ["", "sub", "g.txt", "sub/f.txt"] {
+            let want = acl(&reference.join(entry));
+            assert!(
+                want.is_some(),
+                "{entry}: the destination hands down entries"
+            );
+            assert_eq!(acl(&moved.join(entry)), want, "{entry}");
+        }
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::create_dir_all(elsewhere.join("sub")).unwrap();
+        let linked = dest.join("linked");
+        std::os::unix::fs::symlink(&elsewhere, &linked).unwrap();
+        let linked_source = dir.path().join("source-link");
+        std::fs::create_dir_all(linked_source.join("sub")).unwrap();
+        std::fs::write(linked_source.join("g.txt"), b"moved").unwrap();
+        std::fs::write(linked_source.join("sub/f.txt"), b"moved").unwrap();
+        copy_then_delete_local(&linked_source, &linked, crate::LocalPublish::Replace)
+            .await
+            .unwrap();
+        assert!(!std::fs::symlink_metadata(&linked)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        for entry in ["", "sub", "g.txt", "sub/f.txt"] {
+            assert_eq!(
+                acl(&linked.join(entry)),
+                acl(&reference.join(entry)),
+                "onto the link: {entry}"
+            );
+        }
+        assert!(
+            acl(&elsewhere.join("sub")).is_none(),
+            "the target is untouched"
+        );
+        // The merge: new entries made in folders already there.
+        let merged_source = dir.path().join("source-merge");
+        std::fs::create_dir_all(merged_source.join("sub/new")).unwrap();
+        std::fs::write(merged_source.join("new.txt"), b"moved").unwrap();
+        std::fs::write(merged_source.join("sub/new/h.txt"), b"moved").unwrap();
+        copy_then_delete_local(&merged_source, &reference, crate::LocalPublish::Replace)
+            .await
+            .unwrap();
+        assert_eq!(
+            acl(&reference.join("new.txt")),
+            acl(&reference.join("g.txt"))
+        );
+        assert_eq!(acl(&reference.join("sub/new")), acl(&reference.join("sub")));
+        assert_eq!(
+            acl(&reference.join("sub/new/h.txt")),
+            acl(&reference.join("sub/f.txt"))
+        );
+    }
+
+    /// Greptile review 6433872665 on #1666: a cross-device move prepares
+    /// its copy in a folder beside the destination, and merges it into a
+    /// folder already there by renames: on Linux what it published had the
+    /// default ACL of the folders it was made in, not of the folder it was
+    /// published into, where the merge base made it (here a folder whose
+    /// default ACL keeps another account out, below one with none; then the
+    /// reverse, a parent whose default ACL that folder does not have). Each
+    /// new entry now has, before the publication, what one made there has:
+    /// a new file, a new folder, and a file in it read the same as a file and
+    /// a folder made in that folder, lists and mode.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_merged_move_takes_the_default_acl_of_the_folder_it_lands_in() {
+        use std::os::unix::fs::PermissionsExt;
+        fn listed(path: &std::path::Path) -> String {
+            let out = std::process::Command::new("getfacl")
+                .env("LC_ALL", "C")
+                .args(["--omit-header", "--"])
+                .arg(path)
+                .output()
+                .expect("getfacl runs");
+            assert!(out.status.success(), "getfacl {}", path.display());
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        }
+        fn setfacl(args: &[&str], path: &std::path::Path) -> bool {
+            std::process::Command::new("setfacl")
+                .args(args)
+                .arg(path)
+                .output()
+                .is_ok_and(|out| out.status.success())
+        }
+        let mode = |path: &std::path::Path| {
+            std::fs::symlink_metadata(path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777
+        };
+        for case in ["the folder keeps out", "the parent keeps out"] {
+            let dir = tempfile::tempdir().unwrap();
+            let dest = dir.path().join("dest");
+            let sub = dest.join("sub");
+            let set = if case == "the folder keeps out" {
+                std::fs::create_dir_all(&sub).unwrap();
+                setfacl(&["-d", "-m", "u:nobody:---"], &sub)
+            } else {
+                let set = setfacl(&["-d", "-m", "u:nobody:r"], dir.path());
+                std::fs::create_dir_all(&sub).unwrap();
+                set && setfacl(&["-k"], &sub)
+            };
+            if !set {
+                // A CI runner has setfacl: there a skip would be a green
+                // that proved nothing.
+                assert!(
+                    std::env::var_os("CI").is_none(),
+                    "setfacl could not give a folder a default ACL on CI"
+                );
+                eprintln!("SKIPPED: setfacl could not give a folder a default ACL");
+                return;
+            }
+            let reference = sub.join("reference");
+            std::fs::create_dir(&reference).unwrap();
+            for file in [sub.join("reference.txt"), reference.join("h.txt")] {
+                std::fs::write(&file, b"made here").unwrap();
+                std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+            }
+            let source = dir.path().join("source");
+            std::fs::create_dir_all(source.join("sub/new")).unwrap();
+            for file in ["sub/new.txt", "sub/new/h.txt"] {
+                std::fs::write(source.join(file), b"moved").unwrap();
+                std::fs::set_permissions(source.join(file), std::fs::Permissions::from_mode(0o644))
+                    .unwrap();
+            }
+            copy_then_delete_local(&source, &dest, crate::LocalPublish::Replace)
+                .await
+                .unwrap();
+            assert!(!source.exists(), "{case}");
+            if case == "the folder keeps out" {
+                assert!(
+                    listed(&sub.join("new.txt")).contains("user:nobody:---"),
+                    "{case}: the folder's default ACL reached the file: {}",
+                    listed(&sub.join("new.txt"))
+                );
+            } else {
+                assert!(
+                    !listed(&sub.join("new.txt")).contains("nobody"),
+                    "{case}: the parent's default ACL is not the folder's: {}",
+                    listed(&sub.join("new.txt"))
+                );
+            }
+            for (moved, made) in [
+                ("new.txt", "reference.txt"),
+                ("new", "reference"),
+                ("new/h.txt", "reference/h.txt"),
+            ] {
+                let (moved, made) = (sub.join(moved), sub.join(made));
+                assert_eq!(listed(&moved), listed(&made), "{case}: {}", moved.display());
+                assert_eq!(mode(&moved), mode(&made), "{case}: {}", moved.display());
+            }
+            no_move_leftover(&dest);
+            no_move_leftover(&sub);
+        }
+    }
+
+    /// Review of #1666, same class as Greptile 6433872665: a setgid folder
+    /// gives what is made in it its group, and the copy never sets the
+    /// group, so an entry merged into such a folder kept the group of the
+    /// folder it was prepared in, where the merge base had the folder's. A
+    /// merged new file, new folder and file in it now have the folder's
+    /// group (and the new folder its setgid bit), as entries made there.
+    /// Needs a second group for this account; on CI it has one.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_merged_move_takes_the_group_of_a_setgid_folder_it_lands_in() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        // SAFETY: getegid has no preconditions.
+        let egid = unsafe { libc::getegid() };
+        let mut groups = vec![0 as libc::gid_t; 256];
+        // SAFETY: `groups` is writable for its length.
+        let count = unsafe { libc::getgroups(groups.len() as libc::c_int, groups.as_mut_ptr()) };
+        assert!(count >= 0, "getgroups");
+        groups.truncate(count as usize);
+        let Some(other) = groups.into_iter().find(|gid| *gid != egid) else {
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "no second group for this account on CI"
+            );
+            eprintln!("SKIPPED: this account has one group");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("dest");
+        let sub = dest.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::os::unix::fs::chown(&sub, None, Some(other)).unwrap();
+        let mode = std::fs::metadata(&sub).unwrap().permissions().mode();
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(mode | 0o2000)).unwrap();
+        std::fs::create_dir(sub.join("reference")).unwrap();
+        let source = dir.path().join("source");
+        std::fs::create_dir_all(source.join("sub/new")).unwrap();
+        std::fs::write(source.join("sub/new.txt"), b"moved").unwrap();
+        std::fs::write(source.join("sub/new/h.txt"), b"moved").unwrap();
+        copy_then_delete_local(&source, &dest, crate::LocalPublish::Replace)
+            .await
+            .unwrap();
+        for entry in ["new.txt", "new", "new/h.txt"] {
+            assert_eq!(
+                std::fs::symlink_metadata(sub.join(entry)).unwrap().gid(),
+                other,
+                "{entry}"
+            );
+        }
+        assert_eq!(
+            std::fs::metadata(sub.join("new"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            std::fs::metadata(sub.join("reference"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            "the new folder's mode, its setgid bit with it"
+        );
+    }
+
+    /// CodeRabbit review 6433827324 on #1666: the access list a moved file
+    /// is published with took the source's own entries from the source's
+    /// name, read again after the copy: a file a download published over
+    /// that name meanwhile gave its entries (here none, where the copied
+    /// file denies another account) to the bytes of the file the copy read.
+    /// They are now read from the copy, which took them from the descriptor
+    /// its bytes came from: the published file keeps the deny of the file
+    /// it holds the bytes of, and the successor stays at the source. For a
+    /// file moved on its own and for one in a moved folder.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn a_moved_file_keeps_the_access_of_the_bytes_it_holds() {
+        let _allow = AllowAll;
+        for folder in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let source = dir.path().join("source");
+            let file = if folder {
+                std::fs::create_dir(&source).unwrap();
+                source.join("g.txt")
+            } else {
+                source.clone()
+            };
+            std::fs::write(&file, b"moved").unwrap();
+            let denied = std::process::Command::new("/bin/chmod")
+                .args(["+a", "user:nobody deny read"])
+                .arg(&file)
+                .output()
+                .expect("chmod runs");
+            assert!(
+                denied.status.success(),
+                "chmod +a refused: {}",
+                String::from_utf8_lossy(&denied.stderr)
+            );
+            let acl = |path: &std::path::Path| {
+                crate::macos_acl::read(&std::fs::File::open(path).unwrap())
+                    .unwrap()
+                    .map(|acl| crate::macos_acl::text(&acl).unwrap())
+            };
+            let want = acl(&file);
+            assert!(want.is_some(), "folder {folder}: the source denies");
+            {
+                let file = file.clone();
+                super::move_hook::set("before the publication", move |_| {
+                    publish_over(&file, b"newer")
+                });
+            }
+            let moved = dir.path().join("moved");
+            let result =
+                copy_then_delete_local(&source, &moved, crate::LocalPublish::Replace).await;
+            super::move_hook::allow_all();
+            let error = result.unwrap_err();
+            assert!(error.starts_with("Copied to"), "folder {folder}: {error}");
+            let published = if folder {
+                moved.join("g.txt")
+            } else {
+                moved.clone()
+            };
+            assert_eq!(std::fs::read(&published).unwrap(), b"moved");
+            assert_eq!(acl(&published), want, "folder {folder}");
+            assert_eq!(std::fs::read(&file).unwrap(), b"newer", "folder {folder}");
+            assert_eq!(acl(&file), None, "folder {folder}: the successor has none");
+        }
+    }
+
+    /// Review of #1666 (F15b): a source entry that cannot be set aside on
+    /// its volume (the private folder cannot be made there, or the rename
+    /// into it is refused) is kept, never removed by name after a last look,
+    /// where a file published in between was lost. The move reports a copy
+    /// with its source kept.
+    #[tokio::test]
+    async fn a_source_that_cannot_be_set_aside_is_kept() {
+        let _allow = AllowAll;
+        for step in ["the area", "the take"] {
+            for folder in [false, true] {
+                let label = format!("{step}, folder {folder}");
+                super::move_hook::deny(step);
+                let dir = tempfile::tempdir().unwrap();
+                let source = dir.path().join("source");
+                let file = if folder {
+                    std::fs::create_dir(&source).unwrap();
+                    source.join("f.txt")
+                } else {
+                    source.clone()
+                };
+                std::fs::write(&file, b"old").unwrap();
+                let moved = dir.path().join("moved");
+                let result =
+                    copy_then_delete_local(&source, &moved, crate::LocalPublish::Replace).await;
+                super::move_hook::allow_all();
+                let error = result.unwrap_err();
+                assert!(error.starts_with("Copied to"), "{label}: {error}");
+                assert!(
+                    error.contains("kept rather than removed by name"),
+                    "{label}: {error}"
+                );
+                assert_eq!(std::fs::read(&file).unwrap(), b"old", "{label}");
+                let copy = if folder {
+                    moved.join("f.txt")
+                } else {
+                    moved.clone()
+                };
+                assert_eq!(std::fs::read(&copy).unwrap(), b"old", "{label}");
+                no_move_leftover(dir.path());
+            }
+        }
+    }
+
+    /// Review of #1666 (round 4): the recovery ran only inside the move's
+    /// removal step and in the hard-link path after `from` was read, so the
+    /// same move retried after a stop found no source and failed before
+    /// anything put it back. It now runs first, at the entry of the move:
+    /// the same cross-device move, retried, finds the newer file the
+    /// stopped one held aside back at its name, and moves it.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn the_same_move_retried_after_a_stop_finds_its_source_back() {
+        let _allow = AllowAll;
+        let dir = tempfile::tempdir().unwrap();
+        let (from, to) = (dir.path().join("a.txt"), dir.path().join("moved.txt"));
+        std::fs::write(&from, b"old").unwrap();
+        super::move_hook::deny("the rename");
+        super::move_hook::set("before the take", |path| publish_over(path, b"new"));
+        super::move_hook::set("after the take", |_| panic!("the process stops here"));
+        let (stopped_from, stopped_to) = (from.clone(), to.clone());
+        let stopped = tokio::spawn(async move {
+            super::rename_local_file_inner(
+                &stopped_from.to_string_lossy(),
+                &stopped_to.to_string_lossy(),
+                None,
+            )
+            .await
+        })
+        .await;
+        super::move_hook::allow_all();
+        assert!(stopped.is_err_and(|e| e.is_panic()), "the move stopped");
+        assert!(!from.exists(), "the newer file is held aside");
+        assert_eq!(std::fs::read(&to).unwrap(), b"old");
+        super::move_hook::deny("the rename");
+        super::rename_local_file_inner(&from.to_string_lossy(), &to.to_string_lossy(), None)
+            .await
+            .expect("the same move, retried");
+        assert_eq!(
+            std::fs::read(&to).unwrap(),
+            b"new",
+            "the newer file went back to its name, and the retried move moved it"
+        );
+        assert!(!from.exists());
+        no_move_leftover(dir.path());
+    }
+
+    /// Review of #1666 (round 4): the recovery read any folder with the
+    /// move prefix and put an entry back at the path its record named. A
+    /// record now holds the identity of the folder it was made in and an
+    /// origin below the folder it is found beside: a record copied from
+    /// another folder, an origin with `..`, one reached through a link put
+    /// in place of a folder, or a destination that is not absolute keeps
+    /// its entry where it is and moves nothing. A record that holds, whose
+    /// destination is the held entry itself (its only name), puts it back
+    /// rather than removing it.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_record_that_does_not_hold_moves_nothing() {
+        use std::os::unix::fs::PermissionsExt;
+        let _allow = AllowAll;
+        let top = tempfile::tempdir().unwrap();
+        let dir = top.path().join("dir");
+        let outside = top.path().join("outside");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join("sub")).unwrap();
+        let area = |name: &str| {
+            let area = dir.join(format!(".aeroftp-move-{name}"));
+            std::fs::create_dir(&area).unwrap();
+            std::fs::set_permissions(&area, std::fs::Permissions::from_mode(0o700)).unwrap();
+            area
+        };
+        let (a, b) = (area("a"), area("b"));
+        let identity = super::SetAsideRecord::area_identity(&a).unwrap();
+        let record = |area: &std::path::Path, number: &str, origin: &[u8], going_to: &[u8]| {
+            std::fs::write(area.join(number), number.as_bytes()).unwrap();
+            let mut bytes = super::SetAsideRecord::MAGIC.to_vec();
+            for field in [identity.as_slice(), origin, going_to] {
+                bytes.extend_from_slice(field);
+                bytes.push(0);
+            }
+            std::fs::write(area.join(format!("{number}.origin")), bytes).unwrap();
+        };
+        record(&a, "1", b"../escape.txt", b"");
+        record(&a, "2", b"x.txt", b"relative/name");
+        let only_name = a.join("3");
+        record(
+            &a,
+            "3",
+            b"three.txt",
+            only_name.as_os_str().as_encoded_bytes(),
+        );
+        record(&a, "4", b"sub/f.txt", b"");
+        record(&b, "1", b"b.txt", b"");
+        std::fs::write(dir.join("other.txt"), b"other").unwrap();
+        copy_then_delete_local(
+            &dir.join("other.txt"),
+            &dir.join("other-moved.txt"),
+            crate::LocalPublish::Replace,
+        )
+        .await
+        .unwrap();
+        for (held, origin) in [
+            (a.join("1"), top.path().join("escape.txt")),
+            (a.join("2"), dir.join("x.txt")),
+            (a.join("4"), outside.join("f.txt")),
+            (b.join("1"), dir.join("b.txt")),
+        ] {
+            assert!(held.exists(), "{} is kept", held.display());
+            assert!(
+                std::path::Path::new(&format!("{}.origin", held.display())).exists(),
+                "with its record: {}",
+                held.display()
+            );
+            assert!(!origin.exists(), "nothing at {}", origin.display());
+        }
+        assert_eq!(
+            std::fs::read(dir.join("three.txt")).unwrap(),
+            b"3",
+            "the entry that was its only name went back, not away"
+        );
+        assert!(!only_name.exists());
+    }
+
+    /// CodeRabbit review 6434452413 on #1666: a copy keeps its source's
+    /// mode, so the copy of another account's group-readable 0040 file is
+    /// this account's own with no owner read bit, and the access step's read
+    /// open of it was refused: the move stopped before its publication,
+    /// where it worked before. A source owned by another account needs root
+    /// to make; the hook gives the staged file the state such a copy has.
+    /// The move now publishes it, with its 0040 mode, and leaves nothing.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_moved_file_with_no_owner_read_bit_is_published() {
+        use std::os::unix::fs::PermissionsExt;
+        let _allow = AllowAll;
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            // Root reads any file: the case cannot be made. A CI job run as
+            // root must not pass by skipping it.
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "this test cannot run as root, and CI must not skip it"
+            );
+            eprintln!("SKIPPED: root reads any file");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (from, to) = (
+            dir.path().join("a.txt"),
+            dir.path().join("dest").join("a.txt"),
+        );
+        std::fs::create_dir(to.parent().unwrap()).unwrap();
+        std::fs::write(&from, b"source").unwrap();
+        super::move_hook::set("before the publication", |staged| {
+            std::fs::set_permissions(staged, std::fs::Permissions::from_mode(0o040)).unwrap();
+        });
+        copy_then_delete_local(&from, &to, crate::LocalPublish::Replace)
+            .await
+            .expect("published");
+        let mode = std::fs::metadata(&to).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode, 0o040, "the source's mode");
+        assert!(!from.exists());
+        std::fs::set_permissions(&to, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(std::fs::read(&to).unwrap(), b"source");
+        no_move_leftover(to.parent().unwrap());
+    }
+
+    /// Review of #1666 (round 4): the probe that reads the access a new
+    /// entry gets at the destination was removed by name also when its
+    /// creation failed, so a file at that name, made first by someone else,
+    /// was removed. The probe is now removed only once made: the move stops
+    /// before its publication, and the file at that name is left as it is.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_probe_name_taken_first_is_left_as_it_is() {
+        let _allow = AllowAll;
+        let dir = tempfile::tempdir().unwrap();
+        let (from, to) = (
+            dir.path().join("a.txt"),
+            dir.path().join("dest").join("a.txt"),
+        );
+        std::fs::create_dir(to.parent().unwrap()).unwrap();
+        std::fs::write(&from, b"source").unwrap();
+        let taken = std::rc::Rc::new(std::cell::RefCell::new(None));
+        {
+            let taken = taken.clone();
+            super::move_hook::set("before the probe", move |probe| {
+                std::fs::write(probe, b"theirs").unwrap();
+                *taken.borrow_mut() = Some(probe.to_path_buf());
+            });
+        }
+        let moved = copy_then_delete_local(&from, &to, crate::LocalPublish::Replace).await;
+        assert!(moved.is_err(), "the move stops: {moved:?}");
+        let probe = taken.borrow().clone().expect("the probe was made");
+        assert_eq!(std::fs::read(&probe).unwrap(), b"theirs", "left as it is");
+        assert_eq!(std::fs::read(&from).unwrap(), b"source", "the source stays");
+        assert!(!to.exists(), "nothing is published");
+    }
+
+    /// CodeRabbit review 6433827324 on #1666: a download publishes over a
+    /// source file of a cross-device move after the removal's last look,
+    /// before the take, and the process stops once the take has moved that
+    /// newer file into the private folder beside the source, before it was
+    /// compared and put back. The destination had the older copy, the
+    /// source's name was empty, and the newer file stayed under a prefix the
+    /// scans skip, with nothing to say where it came from: moving again did
+    /// not bring it back. The take now records it first: the next move from
+    /// that folder puts it back at its name before it copies, and moves it.
+    /// Where the claims take no lock, nothing can tell a record left behind
+    /// from one a running move holds, and the entry is not put back
+    /// (CodeRabbit on #1666): the next move from that folder moves nothing
+    /// for it, and says where it is held, what its record names and how to
+    /// bring it back without overwriting what holds the origin now.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn an_entry_set_aside_where_nothing_can_tell_is_named_with_its_way_back() {
+        let _allow = AllowAll;
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::write(source.join("a.txt"), b"old").unwrap();
+        let moved = dir.path().join("moved");
+        super::move_hook::set("before the take", |path| publish_over(path, b"new"));
+        super::move_hook::set("after the take", |_| panic!("the process stops here"));
+        let (from, to) = (source.clone(), moved.clone());
+        let stopped = tokio::spawn(async move {
+            copy_then_delete_local(&from, &to, crate::LocalPublish::Replace).await
+        })
+        .await;
+        super::move_hook::allow_all();
+        assert!(stopped.is_err_and(|e| e.is_panic()), "the move stopped");
+        let held: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with(".aeroftp-move-")
+            })
+            .flat_map(|area| {
+                std::fs::read_dir(area)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().path())
+            })
+            .filter(|path| !path.to_string_lossy().ends_with(".origin"))
+            .collect();
+        assert_eq!(held.len(), 1, "the newer file is held aside: {held:?}");
+        crate::providers::atomic_write::temp_claim::set_cannot_tell(true);
+        let notices = super::restore_set_aside(dir.path());
+        crate::providers::atomic_write::temp_claim::set_cannot_tell(false);
+        assert_eq!(
+            notices.len(),
+            1,
+            "one notice for the held entry: {notices:?}"
+        );
+        let notice = &notices[0];
+        assert!(notice.contains(&held[0].display().to_string()), "{notice}");
+        assert!(
+            notice.contains(&source.join("a.txt").display().to_string()),
+            "the origin its record names: {notice}"
+        );
+        assert!(notice.contains("never overwriting"), "{notice}");
+        assert_eq!(std::fs::read(&held[0]).unwrap(), b"new", "still held");
+        assert!(!source.join("a.txt").exists(), "nothing was moved");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn an_entry_a_stopped_move_set_aside_goes_back_at_the_next_move() {
+        let _allow = AllowAll;
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::write(source.join("a.txt"), b"old").unwrap();
+        let moved = dir.path().join("moved");
+        super::move_hook::set("before the take", |path| publish_over(path, b"new"));
+        super::move_hook::set("after the take", |_| panic!("the process stops here"));
+        let (from, to) = (source.clone(), moved.clone());
+        let stopped = tokio::spawn(async move {
+            copy_then_delete_local(&from, &to, crate::LocalPublish::Replace).await
+        })
+        .await;
+        super::move_hook::allow_all();
+        assert!(stopped.is_err_and(|e| e.is_panic()), "the move stopped");
+        assert_eq!(std::fs::read(moved.join("a.txt")).unwrap(), b"old");
+        assert!(
+            !source.join("a.txt").exists(),
+            "the newer file is held aside"
+        );
+        let held: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with(".aeroftp-move-")
+            })
+            .flat_map(|area| {
+                std::fs::read_dir(area)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().path())
+            })
+            .collect();
+        assert_eq!(held.len(), 2, "the newer file and its record: {held:?}");
+        copy_then_delete_local(&source, &moved, crate::LocalPublish::Replace)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read(moved.join("a.txt")).unwrap(),
+            b"new",
+            "the newer file went back to its name, and the next move moved it"
+        );
+        assert!(!source.exists());
+        no_move_leftover(dir.path());
+    }
+
+    /// Review of #1666 (F15b): an entry that changed and lost its name stays
+    /// in the private folder beside the source. A later entry whose removal
+    /// fails used to end the removal with `?`, and the folder was removed
+    /// recursively with the entry kept in it. The folder is now kept from its
+    /// creation and removed only once empty: after the error the kept entry
+    /// is still there, and the error names it.
+    #[tokio::test]
+    async fn an_entry_set_aside_survives_a_later_error() {
+        let _allow = AllowAll;
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::write(source.join("a.txt"), b"old").unwrap();
+        std::fs::write(source.join("b.txt"), b"old").unwrap();
+        let moved = dir.path().join("moved");
+        super::move_hook::set("before the take", |path| publish_over(path, b"new"));
+        {
+            super::move_hook::set("after the take", |path| {
+                std::fs::write(path, b"later").unwrap()
+            });
+        }
+        super::move_hook::deny("the removal");
+        let result = copy_then_delete_local(&source, &moved, crate::LocalPublish::Replace).await;
+        super::move_hook::allow_all();
+        let error = result.unwrap_err();
+        assert!(error.contains("removing the source failed"), "{error}");
+        let kept = error.rsplit("is kept at ").next().unwrap();
+        let kept: Vec<&str> = kept.split(", ").collect();
+        let bytes: Vec<Vec<u8>> = kept
+            .iter()
+            .map(|path| std::fs::read(path).unwrap())
+            .collect();
+        assert!(bytes.contains(&b"new".to_vec()), "{error}: {bytes:?}");
+        assert_eq!(std::fs::read(moved.join("a.txt")).unwrap(), b"old");
+        assert_eq!(std::fs::read(moved.join("b.txt")).unwrap(), b"old");
+    }
+
+    #[tokio::test]
+    async fn folder_copy_skips_stage_and_cross_device_move_keeps_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        let stage = source.join(".aeroftp-fallback-dl-active");
+        std::fs::create_dir_all(&stage).unwrap();
+        std::fs::write(stage.join("partial"), b"pending").unwrap();
+        std::fs::write(source.join(".aeroftp-fallback-dl-notes"), b"published").unwrap();
+        let copied = dir.path().join("copied");
+        copy_dir_recursive_cancellable(
+            &source,
+            &copied,
+            0,
+            super::NestedLinks::Skip,
+            None,
+            super::LocalPublish::Replace,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(!copied.join(".aeroftp-fallback-dl-active").exists());
+        assert_eq!(
+            std::fs::read(copied.join(".aeroftp-fallback-dl-notes")).unwrap(),
+            b"published"
+        );
+        assert!(copy_then_delete_local(
+            &source,
+            &dir.path().join("moved"),
+            crate::LocalPublish::Replace
+        )
+        .await
+        .is_err());
+        assert_eq!(std::fs::read(stage.join("partial")).unwrap(), b"pending");
+        assert!(source.join(".aeroftp-fallback-dl-notes").is_file());
+    }
+
+    /// CodeRabbit CLI on #1666: a move that meets a download stage refuses
+    /// before it writes. The destination keeps its files whatever order the
+    /// folder lists in: both layouts put the stage in one subfolder and a
+    /// file the destination already has in the other.
+    #[tokio::test]
+    async fn a_move_refused_for_a_stage_leaves_both_trees_unchanged() {
+        for (with_file, with_stage) in [("a", "b"), ("b", "a")] {
+            let dir = tempfile::tempdir().unwrap();
+            let source = dir.path().join("source");
+            let stage = source.join(with_stage).join(".aeroftp-fallback-dl-active");
+            std::fs::create_dir_all(&stage).unwrap();
+            std::fs::write(stage.join("partial"), b"pending").unwrap();
+            std::fs::create_dir_all(source.join(with_file)).unwrap();
+            std::fs::write(source.join(with_file).join("report.txt"), b"new").unwrap();
+            let moved = dir.path().join("moved");
+            std::fs::create_dir_all(moved.join(with_file)).unwrap();
+            std::fs::write(moved.join(with_file).join("report.txt"), b"old").unwrap();
+
+            let refused =
+                copy_then_delete_local(&source, &moved, crate::LocalPublish::Replace).await;
+            assert!(
+                refused
+                    .as_ref()
+                    .is_err_and(|e| e.contains("download stage")),
+                "{with_stage}: {refused:?}"
+            );
+            assert_eq!(
+                std::fs::read(moved.join(with_file).join("report.txt")).unwrap(),
+                b"old",
+                "the stage in {with_stage}: the destination keeps its file"
+            );
+            assert!(
+                !moved.join(with_stage).exists(),
+                "nothing new at the destination"
+            );
+            assert_eq!(
+                std::fs::read(source.join(with_file).join("report.txt")).unwrap(),
+                b"new"
+            );
+            assert_eq!(std::fs::read(stage.join("partial")).unwrap(), b"pending");
+        }
+    }
 
     /// Deep-scan 39, 40: a folder moved across devices arrives with the links
     /// inside it, as links, and their targets are left alone; a copy still
@@ -12786,13 +16661,23 @@ mod local_link_tests {
         std::os::unix::fs::symlink(&elsewhere, from.join("dir_link")).unwrap();
 
         let copied = dir.path().join("copied");
-        copy_dir_recursive(&from, &copied, 0, super::NestedLinks::Skip)
-            .await
-            .unwrap();
+        copy_dir_recursive_cancellable(
+            &from,
+            &copied,
+            0,
+            super::NestedLinks::Skip,
+            None,
+            super::LocalPublish::Replace,
+            None,
+        )
+        .await
+        .unwrap();
         assert!(std::fs::symlink_metadata(copied.join("sub/file_link")).is_err());
 
         let to = dir.path().join("to");
-        copy_then_delete_local(&from, &to).await.unwrap();
+        copy_then_delete_local(&from, &to, crate::LocalPublish::Replace)
+            .await
+            .unwrap();
         assert!(std::fs::symlink_metadata(&from).is_err());
         assert_eq!(std::fs::read(to.join("plain.txt")).unwrap(), b"plain");
         assert_eq!(
@@ -12817,7 +16702,9 @@ mod local_link_tests {
         let file_link = dir.path().join("file_link");
         std::os::unix::fs::symlink(&target, &file_link).unwrap();
         let moved = dir.path().join("moved_file_link");
-        copy_then_delete_local(&file_link, &moved).await.unwrap();
+        copy_then_delete_local(&file_link, &moved, crate::LocalPublish::Replace)
+            .await
+            .unwrap();
         assert!(std::fs::symlink_metadata(&file_link).is_err());
         assert!(std::fs::symlink_metadata(&moved)
             .unwrap()
@@ -12829,7 +16716,9 @@ mod local_link_tests {
         let dir_link = dir.path().join("dir_link");
         std::os::unix::fs::symlink(&folder, &dir_link).unwrap();
         let moved_dir = dir.path().join("moved_dir_link");
-        copy_then_delete_local(&dir_link, &moved_dir).await.unwrap();
+        copy_then_delete_local(&dir_link, &moved_dir, crate::LocalPublish::Replace)
+            .await
+            .unwrap();
         assert_eq!(std::fs::read_link(&moved_dir).unwrap(), folder);
         assert!(folder.is_dir());
 
@@ -12839,7 +16728,9 @@ mod local_link_tests {
         std::os::unix::fs::symlink(&outside, &dest).unwrap();
         let src = dir.path().join("src.txt");
         std::fs::write(&src, b"moved").unwrap();
-        copy_then_delete_local(&src, &dest).await.unwrap();
+        copy_then_delete_local(&src, &dest, crate::LocalPublish::Replace)
+            .await
+            .unwrap();
         assert_eq!(std::fs::read(&outside).unwrap(), b"outside");
         assert!(!std::fs::symlink_metadata(&dest)
             .unwrap()
@@ -12906,17 +16797,31 @@ mod local_link_tests {
         let dst = dir.path().join("dst");
         std::fs::create_dir(&dst).unwrap();
         std::os::unix::fs::symlink(outside.join("a.txt"), dst.join("a.txt")).unwrap();
-        assert!(copy_dir_recursive(&src, &dst, 0, super::NestedLinks::Skip)
-            .await
-            .is_err());
+        assert!(copy_dir_recursive_cancellable(
+            &src,
+            &dst,
+            0,
+            super::NestedLinks::Skip,
+            None,
+            super::LocalPublish::Replace,
+            None
+        )
+        .await
+        .is_err());
         assert!(!outside.join("a.txt").exists(), "nothing written outside");
         let dst_link = dir.path().join("dst_link");
         std::os::unix::fs::symlink(&outside, &dst_link).unwrap();
-        assert!(
-            copy_dir_recursive(&src, &dst_link, 0, super::NestedLinks::Skip)
-                .await
-                .is_err()
-        );
+        assert!(copy_dir_recursive_cancellable(
+            &src,
+            &dst_link,
+            0,
+            super::NestedLinks::Skip,
+            None,
+            super::LocalPublish::Replace,
+            None
+        )
+        .await
+        .is_err());
         assert!(!outside.join("a.txt").exists());
     }
 }
@@ -12925,6 +16830,88 @@ mod local_link_tests {
 mod rename_local_exdev_tests {
     use super::{copy_then_delete_local, is_cross_device_rename_error, rename_local_file_inner};
     use std::io::{Error, ErrorKind};
+
+    /// Greptile review 6433872665 on #1666 found it on Linux; the same on
+    /// Windows: a cross-device move prepares its copy in a folder beside the
+    /// destination, and an entry made there inherits that folder's DACL; a
+    /// rename on the volume keeps it, so what was merged into a folder
+    /// already there missed what that folder hands down (here a read for
+    /// Guests), where the merge base made it in that folder. Each new entry
+    /// now has, before the publication, the DACL one made there has: a new
+    /// file, a new folder, a file in it and a link read the same as a file,
+    /// a folder and a link made in that folder.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_merged_move_takes_the_inherited_access_of_the_folder_it_lands_in() {
+        let dacl =
+            |path: &std::path::Path, link: bool| super::windows_dacl::of(path, link).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("dest");
+        let sub = dest.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let granted = std::process::Command::new("icacls")
+            .arg(&sub)
+            .args(["/grant", "*S-1-5-32-546:(OI)(CI)(R)"])
+            .output()
+            .expect("icacls runs");
+        assert!(
+            granted.status.success(),
+            "icacls refused: {}",
+            String::from_utf8_lossy(&granted.stderr)
+        );
+        let reference = sub.join("reference");
+        std::fs::create_dir(&reference).unwrap();
+        std::fs::write(sub.join("reference.txt"), b"made here").unwrap();
+        std::fs::write(reference.join("h.txt"), b"made here").unwrap();
+        std::fs::write(dest.join("control.txt"), b"made above").unwrap();
+        assert_ne!(
+            dacl(&dest.join("control.txt"), false),
+            dacl(&sub.join("reference.txt"), false),
+            "the folder hands down an entry its parent does not"
+        );
+        let source = dir.path().join("source");
+        std::fs::create_dir_all(source.join("sub/new")).unwrap();
+        std::fs::write(source.join("sub/new.txt"), b"moved").unwrap();
+        std::fs::write(source.join("sub/new/h.txt"), b"moved").unwrap();
+        // A link has a DACL of its own. Making one needs the privilege a CI
+        // runner's account has: there a skip would be a green that proved
+        // nothing.
+        let links = match std::os::windows::fs::symlink_file("new.txt", source.join("sub/link.txt"))
+        {
+            Ok(()) => {
+                std::os::windows::fs::symlink_file("reference.txt", sub.join("reference-link.txt"))
+                    .unwrap();
+                true
+            }
+            Err(e) => {
+                assert!(std::env::var_os("CI").is_none(), "no link on CI: {e}");
+                eprintln!("SKIPPED the link: {e}");
+                false
+            }
+        };
+        copy_then_delete_local(&source, &dest, crate::LocalPublish::Replace)
+            .await
+            .unwrap();
+        assert!(!source.exists());
+        for (moved, made) in [
+            ("new.txt", "reference.txt"),
+            ("new", "reference"),
+            ("new/h.txt", "reference/h.txt"),
+        ] {
+            assert_eq!(
+                dacl(&sub.join(moved), false),
+                dacl(&sub.join(made), false),
+                "{moved}"
+            );
+        }
+        if links {
+            assert_eq!(
+                dacl(&sub.join("link.txt"), true),
+                dacl(&sub.join("reference-link.txt"), true),
+                "link.txt"
+            );
+        }
+    }
 
     #[test]
     fn detects_crosses_devices_kind() {
@@ -12960,7 +16947,9 @@ mod rename_local_exdev_tests {
         let to = dst_root.path().join("photo.jpg");
         std::fs::write(&from, b"mtp-payload").expect("write src");
 
-        copy_then_delete_local(&from, &to).await.expect("move");
+        copy_then_delete_local(&from, &to, crate::LocalPublish::Replace)
+            .await
+            .expect("move");
 
         assert!(!from.exists(), "source must be gone after move");
         assert_eq!(std::fs::read(&to).expect("read dest"), b"mtp-payload");
@@ -12977,13 +16966,360 @@ mod rename_local_exdev_tests {
         std::fs::write(from_dir.join("b.jpg"), b"b").expect("write b");
         let to_dir = dst_root.path().join("DCIM");
 
-        copy_then_delete_local(&from_dir, &to_dir)
+        copy_then_delete_local(&from_dir, &to_dir, crate::LocalPublish::Replace)
             .await
             .expect("move dir");
 
         assert!(!from_dir.exists());
         assert_eq!(std::fs::read(to_dir.join("Camera/a.jpg")).unwrap(), b"a");
         assert_eq!(std::fs::read(to_dir.join("b.jpg")).unwrap(), b"b");
+    }
+
+    /// The seams [`super::move_no_replace`] reads on a volume with hard
+    /// links and no native no-replace rename, set for one test and cleared
+    /// however it ends.
+    #[cfg(not(windows))]
+    struct OnlyHardLinks;
+
+    #[cfg(not(windows))]
+    impl OnlyHardLinks {
+        fn set() -> Self {
+            super::ONLY_HARD_LINKS.with(|flag| flag.set(true));
+            Self
+        }
+    }
+
+    #[cfg(not(windows))]
+    impl Drop for OnlyHardLinks {
+        fn drop(&mut self) {
+            super::ONLY_HARD_LINKS.with(|flag| flag.set(false));
+            super::move_hook::allow_all();
+        }
+    }
+
+    /// No private folder of a move is left in `dir`.
+    #[cfg(not(windows))]
+    fn no_move_folder_in(dir: &std::path::Path) {
+        let left: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(".aeroftp-move-"))
+            .collect();
+        assert!(left.is_empty(), "left: {left:?}");
+    }
+
+    /// CodeRabbit review 6432505740 on #1666 (Major): a rename without
+    /// overwrite on a volume with hard links but no native no-replace rename
+    /// linked the file to its new name and then removed the old name. A file
+    /// published at the old name in between was deleted, and the move
+    /// reported done. The source is now set aside first, in a private folder
+    /// beside it, and removed there: a file that takes the old name during
+    /// the move stays, and the moved one is at the new name.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn a_name_replaced_during_a_hard_link_move_keeps_its_replacement() {
+        let _seams = OnlyHardLinks::set();
+        let dir = tempfile::tempdir().unwrap();
+        let from = dir.path().join("old.txt");
+        let to = dir.path().join("new.txt");
+        std::fs::write(&from, b"moved").unwrap();
+        super::move_hook::set("after the link", |from| {
+            std::fs::write(from, b"published meanwhile").unwrap()
+        });
+        rename_local_file_inner(&from.to_string_lossy(), &to.to_string_lossy(), Some(false))
+            .await
+            .expect("moved");
+        assert_eq!(std::fs::read(&to).unwrap(), b"moved");
+        assert_eq!(std::fs::read(&from).unwrap(), b"published meanwhile");
+        no_move_folder_in(dir.path());
+    }
+
+    /// The same move when an entry appears at the new name after the check:
+    /// the link refuses it, the source goes back to its name, and the move
+    /// reports the destination taken. When the old name was taken meanwhile
+    /// too, the source stays in the private folder, and the error names it.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn a_hard_link_move_refused_at_its_destination_puts_the_source_back() {
+        let _seams = OnlyHardLinks::set();
+        for name_taken in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let from = dir.path().join("old.txt");
+            let to = dir.path().join("new.txt");
+            std::fs::write(&from, b"source").unwrap();
+            let (taken_to, taken_from) = (to.clone(), from.clone());
+            super::move_hook::set("after the set-aside", move |_| {
+                std::fs::write(&taken_to, b"appeared").unwrap();
+                if name_taken {
+                    std::fs::write(&taken_from, b"new at the old name").unwrap();
+                }
+            });
+            let error = rename_local_file_inner(
+                &from.to_string_lossy(),
+                &to.to_string_lossy(),
+                Some(false),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(std::fs::read(&to).unwrap(), b"appeared");
+            if name_taken {
+                assert_eq!(std::fs::read(&from).unwrap(), b"new at the old name");
+                let kept = error.rsplit("it is kept at ").next().unwrap();
+                assert_eq!(std::fs::read(kept).unwrap(), b"source", "{error}");
+            } else {
+                assert!(error.contains(super::DEST_EXISTS_MARKER), "{error}");
+                assert_eq!(std::fs::read(&from).unwrap(), b"source");
+                no_move_folder_in(dir.path());
+            }
+        }
+    }
+
+    /// Review of the fix above: the set-aside ran before anything said a
+    /// hard link was possible, so a folder, and a file on a volume with
+    /// neither step, paid a private folder and two renames across folders
+    /// for the plain rename they end in, and a read-only folder or a FUSE
+    /// mount without renames across folders refused what the plain rename
+    /// did. A probe decides first: neither makes a private folder now.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn a_move_with_no_hard_link_possible_takes_the_plain_rename_only() {
+        struct Neither;
+        impl Drop for Neither {
+            fn drop(&mut self) {
+                super::NEITHER_NO_REPLACE_NOR_LINK.with(|flag| flag.set(false));
+            }
+        }
+        for folder in [false, true] {
+            let _seams = OnlyHardLinks::set();
+            let _neither = (!folder).then(|| {
+                super::NEITHER_NO_REPLACE_NOR_LINK.with(|flag| flag.set(true));
+                Neither
+            });
+            super::move_hook::set("after the set-aside", |_| panic!("set aside"));
+            let dir = tempfile::tempdir().unwrap();
+            let from = dir.path().join("old");
+            let to = dir.path().join("new");
+            if folder {
+                std::fs::create_dir(&from).unwrap();
+                std::fs::write(from.join("f.txt"), b"in").unwrap();
+            } else {
+                std::fs::write(&from, b"ok").unwrap();
+            }
+            rename_local_file_inner(&from.to_string_lossy(), &to.to_string_lossy(), Some(false))
+                .await
+                .expect("moved");
+            assert!(!from.exists(), "folder {folder}");
+            if folder {
+                assert_eq!(std::fs::read(to.join("f.txt")).unwrap(), b"in");
+            } else {
+                assert_eq!(std::fs::read(&to).unwrap(), b"ok");
+            }
+            no_move_folder_in(dir.path());
+        }
+    }
+
+    /// CodeRabbit review 6433827324 on #1666, the same set-aside in a move
+    /// on one volume with only hard links: a process that stopped after the
+    /// set-aside left the source in the private folder until it was moved
+    /// back by hand (a declared limit), and one that stopped after the link
+    /// left it a second name there. The set-aside is now recorded first, and
+    /// the same move retried puts the source back at its name before it
+    /// reads `from` (and moves it), or only drops the second name of a file
+    /// already at its destination (and refuses, the destination taken).
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_source_a_stopped_move_set_aside_goes_back_at_the_next_move() {
+        use std::os::unix::fs::MetadataExt;
+        for point in ["after the set-aside", "after the link"] {
+            let _seams = OnlyHardLinks::set();
+            let dir = tempfile::tempdir().unwrap();
+            let (from, to) = (dir.path().join("old"), dir.path().join("new"));
+            std::fs::write(&from, b"ok").unwrap();
+            super::move_hook::set(point, |_| panic!("the process stops here"));
+            let (stopped_from, stopped_to) = (from.clone(), to.clone());
+            let stopped = tokio::spawn(async move {
+                rename_local_file_inner(
+                    &stopped_from.to_string_lossy(),
+                    &stopped_to.to_string_lossy(),
+                    Some(false),
+                )
+                .await
+            })
+            .await;
+            super::move_hook::allow_all();
+            assert!(stopped.is_err_and(|e| e.is_panic()), "{point}: stopped");
+            assert!(!from.exists(), "{point}: the source is held aside");
+            let retried = rename_local_file_inner(
+                &from.to_string_lossy(),
+                &to.to_string_lossy(),
+                Some(false),
+            )
+            .await;
+            assert!(!from.exists(), "{point}: it was moved");
+            if point == "after the set-aside" {
+                retried.expect("the same move, retried, moves the source put back");
+                assert_eq!(std::fs::read(&to).unwrap(), b"ok", "{point}");
+                assert_eq!(std::fs::metadata(&to).unwrap().nlink(), 1, "{point}");
+            } else {
+                assert!(
+                    retried
+                        .as_ref()
+                        .is_err_and(|e| e.starts_with(super::DEST_EXISTS_MARKER)),
+                    "{point}: the file is at its destination already: {retried:?}"
+                );
+                assert_eq!(std::fs::read(&to).unwrap(), b"ok", "{point}");
+                assert_eq!(
+                    std::fs::metadata(&to).unwrap().nlink(),
+                    1,
+                    "{point}: its second name is gone"
+                );
+            }
+            no_move_folder_in(dir.path());
+        }
+    }
+
+    /// CodeRabbit review 6434452413 on #1666: the recovery dropped the held
+    /// source as a second name whenever the name it was going to held the
+    /// same file, also when that link was made there by someone else after
+    /// the move's check, and the move stopped before its own link: the
+    /// source's name was lost though the move never published it. The
+    /// record now says "linked" only after this move's link: here another
+    /// link is made at the destination right after the set-aside and the
+    /// move stops; the retry puts the source back at its name, and the other
+    /// link stays (the destination taken, the retry is refused).
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_link_made_by_someone_else_is_no_proof_the_move_published() {
+        use std::os::unix::fs::MetadataExt;
+        let _seams = OnlyHardLinks::set();
+        let dir = tempfile::tempdir().unwrap();
+        let (from, to) = (dir.path().join("old"), dir.path().join("new"));
+        std::fs::write(&from, b"ok").unwrap();
+        {
+            let (dir, to) = (dir.path().to_path_buf(), to.clone());
+            super::move_hook::set("after the set-aside", move |_| {
+                let held = std::fs::read_dir(&dir)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().path())
+                    .find(|path| {
+                        path.file_name()
+                            .unwrap()
+                            .to_string_lossy()
+                            .starts_with(".aeroftp-move-")
+                    })
+                    .expect("the private folder")
+                    .join("1");
+                std::fs::hard_link(held, &to).unwrap();
+                panic!("the process stops here");
+            });
+        }
+        let (stopped_from, stopped_to) = (from.clone(), to.clone());
+        let stopped = tokio::spawn(async move {
+            rename_local_file_inner(
+                &stopped_from.to_string_lossy(),
+                &stopped_to.to_string_lossy(),
+                Some(false),
+            )
+            .await
+        })
+        .await;
+        super::move_hook::allow_all();
+        assert!(stopped.is_err_and(|e| e.is_panic()), "stopped");
+        assert!(!from.exists(), "the source is held aside");
+        let retried =
+            rename_local_file_inner(&from.to_string_lossy(), &to.to_string_lossy(), Some(false))
+                .await;
+        assert!(
+            retried
+                .as_ref()
+                .is_err_and(|e| e.starts_with(super::DEST_EXISTS_MARKER)),
+            "the other link holds the destination: {retried:?}"
+        );
+        assert_eq!(std::fs::read(&from).unwrap(), b"ok", "back at its name");
+        assert_eq!(std::fs::read(&to).unwrap(), b"ok", "the other link stays");
+        assert_eq!(std::fs::metadata(&from).unwrap().nlink(), 2);
+        no_move_folder_in(dir.path());
+    }
+
+    /// Review of the fix above: a link refused across volumes (EXDEV) puts
+    /// the source back; when another file had taken its name meanwhile, the
+    /// put-back failed and its message, carrying the EXDEV text, read as a
+    /// cross-device rename, so the copy fallback moved the file at `from`,
+    /// not the source, and the kept one was no longer named. The failed
+    /// put-back is now an error of its own type, terminal before any
+    /// reading of kinds or texts. With the put-back working, the EXDEV
+    /// fallback copies the source, as before; and a path that contains
+    /// "exdev" no longer passes for a cross-device error either.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn a_source_that_cannot_go_back_is_never_moved_as_cross_device() {
+        for (taken, folder) in [(true, "dir"), (false, "dir"), (true, "exdev-dir")] {
+            let _seams = OnlyHardLinks::set();
+            let dir = tempfile::tempdir().unwrap();
+            let base = dir.path().join(folder);
+            std::fs::create_dir(&base).unwrap();
+            let from = base.join("old.txt");
+            let to = base.join("new.txt");
+            std::fs::write(&from, b"source").unwrap();
+            let exdev = folder == "dir";
+            if exdev {
+                super::move_hook::deny("the link");
+            }
+            let (taken_from, taken_to) = (from.clone(), to.clone());
+            super::move_hook::set("after the set-aside", move |_| {
+                if taken {
+                    std::fs::write(&taken_from, b"another file").unwrap();
+                }
+                if !exdev {
+                    std::fs::write(&taken_to, b"appeared").unwrap();
+                }
+            });
+            let result = rename_local_file_inner(
+                &from.to_string_lossy(),
+                &to.to_string_lossy(),
+                Some(false),
+            )
+            .await;
+            let label = format!("taken {taken}, {folder}");
+            if taken {
+                let error = result.unwrap_err();
+                assert!(error.starts_with("Failed to rename:"), "{label}: {error}");
+                assert!(!error.contains("cross-device fallback"), "{label}: {error}");
+                assert_eq!(std::fs::read(&from).unwrap(), b"another file", "{label}");
+                let kept = error.rsplit("it is kept at ").next().unwrap();
+                assert_eq!(std::fs::read(kept).unwrap(), b"source", "{label}");
+                if exdev {
+                    assert!(!to.exists(), "{label}");
+                } else {
+                    assert_eq!(std::fs::read(&to).unwrap(), b"appeared", "{label}");
+                }
+            } else {
+                result.expect("the put-back works: the cross-device copy moves the source");
+                assert_eq!(std::fs::read(&to).unwrap(), b"source", "{label}");
+                assert!(!from.exists(), "{label}");
+                no_move_folder_in(&base);
+            }
+        }
+    }
+
+    /// The private name removed after the link: where that removal fails,
+    /// the move is still done (the old name is already gone), and the second
+    /// name is left in the private folder, with a warning, never at `from`.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn a_hard_link_move_whose_private_name_stays_is_done() {
+        let _seams = OnlyHardLinks::set();
+        super::move_hook::deny("the unlink");
+        let dir = tempfile::tempdir().unwrap();
+        let from = dir.path().join("old.txt");
+        let to = dir.path().join("new.txt");
+        std::fs::write(&from, b"ok").unwrap();
+        rename_local_file_inner(&from.to_string_lossy(), &to.to_string_lossy(), Some(false))
+            .await
+            .expect("moved");
+        assert_eq!(std::fs::read(&to).unwrap(), b"ok");
+        assert!(!from.exists());
     }
 
     #[tokio::test]
@@ -17797,15 +22133,15 @@ fn set_close_to_tray(enabled: bool) {
 /// cut off mid-write.
 /// `exit_app` blocks on the async runtime, so it must not run inside an async
 /// command: dispatch it onto the main thread, like the menu handler does.
-/// After a refused Quit the running flag stays false while the draining
-/// worker exits (7AOzF9); restart background sync through the normal
-/// admission path once the retained worker has finished, so later file
+/// After a refused Quit or a refused Disable the running flag stays false while
+/// the draining worker exits (7AOzF9); restart background sync through the
+/// normal admission path once the retained worker has finished, so later file
 /// changes keep syncing instead of stopping silently (Greptile 7AOb2t).
 ///
 /// The wait has no polling deadline: recovery stays pending until the worker
 /// actually finishes, and is abandoned only when a later stop or pause
 /// (epoch move) or a manual start intervenes (CodeRabbit on #1685).
-/// Wait for the draining worker after a refused quit and run `restart` once it
+/// Wait for the draining worker after the refusal and run `restart` once it
 /// exits, unless a newer stop/pause (epoch move) or manual start intervened.
 /// Has no polling deadline (7AUFnE).
 const APPLICATION_QUITTING_ERR: &str = "Application is quitting";
@@ -17835,7 +22171,9 @@ impl From<String> for SyncRestartError {
     }
 }
 
-async fn recover_background_sync_after_refused_quit<F, Fut, E>(
+async fn recover_background_sync_after_refusal<F, Fut, E>(
+    exiting: &std::sync::atomic::AtomicBool,
+    active: &std::sync::Mutex<Option<ExitOutcomeRx>>,
     stop_epoch: u64,
     mut restart: F,
 ) -> bool
@@ -17847,23 +22185,71 @@ where
     if !wait_for_draining_worker(stop_epoch).await {
         return false;
     }
-    restart_after_refused_exit_on(&EXITING, &EXIT_ACTIVE, true, stop_epoch, move |_ep| {
-        restart()
-    })
-    .await
+    restart_after_refused_exit_on(exiting, active, true, stop_epoch, move |_ep| restart()).await
 }
 
-fn restart_background_sync_after_refused_quit(app: tauri::AppHandle, stop_epoch: u64) {
+/// The stop epoch whose restart a pending recovery still owes. A Disable that
+/// comes meanwhile moves the epoch, which cancels that recovery: when it is
+/// refused too, it takes the restart over ([`stop_background_sync_worker`]).
+static BACKGROUND_SYNC_RESTART_OWED: std::sync::Mutex<Option<u64>> = std::sync::Mutex::new(None);
+
+fn restart_owed() -> std::sync::MutexGuard<'static, Option<u64>> {
+    BACKGROUND_SYNC_RESTART_OWED
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Owes the restart of its epoch until it is dropped. A newer one is left alone
+/// both ways.
+struct OwedRestart(u64);
+
+impl OwedRestart {
+    fn new(stop_epoch: u64) -> Self {
+        let mut owed = restart_owed();
+        *owed = (*owed).max(Some(stop_epoch));
+        Self(stop_epoch)
+    }
+}
+
+impl Drop for OwedRestart {
+    fn drop(&mut self) {
+        let mut owed = restart_owed();
+        if *owed == Some(self.0) {
+            *owed = None;
+        }
+    }
+}
+
+/// Run [`recover_background_sync_after_refusal`] in its own task. The restart is
+/// owed from this call on, not from when the task first runs.
+fn spawn_background_sync_recovery<F, Fut, E>(
+    exiting: &'static std::sync::atomic::AtomicBool,
+    active: &'static std::sync::Mutex<Option<ExitOutcomeRx>>,
+    stop_epoch: u64,
+    restart: F,
+) -> tokio::task::JoinHandle<bool>
+where
+    F: FnMut() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = Result<(), E>> + Send + 'static,
+    E: Into<SyncRestartError> + Send + 'static,
+{
+    let owed = OwedRestart::new(stop_epoch);
     tokio::spawn(async move {
-        let _ = recover_background_sync_after_refused_quit(stop_epoch, move || {
-            let app_c = app.clone();
-            async move {
-                do_start_background_sync_for_epoch_typed(app_c, Some(stop_epoch))
-                    .await
-                    .map(|_| ())
-            }
-        })
-        .await;
+        let _owed = owed;
+        recover_background_sync_after_refusal(exiting, active, stop_epoch, restart).await
+    })
+}
+
+/// Start background sync again after a refused Quit or a refused Disable that
+/// had stopped it at `stop_epoch`.
+fn restart_background_sync_after_refusal(app: tauri::AppHandle, stop_epoch: u64) {
+    spawn_background_sync_recovery(&EXITING, &EXIT_ACTIVE, stop_epoch, move || {
+        let app = app.clone();
+        async move {
+            do_start_background_sync_for_epoch_typed(app, Some(stop_epoch))
+                .await
+                .map(|_| ())
+        }
     });
 }
 
@@ -18029,11 +22415,11 @@ where
     restart_after_refused_exit_on(&EXITING, &EXIT_ACTIVE, stopped_worker, stop_epoch, restart).await
 }
 
-/// Restart a quit-stopped background sync worker only when no newer Stop/Pause
-/// superseded `stop_epoch` AND no Quit retry currently owns `exiting`. If a
-/// retry claims `exiting` before OR during admission, wait for that retry's
-/// outcome on `active` before deciding whether to restore sync (7AaEWb,
-/// Greptile 7AavKD, CodeRabbit 7Aa1Qb).
+/// Restart the background sync worker that a refused Quit or Disable stopped,
+/// only when no newer Stop/Pause superseded `stop_epoch` AND no Quit retry
+/// currently owns `exiting`. If a retry claims `exiting` before OR during
+/// admission, wait for that retry's outcome on `active` before deciding whether
+/// to restore sync (7AaEWb, Greptile 7AavKD, CodeRabbit 7Aa1Qb).
 async fn restart_after_refused_exit_on<F, Fut, E>(
     exiting: &std::sync::atomic::AtomicBool,
     active: &std::sync::Mutex<Option<ExitOutcomeRx>>,
@@ -18087,7 +22473,7 @@ where
                 continue;
             }
             Err(SyncRestartError::Other(e)) => {
-                warn!("failed to restart background sync after quit abort: {e}");
+                warn!("failed to restart background sync after a refused Quit or Disable: {e}");
                 return false;
             }
         }
@@ -18156,7 +22542,7 @@ async fn prepare_quit_app(app: tauri::AppHandle) -> Result<(), String> {
                     stop_epoch,
                     should_recover: true,
                 } => {
-                    restart_background_sync_after_refused_quit(app, stop_epoch);
+                    restart_background_sync_after_refusal(app, stop_epoch);
                 }
                 QuitRefusal::PageLost {
                     stopped_worker: true,
@@ -18305,7 +22691,7 @@ async fn quit_app(app: tauri::AppHandle) -> Result<(), String> {
                     should_recover: true,
                 } = refusal
                 {
-                    restart_background_sync_after_refused_quit(app, stop_epoch);
+                    restart_background_sync_after_refusal(app, stop_epoch);
                 }
                 return Err(refusal.message());
             }
@@ -20417,7 +24803,8 @@ pub async fn get_local_files_recursive_checked(
                 .map(|p| crate::sync::normalize_relative_key(&p.to_string_lossy()))
                 .unwrap_or_else(|_| name.clone());
 
-            // Skip excluded paths
+            // Skip excluded paths, and a download's private stage folder with
+            // what it holds: it is not content yet.
             if excludes.is_excluded(&relative_path) {
                 continue;
             }
@@ -20446,6 +24833,9 @@ pub async fn get_local_files_recursive_checked(
             }
 
             let is_dir = metadata.as_ref().map(|m| m.is_dir()).unwrap_or(false);
+            if is_dir && crate::providers::atomic_write::is_download_staging_dir_name(&name) {
+                continue;
+            }
 
             let modified = metadata.as_ref().and_then(|m| {
                 m.modified().ok().map(|t| {
@@ -23319,6 +27709,7 @@ fn add_cloud_pair_blocking(
 ) -> Result<cloud_pairs::CloudPairsConfig, String> {
     cloud_config::refuse_an_unusable_remote_folder(&pair.remote_path, None)?;
     let mut pair = pair;
+    pair.setup_id = Some(cloud_config::new_setup_id());
     if let Some(store) = credential_store::CredentialStore::from_cache() {
         cloud_provider_factory::apply_saved_profile_protocol_to_pair(&store, &mut pair);
     }
@@ -23988,6 +28379,18 @@ async fn walk_cloud_folder_tree(
     Ok(folders)
 }
 
+/// Save the configuration of a new AeroCloud setup. Disable leaves the pair
+/// list: each pair is a new setup too. First and strictly, so that nothing is
+/// turned on while the list still holds the old setups. When the config then
+/// cannot be saved, the pairs go on with the setup they had.
+fn save_new_setup(config: &CloudConfig) -> Result<(), String> {
+    let renewed = cloud_pairs::start_new_setups()?;
+    // Save configuration. The wizard may overwrite even an unreadable file:
+    // setting up AeroCloud from scratch is the explicit intent.
+    cloud_config::save_cloud_config_unchecked(config)
+        .inspect_err(|_| cloud_pairs::restore_setups(&renewed))
+}
+
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 async fn setup_aerocloud(
@@ -24013,6 +28416,9 @@ async fn setup_aerocloud(
         sync_interval_secs,
         protocol_type: protocol_type.unwrap_or_else(|| "ftp".to_string()),
         connection_params: connection_params.unwrap_or(serde_json::Value::Null),
+        // The folders may have an index from before a Disable: this setup
+        // never deletes on its word.
+        setup_id: Some(cloud_config::new_setup_id()),
         ..CloudConfig::default()
     };
 
@@ -24028,9 +28434,7 @@ async fn setup_aerocloud(
         let _ = std::fs::write(&aeroignore_path, sync_ignore::DEFAULT_AEROIGNORE_TEMPLATE);
     }
 
-    // Save configuration. The wizard may overwrite even an unreadable file:
-    // setting up AeroCloud from scratch is the explicit intent.
-    cloud_config::save_cloud_config_unchecked(&config)?;
+    save_new_setup(&config)?;
     tray_badge::set_tray_cloud_actions_enabled(&app, true);
 
     info!(
@@ -24162,13 +28566,48 @@ async fn resume_aerocloud(
     Ok(config)
 }
 
+/// Save the configuration of no AeroCloud setup, as Disable leaves it. The
+/// pairs stay, and `aerocloud pair sync` runs them without turning AeroCloud on:
+/// their setup ends here too, first. When the list cannot be renewed AeroCloud
+/// stays on, because the pairs would go on deleting on the word of the setup
+/// that ended. Only a list whose content is damaged does not hold Disable back:
+/// no sync runs from it. When the config cannot be saved AeroCloud stays on, and
+/// so does the setup of the pairs.
+fn end_setup() -> Result<(), String> {
+    let renewed = match cloud_pairs::start_new_setups() {
+        Ok(renewed) => renewed,
+        Err(e) if cloud_pairs::pairs_file_is_damaged() => {
+            warn!("AeroCloud disabled over a damaged pair list: {e}");
+            Vec::new()
+        }
+        Err(e) => {
+            return Err(format!(
+                "AeroCloud not disabled, its folder pairs '{}' could not be updated: {e}",
+                cloud_pairs::get_pairs_path().display()
+            ));
+        }
+    };
+    // Explicit reset to defaults: may overwrite even an unreadable file.
+    cloud_config::save_cloud_config_unchecked(&CloudConfig::default())
+        .inspect_err(|_| cloud_pairs::restore_setups(&renewed))
+}
+
 /// Fully disable AeroCloud: stop the worker and reset the configuration to
-/// defaults. Re-enabling requires going through the setup wizard again.
+/// defaults. Re-enabling requires going through the setup wizard again. When it
+/// is refused, AeroCloud goes on as it was: the worker this stopped starts again
+/// as soon as it can ([`restart_background_sync_after_refusal`]), without
+/// holding back the answer.
 #[tauri::command]
 async fn disable_aerocloud(app: AppHandle) -> Result<(), String> {
     #[cfg(windows)]
     let previous = cloud_config::load_cloud_config();
-    let _ = stop_background_sync(app.clone()).await;
+    let (_, stopped) = stop_background_sync_noting_epoch(app.clone()).await;
+    let refused = |reason: String| {
+        if let Some(epoch) = stopped {
+            restart_background_sync_after_refusal(app.clone(), epoch);
+        }
+        reason
+    };
 
     // Deregister the Cloud Filter roots this install registered (tracker
     // #237): a root outlives its process, and Disable must not leave an
@@ -24184,15 +28623,14 @@ async fn disable_aerocloud(app: AppHandle) -> Result<(), String> {
         if !cloud_filter_policy::disable_may_reset_after_heal(&heal) {
             let e = heal.unwrap_err();
             warn!("Cloud Filter heal on Disable failed: {}", e);
-            return Err(format!(
+            return Err(refused(format!(
                 "Cloud Filter cleanup failed, AeroCloud not disabled: {}",
                 e
-            ));
+            )));
         }
     }
 
-    // Explicit reset to defaults: may overwrite even an unreadable file.
-    cloud_config::save_cloud_config_unchecked(&CloudConfig::default())?;
+    end_setup().map_err(refused)?;
     tray_badge::set_tray_cloud_actions_enabled(&app, false);
 
     let _ = app.emit(
@@ -24589,9 +29027,10 @@ static BACKGROUND_SYNC_HANDLE: std::sync::LazyLock<tokio::sync::Mutex<Background
 static BACKGROUND_SYNC_DRAIN_NOTIFY: std::sync::LazyLock<tokio::sync::Notify> =
     std::sync::LazyLock::new(tokio::sync::Notify::new);
 /// Incremented every time a quit preparation, stop or pause begins tearing the
-/// worker down. A refused-quit recovery task captures the epoch when it is
-/// scheduled and abandons recovery if the epoch moves, so it can never admit
-/// a replacement worker after a later stop or pause (CodeRabbit on #1685).
+/// worker down. The recovery task of a refused Quit or Disable captures the
+/// epoch when it is scheduled and abandons recovery if the epoch moves, so it
+/// can never admit a replacement worker after a later stop or pause (CodeRabbit
+/// on #1685).
 static BACKGROUND_SYNC_STOP_EPOCH: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
@@ -25612,7 +30051,7 @@ async fn do_start_background_sync_for_epoch_typed(
 
     // Spawn the background worker and retain the JoinHandle so
     // stop_background_sync can await a clean exit. The admission decision,
-    // epoch check (for refused-quit recovery), cancel-token reset, and flag
+    // epoch check (for a recovery after a refusal), cancel-token reset, and flag
     // write happen inside the same locked section.
     let admitted_epoch = admit_background_sync_worker_for_epoch_with_exiting_typed(
         &EXITING,
@@ -25835,38 +30274,61 @@ enum StopWorkerState {
 /// and `disable_aerocloud`. Marks `drain_origin = UserStop` so a later Quit
 /// cannot claim restart ownership (7AWzX9), and waits for any active drain
 /// instead of returning `NotRunning` (7AWzX_).
-async fn stop_background_sync_worker_state(timeout: std::time::Duration) -> StopWorkerState {
-    let should_wait = {
+///
+/// Also returns the epoch of this stop when the worker was running before it, or
+/// when a recovery this stop cancels still owed its restart: for a caller that
+/// may have to start it again (`disable_aerocloud`).
+async fn stop_background_sync_worker(
+    timeout: std::time::Duration,
+) -> (StopWorkerState, Option<u64>) {
+    let (should_wait, stopped) = {
         let mut guard = BACKGROUND_SYNC_HANDLE.lock().await;
-        note_background_sync_stop();
+        // Read before the epoch moves: the recovery gives up when it sees that.
+        let owed = *restart_owed();
+        let epoch = note_background_sync_stop();
         let was_running = BACKGROUND_SYNC_RUNNING.swap(false, Ordering::SeqCst);
         let has_worker = guard.is_busy();
-        if !was_running && !has_worker {
-            false
-        } else {
+        if was_running || has_worker {
             guard.drain_origin = Some(DrainOrigin::UserStop);
             cancel_background_sync_waits();
-            true
         }
+        (
+            was_running || has_worker,
+            (was_running || owed == Some(epoch - 1)).then_some(epoch),
+        )
     };
-    if !should_wait {
-        return StopWorkerState::NotRunning;
-    }
-    if await_background_sync_stop(timeout).await {
+    let state = if !should_wait {
+        StopWorkerState::NotRunning
+    } else if await_background_sync_stop(timeout).await {
         StopWorkerState::Stopped
     } else {
         StopWorkerState::StillDraining
-    }
+    };
+    (state, stopped)
+}
+
+#[cfg(test)]
+async fn stop_background_sync_worker_state(timeout: std::time::Duration) -> StopWorkerState {
+    stop_background_sync_worker(timeout).await.0
 }
 
 #[tauri::command]
 async fn stop_background_sync(app: AppHandle) -> Result<String, String> {
+    stop_background_sync_noting_epoch(app).await.0
+}
+
+/// [`stop_background_sync`], with the epoch that
+/// [`stop_background_sync_worker`] returns.
+async fn stop_background_sync_noting_epoch(
+    app: AppHandle,
+) -> (Result<String, String>, Option<u64>) {
     // Await the worker with a bounded grace window. Only emit `idle` when the
     // worker actually exited; if it is still running past the timeout, keep
     // the handle tracked so the quit guard still refuses exit until it drains.
-    let worker_state = stop_background_sync_worker_state(std::time::Duration::from_secs(5)).await;
+    let (worker_state, stopped) =
+        stop_background_sync_worker(std::time::Duration::from_secs(5)).await;
     if worker_state == StopWorkerState::NotRunning {
-        return Ok("Background sync not running".to_string());
+        return (Ok("Background sync not running".to_string()), stopped);
     }
 
     // Stop badge server and clear sync roots
@@ -25874,7 +30336,10 @@ async fn stop_background_sync(app: AppHandle) -> Result<String, String> {
     sync_badge::clear_all_states().await;
 
     if worker_state == StopWorkerState::StillDraining {
-        return Err("Background sync worker is still finishing an active transfer".to_string());
+        return (
+            Err("Background sync worker is still finishing an active transfer".to_string()),
+            stopped,
+        );
     }
 
     // Reset tray badge to default (no badge)
@@ -25891,7 +30356,7 @@ async fn stop_background_sync(app: AppHandle) -> Result<String, String> {
 
     info!("Background sync stopped");
 
-    Ok("Background sync stopped".to_string())
+    (Ok("Background sync stopped".to_string()), stopped)
 }
 
 #[cfg(test)]
@@ -25924,6 +30389,172 @@ mod background_sync_quit_guard_tests {
         );
         assert!(!BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst));
         assert!(!BACKGROUND_SYNC_HANDLE.lock().await.is_busy());
+    }
+
+    /// The state the app starts from: no stop yet, no worker, no restart owed.
+    async fn as_at_startup() {
+        BACKGROUND_SYNC_RUNNING.store(false, Ordering::SeqCst);
+        BACKGROUND_SYNC_STOP_EPOCH.store(0, Ordering::SeqCst);
+        *BACKGROUND_SYNC_HANDLE.lock().await = BackgroundSyncSlot::default();
+        *restart_owed() = None;
+    }
+
+    /// Run a worker whose last transfer ends when the returned handle is notified.
+    async fn worker_with_a_transfer() -> std::sync::Arc<tokio::sync::Notify> {
+        let transfer = std::sync::Arc::new(tokio::sync::Notify::new());
+        let (stop, ended) = (reset_background_sync_cancel_token(), transfer.clone());
+        BACKGROUND_SYNC_RUNNING.store(true, Ordering::SeqCst);
+        BACKGROUND_SYNC_HANDLE.lock().await.handle = Some(tokio::spawn(async move {
+            stop.cancelled().await;
+            ended.notified().await;
+        }));
+        transfer
+    }
+
+    fn recover_with_an_idle_worker(
+        exiting: &'static AtomicBool,
+        active: &'static std::sync::Mutex<Option<ExitOutcomeRx>>,
+        epoch: u64,
+    ) -> tokio::task::JoinHandle<bool> {
+        spawn_background_sync_recovery(exiting, active, epoch, move || async move {
+            admit_background_sync_worker_for_epoch_with_exiting_typed(exiting, Some(epoch), || {
+                let stop = background_sync_cancel_token();
+                tokio::spawn(async move { stop.cancelled().await })
+            })
+            .await
+            .map(|_| ())
+        })
+    }
+
+    /// The part of a refused Disable that touches the worker, with a stop that
+    /// does not wait for a transfer. `None` when it owes no restart.
+    async fn refused_disable() -> Option<tokio::task::JoinHandle<bool>> {
+        refused_disable_on(&EXITING, &EXIT_ACTIVE).await
+    }
+
+    async fn refused_disable_on(
+        exiting: &'static AtomicBool,
+        active: &'static std::sync::Mutex<Option<ExitOutcomeRx>>,
+    ) -> Option<tokio::task::JoinHandle<bool>> {
+        let (_, stopped) = stop_background_sync_worker(std::time::Duration::from_millis(30)).await;
+        stopped.map(|epoch| recover_with_an_idle_worker(exiting, active, epoch))
+    }
+
+    /// Whether a recovery restarted the worker, once it has ended.
+    async fn restarted(recovery: Option<tokio::task::JoinHandle<bool>>) -> bool {
+        let Some(recovery) = recovery else {
+            return false;
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(10), recovery)
+            .await
+            .expect("the recovery must end")
+            .expect("the recovery must not panic")
+    }
+
+    async fn stop_what_runs() {
+        stop_background_sync_worker_state(std::time::Duration::from_secs(10)).await;
+        as_at_startup().await;
+    }
+
+    #[tokio::test]
+    async fn a_refused_disable_restarts_the_worker_once_its_transfer_ends() {
+        let _serial = TEST_SERIALIZE.lock().await;
+        as_at_startup().await;
+        let transfer = worker_with_a_transfer().await;
+        let recovery = refused_disable().await;
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        assert!(
+            !BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst),
+            "a worker that still transfers must not be replaced"
+        );
+        transfer.notify_one();
+        assert!(restarted(recovery).await, "sync stayed stopped");
+        assert!(BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst));
+        stop_what_runs().await;
+    }
+
+    /// The quit has flags of its own: tests of other modules read the real ones.
+    #[tokio::test]
+    async fn a_refused_disable_restarts_the_worker_after_a_quit_that_fails() {
+        static QUITTING: AtomicBool = AtomicBool::new(true);
+        static QUIT: std::sync::Mutex<Option<ExitOutcomeRx>> = std::sync::Mutex::new(None);
+        let _serial = TEST_SERIALIZE.lock().await;
+        as_at_startup().await;
+        worker_with_a_transfer().await.notify_one();
+        let (outcome, active) = tokio::sync::watch::channel(None);
+        *QUIT.lock().unwrap() = Some(active);
+        let recovery = refused_disable_on(&QUITTING, &QUIT).await;
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        assert!(
+            !BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst),
+            "no worker may start while the app is quitting"
+        );
+        QUITTING.store(false, Ordering::SeqCst);
+        *QUIT.lock().unwrap() = None;
+        let _ = outcome.send(Some(Err("mount busy".to_string())));
+        assert!(restarted(recovery).await, "sync stayed stopped");
+        stop_what_runs().await;
+    }
+
+    /// The first recovery is between two looks at the worker when the second
+    /// Disable comes, so it ends after that one owes the restart: it must not
+    /// drop it, or the third Disable finds none to take over.
+    #[tokio::test]
+    async fn a_disable_refused_again_during_the_transfer_still_restarts_the_worker() {
+        let _serial = TEST_SERIALIZE.lock().await;
+        as_at_startup().await;
+        let transfer = worker_with_a_transfer().await;
+        let first = refused_disable().await;
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        let second = refused_disable().await;
+        assert!(!restarted(first).await, "the newer Disable takes over");
+        let third = refused_disable().await;
+        assert!(!restarted(second).await, "the newer Disable takes over");
+        transfer.notify_one();
+        assert!(restarted(third).await, "sync stayed stopped");
+        assert_eq!(*restart_owed(), None, "nothing is owed any more");
+        stop_what_runs().await;
+    }
+
+    #[tokio::test]
+    async fn a_disable_refused_after_a_refused_quit_still_restarts_the_worker() {
+        let _serial = TEST_SERIALIZE.lock().await;
+        as_at_startup().await;
+        let transfer = worker_with_a_transfer().await;
+        let refusal = prepare_quit_for_cloud_sync(std::time::Duration::from_millis(30)).await;
+        let Err(QuitRefusal::WorkerDraining { stop_epoch, .. }) = refusal else {
+            panic!("a worker that still transfers must refuse Quit: {refusal:?}");
+        };
+        let quit = recover_with_an_idle_worker(&EXITING, &EXIT_ACTIVE, stop_epoch);
+        let disable = refused_disable().await;
+        assert!(!restarted(Some(quit)).await, "the Disable takes over");
+        transfer.notify_one();
+        assert!(restarted(disable).await, "sync stayed stopped");
+        stop_what_runs().await;
+    }
+
+    #[tokio::test]
+    async fn a_pause_cancels_the_restart_a_refused_disable_owes() {
+        let _serial = TEST_SERIALIZE.lock().await;
+        as_at_startup().await;
+        let transfer = worker_with_a_transfer().await;
+        let before = refused_disable().await;
+        stop_background_sync_worker_state(std::time::Duration::from_millis(30)).await;
+        let after = refused_disable().await;
+        transfer.notify_one();
+        assert!(!restarted(before).await, "restarted after a Pause");
+        assert!(!restarted(after).await, "restarted what a Pause stopped");
+        assert!(!BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst));
+        stop_what_runs().await;
+    }
+
+    #[tokio::test]
+    async fn a_refused_disable_does_not_start_a_worker_that_never_ran() {
+        let _serial = TEST_SERIALIZE.lock().await;
+        as_at_startup().await;
+        assert!(!restarted(refused_disable().await).await);
+        assert!(!BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst));
+        stop_what_runs().await;
     }
 
     /// CodeRabbit #1685 (7AKkGg + 7ALiVQ): when a background sync worker runs
@@ -26170,7 +30801,9 @@ mod background_sync_quit_guard_tests {
 
         let restarts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let restarts_clone = restarts.clone();
-        let recovery = tokio::spawn(recover_background_sync_after_refused_quit(
+        let recovery = tokio::spawn(recover_background_sync_after_refusal(
+            &EXITING,
+            &EXIT_ACTIVE,
             stop_epoch,
             move || {
                 let r = restarts_clone.clone();
@@ -26264,7 +30897,9 @@ mod background_sync_quit_guard_tests {
 
         let restarts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let restarts_clone = restarts.clone();
-        let mut recovery = tokio::spawn(recover_background_sync_after_refused_quit(
+        let mut recovery = tokio::spawn(recover_background_sync_after_refusal(
+            &EXITING,
+            &EXIT_ACTIVE,
             stop_epoch,
             move || {
                 let r = restarts_clone.clone();
@@ -28500,6 +33135,7 @@ async fn unlock_auto_keyring_credential_store(
     totp_code: String,
     state: State<'_, master_password::MasterPasswordState>,
     totp_state: State<'_, totp::TotpState>,
+    provider_state: State<'_, provider_commands::ProviderState>,
 ) -> Result<(), String> {
     let (vault_path, mut vault_key) =
         credential_store::CredentialStore::verify_auto_keyring().map_err(|e| e.to_string())?;
@@ -28544,6 +33180,7 @@ async fn unlock_auto_keyring_credential_store(
     vault_key.zeroize();
     state.set_locked(false);
     state.update_activity();
+    provider_state.renew_gui_owner_after_unlock();
     Ok(())
 }
 
@@ -30237,6 +34874,7 @@ async fn unlock_credential_store(
     totp_code: Option<String>,
     state: State<'_, master_password::MasterPasswordState>,
     totp_state: State<'_, totp::TotpState>,
+    provider_state: State<'_, provider_commands::ProviderState>,
 ) -> Result<(), String> {
     // A2-08: Verify master password WITHOUT caching vault key.
     // The vault key is only cached after TOTP verification succeeds. The
@@ -30301,6 +34939,7 @@ async fn unlock_credential_store(
     vault_key.zeroize();
     state.set_locked(false);
     state.update_activity();
+    provider_state.renew_gui_owner_after_unlock();
     Ok(())
 }
 
@@ -34663,6 +39302,7 @@ pub fn run() {
             provider_commands::provider_chmod,
             provider_commands::provider_connection_generation,
             provider_commands::provider_gui_target_epoch,
+            provider_commands::provider_gui_overlay_epoch,
             provider_commands::provider_gui_target_binding,
             provider_commands::provider_gui_verify_resume_owner,
             provider_commands::provider_server_copy,
@@ -34903,6 +39543,7 @@ pub fn run() {
             pty_resize,
             pty_close,
             ssh_shell_open,
+            ssh_shell_ready,
             ssh_shell_write,
             ssh_shell_resize,
             ssh_shell_close,
@@ -40339,6 +44980,27 @@ mod scan_completeness_gate_tests {
             .expect("walk should not hard-error")
     }
 
+    /// Codex L2 3536: the GUI compare scan, which plans uploads, leaves a
+    /// download's private stage folder out at any depth, with no exclude,
+    /// and stays complete.
+    #[tokio::test]
+    async fn the_compare_scan_skips_a_download_stage_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let stage = dir.path().join("sub").join(".aeroftp-fallback-dl-Ab12");
+        std::fs::create_dir_all(stage.join("nested")).unwrap();
+        std::fs::write(stage.join("file.bin"), b"staged").unwrap();
+        std::fs::write(stage.join("nested").join("deep.bin"), b"staged").unwrap();
+        std::fs::write(dir.path().join("sub").join("file.bin"), b"published").unwrap();
+        let (files, completeness) = scan(dir.path().to_str().unwrap()).await;
+        assert!(completeness.is_complete());
+        assert!(files.contains_key("sub/file.bin"), "{:?}", files.keys());
+        assert!(
+            files.keys().all(|key| !key.contains(".aeroftp-")),
+            "{:?}",
+            files.keys()
+        );
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn literal_unix_paths_gui_listing_flatten_and_compare_keep_identity() {
@@ -40788,6 +45450,116 @@ mod update_verification_fails_closed_tests {
             assert_eq!(mode(&info), "VerificationFailed", "{name}");
             assert!(info.bundle_present, "{name}");
         }
+    }
+
+    #[tokio::test]
+    async fn only_a_verified_download_stays_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let artifact = dir.path().join("AeroFTP_9.9.9_x64_en-US.msi");
+        let bundle = dir.path().join("AeroFTP_9.9.9_x64_en-US.msi.sigstore.json");
+        std::fs::write(&artifact, b"artifact").unwrap();
+        let failed = || {
+            verify_sigstore_bundle(&artifact, &dir.path().join("absent.json"), "v9.9.9").unwrap()
+        };
+        let mut verified = failed();
+        verified.mode = VerificationMode::SigstoreVerified;
+
+        for (name, outcome, kept) in [
+            ("verified", Ok(verified), true),
+            ("refused", Ok(failed()), false),
+            (
+                "trust root not loaded",
+                Err("Could not reach Sigstore".to_string()),
+                false,
+            ),
+        ] {
+            std::fs::write(&artifact, b"artifact").unwrap();
+            std::fs::write(&bundle, b"{}").unwrap();
+            let result = keep_only_verified_download(outcome, &artifact, &bundle).await;
+            assert_eq!(result.is_ok(), kept, "{name}");
+            assert_eq!(artifact.exists(), kept, "{name}");
+            assert_eq!(bundle.exists(), kept, "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_download_drops_its_bundle_before_its_artifact() {
+        let dir = tempfile::tempdir().unwrap();
+        let artifact = dir.path().join("AeroFTP_9.9.9_x64_en-US.msi");
+        let bundle = dir.path().join("AeroFTP_9.9.9_x64_en-US.msi.sigstore.json");
+        let refused =
+            verify_sigstore_bundle(&artifact, &dir.path().join("absent.json"), "v9.9.9").unwrap();
+        for (name, outcome) in [
+            ("refused", Ok(refused)),
+            (
+                "trust root not loaded",
+                Err("Could not reach Sigstore".to_string()),
+            ),
+        ] {
+            let removed = std::sync::Mutex::new(Vec::new());
+            let result = keep_only_verified_download_with(outcome, &artifact, &bundle, |path| {
+                removed.lock().unwrap().push(path);
+                async {}
+            })
+            .await;
+            assert!(result.is_err(), "{name}");
+            assert_eq!(
+                *removed.lock().unwrap(),
+                vec![bundle.clone(), artifact.clone()],
+                "{name}: the bundle must be removed before its artifact"
+            );
+        }
+    }
+
+    /// Serve one request on a loopback port with the given status line.
+    async fn serve_once(status: &'static str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/timestamp.json", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 1024];
+            let _ = stream.read(&mut request).await;
+            let reply =
+                format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            let _ = stream.write_all(reply.as_bytes()).await;
+        });
+        url
+    }
+
+    const EXPIRED: &str = "root metadata is expired";
+
+    #[tokio::test]
+    async fn an_unreachable_sigstore_is_not_reported_as_an_expired_root() {
+        let closed = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            format!("http://{}/timestamp.json", listener.local_addr().unwrap())
+        };
+        let failing = serve_once("503 Service Unavailable").await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        for url in [closed, failing] {
+            let message = describe_trust_root_error(&client, &url, EXPIRED).await;
+            assert!(message.starts_with("Could not reach Sigstore"), "{message}");
+            assert!(!message.contains(EXPIRED), "{message}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reachable_sigstore_keeps_the_trust_root_error() {
+        let url = serve_once("200 OK").await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let message = describe_trust_root_error(&client, &url, EXPIRED).await;
+        assert_eq!(
+            message,
+            format!("Failed to initialize Sigstore trust root: {EXPIRED}")
+        );
+    }
+
+    /// Needs the network: `cargo test -- --ignored sigstore_trust_root_loads`.
+    #[test]
+    #[ignore = "contacts the Sigstore TUF repository"]
+    fn the_sigstore_trust_root_loads() {
+        load_sigstore_trust_root().expect("the public-good trust root must load");
     }
 }
 

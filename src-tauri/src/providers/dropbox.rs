@@ -468,6 +468,8 @@ pub struct DropboxProvider {
     current_path: String,
     /// Authenticated user email
     account_email: Option<String>,
+    account_id: Option<String>,
+    root_namespace_id: Option<String>,
     /// Server profile identifier owning these OAuth tokens. Empty when the
     /// caller has not bound a profile (legacy singleton key path). Issue #214.
     profile_id: String,
@@ -498,6 +500,8 @@ impl Clone for DropboxProvider {
             connected: self.connected,
             current_path: self.current_path.clone(),
             account_email: self.account_email.clone(),
+            account_id: self.account_id.clone(),
+            root_namespace_id: self.root_namespace_id.clone(),
             profile_id: self.profile_id.clone(),
             #[cfg(test)]
             content_base_override: self.content_base_override.clone(),
@@ -529,6 +533,8 @@ impl DropboxProvider {
             connected: false,
             current_path: "".to_string(), // Dropbox root is ""
             account_email: None,
+            account_id: None,
+            root_namespace_id: None,
             profile_id: String::new(),
             #[cfg(test)]
             content_base_override: None,
@@ -537,6 +543,21 @@ impl DropboxProvider {
             #[cfg(test)]
             trash_throttle_budget: None,
         }
+    }
+
+    fn apply_current_account_response(&mut self, body: &serde_json::Value) {
+        if let Some(email) = body["email"].as_str() {
+            self.account_email = Some(email.to_string());
+        }
+        self.account_id = body["account_id"].as_str().map(str::to_string);
+        self.root_namespace_id = body["root_info"]["root_namespace_id"]
+            .as_str()
+            .map(str::to_string);
+    }
+
+    fn resume_account(&self) -> Option<String> {
+        self.sync_namespace_identity()
+            .or_else(|| self.account_email.clone())
     }
 
     /// Sleep budget of one trash operation, see [`retry_trash_throttle`].
@@ -703,14 +724,14 @@ impl DropboxProvider {
         body: &serde_json::Value,
     ) -> Result<T, TrashCallError> {
         let url = format!("{}/{}", self.rpc_api_base(), endpoint);
+        let auth = self.auth_header().await.map_err(TrashCallError::hard)?;
+        // Reading the token can renew it over the network.
+        super::copy_stop::stop_if_requested().map_err(TrashCallError::hard)?;
 
         let response = self
             .client
             .post(&url)
-            .header(
-                AUTHORIZATION,
-                self.auth_header().await.map_err(TrashCallError::hard)?,
-            )
+            .header(AUTHORIZATION, auth)
             .header(CONTENT_TYPE, "application/json")
             .body(body.to_string())
             .send()
@@ -1504,7 +1525,20 @@ impl StorageProvider for DropboxProvider {
         self.account_email.clone()
     }
 
+    fn sync_namespace_identity(&self) -> Option<String> {
+        let account_id = self
+            .account_id
+            .as_deref()
+            .filter(|account_id| !account_id.trim().is_empty())?;
+        self.connected
+            .then(|| serde_json::json!([account_id, self.root_namespace_id.as_deref()]).to_string())
+    }
+
     async fn connect(&mut self) -> Result<(), ProviderError> {
+        self.connected = false;
+        self.account_id = None;
+        self.root_namespace_id = None;
+        self.account_email = None;
         if !self.is_authenticated() {
             return Err(ProviderError::AuthenticationFailed(
                 "Not authenticated. Call start_auth() first.".to_string(),
@@ -1532,11 +1566,8 @@ impl StorageProvider for DropboxProvider {
             )));
         }
 
-        // Parse email from response
         if let Ok(body) = response.json::<serde_json::Value>().await {
-            if let Some(email) = body["email"].as_str() {
-                self.account_email = Some(email.to_string());
-            }
+            self.apply_current_account_response(&body);
         }
 
         self.connected = true;
@@ -1548,6 +1579,8 @@ impl StorageProvider for DropboxProvider {
 
     async fn disconnect(&mut self) -> Result<(), ProviderError> {
         self.connected = false;
+        self.account_id = None;
+        self.root_namespace_id = None;
         info!("Disconnected from Dropbox");
         Ok(())
     }
@@ -1689,16 +1722,14 @@ impl StorageProvider for DropboxProvider {
         let url = format!("{}/files/download", CONTENT_BASE);
         let auth = self.auth_header().await?;
         let arg_str = arg.to_string();
+        let account = self.resume_account();
 
         super::http_resumable_download(
             local_path,
             &super::atomic_write::ResumeSource::new(
                 "dropbox",
                 CONTENT_BASE,
-                &super::atomic_write::ResumeSource::account(
-                    &self.profile_id,
-                    self.account_email.as_deref(),
-                ),
+                &super::atomic_write::ResumeSource::account(&self.profile_id, account.as_deref()),
                 &path,
             ),
             |range_header| {
@@ -3465,6 +3496,187 @@ mod tests {
 
     fn test_provider() -> DropboxProvider {
         DropboxProvider::new(DropboxConfig::new("app-key", "app-secret"))
+    }
+
+    fn current_account(account_id: &str, root_namespace_id: &str) -> serde_json::Value {
+        serde_json::json!({
+            "account_id": account_id,
+            "email": "shared@example.test",
+            "root_info": {
+                ".tag": "user",
+                "root_namespace_id": root_namespace_id,
+            }
+        })
+    }
+
+    fn connect_account_for_test(provider: &mut DropboxProvider, body: serde_json::Value) {
+        provider.apply_current_account_response(&body);
+        provider.connected = true;
+    }
+
+    #[test]
+    fn dropbox_identity_is_stable_across_reconnects_and_excludes_email() {
+        let mut provider = test_provider();
+        assert!(provider.sync_namespace_identity().is_none());
+
+        connect_account_for_test(&mut provider, current_account("dbid:account-a", "root-a"));
+        let expected = serde_json::json!(["dbid:account-a", "root-a"]).to_string();
+        assert_eq!(
+            provider.sync_namespace_identity().as_deref(),
+            Some(expected.as_str())
+        );
+        assert!(!provider
+            .sync_namespace_identity()
+            .unwrap()
+            .contains("shared@example.test"));
+        assert_eq!(provider.endpoint_identity().account, expected);
+        assert_eq!(
+            provider.clone().sync_namespace_identity().as_deref(),
+            Some(expected.as_str())
+        );
+
+        let mut reconnected = current_account("dbid:account-a", "root-a");
+        reconnected["email"] = serde_json::json!("renamed@example.test");
+        connect_account_for_test(&mut provider, reconnected);
+        assert_eq!(
+            provider.sync_namespace_identity().as_deref(),
+            Some(expected.as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn dropbox_unauthenticated_reconnect_clears_identity() {
+        let mut provider = test_provider().with_profile_id("missing-dropbox-stable-identity");
+        connect_account_for_test(&mut provider, current_account("dbid:account-a", "root-a"));
+        assert!(!provider.is_authenticated());
+
+        assert!(provider.connect().await.is_err());
+        assert!(!provider.is_connected());
+        assert!(provider.account_id.is_none());
+        assert!(provider.root_namespace_id.is_none());
+        assert!(provider.account_email.is_none());
+        assert!(provider.sync_namespace_identity().is_none());
+        assert!(provider.resume_account().is_none());
+    }
+
+    #[test]
+    fn dropbox_identity_separates_accounts_and_roots_sharing_an_email() {
+        let mut provider = test_provider();
+        connect_account_for_test(&mut provider, current_account("dbid:account-a", "root-a"));
+        let first = provider.sync_namespace_identity().unwrap();
+
+        connect_account_for_test(&mut provider, current_account("dbid:account-b", "root-a"));
+        let other_account = provider.sync_namespace_identity().unwrap();
+        assert_ne!(other_account, first);
+        assert_eq!(
+            provider.account_email().as_deref(),
+            Some("shared@example.test")
+        );
+
+        let mut team_root = current_account("dbid:account-b", "root-b");
+        team_root["root_info"][".tag"] = serde_json::json!("team");
+        connect_account_for_test(&mut provider, team_root);
+        assert_ne!(provider.sync_namespace_identity().unwrap(), other_account);
+        assert_eq!(
+            provider.account_email().as_deref(),
+            Some("shared@example.test")
+        );
+    }
+
+    #[test]
+    fn dropbox_identity_defines_missing_or_malformed_root_namespace() {
+        let bodies = [
+            serde_json::json!({
+                "account_id": "dbid:account-a",
+                "email": "shared@example.test"
+            }),
+            serde_json::json!({
+                "account_id": "dbid:account-a",
+                "email": "shared@example.test",
+                "root_info": null
+            }),
+            serde_json::json!({
+                "account_id": "dbid:account-a",
+                "email": "shared@example.test",
+                "root_info": {"root_namespace_id": 42}
+            }),
+        ];
+        let expected = serde_json::json!(["dbid:account-a", null]).to_string();
+
+        for body in bodies {
+            let mut provider = test_provider();
+            connect_account_for_test(&mut provider, body.clone());
+            assert_eq!(
+                provider.sync_namespace_identity().as_deref(),
+                Some(expected.as_str())
+            );
+            connect_account_for_test(&mut provider, body);
+            assert_eq!(
+                provider.sync_namespace_identity().as_deref(),
+                Some(expected.as_str())
+            );
+
+            connect_account_for_test(&mut provider, current_account("dbid:account-a", "root-a"));
+            assert_ne!(provider.sync_namespace_identity().unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn dropbox_endpoint_identity_preserves_account_id_case() {
+        let mut provider = test_provider();
+        connect_account_for_test(&mut provider, current_account("dbid:Account-A", "root-a"));
+        let uppercase = provider.endpoint_identity().account;
+
+        connect_account_for_test(&mut provider, current_account("dbid:account-a", "root-a"));
+        let lowercase = provider.endpoint_identity().account;
+        assert_ne!(uppercase, lowercase);
+        assert_eq!(
+            provider.account_email().as_deref(),
+            Some("shared@example.test")
+        );
+    }
+
+    #[test]
+    fn dropbox_resume_account_prefers_stable_identity_and_falls_back_to_email() {
+        let mut provider = test_provider();
+        provider.account_email = Some("fallback@example.test".to_string());
+        assert_eq!(
+            provider.resume_account().as_deref(),
+            Some("fallback@example.test")
+        );
+
+        connect_account_for_test(&mut provider, current_account("dbid:account-a", "root-a"));
+        let stable = serde_json::json!(["dbid:account-a", "root-a"]).to_string();
+        assert_eq!(provider.resume_account().as_deref(), Some(stable.as_str()));
+        provider.account_email = Some("renamed@example.test".to_string());
+        assert_eq!(provider.resume_account().as_deref(), Some(stable.as_str()));
+
+        provider.apply_current_account_response(&serde_json::json!({
+            "email": "fallback@example.test",
+            "account_id": " ",
+            "root_info": {"root_namespace_id": "root-a"}
+        }));
+        assert!(provider.sync_namespace_identity().is_none());
+        assert_eq!(
+            provider.resume_account().as_deref(),
+            Some("fallback@example.test")
+        );
+
+        provider.apply_current_account_response(&serde_json::json!({"account_id": " "}));
+        assert_eq!(
+            provider.account_email().as_deref(),
+            Some("fallback@example.test")
+        );
+    }
+
+    #[tokio::test]
+    async fn dropbox_disconnect_clears_stable_account_identity() {
+        let mut provider = test_provider();
+        connect_account_for_test(&mut provider, current_account("dbid:account-a", "root-a"));
+        provider.disconnect().await.unwrap();
+        assert!(provider.sync_namespace_identity().is_none());
+        assert!(provider.account_id.is_none());
+        assert!(provider.root_namespace_id.is_none());
     }
 
     #[test]
@@ -6286,5 +6498,28 @@ mod tests {
         let ids: Vec<&str> = versions.iter().map(|v| v.id.as_str()).collect();
         assert_eq!(ids, ["a4", "a3", "a2", "a1"]);
         assert_eq!(versions[0].size, 20);
+    }
+
+    /// A Stop pressed before the request is ready sends no write;
+    /// without one the same copy is sent.
+    #[tokio::test]
+    async fn a_stop_during_the_lookup_sends_no_copy() {
+        use crate::providers::copy_stop::{fixture, stoppable};
+        let (base, seen) = fixture::serve(|_, _| fixture::reply(200, "{}")).await;
+        let mut provider = test_provider();
+        provider.connected = true;
+        provider.content_base_override = Some(base);
+        provider.test_access_token = Some("t".into());
+        stoppable(seen.as_ref(), provider.server_side_copy("/a", "/b"))
+            .await
+            .expect("copy");
+        assert_eq!(seen.count("copy_v2"), 1);
+        seen.press_stop();
+        let outcome = stoppable(seen.as_ref(), provider.server_side_copy("/a", "/b")).await;
+        assert!(
+            matches!(outcome, Err(ProviderError::Cancelled)),
+            "{outcome:?}"
+        );
+        assert_eq!(seen.count("copy_v2"), 1);
     }
 }

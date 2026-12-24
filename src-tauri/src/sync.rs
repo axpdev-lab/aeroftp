@@ -147,9 +147,11 @@ pub struct CompareReport {
     /// (size only, with the reason), for a frontend to state the size-only
     /// case and preserve the effective policy in Plan and CLI export.
     pub modify_window: ModifyWindow,
-    /// Identical files whose two sides spell the name differently. They are
-    /// not difference rows. The baseline still has to remember them, or the
-    /// next watcher pass stats the local spelling and misses the remote object.
+    /// Identical files the baseline still has to learn. They are not
+    /// difference rows. The two sides spell the name differently, and the next
+    /// watcher pass would stat the local spelling and miss the remote object;
+    /// or both sides changed to the same version without a sync, and the copy
+    /// left after a deletion would read as edited against the older one.
     #[serde(skip)]
     pub mirrored: Vec<FileComparison>,
 }
@@ -628,7 +630,7 @@ pub enum SyncPhase {
 
 /// Serializable subset of [`RsyncStats`](crate::rsync_over_ssh::RsyncStats)
 /// carried alongside `FileOutcome` when the delta path actually serviced the
-/// transfer. `bytes_sent` below `total_size` is the savings signal.
+/// transfer. Sent plus received below `total_size` is the savings signal.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct DeltaTransferStats {
     pub bytes_sent: u64,
@@ -638,7 +640,7 @@ pub struct DeltaTransferStats {
     #[serde(default)]
     pub bytes_received: u64,
     pub total_size: u64,
-    /// Per-file ratio from rsync (`total_size / bytes_sent`). Zero when rsync
+    /// Per-file ratio from rsync (`total_size / (sent + received)`). Zero when rsync
     /// didn't compute one (tiny or empty transfer): the directory-wide
     /// average in [`DeltaSavingsSummary`] is recomputed independently.
     pub speedup: f64,
@@ -650,6 +652,8 @@ pub struct DeltaTransferStats {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DeltaSavingsSummary {
     pub files_using_delta: u32,
+    /// Bytes on the wire, both ways, whatever the direction of each file.
+    /// The name is the one the saved reports and the GUI already use.
     pub total_bytes_sent: u64,
     pub total_size: u64,
     /// Effective directory-wide speedup, recomputed as
@@ -674,6 +678,8 @@ pub const DELTA_FILES_CAP: usize = 500;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeltaFileEntry {
     pub path: String,
+    /// Bytes on the wire, both ways (see
+    /// [`DeltaSavingsSummary::total_bytes_sent`]).
     pub bytes_sent: u64,
     pub total_size: u64,
     pub speedup: f64,
@@ -687,6 +693,12 @@ impl DeltaTransferStats {
             total_size: stats.total_size,
             speedup: stats.speedup,
         }
+    }
+
+    /// What the transfer cost on the wire, both ways: on an upload the data
+    /// is in `bytes_sent`, on a download in `bytes_received`.
+    fn on_wire(&self) -> u64 {
+        self.bytes_sent.saturating_add(self.bytes_received)
     }
 }
 
@@ -2185,7 +2197,7 @@ pub(crate) fn apply_sync_tree_outcome(
     {
         let summary = report.delta_savings.get_or_insert_with(Default::default);
         summary.files_using_delta = summary.files_using_delta.saturating_add(1);
-        summary.total_bytes_sent = summary.total_bytes_sent.saturating_add(s.bytes_sent);
+        summary.total_bytes_sent = summary.total_bytes_sent.saturating_add(s.on_wire());
         summary.total_size = summary.total_size.saturating_add(s.total_size);
         // Effective speedup recomputed as total_size / total_bytes_sent.
         // An arithmetic mean of per-file ratios would over-weight tiny
@@ -2203,7 +2215,7 @@ pub(crate) fn apply_sync_tree_outcome(
         if report.delta_files.len() < DELTA_FILES_CAP {
             report.delta_files.push(DeltaFileEntry {
                 path: rel.to_string(),
-                bytes_sent: s.bytes_sent,
+                bytes_sent: s.on_wire(),
                 total_size: s.total_size,
                 speedup: s.speedup,
             });
@@ -2754,6 +2766,11 @@ pub(crate) async fn perform_download(
     }
 
     authorize_sync_io!(transfer.local_access, local_root, transfer.rel);
+    // A delta download that fell back may owe the classic download the remote
+    // xattrs and ACL. The single-shot attempt's record replaces the batch's
+    // unless it cannot bind them and the batch's can (both carry the same
+    // policy).
+    let mut owed_metadata = None;
     // P3-T01 W4.2: same batch-first routing as perform_upload, direction=Download.
     if matches!(transfer.requested_policy, DeltaPolicy::Delta) {
         if let Some(batch) = delta_batch.as_deref_mut() {
@@ -2794,6 +2811,7 @@ pub(crate) async fn perform_download(
                     error: format!("delta batch hard rejection: {msg}"),
                 };
             }
+            owed_metadata = result.fallback_metadata.clone();
             if let Some(reason) = result.fallback_reason {
                 tracing::info!(
                     "sync.delta: batch fallback to single-shot/classic (direction=Download, remote={remote_path}, reason={reason})",
@@ -2844,6 +2862,15 @@ pub(crate) async fn perform_download(
                 };
             }
             Some(result) => {
+                if let Some(owed) = result.fallback_metadata.clone() {
+                    let binds_less = !owed.can_bind()
+                        && owed_metadata
+                            .as_ref()
+                            .is_some_and(|earlier| earlier.can_bind());
+                    if !binds_less {
+                        owed_metadata = Some(owed);
+                    }
+                }
                 if let Some(reason) = result.fallback_reason {
                     tracing::info!(
                         "sync.delta: fallback to classic (direction=Download, remote={}, reason={})",
@@ -2851,10 +2878,15 @@ pub(crate) async fn perform_download(
                         reason
                     );
                     authorize_sync_io!(transfer.local_access, local_root, transfer.rel);
+                    let stage = match open_sync_stage(owed_metadata.as_ref(), &local_path).await {
+                        Ok(stage) => stage,
+                        Err(error) => return FileOutcome::Failed { error },
+                    };
+                    let write_path = stage_write_path(stage.as_ref(), &local_path);
                     return match sync_download_transfer(
                         provider.as_mut(),
                         &remote_path,
-                        &local_path,
+                        &write_path,
                         transfer.total,
                         download_segments,
                         transfer.local_access,
@@ -2864,6 +2896,12 @@ pub(crate) async fn perform_download(
                     .await
                     {
                         Ok(()) => {
+                            authorize_sync_io!(transfer.local_access, local_root, transfer.rel);
+                            if let Some(stage) = stage {
+                                if let Err(error) = commit_sync_stage(stage, &remote_path).await {
+                                    return FileOutcome::Failed { error };
+                                }
+                            }
                             let ec_status = verify_repair_sync_ec_after_download(
                                 provider.as_mut(),
                                 transfer.rel,
@@ -2891,10 +2929,15 @@ pub(crate) async fn perform_download(
         }
     }
 
+    let stage = match open_sync_stage(owed_metadata.as_ref(), &local_path).await {
+        Ok(stage) => stage,
+        Err(error) => return FileOutcome::Failed { error },
+    };
+    let write_path = stage_write_path(stage.as_ref(), &local_path);
     match sync_download_transfer(
         provider.as_mut(),
         &remote_path,
-        &local_path,
+        &write_path,
         transfer.total,
         download_segments,
         transfer.local_access,
@@ -2904,6 +2947,12 @@ pub(crate) async fn perform_download(
     .await
     {
         Ok(()) => {
+            authorize_sync_io!(transfer.local_access, local_root, transfer.rel);
+            if let Some(stage) = stage {
+                if let Err(error) = commit_sync_stage(stage, &remote_path).await {
+                    return FileOutcome::Failed { error };
+                }
+            }
             let ec_status = verify_repair_sync_ec_after_download(
                 provider.as_mut(),
                 transfer.rel,
@@ -2925,6 +2974,54 @@ pub(crate) async fn perform_download(
             error: operation_failure("download", &e),
         },
     }
+}
+
+/// The stage a classic sync download writes when a fallen-back delta
+/// download owes the file its remote metadata
+/// ([`crate::delta_sync_rsync::ClassicFallbackStage`]); `Ok(None)` when
+/// nothing is owed and the download writes `local_path` directly.
+async fn open_sync_stage(
+    owed: Option<&std::sync::Arc<dyn crate::delta_transport::ClassicFallbackMetadata>>,
+    local_path: &str,
+) -> Result<Option<crate::delta_sync_rsync::ClassicFallbackStage>, String> {
+    crate::delta_sync_rsync::ClassicFallbackStage::open(owed, Path::new(local_path))
+        .await
+        .map_err(|e| operation_failure("download", &e))
+}
+
+/// Where the classic download writes: the stage, or the target itself.
+fn stage_write_path(
+    stage: Option<&crate::delta_sync_rsync::ClassicFallbackStage>,
+    local_path: &str,
+) -> String {
+    stage.map_or_else(
+        || local_path.to_string(),
+        |stage| stage.path().to_string_lossy().into_owned(),
+    )
+}
+
+/// Bind the owed metadata to the staged download in a fresh native session,
+/// then publish it over the local file. A soft loss is logged; a refusal
+/// fails the file and keeps the old local file, as the native commit would
+/// have. A bind whose fresh session was refused its pinned login fails as the
+/// delta hard rejection it is, so the run stops there as it does for any
+/// refused delta login (`delta_login_refusal` in `transfer_dag_sync`): no
+/// later transfer, rename or delete runs on a server that refused the login.
+pub(crate) async fn commit_sync_stage(
+    stage: crate::delta_sync_rsync::ClassicFallbackStage,
+    remote_path: &str,
+) -> Result<(), String> {
+    let warnings = stage.commit(remote_path).await.map_err(|e| {
+        if crate::rsync_over_ssh::is_login_refusal(&e) {
+            format!("delta hard rejection: {e}")
+        } else {
+            operation_failure("download", &e)
+        }
+    })?;
+    for warning in warnings {
+        tracing::warn!("sync.delta: {warning} (remote={remote_path})");
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3382,6 +3479,19 @@ pub struct SyncIndex {
     /// an index written before it was recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dav_folder: Option<String>,
+    /// The AeroCloud setup whose clean full cycle published this index
+    /// ([`crate::cloud_config::CloudConfig::setup_id`]). An index of another
+    /// setup is history only; see [`bind_index_to_setup`]. None on an index
+    /// written before setups were recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup_id: Option<String>,
+    /// Keys an earlier setup recorded and this one has not seen equal on both
+    /// sides, nor transferred: history for change detection, no authority for
+    /// a deletion. Persisted, or a restart would trust them, by where the file
+    /// keeps their entries ([`WithheldHistory`]); AeroCloud's load adds them to
+    /// `history_only_keys` ([`bind_index_to_setup`]).
+    #[serde(skip)]
+    pub withheld_keys: std::collections::HashSet<String>,
     /// File states at time of last sync (key = relative_path)
     pub files: HashMap<String, SyncIndexEntry>,
     /// Remote spelling of a key whose sides differ. Empty when every saved
@@ -3431,6 +3541,12 @@ pub struct SyncIndex {
     /// crosses IPC so the page's save carries it back; never written to disk.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read_seq: Option<i64>,
+    /// `last_sync` of the stored index this one was read from; None when
+    /// nothing was stored. An index rebuilt after the read keeps it, with a
+    /// `last_sync` of its own: what tells whether another run published since
+    /// ([`sync_index_is_as_read`]) is the file, not the rebuilt history.
+    #[serde(skip)]
+    pub stored_date: Option<DateTime<Utc>>,
 }
 
 impl SyncIndex {
@@ -3451,9 +3567,18 @@ impl SyncIndex {
             pending_recovery_tokens: Default::default(),
             target_identity: None,
             dav_folder: None,
+            setup_id: None,
+            withheld_keys: Default::default(),
             history_only_keys: Default::default(),
             read_seq: None,
+            stored_date: None,
         }
+    }
+
+    /// Whether this is the history that was stored, not one rebuilt after the
+    /// read (another profile, another `dav` folder, only pending intents).
+    pub(crate) fn is_the_stored_history(&self) -> bool {
+        self.stored_date == Some(self.last_sync)
     }
 }
 
@@ -3506,7 +3631,7 @@ pub fn bind_index_to_dav_folder(
     // `recovery_only_view` keeps nothing, and a publication rebuilt without
     // `read_seq` would skip the check that refuses a path retired after this
     // load. Only this AeroCloud rebind keeps it; other callers are unchanged.
-    let read_seq = index.read_seq;
+    let (read_seq, stored_date) = (index.read_seq, index.stored_date);
     let (local_path, remote_path) = (index.local_path.clone(), index.remote_path.clone());
     let profile_id = index.profile_id.clone();
     recovery_only_view(index).or_else(|| {
@@ -3514,6 +3639,7 @@ pub fn bind_index_to_dav_folder(
             let mut kept = SyncIndex::new(local_path, remote_path);
             kept.profile_id = profile_id;
             kept.read_seq = Some(read_seq);
+            kept.stored_date = stored_date;
             kept
         })
     })
@@ -3693,6 +3819,40 @@ pub fn load_sync_index(local_path: &str, remote_path: &str) -> Result<Option<Syn
     load_sync_index_with_recovery(local_path, remote_path, false)
 }
 
+/// What the index file holds of its withheld keys ([`SyncIndex::withheld_keys`]),
+/// apart from `files` and `cloud_receipts`: a version that does not know them
+/// reads no entry there, and copies a file left on one side instead of deleting
+/// it. Only the file has this form: [`index_file_bytes`] writes it and
+/// [`read_sync_index_file`] puts the entries back.
+#[derive(Default, Serialize, Deserialize)]
+struct WithheldHistory {
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    withheld_files: HashMap<String, SyncIndexEntry>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    withheld_receipts: HashMap<String, CloudTransferReceipt>,
+}
+
+/// `index` as its file stores it; see [`WithheldHistory`].
+fn index_file_bytes(mut index: SyncIndex) -> Result<Vec<u8>, String> {
+    #[derive(Serialize)]
+    struct IndexFile {
+        #[serde(flatten)]
+        index: SyncIndex,
+        #[serde(flatten)]
+        withheld: WithheldHistory,
+    }
+    let mut withheld = WithheldHistory::default();
+    for key in std::mem::take(&mut index.withheld_keys) {
+        if let Some(receipt) = index.cloud_receipts.remove(&key) {
+            withheld.withheld_receipts.insert(key.clone(), receipt);
+        }
+        if let Some(entry) = index.files.remove(&key) {
+            withheld.withheld_files.insert(key, entry);
+        }
+    }
+    serde_json::to_vec(&IndexFile { index, withheld }).map_err(|e| e.to_string())
+}
+
 fn read_sync_index_file(path: &Path) -> Result<Option<SyncIndex>, String> {
     let data = match std::fs::read_to_string(path) {
         Ok(data) => data,
@@ -3701,6 +3861,12 @@ fn read_sync_index_file(path: &Path) -> Result<Option<SyncIndex>, String> {
     };
     let mut index: SyncIndex = serde_json::from_str(&data)
         .map_err(|error| format!("Failed to parse sync index: {error}"))?;
+    let withheld: WithheldHistory = serde_json::from_str(&data)
+        .map_err(|error| format!("Failed to parse sync index: {error}"))?;
+    index.withheld_keys = withheld.withheld_files.keys().cloned().collect();
+    index.files.extend(withheld.withheld_files);
+    index.cloud_receipts.extend(withheld.withheld_receipts);
+    index.stored_date = Some(index.last_sync);
     migrate_sync_index(&mut index);
     Ok(Some(index))
 }
@@ -3995,24 +4161,33 @@ pub fn load_sync_index_for_profile(
     remote_path: &str,
     profile_id: Option<&str>,
 ) -> Result<Option<SyncIndex>, String> {
-    let Some(index) = load_sync_index(local_path, remote_path)? else {
-        return Ok(None);
-    };
+    Ok(bind_index_to_profile(
+        load_sync_index(local_path, remote_path)?,
+        profile_id,
+    ))
+}
+
+/// `index` as the baseline of `profile_id` (see [`load_sync_index_for_profile`]).
+pub(crate) fn bind_index_to_profile(
+    index: Option<SyncIndex>,
+    profile_id: Option<&str>,
+) -> Option<SyncIndex> {
+    let index = index?;
     if history_serves(index.profile_id.as_deref(), profile_id) {
-        return Ok(Some(index));
+        return Some(index);
     }
     tracing::info!(
-        "sync index of {local_path} | {remote_path} belongs to another profile: compared without history"
+        "sync index of {} | {} belongs to another profile: compared without history",
+        index.local_path,
+        index.remote_path
     );
     // No baseline of this profile, but an interrupted intent the recovery
     // loader attached is still pending on the pair (this profile's run that
     // failed before it published): its keys stay, as for another target.
-    let Some(mut kept) = recovery_only_view(index) else {
-        return Ok(None);
-    };
+    let mut kept = recovery_only_view(index)?;
     kept.profile_id = profile_id.map(str::to_string);
     kept.target_identity = None;
-    Ok(Some(kept))
+    Some(kept)
 }
 
 /// What a baseline that serves no one keeps: only the recovery keys of the
@@ -4030,6 +4205,7 @@ fn recovery_only_view(mut index: SyncIndex) -> Option<SyncIndex> {
     kept.pending_recovery_keys = recovery;
     kept.pending_recovery_tokens = recovery_tokens;
     kept.read_seq = index.read_seq;
+    kept.stored_date = index.stored_date;
     Some(kept)
 }
 
@@ -4064,6 +4240,26 @@ pub fn bind_index_to_target(index: Option<SyncIndex>, current: &str) -> Option<S
             index.history_only_keys.extend(keys);
         }
     }
+    Some(index)
+}
+
+/// The index as the AeroCloud setup `current` may read it. One another setup
+/// published, or one side of which records no setup, is history: it tells what
+/// changed, so a file edited on both sides is still a conflict, but a file on
+/// one side only is copied, never deleted. What happened while AeroCloud was
+/// off is not a change this setup was asked to propagate. The full cycle gives
+/// each file its authority back once it has seen it equal on both sides.
+///
+/// Strict on purpose: only "neither records a setup" is the setup that goes
+/// on. An app version older than setups drops the value from what it saves.
+pub fn bind_index_to_setup(index: Option<SyncIndex>, current: Option<&str>) -> Option<SyncIndex> {
+    let mut index = index?;
+    if index.setup_id.as_deref() != current {
+        index.withheld_keys = index.files.keys().cloned().collect();
+    }
+    index
+        .history_only_keys
+        .extend(index.withheld_keys.iter().cloned());
     Some(index)
 }
 
@@ -4335,7 +4531,7 @@ fn refuse_a_stale_publication(
             .optional()
             .map_err(|e| e.to_string())?;
         if retired.is_some_and(|retired| retired > earliest) {
-            return Err("Sync index changed since this run read it; compare again".into());
+            return Err(INDEX_CHANGED.into());
         }
     }
     Ok(())
@@ -4703,6 +4899,7 @@ fn save_index_with_trust_and_fence_in(
     // Only a page save records the target; any other publisher's index says
     // nothing of which server it describes.
     index.target_identity = page_target.map(str::to_string);
+    let on_disk = page_target.and(stored.clone());
     if let Some(target) = page_target {
         // The stored index as the page's load bound it: another target's is
         // no history of this one, and one with no target is untrusted.
@@ -4717,8 +4914,35 @@ fn save_index_with_trust_and_fence_in(
             .as_ref()
             .map(|stored| stored.history_only_keys.clone())
             .unwrap_or_default();
+    } else {
+        // AeroCloud's own history-only keys are written with the index
+        // (`withheld_keys`), so they stay as history and are not retired.
+        index.history_only_keys.clear();
     }
     let mut index = retire_unproven_baselines(&index, stored.as_ref(), &completed);
+    if page_target.is_some() {
+        // A page run is no cycle of the AeroCloud setup on the same folders:
+        // what it wrote gives that setup no deletion authority, and what the
+        // setup had is neither extended nor lost.
+        index.setup_id = on_disk.as_ref().and_then(|disk| disk.setup_id.clone());
+        index.withheld_keys = match on_disk.filter(|disk| disk.setup_id.is_some()) {
+            Some(disk) => index
+                .files
+                .iter()
+                .filter(|(key, entry)| {
+                    disk.withheld_keys.contains(*key)
+                        || !disk
+                            .files
+                            .get(*key)
+                            .is_some_and(|before| same_entry(before, entry))
+                })
+                .map(|(key, _)| key.clone())
+                .collect(),
+            None => Default::default(),
+        };
+    }
+    let files = &index.files;
+    index.withheld_keys.retain(|key| files.contains_key(key));
     // A read point describes one reader's copy, never the stored file.
     index.read_seq = None;
     // Capture the prior on-disk index bytes before overwriting so any
@@ -4730,7 +4954,7 @@ fn save_index_with_trust_and_fence_in(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(format!("Failed to snapshot prior sync index: {e}")),
     };
-    let data = serde_json::to_vec(&index).map_err(|e| e.to_string())?;
+    let data = index_file_bytes(index)?;
     if let Err(write_err) = atomic_write_checked(path, &data) {
         if matches!(write_err, AtomicWriteError::AfterRename(_)) {
             // `sync_parent_dir` failed after the rename already replaced `path`:
@@ -4805,6 +5029,13 @@ fn save_index_with_trust_and_fence_in(
     Ok(())
 }
 
+fn same_entry(a: &SyncIndexEntry, b: &SyncIndexEntry) -> bool {
+    a.size == b.size
+        && a.modified == b.modified
+        && a.is_dir == b.is_dir
+        && a.uploaded_at == b.uploaded_at
+}
+
 /// The index to publish, without the baselines it would only carry over
 /// untrusted. A key the version-2 migration rewrote proves no sync at that
 /// path; it is in the publisher's `unverified_keys` (rebuilt at every load,
@@ -4826,12 +5057,6 @@ fn retire_unproven_baselines(
     let Some(stored) = stored else {
         return index;
     };
-    let same = |a: &SyncIndexEntry, b: &SyncIndexEntry| {
-        a.size == b.size
-            && a.modified == b.modified
-            && a.is_dir == b.is_dir
-            && a.uploaded_at == b.uploaded_at
-    };
     // A history-only key (an index with no target) is as unproven here as
     // a migrated one: published as is, it would become this target's
     // deletion authority.
@@ -4846,7 +5071,7 @@ fn retire_unproven_baselines(
             continue;
         }
         let carried_over = match (index.files.get(&key), stored.files.get(&key)) {
-            (Some(published), Some(loaded)) => same(published, loaded),
+            (Some(published), Some(loaded)) => same_entry(published, loaded),
             _ => false,
         };
         if carried_over {
@@ -4924,6 +5149,115 @@ pub(crate) fn fail_next_sync_index_save_for_test(
 
 pub fn save_sync_index_with_intents(index: &SyncIndex, tokens: &[String]) -> Result<(), String> {
     save_sync_index_with_intents_checked(index, tokens, &[], None)
+}
+
+/// Why a publication is refused when another run published in between.
+pub(crate) const INDEX_CHANGED: &str = "Sync index changed since this run read it; compare again";
+
+/// Whether the index stored at `path` is still the one dated `read`; None is
+/// that nothing was stored, and nothing still is.
+fn is_dated(path: &Path, read: Option<DateTime<Utc>>) -> Result<bool, String> {
+    Ok(read_sync_index_file(path)?.map(|now| now.last_sync) == read)
+}
+
+/// Whether no other run published the index of the same folders since `index`
+/// was read, as [`save_sync_index_if_unchanged`] asks before it writes.
+pub(crate) fn sync_index_is_as_read(index: &SyncIndex) -> Result<bool, String> {
+    let path = sync_index_dir()?.join(index_filename(&index.local_path, &index.remote_path));
+    is_dated(&path, index.stored_date)
+}
+
+/// [`save_sync_index`], unless another run published the index of the same
+/// folders since `index` was read: then nothing is written, and it returns
+/// false. Two processes (the app, the CLI) can run a cycle of the same pair at
+/// once. A publisher dates its index, this one too, and `index` has the date the
+/// file had (`stored_date`); one that only drops a baseline does not, and is what
+/// [`refuse_a_stale_publication`] sees. For a save before the transfers, which
+/// would put an older baseline over the newer one without having synced
+/// anything.
+pub(crate) fn save_sync_index_if_unchanged(index: &mut SyncIndex) -> Result<bool, String> {
+    index.last_sync = Utc::now();
+    match save_sync_index_read_at(index, &[], &[], index.stored_date, None) {
+        Err(e) if e == INDEX_CHANGED => Ok(false),
+        saved => {
+            saved?;
+            index.stored_date = Some(index.last_sync);
+            Ok(true)
+        }
+    }
+}
+
+/// [`save_sync_index_with_intents_checked`], refused with [`INDEX_CHANGED`]
+/// unless the stored index is still the one dated `read`, the one the run
+/// started from. `index` has a date of its own, for the other runs to see.
+pub(crate) fn save_sync_index_read_at(
+    index: &SyncIndex,
+    tokens: &[String],
+    conditional_retire_tokens: &[String],
+    read: Option<DateTime<Utc>>,
+    pre_commit_check: Option<&dyn Fn() -> Result<(), String>>,
+) -> Result<(), String> {
+    let path = sync_index_dir()?.join(index_filename(&index.local_path, &index.remote_path));
+    let dated = std::cell::Cell::new(false);
+    let check = || {
+        // Called again after the write, when the file holds `index` itself.
+        if !dated.replace(true) && !is_dated(&path, read)? {
+            return Err(INDEX_CHANGED.to_string());
+        }
+        pre_commit_check.map_or(Ok(()), |check| check())
+    };
+    save_sync_index_with_intents_checked(index, tokens, conditional_retire_tokens, Some(&check))
+}
+
+/// Add to the stored index of `ours`' folders the uploads that never settled
+/// (`unsent`), and change nothing else in it. For a run whose own index was
+/// refused with [`INDEX_CHANGED`]: without them the next run would take the last
+/// send, possibly torn, for the newer copy. An index that does not serve this
+/// profile or `dav` folder is left alone: this run's next one does not read it.
+pub(crate) fn add_unsent_to_stored_index(
+    ours: &SyncIndex,
+    unsent: HashMap<String, SyncIndexEntry>,
+    dav_folder: Option<&DavFolderTarget>,
+) -> Result<(), String> {
+    if unsent.is_empty() {
+        return Ok(());
+    }
+    let path = sync_index_dir()?.join(index_filename(&ours.local_path, &ours.remote_path));
+    let mut conn = intent_connection()?;
+    // The reservation every publisher holds: nobody writes between the read
+    // and the write.
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())?;
+    let mut index = match read_sync_index_file(&path)? {
+        Some(index) => index,
+        None => {
+            let mut index = SyncIndex::new(ours.local_path.clone(), ours.remote_path.clone());
+            index.profile_id = ours.profile_id.clone();
+            index.dav_folder = ours.dav_folder.clone();
+            index
+        }
+    };
+    if !history_serves(index.profile_id.as_deref(), ours.profile_id.as_deref())
+        || !history_serves_dav_folder(index.dav_folder.as_deref(), dav_folder)
+    {
+        return Ok(());
+    }
+    // As in every other save: a key only the migration vouches for is not
+    // written back as a baseline.
+    let unverified = std::mem::take(&mut index.unverified_keys);
+    index.files.retain(|key, _| !unverified.contains(key));
+    index
+        .cloud_receipts
+        .retain(|key, _| !unverified.contains(key));
+    index.withheld_keys.retain(|key| !unverified.contains(key));
+    for (key, entry) in unsent {
+        index.cloud_receipts.remove(&key);
+        index.files.insert(key, entry);
+    }
+    index.last_sync = Utc::now();
+    atomic_write(&path, &index_file_bytes(index)?)?;
+    tx.commit().map_err(|e| e.to_string())
 }
 
 /// Like [`save_sync_index_with_intents`], with optional
@@ -5046,6 +5380,22 @@ fn current_pair_converged(local: &FileInfo, remote: &FileInfo, options: &Compare
             .modified
             .zip(remote.modified)
             .is_some_and(|(l, r)| l.timestamp() == r.timestamp())
+}
+
+/// Whether both sides changed since `cached` to one and the same file. An
+/// upload that never settled is not such a file, however equal it looks.
+fn converged_since(
+    local: &FileInfo,
+    remote: &FileInfo,
+    cached: &SyncIndexEntry,
+    options: &CompareOptions,
+) -> bool {
+    !local.is_dir
+        && !remote.is_dir
+        && cached.modified != Some(UNSETTLED_BASELINE)
+        && (local_changed_since(local, cached, options.compare_size)
+            || remote_changed_since(remote, cached, options))
+        && current_pair_converged(local, remote, options)
 }
 
 pub(crate) fn nfc_path(path: &str) -> String {
@@ -5299,9 +5649,12 @@ mod remote_projection_tests {
         loaded.files.insert("a.txt".to_string(), file());
         loaded.pending_recovery_keys.insert("a.txt".to_string());
         loaded.read_seq = Some(41);
+        loaded.stored_date = Some(loaded.last_sync);
+        let stored_date = loaded.stored_date;
         let view = super::recovery_only_view(loaded).expect("a pending recovery");
         assert!(view.files.is_empty());
         assert_eq!(view.read_seq, Some(41));
+        assert_eq!(view.stored_date, stored_date);
         assert_eq!(view.profile_id.as_deref(), Some("p"));
         let keys = std::collections::HashSet::from(["a.txt".to_string()]);
         assert_eq!(view.pending_recovery_keys, keys);
@@ -5683,11 +6036,7 @@ pub fn classify_with_summary(
                 // same-size local edit, and the remote change would then
                 // overwrite it.
                 let local_changed = local_changed_since(l, cached, options.compare_size);
-                let remote_changed = (options.compare_size && r.size != cached.size)
-                    || (r.modified.is_some()
-                        && cached.modified.is_some()
-                        && !timestamps_equal(r.modified, cached.modified, options.modify_window)
-                        && !stamped_by_our_upload(r.modified, cached.modified, cached.uploaded_at));
+                let remote_changed = remote_changed_since(r, cached, options);
 
                 if local_changed && remote_changed {
                     // Both sides changed since last sync → true conflict
@@ -5787,13 +6136,35 @@ pub fn classify_with_summary(
         // Also withhold deletion authority whenever an active recovery fence
         // matched this one-sided row so an interrupted alias transfer copies
         // rather than deleting the surviving side (7Abf1T).
+        // Gone from one side, the copy left may hold edits the other side never
+        // had: when it changed since the baseline, by the rules read above for
+        // a file on both sides, or when the baseline is an upload that never
+        // settled. A two-way sync copies it, a one-way one leaves it where it
+        // is. A folder's date is not content.
+        let holds_unsent_edits = |entry: &SyncIndexEntry| {
+            let changed = match (local, remote) {
+                (Some(l), None) => local_changed_since(l, entry, options.compare_size),
+                (None, Some(r)) => remote_changed_since(r, entry, options),
+                _ => return false,
+            };
+            !is_dir && (changed || entry.modified == Some(UNSETTLED_BASELINE))
+        };
         let previously_synced = matched_recovery_keys.is_empty()
             && baseline_key.is_some_and(|key| {
-                index.is_none_or(|index| !index.history_only_keys.contains(key))
+                index.is_none_or(|index| {
+                    !index.history_only_keys.contains(key)
+                        && !index.files.get(key).is_some_and(holds_unsent_edits)
+                })
             });
 
         // Read before the push below moves `status` into the row.
         let is_identical = status == SyncStatus::Identical;
+        let has_new_version = is_identical
+            && index
+                .zip(baseline_key)
+                .and_then(|(index, key)| index.files.get(key))
+                .zip(local.zip(remote))
+                .is_some_and(|(entry, (l, r))| converged_since(l, r, entry, options));
 
         if !is_identical || is_dir {
             let sync_reason = if recovery_required {
@@ -5816,10 +6187,12 @@ pub fn classify_with_summary(
                 recovery_fence_keys: matched_recovery_keys,
                 recovery_fence_tokens: matched_recovery_tokens,
             });
-        } else if !pair.blocked && pair.local_path != pair.remote_path {
-            // Same file, two spellings. Omitting it from the rows is what
-            // keeps Compare quiet. The baseline still has to learn the remote
-            // spelling, or a later edit stats a path that was never written.
+        } else if !pair.blocked && (pair.local_path != pair.remote_path || has_new_version) {
+            // Same file, under two spellings or in a version the baseline does
+            // not have. Omitting it from the rows is what keeps Compare quiet.
+            // The baseline still has to learn the remote spelling, or a later
+            // edit stats a path that was never written, and the version, or a
+            // later deletion reads the copy left as edited.
             mirrored.push(FileComparison {
                 local_relative_path: Some(pair.local_path),
                 remote_relative_path: Some(pair.remote_path),
@@ -5868,6 +6241,20 @@ pub fn local_changed_since(local: &FileInfo, cached: &SyncIndexEntry, compare_si
         || (local.modified.is_some()
             && cached.modified.is_some()
             && !timestamps_equal(local.modified, cached.modified, ModifyWindow::LOCAL))
+}
+
+/// Whether the remote file changed since the baseline `cached` recorded it:
+/// the rule [`classify_with_summary`] reads the remote side with.
+fn remote_changed_since(
+    remote: &FileInfo,
+    cached: &SyncIndexEntry,
+    options: &CompareOptions,
+) -> bool {
+    (options.compare_size && remote.size != cached.size)
+        || (remote.modified.is_some()
+            && cached.modified.is_some()
+            && !timestamps_equal(remote.modified, cached.modified, options.modify_window)
+            && !stamped_by_our_upload(remote.modified, cached.modified, cached.uploaded_at))
 }
 
 /// Whether a remote date that differs from the baseline is the one the server
@@ -11121,11 +11508,21 @@ mod tests {
 
         // The run uploads x (a new entry) and leaves y as it was loaded.
         let mut page = legacy.clone();
-        page.files.insert("x.txt".into(), entry(8));
+        let uploaded_at = Some(Utc::now());
+        page.files.insert(
+            "x.txt".into(),
+            SyncIndexEntry {
+                uploaded_at,
+                ..entry(7)
+            },
+        );
         save_index_with_trust_in(&mut conn, &path, &page, &[], Some("target-a")).unwrap();
         let after = read_sync_index_file(&path).unwrap().unwrap();
         assert_eq!(after.target_identity.as_deref(), Some("target-a"));
-        assert_eq!(after.files["x.txt"].size, 8, "re-established, kept");
+        assert_eq!(
+            after.files["x.txt"].uploaded_at, uploaded_at,
+            "re-established, kept"
+        );
         assert!(
             !after.files.contains_key("y.txt"),
             "carried over unproven, dropped"
@@ -11521,12 +11918,12 @@ mod tests {
         }
     }
 
-    fn downloaded_with_delta(bytes_sent: u64, total: u64, speedup: f64) -> FileOutcome {
+    fn downloaded_with_delta(bytes_received: u64, total: u64, speedup: f64) -> FileOutcome {
         FileOutcome::Downloaded {
             bytes: total,
             delta_stats: Some(DeltaTransferStats {
-                bytes_sent,
-                bytes_received: 0,
+                bytes_sent: 0,
+                bytes_received,
                 total_size: total,
                 speedup,
             }),
@@ -11910,6 +12307,31 @@ mod tests {
         assert_eq!(entry.bytes_sent, 42);
         assert_eq!(entry.total_size, 10_000);
         assert!((entry.speedup - 238.1).abs() < 1e-9);
+    }
+
+    #[test]
+    fn delta_report_counts_the_wire_both_ways() {
+        let mut report = SyncReport::default();
+        let mut outcome = downloaded_with_delta(900, 10_000, 10.0);
+        if let FileOutcome::Downloaded {
+            delta_stats: Some(stats),
+            ..
+        } = &mut outcome
+        {
+            stats.bytes_sent = 100;
+        }
+        apply_sync_tree_outcome(
+            &mut report,
+            "big.bin",
+            "download",
+            outcome,
+            DeltaPolicy::default(),
+            &mut NoopProgressSink,
+        );
+        assert_eq!(report.delta_files[0].bytes_sent, 1_000);
+        let savings = report.delta_savings.expect("one file used the delta path");
+        assert_eq!(savings.total_bytes_sent, 1_000);
+        assert_eq!(savings.average_speedup, Some(10.0));
     }
 
     #[test]
@@ -12522,7 +12944,11 @@ mod tests {
                 | PE::Unknown(_) => true,
                 // Renders the payload with no label; the leading-status check
                 // in `mentions_ftp_status` is what recognises this one.
-                PE::Other(_) | PE::ParallelRefused(_) | PE::PinRefused(_) => true,
+                PE::Other(_)
+                | PE::ParallelRefused(_)
+                | PE::PinRefused(_)
+                | PE::PartialCopy(_)
+                | PE::CopyRefused(_) => true,
                 PE::NotConnected | PE::TargetChanged | PE::Cancelled | PE::Timeout => false,
                 // The status alone, typed: no reply text behind it.
                 PE::FtpRefused { .. } => false,
@@ -12552,6 +12978,7 @@ mod tests {
             PE::TransferFailed(reply.clone()),
             PE::ParallelRefused(reply.clone()),
             PE::PinRefused(reply.clone()),
+            PE::CopyRefused(reply.clone()),
             PE::Timeout,
             PE::NetworkError(reply.clone()),
             PE::ParseError(reply.clone()),
@@ -12568,7 +12995,7 @@ mod tests {
         ];
         assert_eq!(
             every_variant.len(),
-            27,
+            28,
             "the list stopped covering every variant; the match above is what fails the build, this only says how many were meant"
         );
 
@@ -13424,8 +13851,11 @@ mod tests {
             pending_recovery_tokens: Default::default(),
             target_identity: None,
             dav_folder: None,
+            setup_id: None,
+            withheld_keys: Default::default(),
             history_only_keys: Default::default(),
             read_seq: None,
+            stored_date: None,
         };
         index.files.insert(
             format!("sub{}b.txt", std::path::MAIN_SEPARATOR),
@@ -13469,8 +13899,11 @@ mod tests {
             pending_recovery_tokens: Default::default(),
             target_identity: None,
             dav_folder: None,
+            setup_id: None,
+            withheld_keys: Default::default(),
             history_only_keys: Default::default(),
             read_seq: None,
+            stored_date: None,
         };
         // Sizes differ so "which one survived" is observable.
         index.files.insert(
@@ -13588,8 +14021,11 @@ mod tests {
             pending_recovery_tokens: Default::default(),
             target_identity: None,
             dav_folder: None,
+            setup_id: None,
+            withheld_keys: Default::default(),
             history_only_keys: Default::default(),
             read_seq: None,
+            stored_date: None,
         };
         index.files.insert(
             "sub\\b.txt".to_string(),
@@ -13673,8 +14109,11 @@ mod tests {
             pending_recovery_tokens: Default::default(),
             target_identity: None,
             dav_folder: None,
+            setup_id: None,
+            withheld_keys: Default::default(),
             history_only_keys: Default::default(),
             read_seq: None,
+            stored_date: None,
         };
         index.files.insert(
             "sub\\b.txt".to_string(),
@@ -13721,8 +14160,11 @@ mod tests {
             pending_recovery_tokens: Default::default(),
             target_identity: None,
             dav_folder: None,
+            setup_id: None,
+            withheld_keys: Default::default(),
             history_only_keys: Default::default(),
             read_seq: None,
+            stored_date: None,
         };
         index.files.insert(
             format!("sub{}b.txt", std::path::MAIN_SEPARATOR),
@@ -13857,8 +14299,11 @@ mod tests {
             pending_recovery_tokens: Default::default(),
             target_identity: None,
             dav_folder: None,
+            setup_id: None,
+            withheld_keys: Default::default(),
             history_only_keys: Default::default(),
             read_seq: None,
+            stored_date: None,
         };
         // A key that a rewrite would change, so "untouched" is observable.
         index.files.insert(
@@ -13896,8 +14341,11 @@ mod tests {
             pending_recovery_tokens: Default::default(),
             target_identity: None,
             dav_folder: None,
+            setup_id: None,
+            withheld_keys: Default::default(),
             history_only_keys: Default::default(),
             read_seq: None,
+            stored_date: None,
         };
         index.files.insert(
             "file.txt".to_string(),
@@ -15517,6 +15965,85 @@ mod tests {
         );
     }
 
+    /// Of the files equal on both sides the baseline learns only those in a
+    /// version it does not have. An upload that never settled is not one of
+    /// them, however equal the two sides look.
+    #[test]
+    fn only_a_settled_new_version_is_left_for_the_baseline_to_learn() {
+        let now = DateTime::<Utc>::from_timestamp(1_700_000_000, 0).unwrap();
+        let before = now - chrono::Duration::seconds(1000);
+        let file = HashMap::from([("a.txt".to_string(), mk_file_info("a.txt", 100, Some(now)))]);
+        for (modified, learned) in [(before, 1), (now, 0), (UNSETTLED_BASELINE, 0)] {
+            let mut idx = SyncIndex::new("/l".into(), "/r".into());
+            idx.files.insert(
+                "a.txt".to_string(),
+                SyncIndexEntry {
+                    size: 100,
+                    modified: Some(modified),
+                    is_dir: false,
+                    uploaded_at: None,
+                },
+            );
+            let options = CompareOptions {
+                compare_timestamp: true,
+                compare_size: true,
+                ..Default::default()
+            };
+            let report = classify_with_summary(file.clone(), file.clone(), &options, Some(&idx));
+            assert_eq!(report.mirrored.len(), learned, "{modified}");
+            let settled = modified != UNSETTLED_BASELINE;
+            assert_eq!(report.differences.is_empty(), settled, "{modified}");
+        }
+    }
+
+    /// What does not count as an edit of the only copy left: the date of a
+    /// folder, the size of an encrypted file, a listing without dates.
+    #[test]
+    fn an_unproven_edit_leaves_the_deletion_alone() {
+        let then = Utc::now();
+        let later = then + chrono::Duration::seconds(100);
+        let entry = |is_dir| SyncIndexEntry {
+            size: if is_dir { 0 } else { 100 },
+            modified: Some(then),
+            is_dir,
+            uploaded_at: None,
+        };
+        let mut idx = SyncIndex::new("/l".into(), "/r".into());
+        idx.files.insert("folder".to_string(), entry(true));
+        idx.files.insert("sealed.bin".to_string(), entry(false));
+        idx.files.insert("undated.txt".to_string(), entry(false));
+        let folder = FileInfo {
+            modified: Some(later),
+            ..mk_dir_info("folder")
+        };
+        for (left, compare_size, proven) in [
+            (folder, true, false),
+            (mk_file_info("sealed.bin", 164, Some(then)), false, false),
+            (mk_file_info("undated.txt", 100, None), true, false),
+            (mk_file_info("undated.txt", 101, None), true, true),
+            (mk_file_info("undated.txt", 100, Some(later)), true, true),
+        ] {
+            let options = CompareOptions {
+                compare_timestamp: true,
+                compare_size,
+                ..Default::default()
+            };
+            let only = HashMap::from([(left.name.clone(), left.clone())]);
+            for (local, remote) in [
+                (only.clone(), HashMap::new()),
+                (HashMap::new(), only.clone()),
+            ] {
+                let here = !local.is_empty();
+                let rows = build_comparison_results_with_index(local, remote, &options, Some(&idx));
+                assert_eq!(
+                    rows[0].previously_synced, !proven,
+                    "{} {}, here: {here}",
+                    left.name, left.size
+                );
+            }
+        }
+    }
+
     #[test]
     fn test_non_regression_bidir_newer_still_uploads() {
         // A changed file (LocalNewer) must still Upload even with index present
@@ -16529,7 +17056,7 @@ mod profile_history_tests {
             opened: "/".to_string(),
             before_probe: "/".to_string(),
         };
-        tracing::subscriber::with_default(subscriber, || {
+        crate::log_capture::with_default(subscriber, || {
             assert!(bind_index_to_dav_folder(Some(index.clone()), Some(&root)).is_none());
             assert!(bind_index_to_target(Some(index), "target-b").is_none());
         });
@@ -17071,6 +17598,7 @@ mod sync_intent_tests {
             .expect("the rebuilt view keeps the read point");
         assert!(rebuilt.files.is_empty(), "comparison history is cleared");
         assert_eq!(rebuilt.read_seq, Some(read_seq));
+        assert_eq!(rebuilt.stored_date, Some(stored.last_sync));
 
         // A concurrent KeepBoth run retires `f.txt` after the load.
         let kb_tokens = begin_intents_in(&mut conn, &pair, &["f.txt".to_string()]).unwrap();

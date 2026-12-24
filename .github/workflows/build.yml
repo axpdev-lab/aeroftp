@@ -71,6 +71,15 @@ jobs:
         with:
           persist-credentials: false
 
+      # Extra swap for the whole-lib test build. In 10 green runs of 2026-12-22
+      # and 23 its largest process reached 14.2 to 14.6 GiB on this 16 GB
+      # runner, with 188,000 to 598,000 major page faults, already at one job
+      # at a time. On 2026-12-23 a run went silent in that step for 30 minutes
+      # and ended with "The runner has received a shutdown signal": memory is
+      # the likely cause, not a proven one.
+      - name: Add swap
+        uses: ./.github/actions/add-swap
+
       # Self-contained (docker only, no Node/Rust setup): it runs right after
       # the checkout so a broken helper fails fast, before the long Rust steps.
       # Greptile thread 4752938007 on #1647 asked for a committed regression
@@ -438,6 +447,8 @@ jobs:
       # Run the policy fixtures natively once, on the arm64 macOS leg, with
       # the native local copy (fcopyfile: extended attributes, Stop) and the
       # logged command error, captured in an isolated child process (U4).
+      # Also the macOS-only access tests of the cross-device move (#1666),
+      # which no other job runs on macOS.
       - name: MCP and archive path policy regressions (macOS)
         if: matrix.target == 'macos' && matrix.arch == 'aarch64'
         working-directory: src-tauri
@@ -446,6 +457,9 @@ jobs:
           cargo test --locked --lib requested102
           cargo test --locked --lib native_local_copy
           cargo test --locked --lib the_logged_tracing_event_of_a_command_error_holds_no_server_text
+          cargo test --locked --lib a_holding_folder_inherits_no_access
+          cargo test --locked --lib a_moved_folder_takes_the_access_its_destination_hands_down
+          cargo test --locked --lib a_moved_file_keeps_the_access_of_the_bytes_it_holds
         env:
           CARGO_BUILD_JOBS: "1"
           CARGO_INCREMENTAL: "0"
@@ -1165,7 +1179,7 @@ jobs:
           echo "EOF" >> $GITHUB_OUTPUT
 
       - name: Upload binaries to GitHub Release
-        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
         with:
           name: 'AeroFTP ${{ github.ref_name }}'
           body: ${{ steps.changelog.outputs.notes }}
@@ -1463,7 +1477,7 @@ jobs:
       # tag and `name` simply appends the new files.
       - name: Upload Snap to GitHub Release
         if: startsWith(github.ref, 'refs/tags/')
-        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
         with:
           name: 'AeroFTP ${{ github.ref_name }}'
           draft: false

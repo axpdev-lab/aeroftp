@@ -6,7 +6,7 @@
         "enHash is the SHA-256 of the flattened current en.json. Change English and run --write in the same commit.",
         "A value listed here fails the gate when a locale still equals it and the current English does not."
     ],
-    "enHash": "644e5003f64a602be771490df130ac352072be00360de20f946eb7e1b53e0f04",
+    "enHash": "3ef8606f71a6b04bb62f10142b50ab4a32853080ab324a4479dd23ed87d03d63",
     "former": {
         "about.aiCredits": [
             "AI: Claude Opus 4.5 + support models"
@@ -49,6 +49,9 @@
         ],
         "activity.rename_error": [
             "[{location}] Rename failed"
+        ],
+        "activity.servercopy_start": [
+            "[Server copy] Copying {source} to {dest} on the server"
         ],
         "aeroShare.privacy.discovery_both": [
             "n0 DNS + Mainline DHT (default)"
@@ -322,6 +325,9 @@
         ],
         "devtools.editorPanel.noFileSelected": [
             "No file selected for editing"
+        ],
+        "devtools.terminalPanel.commandNotSent": [
+            "Command not sent, the terminal is not open: {command}"
         ],
         "devtools.title": [
             "DevTools"
@@ -650,9 +656,6 @@
         "settings.bridgeImportDesc": [
             "Import profiles from rclone, WinSCP, or FileZilla"
         ],
-        "settings.cloudProviderDesc": [
-            "Configure cloud storage providers. AeroCloud uses your FTP server, OAuth2 providers need API credentials."
-        ],
         "settings.confirmPassword": [
             "Confirm password"
         ],
@@ -700,6 +703,9 @@
         ],
         "settings.privacyRespect": [
             "AeroFTP respects your privacy. We collect minimal data to improve the application."
+        ],
+        "settings.resumeUnknownS3": [
+            "S3 server that none of your saved profiles uses"
         ],
         "settings.startMinimizedOnAutostartDesc": [
             "Hide the main window on autostart launch. AeroFTP keeps running in the system tray — open it from the tray icon when you need it."
@@ -816,6 +822,12 @@
         ],
         "transfer.restoredHint": [
             "Restored from a previous session. Reconnect to the same server, then press Retry to re-run."
+        ],
+        "transfer.resumeEndedByUnlock": [
+            "The app was locked and unlocked while transfers were being resumed. The remaining ones were not started. Resume them again."
+        ],
+        "transfer.serverCopyObjectsProgress": [
+            "{done}/{total} objects"
         ],
         "ui.session.transferInProgress": [
             "Transfer in progress — tab switching disabled"

@@ -1638,6 +1638,14 @@ impl StorageProvider for CryptOverlayProvider {
         self.inner.sync_namespace_identity()
     }
 
+    fn durable_account_identity(&self) -> Option<String> {
+        self.inner.durable_account_identity()
+    }
+
+    fn endpoint_identity(&self) -> crate::transfer_dag::EndpointIdentity {
+        self.inner.endpoint_identity()
+    }
+
     async fn connect(&mut self) -> Result<(), ProviderError> {
         // A new session starts outside any `cd` and may name the anchor
         // differently: what the old one reported does not carry over.
@@ -2200,6 +2208,40 @@ impl StorageProvider for CryptOverlayProvider {
         let enc_from = self.map(from, false, AccessKind::Write)?;
         let enc_to = self.map(to, false, AccessKind::Write)?;
         self.inner.server_side_copy(&enc_from, &enc_to).await
+    }
+
+    async fn server_side_copy_observed(
+        &mut self,
+        from: &str,
+        to: &str,
+        observer: &dyn crate::providers::ServerCopyObserver,
+    ) -> Result<(), ProviderError> {
+        self.settle_scope_alias().await?;
+        self.refuse_crossing_the_anchor("Server-side copy", from, to)?;
+        let enc_from = self.map(from, false, AccessKind::Write)?;
+        let enc_to = self.map(to, false, AccessKind::Write)?;
+        self.inner
+            .server_side_copy_observed(&enc_from, &enc_to, observer)
+            .await
+    }
+
+    fn session_values(&self) -> Option<Vec<String>> {
+        self.inner.session_values()
+    }
+
+    async fn start_server_side_copy(
+        &mut self,
+        from: &str,
+        to: &str,
+        observer: &dyn crate::providers::ServerCopyObserver,
+    ) -> Result<Option<Box<dyn crate::providers::ServerCopyJob>>, ProviderError> {
+        self.settle_scope_alias().await?;
+        self.refuse_crossing_the_anchor("Server-side copy", from, to)?;
+        let enc_from = self.map(from, false, AccessKind::Write)?;
+        let enc_to = self.map(to, false, AccessKind::Write)?;
+        self.inner
+            .start_server_side_copy(&enc_from, &enc_to, observer)
+            .await
     }
 
     async fn storage_info(&mut self) -> Result<crate::providers::StorageInfo, ProviderError> {
@@ -8851,6 +8893,38 @@ pub(crate) mod tests {
         }
     }
 
+    /// CodeRabbit on #1752: every way to ask for a server copy hands the inner
+    /// provider the encrypted source and the encrypted destination, in that
+    /// order.
+    #[tokio::test]
+    async fn every_server_copy_maps_both_its_ends() {
+        let observer = &crate::providers::NoopServerCopyObserver;
+        let (from, to) = ("/Vault/a.txt", "/Vault/b.txt");
+        for (op, (label, keys)) in ["server_copy", "plain", "observed", "started"]
+            .into_iter()
+            .flat_map(|op| both_kinds().into_iter().map(move |kind| (op, kind)))
+        {
+            let mut p = CryptOverlayProvider::new(Box::new(WireLog::default()), keys, "/Vault");
+            let ends = [from, to].map(|path| p.map(path, false, AccessKind::Write).unwrap());
+            assert_ne!(ends[0], ends[1]);
+            match op {
+                "server_copy" => p.server_copy(from, to).await.unwrap(),
+                "plain" => p.server_side_copy(from, to).await.unwrap(),
+                "observed" => p
+                    .server_side_copy_observed(from, to, observer)
+                    .await
+                    .unwrap(),
+                _ => {
+                    let job = p.start_server_side_copy(from, to, observer).await.unwrap();
+                    assert!(job.is_none());
+                }
+            }
+            let log = p.inner.as_any_mut().downcast_mut::<WireLog>().unwrap();
+            let seen = log.seen.lock().unwrap();
+            assert!(seen.ends_with(&ends), "{op}, {label}: {seen:?}");
+        }
+    }
+
     /// Every call that takes a remote path, run first after a `cd` whose
     /// alias probe failed, with a path under the server's name for the
     /// anchor. Each one must settle the probe before it maps the path: the
@@ -8880,6 +8954,8 @@ pub(crate) mod tests {
             "chmod",
             "server_copy",
             "server_side_copy",
+            "server_side_copy_observed",
+            "start_server_side_copy",
             "disk_usage",
             "list_versions",
             "download_version",
@@ -9004,6 +9080,24 @@ pub(crate) mod tests {
                     "server_side_copy" => {
                         let _ = p.server_side_copy(SECRET, "/srv/docs/copy.txt").await;
                     }
+                    "server_side_copy_observed" => {
+                        let _ = p
+                            .server_side_copy_observed(
+                                SECRET,
+                                "/srv/docs/copy.txt",
+                                &crate::providers::NoopServerCopyObserver,
+                            )
+                            .await;
+                    }
+                    "start_server_side_copy" => {
+                        let _ = p
+                            .start_server_side_copy(
+                                SECRET,
+                                "/srv/docs/copy.txt",
+                                &crate::providers::NoopServerCopyObserver,
+                            )
+                            .await;
+                    }
                     "disk_usage" => {
                         let _ = p.disk_usage("/srv/docs").await;
                     }
@@ -9082,6 +9176,22 @@ pub(crate) mod tests {
             "chmod" => p.chmod(SECRET, 0o600).await,
             "server_copy" => p.server_copy(SECRET, "/srv/docs/copy.txt").await,
             "server_side_copy" => p.server_side_copy(SECRET, "/srv/docs/copy.txt").await,
+            "server_side_copy_observed" => {
+                p.server_side_copy_observed(
+                    SECRET,
+                    "/srv/docs/copy.txt",
+                    &crate::providers::NoopServerCopyObserver,
+                )
+                .await
+            }
+            "start_server_side_copy" => p
+                .start_server_side_copy(
+                    SECRET,
+                    "/srv/docs/copy.txt",
+                    &crate::providers::NoopServerCopyObserver,
+                )
+                .await
+                .map(drop),
             "disk_usage" => p.disk_usage("/srv/docs").await.map(drop),
             "list_versions" => p.list_versions(SECRET).await.map(drop),
             "download_version" => p.download_version(SECRET, "v1", out).await,
@@ -9126,6 +9236,8 @@ pub(crate) mod tests {
             "chmod",
             "server_copy",
             "server_side_copy",
+            "server_side_copy_observed",
+            "start_server_side_copy",
             "disk_usage",
             "list_versions",
             "download_version",
@@ -10760,6 +10872,31 @@ pub(crate) mod tests {
         // A wrapped provider with no namespace of its own still has none.
         let plain = CryptOverlayProvider::new(Box::new(MemProvider::new()), aerocrypt_keys(), "/");
         assert_eq!(plain.sync_namespace_identity(), None);
+    }
+
+    #[test]
+    fn the_overlay_forwards_durable_and_endpoint_identity() {
+        let (on_main, on_branch) =
+            crate::providers::github::GitHubProvider::on_main_and_on_its_working_branch_for_test();
+        let expected = [
+            (
+                on_main.durable_account_identity(),
+                on_main.endpoint_identity(),
+            ),
+            (
+                on_branch.durable_account_identity(),
+                on_branch.endpoint_identity(),
+            ),
+        ];
+        let wrapped = [
+            CryptOverlayProvider::new(Box::new(on_main), aerocrypt_keys(), "/"),
+            CryptOverlayProvider::new(Box::new(on_branch), aerocrypt_keys(), "/"),
+        ];
+        for (overlay, (durable, endpoint)) in wrapped.iter().zip(&expected) {
+            assert_eq!(&overlay.durable_account_identity(), durable);
+            assert_eq!(&overlay.endpoint_identity(), endpoint);
+        }
+        assert_eq!(expected[0].1, expected[1].1);
     }
 
     #[tokio::test]
