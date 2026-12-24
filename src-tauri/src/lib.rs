@@ -33067,9 +33067,10 @@ mod background_sync_quit_guard_tests {
     /// AeroCloud stopped while the first of two pairs uploads: the second does
     /// not start, and its scan waits for the next start. Stop, Pause and
     /// Disable all stop the worker through `stop_background_sync_worker`, and
-    /// differ in what they save after it.
-    #[test]
-    fn a_stop_during_a_pair_does_not_start_the_next_one() {
+    /// differ in what they save after it. Each case has its own data folder:
+    /// the first connection imports the saved profiles into it, so a second
+    /// case in the same one would connect to the first case's server.
+    fn no_second_pair_after(after_the_stop: &str) {
         use cloud_scan_schedule::{ledger, pair_key};
         use cloud_service::baseline_tests::{
             aerocloud_config, open_test_vault, scripted_ftp_server, seed_ftp_profile,
@@ -33079,94 +33080,112 @@ mod background_sync_quit_guard_tests {
         with_isolated_index(async {
             let _serial = TEST_SERIALIZE.lock().await;
             let last_sync = LAST_SYNC_EPOCH.load(Ordering::SeqCst);
-            for after_the_stop in ["stop", "pause", "disable", "pair off"] {
-                as_at_startup().await;
-                let ftp = scripted_ftp_server("/").await;
-                ftp.control.hold_upload_reply.store(true, Ordering::SeqCst);
-                let (_vault_dir, store, _vault) = open_test_vault();
-                seed_ftp_profile(&store, "srv_stop", ftp.port, None);
-                let dir = tempfile::tempdir().unwrap();
-                let mut config = aerocloud_config(dir.path(), "/first", "srv_stop");
-                config.sync_on_startup = true;
-                config.sync_on_change = false;
-                config.setup_id = Some("one".into());
-                cloud_config::with_cloud_config_mut(|c| {
-                    *c = config.clone();
-                    Ok(())
-                })
-                .unwrap();
-                cloud_pairs::with_cloud_pairs_mut(|list| {
-                    list.pairs = ["first", "second"]
-                        .map(|name| {
-                            let local = dir.path().join(name);
-                            std::fs::create_dir(&local).unwrap();
-                            std::fs::write(local.join(format!("{name}.txt")), name).unwrap();
-                            let mut pair = cloud_pairs::new_cloud_path_pair(
-                                name.into(),
-                                name.into(),
-                                local,
-                                format!("/{name}"),
-                                "nas".into(),
-                            );
-                            pair.protocol_type = "ftp".into();
-                            pair.connection_params = serde_json::json!({});
-                            pair
-                        })
-                        .into();
-                    Ok(())
-                })
-                .unwrap();
-                let second = pair_key(&enabled_cloud_configs()[1]);
-
-                start_worker_and_wait_for_an_upload(&ftp, after_the_stop).await;
-                if after_the_stop == "pair off" {
-                    // No stop at all: the worker finds the second pair off.
-                    cloud_pairs::with_cloud_pairs_mut(|list| {
-                        list.pairs[1].enabled = false;
-                        Ok(())
+            as_at_startup().await;
+            let ftp = scripted_ftp_server("/").await;
+            ftp.control.hold_upload_reply.store(true, Ordering::SeqCst);
+            let (_vault_dir, store, _vault) = open_test_vault();
+            seed_ftp_profile(&store, "srv_stop", ftp.port, None);
+            let dir = tempfile::tempdir().unwrap();
+            let mut config = aerocloud_config(dir.path(), "/first", "srv_stop");
+            config.sync_on_startup = true;
+            config.sync_on_change = false;
+            config.setup_id = Some("one".into());
+            cloud_config::with_cloud_config_mut(|c| {
+                *c = config.clone();
+                Ok(())
+            })
+            .unwrap();
+            cloud_pairs::with_cloud_pairs_mut(|list| {
+                list.pairs = ["first", "second"]
+                    .map(|name| {
+                        let local = dir.path().join(name);
+                        std::fs::create_dir(&local).unwrap();
+                        std::fs::write(local.join(format!("{name}.txt")), name).unwrap();
+                        let mut pair = cloud_pairs::new_cloud_path_pair(
+                            name.into(),
+                            name.into(),
+                            local,
+                            format!("/{name}"),
+                            "nas".into(),
+                        );
+                        pair.protocol_type = "ftp".into();
+                        pair.connection_params = serde_json::json!({});
+                        pair
                     })
-                    .unwrap();
-                    ftp.control.release_upload_reply.notify_one();
-                    while SYNC_IN_PROGRESS.load(Ordering::SeqCst) {
+                    .into();
+                Ok(())
+            })
+            .unwrap();
+            let second = pair_key(&enabled_cloud_configs()[1]);
+
+            start_worker_and_wait_for_an_upload(&ftp, after_the_stop).await;
+            if after_the_stop == "pair off" {
+                // No stop at all: the worker finds the second pair off.
+                cloud_pairs::with_cloud_pairs_mut(|list| {
+                    list.pairs[1].enabled = false;
+                    Ok(())
+                })
+                .unwrap();
+                ftp.control.release_upload_reply.notify_one();
+                while SYNC_IN_PROGRESS.load(Ordering::SeqCst) {
+                    tokio::task::yield_now().await;
+                }
+            }
+            let (state, _) = tokio::join!(
+                stop_background_sync_worker(Duration::from_secs(60)),
+                async {
+                    while !background_sync_cancel_token().is_cancelled() {
                         tokio::task::yield_now().await;
                     }
+                    ftp.control.release_upload_reply.notify_one();
                 }
-                let (state, _) = tokio::join!(
-                    stop_background_sync_worker(Duration::from_secs(60)),
-                    async {
-                        while !background_sync_cancel_token().is_cancelled() {
-                            tokio::task::yield_now().await;
-                        }
-                        ftp.control.release_upload_reply.notify_one();
-                    }
-                );
-                assert_eq!(state.0, StopWorkerState::Stopped, "{after_the_stop}");
-                match after_the_stop {
-                    "pause" => cloud_config::with_cloud_config_mut(|c| {
-                        c.paused = true;
-                        Ok(())
-                    })
-                    .unwrap(),
-                    "disable" => end_setup().unwrap(),
-                    _ => {}
-                }
-                let same_setup = cloud_config::load_cloud_config().setup_id == config.setup_id;
-                assert_eq!(same_setup, after_the_stop != "disable", "{after_the_stop}");
-
-                let received = ftp.control.received.lock().unwrap();
-                let names: Vec<&str> = received.iter().map(|(cmd, _)| cmd.as_str()).collect();
-                assert_eq!(names.len(), 1, "{after_the_stop}: {names:?}");
-                assert!(names[0].ends_with("first.txt"), "{names:?}");
-                assert!(
-                    after_the_stop == "pair off"
-                        || ledger()
-                            .pending_full_scan_due(&second, tokio::time::Instant::now().into_std()),
-                    "{after_the_stop}: the second pair's scan is not lost"
-                );
+            );
+            assert_eq!(state.0, StopWorkerState::Stopped, "{after_the_stop}");
+            match after_the_stop {
+                "pause" => cloud_config::with_cloud_config_mut(|c| {
+                    c.paused = true;
+                    Ok(())
+                })
+                .unwrap(),
+                "disable" => end_setup().unwrap(),
+                _ => {}
             }
+            let same_setup = cloud_config::load_cloud_config().setup_id == config.setup_id;
+            assert_eq!(same_setup, after_the_stop != "disable", "{after_the_stop}");
+
+            let received = ftp.control.received.lock().unwrap().clone();
+            let names: Vec<&str> = received.iter().map(|(cmd, _)| cmd.as_str()).collect();
+            assert_eq!(names.len(), 1, "{after_the_stop}: {names:?}");
+            assert!(names[0].ends_with("first.txt"), "{names:?}");
+            assert!(
+                after_the_stop == "pair off"
+                    || ledger()
+                        .pending_full_scan_due(&second, tokio::time::Instant::now().into_std()),
+                "{after_the_stop}: the second pair's scan is not lost"
+            );
             as_at_startup().await;
             LAST_SYNC_EPOCH.store(last_sync, Ordering::SeqCst);
         });
+    }
+
+    #[test]
+    fn a_stop_during_a_pair_does_not_start_the_next_one() {
+        no_second_pair_after("stop");
+    }
+
+    #[test]
+    fn a_pause_during_a_pair_does_not_start_the_next_one() {
+        no_second_pair_after("pause");
+    }
+
+    #[test]
+    fn a_disable_during_a_pair_does_not_start_the_next_one() {
+        no_second_pair_after("disable");
+    }
+
+    #[test]
+    fn a_pair_turned_off_during_another_does_not_start() {
+        no_second_pair_after("pair off");
     }
 
     /// A cycle runs on the setup it started with: a pair turned off, turned on
