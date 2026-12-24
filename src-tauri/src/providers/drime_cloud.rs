@@ -1709,7 +1709,7 @@ impl StorageProvider for DrimeCloudProvider {
             cb(bytes.len() as u64, total_size);
         }
 
-        tokio::fs::write(local_path, &bytes)
+        super::atomic_write::write_whole(local_path, &bytes)
             .await
             .map_err(ProviderError::IoError)?;
 
@@ -3302,6 +3302,34 @@ mod tests {
             .and_then(|rest| rest.split("\r\n\r\n").nth(1))
             .and_then(|value| value.split("\r\n").next());
         assert_eq!(parent, Some("7"), "{}", uploads[0]);
+    }
+
+    /// A download that fills the disk leaves the file it was to replace whole.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_download_that_fills_the_disk_keeps_the_file_there() {
+        use super::super::atomic_write::full_disk;
+        full_disk::run(
+            module_path!(),
+            "a_download_that_fills_the_disk_keeps_the_file_there",
+            async {
+                let app = axum::Router::new().fallback(axum::routing::get(
+                    |uri: axum::http::Uri| async move {
+                        if uri.path().contains("/download") {
+                            return "d".repeat(full_disk::BODY);
+                        }
+                        r#"{"data":[{"id":7,"name":"a.txt","type":"file"}],"last_page":1}"#.into()
+                    },
+                ));
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+                TEST_API_BASE.with(|base| *base.borrow_mut() = Some(format!("http://{addr}")));
+                let mut provider = test_provider();
+                provider.connected = true;
+                full_disk::keeps_the_file_there(&mut provider, "/a.txt").await;
+            },
+        );
     }
 
     #[tokio::test]

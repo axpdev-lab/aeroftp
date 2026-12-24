@@ -391,7 +391,20 @@ impl StorageProvider for MtpProvider {
                 std::fs::create_dir_all(parent).map_err(ProviderError::IoError)?;
             }
         }
-        self.backend.get_object(&id, dest, on_progress).await
+        if crate::providers::atomic_write::inplace_active() {
+            return self.backend.get_object(&id, dest, on_progress).await;
+        }
+        // A device unplugged half way is ordinary: the backend writes beside
+        // the destination, which is replaced only by a whole file.
+        let partial = PartialObject(
+            dest.with_file_name(format!(".aeroftp-mtp-{}.aerotmp", uuid::Uuid::new_v4())),
+        );
+        self.backend
+            .get_object(&id, &partial.0, on_progress)
+            .await?;
+        tokio::fs::rename(&partial.0, dest)
+            .await
+            .map_err(ProviderError::IoError)
     }
 
     async fn download_to_bytes(&mut self, remote_path: &str) -> Result<Vec<u8>, ProviderError> {
@@ -613,6 +626,15 @@ impl StorageProvider for MtpProvider {
     }
 }
 
+/// The file an object is received into, removed unless it took its name.
+struct PartialObject(std::path::PathBuf);
+
+impl Drop for PartialObject {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -628,6 +650,29 @@ mod tests {
             crate::providers::mtp::backend::FakeMtpBackend::with_demo_tree(),
         ));
         assert!(!p.supports_atomic_replace().await.unwrap());
+    }
+
+    /// A device unplugged half way through a download leaves the file it was
+    /// to replace whole, and nothing beside it.
+    #[tokio::test]
+    async fn a_download_cut_half_way_keeps_the_file_there() {
+        let mut backend = crate::providers::mtp::backend::FakeMtpBackend::with_demo_tree();
+        backend.unplugged_half_way = true;
+        let mut p = MtpProvider::new(Box::new(backend));
+        p.open_device("fake-phone").await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("mine.jpg");
+        std::fs::write(&local, b"the user's file").unwrap();
+        let outcome = p
+            .download(
+                "/Internal shared storage/DCIM/IMG_001.JPG",
+                local.to_str().unwrap(),
+                None,
+            )
+            .await;
+        assert!(outcome.is_err());
+        assert_eq!(std::fs::read(&local).unwrap(), b"the user's file");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]

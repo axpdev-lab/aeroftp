@@ -2652,6 +2652,15 @@ impl AtomicFile {
     }
 }
 
+/// Write a whole downloaded body to `final_path`, which keeps what it held
+/// until every byte is on disk: a write that fails half way (a full disk)
+/// leaves the user's file as it was.
+pub async fn write_whole(final_path: &str, bytes: &[u8]) -> Result<(), std::io::Error> {
+    let mut atomic = AtomicFile::new(final_path).await?;
+    atomic.write_all(bytes).await?;
+    atomic.commit().await
+}
+
 impl Drop for AtomicFile {
     fn drop(&mut self) {
         if !self.committed && !self.inplace {
@@ -5239,5 +5248,73 @@ mod resumable_settlement_tests {
     #[test]
     fn an_atomic_download_waits_for_an_abandoned_parts_write() {
         runtime().block_on(cancelled_part_retry(false, 2));
+    }
+}
+
+/// A disk that fills half way through a file, for the tests of a download.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) mod full_disk {
+    /// What a file takes before its writes fail.
+    const ROOM: u64 = 1000;
+    /// The body of a download that does not fit.
+    pub(crate) const BODY: usize = 4000;
+
+    /// Run `body` in a child process where no file can grow past [`ROOM`]
+    /// bytes: the limit is the process's, so it cannot be set next to other
+    /// tests. `module` is the caller's `module_path!()`, `test` its name.
+    pub(crate) fn run(module: &str, test: &str, body: impl std::future::Future<Output = ()>) {
+        const CHILD: &str = "AEROFTP_TEST_FULL_DISK_CHILD";
+        let Some(marker) = std::env::var_os(CHILD) else {
+            let directory = tempfile::tempdir().unwrap();
+            let marker = directory.path().join("child-finished");
+            // The harness names a test without the crate.
+            let module = module.split_once("::").map_or(module, |(_, rest)| rest);
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &format!("{module}::{test}"), "--test-threads=1"])
+                .env(CHILD, &marker)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(marker.exists(), "the child ran no test {module}::{test}");
+            return;
+        };
+        let limit = libc::rlimit {
+            rlim_cur: ROOM,
+            rlim_max: ROOM,
+        };
+        // SAFETY: plain libc calls with a live argument. The signal is ignored
+        // so that a write past the limit returns an error, as a full disk does.
+        unsafe {
+            libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+            assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &limit), 0);
+        }
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(body);
+        std::fs::write(marker, b"").unwrap();
+    }
+
+    /// Download `remote` with `provider` over a file already there: the
+    /// download fails and the file is whole, with nothing left beside it.
+    pub(crate) async fn keeps_the_file_there<P: crate::providers::StorageProvider>(
+        provider: &mut P,
+        remote: &str,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("mine.txt");
+        std::fs::write(&local, b"the user's file").unwrap();
+        let outcome = provider
+            .download(remote, local.to_str().unwrap(), None)
+            .await;
+        assert!(outcome.is_err(), "the disk is full");
+        assert_eq!(std::fs::read(&local).unwrap(), b"the user's file");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 }

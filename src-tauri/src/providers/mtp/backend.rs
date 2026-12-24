@@ -470,6 +470,9 @@ pub struct FakeMtpBackend {
     /// key: parent handle ("" or "storage:{id}" for storage root, else object handle)
     children: std::collections::HashMap<String, Vec<MtpObject>>,
     next_handle: u64,
+    /// The device goes away after the first bytes of a download.
+    #[cfg(test)]
+    pub(crate) unplugged_half_way: bool,
 }
 
 impl FakeMtpBackend {
@@ -510,6 +513,8 @@ impl FakeMtpBackend {
             storages: vec![storage],
             children,
             next_handle: 10,
+            #[cfg(test)]
+            unplugged_half_way: false,
         }
     }
 }
@@ -611,6 +616,11 @@ impl MtpBackend for FakeMtpBackend {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent).map_err(ProviderError::IoError)?;
             }
+        }
+        #[cfg(test)]
+        if self.unplugged_half_way {
+            std::fs::write(dest, &data[..2]).map_err(ProviderError::IoError)?;
+            return Err(ProviderError::TransferFailed("device unplugged".into()));
         }
         std::fs::write(dest, data).map_err(ProviderError::IoError)?;
         if let Some(cb) = on_progress {
