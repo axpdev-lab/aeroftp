@@ -6205,7 +6205,8 @@
                 "protectionNote": "A túa conta está protexida con cifrado Argon2id + AES-KW + AES-256-GCM",
                 "users": "Usuarios",
                 "setup": "Configuración"
-            }
+            },
+            "changedReconnect": "O contrasinal cambiouse, pero a conexión aberta xa non se pode usar. Volve conectarte ao servidor."
         },
         "aerocryptNative": {
             "title": "Superposición AeroCrypt",

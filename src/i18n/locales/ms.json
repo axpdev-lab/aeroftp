@@ -6186,7 +6186,8 @@
                 "protectionNote": "Akaun anda dilindungi dengan penyulitan Argon2id + AES-KW + AES-256-GCM",
                 "users": "Pengguna",
                 "setup": "Persediaan"
-            }
+            },
+            "changedReconnect": "Kata laluan telah ditukar, tetapi sambungan yang terbuka tidak boleh digunakan lagi. Sambung semula ke pelayan."
         },
         "aerocryptNative": {
             "title": "Tindanan AeroCrypt",

@@ -434,7 +434,7 @@ export const UsersManagePanel: React.FC<UsersManagePanelProps> = ({ isOpen, onCl
         beginUserOp(user.id);
         setError('');
         try {
-            await changeUserPassphrase(
+            const connectionRefused = await changeUserPassphrase(
                 user.id,
                 user.hasPassphrase ? passphraseForm.oldPassphrase : null,
                 passphraseForm.newPassphrase || null,
@@ -442,6 +442,7 @@ export const UsersManagePanel: React.FC<UsersManagePanelProps> = ({ isOpen, onCl
             setPassphraseForm(null);
             setAcknowledgeNoRecoveryForm(false);
             await refresh();
+            if (connectionRefused) setError(t('manageUsers.changedReconnect'));
             notifyProfilesChanged(onChanged);
         } catch (err) {
             setError(mapUserPartitionError(err, t));

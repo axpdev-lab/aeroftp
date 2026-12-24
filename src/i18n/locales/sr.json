@@ -6186,7 +6186,8 @@
                 "protectionNote": "Ваш налог је заштићен шифровањем Argon2id + AES-KW + AES-256-GCM",
                 "users": "Корисници",
                 "setup": "Подешавање"
-            }
+            },
+            "changedReconnect": "Лозинка је промењена, али отворена веза више не може да се користи. Поново се повежите са сервером."
         },
         "aerocryptNative": {
             "title": "Слој AeroCrypt",

@@ -6186,7 +6186,8 @@
                 "protectionNote": "Jūsų paskyra apsaugota Argon2id + AES-KW + AES-256-GCM šifravimu",
                 "users": "Naudotojai",
                 "setup": "Sąranka"
-            }
+            },
+            "changedReconnect": "Slaptažodis pakeistas, bet atidaryto ryšio nebegalima naudoti. Iš naujo prisijunkite prie serverio."
         },
         "aerocryptNative": {
             "title": "AeroCrypt perdanga",

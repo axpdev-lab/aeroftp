@@ -6205,7 +6205,8 @@
                 "protectionNote": "Protektado ang iyong account ng pag-encrypt na Argon2id + AES-KW + AES-256-GCM",
                 "users": "Mga gumagamit",
                 "setup": "Pag-setup"
-            }
+            },
+            "changedReconnect": "Napalitan ang password, pero hindi na magagamit ang bukas na koneksyon. Kumonekta ulit sa server."
         },
         "aerocryptNative": {
             "title": "AeroCrypt overlay",

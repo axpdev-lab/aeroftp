@@ -6205,7 +6205,8 @@
                 "protectionNote": "Zure kontua Argon2id + AES-KW + AES-256-GCM zifratzearekin babestuta dago",
                 "users": "Erabiltzaileak",
                 "setup": "Konfigurazioa"
-            }
+            },
+            "changedReconnect": "Pasahitza aldatu da, baina irekitako konexioa ezin da gehiago erabili. Konektatu berriro zerbitzarira."
         },
         "aerocryptNative": {
             "title": "AeroCrypt gainjartzea",

@@ -6205,7 +6205,8 @@
                 "protectionNote": "El seu compte està protegit amb xifratge Argon2id + AES-KW + AES-256-GCM",
                 "users": "Usuaris",
                 "setup": "Configuració"
-            }
+            },
+            "changedReconnect": "La contrasenya s'ha canviat, però la connexió oberta ja no es pot utilitzar. Torna a connectar-te al servidor."
         },
         "aerocryptNative": {
             "title": "Superposició AeroCrypt",

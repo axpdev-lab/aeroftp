@@ -6186,7 +6186,8 @@
                 "protectionNote": "Akun Anda dilindungi enkripsi Argon2id + AES-KW + AES-256-GCM",
                 "users": "Pengguna",
                 "setup": "Penyiapan"
-            }
+            },
+            "changedReconnect": "Kata sandi telah diubah, tetapi koneksi yang terbuka tidak dapat digunakan lagi. Hubungkan kembali ke server."
         },
         "aerocryptNative": {
             "title": "Overlay AeroCrypt",

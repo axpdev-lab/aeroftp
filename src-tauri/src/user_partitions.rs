@@ -223,6 +223,11 @@ fn hold_session() -> Result<SessionHold, String> {
     Ok(SessionHold(Some(guard)))
 }
 
+/// Whether the session this thread holds is `user_id`'s, unlocked.
+fn held_session_is_of(user_id: i64) -> bool {
+    HELD_SESSION.with_borrow(|held| matches!(held, Some(Some((user, _))) if *user == user_id))
+}
+
 /// Hold the session before opening a transaction that goes through `user_id`'s
 /// partition. Taken for an account with a passphrase, the kind whose partition
 /// calls take the session. When `user_id` cannot be read, or the lock is
@@ -750,12 +755,21 @@ impl SessionHold {
     /// ([`invalidate_session_consumers`]). An empty hold (a poisoned lock)
     /// has nothing it can clear.
     fn clear(&mut self) {
+        self.replace(None);
+    }
+
+    /// Put `next` in the session through this hold. The consumers are not told:
+    /// that is for a lock or another account ([`Self::clear`]).
+    fn replace(&mut self, next: Option<UserSession>) {
         #[cfg(test)]
         assert_test_lock_held();
         if let Some(session) = self.0.as_mut() {
-            **session = None;
+            HELD_SESSION.set(Some(next.as_ref().map(|next| {
+                let dek = user_crypto::secret_key_from_bytes(next.dek.expose_secret());
+                (next.user_id, dek)
+            })));
+            **session = next;
             SESSION_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            HELD_SESSION.set(Some(None));
         }
     }
 }
@@ -965,6 +979,18 @@ impl GuiAccountSnapshot {
             && self.activation_revision == other.activation_revision
     }
 
+    /// This snapshot after the password changes made on it, or itself. Only a
+    /// change that found the account exactly as it is here carries it on: one
+    /// made after a lock, a switch away and back or a reset does not.
+    pub(crate) fn after_password_changes(&self) -> Self {
+        let changes = PASSWORD_CHANGES.lock().unwrap_or_else(|e| e.into_inner());
+        let mut now = self;
+        while let Some((_, after)) = changes.iter().find(|(before, _)| before == now) {
+            now = after;
+        }
+        now.clone()
+    }
+
     /// Names this selection of the account: another account, or this one after
     /// a switch away and back, has another key. A lock does not change it.
     pub(crate) fn selection_key(&self) -> String {
@@ -974,6 +1000,27 @@ impl GuiAccountSnapshot {
             self.activation_revision
         )
     }
+}
+
+/// The account just before and just after each change of its own password made
+/// by this process ([`write_passphrase_change`]), written while the session is
+/// held. The session generation only grows, so no snapshot comes back and the
+/// chain has no loop. It holds no key: the verifier only tells keys apart.
+static PASSWORD_CHANGES: Mutex<Vec<(GuiAccountSnapshot, GuiAccountSnapshot)>> =
+    Mutex::new(Vec::new());
+
+/// Whether the account in use is still the one of `captured`, with the same
+/// key and never locked nor left since. A change of its own password meanwhile
+/// is still the same account ([`GuiAccountSnapshot::after_password_changes`]).
+pub(crate) fn gui_account_holds(captured: &GuiAccountSnapshot) -> Result<bool, String> {
+    let conn = open_or_init_cli()?;
+    if gui_account_snapshot_from(&conn)? == *captured {
+        return Ok(true);
+    }
+    // A password change writes the row and then the session: read again once
+    // none is half way.
+    let _session = hold_session()?;
+    Ok(gui_account_snapshot_from(&conn)? == captured.after_password_changes())
 }
 
 /// A snapshot for a test that plays account changes without a database.
@@ -1031,7 +1078,7 @@ fn with_gui_account_snapshot_in<T>(
     let tx = conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
-    if &gui_account_snapshot_from(&tx)? != expected {
+    if gui_account_snapshot_from(&tx)? != expected.after_password_changes() {
         return Err(ACCOUNT_CHANGED.into());
     }
     // No await inside publish: session, active-account row and publication
@@ -1042,6 +1089,18 @@ fn with_gui_account_snapshot_in<T>(
 /// [`GuiAccountSnapshot::selection_key`] of the account in use, `None` while
 /// it is locked.
 pub(crate) fn unlocked_selection_key() -> Result<Option<String>, String> {
+    loop {
+        let generation = session_generation();
+        let key = read_unlocked_selection_key()?;
+        // Read across a password removal, the account still asks for the key
+        // the session no longer holds: it is not locked, so read again.
+        if key.is_some() || generation == session_generation() {
+            return Ok(key);
+        }
+    }
+}
+
+fn read_unlocked_selection_key() -> Result<Option<String>, String> {
     let mut conn = open_or_init_cli()?;
     // One view of the database for both: an account another process selects
     // between them is not named as unlocked because the one before it was.
@@ -2136,9 +2195,16 @@ fn with_user_dek<R>(
     if security_reset_blocked(conn, user_id) {
         return Err("SECURITY_RESET_PENDING".to_string());
     }
-    let row = read_user_key_row(conn, user_id)?;
+    let mut row = read_user_key_row(conn, user_id)?;
+    let mut _session = None;
     if row.has_passphrase {
-        let _session = hold_session()?;
+        _session = Some(hold_session()?);
+        if !held_session_is_of(user_id) {
+            // Its password may have been removed while this waited.
+            row = read_user_key_row(conn, user_id)?;
+        }
+    }
+    if row.has_passphrase {
         return HELD_SESSION.with_borrow(|held| {
             let Some((_, dek)) = held
                 .as_ref()
@@ -11756,6 +11822,31 @@ pub fn change_user_passphrase(
     old_passphrase: Option<&str>,
     new_passphrase: Option<&str>,
 ) -> Result<(), String> {
+    let change =
+        prepare_passphrase_change(conn, root_key, user_id, old_passphrase, new_passphrase)?;
+    write_passphrase_change(conn, user_id, change, false)
+}
+
+/// What a password change writes. Worked out before anything is held, since
+/// deriving the keys takes time.
+struct PassphraseChange {
+    /// The wrapped key the old password opened: the row must still hold it.
+    opened: Vec<u8>,
+    had_passphrase: bool,
+    has_passphrase: bool,
+    kdf_salt: Option<Vec<u8>>,
+    kdf_params: Option<String>,
+    wrapped_dek: Vec<u8>,
+    dek: SecretKey,
+}
+
+fn prepare_passphrase_change(
+    conn: &Connection,
+    root_key: &[u8; 32],
+    user_id: i64,
+    old_passphrase: Option<&str>,
+    new_passphrase: Option<&str>,
+) -> Result<PassphraseChange, String> {
     let row = read_user_key_row(conn, user_id)?;
     let root_secret = user_crypto::secret_key_from_bytes(root_key);
     let dek = if row.has_passphrase {
@@ -11789,35 +11880,120 @@ pub fn change_user_passphrase(
     } else {
         root_secret
     };
-    let has_passphrase = new_passphrase.is_some();
     let wrapped_dek = user_crypto::wrap_dek(&wrapping_key, &dek)?;
-    conn.execute(
-        // The default account opens without a prompt: one given a passphrase
-        // stops being the default.
-        "UPDATE users
+    Ok(PassphraseChange {
+        opened: row.wrapped_dek,
+        had_passphrase: row.has_passphrase,
+        has_passphrase: new_passphrase.is_some(),
+        kdf_salt,
+        kdf_params,
+        wrapped_dek,
+        dek,
+    })
+}
+
+/// Write `change`, with the session and the account's row held from the check
+/// to the end, so no lock, switch or reset lands between. The account in use
+/// stays the same with the same key: what was captured on it just before goes
+/// on ([`PASSWORD_CHANGES`]), a transfer and an AeroAgent turn included, and
+/// what was already refused stays so. `only_unlocked` refuses an account that
+/// is not the one in use, or was locked while the keys were derived.
+fn write_passphrase_change(
+    conn: &Connection,
+    user_id: i64,
+    change: PassphraseChange,
+    only_unlocked: bool,
+) -> Result<(), String> {
+    let mut session = hold_session()?;
+    if session.0.is_none() {
+        return Err("Change user passphrase: the session is already held".to_string());
+    }
+    let tx = Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| format!("Change user passphrase: {e}"))?;
+    let before = gui_account_snapshot_from(&tx)?;
+    let in_use = before.user == Some(user_id);
+    let unlocked = in_use && (!before.has_passphrase || held_session_is_of(user_id));
+    if only_unlocked && !unlocked {
+        return Err("NOT_ACTIVE_USER".to_string());
+    }
+    let written = tx
+        .execute(
+            // The default account opens without a prompt: one given a passphrase
+            // stops being the default.
+            "UPDATE users
          SET has_passphrase = ?1, kdf_salt = ?2, kdf_params = ?3,
              wrapped_dek = ?4, updated_at = ?5,
              is_default = CASE WHEN ?1 = 1 THEN 0 ELSE is_default END
-         WHERE id = ?6",
-        params![
-            if has_passphrase { 1 } else { 0 },
-            kdf_salt,
-            kdf_params,
-            wrapped_dek,
-            now_ms(),
-            user_id
-        ],
-    )
-    .map_err(|e| format!("Change user passphrase: {e}"))?;
-
-    if active_user_id(conn)? == Some(user_id) {
-        if has_passphrase {
-            set_user_session(user_id, dek)?;
+         WHERE id = ?6 AND wrapped_dek = ?7",
+            params![
+                if change.has_passphrase { 1 } else { 0 },
+                change.kdf_salt,
+                change.kdf_params,
+                change.wrapped_dek,
+                now_ms(),
+                user_id,
+                change.opened
+            ],
+        )
+        .map_err(|e| format!("Change user passphrase: {e}"))?;
+    if written != 1 {
+        // Another change or an admin reset came first: the key read above may
+        // not be the account's any more, so it is not written back.
+        return Err(if change.had_passphrase {
+            "WRONG_PASSPHRASE"
         } else {
-            clear_user_session();
+            "PASSPHRASE_REQUIRED"
         }
+        .to_string());
+    }
+    let mut after = gui_account_snapshot_from(&tx)?;
+    tx.commit()
+        .map_err(|e| format!("Change user passphrase: {e}"))?;
+    if in_use {
+        let dek = change.dek;
+        session.replace(
+            change
+                .has_passphrase
+                .then_some(UserSession { user_id, dek }),
+        );
+        after.session_generation = session_generation();
+        PASSWORD_CHANGES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((before, after));
     }
     Ok(())
+}
+
+/// The account in use changes its own password. Whether the connection open in
+/// the window is refused afterwards: it was already, or the app was locked or
+/// the account left while the keys were derived.
+pub(crate) fn change_own_passphrase(
+    store: &CredentialStore,
+    conn: &Connection,
+    user_id: i64,
+    old_passphrase: Option<&str>,
+    new_passphrase: Option<&str>,
+    state: Option<&crate::provider_commands::ProviderState>,
+) -> Result<bool, String> {
+    let mut root_key = store.derive_user_partition_wrapping_key();
+    let change =
+        prepare_passphrase_change(conn, &root_key, user_id, old_passphrase, new_passphrase);
+    root_key.zeroize();
+    let change = change?;
+    #[cfg(test)]
+    if let Some(meanwhile) = WHILE_KEYS_ARE_DERIVED.take() {
+        meanwhile();
+    }
+    write_passphrase_change(conn, user_id, change, true)?;
+    Ok(state.is_some_and(|state| state.gui_owner_is_refused()))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What a test makes happen before [`change_own_passphrase`] writes.
+    pub(crate) static WHILE_KEYS_ARE_DERIVED: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
 }
 
 // ============ Keystore portability (F-012) ============
@@ -14965,16 +15141,16 @@ pub async fn user_partitions_unlock_status(app: AppHandle) -> Result<UserUnlockS
     user_unlock_status(&conn)
 }
 
+/// Returns whether the open connection is refused now, for the page to say so.
 #[tauri::command]
 pub async fn user_partitions_change_passphrase(
     app: AppHandle,
     user_id: i64,
     mut old_passphrase: Option<String>,
     mut new_passphrase: Option<String>,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     init_or_migrate(&app)?;
     let store = CredentialStore::from_cache().ok_or_else(|| "STORE_NOT_READY".to_string())?;
-    let mut root_key = store.derive_user_partition_wrapping_key();
     let conn = open_or_init(&app)?;
     // Self-only: change_user_passphrase unwraps the DEK with the
     // CURRENT passphrase. Admin acting on a peer cannot supply the
@@ -14983,7 +15159,6 @@ pub async fn user_partitions_change_passphrase(
     // here, even from admin, to keep the foot-gun closed.
     let status = user_unlock_status(&conn)?;
     if status.unlocked_user_id != Some(user_id) {
-        root_key.zeroize();
         if let Some(passphrase) = old_passphrase.as_mut() {
             passphrase.zeroize();
         }
@@ -14992,12 +15167,14 @@ pub async fn user_partitions_change_passphrase(
         }
         return Err("NOT_ACTIVE_USER".to_string());
     }
-    let result = change_user_passphrase(
+    let state = tauri::Manager::try_state::<crate::provider_commands::ProviderState>(&app);
+    let result = change_own_passphrase(
+        &store,
         &conn,
-        &root_key,
         user_id,
         old_passphrase.as_deref(),
         new_passphrase.as_deref(),
+        state.as_deref(),
     );
     if let Some(passphrase) = old_passphrase.as_mut() {
         passphrase.zeroize();
@@ -15005,7 +15182,6 @@ pub async fn user_partitions_change_passphrase(
     if let Some(passphrase) = new_passphrase.as_mut() {
         passphrase.zeroize();
     }
-    root_key.zeroize();
     result
 }
 

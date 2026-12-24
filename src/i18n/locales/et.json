@@ -6186,7 +6186,8 @@
                 "protectionNote": "Teie konto on kaitstud Argon2id + AES-KW + AES-256-GCM krüpteeringuga",
                 "users": "Kasutajad",
                 "setup": "Seadistamine"
-            }
+            },
+            "changedReconnect": "Parool on muudetud, kuid avatud ühendust ei saa enam kasutada. Ühendage uuesti serveriga."
         },
         "aerocryptNative": {
             "title": "AeroCrypti kattekiht",

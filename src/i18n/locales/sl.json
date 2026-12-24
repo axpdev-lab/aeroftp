@@ -6186,7 +6186,8 @@
                 "protectionNote": "Vaš račun je zaščiten s šifriranjem Argon2id + AES-KW + AES-256-GCM",
                 "users": "Uporabniki",
                 "setup": "Nastavitev"
-            }
+            },
+            "changedReconnect": "Geslo je bilo spremenjeno, vendar odprte povezave ni več mogoče uporabljati. Znova se povežite s strežnikom."
         },
         "aerocryptNative": {
             "title": "Sloj AeroCrypt",

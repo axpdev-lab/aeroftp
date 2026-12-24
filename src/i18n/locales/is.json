@@ -6205,7 +6205,8 @@
                 "protectionNote": "Reikningurinn þinn er varinn með Argon2id + AES-KW + AES-256-GCM dulkóðun",
                 "users": "Notendur",
                 "setup": "Uppsetning"
-            }
+            },
+            "changedReconnect": "Lykilorðinu var breytt, en ekki er lengur hægt að nota opnu tenginguna. Tengstu netþjóninum aftur."
         },
         "aerocryptNative": {
             "title": "AeroCrypt-yfirlag",

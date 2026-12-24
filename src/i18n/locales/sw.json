@@ -6186,7 +6186,8 @@
                 "protectionNote": "Akaunti yako inalindwa kwa usimbaji wa Argon2id + AES-KW + AES-256-GCM",
                 "users": "Watumiaji",
                 "setup": "Usanidi"
-            }
+            },
+            "changedReconnect": "Nenosiri limebadilishwa, lakini muunganisho uliofunguliwa hauwezi kutumika tena. Unganisha tena kwa seva."
         },
         "aerocryptNative": {
             "title": "Tabaka la AeroCrypt",

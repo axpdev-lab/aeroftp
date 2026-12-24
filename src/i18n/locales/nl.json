@@ -6186,7 +6186,8 @@
                 "protectionNote": "Uw account is beveiligd met Argon2id + AES-KW + AES-256-GCM-versleuteling",
                 "users": "Gebruikers",
                 "setup": "Instellen"
-            }
+            },
+            "changedReconnect": "Het wachtwoord is gewijzigd, maar de open verbinding kan niet meer worden gebruikt. Maak opnieuw verbinding met de server."
         },
         "aerocryptNative": {
             "title": "AeroCrypt-overlay",

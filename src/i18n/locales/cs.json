@@ -6186,7 +6186,8 @@
                 "protectionNote": "Váš účet je chráněn šifrováním Argon2id + AES-KW + AES-256-GCM",
                 "users": "Uživatelé",
                 "setup": "Nastavení"
-            }
+            },
+            "changedReconnect": "Heslo bylo změněno, ale otevřené připojení už nelze používat. Připojte se znovu k serveru."
         },
         "aerocryptNative": {
             "title": "Vrstva AeroCrypt",

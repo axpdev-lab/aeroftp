@@ -6186,7 +6186,8 @@
                 "protectionNote": "Jūsu konts ir aizsargāts ar Argon2id + AES-KW + AES-256-GCM šifrēšanu",
                 "users": "Lietotāji",
                 "setup": "Iestatīšana"
-            }
+            },
+            "changedReconnect": "Parole tika nomainīta, bet atvērto savienojumu vairs nevar izmantot. Atkārtoti savienojieties ar serveri."
         },
         "aerocryptNative": {
             "title": "AeroCrypt pārklājums",

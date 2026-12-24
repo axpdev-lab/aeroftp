@@ -6186,7 +6186,8 @@
                 "protectionNote": "आपका खाता Argon2id + AES-KW + AES-256-GCM एन्क्रिप्शन से सुरक्षित है",
                 "users": "उपयोगकर्ता",
                 "setup": "सेटअप"
-            }
+            },
+            "changedReconnect": "पासवर्ड बदल दिया गया है, लेकिन खुला कनेक्शन अब उपयोग नहीं किया जा सकता। सर्वर से पुनः कनेक्ट करें।"
         },
         "aerocryptNative": {
             "title": "AeroCrypt ओवरले",

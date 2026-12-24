@@ -6205,7 +6205,8 @@
                 "protectionNote": "Mae eich cyfrif wedi'i ddiogelu gydag amgryptio Argon2id + AES-KW + AES-256-GCM",
                 "users": "Defnyddwyr",
                 "setup": "Gosod"
-            }
+            },
+            "changedReconnect": "Newidiwyd y cyfrinair, ond ni ellir defnyddio'r cysylltiad agored mwyach. Ailgysylltwch â'r gweinydd."
         },
         "aerocryptNative": {
             "title": "Troshaen AeroCrypt",

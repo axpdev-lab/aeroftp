@@ -6186,7 +6186,8 @@
                 "protectionNote": "Tài khoản của bạn được bảo vệ bằng mã hóa Argon2id + AES-KW + AES-256-GCM",
                 "users": "Người dùng",
                 "setup": "Thiết lập"
-            }
+            },
+            "changedReconnect": "Mật khẩu đã được đổi, nhưng kết nối đang mở không thể sử dụng được nữa. Hãy kết nối lại với máy chủ."
         },
         "aerocryptNative": {
             "title": "Lớp phủ AeroCrypt",

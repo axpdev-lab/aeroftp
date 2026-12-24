@@ -6186,7 +6186,8 @@
                 "protectionNote": "お使いのアカウントは Argon2id + AES-KW + AES-256-GCM 暗号化で保護されています",
                 "users": "ユーザー",
                 "setup": "セットアップ"
-            }
+            },
+            "changedReconnect": "パスワードは変更されましたが、開いている接続は使用できなくなりました。サーバーに再接続してください。"
         },
         "aerocryptNative": {
             "title": "AeroCrypt オーバーレイ",

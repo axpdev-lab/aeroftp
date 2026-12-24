@@ -6186,7 +6186,8 @@
                 "protectionNote": "Tilisi on suojattu Argon2id + AES-KW + AES-256-GCM -salauksella",
                 "users": "Käyttäjät",
                 "setup": "Asetukset"
-            }
+            },
+            "changedReconnect": "Salasana vaihdettiin, mutta avointa yhteyttä ei voi enää käyttää. Yhdistä uudelleen palvelimeen."
         },
         "aerocryptNative": {
             "title": "AeroCrypt-peittokerros",

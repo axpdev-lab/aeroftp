@@ -6186,7 +6186,8 @@
                 "protectionNote": "Ihr Konto ist durch Argon2id + AES-KW + AES-256-GCM-Verschlüsselung geschützt",
                 "users": "Benutzer",
                 "setup": "Einrichtung"
-            }
+            },
+            "changedReconnect": "Das Passwort wurde geändert, aber die offene Verbindung kann nicht mehr verwendet werden. Verbinden Sie sich erneut mit dem Server."
         },
         "aerocryptNative": {
             "title": "AeroCrypt-Overlay",

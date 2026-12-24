@@ -6205,7 +6205,8 @@
                 "protectionNote": "Kontoen din er beskyttet med Argon2id + AES-KW + AES-256-GCM-kryptering",
                 "users": "Brukere",
                 "setup": "Oppsett"
-            }
+            },
+            "changedReconnect": "Passordet ble endret, men den åpne tilkoblingen kan ikke lenger brukes. Koble til serveren igjen."
         },
         "aerocryptNative": {
             "title": "AeroCrypt-overlegg",

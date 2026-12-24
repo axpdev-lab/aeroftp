@@ -7,7 +7,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import english from '../i18n/locales/en.json';
 import { UsersManagePanel } from './UsersManagePanel';
 import { useKeyboardShortcuts } from '../hooks/useKeyboardShortcuts';
-import { addUser, copyUser, listUsers, renameUser } from '../utils/userPartitions';
+import { addUser, changeUserPassphrase, copyUser, listUsers, renameUser } from '../utils/userPartitions';
 
 const { adminUser } = vi.hoisted(() => ({
     adminUser: {
@@ -252,4 +252,41 @@ it('Enter and Space on the opened panel do not reach the file-manager shortcuts 
     }
     expect(enter).not.toHaveBeenCalled();
     expect(space).not.toHaveBeenCalled();
+});
+
+it.each([
+    [true, 'tells to reconnect when the open connection did not survive the password change'],
+    [false, 'says nothing when the connection goes on'],
+])('after a password change (refused: %s) it %s', async refused => {
+    // Requested 267: the change succeeded, so the form closes either way.
+    vi.mocked(listUsers).mockResolvedValue([{ ...adminUser, hasPassphrase: true }]);
+    vi.mocked(changeUserPassphrase).mockResolvedValue(refused);
+    await render(createElement(UsersManagePanel, { isOpen: true, onClose: vi.fn(), onChanged: vi.fn() }));
+    await flush();
+    const texts = english.translations.manageUsers;
+    const open = [...host.querySelectorAll<HTMLButtonElement>('button')]
+        .find(b => b.title === texts.changeMyPassword || b.textContent?.includes(texts.changeMyPassword));
+    expect(open, 'setup, the button that opens the form').toBeTruthy();
+    await act(async () => { open!.click(); });
+    const type = async (selector: string, value: string) => {
+        const input = host.querySelector<HTMLInputElement>(selector);
+        expect(input, `setup, the field ${selector}`).toBeTruthy();
+        await act(async () => {
+            Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, value);
+            input!.dispatchEvent(new Event('input', { bubbles: true }));
+        });
+    };
+    const current = 'input[autocomplete="current-password"]';
+    await type(current, 'pass-one');
+    const form = host.querySelector(current)!.closest('form')!;
+    const added = () => [...form.querySelectorAll<HTMLInputElement>('input:not([autocomplete="current-password"]):not([type=checkbox])')];
+    added()[0].dataset.field = 'new';
+    await type('[data-field=new]', 'pass-two');
+    added()[1].dataset.field = 'confirm';
+    await type('[data-field=confirm]', 'pass-two');
+    await act(async () => { form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })); });
+    await flush();
+    expect(vi.mocked(changeUserPassphrase).mock.calls).toEqual([[1, 'pass-one', 'pass-two']]);
+    expect(host.querySelector(current), 'the form closed').toBeNull();
+    expect(host.textContent!.includes(texts.changedReconnect)).toBe(refused);
 });

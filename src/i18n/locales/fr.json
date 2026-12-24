@@ -6186,7 +6186,8 @@
                 "protectionNote": "Votre compte est protégé par un chiffrement Argon2id + AES-KW + AES-256-GCM",
                 "users": "Utilisateurs",
                 "setup": "Configuration"
-            }
+            },
+            "changedReconnect": "Le mot de passe a été changé, mais la connexion ouverte ne peut plus être utilisée. Reconnectez-vous au serveur."
         },
         "aerocryptNative": {
             "title": "Superposition AeroCrypt",

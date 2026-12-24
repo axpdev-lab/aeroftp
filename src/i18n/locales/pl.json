@@ -6186,7 +6186,8 @@
                 "protectionNote": "Twoje konto jest chronione szyfrowaniem Argon2id + AES-KW + AES-256-GCM",
                 "users": "Użytkownicy",
                 "setup": "Konfiguracja"
-            }
+            },
+            "changedReconnect": "Hasło zostało zmienione, ale otwartego połączenia nie można już używać. Połącz się ponownie z serwerem."
         },
         "aerocryptNative": {
             "title": "Nakładka AeroCrypt",

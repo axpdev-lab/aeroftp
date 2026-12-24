@@ -6186,7 +6186,8 @@
                 "protectionNote": "您的账户受 Argon2id + AES-KW + AES-256-GCM 加密保护",
                 "users": "用户",
                 "setup": "设置"
-            }
+            },
+            "changedReconnect": "密码已更改，但当前打开的连接无法继续使用。请重新连接服务器。"
         },
         "aerocryptNative": {
             "title": "AeroCrypt 叠加层",

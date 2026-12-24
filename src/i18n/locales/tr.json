@@ -6186,7 +6186,8 @@
                 "protectionNote": "Hesabınız Argon2id + AES-KW + AES-256-GCM şifrelemesiyle korunuyor",
                 "users": "Kullanıcılar",
                 "setup": "Kurulum"
-            }
+            },
+            "changedReconnect": "Parola değiştirildi, ancak açık bağlantı artık kullanılamıyor. Sunucuya yeniden bağlanın."
         },
         "aerocryptNative": {
             "title": "AeroCrypt katmanı",

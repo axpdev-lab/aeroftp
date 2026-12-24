@@ -6186,7 +6186,8 @@
                 "protectionNote": "A sua conta está protegida com criptografia Argon2id + AES-KW + AES-256-GCM",
                 "users": "Usuários",
                 "setup": "Configuração"
-            }
+            },
+            "changedReconnect": "A senha foi alterada, mas a ligação aberta já não pode ser utilizada. Volte a ligar-se ao servidor."
         },
         "aerocryptNative": {
             "title": "Sobreposição AeroCrypt",

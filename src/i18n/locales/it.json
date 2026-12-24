@@ -202,7 +202,8 @@
                 "protectionNote": "Il tuo account è protetto con cifratura Argon2id + AES-KW + AES-256-GCM",
                 "users": "Utenti",
                 "setup": "Configurazione"
-            }
+            },
+            "changedReconnect": "La password è stata cambiata, ma la connessione aperta non può più essere usata. Ricollegati al server."
         },
         "lockScreen": {
             "locked": "App Bloccata",
