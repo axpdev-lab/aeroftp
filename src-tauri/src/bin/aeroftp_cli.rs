@@ -82741,29 +82741,63 @@ fn known_ai_base_url(provider: &str) -> &'static str {
     }
 }
 
-/// The Base URL saved in the desktop app for an enabled provider of this same
-/// type. Never another type's: the key would go to the wrong provider.
-fn saved_ai_address(settings: &serde_json::Value, provider: &str) -> Option<String> {
-    settings["providers"].as_array()?.iter().find_map(|entry| {
+/// The different Base URLs saved in the desktop app for the enabled providers
+/// of this same type. Never another type's: the key would go to the wrong
+/// provider.
+fn saved_ai_addresses(settings: &serde_json::Value, provider: &str) -> Vec<String> {
+    let mut found: Vec<String> = Vec::new();
+    for entry in settings["providers"].as_array().into_iter().flatten() {
         let same_type = entry["type"].as_str() == Some(saved_provider_type(provider));
         let address = entry["baseUrl"].as_str().unwrap_or("").trim();
-        (same_type && entry["isEnabled"] == true && !address.is_empty())
-            .then(|| address.to_string())
-    })
+        let address = address.trim_end_matches('/');
+        if same_type
+            && entry["isEnabled"] == true
+            && !address.is_empty()
+            && !found.iter().any(|known| known == address)
+        {
+            found.push(address.to_string());
+        }
+    }
+    found
 }
 
-/// Why no request can be sent to this provider yet, if its address is missing.
-fn missing_ai_address(provider: &str, base_url: &str) -> Option<String> {
-    if !base_url.trim().is_empty() {
-        return None;
+/// The address the agent's key goes to, or why there is none. A key of the
+/// desktop app goes only to the address of its own provider. A key from the
+/// environment names no provider: it takes the saved address when the enabled
+/// providers of its type have a single one, and never picks between two.
+fn agent_ai_address(
+    settings: &serde_json::Value,
+    provider: &str,
+    address: &str,
+    saved_key: bool,
+) -> Result<String, String> {
+    if !address.trim().is_empty() {
+        return Ok(address.trim().to_string());
     }
-    let fix = if provider == "neon" {
-        "Set NEON_AI_GATEWAY_BASE_URL, or save the Base URL"
+    let mut saved = if saved_key {
+        Vec::new()
     } else {
-        "Save its Base URL"
+        saved_ai_addresses(settings, provider)
     };
-    Some(format!(
-        "No address is set for provider '{provider}'. {fix} in AeroFTP desktop (Settings > AI)."
+    if saved.len() == 1 {
+        return Ok(saved.remove(0));
+    }
+    let problem = if saved.is_empty() {
+        format!("No address is set for provider '{provider}'.")
+    } else {
+        format!(
+            "{} addresses are saved for provider '{provider}', and the key does not say which one is its own.",
+            saved.len()
+        )
+    };
+    let fix = match (provider, saved_key, saved.is_empty()) {
+        ("neon", false, true) => "Set NEON_AI_GATEWAY_BASE_URL, or save the Base URL",
+        ("neon", false, false) => "Set NEON_AI_GATEWAY_BASE_URL, or leave one provider enabled",
+        (_, _, true) => "Save its Base URL",
+        (_, _, false) => "Leave one provider enabled",
+    };
+    Err(format!(
+        "{problem} {fix} in AeroFTP desktop (Settings > AI)."
     ))
 }
 
@@ -84708,18 +84742,20 @@ async fn cmd_agent(
         .and_then(|store| vault_ai_settings(&store))
         .unwrap_or_default();
 
-    // A key from the environment comes without an address: use the saved one.
-    let base_url = if base_url.trim().is_empty() {
-        saved_ai_address(&ai_settings, &prov_name).unwrap_or_default()
-    } else {
-        base_url
-    };
-    if !mcp {
-        if let Some(reason) = missing_ai_address(&prov_name, &base_url) {
+    let base_url = match agent_ai_address(
+        &ai_settings,
+        &prov_name,
+        &base_url,
+        saved_provider.is_some(),
+    ) {
+        Ok(address) => address,
+        // The MCP server sends no request to a provider.
+        Err(_) if mcp => String::new(),
+        Err(reason) => {
             eprintln!("Error: {reason}");
             return 5;
         }
-    }
+    };
 
     // The MCP server runs no model of its own.
     let model = if mcp {
@@ -93590,6 +93626,9 @@ mod tests {
 
     #[test]
     fn a_provider_without_an_address_never_gets_another_ones() {
+        let others = serde_json::json!({"providers": [
+            {"type": "openai", "isEnabled": true, "baseUrl": "https://openai.example/v1"},
+        ]});
         for provider in [
             "neon",
             "custom",
@@ -93599,32 +93638,60 @@ mod tests {
             "hyperbolic",
             "unknown",
         ] {
-            assert_eq!(known_ai_base_url(provider), "", "{provider}");
-            let reason = missing_ai_address(provider, known_ai_base_url(provider)).unwrap();
+            let known = known_ai_base_url(provider);
+            assert_eq!(known, "", "{provider}");
+            let reason = agent_ai_address(&others, provider, known, false).unwrap_err();
             assert!(reason.contains(provider) && reason.contains("Base URL"));
         }
-        assert_eq!(known_ai_base_url("openai"), "https://api.openai.com/v1");
-        assert!(missing_ai_address("openai", known_ai_base_url("openai")).is_none());
-        assert!(missing_ai_address("neon", "https://br-x.aws.neon.tech").is_none());
+        let openai = known_ai_base_url("openai");
+        assert_eq!(openai, "https://api.openai.com/v1");
+        assert_eq!(
+            agent_ai_address(&others, "openai", openai, false).unwrap(),
+            openai
+        );
     }
 
+    /// The key goes with the address, so two of them are never mixed.
     #[test]
-    fn a_missing_address_is_taken_only_from_the_same_saved_provider() {
-        let settings = serde_json::json!({"providers": [
-            {"type": "openai", "isEnabled": true, "baseUrl": "https://openai.example/v1"},
-            {"type": "nvidia", "isEnabled": false, "baseUrl": "https://off.example/v1"},
-            {"type": "nvidia", "isEnabled": true, "baseUrl": " "},
-            {"type": "nvidia", "isEnabled": true, "baseUrl": "https://nvidia.example/v1"},
-            {"type": "neon", "isEnabled": true, "baseUrl": ""},
-        ]});
-        let found = saved_ai_address(&settings, "nvidia").unwrap();
-        assert_eq!(found, "https://nvidia.example/v1");
-        assert!(missing_ai_address("nvidia", &found).is_none());
-        // Another type is saved, or this one without an address: stop.
-        for provider in ["neon", "novita", "custom"] {
-            assert_eq!(saved_ai_address(&settings, provider), None, "{provider}");
+    fn a_key_is_sent_only_to_an_address_that_is_surely_its_own() {
+        let two = |kind: &str, second: &str| {
+            serde_json::json!({"providers": [
+                {"id": "off", "type": kind, "isEnabled": false, "baseUrl": "https://off.example/v1"},
+                {"id": "empty", "type": kind, "isEnabled": true, "baseUrl": " "},
+                {"id": "a", "type": kind, "isEnabled": true, "baseUrl": "https://a.example/v1"},
+                {"id": "b", "type": kind, "isEnabled": true, "baseUrl": second},
+            ]})
+        };
+        for kind in ["neon", "custom"] {
+            let different = two(kind, "https://b.example/v1");
+            let same = two(kind, "https://a.example/v1/");
+            // A saved key whose provider has no address stops there.
+            for settings in [&different, &same] {
+                let reason = agent_ai_address(settings, kind, "", true).unwrap_err();
+                assert!(reason.contains("No address is set"), "{reason}");
+                assert!(!reason.contains("NEON_AI"), "{reason}");
+            }
+            // One from the environment takes the address only when it is one.
+            let reason = agent_ai_address(&different, kind, "", false).unwrap_err();
+            assert!(reason.contains("2 addresses"), "{reason}");
+            assert_eq!(reason.contains("NEON_AI_GATEWAY_BASE_URL"), kind == "neon");
+            assert_eq!(
+                agent_ai_address(&same, kind, "", false).unwrap(),
+                "https://a.example/v1"
+            );
+            // An address of its own is never replaced.
+            for saved_key in [true, false] {
+                let own = "https://own.example/v1";
+                assert_eq!(
+                    agent_ai_address(&different, kind, own, saved_key).unwrap(),
+                    own
+                );
+            }
         }
-        assert_eq!(saved_ai_address(&serde_json::json!({}), "nvidia"), None);
+        // Another type is saved, or nothing is.
+        for settings in [two("openai", ""), serde_json::json!({})] {
+            assert!(agent_ai_address(&settings, "neon", "", false).is_err());
+        }
     }
 
     #[test]
