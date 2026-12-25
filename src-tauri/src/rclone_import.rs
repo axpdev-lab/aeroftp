@@ -7648,7 +7648,8 @@ pub fn export_rclone(
         let crypt_options = scoped_crypt_options.as_ref().or(options);
         // rclone's encoding of kDrive or Dosya names would wrap another folder
         // than the overlay's: the overlay is not written.
-        let renamed_by_rclone: Option<(&str, fn(&str) -> bool)> = match proto {
+        type NamesSurvive = fn(&str) -> bool;
+        let renamed_by_rclone: Option<(&str, NamesSurvive)> = match proto {
             "kdrive" => Some(("kDrive", kdrive_names_survive_rclone_encoding)),
             "dosya" => Some(("Dosya", dosya_names_survive_rclone_encoding)),
             _ => None,
