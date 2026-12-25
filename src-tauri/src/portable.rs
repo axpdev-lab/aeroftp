@@ -835,9 +835,7 @@ fn merge_legacy_config_and_log(legacy_dir: &Path, new_dir: &Path) {
 /// GUI code on the GUI entry point while [`cli_app_config_dir`] serves the
 /// binaries that have no handle.
 pub fn app_config_dir(_app: &tauri::AppHandle) -> Result<PathBuf, String> {
-    let dir = aeroftp_data_root().ok_or_else(|| "Cannot resolve AeroFTP data root".to_string())?;
-    migrate_legacy_app_config_dir(legacy_app_config_dir(), &dir);
-    Ok(dir)
+    cli_app_config_dir().ok_or_else(|| "Cannot resolve AeroFTP data root".to_string())
 }
 
 /// Resolve the per-app data directory. In portable mode this is
@@ -872,8 +870,8 @@ pub fn credential_store_dir() -> Option<PathBuf> {
     aeroftp_data_root()
 }
 
-/// CLI-friendly resolution of the per-app config directory, mirroring
-/// [`app_config_dir`] but without an `AppHandle`. Standalone binaries
+/// CLI-friendly resolution of the per-app config directory, the one
+/// [`app_config_dir`] answers with, without an `AppHandle`. Standalone binaries
 /// (`aeroftp-cli`, `aerorsync_serve`) use this so a full keystore
 /// export/import sees the same SQLite databases + plugin trees that
 /// the GUI runtime would.
