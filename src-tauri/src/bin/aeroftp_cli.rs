@@ -1984,7 +1984,8 @@ enum Commands {
         /// Server URL or local folder (omit when using --profile)
         #[arg(default_value = "_", hide_default_value = true)]
         url: String,
-        /// Remote file path (supports glob patterns like "*.csv")
+        /// Remote file path (supports glob patterns like "*.csv"; a file with
+        /// exactly this name comes first)
         #[arg(default_value = "")]
         remote: String,
         /// Local destination (default: current filename)
@@ -2024,7 +2025,8 @@ enum Commands {
         /// Server URL or local folder (omit when using --profile)
         #[arg(default_value = "_", hide_default_value = true)]
         url: String,
-        /// Local file path (supports glob patterns like "*.csv")
+        /// Local file path (supports glob patterns like "*.csv"; a file with
+        /// exactly this name comes first)
         #[arg(default_value = "")]
         local: String,
         /// Remote destination path
@@ -39117,27 +39119,50 @@ async fn cmd_get(
         }
         return cmd_get_recursive(url, remote, local, cli, format, cancelled).await;
     }
-    if (remote.contains('*') || remote.contains('?')) && delta && !cli.quiet {
-        eprintln!(
-            "Note: --delta is a no-op for glob downloads in this release; use `aeroftp sync --delta` for glob delta sync"
-        );
-    }
-
-    // Check for glob patterns
-    if remote.contains('*') || remote.contains('?') {
-        return cmd_get_glob(url, remote, local, cli, format, cancelled).await;
-    }
 
     const NOT_STARTED: &str = "the download did not start";
     const NOT_FINISHED: &str = "the download did not finish";
-    let (mut provider, initial_path) =
-        match run_until_interrupted(&cancelled, create_and_connect(url, cli, format)).await {
-            Some(Ok(v)) => v,
+    // A name with `*` or `?` is a pattern, unless a file has exactly that
+    // name: then it is that file, on the connection that listed the folder.
+    let last_part = remote.rsplit('/').next().unwrap_or(remote);
+    let (mut provider, initial_path, remote) = if is_name_pattern(last_part) {
+        let opened =
+            run_until_interrupted(&cancelled, open_remote_pattern(url, remote, cli, format)).await;
+        let found = match opened {
+            Some(Ok(found)) => found,
             Some(Err(code)) => return code,
             None => return interrupted_exit(None, format, NOT_STARTED).await,
         };
+        let Some(exact) = found.exact_file() else {
+            if delta && !cli.quiet {
+                eprintln!(
+                    "Note: --delta is a no-op for glob downloads in this release; use `aeroftp sync --delta` for glob delta sync"
+                );
+            }
+            return cmd_get_glob(url, found, local, cli, format, cancelled).await;
+        };
+        note_exact_name_wins(
+            &found.pattern,
+            found
+                .entries
+                .iter()
+                .filter(|e| !e.is_dir)
+                .map(|e| e.name.as_str()),
+            cli,
+        );
+        (found.provider, found.initial_path, exact)
+    } else {
+        let (provider, initial_path) =
+            match run_until_interrupted(&cancelled, create_and_connect(url, cli, format)).await {
+                Some(Ok(v)) => v,
+                Some(Err(code)) => return code,
+                None => return interrupted_exit(None, format, NOT_STARTED).await,
+            };
+        let remote = resolve_cli_remote_path(&initial_path, remote);
+        (provider, initial_path, remote)
+    };
 
-    let remote = &resolve_cli_remote_path(&initial_path, remote);
+    let remote = &remote;
     let filename = remote.rsplit('/').next().unwrap_or("download");
     // A nonempty S3 object key may end in '/'. It has no usable basename,
     // but an explicit local FILE target is sufficient if stat proves a file.
@@ -41280,52 +41305,140 @@ async fn cmd_get_recursive(
     }
 }
 
+/// Whether the last part of a path is a pattern. Only that part is matched, so
+/// a `?` in a folder name does not count.
+fn is_name_pattern(name: &str) -> bool {
+    name.contains(['*', '?'])
+}
+
+/// Say that `name` was taken as the file with exactly that name when it would
+/// also have matched others: the user may have meant the pattern.
+fn note_exact_name_wins<'a>(name: &str, siblings: impl Iterator<Item = &'a str>, cli: &Cli) {
+    if cli.quiet {
+        return;
+    }
+    let Ok(glob) = globset::Glob::new(name) else {
+        return;
+    };
+    let matcher = glob.compile_matcher();
+    let others = siblings
+        .filter(|sibling| *sibling != name && matcher.is_match(sibling))
+        .count();
+    if others > 0 {
+        eprintln!(
+            "Note: a file is named exactly '{}', so only it is transferred; {} other file(s) match it as a pattern",
+            sanitize_filename(name),
+            others
+        );
+    }
+}
+
+/// Whether the local path of a `put` is a pattern: its last part holds `*` or
+/// `?`, and no file has exactly that name.
+fn local_names_a_pattern(local: &str, cli: &Cli) -> bool {
+    let path = Path::new(local);
+    let Some(name) = path.file_name().map(|name| name.to_string_lossy()) else {
+        return false;
+    };
+    if !is_name_pattern(&name) {
+        return false;
+    }
+    if !path.is_file() {
+        return true;
+    }
+    let folder = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let files: Vec<String> = std::fs::read_dir(folder)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.metadata().is_ok_and(|meta| meta.is_file()))
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    note_exact_name_wins(&name, files.iter().map(String::as_str), cli);
+    false
+}
+
+/// The folder a remote pattern looks in, listed on an open connection.
+struct RemotePattern {
+    provider: Box<dyn StorageProvider>,
+    initial_path: CliBase,
+    dir: String,
+    pattern: String,
+    entries: Vec<RemoteEntry>,
+}
+
+impl RemotePattern {
+    /// The path of the file whose name is the pattern itself, character by
+    /// character. The listing answers: when it cannot be read there is no
+    /// `RemotePattern`, so an error is never taken for "no such file".
+    fn exact_file(&self) -> Option<String> {
+        self.entries
+            .iter()
+            .find(|e| !e.is_dir && e.name == self.pattern)
+            .map(|e| e.path.clone())
+    }
+}
+
+/// Connect and list the folder of `remote`, whose last part is a pattern.
+async fn open_remote_pattern(
+    url: &str,
+    remote: &str,
+    cli: &Cli,
+    format: OutputFormat,
+) -> Result<RemotePattern, i32> {
+    // Split pattern into directory + glob
+    let (dir, pattern) = remote.rsplit_once('/').unwrap_or(("/", remote));
+    let dir = if dir.is_empty() { "/" } else { dir };
+
+    let (mut provider, initial_path) = create_and_connect(url, cli, format).await?;
+    let dir = resolve_cli_remote_path(&initial_path, dir);
+    match provider.list(&dir).await {
+        Ok(entries) => Ok(RemotePattern {
+            provider,
+            initial_path,
+            dir,
+            pattern: pattern.to_string(),
+            entries,
+        }),
+        Err(e) => {
+            let code = provider_error_to_exit_code(&e);
+            print_error(format, &format!("ls failed: {}", e), code);
+            let _ = provider.disconnect().await;
+            Err(code)
+        }
+    }
+}
+
 /// `get` of a glob pattern: download every match, with the ending of
 /// `get -r`: interrupted is 130, an --immutable skip counts toward success
 /// like a download, a --max-transfer stop is 8, anything else incomplete
 /// is 4.
 async fn cmd_get_glob(
     url: &str,
-    pattern: &str,
+    found: RemotePattern,
     local_base: Option<&str>,
     cli: &Cli,
     format: OutputFormat,
     cancelled: Arc<AtomicBool>,
 ) -> i32 {
     let local_base = local_base.unwrap_or(".");
+    let RemotePattern {
+        mut provider,
+        initial_path,
+        dir,
+        pattern: glob_pattern,
+        entries,
+    } = found;
 
-    // Split pattern into directory + glob
-    let (dir, glob_pattern) = if let Some(pos) = pattern.rfind('/') {
-        (&pattern[..pos], &pattern[pos + 1..])
-    } else {
-        ("/", pattern)
-    };
-    let dir = if dir.is_empty() { "/" } else { dir };
-
-    let matcher = match globset::Glob::new(glob_pattern) {
+    let matcher = match globset::Glob::new(&glob_pattern) {
         Ok(g) => g.compile_matcher(),
         Err(e) => {
             print_error(format, &format!("Invalid glob pattern: {}", e), 5);
-            return 5;
-        }
-    };
-
-    let (mut provider, initial_path) = match create_and_connect(url, cli, format).await {
-        Ok(v) => v,
-        Err(code) => return code,
-    };
-
-    let dir = &resolve_cli_remote_path(&initial_path, dir);
-    let entries = match provider.list(dir).await {
-        Ok(e) => e,
-        Err(e) => {
-            print_error(
-                format,
-                &format!("ls failed: {}", e),
-                provider_error_to_exit_code(&e),
-            );
             let _ = provider.disconnect().await;
-            return provider_error_to_exit_code(&e);
+            return 5;
         }
     };
 
@@ -41827,8 +41940,7 @@ async fn cmd_put(
         return cmd_put_recursive(url, local, remote, no_clobber, cli, format, cancelled).await;
     }
 
-    // Check for glob patterns in local path
-    if local.contains('*') || local.contains('?') {
+    if local_names_a_pattern(local, cli) {
         if delta && !cli.quiet {
             eprintln!(
                 "Note: --delta is a no-op for glob uploads in this release; use `aeroftp sync --delta` for glob delta sync"
@@ -111850,6 +111962,8 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
         pooled: bool,
         /// Paths whose `stat` fails with something other than "not found".
         stat_errors: std::collections::HashSet<String>,
+        /// `list` answers "permission denied".
+        refuse_list: bool,
         /// The provider type the fake reports (SFTP when unset).
         kind: Option<ProviderType>,
         /// A backend such as ImageKit cannot prove absence from its list.
@@ -112041,6 +112155,9 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
         }
         async fn list(&mut self, path: &str) -> Result<Vec<RemoteEntry>, ProviderError> {
             let st = self.state.lock().unwrap();
+            if st.refuse_list {
+                return Err(ProviderError::PermissionDenied(path.to_string()));
+            }
             let prefix = format!("{}/", path.trim_end_matches('/'));
             let mut entries: Vec<RemoteEntry> = st
                 .files
@@ -115422,10 +115539,13 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
         remote_batch(&state);
         let local_base = dir.path().join("globbed").to_string_lossy().into_owned();
         let code = run_on_fake(&state, || async {
-            cmd_get_glob(
+            cmd_get(
                 "memory://",
                 "/root/*.txt",
                 Some(&local_base),
+                false,
+                1,
+                false,
                 &cli,
                 OutputFormat::Text,
                 Arc::new(AtomicBool::new(false)),
@@ -115437,6 +115557,225 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
         assert_eq!(st.served.len(), 5);
         assert!(st.dials <= 2, "get glob dials: {}", st.dials);
         assert_eq!(local_files(&dir.path().join("globbed")), 5);
+    }
+
+    /// Runs a single `get` on the fake and gives its exit code.
+    fn get_on_fake(state: &Arc<Mutex<WorkerFakeState>>, remote: &str, local: &str) -> i32 {
+        let cli = Cli {
+            quiet: true,
+            ..test_cli()
+        };
+        run_on_fake(state, || async {
+            cmd_get(
+                "memory://",
+                remote,
+                Some(local),
+                false,
+                1,
+                false,
+                &cli,
+                OutputFormat::Text,
+                Arc::new(AtomicBool::new(false)),
+            )
+            .await
+        })
+    }
+
+    /// Runs a single `put` on the fake and gives its exit code.
+    #[cfg(unix)]
+    fn put_on_fake(state: &Arc<Mutex<WorkerFakeState>>, local: &Path, remote: &str) -> i32 {
+        let cli = Cli {
+            quiet: true,
+            ..test_cli()
+        };
+        let local = local.to_string_lossy().into_owned();
+        run_on_fake(state, || async {
+            cmd_put(
+                "memory://",
+                &local,
+                Some(remote),
+                false,
+                false,
+                false,
+                None,
+                &cli,
+                OutputFormat::Text,
+                Arc::new(AtomicBool::new(false)),
+            )
+            .await
+        })
+    }
+
+    #[cfg(unix)]
+    fn remote_names(state: &Arc<Mutex<WorkerFakeState>>) -> Vec<String> {
+        let mut names: Vec<String> = state.lock().unwrap().files.keys().cloned().collect();
+        names.sort();
+        names
+    }
+
+    /// `get` of a file whose name holds `?`, `*` or `[`: read as a pattern it
+    /// was not found, or it brought other files along, and the destination
+    /// became a folder.
+    #[test]
+    fn get_takes_the_file_named_exactly_like_the_pattern() {
+        let _session = SESSION_TRANSFER_TEST_LOCK.blocking_lock();
+        for name in ["a?.txt", "a?[b].txt", "a*.txt", "a?[.txt"] {
+            let dir = tempfile::tempdir().expect("temp dir");
+            let state = WorkerFake::state();
+            {
+                let mut st = state.lock().unwrap();
+                st.files.insert(format!("/root/{name}"), b"exact".to_vec());
+                st.files.insert("/root/ab.txt".into(), b"other".to_vec());
+            }
+            let target = dir.path().join("saved.txt");
+            let code = get_on_fake(&state, &format!("/root/{name}"), &target.to_string_lossy());
+            assert_eq!(code, 0, "{name}");
+            assert_eq!(
+                std::fs::read(&target).ok(),
+                Some(b"exact".to_vec()),
+                "{name}"
+            );
+            assert_eq!(local_files(dir.path()), 1, "{name}: only that file");
+            assert_eq!(state.lock().unwrap().dials, 0, "{name}: one connection");
+        }
+    }
+
+    /// The same when it is the only file: `[a]` read as a pattern did not match
+    /// the name it stands in, and the command said "no files matching".
+    #[test]
+    fn get_finds_a_lone_file_whose_name_reads_as_another_pattern() {
+        let _session = SESSION_TRANSFER_TEST_LOCK.blocking_lock();
+        let dir = tempfile::tempdir().expect("temp dir");
+        let state = WorkerFake::state();
+        state
+            .lock()
+            .unwrap()
+            .files
+            .insert("/root/a?[a].txt".into(), b"exact".to_vec());
+        let target = dir.path().join("saved.txt");
+        let code = get_on_fake(&state, "/root/a?[a].txt", &target.to_string_lossy());
+        assert_eq!(code, 0);
+        assert_eq!(std::fs::read(&target).ok(), Some(b"exact".to_vec()));
+    }
+
+    /// A folder that cannot be listed ends the `get` with that error: it does
+    /// not count as "no file has this name", and nothing is downloaded.
+    #[test]
+    fn get_of_a_pattern_stops_when_the_folder_cannot_be_listed() {
+        let _session = SESSION_TRANSFER_TEST_LOCK.blocking_lock();
+        let dir = tempfile::tempdir().expect("temp dir");
+        let state = WorkerFake::state();
+        {
+            let mut st = state.lock().unwrap();
+            st.files.insert("/root/a?.txt".into(), b"exact".to_vec());
+            st.files.insert("/root/ab.txt".into(), b"other".to_vec());
+            st.refuse_list = true;
+        }
+        let target = dir.path().join("saved.txt");
+        let code = get_on_fake(&state, "/root/a?.txt", &target.to_string_lossy());
+        assert_eq!(
+            code,
+            provider_error_to_exit_code(&ProviderError::PermissionDenied(String::new()))
+        );
+        assert_eq!(local_files(dir.path()), 0);
+        assert!(
+            state.lock().unwrap().served.is_empty(),
+            "nothing downloaded"
+        );
+    }
+
+    /// Without a file of that name it is still a pattern.
+    #[test]
+    fn get_without_an_exact_name_still_matches_the_pattern() {
+        let _session = SESSION_TRANSFER_TEST_LOCK.blocking_lock();
+        let dir = tempfile::tempdir().expect("temp dir");
+        let state = WorkerFake::state();
+        remote_batch(&state);
+        let into = dir.path().join("into");
+        let code = get_on_fake(&state, "/root/f?.txt", &into.to_string_lossy());
+        assert_eq!(code, 0);
+        assert_eq!(local_files(&into), 5);
+    }
+
+    /// Only the last part of the path is a pattern: a `?` in a folder name
+    /// turned the local file name into a folder.
+    #[test]
+    fn get_reads_a_folder_name_literally() {
+        let _session = SESSION_TRANSFER_TEST_LOCK.blocking_lock();
+        let dir = tempfile::tempdir().expect("temp dir");
+        let state = WorkerFake::state();
+        state
+            .lock()
+            .unwrap()
+            .files
+            .insert("/what?/f.txt".into(), b"exact".to_vec());
+        let target = dir.path().join("saved.txt");
+        let code = get_on_fake(&state, "/what?/f.txt", &target.to_string_lossy());
+        assert_eq!(code, 0);
+        assert_eq!(std::fs::read(&target).ok(), Some(b"exact".to_vec()));
+    }
+
+    /// The same for `put`. Windows allows neither `?` nor `*` in a name.
+    #[cfg(unix)]
+    #[test]
+    fn put_takes_the_file_named_exactly_like_the_pattern() {
+        let _session = SESSION_TRANSFER_TEST_LOCK.blocking_lock();
+        for name in ["a?.txt", "a?[b].txt", "a*.txt", "a?[.txt"] {
+            let dir = tempfile::tempdir().expect("temp dir");
+            std::fs::write(dir.path().join(name), b"exact").unwrap();
+            std::fs::write(dir.path().join("ab.txt"), b"other").unwrap();
+            let state = WorkerFake::state();
+            let code = put_on_fake(&state, &dir.path().join(name), "/root/saved.txt");
+            assert_eq!(code, 0, "{name}");
+            assert_eq!(remote_names(&state), ["/root/saved.txt"], "{name}");
+            assert_eq!(
+                state.lock().unwrap().files["/root/saved.txt"],
+                b"exact",
+                "{name}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn put_finds_a_lone_file_whose_name_reads_as_another_pattern() {
+        let _session = SESSION_TRANSFER_TEST_LOCK.blocking_lock();
+        let dir = tempfile::tempdir().expect("temp dir");
+        std::fs::write(dir.path().join("a?[a].txt"), b"exact").unwrap();
+        let state = WorkerFake::state();
+        let code = put_on_fake(&state, &dir.path().join("a?[a].txt"), "/root/saved.txt");
+        assert_eq!(code, 0);
+        assert_eq!(remote_names(&state), ["/root/saved.txt"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn put_without_an_exact_name_still_matches_the_pattern() {
+        let _session = SESSION_TRANSFER_TEST_LOCK.blocking_lock();
+        let dir = tempfile::tempdir().expect("temp dir");
+        for name in ["ab.txt", "ac.txt", "b.txt"] {
+            std::fs::write(dir.path().join(name), b"x").unwrap();
+        }
+        // A folder with the name of the pattern is not a file to upload.
+        std::fs::create_dir(dir.path().join("a?.txt")).unwrap();
+        let state = WorkerFake::state();
+        let code = put_on_fake(&state, &dir.path().join("a?.txt"), "/root");
+        assert_eq!(code, 0);
+        assert_eq!(remote_names(&state), ["/root/ab.txt", "/root/ac.txt"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn put_reads_a_folder_name_literally() {
+        let _session = SESSION_TRANSFER_TEST_LOCK.blocking_lock();
+        let dir = tempfile::tempdir().expect("temp dir");
+        let folder = dir.path().join("what?");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("f.txt"), b"exact").unwrap();
+        let state = WorkerFake::state();
+        let code = put_on_fake(&state, &folder.join("f.txt"), "/root/saved.txt");
+        assert_eq!(code, 0);
+        assert_eq!(remote_names(&state), ["/root/saved.txt"]);
     }
 
     /// H4 (4.2.1 review): Ctrl-C during `get -r`, `put -r` or a glob `get` /
@@ -115476,10 +115815,13 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
         let (state, cancelled) = interrupted(true);
         let into = dir.path().join("got-glob").to_string_lossy().into_owned();
         let code = run_on_fake(&state, || {
-            cmd_get_glob(
+            cmd_get(
                 "memory://",
                 "/root/*.txt",
                 Some(&into),
+                false,
+                1,
+                false,
                 &cli,
                 OutputFormat::Json,
                 cancelled,

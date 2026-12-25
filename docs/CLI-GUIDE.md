@@ -523,7 +523,7 @@ aeroftp-cli get sftp://user@host /var/www/ ./backup/ -r
 aeroftp-cli get sftp://user@host /var/www/index.html ./local-copy.html --delta
 ```
 
-> **Glob patterns**: Quote the remote path to prevent shell expansion. The CLI expands `*` and `?` patterns server-side.
+> **Glob patterns**: Quote the remote path to prevent shell expansion. The CLI expands `*` and `?` patterns server-side. Only the last part of the path is a pattern. A file whose name is exactly what you typed comes first, so `get "/data/what?.txt"` downloads `what?.txt` when it exists, and a note says how many other files match; `put` reads its local path the same way.
 
 > **`--delta`**: routes the transfer through `AerorsyncDeltaTransport` (native rsync wire protocol 31 over SSH). Falls back to the classic transfer when the provider does not expose a delta transport (every provider except SFTP for downloads), the file is too small (< 1 MiB), or the SFTP session is not delta-eligible (no host key fingerprint pinned from this session; password authentication is not a reason, a delta batch opens over a password-only server too). No-op for recursive / glob downloads (use `aeroftp sync --delta` for those). See [AeroRsync section](#aerorsync---delta-sync-engine) for the full surface.
 
