@@ -286,8 +286,16 @@ impl ConnectionPool {
 
         // Create new connection, by the id resolved above and only while the
         // profile still connects where it did then.
+        let mut connect_secrets: zeroize::Zeroizing<Vec<String>> =
+            zeroize::Zeroizing::new(Vec::new());
         let (provider, name, protocol, auth_deadline, saved_profile, saved_user, _settled, target) =
-            create_provider_from_vault(&profile_id, identity.as_deref(), expected).await?;
+            create_provider_from_vault_with_secrets(
+                &profile_id,
+                identity.as_deref(),
+                expected,
+                &mut connect_secrets,
+            )
+            .await?;
         let VaultTarget {
             login,
             destination,
@@ -326,11 +334,10 @@ impl ConnectionPool {
         // overlay unlock, which may publish a missing marker.
         admit(&opened)?;
         let mut connected = provider;
-        connected.connect().await.map_err(|e| {
-            // Sanitize connection errors to prevent credential leakage to AI clients
-            let safe_msg = crate::providers::sanitize_api_error(&e.to_string());
-            format!("Connection to '{}' failed: {}", server_query, safe_msg)
-        })?;
+        let connect_result =
+            connect_or_scrubbed_error(connected.connect(), &connect_secrets, server_query).await;
+        drop(connect_secrets);
+        connect_result?;
         // The discovery of the connect said whether the address serves a
         // file or a folder: admitted again with that, before the overlay
         // unlock, the pool entry and the sync.
@@ -1005,8 +1012,54 @@ pub(crate) async fn create_provider_from_vault(
         crate::user_partitions::mcp_list_server_profiles,
         crate::profile_security::strict_profiles_enabled(),
         vault_profile_password,
+        None,
     )
     .await
+}
+
+async fn create_provider_from_vault_with_secrets(
+    server_query: &str,
+    identity: Option<&str>,
+    approved: Option<&str>,
+    connect_secrets: &mut Vec<String>,
+) -> Result<
+    (
+        Box<dyn StorageProvider>,
+        String,
+        String,
+        Option<i64>,
+        serde_json::Value,
+        Option<i64>,
+        Option<bool>,
+        VaultTarget,
+    ),
+    String,
+> {
+    create_provider_from_vault_with_reader(
+        server_query,
+        identity,
+        approved,
+        None,
+        crate::user_partitions::mcp_list_server_profiles,
+        crate::profile_security::strict_profiles_enabled(),
+        vault_profile_password,
+        Some(connect_secrets),
+    )
+    .await
+}
+
+/// Connects once and keeps the config's known secrets out of the error text.
+async fn connect_or_scrubbed_error(
+    connect: impl std::future::Future<Output = Result<(), crate::providers::ProviderError>>,
+    secrets: &[String],
+    server_query: &str,
+) -> Result<(), String> {
+    connect.await.map_err(|e| {
+        let redacted = crate::providers::redact_secret_values(&e.to_string(), secrets);
+        let sanitized = crate::providers::sanitize_api_error(&redacted);
+        let clean = crate::providers::redact_secret_values(&sanitized, secrets);
+        format!("Connection to '{}' failed: {}", server_query, clean)
+    })
 }
 
 /// [`create_provider_from_vault`] under `account`, captured by the caller
@@ -1038,6 +1091,7 @@ pub(crate) async fn create_provider_from_vault_for_account(
         crate::user_partitions::mcp_list_server_profiles,
         crate::profile_security::strict_profiles_enabled(),
         vault_profile_password,
+        None,
     )
     .await
 }
@@ -1071,6 +1125,7 @@ async fn create_provider_from_vault_with_reader(
     read_profiles: impl Fn(&CredentialStore, Option<i64>) -> Result<Vec<serde_json::Value>, String>,
     strict: bool,
     read_credential: impl FnOnce(&CredentialStore, Option<i64>, &str) -> Result<String, String>,
+    mut connect_secrets: Option<&mut Vec<String>>,
 ) -> Result<
     (
         Box<dyn StorageProvider>,
@@ -1174,6 +1229,9 @@ async fn create_provider_from_vault_with_reader(
         user_id,
     };
     if let Some(provider) = crate::profile_auth::provider_for_profile(&scope, matched).await? {
+        if let Some(slot) = connect_secrets.as_deref_mut() {
+            *slot = vec![password];
+        }
         let deadline = crate::profile_auth::connection_deadline(&scope, matched)?;
         return Ok((
             provider,
@@ -1355,6 +1413,9 @@ async fn create_provider_from_vault_with_reader(
     // Where the provider lands, from the very config it is built with.
     let destinations =
         crate::ai_core::credential_provider::connection_destinations(&settled_profile, &config);
+    if let Some(slot) = connect_secrets.as_deref_mut() {
+        *slot = crate::providers::config_secret_values(&config);
+    }
     let provider = ProviderFactory::create(&config)
         .map_err(|e| format!("Failed to create provider for '{}': {}", profile_name, e))?;
     let reconciled_answer =
@@ -1408,6 +1469,25 @@ fn profile_auth_target(profile: &serde_json::Value, username: &str) -> VaultTarg
 #[cfg(test)]
 mod tests {
 
+    #[tokio::test]
+    async fn a_fake_failed_connect_does_not_repeat_the_password() {
+        let secrets = vec!["fixture-pw-9911".to_string()];
+        let message = connect_or_scrubbed_error(
+            async {
+                Err::<(), _>(crate::providers::ProviderError::ConnectionFailed(
+                    "421 go away fixture-pw-9911".to_string(),
+                ))
+            },
+            &secrets,
+            "lab",
+        )
+        .await
+        .expect_err("the fake connect fails");
+        assert!(message.contains("Connection to 'lab' failed"), "{message}");
+        assert!(message.contains("421 go away [REDACTED]"), "{message}");
+        assert!(!message.contains("fixture-pw-9911"), "{message}");
+    }
+
     /// Greptile on #1524: `agent --mcp --strict` connected saved profiles that
     /// turn a security check off. The full vault path refuses them before any
     /// credential is read; non-strict mode keeps its existing behavior.
@@ -1455,6 +1535,7 @@ mod tests {
                 read.set(true);
                 Ok("fixture-secret".to_string())
             },
+            None,
         )
         .await
         .err()
@@ -1546,6 +1627,7 @@ mod tests {
                 seen.borrow_mut().push(format!("cred:{user:?}:{key}"));
                 Ok("fixture-secret".to_string())
             },
+            None,
         )
         .await;
         let (_provider, name, proto, _deadline, ..) = result.expect("the pool connect must build");
@@ -1782,6 +1864,7 @@ mod tests {
                 drop(conn);
                 Ok("fixture-secret".to_string())
             },
+            None,
         )
         .await;
         let err = result
@@ -2288,6 +2371,7 @@ mod tests {
             },
             false,
             |_, _, _| Ok("fixture-secret".to_string()),
+            None,
         );
         let result = if case.timeout_at_the_lock {
             let held = crate::user_partitions::ProfileListLock::acquire_for_path(&db).unwrap();

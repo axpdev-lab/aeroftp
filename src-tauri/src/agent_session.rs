@@ -1101,7 +1101,11 @@ async fn connect_provider(
         Err(e) => return ConnectOutcome::Err(format!("Failed to create provider: {e}")),
     };
     if let Err(e) = provider.connect().await {
-        return ConnectOutcome::Err(format!("Connection failed: {e}"));
+        let clean = crate::providers::redact_secret_values(
+            &e.to_string(),
+            &crate::providers::config_secret_values(&config),
+        );
+        return ConnectOutcome::Err(format!("Connection failed: {clean}"));
     }
     ConnectOutcome::Connected(provider)
 }

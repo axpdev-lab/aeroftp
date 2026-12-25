@@ -85,6 +85,11 @@ describe('a result', () => {
         ['a cleanup that could not read', { deleted: 1, scan_errors: 1, delete_errors: 0 }, true],
         ['a cleanup with nothing wrong', { deleted: 1, scan_errors: 0, delete_errors: 0 }, false],
         ['a dedupe that could not act', { scan_errors: 0, action_errors: 1 }, true],
+        ['a dedupe that could not hash some files', { scan_errors: 0, action_errors: 0, hash_errors: 2 }, true],
+        ['a cleanup that could not cancel an abandoned upload', { scan_errors: 0, delete_errors: 0, abandoned_cancel_errors: 2 }, true],
+        ['a cleanup that cancelled every abandoned upload', { scan_errors: 0, delete_errors: 0, abandoned_cancel_errors: 0 }, false],
+        ['a cleanup with an unread abandoned upload list', { abandoned_error: 'prefix refused' }, true],
+        ['a cleanup with an empty abandoned upload error', { abandoned_error: '', abandoned_cancel_errors: 0 }, false],
         ['a comparison done in part', { status: 'partial', files: [] }, true],
     ])('says whether it failed: %s', (_, result, failed) => expect(resultReportsFailure(result)).toBe(failed));
 });

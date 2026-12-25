@@ -2345,6 +2345,36 @@ pub(crate) fn redact_values(text: &str, values: &[String], placeholder: &str) ->
     }
 }
 
+/// The password and the secret `extra` values of a connection config, for
+/// [`redact_secret_values`]. Does not include non-secret options.
+pub(crate) fn config_secret_values(config: &ProviderConfig) -> Vec<String> {
+    config
+        .password
+        .iter()
+        .chain(
+            config
+                .extra
+                .iter()
+                .filter(|(key, _)| crate::ai_tools::is_secret_approval_key(key))
+                .map(|(_, value)| value),
+        )
+        .cloned()
+        .collect()
+}
+
+/// `text` without each of `secrets` of at least four characters, in its exact
+/// or percent-encoded spelling. Shorter values stay so words are not cut apart.
+pub(crate) fn redact_secret_values(text: &str, secrets: &[String]) -> String {
+    let values: zeroize::Zeroizing<Vec<String>> = zeroize::Zeroizing::new(
+        secrets
+            .iter()
+            .filter(|value| value.chars().count() >= 4)
+            .cloned()
+            .collect(),
+    );
+    redact_values(text, &values, "[REDACTED]")
+}
+
 /// Whether `text` holds any of `values` in any spelling `redact_values`
 /// would remove. An unbuildable pattern counts as present, so a caller that
 /// withholds on a match withholds.
@@ -10138,6 +10168,64 @@ mod http_timeout_class_tests {
             misplaced.is_empty(),
             "map_http_err where nothing was sent yet (use `map_err`): {misplaced:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod connect_secret_tests {
+    use super::*;
+
+    #[test]
+    fn a_known_secret_is_removed_in_plain_and_percent_encoded_form() {
+        let secrets = vec!["fixture-pw-9911".to_string(), "fixture+pw/99".to_string()];
+        let text = "421 fixture-pw-9911 and fixture%2Bpw%2F99 and fixture%2Bpw/99 are all echoes";
+        let clean = redact_secret_values(text, &secrets);
+        assert_eq!(
+            clean,
+            "421 [REDACTED] and [REDACTED] and [REDACTED] are all echoes"
+        );
+    }
+
+    #[test]
+    fn a_secret_shorter_than_four_characters_is_left_alone() {
+        let secrets = vec!["a".to_string(), "abc".to_string(), "abcd".to_string()];
+        assert_eq!(
+            redact_secret_values("421 a abc abcd", &secrets),
+            "421 a abc [REDACTED]"
+        );
+    }
+
+    #[test]
+    fn text_without_a_known_secret_is_identical() {
+        let text = "421 service unavailable, retry after 30 seconds";
+        assert_eq!(
+            redact_secret_values(text, &["fixture-pw-9911".to_string()]),
+            text
+        );
+        assert_eq!(redact_secret_values(text, &[]), text);
+    }
+
+    #[test]
+    fn config_secrets_cover_the_password_and_secret_extra_values_only() {
+        let mut extra = std::collections::HashMap::new();
+        extra.insert("session_token".to_string(), "session-value-77".to_string());
+        extra.insert("bucket".to_string(), "ordinary-bucket".to_string());
+        let config = ProviderConfig {
+            name: "fixture".to_string(),
+            provider_type: ProviderType::S3,
+            host: "127.0.0.1".to_string(),
+            port: Some(9000),
+            username: Some("user".to_string()),
+            password: Some("fixture-pw-9911".to_string()),
+            initial_path: None,
+            extra,
+        };
+        let values = config_secret_values(&config);
+        let clean = redact_secret_values(
+            "echo fixture-pw-9911, session-value-77, ordinary-bucket",
+            &values,
+        );
+        assert_eq!(clean, "echo [REDACTED], [REDACTED], ordinary-bucket");
     }
 }
 
