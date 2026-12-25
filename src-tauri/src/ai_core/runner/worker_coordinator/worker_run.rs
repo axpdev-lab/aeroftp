@@ -173,6 +173,15 @@ fn recoverable_tool_error(error: &str) -> bool {
     .any(|prefix| error.starts_with(prefix))
 }
 
+/// What the worker's model reads of a call that failed.
+fn tool_error_content(error: &str) -> String {
+    let safe: String = crate::ai::safe_tool_error(error)
+        .chars()
+        .take(1024)
+        .collect();
+    json!({"error": safe}).to_string()
+}
+
 #[async_trait]
 impl RunnerAdapter for WorkerAdapter<'_> {
     async fn complete(
@@ -244,11 +253,7 @@ impl RunnerAdapter for WorkerAdapter<'_> {
         let result = match operation {
             Ok(result) => result,
             Err(error) if recoverable_tool_error(&error) => {
-                let safe: String = crate::ai::safe_tool_error(&error)
-                    .chars()
-                    .take(1024)
-                    .collect();
-                let content = json!({"error": safe}).to_string();
+                let content = tool_error_content(&error);
                 self.coordinator
                     .ledger
                     .reserve_result_bytes(&self.child.child_id, content.len() as u64)?;
@@ -442,3 +447,21 @@ impl WorkerCoordinator {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod tool_error_tests {
+    use super::*;
+
+    #[test]
+    fn a_refused_sign_in_reaches_the_worker_model_without_its_words() {
+        let said = tool_error_content("Worker file read failed: 530 Login incorrect: FIXTUREWORD");
+        assert!(said.contains("refused the sign-in"), "{said}");
+        assert!(!said.contains("FIXTUREWORD"), "{said}");
+        // Any other error keeps its words.
+        let missing = "Worker read denied or unavailable: No such file or directory";
+        assert_eq!(
+            tool_error_content(missing),
+            json!({"error": missing}).to_string()
+        );
+    }
+}
