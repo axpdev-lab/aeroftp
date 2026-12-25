@@ -2,7 +2,7 @@
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
 import { describe, expect, it } from 'vitest';
-import { joinToolOutcomes, resultReportsFailure, stepFailed, toolErrorText, toolFailed, TOOL_CANCELLED, TOOL_DENIED, TOOL_TARGET_CHANGED, type ToolOutcome } from './aiChatToolOutcome';
+import { joinToolOutcomes, resultReportsFailure, safeToolError, stepFailed, toolErrorText, toolFailed, TOOL_CANCELLED, TOOL_DENIED, TOOL_TARGET_CHANGED, type ToolOutcome } from './aiChatToolOutcome';
 import { executePipeline } from './aiChatToolPipeline';
 import type { AgentToolCall } from '../../types/tools';
 
@@ -20,6 +20,23 @@ describe('the text of a tool error', () => {
         expect(content).not.toContain('FIXTURETOKEN123456');
         expect(content).not.toContain('FIXTUREWORD');
     });
+
+    // The password in plain words, as a server that echoes it sends it.
+    it.each([
+        '530 Login incorrect: FIXTUREWORD',
+        'Authentication failed: no user with FIXTUREWORD',
+        'Failed to connect: Invalid response: [530] FIXTUREWORD is wrong',
+        'HTTP/1.1 401 FIXTUREWORD', 'upload failed (401): FIXTUREWORD', 'SMTP error: 535 5.7.8 FIXTUREWORD', 'HTTP 401, FIXTUREWORD',
+    ])('says nothing of what the server wrote when it refused the sign-in: %s', reason => {
+        const { content } = toolFailed(reason);
+        expect(content).toContain('refused the sign-in');
+        expect(content).not.toContain('FIXTUREWORD');
+    });
+
+    it.each([
+        'Permission denied on /a', '550 /docs/401.txt: no such file', 'src/a.ts:401:7 unexpected token', 'a.ts(401,7): error TS1005',
+        'Invalid response: [553] name not allowed', 'copied 401 of 500 files, then the disk was full',
+    ])('keeps the reason of any other error: %s', reason => expect(safeToolError(reason)).toBe(reason));
 });
 
 describe('a step of the pipeline', () => {

@@ -30,10 +30,27 @@ export function toolErrorText(error: unknown): string {
     return String(error);
 }
 
+const SIGN_IN_REFUSED = [
+    /(?:authentication|log-?in|sign-?in) (?:failed|incorrect|rejected|refused)|AuthenticationFailed/i,
+    // The codes of HTTP, FTP and SMTP for it, where a code stands: `a.ts:401:7` is a line.
+    /\[(?:401|530|535)\]|(?:^|:\s+|\()(?:401|530|535)(?=$|[\s:)-])/,
+    /\b(?:status|code|error|https?(?:\/[\d.]+)?)[\s:=]+(?:401|530|535)\b/i,
+];
+
+/** Whether a server refused the sign-in. Its own words can then repeat the password
+ *  (`530 Login incorrect: hunter2`), where no pattern can tell it from the rest. */
+export const signInRefused = (reason: string): boolean => SIGN_IN_REFUSED.some(pattern => pattern.test(reason));
+
+/** An error text as the chat and the model may read it: without the credentials a
+ *  pattern can find, and with none of the server's words when it refused the sign-in. */
+export const safeToolError = (reason: string): string => (signInRefused(reason)
+    ? 'The server refused the sign-in. Check the user name and the password or key saved for it.'
+    : redactCredentials(reason));
+
 /** The outcome of a call that did not complete: the model gets the reason,
  *  without the credentials an error text can carry. */
 export function toolFailed(reason: string): ToolOutcome {
-    return { content: `Error: ${redactCredentials(reason)}`, status: 'failed' };
+    return { content: `Error: ${safeToolError(reason)}`, status: 'failed' };
 }
 
 /** Thrown when the user answers no in the approval window. */

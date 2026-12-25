@@ -26,7 +26,7 @@ import { Message, AIChatProps, SelectedModel, MAX_IMAGES, MUTATION_TOOLS, AgentM
 import { checkRateLimit, recordRequest, withRetry, estimateTokens, buildMessageWindow, detectTaskType, parseToolCalls, formatToolResult, formatProviderError, failedReply, streamFailure, isFailoverWorthy } from './aiChatUtils';
 import { resolveRoutedModels } from './aiChatModelRouting';
 import { fitMaxTokens, promptChars, resolveMaxTokens } from './aiChatMaxTokens';
-import { joinToolOutcomes, resultReportsFailure, stepFailed, TOOL_CANCELLED, TOOL_DENIED, TOOL_TARGET_CHANGED, ToolDeniedError, toolErrorText, toolFailed, toolRan, type ToolOutcome } from './aiChatToolOutcome';
+import { joinToolOutcomes, resultReportsFailure, safeToolError, signInRefused, stepFailed, TOOL_CANCELLED, TOOL_DENIED, TOOL_TARGET_CHANGED, ToolDeniedError, toolErrorText, toolFailed, toolRan, type ToolOutcome } from './aiChatToolOutcome';
 import { redactCredentials } from '../../utils/redactSensitive';
 import { appendAssistantTurn, appendToolResult, assertToolResultsComplete, hasStructuredTurn, nativeTurnMatches, requiresNativeTurn, type NativeTurn } from './aiChatNativeTurn';
 import { createChatRequests } from './aiChatCancellableChat';
@@ -1887,10 +1887,11 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
             // Check for soft failures (tool returned success: false)
             if (result && typeof result === 'object' && 'success' in (result as Record<string, unknown>) && !(result as Record<string, unknown>).success) {
                 if (options.macroState) options.macroState.failed = true;
-                const softError = redactCredentials(String(
+                const reported = String(
                     (result as Record<string, unknown>).message
                     || (codingToolResultData ? 'Coding tool validation failed' : t('ai.error.operationFailed')),
-                ));
+                );
+                const softError = safeToolError(reported);
                 const strategy = analyzeToolError(toolCall.toolName, toolCall.args, softError);
 
                 const errorMessage: Message = {
@@ -1914,7 +1915,8 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
                 }
 
                 // A coding result keeps its source text as it is, like a successful one.
-                return { content: codingToolResultData ? formattedResult : redactCredentials(formattedResult), status: 'reported' };
+                if (codingToolResultData) return { content: formattedResult, status: 'reported' };
+                return { content: signInRefused(reported) ? softError : redactCredentials(formattedResult), status: 'reported' };
             }
 
             const resultMessage: Message = {
@@ -1959,7 +1961,7 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
             }
             const rawError = toolErrorText(error);
             // The chat shows it, and the next message sends the chat to the model.
-            const errorStr = redactCredentials(rawError);
+            const errorStr = safeToolError(rawError);
             if (options.turnScope && isTargetChangedRefusal(rawError)) {
                 if (options.macroState) options.macroState.failed = true;
                 endTurnOfPreviousTarget();
@@ -2014,7 +2016,7 @@ export const AIChat: React.FC<AIChatProps> = ({ className = '', remotePath, loca
                     }
                     if (options.macroState) options.macroState.failed = true;
                     const rawExhausted = toolErrorText(retryError);
-                    const exhaustedStr = redactCredentials(rawExhausted);
+                    const exhaustedStr = safeToolError(rawExhausted);
                     if (options.turnScope && isTargetChangedRefusal(rawExhausted)) {
                         endTurnOfPreviousTarget();
                         return TOOL_TARGET_CHANGED;

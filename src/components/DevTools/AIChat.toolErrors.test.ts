@@ -161,6 +161,18 @@ describe('a tool that fails', () => {
         expect(seen()).not.toContain('HTTP 503 from the server');
     });
 
+    it.each([
+        ['an error', async () => { throw '530 Login incorrect: FIXTUREWORD'; }],
+        ['a result', async () => ({ success: false, message: '530 Login incorrect: FIXTUREWORD' })],
+    ])('says nothing of what the server wrote when it refused the sign-in, as %s', async (_, tool) => {
+        backend.answers = [asksFor('remote_list', { path: '/a' })];
+        backend.tool = tool;
+        await send('list');
+        expect(seen()).toContain('refused the sign-in');
+        expect(seen()).not.toContain('FIXTUREWORD');
+        expect(JSON.stringify(chat.said)).not.toContain('FIXTUREWORD');
+    });
+
     it('is told apart from one the user denied', async () => {
         backend.answers = [asksFor('remote_list', { path: '/a' })];
         backend.approval = { approvalRequired: true, requestId: 'req', allowSessionGrant: true };
