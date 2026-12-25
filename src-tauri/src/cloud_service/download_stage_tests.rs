@@ -427,12 +427,17 @@ fn a_damaged_identifier_is_repaired_by_one_process() {
     std::fs::write(&path, "").unwrap();
     let elsewhere = temp_reservation::hold_as_another_process(&path);
     std::thread::scope(|scope| {
-        let second = scope.spawn(|| computer_id_in(dir.path()).unwrap());
-        // It waits for the first. The time only lets a wrong one end.
-        let asked = Instant::now();
-        while !second.is_finished() && asked.elapsed() < Duration::from_millis(300) {
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        let (waits, waited) = std::sync::mpsc::channel();
+        let folder = dir.path();
+        let second = scope.spawn(move || {
+            computer_id_waiting(folder, || {
+                let _ = waits.send(());
+                std::thread::sleep(Duration::from_millis(10));
+            })
+            .unwrap()
+        });
+        // One that does not wait ends, and its end of the channel with it.
+        waited.recv().expect("it waits for the first");
         let saved = new_id();
         std::fs::write(&path, &saved).unwrap();
         drop(elsewhere);

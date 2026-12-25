@@ -17125,9 +17125,7 @@ async fn cmd_aerocloud_sync(cli: &Cli, dry_run: bool, format: OutputFormat) -> i
     //
     // The app can turn AeroCloud off, or set it up on other folders, while this
     // runs: it then deletes nothing more, and its transfers go on to the end.
-    let running = config.clone();
-    let stop: cloud_service::StopSignal =
-        std::sync::Arc::new(move || !ftp_client_gui_lib::cloud_pairs::main_setup_is_on(&running));
+    let stop = ftp_client_gui_lib::cloud_pairs::stop_with_main_setup(config.clone());
     let result =
         cloud_service::sync_one_config(config, Some(&store), None, dry_run, Some(stop)).await;
 
@@ -17671,9 +17669,7 @@ async fn cmd_aerocloud_pair(cli: &Cli, command: &PairCommands, format: OutputFor
                 if explicit_id {
                     cfg.enabled = true;
                 }
-                let started = pair.clone();
-                let stop: cloud_service::StopSignal =
-                    std::sync::Arc::new(move || !cloud_pairs::started_pair_goes_on(&started));
+                let stop = cloud_pairs::stop_with_pair(pair.clone());
                 match cloud_service::sync_one_config(cfg, Some(&store), None, *dry_run, Some(stop))
                     .await
                 {

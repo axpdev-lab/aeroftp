@@ -80,7 +80,19 @@ describe('the shield on a server card', () => {
         expect(host.querySelector('[role="img"]')?.getAttribute('aria-label')).toBe('statusBar.insecureConnectionTitle');
         // A profile saved before the protocol was written is an FTP one.
         expect(await shield({ protocol: undefined })).toEqual(['statusBar.secureConnectionTitle TLS']);
-        expect(await shield({ protocol: 'webdav', host: 'http://dav.example.test' })).toEqual([]);
+        expect(await shield({ protocol: undefined, options: { verifyCert: false } })).toEqual(['statusBar.insecureConnectionTitle']);
+    });
+    it.each(CONNECTION_SECURITY_CASES)('warns as the status bar does: $name', async ({ source, says, icon }) => {
+        await render(h(ServerBadges, { server: { id: 'f', name: 'F', host: source.server ?? '', port: 0, username: 'u', ...source } as unknown as ServerProfile }));
+        const warns = says === 'warning' || says === 'insecure';
+        // The green shield stays on the cards that name FTP or SSH.
+        expect(icons().filter(name => name !== 'shield-check')).toEqual(warns && icon ? [icon] : []);
+        const badge = host.querySelector('[role="img"]');
+        expect(badge?.className.includes('bg-red-100') ?? false).toBe(says === 'insecure');
+    });
+    it('puts no shield on an encrypted server of another protocol', async () => {
+        expect(await shield({ protocol: 'webdav', host: 'https://dav.example.test' })).toEqual([]);
+        expect(await shield({ protocol: 's3', host: 's3.amazonaws.com', port: 443 })).toEqual([]);
     });
 });
 

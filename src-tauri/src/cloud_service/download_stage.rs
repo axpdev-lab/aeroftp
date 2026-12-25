@@ -306,8 +306,9 @@ fn open_lock(path: &Path, create: bool) -> std::io::Result<File> {
 /// Two computers can have one name, and two can share one home folder, or have
 /// copies of it: the folder is named after the identifier the system has for
 /// this computer, its name, and an identifier saved with the app's data. What
-/// the system does not give is left out. Without the saved one the folder lasts
-/// as long as this process.
+/// the system does not give is left out: a name made up at every start would
+/// not find the part of an interrupted download again, nor remove it. Without
+/// the saved one the folder lasts as long as this process.
 fn this_computer() -> &'static str {
     static NAMED: LazyLock<String> = LazyLock::new(|| {
         let id = data_dir()
@@ -336,6 +337,12 @@ fn new_id() -> String {
 /// the other reads it. Another computer that shares `dir` does not see that:
 /// of two new files one stays, and both read it.
 fn computer_id_in(dir: &Path) -> std::io::Result<String> {
+    computer_id_waiting(dir, || std::thread::sleep(Duration::from_millis(10)))
+}
+
+/// [`computer_id_in`], which calls `wait` each time it finds another one
+/// making the file.
+fn computer_id_waiting(dir: &Path, wait: impl Fn()) -> std::io::Result<String> {
     let path = dir.join("computer-id");
     let saved = || match std::fs::read_to_string(&path) {
         Ok(id) => Ok(uuid::Uuid::try_parse(&id).is_ok().then_some(id)),
@@ -354,7 +361,7 @@ fn computer_id_in(dir: &Path) -> std::io::Result<String> {
         if asked.elapsed() > ID_WAIT {
             return Err(ErrorKind::WouldBlock.into());
         }
-        std::thread::sleep(Duration::from_millis(10));
+        wait();
     };
     if let Some(id) = saved()? {
         return Ok(id);

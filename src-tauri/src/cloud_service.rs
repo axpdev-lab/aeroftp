@@ -18826,6 +18826,81 @@ pub(crate) mod baseline_tests {
         });
     }
 
+    /// CodeRabbit 5049560160 on #1789: a sync of the CLI reads the saved setup
+    /// while it runs, so AeroCloud or a pair turned off in the app holds its
+    /// deletes back. One left on, and a pair that was off and was asked for by
+    /// its id, delete as before.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_setup_turned_off_during_a_cli_sync_holds_its_deletes_back() {
+        with_scratch_index(async {
+            for (a_pair, on_before, on_after, deleted) in [
+                (false, true, false, 0),
+                (false, true, true, 1),
+                (true, true, false, 0),
+                (true, true, true, 1),
+                (true, false, false, 1),
+            ] {
+                let case = format!("pair: {a_pair}, on: {on_before}, then: {on_after}");
+                let local = tempfile::tempdir().unwrap();
+                let mut provider = MemoryProvider::default();
+                let names = ["keep.txt", "off.txt"];
+                synced_in_setup(&mut provider, local.path(), Some("one"), &names).await;
+                let config = setup_config(local.path(), Some("one"));
+                let save = {
+                    let config = config.clone();
+                    move |enabled: bool| {
+                        let main = CloudConfig {
+                            enabled,
+                            ..config.clone()
+                        };
+                        let pair = crate::cloud_pairs::CloudPathPair::from_legacy(&main);
+                        let (path, text) = if a_pair {
+                            let list = crate::cloud_pairs::CloudPairsConfig {
+                                pairs: vec![pair.clone()],
+                                ..Default::default()
+                            };
+                            (
+                                crate::cloud_pairs::get_pairs_path(),
+                                serde_json::to_vec(&list),
+                            )
+                        } else {
+                            (
+                                crate::cloud_config::get_config_path(),
+                                serde_json::to_vec(&main),
+                            )
+                        };
+                        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                        std::fs::write(path, text.unwrap()).unwrap();
+                        (main, pair)
+                    }
+                };
+                let (main, pair) = save(on_before);
+                std::fs::remove_file(local.path().join("off.txt")).unwrap();
+                std::fs::write(local.path().join("a-new.txt"), b"new").unwrap();
+
+                let mut svc = CloudService::new();
+                svc.stop = Some(if a_pair {
+                    crate::cloud_pairs::stop_with_pair(pair)
+                } else {
+                    crate::cloud_pairs::stop_with_main_setup(main)
+                });
+                provider.on_after_upload = Some(Arc::new(move || {
+                    save(on_after);
+                }));
+                svc.init(config).await;
+                let cycle = svc
+                    .perform_full_sync_with_provider(&mut provider)
+                    .await
+                    .unwrap();
+                assert!(cycle.errors.is_empty(), "{case}: {:?}", cycle.errors);
+                assert_eq!((cycle.uploaded, cycle.deleted), (1, deleted), "{case}");
+                let there = format!("{GONE_REMOTE}/off.txt");
+                assert_eq!(provider.stored.contains_key(&there), deleted == 0, "{case}");
+            }
+        });
+    }
+
     /// The reported case: AeroCloud disabled, a file deleted on one side,
     /// AeroCloud set up again on the same folders and profile. The index of
     /// the first setup is still there, and read as authority it deleted the

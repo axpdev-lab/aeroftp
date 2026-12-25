@@ -230,7 +230,7 @@ export function ServerBadges({ server, cryptDetailed = false, peerState }: { ser
     // for everything else the colored class badge + provider icon already convey it,
     // so the gray fallback is just visual noise.
     const showProtoBadge = isFtps || isSsh || isPlainFtp;
-    const security = showProtoBadge ? connectionSecurity({ ...server, protocol: proto }) : undefined;
+    const security = connectionSecurity({ ...server, protocol: proto });
     const gitHubBadge = proto === 'github' ? getGitHubConnectionBadge(server.options) : null;
     const megaBadge = proto === 'mega' ? getMegaConnectionBadge(server.options) : null;
     const protonBadge = proto === 'proton' ? getProtonConnectionBadge(server.options) : null;
@@ -365,7 +365,7 @@ export function ServerBadges({ server, cryptDetailed = false, peerState }: { ser
                     {bucketEncBadge.label}
                 </span>
             )}
-            {security?.level === 'secure' && (
+            {showProtoBadge && security?.level === 'secure' && (
                 <span className="text-[10px] px-1 py-0.5 rounded bg-green-100 dark:bg-green-900/40 text-green-600 dark:text-green-400"
                       title={t(security.titleKey, { protocol: security.protocol })}>
                     <security.icon size={10} />

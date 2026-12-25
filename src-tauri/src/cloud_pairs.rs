@@ -383,6 +383,18 @@ pub fn started_pair_goes_on(started: &CloudPathPair) -> bool {
     })
 }
 
+/// The stop of a command that syncs AeroCloud: the app can turn it off, or set
+/// it up on other folders, meanwhile ([`main_setup_is_on`]).
+pub fn stop_with_main_setup(running: CloudConfig) -> crate::cloud_service::StopSignal {
+    std::sync::Arc::new(move || !main_setup_is_on(&running))
+}
+
+/// The stop of a command that syncs the pair `started`
+/// ([`started_pair_goes_on`]).
+pub fn stop_with_pair(started: CloudPathPair) -> crate::cloud_service::StopSignal {
+    std::sync::Arc::new(move || !started_pair_goes_on(&started))
+}
+
 /// Make every pair a new setup ([`CloudPathPair::setup_id`]), at an explicit
 /// path. The list outlives the setup of the single config, and the sync runs on
 /// it when it is not empty: with the setup it had, a pair would delete on the
