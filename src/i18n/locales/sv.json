@@ -2939,7 +2939,7 @@
                 "familyHintPhi": "Kompakt modell: håll instruktionerna koncisa. Bäst för fokuserade uppgifter, inte långa texter.",
                 "familyHintGemma": "Instruktionsformat i Google-stil. Bra på sammanfattning och analys.",
                 "familyHintStarcoder": "Inriktad på kodkomplettering. Ange filkontext och importer för bästa resultat.",
-                "maxResponseOrder": "En gräns som du anger på modellen går först, sedan detta värde. Om du inte har angett någon gräns på modellen och detta värde är 4096 använder Claude och Gemini modellens maximum, upp till 32000 tokens, men bara vid direkt anslutning till Anthropic och Google och bara om AeroFTP känner till detta maximum. Annars gäller detta värde."
+                "maxResponseOrder": "En gräns som du anger på modellen går först, sedan detta värde. Om du inte har angett någotdera använder Claude och Gemini modellens maximum, upp till 32000 tokens, men bara vid direkt anslutning till Anthropic och Google och bara om AeroFTP känner till detta maximum. Annars gäller detta värde. Inget svar överskrider modellens maximum när AeroFTP känner till det."
             },
             "copy": "Kopiera",
             "attachImage": "Bifoga bild",

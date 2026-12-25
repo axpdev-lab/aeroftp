@@ -2939,7 +2939,7 @@
                 "familyHintPhi": "Mô hình gọn nhẹ: giữ hướng dẫn ngắn gọn. Phù hợp nhất cho tác vụ tập trung, không dành cho văn bản dài.",
                 "familyHintGemma": "Định dạng hướng dẫn theo phong cách Google. Giỏi tóm tắt và phân tích.",
                 "familyHintStarcoder": "Tập trung vào hoàn thành mã. Cung cấp ngữ cảnh tệp và các import để có kết quả tốt nhất.",
-                "maxResponseOrder": "Giới hạn bạn đặt cho mô hình được ưu tiên, sau đó đến giá trị này. Nếu bạn không đặt giới hạn cho mô hình và giá trị này là 4096, Claude và Gemini dùng mức tối đa của mô hình, tối đa 32000 token, nhưng chỉ khi kết nối trực tiếp với Anthropic và Google và chỉ khi AeroFTP biết mức tối đa đó. Nếu không, giá trị này sẽ được áp dụng."
+                "maxResponseOrder": "Giới hạn bạn đặt cho mô hình được ưu tiên, sau đó đến giá trị này. Nếu bạn không đặt cả hai, Claude và Gemini dùng mức tối đa của mô hình, tối đa 32000 token, nhưng chỉ khi kết nối trực tiếp với Anthropic và Google và chỉ khi AeroFTP biết mức tối đa đó. Nếu không, giá trị này sẽ được áp dụng. Không phản hồi nào vượt quá mức tối đa của mô hình khi AeroFTP biết mức đó."
             },
             "copy": "Sao chép",
             "attachImage": "Đính kèm hình ảnh",

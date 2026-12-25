@@ -2939,7 +2939,7 @@
                 "familyHintPhi": "Kompakts modelis: norādījumiem jābūt kodolīgiem. Vislabākais mērķtiecīgiem uzdevumiem, nevis gariem tekstiem.",
                 "familyHintGemma": "Google stila norādījumu formāts. Labs kopsavilkumu veidošanā un analīzē.",
                 "familyHintStarcoder": "Vērsts uz koda pabeigšanu. Labākiem rezultātiem sniedziet faila kontekstu un importus.",
-                "maxResponseOrder": "Modelim iestatītais ierobežojums ir prioritārs, pēc tam šī vērtība. Ja modelim ierobežojums nav iestatīts un šī vērtība ir 4096, Claude un Gemini izmanto modeļa maksimumu, līdz 32000 marķieriem, bet tikai tiešā savienojumā ar Anthropic un Google un tikai tad, ja AeroFTP zina šo maksimumu. Pretējā gadījumā tiek izmantota šī vērtība."
+                "maxResponseOrder": "Modelim iestatītais ierobežojums ir prioritārs, pēc tam šī vērtība. Ja neesat iestatījis ne vienu, ne otru, Claude un Gemini izmanto modeļa maksimumu, līdz 32000 marķieriem, bet tikai tiešā savienojumā ar Anthropic un Google un tikai tad, ja AeroFTP zina šo maksimumu. Pretējā gadījumā tiek izmantota šī vērtība. Neviena atbilde nepārsniedz modeļa maksimumu, ja AeroFTP to zina."
             },
             "copy": "Kopēt",
             "attachImage": "Pievienot attēlu",

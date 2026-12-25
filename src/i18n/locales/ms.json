@@ -2939,7 +2939,7 @@
                 "familyHintPhi": "Model padat: pastikan arahan ringkas. Terbaik untuk tugasan berfokus, bukan teks panjang.",
                 "familyHintGemma": "Format arahan gaya Google. Bagus dalam meringkaskan dan menganalisis.",
                 "familyHintStarcoder": "Berfokus pada pelengkapan kod. Berikan konteks fail dan import untuk hasil terbaik.",
-                "maxResponseOrder": "Had yang anda tetapkan pada model diutamakan, kemudian nilai ini. Jika anda tidak menetapkan had pada model dan nilai ini ialah 4096, Claude dan Gemini menggunakan maksimum model, sehingga 32000 token, tetapi hanya apabila disambung terus ke Anthropic dan Google dan hanya jika AeroFTP mengetahui maksimum itu. Jika tidak, nilai ini yang digunakan."
+                "maxResponseOrder": "Had yang anda tetapkan pada model diutamakan, kemudian nilai ini. Jika anda tidak menetapkan kedua-duanya, Claude dan Gemini menggunakan maksimum model, sehingga 32000 token, tetapi hanya apabila disambung terus ke Anthropic dan Google dan hanya jika AeroFTP mengetahui maksimum itu. Jika tidak, nilai ini yang digunakan. Tiada respons melebihi maksimum model, apabila AeroFTP mengetahuinya."
             },
             "copy": "Salin",
             "attachImage": "Lampirkan imej",

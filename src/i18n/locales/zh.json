@@ -2939,7 +2939,7 @@
                 "familyHintPhi": "紧凑型模型：保持指令简洁。最适合聚焦的任务，而非长篇内容。",
                 "familyHintGemma": "Google 风格的指令格式。擅长摘要与分析。",
                 "familyHintStarcoder": "专注于代码补全。提供文件上下文和导入语句以获得最佳效果。",
-                "maxResponseOrder": "您在模型上设置的限制优先，其次是此值。如果您没有在模型上设置限制且此值为 4096，Claude 和 Gemini 使用模型的最大值，最多 32000 个令牌，但仅限直接连接 Anthropic 和 Google 且 AeroFTP 知道该最大值时。否则使用此值。"
+                "maxResponseOrder": "您在模型上设置的限制优先，其次是此值。如果两者您都没有设置，Claude 和 Gemini 使用模型的最大值，最多 32000 个令牌，但仅限直接连接 Anthropic 和 Google 且 AeroFTP 知道该最大值时。否则使用此值。当 AeroFTP 知道模型的最大值时，任何回复都不会超过该值。"
             },
             "copy": "复制",
             "attachImage": "附加图片",

@@ -2939,7 +2939,7 @@
                 "familyHintPhi": "Kompakten model: navodila naj bodo jedrnata. Najboljši za osredotočene naloge, ne za dolga besedila.",
                 "familyHintGemma": "Oblika navodil v slogu Google. Dober pri povzemanju in analizi.",
                 "familyHintStarcoder": "Usmerjen v dokončevanje kode. Za najboljše rezultate navedite kontekst datoteke in uvoze.",
-                "maxResponseOrder": "Omejitev, ki jo nastavite za model, ima prednost, nato ta vrednost. Če za model niste nastavili omejitve in je ta vrednost 4096, Claude in Gemini uporabljata največjo vrednost modela, do 32000 žetonov, vendar samo pri neposredni povezavi z Anthropic in Google in samo, če AeroFTP pozna to največjo vrednost. Sicer velja ta vrednost."
+                "maxResponseOrder": "Omejitev, ki jo nastavite za model, ima prednost, nato ta vrednost. Če niste nastavili ne enega ne drugega, Claude in Gemini uporabljata največjo vrednost modela, do 32000 žetonov, vendar samo pri neposredni povezavi z Anthropic in Google in samo, če AeroFTP pozna to največjo vrednost. Sicer velja ta vrednost. Noben odgovor ne preseže največje vrednosti modela, kadar jo AeroFTP pozna."
             },
             "copy": "Kopiraj",
             "attachImage": "Priloži sliko",

@@ -2939,7 +2939,7 @@
                 "familyHintPhi": "Modelo compacto: mantenha as instruções concisas. Ideal para tarefas focadas, não para textos longos.",
                 "familyHintGemma": "Formato de instruções no estilo Google. Bom em resumo e análise.",
                 "familyHintStarcoder": "Focado em completar código. Forneça o contexto do arquivo e as importações para melhores resultados.",
-                "maxResponseOrder": "Um limite definido no modelo tem prioridade, depois este valor. Se não definiu um limite no modelo e este valor for 4096, Claude e Gemini usam o máximo do modelo, até 32000 tokens, mas só quando a ligação é feita diretamente à Anthropic e à Google e só se o AeroFTP conhecer esse máximo. Caso contrário, aplica-se este valor."
+                "maxResponseOrder": "Um limite definido no modelo tem prioridade, depois este valor. Se não definiu nenhum dos dois, Claude e Gemini usam o máximo do modelo, até 32000 tokens, mas só quando a ligação é feita diretamente à Anthropic e à Google e só se o AeroFTP conhecer esse máximo. Caso contrário, aplica-se este valor. Nenhuma resposta ultrapassa o máximo do modelo, quando o AeroFTP o conhece."
             },
             "copy": "Copiar",
             "attachImage": "Anexar imagem",
