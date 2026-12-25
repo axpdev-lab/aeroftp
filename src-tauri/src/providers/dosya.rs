@@ -2670,7 +2670,9 @@ impl DosyaProvider {
     /// Copy a file by id into a folder under a name, renaming the copy when
     /// a server that ignores `name` gave it another one. An answer that does
     /// not give the name is checked in the folder. A copy that cannot take
-    /// the name is sent to the trash, not left behind under another one.
+    /// the name is sent to the trash, not left behind under another one. A
+    /// copy whose answer is lost, unreadable or a server error may be there:
+    /// the error is a partial copy, which nothing sends again.
     async fn copy_file_id(
         &self,
         id: &str,
@@ -2682,6 +2684,12 @@ impl DosyaProvider {
         // The lookups before this one waited: a Stop pressed meanwhile is
         // seen before anything is written.
         super::copy_stop::stop_if_requested()?;
+        // Not a refusal: the copy may have been made.
+        let unconfirmed = |why: String| {
+            ProviderError::PartialCopy(format!(
+                "the copy to '{what}' was sent, but {why}: nothing was replaced, and the new file may be in that folder as '{name}', so look there before trying again"
+            ))
+        };
         let resp = self
             .send(
                 Method::POST,
@@ -2690,8 +2698,30 @@ impl DosyaProvider {
                 true,
                 false,
             )
-            .await?;
-        let reply: CopyReply = Self::json(resp, what).await?;
+            .await
+            .map_err(|e| match e {
+                // The key could not be put in a header: nothing was sent.
+                ProviderError::AuthenticationFailed(_) => e,
+                e => unconfirmed(format!("no answer came ({e})")),
+            })?;
+        let status = resp.status();
+        if status.is_server_error() {
+            return Err(unconfirmed(format!(
+                "Dosya answered HTTP {}",
+                status.as_u16()
+            )));
+        }
+        let reply: CopyReply = Self::json(resp, what).await.map_err(|e| match e {
+            // A success whose body was cut short or is not Dosya's.
+            ProviderError::Timeout
+            | ProviderError::TransferFailed(_)
+            | ProviderError::ParseError(_)
+                if status.is_success() =>
+            {
+                unconfirmed(format!("its answer could not be read ({e})"))
+            }
+            e => e,
+        })?;
         // The copy exists: a Stop pressed from here on leaves neither a copy
         // under another name nor one that was to be removed.
         super::copy_stop::finish_anyway(async {
@@ -2705,8 +2735,13 @@ impl DosyaProvider {
                 Err(e) => Err(e),
             };
             if let Err(e) = named {
-                let _ = self.delete_file_id(&reply.file_id, false).await;
-                return Err(e);
+                return Err(match self.delete_file_id(&reply.file_id, false).await {
+                    Ok(()) => e,
+                    Err(_) => ProviderError::PartialCopy(format!(
+                        "the copy to '{what}' did not take its name ({e}): nothing was replaced, and the new file (id {}) may be left in that folder",
+                        reply.file_id
+                    )),
+                });
             }
             Ok(reply.file_id)
         })
@@ -8526,6 +8561,80 @@ mod tests {
                 .collect();
             assert_eq!(live, [("copy notes.txt", b"new".as_slice())]);
         }
+    }
+
+    /// A copy whose answer is lost, cut short, not Dosya's or a server error
+    /// may have been made: it is sent once, by no other way, and the error
+    /// gives the name to look for.
+    #[tokio::test]
+    async fn a_server_copy_without_a_readable_answer_is_unconfirmed() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for answer in [
+            "",
+            "HTTP/1.1 201 Created\r\ncontent-length: 20\r\nconnection: close\r\n\r\n{\"ok\":",
+            "HTTP/1.1 201 Created\r\ncontent-length: 11\r\nconnection: close\r\n\r\n{\"ok\":true}",
+            "HTTP/1.1 502 Bad Gateway\r\ncontent-length: 12\r\nconnection: close\r\n\r\nnot allowed.",
+        ] {
+            let (_state, mut provider) = connected().await;
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            provider.api_base = format!("http://{}/api", listener.local_addr().unwrap());
+            let requests = Arc::new(AtomicUsize::new(0));
+            let seen = Arc::clone(&requests);
+            tokio::spawn(async move {
+                while let Ok((mut socket, _)) = listener.accept().await {
+                    let mut request = [0u8; 4096];
+                    if socket.read(&mut request).await.unwrap_or(0) > 0 {
+                        seen.fetch_add(1, Ordering::SeqCst);
+                        socket.write_all(answer.as_bytes()).await.ok();
+                    }
+                }
+            });
+            let error = provider
+                .copy_file_id("file_1", None, "b.txt.aeroftp-copy-1", "/copy notes.txt")
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(error, ProviderError::PartialCopy(_)),
+                "{answer:?}: {error:?}"
+            );
+            let said = error.to_string();
+            assert!(said.contains("as 'b.txt.aeroftp-copy-1'"), "{said}");
+            assert_eq!(requests.load(Ordering::SeqCst), 1, "{answer:?}");
+        }
+    }
+
+    /// A refused copy wrote nothing: its error stays the refusal.
+    #[tokio::test]
+    async fn a_refused_server_copy_is_not_a_partial_copy() {
+        let (_state, provider) = connected().await;
+        let error = provider
+            .copy_file_id("file_gone", None, "b.txt", "/b.txt")
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ProviderError::NotFound(_)), "{error:?}");
+    }
+
+    /// A copy that cannot take its name nor be taken back is named by its id.
+    #[tokio::test]
+    async fn a_copy_left_without_its_name_is_a_partial_copy() {
+        let (state, mut provider) = connected().await;
+        add_file(&state, "a.txt", None, b"a");
+        {
+            let mut fs = state.lock().unwrap();
+            fs.copy_ignores_name = true;
+            fs.on_request = Some(Arc::new(|line, fs| {
+                if line.ends_with("/rename") {
+                    fs.unavailable = u32::MAX;
+                }
+            }));
+        }
+        let error = provider.server_copy("/a.txt", "/b.txt").await.unwrap_err();
+        assert!(matches!(error, ProviderError::PartialCopy(_)), "{error:?}");
+        let fs = state.lock().unwrap();
+        let copy = fs.files.iter().find(|f| f.name == "Copy of a.txt").unwrap();
+        let said = error.to_string();
+        assert!(said.contains(&format!("(id {})", copy.id)), "{said}");
     }
 
     /// A Stop pressed while the copy still looks its paths up writes nothing.
