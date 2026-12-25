@@ -3864,8 +3864,11 @@ impl S3Provider {
     /// against it when that ETag is the content MD5 (so a corrupt read fails
     /// here), and goes up again under the new key with the content type, the
     /// metadata (the modification time is part of it) and the tags of the
-    /// source. The size is read back before the caller hears the copy
-    /// exists, because a rename deletes its source right after.
+    /// source. The answer to the upload is not the proof that it was stored:
+    /// the destination is read back and must show the new copy
+    /// ([`Self::confirm_copy_made`]) before the tags are written and before the
+    /// caller hears that the copy exists, because a rename deletes its source
+    /// right after, and a replace finds an older object there.
     ///
     /// Only a rename comes here, and it deletes the source afterwards: the
     /// source ETag is read before the download and recorded, so that delete
@@ -3936,6 +3939,7 @@ impl S3Provider {
         let staging = temp.map_err(ProviderError::IoError)?;
         let temp_str = staging.path().join("object").to_string_lossy().into_owned();
         let mut moved = false;
+        let mut started = std::time::Instant::now();
         let transferred = async {
             stop_before_write(observer)?;
             self.download_bound(
@@ -3958,6 +3962,7 @@ impl S3Provider {
                 }
             }
             stop_before_write(observer)?;
+            started = std::time::Instant::now();
             self.upload_carrying(&temp_str, to, None, Some(&carried))
                 .await
         }
@@ -3969,28 +3974,30 @@ impl S3Provider {
             )));
         }
         transferred?;
+        let mut source = RemoteEntry::file(from_key.clone(), from.to_string(), source_size);
+        if let Some(md5) = etag_to_md5(&etag, opaque) {
+            source.metadata.insert("md5".to_string(), md5);
+        }
+        source
+            .metadata
+            .insert("etag".to_string(), etag.trim_matches('"').to_string());
+        self.confirm_copy_made(
+            to.trim_start_matches('/'),
+            source_size,
+            Some(&source),
+            started,
+            "the answer to an upload does not prove it",
+        )
+        .await?;
         // From here the destination exists: a failure says so.
-        let shown_to = shown_path(to, &self.sent_secrets());
         if !tags.is_empty() {
+            let shown_to = shown_path(to, &self.sent_secrets());
             self.set_object_tags(to, &tags).await.map_err(|e| {
                 ProviderError::Other(format!(
                     "{shown} was copied to {shown_to}, but its tags were not ({e}): the source \
                      is kept, so the object now exists under both names"
                 ))
             })?;
-        }
-        let copied = self.stat(to).await.map_err(|e| {
-            ProviderError::Other(format!(
-                "{shown} was copied to {shown_to}, but the copy could not be checked ({e}): the \
-                 source is kept, so the object may now exist under both names"
-            ))
-        })?;
-        if copied.size != source_size {
-            return Err(ProviderError::TransferFailed(format!(
-                "the copy of {shown} at {shown_to} has {} bytes where the source has \
-                 {source_size}: the source is kept, and the copy is still there",
-                copied.size
-            )));
         }
         self.marker_source_validations.insert(
             from_key.clone(),
@@ -4458,12 +4465,14 @@ impl S3Provider {
 
     /// Settle a copy whose 2xx answer does not say that it was made
     /// ([`CopyDone::Unconfirmed`]): some servers answer an empty body to a
-    /// copy that is there. The destination is read, and it counts as the copy
-    /// only when [`shows_a_new_copy`] says so: an object that was already
-    /// there proves nothing. Anything else is an error, so a rename never
-    /// deletes its source on it. `started` is the moment before the copy was
-    /// asked, `size` is that of the source, and `source` its HEAD when its
-    /// ETag can be that of the copy (a copy made in parts gets another).
+    /// copy that is there. A copy by transfer always comes here, since the
+    /// answer to an upload names no copy. The destination is read, and it
+    /// counts as the copy only when [`shows_a_new_copy`] says so: an object
+    /// that was already there proves nothing. Anything else is an error, so a
+    /// rename never deletes its source on it. `started` is the moment before
+    /// the copy was asked, `size` is that of the source, and `source` its HEAD
+    /// when its ETag can be that of the copy (a copy made in parts gets
+    /// another).
     async fn confirm_copy_made(
         &self,
         to_key: &str,
@@ -19799,7 +19808,14 @@ mod tests {
                 vec![],
                 "<Tagging><TagSet><Tag><Key>team</Key><Value>blue</Value></Tag></TagSet></Tagging>",
             ),
-            "HEAD dst.bin" => (200, vec![("content-length", "5"), ("etag", "\"x\"")], ""),
+            "HEAD dst.bin" => (
+                200,
+                vec![
+                    ("content-length", "5"),
+                    ("etag", "\"5d41402abc4b2a76b9719d911017c592\""),
+                ],
+                "",
+            ),
             _ => (200, vec![], ""),
         })
         .await;
@@ -19847,7 +19863,14 @@ mod tests {
                 "<Tagging>\n <TagSet>\n <Tag><Key> team </Key><Value> a &amp; b </Value></Tag>\n \
                  <Tag><Key>empty</Key><Value/></Tag>\n </TagSet></Tagging>",
             ),
-            "HEAD dst.md" => (200, vec![("content-length", "5"), ("etag", "\"x\"")], ""),
+            "HEAD dst.md" => (
+                200,
+                vec![
+                    ("content-length", "5"),
+                    ("etag", "\"5d41402abc4b2a76b9719d911017c592\""),
+                ],
+                "",
+            ),
             _ => (200, vec![], ""),
         })
         .await;
@@ -19865,6 +19888,162 @@ mod tests {
             "<Tag><Key>empty</Key><Value></Value></Tag>",
         ] {
             assert!(written.body.contains(tag), "{tag}: {}", written.body);
+        }
+    }
+
+    /// A replace on a server without CopyObject, over a file of the size of
+    /// the source: the source ETag, then the ETag and the age in seconds of
+    /// what each HEAD of the destination finds after the upload (the last one
+    /// repeats). The 200 of the PUT carries `answer`. Returns the outcome and
+    /// the requests.
+    async fn replace_by_transfer(
+        source: &'static str,
+        answer: &'static str,
+        found: &'static [(&'static str, i64)],
+    ) -> (Result<(), ProviderError>, Vec<String>) {
+        let written = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let deleted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let lines: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+        let log = Arc::clone(&lines);
+        let app =
+            axum::Router::new().fallback(axum::routing::any(move |req: axum::extract::Request| {
+                use std::sync::atomic::Ordering;
+                let method = req.method().to_string();
+                let uri = req.uri().to_string();
+                let key = uri
+                    .trim_start_matches("/test-bucket")
+                    .trim_start_matches('/')
+                    .to_string();
+                let line = format!("{method} {key}");
+                log.lock().unwrap().push(line.clone());
+                let reply = axum::http::Response::builder();
+                let object = |etag: &str, age: i64| {
+                    let modified = Utc::now() - chrono::Duration::seconds(age);
+                    axum::http::Response::builder()
+                        .header("ETag", etag)
+                        .header("Content-Length", "5")
+                        .header("x-amz-tagging-count", "1")
+                        .header(
+                            "Last-Modified",
+                            modified.format("%a, %d %b %Y %H:%M:%S GMT").to_string(),
+                        )
+                };
+                let response = match line.as_str() {
+                    "HEAD src.md" | "GET src.md" if deleted.load(Ordering::SeqCst) => {
+                        reply.status(404).body(String::new())
+                    }
+                    "HEAD src.md" => object(source, 86400).body(String::new()),
+                    "GET src.md" => object(source, 86400).body("hello".to_string()),
+                    "GET src.md?tagging=" => reply.body(
+                        "<Tagging><TagSet><Tag><Key>team</Key><Value>blue</Value></Tag></TagSet>\
+                         </Tagging>"
+                            .to_string(),
+                    ),
+                    "PUT dst.md" => {
+                        written.store(true, Ordering::SeqCst);
+                        reply.body(answer.to_string())
+                    }
+                    "HEAD dst.md" if written.load(Ordering::SeqCst) => {
+                        let read = reads.fetch_add(1, Ordering::SeqCst);
+                        let (etag, age) = found[read.min(found.len() - 1)];
+                        object(etag, age).body(String::new())
+                    }
+                    "HEAD dst.md" => object(found[0].0, 86400).body(String::new()),
+                    "DELETE src.md" => {
+                        deleted.store(true, Ordering::SeqCst);
+                        reply.status(204).body(String::new())
+                    }
+                    // The one listing that finds a key: the file to replace.
+                    _ if key.split(['?', '&']).any(|part| part == "prefix=dst.md") => reply.body(
+                        "<ListBucketResult><IsTruncated>false</IsTruncated><Contents>\
+                         <Key>dst.md</Key><Size>5</Size></Contents></ListBucketResult>"
+                            .to_string(),
+                    ),
+                    _ if method == "GET" => reply.body(
+                        "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>"
+                            .to_string(),
+                    ),
+                    _ => reply.body(String::new()),
+                }
+                .unwrap();
+                async move {
+                    let _ = axum::body::to_bytes(req.into_body(), 1 << 20).await;
+                    response
+                }
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let mut provider = make_provider(Some(&format!("http://{addr}")));
+        provider.connected = true;
+        provider.force_vendor_limits = Some(super::super::s3_vendor_limits::S3VendorLimits {
+            server_copy: false,
+            ..super::super::s3_vendor_limits::S3_SPEC_LIMITS
+        });
+        let outcome = provider.replace("/src.md", "/dst.md").await;
+        server.abort();
+        let lines = lines.lock().unwrap().clone();
+        (outcome, lines)
+    }
+
+    const HELLO_MD5: &str = "\"5d41402abc4b2a76b9719d911017c592\"";
+    const OTHER_MD5: &str = "\"7d793037a0760186574b0282f2f435e7\"";
+    const NOT_STORED: &str =
+        "<Error xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Code>InternalError</Code></Error>";
+
+    /// A 200 to the upload of a replace that stored nothing: the older file at
+    /// the destination has the size of the source, but another MD5, or the
+    /// date of yesterday when the source ETag is no MD5. The source, the only
+    /// copy, is kept, and its tags are not written to the older file.
+    #[tokio::test]
+    async fn a_replace_by_transfer_that_was_not_stored_keeps_its_source() {
+        for (source, old) in [
+            // The older file is fresh: only its MD5 tells it apart.
+            (HELLO_MD5, &[(OTHER_MD5, 0)]),
+            (
+                "\"0f343b0931126a20f133d67c2b018a3b-3\"",
+                &[(OTHER_MD5, 86400)],
+            ),
+        ] {
+            let (replaced, log) = replace_by_transfer(source, NOT_STORED, old).await;
+            assert!(log.iter().any(|l| l == "PUT dst.md"), "{source}: {log:?}");
+            let message = replaced.expect_err(source).to_string();
+            assert!(message.contains("was not deleted"), "{source}: {message}");
+            for sent in ["DELETE", "PUT dst.md?tagging"] {
+                assert!(
+                    !log.iter().any(|l| l.starts_with(sent)),
+                    "{source}: {sent} was sent: {log:?}"
+                );
+            }
+        }
+    }
+
+    /// A replace that was stored deletes its source: the copy has the ETag of
+    /// the source, or another one (uploaded in parts) and a new date, or shows
+    /// only at the second read. The tags follow the read that proves it.
+    #[tokio::test]
+    async fn a_replace_by_transfer_that_was_stored_deletes_its_source() {
+        const PARTS: &str = "\"0f343b0931126a20f133d67c2b018a3b-3\"";
+        let cases: [(&str, &'static [(&'static str, i64)], usize); 3] = [
+            // An old date: only the ETag proves this one.
+            ("the same ETag", &[(HELLO_MD5, 86400)], 1),
+            ("in parts", &[(PARTS, 0)], 1),
+            (
+                "at the second read",
+                &[(OTHER_MD5, 86400), (HELLO_MD5, 0)],
+                2,
+            ),
+        ];
+        for (case, found, reads) in cases {
+            let (replaced, log) = replace_by_transfer(HELLO_MD5, "", found).await;
+            assert!(replaced.is_ok(), "{case}: {replaced:?}");
+            assert!(log.iter().any(|l| l == "DELETE src.md"), "{case}: {log:?}");
+            let at = |line: &str| log.iter().position(|l| l.starts_with(line));
+            let (put, tagged) = (at("PUT dst.md").unwrap(), at("PUT dst.md?tagging"));
+            let tagged = tagged.unwrap_or_else(|| panic!("{case}: no tags: {log:?}"));
+            let read = log[put..tagged].iter().filter(|l| *l == "HEAD dst.md");
+            assert_eq!(read.count(), reads, "{case}: {log:?}");
         }
     }
 
