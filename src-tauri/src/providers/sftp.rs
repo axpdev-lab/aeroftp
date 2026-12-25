@@ -3519,18 +3519,19 @@ impl StorageProvider for SftpProvider {
                     {
                         remote_entry.link_target = Some(target);
                     }
-                    // Follow the symlink to determine the real type (file vs directory)
-                    // metadata() follows symlinks, unlike symlink_metadata()
+                    // Type, size and date are the target's, read as `stat`
+                    // reads them: metadata() follows the link. The link's own
+                    // date here made a synced file look changed as soon as
+                    // `stat` was asked. A target that cannot be read leaves
+                    // what the link says of itself.
                     if let Ok(target_meta) =
                         until_sftp_ends(&sftp.ended, sftp.metadata(&entry_path)).await
                     {
-                        if let Some(target_perms) = target_meta.permissions {
-                            remote_entry.is_dir = (target_perms & 0o170000) == 0o040000;
-                        }
-                        // Update size from target if available
-                        if let Some(target_size) = target_meta.size {
-                            remote_entry.size = target_size;
-                        }
+                        let target =
+                            Self::metadata_to_entry(name.clone(), entry_path.clone(), &target_meta);
+                        remote_entry.is_dir = target.is_dir;
+                        remote_entry.size = target.size;
+                        remote_entry.modified = target.modified;
                     }
                 }
 
@@ -9339,6 +9340,158 @@ mod tests {
                 id,
                 files: vec![russh_sftp::protocol::File::dummy("/elsewhere")],
             })
+        }
+    }
+
+    /// An SFTP server whose root holds one link, `/link`, dated
+    /// [`LINK_MTIME`]. STAT answers `target`, the file it leads to, or, with
+    /// `None`, that there is none.
+    struct DatedLinkServer {
+        target: Option<russh_sftp::protocol::FileAttributes>,
+        listed: bool,
+    }
+
+    const LINK_MTIME: u32 = 1_759_900_000;
+
+    impl DatedLinkServer {
+        fn link() -> russh_sftp::protocol::FileAttributes {
+            russh_sftp::protocol::FileAttributes {
+                size: Some(6),
+                permissions: Some(0o120777),
+                atime: Some(LINK_MTIME),
+                mtime: Some(LINK_MTIME),
+                ..Default::default()
+            }
+        }
+    }
+
+    impl russh_sftp::server::Handler for DatedLinkServer {
+        type Error = russh_sftp::protocol::StatusCode;
+
+        fn unimplemented(&self) -> Self::Error {
+            russh_sftp::protocol::StatusCode::OpUnsupported
+        }
+
+        async fn opendir(
+            &mut self,
+            id: u32,
+            path: russh_sftp::protocol::SftpString,
+        ) -> Result<russh_sftp::protocol::Handle, Self::Error> {
+            self.listed = false;
+            Ok(russh_sftp::protocol::Handle {
+                id,
+                handle: path.into(),
+            })
+        }
+
+        async fn readdir(
+            &mut self,
+            id: u32,
+            _handle: russh_sftp::protocol::SftpHandle,
+        ) -> Result<russh_sftp::protocol::Name, Self::Error> {
+            if std::mem::replace(&mut self.listed, true) {
+                return Err(russh_sftp::protocol::StatusCode::Eof);
+            }
+            Ok(russh_sftp::protocol::Name {
+                id,
+                files: vec![russh_sftp::protocol::File::new("link", Self::link())],
+            })
+        }
+
+        async fn close(
+            &mut self,
+            id: u32,
+            _handle: russh_sftp::protocol::SftpHandle,
+        ) -> Result<russh_sftp::protocol::Status, Self::Error> {
+            Ok(GoingAwayServer::ok(id))
+        }
+
+        async fn stat(
+            &mut self,
+            id: u32,
+            _path: russh_sftp::protocol::SftpString,
+        ) -> Result<russh_sftp::protocol::Attrs, Self::Error> {
+            let attrs = self
+                .target
+                .clone()
+                .ok_or(russh_sftp::protocol::StatusCode::NoSuchFile)?;
+            Ok(russh_sftp::protocol::Attrs { id, attrs })
+        }
+
+        async fn lstat(
+            &mut self,
+            id: u32,
+            _path: russh_sftp::protocol::SftpString,
+        ) -> Result<russh_sftp::protocol::Attrs, Self::Error> {
+            Ok(russh_sftp::protocol::Attrs {
+                id,
+                attrs: Self::link(),
+            })
+        }
+
+        async fn readlink(
+            &mut self,
+            id: u32,
+            _path: russh_sftp::protocol::SftpString,
+        ) -> Result<russh_sftp::protocol::Name, Self::Error> {
+            Ok(russh_sftp::protocol::Name {
+                id,
+                files: vec![russh_sftp::protocol::File::dummy("target")],
+            })
+        }
+    }
+
+    /// The same path has the same size and date in a listing and in `stat`,
+    /// a link to a file included: AeroCloud records the listing's date and
+    /// asks `stat` later, and with the link's own date in the first it sent
+    /// files nobody had changed back to the server. A target the server gives
+    /// no date for has none in either; only a link that leads nowhere lists
+    /// with its own.
+    #[tokio::test]
+    async fn a_link_to_a_file_has_one_size_and_date_in_list_and_stat() {
+        const TARGET_MTIME: u32 = 1_759_400_000;
+        let file = |mtime: Option<u32>| russh_sftp::protocol::FileAttributes {
+            size: Some(12_345),
+            permissions: Some(0o100644),
+            atime: mtime,
+            mtime,
+            ..Default::default()
+        };
+        let date = |mtime: u32| {
+            SftpProvider::metadata_to_entry(String::new(), String::new(), &file(Some(mtime)))
+                .modified
+        };
+        for (target, size, modified) in [
+            (Some(file(Some(TARGET_MTIME))), 12_345, date(TARGET_MTIME)),
+            (Some(file(None)), 12_345, None),
+            (None, 6, date(LINK_MTIME)),
+        ] {
+            let leads_somewhere = target.is_some();
+            let (client, server) = tokio::io::duplex(1 << 16);
+            russh_sftp::server::run(
+                server,
+                DatedLinkServer {
+                    target,
+                    listed: false,
+                },
+            )
+            .await;
+            let mut provider = provider_without_a_session();
+            provider.sftp = Some(SftpChannel::open(client).await.expect("sftp init"));
+            let listed = provider.list("/").await.expect("list");
+            assert_eq!(listed.len(), 1);
+            assert!(listed[0].is_symlink && !listed[0].is_dir);
+            assert_eq!(
+                (listed[0].size, listed[0].modified.clone()),
+                (size, modified)
+            );
+            if leads_somewhere {
+                let read = provider.stat("/link").await.expect("stat");
+                assert_eq!(
+                    (listed[0].size, &listed[0].modified),
+                    (read.size, &read.modified)
+                );
+            }
         }
     }
 

@@ -812,6 +812,11 @@ async fn a_symlink_reports_its_file_and_a_read_to_memory_keeps_its_cap() {
     // `size` follows a link, as SFTP's stat does: the file, not the link.
     std::fs::write(r.join("target it's.bin"), pattern(12_345)).unwrap();
     std::os::unix::fs::symlink("target it's.bin", r.join("link")).unwrap();
+    // The link and its file have different dates.
+    let day = |secs| filetime::FileTime::from_unix_time(secs, 0);
+    filetime::set_file_mtime(r.join("target it's.bin"), day(1_759_400_000)).unwrap();
+    filetime::set_symlink_file_times(r.join("link"), day(1_759_900_000), day(1_759_900_000))
+        .unwrap();
     assert_eq!(p.size("link").await.unwrap(), 12_345);
     let target = p.stat("target it's.bin").await.unwrap();
     let link_stat = p.stat("link").await.unwrap();
@@ -820,7 +825,7 @@ async fn a_symlink_reports_its_file_and_a_read_to_memory_keeps_its_cap() {
     assert_eq!(link_stat.modified, target.modified);
     assert_eq!(link_stat.link_target.as_deref(), Some("target it's.bin"));
 
-    // And a listing gives a link the size and kind of what it points to,
+    // And a listing gives a link the size, date and kind of what it points to,
     // as SFTP's does; a link whose target cannot be read (dangling, looping,
     // through a file, behind a folder the user cannot search) keeps its own,
     // and the folder still lists.
@@ -841,6 +846,10 @@ async fn a_symlink_reports_its_file_and_a_read_to_memory_keeps_its_cap() {
     let link = named("link");
     assert!(link.is_symlink && !link.is_dir);
     assert_eq!(link.size, 12_345, "a link lists with its own length");
+    assert_eq!(
+        link.modified, link_stat.modified,
+        "a link lists with its own date"
+    );
     assert!(named("to dir").is_dir);
     let dir_stat = p.stat("to dir").await.unwrap();
     let target_dir = p.stat("a dir").await.unwrap();
@@ -865,6 +874,7 @@ async fn a_symlink_reports_its_file_and_a_read_to_memory_keeps_its_cap() {
     let dangling = named("dangling");
     assert!(dangling.is_symlink && !dangling.is_dir);
     assert_eq!(dangling.size, "nowhere".len() as u64);
+    assert_eq!(dangling.modified, dangling_stat.modified);
     for (name, target) in [
         ("looping", "looping"),
         ("through a file", "target it's.bin/x"),

@@ -21375,6 +21375,63 @@ pub(crate) mod baseline_tests {
         });
     }
 
+    /// The first cycle after the update that lists a link to a file with the
+    /// date of the file: the index still has the link's own, later date. A
+    /// file untouched here is downloaded once more, and the cycle after finds
+    /// nothing to do. One edited here meanwhile is a conflict, and both copies
+    /// stay as they are.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_link_listed_with_its_old_date_is_settled_once() {
+        with_scratch_index(async {
+            let file_date = DateTime::<Utc>::from_timestamp(1_759_400_000, 0).unwrap();
+            let link_date = DateTime::<Utc>::from_timestamp(1_759_900_000, 0).unwrap();
+            for edited in [false, true] {
+                let local = tempfile::tempdir().unwrap();
+                let here = local.path().join("cert.pem");
+                let there = format!("{GONE_REMOTE}/cert.pem");
+                let config = || CloudConfig {
+                    conflict_strategy: ConflictStrategy::AskUser,
+                    ..setup_config(local.path(), Some("one"))
+                };
+                let local_date =
+                    || DateTime::<Utc>::from(std::fs::metadata(&here).unwrap().modified().unwrap());
+                let mut provider = MemoryProvider::default();
+                provider.put_at(&there, b"certificate", file_date);
+                provider
+                    .list_time_overrides
+                    .insert(there.clone(), link_date.to_rfc3339());
+                let before = full_cycle(&mut provider, config()).await;
+                assert!(before.errors.is_empty(), "{:?}", before.errors);
+                assert_eq!(before.downloaded, 1);
+                assert_eq!(local_date(), link_date);
+
+                // The update.
+                provider.list_time_overrides.clear();
+                if edited {
+                    std::fs::write(&here, b"edited here").unwrap();
+                }
+                let first = full_cycle(&mut provider, config()).await;
+                assert!(first.errors.is_empty(), "{:?}", first.errors);
+                assert_eq!((first.uploaded, first.deleted), (0, 0));
+                assert_eq!(provider.stored[&there].0, b"certificate");
+                if edited {
+                    assert_eq!((first.downloaded, first.conflicts), (0, 1));
+                    assert_eq!(std::fs::read(&here).unwrap(), b"edited here");
+                    continue;
+                }
+                assert_eq!((first.downloaded, first.conflicts), (1, 0));
+                assert_eq!(local_date(), file_date);
+                let second = full_cycle(&mut provider, config()).await;
+                assert!(second.errors.is_empty(), "{:?}", second.errors);
+                assert_eq!(
+                    (second.uploaded, second.downloaded, second.conflicts),
+                    (0, 0, 0)
+                );
+            }
+        });
+    }
+
     /// The match is strict: an older app version drops the setup from the file
     /// it saves, so one side without it is another setup, not any setup.
     #[cfg(target_os = "linux")]
