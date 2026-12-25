@@ -161,11 +161,15 @@ impl CopyStaging {
     fn new(root: &std::path::Path) -> std::io::Result<Self> {
         for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
             let name = entry.file_name();
+            let lock = entry.path().join(COPY_STAGING_LOCK);
+            // Only a real file is opened: the temporary folder can be shared,
+            // and opening a pipe someone left there would never return.
             if name.to_string_lossy().starts_with(COPY_STAGING_PREFIX)
                 && entry.file_type().is_ok_and(|kind| kind.is_dir())
+                && lock.symlink_metadata().is_ok_and(|meta| meta.is_file())
                 && std::fs::File::options()
                     .write(true)
-                    .open(entry.path().join(COPY_STAGING_LOCK))
+                    .open(&lock)
                     .is_ok_and(|lock| lock.try_lock().is_ok())
             {
                 let _ = std::fs::remove_dir_all(entry.path());
@@ -20257,8 +20261,17 @@ mod tests {
         let killed = folder("aeroftp-copy-killed", true);
         let unproven = folder("aeroftp-copy-unproven", false);
         let other = folder("another-program", true);
+        #[cfg(unix)]
+        let linked = {
+            let path = folder("aeroftp-copy-linked", false);
+            let lock = path.join(COPY_STAGING_LOCK);
+            std::os::unix::fs::symlink(other.join(COPY_STAGING_LOCK), lock).unwrap();
+            path
+        };
 
         let next = CopyStaging::new(root.path()).unwrap();
+        #[cfg(unix)]
+        assert!(linked.join("object").exists());
         assert!(!killed.exists());
         assert!(running.dir.path().join("object").exists());
         assert!(unproven.join("object").exists());
