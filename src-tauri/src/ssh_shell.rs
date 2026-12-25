@@ -12,6 +12,7 @@ use crate::providers::sftp::{ssh_login_over, SshHandler};
 use crate::providers::types::SftpConfig;
 use russh::client::{self, Config, Handle, Handler, Msg};
 use russh::{Channel, ChannelMsg, ChannelReadHalf, ChannelWriteHalf};
+use secrecy::ExposeSecret;
 use std::collections::HashMap;
 use std::future::Future;
 use std::io;
@@ -348,7 +349,13 @@ async fn connect_shell(config: &SftpConfig) -> Result<OpenedShell, String> {
 
     // A refusal is this command's error, not an event of a session that never
     // came to be.
-    let answered = await_shell(&mut channel, SHELL_REPLY_LIMIT).await?;
+    let sent: Vec<String> = config
+        .password
+        .iter()
+        .chain(&config.key_passphrase)
+        .map(|secret| secret.expose_secret().to_string())
+        .collect();
+    let answered = await_shell(&mut channel, SHELL_REPLY_LIMIT, &sent).await?;
     opening.done();
 
     Ok((handle, channel, answered))
@@ -423,20 +430,31 @@ impl OwedAnswers {
 
 /// [`SHELL_REFUSED`] with what the server wrote before it, which is often the
 /// reason ("This service allows sftp connections only."), on one line, without
-/// control characters and cut to a length an error message can hold.
-fn refusal_with_reason(early: &[ChannelMsg]) -> String {
+/// control characters and cut to a length an error message can hold. A server
+/// can repeat the login: a value of `sent` in it is cut out, before anything
+/// is shortened, or the whole text is left out when it is too short to cut.
+fn refusal_with_reason(early: &[ChannelMsg], sent: &[String]) -> String {
     const LIMIT: usize = 300;
+    fn one_line(text: &str) -> String {
+        text.split(|c: char| c.is_whitespace() || c.is_control())
+            .filter(|word| !word.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
     let mut said = Vec::new();
+    // All of it: `await_shell` bounds it at `EARLY_OUTPUT_LIMIT`, and a cut
+    // here could leave the first half of a password.
     for msg in early {
         if let ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. } = msg {
-            said.extend(data.iter().take(4 * LIMIT - said.len().min(4 * LIMIT)));
+            said.extend_from_slice(data);
         }
     }
-    let said: String = String::from_utf8_lossy(&said)
-        .split(|c: char| c.is_whitespace() || c.is_control())
-        .filter(|word| !word.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ")
+    // Looked for as sent, then as one line joins it (`pass\0word` or a line
+    // break inside it would else hide it from the first pass).
+    let joined: Vec<String> = sent.iter().map(|value| one_line(value)).collect();
+    let said: String = crate::providers::without_sent_values(&String::from_utf8_lossy(&said), sent)
+        .and_then(|text| crate::providers::without_sent_values(&one_line(&text), &joined))
+        .unwrap_or_default()
         .chars()
         .take(LIMIT)
         .collect();
@@ -449,10 +467,12 @@ fn refusal_with_reason(early: &[ChannelMsg]) -> String {
 /// Wait for the server's answers to the PTY and the shell request, and
 /// return what it sent before them, for the reader to show, with the answers
 /// not given within `limit`, for the reader to watch for. More output than
-/// [`EARLY_OUTPUT_LIMIT`] before the answers is an error.
+/// [`EARLY_OUTPUT_LIMIT`] before the answers is an error. `sent` holds the
+/// secrets of the login, which a refusal must not repeat.
 async fn await_shell(
     channel: &mut Channel<Msg>,
     limit: Duration,
+    sent: &[String],
 ) -> Result<(Vec<ChannelMsg>, OwedAnswers), String> {
     let mut early = Vec::new();
     let mut early_size = 0;
@@ -469,7 +489,7 @@ async fn await_shell(
             Some(ChannelMsg::Eof | ChannelMsg::Close) | None => {
                 return Err("The server closed the channel without opening a shell".to_string())
             }
-            Some(msg) if owed.refuses_shell(&msg) => return Err(refusal_with_reason(&early)),
+            Some(msg) if owed.refuses_shell(&msg) => return Err(refusal_with_reason(&early, sent)),
             Some(msg) => {
                 if let ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. } = &msg {
                     // With the message itself, so that a flood of tiny ones
@@ -858,7 +878,7 @@ mod tests {
     async fn a_refused_shell_is_an_error_with_or_without_a_pty() {
         for pty in [true, false] {
             let (_client, mut channel) = requested(Answers::new(Some(pty), Some(false))).await;
-            let error = await_shell(&mut channel, PLENTY).await.err();
+            let error = await_shell(&mut channel, PLENTY, &[]).await.err();
             // The test server writes "motd" before it answers.
             assert_eq!(error, Some(format!("{SHELL_REFUSED}: motd")));
         }
@@ -869,13 +889,40 @@ mod tests {
         let data = |text: &str| ChannelMsg::Data {
             data: text.as_bytes().to_vec().into(),
         };
-        assert_eq!(refusal_with_reason(&[]), SHELL_REFUSED);
+        assert_eq!(refusal_with_reason(&[], &[]), SHELL_REFUSED);
         assert_eq!(
-            refusal_with_reason(&[data("This service\x07 allows\r\n"), data("sftp only.\n")]),
+            refusal_with_reason(
+                &[data("This service\x07 allows\r\n"), data("sftp only.\n")],
+                &[]
+            ),
             format!("{SHELL_REFUSED}: This service allows sftp only.")
         );
-        let long = refusal_with_reason(&[data(&"x".repeat(9000)), data("y")]);
+        let long = refusal_with_reason(&[data(&"x".repeat(9000)), data("y")], &[]);
         assert_eq!(long.len(), SHELL_REFUSED.len() + 2 + 300);
+    }
+
+    /// A server that repeats the login password in its refusal: the reason is
+    /// shown without it, split over two messages or at the cut included, and
+    /// a password too short to cut out hides the reason.
+    #[test]
+    fn a_refusal_never_repeats_the_login_secrets() {
+        let data = |text: &str| ChannelMsg::Data {
+            data: text.as_bytes().to_vec().into(),
+        };
+        let sent = ["correct horse".to_string(), "key-passphrase".to_string()];
+        let error = refusal_with_reason(
+            &[data("denied for correct ho"), data("rse / key-passphrase")],
+            &sent,
+        );
+        assert_eq!(
+            error,
+            format!("{SHELL_REFUSED}: denied for [REDACTED] / [REDACTED]")
+        );
+        let at_the_cut = format!("{}correct horse", "x ".repeat(147));
+        let error = refusal_with_reason(&[data(&at_the_cut)], &sent);
+        assert!(!error.contains("corr"), "{error}");
+        let error = refusal_with_reason(&[data("no shell for pw")], &["pw".to_string()]);
+        assert_eq!(error, SHELL_REFUSED);
     }
 
     /// A shell without a PTY is usable, and a server that leaves a request
@@ -888,7 +935,7 @@ mod tests {
             (Some(true), None, SHORT, 1),
         ] {
             let (_client, mut channel) = requested(Answers::new(pty, shell)).await;
-            let (_, owed) = await_shell(&mut channel, limit).await.unwrap();
+            let (_, owed) = await_shell(&mut channel, limit, &[]).await.unwrap();
             assert_eq!(owed.left, still_owed, "{pty:?} {shell:?}");
             assert!(!owed.leaves_shell_in_doubt(), "{pty:?} {shell:?}");
         }
@@ -904,7 +951,7 @@ mod tests {
             ..Answers::new(Some(true), shell)
         };
         let (_client, mut channel) = requested(flooded(EARLY_OUTPUT_LIMIT + 1, None)).await;
-        let error = tokio::time::timeout(PLENTY, await_shell(&mut channel, PLENTY * 2))
+        let error = tokio::time::timeout(PLENTY, await_shell(&mut channel, PLENTY * 2, &[]))
             .await
             .expect("must not wait for the answer")
             .err()
@@ -912,7 +959,7 @@ mod tests {
         assert!(error.contains("too much output"), "{error}");
 
         let (_client, mut channel) = requested(flooded(EARLY_OUTPUT_LIMIT / 2, Some(false))).await;
-        let error = await_shell(&mut channel, PLENTY).await.err().unwrap();
+        let error = await_shell(&mut channel, PLENTY, &[]).await.err().unwrap();
         assert!(error.starts_with(SHELL_REFUSED), "{error}");
     }
 
@@ -931,7 +978,7 @@ mod tests {
                         ..Answers::new(Some(true), shell)
                     })
                     .await;
-                    await_shell(&mut channel, PLENTY).await.map(|_| ())
+                    await_shell(&mut channel, PLENTY, &[]).await.map(|_| ())
                 };
                 let ((), place) = open_in_place(&state, id, PLENTY, open).await?;
                 Ok::<_, String>(place)
@@ -1111,7 +1158,7 @@ mod tests {
             ..Answers::new(Some(true), Some(true))
         })
         .await;
-        let answered = await_shell(&mut channel, PLENTY).await.unwrap();
+        let answered = await_shell(&mut channel, PLENTY, &[]).await.unwrap();
         let (ready, on_ready) = oneshot::channel();
         let (shown_tx, mut shown) = tokio::sync::mpsc::unbounded_channel();
         let (output, _input) = channel.split();
@@ -1143,7 +1190,7 @@ mod tests {
             ..Answers::new(Some(true), Some(false))
         })
         .await;
-        let answered = await_shell(&mut channel, SHORT).await.unwrap();
+        let answered = await_shell(&mut channel, SHORT, &[]).await.unwrap();
         let (_ready, on_ready) = oneshot::channel();
         let mut all = String::new();
         let (output, _input) = channel.split();
@@ -1164,7 +1211,7 @@ mod tests {
     async fn a_refusal_with_the_other_answer_missing_is_reported() {
         for (pty, shell) in [(None, Some(false)), (Some(false), None)] {
             let (_client, mut channel) = requested(Answers::new(pty, shell)).await;
-            let answered = await_shell(&mut channel, SHORT).await.unwrap();
+            let answered = await_shell(&mut channel, SHORT, &[]).await.unwrap();
             let (shown_tx, mut shown) = tokio::sync::mpsc::unbounded_channel();
             let (ready, on_ready) = oneshot::channel();
             ready.send(()).unwrap();
@@ -1199,7 +1246,7 @@ mod tests {
                 ..Answers::new(Some(false), shell)
             })
             .await;
-            let answered = await_shell(&mut channel, SHORT).await.unwrap();
+            let answered = await_shell(&mut channel, SHORT, &[]).await.unwrap();
             assert_eq!(answered.1.left, 2, "both answers are late");
             let (shown_tx, mut shown) = tokio::sync::mpsc::unbounded_channel();
             let (ready, on_ready) = oneshot::channel();
@@ -1227,7 +1274,7 @@ mod tests {
     #[tokio::test]
     async fn the_remote_terminal_is_resized_while_it_is_read() {
         let (_client, mut channel) = requested(Answers::new(Some(true), Some(true))).await;
-        let answered = await_shell(&mut channel, PLENTY).await.unwrap();
+        let answered = await_shell(&mut channel, PLENTY, &[]).await.unwrap();
         let (output, input) = channel.split();
         let (ready, on_ready) = oneshot::channel();
         ready.send(()).unwrap();
