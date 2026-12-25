@@ -12,8 +12,9 @@
 use std::future::Future;
 
 tokio::task_local! {
-    /// A task the write spawns does not have it, and commits with the
-    /// provider's own message.
+    /// A task spawned inside the write does not have it, and commits with the
+    /// provider's own message: what makes the write there takes [`current`]
+    /// before the spawn and calls [`with`] again inside it.
     static MESSAGE: Option<String>;
 }
 
@@ -26,11 +27,12 @@ pub(crate) async fn with<F: Future>(message: Option<&str>, write: F) -> F::Outpu
     MESSAGE.scope(message, write).await
 }
 
+/// The message of the write in progress, to hand to the task that makes it.
+pub(crate) fn current() -> Option<String> {
+    MESSAGE.try_with(Clone::clone).ok().flatten()
+}
+
 /// The message of the write in progress, else `own`.
 pub(crate) fn or_else(own: impl FnOnce() -> String) -> String {
-    MESSAGE
-        .try_with(Clone::clone)
-        .ok()
-        .flatten()
-        .unwrap_or_else(own)
+    current().unwrap_or_else(own)
 }
