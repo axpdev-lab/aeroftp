@@ -2279,7 +2279,9 @@ impl DosyaProvider {
             }
             let wait = asked_wait
                 .unwrap_or_else(|| super::http_retry::calculate_delay(attempt, &self.retry));
-            tokio::time::sleep(wait).await;
+            if super::copy_stop::stopped_during(wait).await {
+                return super::copy_stop::keep_refusal(sent);
+            }
             attempt += 1;
         }
     }
@@ -6734,6 +6736,36 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         false
+    }
+
+    /// A Stop pressed while a refused last request waits to go again, in a
+    /// copy from another server, ends the wait: it is not sent again.
+    #[tokio::test]
+    async fn a_stop_ends_the_wait_of_a_refused_last_request() {
+        use crate::providers::copy_stop::{fixture::Seen, stoppable};
+        for (size, stores) in [
+            (5, "PUT /api/upload/upl_"),
+            (1_500, "POST /api/upload/upl_"),
+        ] {
+            let (state, mut provider) = connected().await;
+            let seen = Arc::new(Seen::default());
+            let stop = Arc::clone(&seen);
+            state.lock().unwrap().on_request = Some(Arc::new(move |line, fs| {
+                if line.starts_with(stores) {
+                    stop.press_stop();
+                    fs.throttle = 1;
+                }
+            }));
+            let local = temp_with(&vec![7u8; size]);
+            let upload = provider.upload(local.path().to_str().unwrap(), "/f.bin", None);
+            let ended = stoppable(seen.as_ref(), upload).await;
+            assert!(
+                matches!(ended, Err(ProviderError::Cancelled)),
+                "{stores}: {ended:?}"
+            );
+            assert_eq!(sent(&state, stores), 1, "{:?}", log_of(&state));
+            assert!(state.lock().unwrap().files.is_empty(), "{stores}");
+        }
     }
 
     /// The checksum of the stored file is compared, in either letter case,
