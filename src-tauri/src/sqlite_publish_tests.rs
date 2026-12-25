@@ -2,9 +2,11 @@ use super::*;
 use std::cell::{Cell, RefCell};
 
 type Hook = Box<dyn FnOnce(&Path)>;
+type KeepHook = Box<dyn FnOnce() -> Result<(), String>>;
 
 thread_local! {
     static AFTER_PUBLISH: RefCell<Option<Hook>> = const { RefCell::new(None) };
+    static AFTER_KEEP: RefCell<Option<KeepHook>> = const { RefCell::new(None) };
     pub(super) static RAW_COPY_FAILS: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -17,6 +19,19 @@ pub(crate) fn after_next_publish(hook: impl FnOnce(&Path) + 'static) {
 pub(super) fn run_after_publish(live: &Path) {
     if let Some(hook) = AFTER_PUBLISH.with(|slot| slot.borrow_mut().take()) {
         hook(live);
+    }
+}
+
+/// Run `hook` once, after the next publish kept what the database holds and
+/// before it writes there. Its error stops the publish, as a full disk does.
+fn after_next_keep(hook: impl FnOnce() -> Result<(), String> + 'static) {
+    AFTER_KEEP.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(super) fn run_after_keep() -> Result<(), String> {
+    match AFTER_KEEP.with(|slot| slot.borrow_mut().take()) {
+        Some(hook) => hook(),
+        None => Ok(()),
     }
 }
 
@@ -180,6 +195,7 @@ fn a_missing_database_is_created_whatever_was_left_beside_it() {
             Before::Missing,
             "{left}"
         );
+        assert!(!b.copy.exists(), "a copy of nothing is left, {left}");
         let conn = Connection::open(&b.live).unwrap();
         assert_eq!(count(&conn, "new"), 300, "{left}");
         drop(conn);
@@ -190,8 +206,166 @@ fn a_missing_database_is_created_whatever_was_left_beside_it() {
             assert_eq!(mode & 0o777, 0o600);
         }
         put_back(&Before::Missing, &b.live).unwrap();
-        assert!(!b.live.exists());
+        assert_eq!(is_blank(&b.live), Ok(true), "{left}");
     }
+}
+
+/// A row saved after the copy was made and before the new rows went in was in
+/// neither: an import undone afterwards lost it.
+#[test]
+fn nothing_is_saved_between_the_copy_and_the_import() {
+    for mode in [WAL, NO_LOG] {
+        for page_size in [4096, 8192] {
+            let case = format!("{mode}, page {page_size}");
+            let b = bench(page_size, mode);
+            let writer = Connection::open(&b.live).unwrap();
+            writer.busy_timeout(Duration::ZERO).unwrap();
+            let writer = std::rc::Rc::new(writer);
+            let (late, seen) = (writer.clone(), std::rc::Rc::new(Cell::new(None)));
+            let saved = seen.clone();
+            after_next_keep(move || {
+                let done = late.execute("INSERT INTO t(value) VALUES ('late')", []);
+                saved.set(Some(done.is_ok()));
+                Ok(())
+            });
+            let before =
+                publish(&b.new, &b.live, &b.copy).unwrap_or_else(|e| panic!("{case}: {}", e.text));
+            let saved = seen.get().expect("setup: the hook ran");
+            assert!(!saved, "a row went in after the copy, {case}");
+            add(&writer, "after");
+            put_back(&before, &b.live).unwrap();
+            assert_eq!(count(&writer, "old"), 300, "{case}");
+        }
+    }
+}
+
+/// An app that starts while the import runs has the file open by the time the
+/// import is undone. Its file must stay the one the path names, or what it
+/// saves from then on is lost.
+#[test]
+fn putting_back_a_database_that_had_nothing_keeps_its_file() {
+    for damaged in [false, true] {
+        for truncated in [false, true] {
+            let case = format!("damaged {damaged}, log truncated {truncated}");
+            let b = bench(8192, WAL);
+            if damaged {
+                damage(&b.live, "all");
+            } else {
+                std::fs::remove_file(&b.live).unwrap();
+            }
+            let bytes = std::fs::read(&b.live).ok();
+            let before =
+                publish(&b.new, &b.live, &b.copy).unwrap_or_else(|e| panic!("{case}: {}", e.text));
+            assert_eq!(
+                before,
+                if damaged {
+                    Before::Damaged(b.copy.clone())
+                } else {
+                    Before::Missing
+                },
+                "setup"
+            );
+            let app = Connection::open(&b.live).unwrap();
+            app.execute_batch("PRAGMA journal_mode = WAL").unwrap();
+            add(&app, "in the log");
+            if truncated {
+                app.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
+                    .unwrap();
+            }
+            put_back(&before, &b.live).unwrap_or_else(|e| panic!("{case}: {e}"));
+            assert_eq!(is_blank(&b.live), Ok(true), "the import stays, {case}");
+            app.execute_batch("CREATE TABLE later(value); INSERT INTO later VALUES (1);")
+                .unwrap();
+            let saved: Result<i64, _> = Connection::open(&b.live).unwrap().query_row(
+                "SELECT count(*) FROM later",
+                [],
+                |row| row.get(0),
+            );
+            assert_eq!(saved, Ok(1), "what the app saved is lost, {case}");
+            check(&b.live).unwrap();
+            assert_eq!(std::fs::read(&b.copy).ok(), bytes, "{case}");
+        }
+    }
+}
+
+/// The disk fills up while a database that was not there is written. Whoever
+/// opened it in the meantime goes on in it, and it reads as a new one.
+#[test]
+fn a_refused_import_of_a_missing_database_leaves_an_empty_one() {
+    let b = bench(4096, WAL);
+    std::fs::remove_file(&b.live).unwrap();
+    let app = std::rc::Rc::new(RefCell::new(None));
+    let (opened, live) = (app.clone(), b.live.clone());
+    after_next_keep(move || {
+        *opened.borrow_mut() = Some(Connection::open(live).unwrap());
+        Err("disk full (test)".to_string())
+    });
+    let refused = publish(&b.new, &b.live, &b.copy).unwrap_err();
+    assert!(refused.text.contains("disk full"), "{}", refused.text);
+    assert_eq!(is_blank(&b.live), Ok(true));
+    assert!(!b.copy.exists(), "a copy of nothing is left");
+    let app = app.take().expect("setup: the hook ran");
+    app.execute_batch("PRAGMA journal_mode = WAL; CREATE TABLE later(value);")
+        .unwrap();
+    let tables: i64 = Connection::open(&b.live)
+        .unwrap()
+        .query_row("SELECT count(*) FROM sqlite_master", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(tables, 1, "what the app saved is lost");
+}
+
+/// The copy an earlier import left is all there is of what it replaced.
+#[test]
+fn a_copy_that_is_there_is_never_written_over() {
+    let b = bench(4096, WAL);
+    std::fs::write(&b.copy, b"first").unwrap();
+    let refused = publish(&b.new, &b.live, &b.copy);
+    assert_eq!(std::fs::read(&b.copy).ok().as_deref(), Some(&b"first"[..]));
+    assert!(refused.is_err());
+    assert_eq!(count(&Connection::open(&b.live).unwrap(), "old"), 300);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_linked_database_is_refused_and_its_target_stays() {
+    for what in ["whole", "damaged", "missing"] {
+        let b = bench(4096, WAL);
+        let outside = b.dir.path().join("outside.db");
+        std::fs::rename(&b.live, &outside).unwrap();
+        match what {
+            "damaged" => damage(&outside, "all"),
+            "missing" => std::fs::remove_file(&outside).unwrap(),
+            _ => {}
+        }
+        std::os::unix::fs::symlink(&outside, &b.live).unwrap();
+        let bytes = std::fs::read(&outside).ok();
+        let refused = publish(&b.new, &b.live, &b.copy).map_err(|e| e.text);
+        assert_eq!(std::fs::read(&outside).ok(), bytes, "written over, {what}");
+        let text = refused.expect_err(what);
+        assert!(text.contains("it is a link"), "{what}: {text}");
+        assert!(b.live.is_symlink(), "{what}");
+        assert!(!b.copy.exists(), "{what}");
+    }
+}
+
+/// The bytes of a damaged database can hold chats and accounts: the copy is
+/// for its owner, whatever mode the database had.
+#[cfg(unix)]
+#[test]
+fn the_copy_of_a_damaged_database_is_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let b = bench(4096, WAL);
+    std::fs::set_permissions(&b.live, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let app = Connection::open(&b.live).unwrap();
+    add(&app, "in the log");
+    damage(&b.live, "all");
+    let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    let log = sidecar(&b.live, "-wal");
+    assert_eq!((mode(&b.live), mode(&log)), (0o644, 0o644), "setup");
+    let before = publish(&b.new, &b.live, &b.copy).unwrap();
+    assert_eq!(before, Before::Damaged(b.copy.clone()), "setup");
+    assert_eq!(mode(&b.copy), 0o600);
+    assert_eq!(mode(&sidecar(&b.copy, "-wal")), 0o600, "its log");
 }
 
 /// Overwrite part of the file in place, as a bad disk or an older import did.
@@ -224,6 +398,8 @@ fn a_damaged_database_is_replaced_and_kept() {
                 });
                 damage(&b.live, what);
                 let bytes = std::fs::read(&b.live).unwrap();
+                let log = std::fs::read(sidecar(&b.live, "-wal")).ok();
+                assert_eq!(log.is_some(), open, "setup: {case}");
                 let before = publish(&b.new, &b.live, &b.copy)
                     .unwrap_or_else(|e| panic!("{case}: {}", e.text));
                 drop(app);
@@ -235,7 +411,8 @@ fn a_damaged_database_is_replaced_and_kept() {
                 );
                 if let Before::Damaged(copy) = before {
                     assert_eq!(std::fs::read(&copy).unwrap(), bytes, "{case}");
-                    assert_eq!(sidecar(&copy, "-wal").is_file(), open, "{case}");
+                    let kept = std::fs::read(sidecar(&copy, "-wal")).ok();
+                    assert!(kept == log, "the log is not the one kept, {case}");
                 } else {
                     assert!(open || what == "body", "{case}: {before:?}");
                 }

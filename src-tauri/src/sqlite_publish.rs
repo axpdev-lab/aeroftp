@@ -6,7 +6,8 @@
 //! good, and a connection opened earlier keeps writing to the file that lost
 //! its name. Here the new contents go in through SQLite's backup API: one
 //! transaction under SQLite's own locks, after which every connection reads
-//! them. A copy that is refused or interrupted leaves what was there.
+//! them. A copy that is refused or interrupted leaves what was there. For the same
+//! reason a database in its place is never removed, only emptied.
 
 use rusqlite::backup::{Backup, StepResult};
 use rusqlite::config::DbConfig;
@@ -61,6 +62,9 @@ impl CopyError {
         let text = format!("{what}: {error}");
         match error.sqlite_error_code() {
             Some(ErrorCode::NotADatabase | ErrorCode::DatabaseCorrupt) => Self::Damaged(text),
+            Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked) => {
+                Self::Other(format!("{what}: the database is in use"))
+            }
             _ => Self::Other(text),
         }
     }
@@ -87,7 +91,12 @@ pub(crate) fn check(db: &Path) -> Result<(), String> {
     }
 }
 
+/// A link is refused: SQLite would follow it and write outside the folder.
 fn open_existing(db: &Path) -> Result<Connection, String> {
+    let kind = std::fs::symlink_metadata(db).map_err(|e| format!("Open {}: {e}", db.display()))?;
+    if kind.is_symlink() {
+        return Err(format!("Open {}: it is a link", db.display()));
+    }
     let conn = Connection::open_with_flags(
         db,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -98,8 +107,8 @@ fn open_existing(db: &Path) -> Result<Connection, String> {
     Ok(conn)
 }
 
-/// Create `path` empty and private when it is not there.
-fn create_private(path: &Path) -> Result<(), String> {
+/// Create `path` empty and private when it is not there, and say whether it did.
+fn create_private(path: &Path) -> Result<bool, String> {
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -108,8 +117,8 @@ fn create_private(path: &Path) -> Result<(), String> {
         options.mode(0o600);
     }
     match options.open(path) {
-        Ok(_) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
         Err(e) => Err(format!("Create {}: {e}", path.display())),
     }
 }
@@ -119,34 +128,94 @@ fn create_private(path: &Path) -> Result<(), String> {
 fn copy_db(from: &Path, to: &Path, reset: bool) -> Result<(), CopyError> {
     let source = open_existing(from).map_err(CopyError::Other)?;
     let mut target = open_existing(to).map_err(CopyError::Other)?;
+    if reset {
+        take_as_empty(&target)?;
+    }
+    copy_pages(&source, &mut target, to, None)
+}
+
+fn take_as_empty(target: &Connection) -> Result<(), CopyError> {
+    target
+        .set_db_config(DbConfig::SQLITE_DBCONFIG_RESET_DATABASE, true)
+        .map(|_| ())
+        .map_err(|e| CopyError::new("Prepare reset", e))
+}
+
+/// The copy itself, into the database at `to`. `once_locked` runs with the
+/// write lock of `target` held and nothing written yet; its error leaves
+/// `target` as it is.
+fn copy_pages(
+    source: &Connection,
+    target: &mut Connection,
+    to: &Path,
+    mut once_locked: Option<&mut dyn FnMut() -> Result<(), CopyError>>,
+) -> Result<(), CopyError> {
     // The loop below waits, for the locks of either database.
     source
         .busy_timeout(Duration::ZERO)
         .and_then(|()| target.busy_timeout(Duration::ZERO))
         .map_err(|e| CopyError::new("Prepare copy", e))?;
-    if reset {
-        target
-            .set_db_config(DbConfig::SQLITE_DBCONFIG_RESET_DATABASE, true)
-            .map_err(|e| CopyError::new("Prepare reset", e))?;
-    }
     let what = format!("Copy into {}", to.display());
-    let backup = Backup::new(&source, &mut target).map_err(|e| CopyError::new(&what, e))?;
-    let deadline = Instant::now() + BUSY_WAIT;
+    let backup = Backup::new(source, target).map_err(|e| CopyError::new(&what, e))?;
+    let mut deadline = Instant::now() + BUSY_WAIT;
     loop {
         #[cfg(not(test))]
         let pages = -1;
         #[cfg(test)]
         let pages = tests::pages_per_step();
+        // A step of no pages takes the write lock and copies nothing.
+        let pages = if once_locked.is_some() { 0 } else { pages };
         match backup.step(pages).map_err(|e| CopyError::new(&what, e))? {
             StepResult::Done => return Ok(()),
-            // Only a copy in steps, which the tests make, says More.
-            StepResult::More => {}
+            // Only that step, and a copy in steps, which the tests make, say More.
+            StepResult::More => {
+                if let Some(once_locked) = once_locked.take() {
+                    once_locked()?;
+                    deadline = Instant::now() + BUSY_WAIT;
+                }
+            }
             _ if Instant::now() >= deadline => {
                 return Err(CopyError::Other(format!("{what}: the database is in use")))
             }
             _ => std::thread::sleep(Duration::from_millis(50)),
         }
     }
+}
+
+/// Keep `live` as `copy` and write `new` over it under one write lock: a row
+/// saved between the two would be in neither, and lost if the copy goes back.
+fn keep_and_copy(new: &Path, live: &Path, copy: &Path) -> Result<(), CopyError> {
+    let source = open_existing(new).map_err(CopyError::Other)?;
+    let mut target = open_existing(live).map_err(CopyError::Other)?;
+    let what = format!("Keep {}", live.display());
+    let mode: String = target
+        .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+        .map_err(|e| CopyError::new(&what, e))?;
+    if mode == "wal" {
+        // Its readers go on beside the writer: another connection copies.
+        let mut keep = || kept_whole(copy, copy_db(live, copy, false));
+        return copy_pages(&source, &mut target, live, Some(&mut keep));
+    }
+    // Nobody reads beside this writer: it copies, and in this locking mode it
+    // holds the lock from the first transaction until it is closed.
+    target
+        .execute_batch("PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE; COMMIT;")
+        .map_err(|e| CopyError::new(&what, e))?;
+    let kept = open_existing(copy)
+        .map_err(CopyError::Other)
+        .and_then(|mut kept| copy_pages(&target, &mut kept, copy, None));
+    kept_whole(copy, kept)?;
+    copy_pages(&source, &mut target, live, None)
+}
+
+/// Nothing was written yet when the copy fails: half of one would mislead.
+fn kept_whole(copy: &Path, kept: Result<(), CopyError>) -> Result<(), CopyError> {
+    #[cfg(test)]
+    let kept = kept.and_then(|()| tests::run_after_keep().map_err(CopyError::Other));
+    if kept.is_err() {
+        let _ = remove_db(copy);
+    }
+    kept
 }
 
 /// The page size of the database at `db`, `None` for an empty one, which takes
@@ -165,30 +234,8 @@ fn page_size(db: &Path) -> Result<Option<i64>, String> {
         .map_err(|e| format!("Read the page size of {}: {e}", db.display()))
 }
 
-/// Keep what `live` holds as `copy`. A database SQLite cannot read, confirmed
-/// through a second connection, is kept as its bytes instead.
-fn keep_before(live: &Path, copy: &Path) -> Result<Before, String> {
-    if !live
-        .try_exists()
-        .map_err(|e| format!("Read {}: {e}", live.display()))?
-    {
-        return Ok(Before::Missing);
-    }
-    create_private(copy)?;
-    let kept = match copy_db(live, copy, false) {
-        Ok(()) => Ok(Before::Copy(copy.to_path_buf())),
-        Err(CopyError::Other(e)) => Err(e),
-        Err(CopyError::Damaged(e)) => keep_damaged(live, copy, &e),
-    };
-    if kept.is_err() {
-        // Nothing was written over `live`: half a copy would only mislead.
-        let _ = remove_db(copy);
-    }
-    kept
-}
-
-/// Keep the bytes of a damaged `live` and of its log, on disk before anything
-/// else is written.
+/// Keep the bytes of a `live` SQLite cannot read, confirmed through a second
+/// connection, and of its log, on disk before anything else is written.
 fn keep_damaged(live: &Path, copy: &Path, seen: &str) -> Result<Before, String> {
     if check(live).is_ok() {
         return Err(format!(
@@ -204,17 +251,23 @@ fn keep_damaged(live: &Path, copy: &Path, seen: &str) -> Result<Before, String> 
     Ok(Before::Damaged(copy.to_path_buf()))
 }
 
+/// The bytes of `from` in a private `to`, which `std::fs::copy` would give the
+/// mode of `from`.
 fn copy_bytes(from: &Path, to: &Path) -> Result<(), String> {
     let failed = |e: std::io::Error| format!("Keep {}: {e}", from.display());
     #[cfg(test)]
     if tests::RAW_COPY_FAILS.with(|fails| fails.get()) {
         return Err(failed(std::io::Error::other("refused (test)")));
     }
-    std::fs::copy(from, to).map_err(failed)?;
-    std::fs::OpenOptions::new()
+    create_private(to)?;
+    let mut target = std::fs::OpenOptions::new()
         .write(true)
+        .truncate(true)
         .open(to)
-        .and_then(|file| file.sync_all())
+        .map_err(failed)?;
+    std::fs::File::open(from)
+        .and_then(|mut source| std::io::copy(&mut source, &mut target))
+        .and_then(|_| target.sync_all())
         .map_err(failed)
 }
 
@@ -226,43 +279,76 @@ pub(crate) fn sidecar(db: &Path, suffix: &str) -> PathBuf {
 }
 
 /// Make the database at `live` hold what `new` holds, and return what it held,
-/// kept at `copy`. `new` must be a private file: a change of page size rewrites
-/// it beside itself. On an error `live` holds what it held before, unless the
-/// error says otherwise.
+/// kept at `copy`, a name not in use. `new` must be a private file: a change of
+/// page size rewrites it beside itself. On an error `live` holds what it held
+/// before, unless the error says otherwise; one that was missing stays empty,
+/// which every opener reads as new.
 pub(crate) fn publish(new: &Path, live: &Path, copy: &Path) -> Result<Before, PublishError> {
     check(new)?;
-    let mut before = keep_before(live, copy)?;
-    create_private(live)?;
-    if matches!(before, Before::Damaged(_)) {
-        copy_over_damaged(new, live)?;
-    } else {
-        // A database in WAL mode refuses pages of another size.
-        let resized = match page_size(live)? {
-            Some(size) if page_size(new)? != Some(size) => Some(with_page_size(new, size)?),
-            _ => None,
-        };
-        let new = resized.as_deref().unwrap_or(new);
-        match copy_db(new, live, false) {
-            Ok(()) => {}
-            Err(CopyError::Other(e)) => return Err(e.into()),
-            Err(CopyError::Damaged(e)) => {
-                before = keep_damaged(live, copy, &e)?;
-                copy_over_damaged(new, live)?;
-            }
-        }
+    if page_size(new)?.is_none() {
+        return Err(format!("Check {}: it is empty", new.display()).into());
     }
+    if !create_private(copy)? {
+        return Err(format!("Keep {}: {} exists", live.display(), copy.display()).into());
+    }
+    let replaced = replace(new, live, copy);
+    if !matches!(replaced, Ok(Before::Copy(_))) && is_blank(copy).unwrap_or(false) {
+        let _ = remove_db(copy);
+    }
+    let before = replaced?;
     #[cfg(test)]
     tests::run_after_publish(live);
     if let Err(e) = check(live) {
-        return Err(match put_back(&before, live) {
-            Ok(()) => format!("{e}; the previous database was put back").into(),
-            Err(back) => PublishError {
-                text: format!("{e}; the previous database was not put back: {back}"),
-                only_in_copy: true,
-            },
+        let (back, only_in_copy) = match put_back(&before, live) {
+            Ok(()) if matches!(before, Before::Damaged(_)) => {
+                ("the previous database, damaged, is kept".to_string(), true)
+            }
+            Ok(()) => ("the previous database was put back".to_string(), false),
+            Err(back) => (
+                format!("the previous database was not put back: {back}"),
+                true,
+            ),
+        };
+        return Err(PublishError {
+            text: format!("{e}; {back}"),
+            only_in_copy,
         });
     }
     Ok(before)
+}
+
+/// [`publish`] up to the check of the result.
+fn replace(new: &Path, live: &Path, copy: &Path) -> Result<Before, String> {
+    let created = create_private(live)?;
+    // A database in WAL mode refuses pages of another size.
+    let resized = match page_size(live) {
+        Ok(Some(size)) if page_size(new)? != Some(size) => Some(with_page_size(new, size)?),
+        _ => None,
+    };
+    match keep_and_copy(resized.as_deref().unwrap_or(new), live, copy) {
+        // Unless another process filled it before the lock.
+        Ok(()) if created && is_blank(copy)? => Ok(Before::Missing),
+        Ok(()) => Ok(Before::Copy(copy.to_path_buf())),
+        Err(CopyError::Other(e)) => Err(e),
+        Err(CopyError::Damaged(e)) => {
+            let before = keep_damaged(live, copy, &e).inspect_err(|_| {
+                let _ = remove_db(copy);
+            })?;
+            copy_over_damaged(new, live)?;
+            Ok(before)
+        }
+    }
+}
+
+/// Whether the database at `db` has no table, as one nobody has used yet.
+fn is_blank(db: &Path) -> Result<bool, String> {
+    open_existing(db)?
+        .query_row(
+            "SELECT NOT EXISTS (SELECT 1 FROM sqlite_master)",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|e| format!("Read {}: {e}", db.display()))
 }
 
 /// [`copy_db`] into a database SQLite cannot read. A connection that has it
@@ -326,25 +412,43 @@ fn with_page_size(db: &Path, size: i64) -> Result<PathBuf, String> {
     Ok(resized)
 }
 
-/// Put back what [`publish`] found. Rows another connection wrote since then
-/// are replaced with the rest.
+/// Take what [`publish`] wrote away and put back what it found. Rows another
+/// connection wrote since then are replaced with the rest. The database goes on
+/// in the same file, for the connections opened since: one that was missing is
+/// left empty, and so is a damaged one, whose bytes stay in the copy.
 pub(crate) fn put_back(before: &Before, live: &Path) -> Result<(), String> {
     match before {
         Before::Copy(copy) => match copy_db(copy, live, false) {
             Err(CopyError::Damaged(_)) => copy_over_damaged(copy, live),
             other => other.map_err(CopyError::into_text),
         },
-        Before::Missing => remove_db(live),
-        // Nothing could read it: its bytes go back for whoever recovers them.
-        Before::Damaged(copy) => {
-            remove_db(live)?;
-            let log = sidecar(copy, "-wal");
-            if log.is_file() {
-                copy_bytes(&log, &sidecar(live, "-wal"))?;
-            }
-            copy_bytes(copy, live)
-        }
+        Before::Missing | Before::Damaged(_) => empty(live),
     }
+}
+
+/// Leave the database at `live` without a table, whatever its bytes are.
+fn empty(live: &Path) -> Result<(), String> {
+    let blank = |size: Option<i64>| {
+        // Writing the version makes the page that carries the size.
+        let pragmas = format!(
+            "PRAGMA page_size = {}; PRAGMA user_version = 0;",
+            size.unwrap_or(4096)
+        );
+        Connection::open_in_memory()
+            .and_then(|conn| conn.execute_batch(&pragmas).map(|()| conn))
+            .map_err(|e| CopyError::new("Prepare an empty database", e))
+    };
+    let mut target = open_existing(live)?;
+    let read = target
+        .query_row("PRAGMA page_size", [], |row| row.get(0))
+        .map_err(|e| CopyError::new("Read the page size", e));
+    let emptied = read.and_then(|size| copy_pages(&blank(Some(size))?, &mut target, live, None));
+    match emptied {
+        Err(CopyError::Damaged(_)) => take_as_empty(&target)
+            .and_then(|()| copy_pages(&blank(log_page_size(live)?)?, &mut target, live, None)),
+        other => other,
+    }
+    .map_err(CopyError::into_text)
 }
 
 fn remove_db(live: &Path) -> Result<(), String> {
