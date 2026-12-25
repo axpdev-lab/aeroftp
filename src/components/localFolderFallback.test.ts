@@ -33,7 +33,7 @@ const settle = section('  const settleLocalFolder =', '\n  // `localOnly` leaves
 const connect = section('  const safeChangeLocalDirectory =', '\n  // Handle sync nav dialog actions');
 
 const { code } = await transformWithOxc(`function Panel(props) {
-  const { settings, loadLocalFiles, currentLocalPath, currentLocalPathRef, loadLocalPendingRef, loadLocalCallIdRef, api } = props;
+  const { settings, loadLocalFiles, currentLocalPath, currentLocalPathRef, loadLocalPendingRef, loadLocalWaitersRef, loadLocalCallIdRef, api } = props;
   const localFilesInitStarted = useRef(false);
   const localFilesInitDone = useRef(false);
   const SETTINGS_KEY = 'settings';
@@ -63,12 +63,16 @@ afterEach(async () => { await act(async () => root?.unmount()); root = null; Obj
 
 /** The folder the panel shows. */
 const opened = { current: '' };
+/** The listing still loading, and who waits for its end. */
+const pending = { current: null as number | null };
+const waiters = { current: new Set<() => void>() };
 
 /** Starts App's panel on Windows, where only the folders in `existing` open. */
 async function start(settings: Record<string, unknown>, existing: string[]) {
   const errors: string[] = [];
   const currentLocalPathRef = opened;
   opened.current = '';
+  pending.current = null;
   const loadLocalCallIdRef = { current: 0 };
   const loadLocalFiles = vi.fn(async (path: string) => {
     if (!path) return false;
@@ -83,7 +87,7 @@ async function start(settings: Record<string, unknown>, existing: string[]) {
   const setIsTrashView = vi.fn();
   const notify = { warning: vi.fn(() => 'id'), error: vi.fn() };
   const props = {
-    settings, loadLocalFiles, currentLocalPathRef, loadLocalPendingRef: { current: null }, loadLocalCallIdRef, api, notify,
+    settings, loadLocalFiles, currentLocalPathRef, loadLocalPendingRef: pending, loadLocalWaitersRef: waiters, loadLocalCallIdRef, api, notify,
     updateAppSettings, setIsTrashView, rememberLastFolder: settings.rememberLastFolder === true,
     settingsRead: () => system.settings(), ready: vi.fn(), humanLog: { logNavigate: vi.fn() }, addRecentPath: vi.fn(), t: (key: string) => key,
   };
@@ -92,7 +96,7 @@ async function start(settings: Record<string, unknown>, existing: string[]) {
   const render = () => act(async () => root!.render(createElement(Panel, { ...props, currentLocalPath: currentLocalPathRef.current })));
   await render();
   await render();
-  return { api, errors, notify, loadLocalFiles, loadLocalCallIdRef, setIsTrashView, updateAppSettings, folder: () => currentLocalPathRef.current };
+  return { api, errors, notify, ready: props.ready, loadLocalFiles, loadLocalCallIdRef, setIsTrashView, updateAppSettings, folder: () => currentLocalPathRef.current };
 }
 
 describe('the local folder of a new tab on Windows', () => {
@@ -141,6 +145,33 @@ describe('the local folder of a new tab on Windows', () => {
   it('keeps the folder the user opened while the start-up asks for Downloads', async () => {
     system.downloads = async () => { opened.current = 'F:\\Photos'; return `${HOME}\\Downloads`; };
     expect((await start({}, [`${HOME}\\Downloads`])).folder()).toBe('F:\\Photos');
+  });
+
+  it.each([
+    ['fails', '', HOME], ['opens', 'F:\\Photos', 'F:\\Photos'],
+  ])('waits for a folder already opening, when it %s', async (_, shown, expected) => {
+    system.settings = async () => { pending.current = 1; };
+    const panel = await start({}, [HOME]);
+    expect(panel.loadLocalFiles).not.toHaveBeenCalled();
+    // The window shows meanwhile.
+    expect(panel.ready).toHaveBeenCalled();
+    await act(async () => {
+      opened.current = shown;
+      pending.current = null;
+      const all = [...waiters.current];
+      waiters.current.clear();
+      all.forEach(settle => settle());
+    });
+    expect(panel.folder()).toBe(expected);
+  });
+
+  it('leaves the folder the user opened while the home folder is asked for', async () => {
+    const panel = await start({ rememberLastFolder: true }, [HOME, 'D:\\Work']);
+    panel.loadLocalFiles.mockClear();
+    system.home = async () => { panel.loadLocalCallIdRef.current += 1; opened.current = 'F:\\Photos'; return HOME; };
+    await expect(panel.api.connect('D:\\Work')).resolves.toBe('F:\\Photos');
+    expect(panel.loadLocalFiles).not.toHaveBeenCalled();
+    expect(panel.updateAppSettings).not.toHaveBeenCalled();
   });
 
   it.each([

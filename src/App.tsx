@@ -8136,16 +8136,29 @@ const App: React.FC = () => {
     // effect and overwrite currentLocalPath after the user has already navigated.
     if (localFilesInitStarted.current) return;
     localFilesInitStarted.current = true;
+    const started = () => {
+      localFilesInitDone.current = true;
+      setLocalFilesBootstrapped(true);
+      signalAppReady();
+    };
     (async () => {
       const home = await homeDir().catch(() => null);
       // `loadLocalFiles` reports a failure by answering false, it does not
       // throw: a saved folder that is gone must lead to the next choice, or the
       // panel stays empty. Unless the user opened a folder meanwhile.
-      const taken = () => currentLocalPathRef.current !== '' || loadLocalPendingRef.current !== null;
+      const taken = async () => {
+        // A folder still opening may fail, and then the next choice is due. The
+        // window does not wait for it: a stalled share would keep it hidden.
+        while (loadLocalPendingRef.current !== null) {
+          started();
+          await new Promise<void>(resolve => loadLocalWaitersRef.current.add(resolve));
+        }
+        return currentLocalPathRef.current !== '';
+      };
       const openSaved = async (saved: string) => {
-        if (taken()) return true;
+        if (await taken()) return true;
         const folder = localFolderHere(saved, home ?? systemRoot());
-        return (folder !== null && await loadLocalFiles(folder)) || taken();
+        return (folder !== null && await loadLocalFiles(folder)) || await taken();
       };
       // Check for saved settings with defaultLocalPath or last visited folder
       try {
@@ -8165,16 +8178,12 @@ const App: React.FC = () => {
       } catch { /* Fall through to default */ }
 
       // Default: try home directory, then downloads
-      if (taken() || (home && await loadLocalFiles(home)) || taken()) return;
+      if (await taken() || (home && await loadLocalFiles(home)) || await taken()) return;
       try {
         const downloads = await downloadDir();
-        if (!taken()) await loadLocalFiles(downloads);
+        if (!await taken()) await loadLocalFiles(downloads);
       } catch { }
-    })().finally(() => {
-      localFilesInitDone.current = true;
-      setLocalFilesBootstrapped(true);
-      signalAppReady();
-    });
+    })().finally(started);
   }, [loadLocalFiles, signalAppReady]);
 
   // Reload local files when showHiddenFiles setting changes
@@ -12627,8 +12636,11 @@ const App: React.FC = () => {
   // Safe local path navigation with fallback for invalid paths
   // (e.g. imported backup from another PC with different directory structure)
   const safeChangeLocalDirectory = async (path: string): Promise<string> => {
-    // A folder of another system is not tried: its error says nothing useful.
+    // The start-up opens folders of its own, which are not the user's.
+    const before = localFilesInitDone.current ? loadLocalCallIdRef.current : null;
     const home = await homeDir().catch(() => systemRoot());
+    if (before !== null && loadLocalCallIdRef.current !== before) return currentLocalPathRef.current || home;
+    // A folder of another system is not tried: its error says nothing useful.
     const folder = localFolderHere(path, home);
     // A listing another one replaced did not fail: the user opened a folder
     // meanwhile, which no fallback may cover.
