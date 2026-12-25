@@ -82577,6 +82577,9 @@ fn detect_ai_provider() -> Option<(String, String, String)> {
             return Some((name.to_string(), key, base_url.to_string()));
         }
     }
+    // Neon is picked by itself only with both variables: a token alone, whose
+    // address would have to come from the desktop settings, must not take the
+    // place of a local Ollama. `--provider neon` takes it.
     if let (Some(key), Ok(base_url)) = (
         ftp_client_gui_lib::ai::clean_api_key(std::env::var("NEON_AI_GATEWAY_TOKEN").ok()),
         std::env::var("NEON_AI_GATEWAY_BASE_URL"),
@@ -82833,12 +82836,15 @@ fn saved_model_name(settings: &serde_json::Value, provider_id: &str) -> Option<S
         .map(str::to_string)
 }
 
-/// The model saved in the desktop app for the provider the agent runs on. The
-/// entry on the same endpoint wins; another entry of the same type serves only
-/// a type that always means the same service, which `custom` does not.
+/// The model saved in the desktop app for the provider the agent runs on: the
+/// provider the key came from when it is known, then the one on the same
+/// endpoint. Another entry of the same type serves only a type that always means
+/// the same service: a custom endpoint, an Ollama server and a Neon branch each
+/// have models of their own.
 fn saved_agent_model(
     settings: &serde_json::Value,
     provider: &str,
+    provider_id: Option<&str>,
     base_url: &str,
 ) -> Option<String> {
     let wanted = saved_provider_type(provider);
@@ -82855,10 +82861,12 @@ fn saved_agent_model(
         })
         .collect();
     let same_endpoint = |url: &str| url.trim_end_matches('/') == base_url.trim_end_matches('/');
+    let own_models = matches!(wanted, "custom" | "ollama" | "neon");
     entries
         .iter()
-        .filter(|(_, url)| same_endpoint(url))
-        .chain(entries.iter().filter(|_| wanted != "custom"))
+        .filter(|(id, _)| Some(*id) == provider_id)
+        .chain(entries.iter().filter(|(_, url)| same_endpoint(url)))
+        .chain(entries.iter().filter(|_| !own_models))
         .find_map(|(id, _)| saved_model_name(settings, id))
 }
 
@@ -82869,7 +82877,7 @@ const AGENT_MODEL_LIST_LIMIT: usize = 40;
 /// error that names the choices. The CLI carries no default model ids, because
 /// providers retire them every few months and a retired one fails every call.
 fn choose_listed_model(provider: &str, mut listed: Vec<String>) -> Result<String, String> {
-    listed.retain(|id| !id.trim().is_empty());
+    listed.retain(|id| !id.trim().is_empty() && printable_name(id));
     listed.sort();
     listed.dedup();
     if listed.len() == 1 {
@@ -82894,9 +82902,11 @@ fn choose_listed_model(provider: &str, mut listed: Vec<String>) -> Result<String
     Err(text)
 }
 
-/// A provider's error text can repeat the key it was sent.
+/// A provider's error text can repeat the key it was sent, and carry escape
+/// sequences for the terminal.
 fn unreadable_model_list(provider: &str, error: &str) -> String {
     let error = ftp_client_gui_lib::ai::sanitize_error_message(error);
+    let error = error.replace(char::is_control, " ");
     format!("No model chosen for provider '{provider}', and its list could not be read: {error}")
 }
 
@@ -82906,13 +82916,14 @@ async fn resolve_agent_model(
     settings: &serde_json::Value,
     model_override: Option<String>,
     provider: &str,
+    provider_id: Option<&str>,
     base_url: &str,
     api_key: &str,
 ) -> Result<String, String> {
     if let Some(model) = model_override.filter(|m| !m.trim().is_empty()) {
         return Ok(model.trim().to_string());
     }
-    if let Some(model) = saved_agent_model(settings, provider, base_url) {
+    if let Some(model) = saved_agent_model(settings, provider, provider_id, base_url) {
         return Ok(model);
     }
     // Kilo's own router for its free models: a stable route, not a model id.
@@ -84179,9 +84190,9 @@ fn prompt_tool_approval(tool_name: &str, args: &serde_json::Value) -> bool {
     }
 }
 
-/// Whether a tool name from the provider can be printed: none of its
-/// characters is a control character (an escape sequence included).
-fn printable_tool_name(name: &str) -> bool {
+/// Whether the name of a tool or a model from the provider can be printed: none
+/// of its characters is a control character (an escape sequence included).
+fn printable_name(name: &str) -> bool {
     !name.is_empty() && !name.chars().any(char::is_control)
 }
 
@@ -84428,7 +84439,7 @@ impl ftp_client_gui_lib::ai_core::runner::RunnerAdapter for CliRunnerAdapter<'_>
         ftp_client_gui_lib::ai_core::runner::check_cancelled(cancel)?;
         // Before anything reaches the terminal: a tool name from the provider
         // with control characters could rewrite the prompt it is printed in.
-        if !printable_tool_name(&tc.name) {
+        if !printable_name(&tc.name) {
             return Ok("Tool call refused: the tool name holds control characters.".to_string());
         }
         // The profiles the approval is given for, by id and by what they
@@ -84765,6 +84776,7 @@ async fn cmd_agent(
             &ai_settings,
             model_override,
             &prov_name,
+            saved_provider.as_deref(),
             &base_url,
             &api_key,
         )
@@ -92454,24 +92466,51 @@ mod tests {
         // `gemini` is the CLI name of the type the desktop app saves as `google`.
         for name in ["gemini", "google"] {
             assert_eq!(
-                saved_agent_model(&settings, name, "https://other.test").as_deref(),
+                saved_agent_model(&settings, name, None, "https://other.test").as_deref(),
                 Some("chosen")
             );
         }
         assert_eq!(
-            saved_agent_model(&settings, "custom", "https://one.test/v1/").as_deref(),
+            saved_agent_model(&settings, "custom", None, "https://one.test/v1/").as_deref(),
             Some("mine")
         );
         // Another custom endpoint is another service: its models do not apply.
         assert_eq!(
-            saved_agent_model(&settings, "custom", "https://two.test/v1"),
+            saved_agent_model(&settings, "custom", None, "https://two.test/v1"),
             None
         );
         assert_eq!(
-            saved_agent_model(&settings, "xai", "https://api.x.ai/v1"),
+            saved_agent_model(&settings, "xai", None, "https://api.x.ai/v1"),
             None
         );
-        assert_eq!(saved_agent_model(&settings, "groq", ""), None);
+        assert_eq!(saved_agent_model(&settings, "groq", None, ""), None);
+    }
+
+    #[test]
+    fn agent_model_is_never_the_one_of_another_server() {
+        for kind in ["custom", "ollama", "neon"] {
+            let settings = serde_json::json!({
+                "providers": [
+                    {"id": "a", "type": kind, "isEnabled": true, "baseUrl": "https://one.test"},
+                    {"id": "b", "type": kind, "isEnabled": true, "baseUrl": "https://one.test"},
+                    {"id": "c", "type": kind, "isEnabled": true, "baseUrl": "https://two.test"}
+                ],
+                "models": [
+                    {"providerId": "a", "name": "of-a", "isEnabled": true},
+                    {"providerId": "b", "name": "of-b", "isEnabled": true}
+                ]
+            });
+            let model = |id: Option<&str>, url: &str| saved_agent_model(&settings, kind, id, url);
+            // Two accounts on one server: the one whose key is used.
+            assert_eq!(
+                model(Some("b"), "https://one.test").as_deref(),
+                Some("of-b")
+            );
+            assert_eq!(model(None, "https://one.test/").as_deref(), Some("of-a"));
+            // A server with no saved model asks for its list instead.
+            assert_eq!(model(Some("c"), "https://two.test"), None, "{kind}");
+            assert_eq!(model(None, "https://three.test"), None, "{kind}");
+        }
     }
 
     #[test]
@@ -92480,6 +92519,20 @@ mod tests {
             choose_listed_model("ollama", vec!["only".into(), "only".into()]).as_deref(),
             Ok("only")
         );
+        // A name that would write to the terminal is neither printed nor run.
+        let hostile = || {
+            vec![
+                "a".into(),
+                "b".into(),
+                "\u{1b}]0;x\u{7}".into(),
+                "c\rd".into(),
+            ]
+        };
+        let refused = choose_listed_model("custom", hostile()).unwrap_err();
+        assert!(refused.ends_with("lists:\n  a\n  b"), "{refused:?}");
+        assert!(choose_listed_model("custom", hostile().split_off(2)).is_err());
+        let failed = unreadable_model_list("custom", "HTTP 500: \u{1b}[2Jgone\r\nx");
+        assert!(!failed.contains(char::is_control), "{failed:?}");
         let refused = choose_listed_model("xai", vec!["b".into(), "a".into()]).unwrap_err();
         assert!(refused.contains("'xai'") && refused.contains("\n  a\n  b"));
         assert!(choose_listed_model("ai21", Vec::new())

@@ -774,10 +774,10 @@ fn the_cli_refuses_an_unbound_change_target_before_it_asks() {
 /// the call never reaches dispatch.
 #[tokio::test]
 async fn cli_runner_refuses_a_tool_name_with_control_characters() {
-    assert!(printable_tool_name("remote_list"));
-    assert!(!printable_tool_name("remote_list\u{1b}[2J"));
-    assert!(!printable_tool_name("a\nb"));
-    assert!(!printable_tool_name(""));
+    assert!(printable_name("remote_list"));
+    assert!(!printable_name("remote_list\u{1b}[2J"));
+    assert!(!printable_name("a\nb"));
+    assert!(!printable_name(""));
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut cfg = config(format!("http://{}", listener.local_addr().unwrap()));

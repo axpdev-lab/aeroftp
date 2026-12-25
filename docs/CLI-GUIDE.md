@@ -1595,9 +1595,9 @@ aeroftp-cli agent --orchestrate
 aeroftp-cli agent --mcp
 ```
 
-The model comes from `--model <id>`, else from the default saved for that provider in AeroFTP desktop (Settings > AI). With neither, the agent asks the provider for its list: it runs the only model there is, or prints the available ids and exits with code 5. Models that cannot run the agent (images, voice, embeddings, no tool calls) are left out of that list when the provider says so or their name does. There are no built-in default models, because providers retire them often. `kilo` alone falls back to its own free router, `kilo-auto/free`.
+The model comes from `--model <id>`, else from the default saved for that provider in AeroFTP desktop (Settings > AI). For `custom`, `ollama` and `neon` only a model saved for the same server counts. With neither, the agent asks the provider for its list: it runs the only model there is, or prints the available ids and exits with code 5. Models that cannot run the agent (images, voice, embeddings, no tool calls) are left out of that list when the provider says so or their name does. There are no built-in default models, because providers retire them often. `kilo` alone falls back to its own free router, `kilo-auto/free`.
 
-`neon` (Neon AI Gateway) reads `NEON_AI_GATEWAY_TOKEN` and `NEON_AI_GATEWAY_BASE_URL`, the two variables the Neon Console and `neon env pull` give you.
+`neon` (Neon AI Gateway) reads `NEON_AI_GATEWAY_TOKEN` and `NEON_AI_GATEWAY_BASE_URL`, the two variables the Neon Console and `neon env pull` give you. Without `--provider` the agent picks Neon by itself only when both are set; with the token alone, pass `--provider neon`, and the address comes from the desktop settings.
 
 Runs AeroAgent through the shared Rust backend. It supports one-shot prompts, interactive runs, orchestration mode, and MCP server mode for external agent clients.
 
