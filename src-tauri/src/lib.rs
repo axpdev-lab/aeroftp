@@ -38209,8 +38209,8 @@ async fn mount_set_storage_mode(mode: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn mount_install_autostart(id: String) -> Result<(), String> {
-    tokio::task::spawn_blocking(move || mount_manager::install_autostart(&id))
+async fn mount_install_autostart(id: String, start_now: bool) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || mount_manager::install_autostart(&id, start_now))
         .await
         .map_err(|e| e.to_string())?
 }

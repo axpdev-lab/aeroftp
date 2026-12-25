@@ -2257,7 +2257,12 @@ async fn stop_all_with_starting_wait(
 /// Master-password vault mode is incompatible with unattended autostart since
 /// the daemon cannot prompt for a password. The caller must surface this to
 /// the user via [`autostart_blocked_reason`].
-pub fn install_autostart(id: &str) -> Result<(), String> {
+///
+/// `start_now` also starts the mount where the system can (Linux). Without it
+/// an entry already there is only rewritten: a mount that is running keeps
+/// running as it is, one that is stopped stays stopped, and the new settings
+/// count from the next start.
+pub fn install_autostart(id: &str, start_now: bool) -> Result<(), String> {
     let cfg = config_to_start(id)?;
 
     if let Some(reason) = autostart_blocked_reason() {
@@ -2265,7 +2270,7 @@ pub fn install_autostart(id: &str) -> Result<(), String> {
     }
 
     let cli = locate_cli()?;
-    install_autostart_platform(&cli, &cfg)
+    install_autostart_platform(&cli, &cfg, start_now)
 }
 
 fn read_installed_legacy_autostart_unit(id: &str) -> Option<String> {
@@ -2305,7 +2310,7 @@ fn apply_autostart_delete_action(deleted_id: &str, action: AutostartDeleteAction
             // deleted mount's folder is never mounted at next login (7AbgmR).
             let _ = uninstall_autostart_slot_platform(&legacy_autostart_slot_key(deleted_id));
             if let Ok(cli) = locate_cli() {
-                let _ = install_autostart_platform(&cli, &replacement);
+                let _ = install_autostart_platform(&cli, &replacement, true);
             }
         }
     }
@@ -2338,7 +2343,7 @@ pub fn uninstall_autostart(id: &str) -> Result<(), String> {
             if !owned_by_survivor {
                 let _ = uninstall_autostart_slot_platform(&legacy_slot);
                 if let Ok(cli) = locate_cli() {
-                    let _ = install_autostart_platform(&cli, survivor);
+                    let _ = install_autostart_platform(&cli, survivor, true);
                 }
             }
         }
@@ -2419,7 +2424,11 @@ fn render_systemd_unit(cli: &std::path::Path, cfg: &MountConfig) -> String {
 }
 
 #[cfg(target_os = "linux")]
-fn install_autostart_platform(cli: &std::path::Path, cfg: &MountConfig) -> Result<(), String> {
+fn install_autostart_platform(
+    cli: &std::path::Path,
+    cfg: &MountConfig,
+    start_now: bool,
+) -> Result<(), String> {
     let slot = unique_autostart_slot_key(&cfg.id);
     let path = unit_path_for_slot(&slot);
     let unit = render_systemd_unit(cli, cfg);
@@ -2430,13 +2439,19 @@ fn install_autostart_platform(cli: &std::path::Path, cfg: &MountConfig) -> Resul
     std::fs::write(&path, unit).map_err(|e| format!("Cannot write systemd unit: {}", e))?;
 
     run_systemctl(&["--user", "daemon-reload"])?;
-    run_systemctl(&[
-        "--user",
-        "enable",
-        "--now",
-        &format!("aeroftp-mount-{}.service", slot),
-    ])?;
-    Ok(())
+    let unit_name = format!("aeroftp-mount-{}.service", slot);
+    run_systemctl(&systemd_enable_args(&unit_name, start_now))
+}
+
+/// `--now` starts a unit that is stopped, and leaves a running one as it is.
+#[cfg(any(target_os = "linux", test))]
+fn systemd_enable_args(unit_name: &str, start_now: bool) -> Vec<&str> {
+    let mut args = vec!["--user", "enable"];
+    if start_now {
+        args.push("--now");
+    }
+    args.push(unit_name);
+    args
 }
 
 #[cfg(target_os = "linux")]
@@ -2500,7 +2515,11 @@ pub(crate) fn autostart_cli_display(
 }
 
 #[cfg(windows)]
-fn install_autostart_platform(cli: &std::path::Path, cfg: &MountConfig) -> Result<(), String> {
+fn install_autostart_platform(
+    cli: &std::path::Path,
+    cfg: &MountConfig,
+    _start_now: bool,
+) -> Result<(), String> {
     // Defense-in-depth: `upsert_config` already rejects shell-metachars in
     // these fields via `validate_no_shell_specials`. Strip any `"` that
     // somehow survives the validation gate (rather than re-emit it into
@@ -2552,7 +2571,11 @@ fn uninstall_autostart_slot_platform(slot: &str) -> Result<(), String> {
 }
 
 #[cfg(not(any(target_os = "linux", windows)))]
-fn install_autostart_platform(_cli: &std::path::Path, _cfg: &MountConfig) -> Result<(), String> {
+fn install_autostart_platform(
+    _cli: &std::path::Path,
+    _cfg: &MountConfig,
+    _start_now: bool,
+) -> Result<(), String> {
     Err("Autostart is not supported on this platform yet".to_string())
 }
 
@@ -2595,6 +2618,18 @@ mod tests {
     /// Serialize tests that touch global `ACTIVE`, `STOPPING`, or `stop_all()`
     /// so parallel `cargo test` runs never interfere with each other's mounts.
     static TEST_ACTIVE_LOCK: LazyLock<AsyncMutex<()>> = LazyLock::new(|| AsyncMutex::new(()));
+
+    #[test]
+    fn a_rewritten_login_entry_does_not_start_the_mount() {
+        assert_eq!(
+            systemd_enable_args("m.service", false),
+            ["--user", "enable", "m.service"]
+        );
+        assert_eq!(
+            systemd_enable_args("m.service", true),
+            ["--user", "enable", "--now", "m.service"]
+        );
+    }
 
     #[test]
     fn packaged_autostart_uses_the_windowsapps_alias() {

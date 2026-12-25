@@ -372,26 +372,30 @@ export function MountManagerDialog({ onClose, initialProfileId, initialRemotePat
         setDraftSaving(true);
         try {
             const saved = await invoke<MountConfig>('mount_save_config', { config: draft });
-            // Sync autostart with the persisted state. If the user toggled it,
-            // install or uninstall the OS-level entry. Errors here are
+            // Sync autostart with the persisted state. The OS-level entry holds
+            // the folder and the options of the mount, so every save writes it
+            // again; only turning it on starts the mount now. Errors here are
             // surfaced but do not block the save.
+            let autostartError: string | null = null;
             const previous = rows.find(r => r.config.id === saved.id)?.config;
             const wasAutostart = !!previous?.auto_start;
-            if (saved.auto_start && !wasAutostart) {
+            if (saved.auto_start) {
                 try {
-                    await invoke('mount_install_autostart', { id: saved.id });
+                    await invoke('mount_install_autostart', { id: saved.id, startNow: !wasAutostart });
                 } catch (e) {
-                    setError(String(e));
+                    autostartError = String(e);
                 }
-            } else if (!saved.auto_start && wasAutostart) {
+            } else if (wasAutostart) {
                 try {
                     await invoke('mount_uninstall_autostart', { id: saved.id });
                 } catch (e) {
-                    setError(String(e));
+                    autostartError = String(e);
                 }
             }
             setDraft(null);
             await refresh();
+            // After the refresh, which clears the message on screen.
+            if (autostartError) setError(autostartError);
         } catch (e) {
             setError(String(e));
         } finally {
