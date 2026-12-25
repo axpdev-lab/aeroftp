@@ -1303,6 +1303,33 @@ pub(crate) mod tests {
         });
     }
 
+    /// The settings of a configuration that waits for its account can be saved,
+    /// and the view that gets the reply goes on showing that it waits. The file
+    /// records no pause: none was made.
+    #[test]
+    fn a_settings_save_goes_on_showing_what_waits() {
+        with_isolated_index(async {
+            let bench = Bench::new().await;
+            let mut config = bench.old_config(None);
+            config.account = bench.key(bench.first);
+            save(&config);
+            for (user, waits) in [(bench.second, true), (bench.first, false)] {
+                bench.activate(user);
+                let read_as = crate::get_cloud_config_blocking().unwrap();
+                assert_eq!((read_as.paused, read_as.waits_for_account), (waits, waits));
+                let mut draft = read_as.clone();
+                draft.sync_interval_secs += 60;
+                let edited = draft.sync_interval_secs;
+                let shown = crate::save_cloud_config_cmd_blocking(draft, read_as).unwrap();
+                assert_eq!(shown.sync_interval_secs, edited);
+                assert_eq!((shown.paused, shown.waits_for_account), (waits, waits));
+                let stored = cloud_config::load_cloud_config();
+                assert_eq!(stored.sync_interval_secs, edited);
+                assert!(!stored.paused && !stored.waits_for_account);
+            }
+        });
+    }
+
     /// What waits for a known account is that account's: another one cannot
     /// resume it, and the file stays as it was. An account that no longer
     /// exists leaves an entry that nobody takes by itself.

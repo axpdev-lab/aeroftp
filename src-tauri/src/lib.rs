@@ -27843,7 +27843,8 @@ async fn save_cloud_config_cmd(
 
 /// The body of `save_cloud_config_cmd`, kept synchronous and run on the
 /// blocking pool ([`cloud_config::save_settings_edit`]): a file that cannot
-/// be read is an error and is not rewritten.
+/// be read is an error and is not rewritten. The view takes the reply for what
+/// it shows, so it is given as `get_cloud_config` gives it.
 fn save_cloud_config_cmd_blocking(
     config: CloudConfig,
     read_as: CloudConfig,
@@ -27853,7 +27854,7 @@ fn save_cloud_config_cmd_blocking(
         let store = credential_store::CredentialStore::from_cache();
         cloud_account::bind_to_active(store.as_ref(), &mut config)?;
     }
-    cloud_config::save_settings_edit(config, &read_as)
+    cloud_config::save_settings_edit(config, &read_as).map(as_shown)
 }
 
 // AeroCloud Pairs (Task 4 GUI): CRUD on the separate cloud_pairs.json store.
