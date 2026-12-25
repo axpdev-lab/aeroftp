@@ -36,6 +36,11 @@ pub const UNCONFIRMED: &str = "AeroCloud could not confirm which account this pa
 pub const MOUNT_OF_ANOTHER_ACCOUNT: &str = "This mount belongs to another account. \
      Switch to that account to start it, or create the mount again in this one.";
 
+/// Refusal of a pair turned on that is not the one whose account was
+/// confirmed any more.
+const PAIR_CHANGED: &str =
+    "This pair changed while its account was being confirmed. Turn it on again.";
+
 /// `error` with the way out of [`UNCONFIRMED`] as the CLI offers it.
 pub fn cli_text(error: &str) -> String {
     error.replace(
@@ -477,25 +482,27 @@ fn still_active(bound: &CloudConfig) -> Result<(), String> {
     }
 }
 
+/// Whether `stored` is still the entry `read` whose account was confirmed:
+/// the same setup, account, server and folders.
+fn same_entry(stored: &CloudConfig, read: &CloudConfig) -> bool {
+    stored.setup_id == read.setup_id
+        && stored.account == read.account
+        && stored.server_profile == read.server_profile
+        && stored.server_profile_id == read.server_profile_id
+        && stored.connection_params == read.connection_params
+        && stored.local_folder == read.local_folder
+        && stored.remote_folder == read.remote_folder
+}
+
 /// Save `bound` over `entry`, unless the entry changed since it was read.
 fn save_claim(entry: &CloudConfig, bound: &CloudConfig) -> Result<bool, String> {
-    let target = |config: &CloudConfig| {
-        (
-            config.setup_id.clone(),
-            config.account.clone(),
-            config.server_profile.clone(),
-            config.server_profile_id.clone(),
-            config.local_folder.clone(),
-            config.remote_folder.clone(),
-        )
-    };
     if cloud_pairs::load_cloud_pairs_config_strict()?
         .pairs
         .is_empty()
     {
         return cloud_config::with_cloud_config_mut(|stored| {
             still_active(bound)?;
-            let same = target(stored) == target(entry);
+            let same = same_entry(stored, entry);
             if same {
                 stored.account = bound.account.clone();
                 stored.server_profile_id = bound.server_profile_id.clone();
@@ -509,7 +516,7 @@ fn save_claim(entry: &CloudConfig, bound: &CloudConfig) -> Result<bool, String> 
         let found = stored
             .pairs
             .iter_mut()
-            .find(|pair| target(&pair.to_cloud_config()) == target(entry));
+            .find(|pair| same_entry(&pair.to_cloud_config(), entry));
         Ok(found.map(|pair| take_claim(pair, bound)).is_some())
     })
 }
@@ -593,22 +600,27 @@ pub async fn claim_pair_turned_on(
     }
 }
 
-/// Turn `id` on or off in the saved list, with what
-/// [`claim_pair_turned_on`] gave. False when there is no such pair.
+/// Turn `id` on or off in the saved list, with the pair given to
+/// [`claim_pair_turned_on`] and what it gave: a pair that changed meanwhile
+/// is not the one that was confirmed, and is refused. False when there is no
+/// such pair.
 pub fn set_pair_enabled(
     id: &str,
     enabled: bool,
-    bound: Option<&CloudConfig>,
+    claimed: Option<(&CloudPathPair, &CloudConfig)>,
 ) -> Result<bool, String> {
     cloud_pairs::with_cloud_pairs_mut(|stored| {
         let Some(pair) = stored.pairs.iter_mut().find(|pair| pair.id == id) else {
             return Ok(false);
         };
-        pair.enabled = enabled;
-        if let Some(bound) = bound {
+        if let Some((read, bound)) = claimed {
             still_active(bound)?;
+            if !same_entry(&pair.to_cloud_config(), &read.to_cloud_config()) {
+                return Err(PAIR_CHANGED.to_string());
+            }
             take_claim(pair, bound);
         }
+        pair.enabled = enabled;
         Ok(true)
     })
 }
@@ -1022,7 +1034,8 @@ pub(crate) mod tests {
                         let pair = &read_as.pairs[at];
                         assert!(needs_vault_to_tell(pair));
                         let bound = claim_pair_turned_on(store, pair).await?;
-                        set_pair_enabled(&pair.id, true, bound.as_ref()).map(|_| ())
+                        let claimed = bound.as_ref().map(|bound| (pair, bound));
+                        set_pair_enabled(&pair.id, true, claimed).map(|_| ())
                     }
                 };
 
@@ -1039,6 +1052,51 @@ pub(crate) mod tests {
                 assert_eq!(pairs[1].account, None, "the pair nobody turned on");
             }
             assert!(sent(&bench.first_server).is_empty() && sent(&bench.second_server).is_empty());
+        });
+    }
+
+    /// The login that confirms the account of a pair turned on takes a while. A
+    /// pair that got another folder or server meanwhile is not the one that was
+    /// confirmed: it is refused, and stays off as it is now. The page saves the
+    /// list, the CLI the one field.
+    #[test]
+    fn a_pair_changed_while_it_is_confirmed_stays_off() {
+        with_isolated_index(async {
+            let bench = Bench::new().await;
+            let changes: [fn(&mut CloudPathPair); 2] = [
+                |pair| pair.remote_path = "/elsewhere".to_string(),
+                |pair| pair.server_profile_id = Some("srv_other".to_string()),
+            ];
+            for (at, change) in changes.iter().enumerate() {
+                for by_the_page in [true, false] {
+                    let mut pair = old_pair(&bench, "p1");
+                    pair.enabled = false;
+                    save_pairs(vec![pair]);
+                    let read_as = cloud_pairs::load_cloud_pairs_config();
+                    let pair = &read_as.pairs[0];
+                    let mut draft = read_as.clone();
+                    draft.pairs[0].enabled = true;
+                    let (draft, bound) = if by_the_page {
+                        (claim_pairs_turned_on(draft).await.unwrap(), None)
+                    } else {
+                        let bound = claim_pair_turned_on(&bench.store, pair).await.unwrap();
+                        (draft, Some(bound.expect("setup: the pair is claimed")))
+                    };
+                    cloud_pairs::with_cloud_pairs_mut(|stored| {
+                        change(&mut stored.pairs[0]);
+                        Ok(())
+                    })
+                    .unwrap();
+                    let before = pairs_file();
+                    let refused = match &bound {
+                        Some(bound) => set_pair_enabled("p1", true, Some((pair, bound))).is_err(),
+                        None => crate::save_cloud_pairs_config_cmd_blocking(draft, read_as.clone())
+                            .is_err(),
+                    };
+                    assert_eq!(pairs_file(), before, "change {at}, page {by_the_page}");
+                    assert!(refused, "change {at}, page {by_the_page}");
+                }
+            }
         });
     }
 

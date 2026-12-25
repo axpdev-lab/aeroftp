@@ -17612,7 +17612,7 @@ async fn cmd_aerocloud_pair(cli: &Cli, command: &PairCommands, format: OutputFor
                     return 11;
                 }
             };
-            let mut bound = None;
+            let mut claimed = None;
             if let Some(pair) =
                 off.filter(|pair| enable && cloud_account::needs_vault_to_tell(pair))
             {
@@ -17623,8 +17623,8 @@ async fn cmd_aerocloud_pair(cli: &Cli, command: &PairCommands, format: OutputFor
                         return 5;
                     }
                 };
-                bound = match cloud_account::claim_pair_turned_on(&store, &pair).await {
-                    Ok(bound) => bound,
+                claimed = match cloud_account::claim_pair_turned_on(&store, &pair).await {
+                    Ok(bound) => bound.map(|bound| (pair, bound)),
                     Err(e) => {
                         print_error(format, &cloud_account::cli_text(&e), 5);
                         return 5;
@@ -17633,7 +17633,8 @@ async fn cmd_aerocloud_pair(cli: &Cli, command: &PairCommands, format: OutputFor
             }
             // Read, changed and written under the pairs write lock, on the
             // list as it is at the write.
-            let found = cloud_account::set_pair_enabled(id, enable, bound.as_ref());
+            let claimed = claimed.as_ref().map(|(pair, bound)| (pair, bound));
+            let found = cloud_account::set_pair_enabled(id, enable, claimed);
             match found {
                 Err(e) => {
                     print_error(format, &e, 11);

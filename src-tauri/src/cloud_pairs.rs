@@ -542,11 +542,7 @@ pub fn pairs_save(
         pairs
     };
     if setup(stored) != setup(read_as) {
-        return Err(
-            "The AeroCloud folder pairs changed since this list was opened: open it again to \
-             edit them as they are now"
-                .to_string(),
-        );
+        return Err(LIST_CHANGED.to_string());
     }
     for pair in &mut draft.pairs {
         let (Some(read), Some(now)) = (
@@ -561,11 +557,18 @@ pub fn pairs_save(
         }
         // The account and the id recorded since the read stay with the
         // profile they are of; an edit that chose another, or that turned on a
-        // pair whose account was not known, brings its own.
-        let given = pair.account != read.account && now.account == read.account;
-        if read.server_profile == pair.server_profile && !given {
-            pair.server_profile_id = now.server_profile_id.clone();
-            pair.account = now.account.clone();
+        // pair whose account was not known, brings its own: for the server and
+        // the folder it was read with.
+        if read.server_profile == pair.server_profile {
+            if pair.account == read.account {
+                pair.server_profile_id = now.server_profile_id.clone();
+                pair.account = now.account.clone();
+            } else if now.account != read.account
+                || now.server_profile_id != read.server_profile_id
+                || now.remote_path != read.remote_path
+            {
+                return Err(LIST_CHANGED.to_string());
+            }
         }
         let (Ok(read), Ok(now), Ok(mut edited)) = (
             serde_json::to_value(read),
@@ -599,6 +602,9 @@ pub fn pairs_save(
     }
     Ok(draft)
 }
+
+const LIST_CHANGED: &str = "The AeroCloud folder pairs changed since this list was opened: \
+     open it again to edit them as they are now";
 
 /// The fields of a pair a sync writes for its target: [`pairs_save`] never
 /// carries them over to another target.
