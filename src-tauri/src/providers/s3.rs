@@ -1194,8 +1194,9 @@ pub struct S3Provider {
     multipart_baselines:
         Arc<std::sync::Mutex<HashMap<String, super::s3_delta_baseline::MultipartBaseline>>>,
     /// The size of each open upload in parts and when it began, by upload id:
-    /// what its object is known by when the end of the upload gets no usable
-    /// answer. Shared like the sessions above, and dropped with the upload.
+    /// what its object is known by when the server takes the end of the upload
+    /// and does not name what it made. Shared like the sessions above, and
+    /// dropped with the upload.
     multipart_starts: Arc<std::sync::Mutex<HashMap<String, (u64, std::time::Instant)>>>,
     /// Keys uploaded this session while directory markers are skipped, and when.
     /// A GET of one of them can 404 until `rclone serve s3` finishes its
@@ -1478,14 +1479,26 @@ struct CopyFailure {
     code: Option<String>,
 }
 
-/// What the answer to a copy, or to the end of an upload in parts, proves.
+/// What the answer to a copy proves.
 #[derive(Debug, PartialEq)]
 enum CopyDone {
     /// The whole result came: the object is made.
     Confirmed,
-    /// A 2xx with an empty, cut, unreadable or other body and, for an upload
-    /// in parts, also no answer or that of a gateway, with what is wrong:
+    /// A 2xx with an empty, cut, unreadable or other body, with what is wrong:
     /// only the destination can tell whether the object is there.
+    Unconfirmed(String),
+}
+
+/// What the answer to the end of an upload in parts proves.
+#[derive(Debug, PartialEq)]
+enum PartsDone {
+    /// The whole result came: the object is made, with the ETag it names.
+    Confirmed(Option<String>),
+    /// A whole 2xx answer with nothing in it, as some servers send: the
+    /// server took the completion, and did not say what it made.
+    Accepted(String),
+    /// No answer, that of a gateway, or a cut, unreadable or other body, with
+    /// what is wrong: the server may never have made the object.
     Unconfirmed(String),
 }
 
@@ -1761,6 +1774,39 @@ fn etag_of_parts(parts: &[(u32, String)]) -> Option<String> {
         hasher.update(hex::decode(etag_to_md5(etag, false)?).ok()?);
     }
     (!parts.is_empty()).then(|| format!("{}-{}", hex::encode(hasher.finalize()), parts.len()))
+}
+
+/// Whether `etag` (without quotes) has the form [`etag_of_parts`] gives.
+fn names_parts(etag: &str) -> bool {
+    etag.split_once('-').is_some_and(|(md5, parts)| {
+        md5.len() == 32
+            && md5.bytes().all(|b| b.is_ascii_hexdigit())
+            && parts.parse::<u32>().is_ok()
+    })
+}
+
+/// Whether the HEAD of a destination shows the object the upload of `parts`
+/// made. The ETag S3 makes of these parts says so, and that of other parts
+/// says it is another object. Any other ETag proves nothing: the size and the
+/// date then count only with `accepted`, the size of the object and when its
+/// upload was opened, given when the server took the completion. Without that,
+/// another client may have written an object of the same size meanwhile.
+fn shows_the_parts(
+    destination: &reqwest::header::HeaderMap,
+    parts: &[(u32, String)],
+    accepted: Option<(u64, std::time::Instant)>,
+) -> bool {
+    if let (Some(made), Some(now)) = (etag_of_parts(parts), single_etag_quoted(destination)) {
+        let now = now.trim_matches('"');
+        if now.eq_ignore_ascii_case(&made) {
+            return true;
+        }
+        if names_parts(now) {
+            return false;
+        }
+    }
+    accepted
+        .is_some_and(|(size, opened)| shows_a_new_copy(destination, size, None, opened.elapsed()))
 }
 
 /// The source of a copy made by an upload, as [`shows_a_new_copy`] compares
@@ -4935,35 +4981,26 @@ impl S3Provider {
         })
     }
 
-    /// Settle the end of an upload in parts that got no usable answer
-    /// ([`CopyDone::Unconfirmed`]). The object there is the uploaded one when
-    /// its ETag is the one S3 makes of these parts, or when it has the size of
-    /// the file and is no older than the upload (S3 dates an object made in
-    /// parts from the moment the upload was opened).
+    /// Settle the end of an upload in parts whose answer does not say that the
+    /// object was made ([`PartsDone::Accepted`], [`PartsDone::Unconfirmed`]):
+    /// the object there must be the uploaded one ([`shows_the_parts`]).
     async fn confirm_upload_made(
         &self,
         key: &str,
         parts: &[(u32, String)],
-        begun: Option<(u64, std::time::Instant)>,
+        accepted: Option<(u64, std::time::Instant)>,
         why: &str,
     ) -> Result<(), ProviderError> {
-        let made = etag_of_parts(parts);
-        self.look_for_new_object(key, |headers| {
-            let now = single_etag_quoted(headers);
-            (made.is_some() && now.as_deref().map(|tag| tag.trim_matches('"')) == made.as_deref())
-                || begun.is_some_and(|(size, opened)| {
-                    shows_a_new_copy(headers, size, None, opened.elapsed())
-                })
-        })
-        .await
-        .map(drop)
-        .map_err(|seen| {
-            super::applied_unconfirmed(format!(
-                "every part of {} was sent, but {why}, and {seen}: refresh the folder and check \
-                 the file before uploading it again",
-                listed_key_text(key, &self.sent_secrets())
-            ))
-        })
+        self.look_for_new_object(key, |headers| shows_the_parts(headers, parts, accepted))
+            .await
+            .map(drop)
+            .map_err(|seen| {
+                super::applied_unconfirmed(format!(
+                    "every part of {} was sent, but {why}, and {seen}: refresh the folder and \
+                     check the file before uploading it again",
+                    listed_key_text(key, &self.sent_secrets())
+                ))
+            })
     }
 
     /// Read `key` until its headers are `the_new_one`, and return them, or say
@@ -7604,9 +7641,9 @@ impl S3Provider {
     /// answer names. `begun` is the size of the file and when the upload was
     /// opened, unknown for one another run of the app opened.
     ///
-    /// An answer that is not whole, or none, does not say whether the object
-    /// is there, so the destination is read ([`Self::confirm_upload_made`]):
-    /// the end is the upload done, or an error that says it is unconfirmed
+    /// An answer that names no object, or none, does not say whether it is
+    /// there, so the destination is read ([`Self::confirm_upload_made`]): the
+    /// end is the upload done, or an error that says it is unconfirmed
     /// ([`super::was_applied`]). The caller aborts the upload after any other
     /// error, and leaves it alone after that one.
     async fn complete_multipart_upload_internal(
@@ -7616,29 +7653,28 @@ impl S3Provider {
         parts: &[(u32, String)],
         begun: Option<(u64, std::time::Instant)>,
     ) -> Result<Option<String>, S3DeltaError> {
-        match self
+        let (accepted, why) = match self
             .complete_multipart_upload_answered(key, upload_id, parts)
             .await?
         {
-            (etag, CopyDone::Confirmed) => Ok(etag),
-            // The ETag stays unknown: what a later read names is no receipt.
-            (_, CopyDone::Unconfirmed(why)) => {
-                self.confirm_upload_made(key, parts, begun, &why).await?;
-                Ok(None)
-            }
-        }
+            PartsDone::Confirmed(etag) => return Ok(etag),
+            PartsDone::Accepted(why) => (begun, why),
+            PartsDone::Unconfirmed(why) => (None, why),
+        };
+        self.confirm_upload_made(key, parts, accepted, &why).await?;
+        // The ETag stays unknown: what a later read names is no receipt.
+        Ok(None)
     }
 
-    /// CompleteMultipartUpload, with the ETag its answer names and whether
-    /// that answer is whole. When it is not, or none came after the request
-    /// left, the caller looks for the object before it says anything: the
+    /// CompleteMultipartUpload, and what its answer proves. When that is not
+    /// the object made, the caller looks for it before it says anything: the
     /// upload may be complete. A request that never left is an error.
     async fn complete_multipart_upload_answered(
         &self,
         key: &str,
         upload_id: &str,
         parts: &[(u32, String)],
-    ) -> Result<(Option<String>, CopyDone), S3DeltaError> {
+    ) -> Result<PartsDone, S3DeltaError> {
         // Build XML body
         let mut xml = String::from("<CompleteMultipartUpload>");
         for (part_number, etag) in parts {
@@ -7663,9 +7699,8 @@ impl S3Provider {
             .await;
         let response = match sent {
             Err(_) if unanswered => {
-                return Ok((
-                    None,
-                    CopyDone::Unconfirmed("the completion got no answer".into()),
+                return Ok(PartsDone::Unconfirmed(
+                    "the completion got no answer".into(),
                 ))
             }
             sent => sent?,
@@ -7691,10 +7726,9 @@ impl S3Provider {
         // S3 names a refusal in its body. A 502, 503 or 504 without one is a
         // proxy that gave up on a server that may have gone on.
         if matches!(status.as_u16(), 502..=504) && self.extract_xml_tag(&body, "Code").is_none() {
-            return Ok((
-                None,
-                CopyDone::Unconfirmed(format!("a gateway answered the completion with {status}")),
-            ));
+            return Ok(PartsDone::Unconfirmed(format!(
+                "a gateway answered the completion with {status}"
+            )));
         }
 
         if !status.is_success() {
@@ -7720,11 +7754,14 @@ impl S3Provider {
             ));
         }
 
-        let done = match answer {
-            Some(CopyAnswer::Unknown(why)) => CopyDone::Unconfirmed(unread.unwrap_or(why)),
-            _ => CopyDone::Confirmed,
-        };
-        Ok((self.extract_xml_tag(&body, "ETag"), done))
+        Ok(match (answer, unread) {
+            (Some(CopyAnswer::Unknown(_)), Some(why)) => PartsDone::Unconfirmed(why),
+            (Some(CopyAnswer::Unknown(why)), None) if body.trim().is_empty() => {
+                PartsDone::Accepted(why)
+            }
+            (Some(CopyAnswer::Unknown(why)), None) => PartsDone::Unconfirmed(why),
+            _ => PartsDone::Confirmed(self.extract_xml_tag(&body, "ETag")),
+        })
     }
 
     /// Upload a file using S3 multipart upload with streaming (no full-file buffering).
@@ -8203,9 +8240,9 @@ impl S3Provider {
             .complete_multipart_upload_answered(to_key, &upload_id, &parts)
             .await
         {
-            Ok((_, CopyDone::Confirmed)) => Ok(()),
+            Ok(PartsDone::Confirmed(_)) => Ok(()),
             // An object made in parts never has the ETag of its source.
-            Ok((_, CopyDone::Unconfirmed(why))) => self
+            Ok(PartsDone::Accepted(why) | PartsDone::Unconfirmed(why)) => self
                 .confirm_copy_made(to_key, source_size, None, started, &why)
                 .await
                 .map(drop),
@@ -24514,6 +24551,8 @@ mod tests {
         Old,
         /// Four bytes with an old date and the ETag of the uploaded part.
         OfTheseParts,
+        /// Four bytes written now, with the ETag of the parts of another upload.
+        OfOtherParts,
     }
 
     /// An S3 double for uploads of the four bytes `data` in one part, whose
@@ -24538,11 +24577,14 @@ mod tests {
                         }
                         "HEAD" => {
                             let modified = match shown {
-                                Shown::New => Utc::now().to_rfc2822().replace("+0000", "GMT"),
+                                Shown::New | Shown::OfOtherParts => {
+                                    Utc::now().to_rfc2822().replace("+0000", "GMT")
+                                }
                                 _ => "Sun, 20 Dec 2026 09:59:00 GMT".to_string(),
                             };
                             let etag = match shown {
                                 Shown::OfTheseParts => "\"2068bfdec27f4616282c1124300f0ae6-1\"",
+                                Shown::OfOtherParts => "\"0cc175b9c0f1b6a831c399e269772661-1\"",
                                 _ => "\"x-1\"",
                             };
                             return reply
@@ -24594,8 +24636,10 @@ mod tests {
     /// The end of an upload in parts that gets no usable answer, or none, does
     /// not say whether the file is there. The file is looked for: found, the
     /// upload is done; not found, the end is unconfirmed, and nothing is
-    /// aborted under a server that may still be making it. Only a refusal is a
-    /// failure. By the upload of one file and by the parts of the queue.
+    /// aborted under a server that may still be making it. After a lost answer
+    /// only the ETag of its parts finds it: a file of the same size written
+    /// meanwhile can be that of another client. Only a refusal is a failure.
+    /// By the upload of one file and by the parts of the queue.
     #[tokio::test]
     async fn an_upload_in_parts_without_a_usable_last_answer_is_looked_for() {
         const REFUSED: &str = "<Error><Code>SlowDown</Code></Error>";
@@ -24603,18 +24647,39 @@ mod tests {
             (Ending::Answer(200, ""), Shown::New, "done"),
             (Ending::Answer(200, ""), Shown::OfTheseParts, "done"),
             (Ending::Answer(200, ""), Shown::Old, "unconfirmed"),
+            (Ending::Answer(200, ""), Shown::OfOtherParts, "unconfirmed"),
             (
                 Ending::Answer(200, "<html>ok</html>"),
                 Shown::Nothing,
                 "unconfirmed",
             ),
-            (Ending::Answer(504, "<html>late</html>"), Shown::New, "done"),
+            (
+                Ending::Answer(200, "<html>ok</html>"),
+                Shown::New,
+                "unconfirmed",
+            ),
+            (
+                Ending::Answer(504, "<html>late</html>"),
+                Shown::New,
+                "unconfirmed",
+            ),
+            (
+                Ending::Answer(504, "<html>late</html>"),
+                Shown::OfOtherParts,
+                "unconfirmed",
+            ),
+            (
+                Ending::Answer(504, "<html>late</html>"),
+                Shown::OfTheseParts,
+                "done",
+            ),
             (
                 Ending::Answer(504, "<html>late</html>"),
                 Shown::Nothing,
                 "unconfirmed",
             ),
-            (Ending::Silence, Shown::New, "done"),
+            (Ending::Silence, Shown::New, "unconfirmed"),
+            (Ending::Silence, Shown::OfTheseParts, "done"),
             (Ending::Silence, Shown::Nothing, "unconfirmed"),
             (Ending::Answer(503, REFUSED), Shown::New, "refused"),
         ];
