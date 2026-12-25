@@ -4353,19 +4353,20 @@ const App: React.FC = () => {
         // opt-in (review on #1712).
         const owner = resolveQuotaOwner(all, tab);
         const prof = owner.owns ? owner.profile : undefined;
-        if (prof) {
-          const q = prof.lastQuota;
+        // An unsaved connection has no cache; its cap and opt-in are the form's.
+        {
+          const q = prof?.lastQuota;
           // The saved profile is the source of truth for the manual cap
           // and the opt-in (the form persists them there), not the live
           // session options which may be stale after edit+reconnect.
           // As above, never for a provider that serves its own quota.
           const manualTotal = effectiveManualCap(
-            (typeof prof.options?.manualTotalBytes === 'number' && prof.options.manualTotalBytes > 0)
+            (typeof prof?.options?.manualTotalBytes === 'number' && prof.options.manualTotalBytes > 0)
               ? prof.options.manualTotalBytes
               : opts?.manualTotalBytes,
-            prof.protocol, prof.providerId, prof.host, prof.options,
+            prof?.protocol ?? liveCp.protocol, prof?.providerId ?? liveCp.providerId, prof?.host ?? liveCp.server, prof?.options ?? liveCp.options,
           );
-          const autoScan = !!(prof.options?.autoScanUsedOnConnect || opts?.autoScanUsedOnConnect);
+          const autoScan = !!(prof?.options?.autoScanUsedOnConnect || opts?.autoScanUsedOnConnect);
           // After a refused usage call the cached figure may be the one the API
           // gave before, which is no scan: only a real scan counts as the
           // baseline there, so the opted-in first scan can still run.
