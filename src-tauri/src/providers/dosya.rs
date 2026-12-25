@@ -2489,6 +2489,41 @@ impl DosyaProvider {
         )))
     }
 
+    /// The end of an overwriting copy whose old file was not found under the
+    /// name any more: the copy takes the name when nothing else has it, and
+    /// nothing is trashed but the copy itself when it cannot.
+    async fn place_copy(
+        &self,
+        there: Result<bool, ProviderError>,
+        parent_id: Option<&str>,
+        copy: &str,
+        temp: &str,
+        to_abs: &str,
+    ) -> Result<(), ProviderError> {
+        let (parent, name) = Self::split_path(to_abs);
+        let why = match there {
+            Ok(_) => match self.rename_file_id(copy, &name, to_abs).await {
+                Ok(()) => return Ok(()),
+                // The answer may be lost, and the name taken.
+                Err(e) => match self.is_named(copy, parent_id, &name).await {
+                    Ok(true) => return Ok(()),
+                    _ => e,
+                },
+            },
+            Err(e) => e,
+        };
+        let state = match self.delete_file_id(copy, false).await {
+            Ok(()) => "nothing was replaced".to_string(),
+            Err(_) => format!(
+                "nothing was replaced, and the new copy is left at '{}'",
+                Self::join_path(&parent, temp)
+            ),
+        };
+        Err(ProviderError::Other(format!(
+            "'{to_abs}' changed while it was being replaced ({why}): {state}"
+        )))
+    }
+
     async fn rename_file_id(&self, id: &str, name: &str, what: &str) -> Result<(), ProviderError> {
         let body = serde_json::json!({ "name": name });
         let resp = self
@@ -3501,6 +3536,15 @@ impl StorageProvider for DosyaProvider {
                 // The swap ends even when Stop is pressed: cut in the middle
                 // it would leave no file under the name.
                 super::copy_stop::finish_anyway(async {
+                    // The copy took its time: only a file still under the
+                    // name asked is the one to replace. One moved meanwhile
+                    // is someone's file at another path.
+                    let there = self.is_named(&old.id, parent_id.as_deref(), &to_name).await;
+                    if !matches!(there, Ok(true)) {
+                        return self
+                            .place_copy(there, parent_id.as_deref(), &copy, &temp, &to_abs)
+                            .await;
+                    }
                     let trash = self.delete_file_id(&old.id, false).await;
                     let trashed = trash.is_ok();
                     let swapped = match trash {
@@ -7252,6 +7296,51 @@ mod tests {
         live.sort_unstable();
         assert_eq!(live, ["dst.txt", "src.txt"]);
         assert!(fs.files.iter().any(|f| f.id == old && !f.deleted));
+    }
+
+    /// The file at the destination, moved elsewhere while the copy was being
+    /// made, is not the one to replace any more: it is not trashed where it
+    /// is now, and the copy takes the free name.
+    #[tokio::test]
+    async fn a_server_copy_does_not_trash_a_file_moved_meanwhile() {
+        for taken_again in [false, true] {
+            let (state, mut provider) = connected().await;
+            add_file(&state, "src.txt", None, b"new");
+            let old = add_file(&state, "dst.txt", None, b"old");
+            let away = add_folder(&state, "away", None);
+            let (moved, to) = (old.clone(), away.clone());
+            state.lock().unwrap().on_request = Some(Arc::new(move |line, fs| {
+                if line.ends_with("/copy") {
+                    let i = fs.live_file(&moved).unwrap();
+                    fs.files[i].folder = Some(to.clone());
+                    if taken_again {
+                        let mut other = fs.files[i].clone();
+                        other.id = "file_other".into();
+                        other.folder = None;
+                        other.data = b"someone else's".to_vec();
+                        fs.files.push(other);
+                    }
+                }
+            }));
+            let copied = provider.server_copy("/src.txt", "/dst.txt").await;
+            assert_eq!(copied.is_ok(), !taken_again, "{copied:?}");
+            let fs = state.lock().unwrap();
+            let kept = fs.files.iter().find(|f| f.id == old).unwrap();
+            assert!(!kept.deleted, "the moved file was trashed");
+            assert_eq!(kept.folder.as_deref(), Some(away.as_str()));
+            let live: Vec<_> = fs
+                .files
+                .iter()
+                .filter(|f| !f.deleted && f.folder.is_none() && f.name != "src.txt")
+                .map(|f| (f.name.as_str(), f.data.as_slice()))
+                .collect();
+            let expected: &[u8] = if taken_again {
+                b"someone else's"
+            } else {
+                b"new"
+            };
+            assert_eq!(live, [("dst.txt", expected)]);
+        }
     }
 
     /// A Stop pressed while an overwriting copy swaps the two files does not
