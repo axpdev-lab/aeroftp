@@ -44,6 +44,15 @@ describe('the badge of the encrypted folder', () => {
         expect(badge().getAttribute('aria-disabled')).toBeNull();
     });
 
+    it('opens its menu in place of the one of the browser', async () => {
+        const onMenu = vi.fn();
+        await render(<CryptOverlayBadge kind="aerocrypt" state="active" onToggle={vi.fn()} onMenu={onMenu} />);
+        const rightClick = new MouseEvent('contextmenu', { bubbles: true, cancelable: true });
+        await act(async () => { badge().dispatchEvent(rightClick); });
+        expect(onMenu).toHaveBeenCalledOnce();
+        expect(rightClick.defaultPrevented).toBe(true);
+    });
+
     it('opens the locked folder while a transfer runs', async () => {
         const onToggle = vi.fn();
         await render(<CryptOverlayBadge kind="rclone-crypt" state="locked" lockBlocked={WHY} onToggle={onToggle} onMenu={vi.fn()} />);

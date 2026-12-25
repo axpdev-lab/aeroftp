@@ -34863,6 +34863,9 @@ mod closed_overlay_folder_tests {
         let lib = include_str!("lib.rs");
         let agent = include_str!("ai_core/tauri_impl.rs");
         let tools = include_str!("ai_core/gui_tools.rs");
+        let (_, live_upload) = tools
+            .split_once("impl UploadRemote for LiveUploadRemote")
+            .unwrap();
         let ask = ".guard_no_raw_crypt_write_outside(";
         let agent_ask = "Self::guard_raw_write(app, ";
         let tools_ask = "guard_no_raw_crypt_write(&state, ";
@@ -34981,6 +34984,56 @@ mod closed_overlay_folder_tests {
             (agent, "    async fn rename(", agent_ask, ".rename("),
             (agent, "    async fn replace(", agent_ask, ".replace("),
             (
+                agent,
+                "    async fn upload_if_absent(",
+                agent_ask,
+                "create_only_upload(",
+            ),
+            (
+                agent,
+                "    async fn delete(",
+                agent_ask,
+                "delete_non_recursive(",
+            ),
+            (
+                agent,
+                "    async fn delete_recursive(",
+                agent_ask,
+                "providers::delete_recursive(",
+            ),
+            (agent, "    async fn chmod(", agent_ask, ".chmod("),
+            (
+                agent,
+                "    async fn restore_version(",
+                agent_ask,
+                ".restore_version(",
+            ),
+            (
+                agent,
+                "    async fn delete_version(",
+                agent_ask,
+                "purge_version_guarded(",
+            ),
+            (
+                agent,
+                "    async fn empty_object_versions(",
+                agent_ask,
+                ".empty_object_versions(",
+            ),
+            (live_upload, "    async fn mkdir(&mut self,", ask, ".mkdir("),
+            (
+                live_upload,
+                "    async fn upload(&mut self,",
+                ask,
+                ".upload(",
+            ),
+            (
+                tools,
+                "            let upload_result = if has_provider(&state).await {",
+                tools_ask,
+                "publish_remote_edit(",
+            ),
+            (
                 tools,
                 "        \"upload_files\" => {",
                 tools_ask,
@@ -35006,6 +35059,85 @@ mod closed_overlay_folder_tests {
                 body[..write].contains(guard),
                 "{road} writes without asking"
             );
+        }
+    }
+
+    /// What a tool of the agent can ask of the live connection either changes
+    /// nothing there or asks the guard. A new method is neither, and fails here
+    /// until somebody has looked.
+    #[test]
+    fn every_change_a_tool_can_ask_for_asks_the_guard() {
+        let changes_nothing = "
+            is_connected provider_type provider_type_or_reason list list_for_display
+            listing_is_authoritative stat download_to_bytes download_to_bytes_capped
+            supports_upload_if_absent download supports_atomic_replace replace_sets_aside
+            supports_chmod search storage_info transfer_capabilities list_versions
+            list_object_versions list_abandoned_uploads
+        ";
+        // It drops the parts of an upload that never became a file, by its id.
+        let names_no_file = "cancel_abandoned_upload";
+        let excused: std::collections::HashSet<_> = changes_nothing
+            .split_whitespace()
+            .chain([names_no_file])
+            .collect();
+        let (_, methods) = include_str!("ai_core/remote_backend.rs")
+            .split_once("pub trait RemoteBackend")
+            .unwrap();
+        let methods = &methods[..methods.find("\n}\n").unwrap()];
+        let agent = include_str!("ai_core/tauri_impl.rs");
+        let mut guarded = 0;
+        for name in methods
+            .split("\n    async fn ")
+            .skip(1)
+            .map(|method| method.split('(').next().unwrap())
+            .filter(|name| !excused.contains(name))
+        {
+            let road = format!("\n    async fn {name}(");
+            let start = agent
+                .find(&road)
+                .unwrap_or_else(|| panic!("setup: no {name}"));
+            let body = &agent[start + road.len()..];
+            let body = &body[..body.find("\n    }\n").unwrap()];
+            assert!(
+                body.contains("Self::guard_raw_write(app, "),
+                "{name} changes the live connection without asking"
+            );
+            guarded += 1;
+        }
+        assert!(guarded > 10, "setup: only {guarded} methods were read");
+    }
+
+    /// The versions and the trash of a bucket are named by keys, often without
+    /// the leading slash, and a purge takes every key that begins with its
+    /// prefix: the closed folder is spared in each spelling.
+    #[tokio::test]
+    async fn a_tool_purges_no_version_of_the_closed_folder() {
+        use crate::ai_core::tauri_impl::{purged_folder, version_path};
+        let (_server, state) = session().await;
+        close_overlay_folder(&state, IN, None).await.unwrap();
+        for (key, allowed) in [
+            ("Docs/Vault/x", false),
+            ("/Docs/Vault/x", false),
+            ("Plain/x", true),
+            ("/Plain/x", true),
+        ] {
+            let path = version_path(ProviderType::S3, key);
+            assert_eq!(writes(&state, &path), allowed, "{key}");
+        }
+        // Elsewhere a path without the slash may be read from inside it.
+        assert!(!writes(&state, &version_path(ProviderType::Sftp, "x")));
+        for (prefix, allowed) in [
+            ("", false),
+            ("/", false),
+            ("Docs/", false),
+            ("Docs/Va", false),
+            ("/Docs/Vault", false),
+            ("Docs/Vault/sub/", false),
+            ("Pl", false),
+            ("Plain/", true),
+            ("/Plain/sub/x", true),
+        ] {
+            assert_eq!(writes(&state, &purged_folder(prefix)), allowed, "{prefix}");
         }
     }
 

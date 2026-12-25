@@ -8,6 +8,7 @@ import { LOCAL, REMOTE, fixture, local } from '../components/appTransfers.testki
 import aeroDialog from '../components/AeroCryptUnlock.tsx?raw';
 import rcloneDialog from '../components/RcloneCryptUnlock.tsx?raw';
 import type { TransferItem } from '../components/TransferQueue';
+import { ConnectScope } from '../gui/connectScope';
 import { isInterruptibleTransfer } from '../components/transferQueueActions';
 import { hasActiveTransfers } from './quitApp';
 import { isWithinCryptScope, knownCryptScope, resolveBoundCryptScope } from './cryptScope';
@@ -112,6 +113,14 @@ describe('a lock of the open overlay', () => {
         await press(source, on);
         expect(shut.map(on.state.refuses)).toEqual([true, true, false]);
         expect(on.live.locks).toEqual([['provider_clear_crypt_overlay', { full: true, lockedScope: '/B', expectedGuiTarget: 4 }]]);
+    });
+    // The dialog drops its keys and its recovery kit on the answer.
+    it.each(wipes)('from %s answers without waiting for the listing', async (_, source) => {
+        const on = page();
+        on.shown.loadRemoteFiles.mockReturnValue(new Promise(() => {}));
+        const slow = new Promise((done) => setTimeout(() => done('still waiting'), 200));
+        expect(await Promise.race([run(`${APP_LOCK}\n${source.replace('() => void hard', '() => hard')}`, 'return press();', on.scope), slow])).toBe(true);
+        expect(on.shown.loadRemoteFiles).toHaveBeenCalledOnce();
     });
     it('from the toggle keeps the keys', async () => {
         const on = page();
@@ -285,12 +294,15 @@ describe('a connection that opens outside the encrypted folder of its profile', 
             return known(command, args);
         });
         const goesOn = vi.fn();
+        const dropUnguardedConnection = vi.fn(async () => {});
+        const notify = { error: vi.fn() };
+        const connectScope = new ConnectScope(() => { if (phase.current !== 3) throw new Error('CONNECT_CANCELLED'); });
         const hint = { kind: 'aerocrypt', anchor: '/B', opensOutside, loginFolder: null };
-        await run(`${CLOSE}\n${block}`, `goesOn(); ${SETTLE}`, {
-            goesOn, connectEpoch: 1, connectAbortEpochRef: { current: 1 }, invoke, knownCryptScope, overlayHint: hint, savedOverlayHint: hint, overlaySavedId: 'p', savedOverlaySavedId: 'p', overlayReloadedVaultRef: {}, overlaySuppressedRef: {}, setTimeout,
-            connectPhase: 3, remoteConnectPhaseVersionRef: phase, connectScope: { step: (work: () => Promise<unknown>) => work() },
-        });
-        return { state, invoke, goesOn };
+        const failed = await run(`${CLOSE}\n${block}`, `goesOn(); ${SETTLE}`, {
+            goesOn, dropUnguardedConnection, notify, t: (key: string) => key, connectEpoch: 1, connectAbortEpochRef: { current: 1 }, invoke, knownCryptScope, overlayHint: hint, savedOverlayHint: hint, overlaySavedId: 'p', savedOverlaySavedId: 'p', overlayReloadedVaultRef: {}, overlaySuppressedRef: {}, setTimeout,
+            connectPhase: 3, remoteConnectPhaseVersionRef: phase, connectScope,
+        }).then(() => null, (error: unknown) => String(error));
+        return { state, invoke, goesOn, dropUnguardedConnection, says: failed ?? notify.error.mock.calls.flat().join(' ') };
     };
     it.each(connects)('goes on once that folder is closed (%s)', async (_, block) => {
         let closed = () => {};
@@ -304,10 +316,30 @@ describe('a connection that opens outside the encrypted folder of its profile', 
         await connecting;
         expect(over.mock.calls[0][0].goesOn).toHaveBeenCalledOnce();
     });
-    // The saved ones have it from their `connectScope.step`.
-    it.each(connects.slice(0, 2))('stops there when another connection took its place meanwhile (%s)', async (_, block) => {
-        const { goesOn } = await connect(block, true, async (phase) => { phase.current++; });
+    it.each(connects)('stops there when another connection took its place meanwhile (%s)', async (_, block) => {
+        const { goesOn, dropUnguardedConnection } = await connect(block, true, async (phase) => { phase.current++; });
         expect(goesOn).not.toHaveBeenCalled();
+        expect(dropUnguardedConnection).not.toHaveBeenCalled();
+    });
+    it.each(connects)('drops the connection and stops when that folder cannot be closed (%s)', async (_, block) => {
+        const { state, goesOn, dropUnguardedConnection, says } = await connect(block, true, async () => { throw new Error('The connection is busy'); });
+        expect(state.closed).toBeNull();
+        expect(goesOn).not.toHaveBeenCalled();
+        expect(dropUnguardedConnection).toHaveBeenCalledOnce();
+        expect(says).toContain('The connection is busy');
+    });
+    it.each([true, false])('leaves no page on a dropped connection, whether or not the backend answers (%s)', async (answers) => {
+        const notify = { error: vi.fn() };
+        const page = { notify, t: (key: string) => key, useLatestCallback: <F,>(fn: F) => fn, setIsConnected: vi.fn(), boundedTeardown: vi.fn(async () => answers), leaveConnect: vi.fn(), remoteConnectPhaseVersionRef: { current: 3 } };
+        const DROP = part('  const dropUnguardedConnection = ', '  /** Unwinds a cancelled connect');
+        const drop = await run<(owns: () => boolean, why?: unknown) => Promise<void>>(DROP, 'return dropUnguardedConnection;', page);
+        await drop(() => false);
+        expect(page.boundedTeardown).not.toHaveBeenCalled();
+        await drop(() => true, 'busy');
+        expect(notify.error).toHaveBeenCalledExactlyOnceWith('connection.connectionFailed', 'busy');
+        expect(page.setIsConnected).toHaveBeenCalledExactlyOnceWith(false);
+        expect(page.boundedTeardown).toHaveBeenCalledOnce();
+        expect(page.leaveConnect).toHaveBeenCalledExactlyOnceWith(3);
     });
     it.each(connects)('closes that folder until it is entered (%s)', async (_, block) => {
         const { state, invoke } = await connect(block, true);
@@ -319,15 +351,15 @@ describe('a connection that opens outside the encrypted folder of its profile', 
     });
     it('closes nothing on the connection that took its place, and does not speak of it', async () => {
         const { state, invoke } = backend();
-        const notify = { error: vi.fn() };
-        const close = await run<(scope: string, isCurrent: () => boolean) => Promise<void>>(CLOSE, 'return closeOverlayFolder;', { invoke, knownCryptScope, notify, t: (key: string) => key });
+        const dropUnguardedConnection = vi.fn(async () => {});
+        const close = await run<(scope: string, isCurrent: () => boolean) => Promise<void>>(CLOSE, 'return closeOverlayFolder;', { invoke, knownCryptScope, dropUnguardedConnection });
         await close('/B', () => false);
         expect(state.closed).toBeNull();
         invoke.mockRejectedValue('CONNECTION_CHANGED');
         await close('/B', () => false);
-        expect(notify.error).not.toHaveBeenCalled();
-        await close('/B', () => true);
-        expect(notify.error).toHaveBeenCalledOnce();
+        expect(dropUnguardedConnection).not.toHaveBeenCalled();
+        await expect(close('/B', () => true)).rejects.toBe('CONNECTION_CHANGED');
+        expect(dropUnguardedConnection).toHaveBeenCalledOnce();
     });
 });
 

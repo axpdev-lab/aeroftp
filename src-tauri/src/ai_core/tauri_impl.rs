@@ -268,13 +268,32 @@ impl TauriRemoteBackend {
             .clone()
     }
 
-    /// While the overlay of the live connection is closed, its folder takes no
-    /// raw write from a tool either. Asked under the provider lock, which
+    /// While the overlay of the live connection is closed, a tool changes
+    /// nothing in its folder: it neither writes there past the encryption nor
+    /// deletes what is stored encrypted. Asked under the provider lock, which
     /// closing the overlay holds.
     fn guard_raw_write(app: &AppHandle, op: &str, paths: &[&str]) -> Result<(), String> {
         app.state::<crate::provider_commands::ProviderState>()
             .guard_no_raw_crypt_write_outside(op, paths)
     }
+}
+
+/// The path of a version as the raw-write guard reads it. A version of an S3
+/// object is named by its key, which counts from the root of the bucket with or
+/// without the leading slash; elsewhere the path stays as it is.
+pub(crate) fn version_path(provider: ProviderType, path: &str) -> String {
+    match provider {
+        ProviderType::S3 => format!("/{}", path.trim_start_matches('/')),
+        _ => path.to_string(),
+    }
+}
+
+/// The folder that holds everything a purge of `prefix` can reach. The server
+/// compares keys by their first characters, so `Va` reaches `Vault/` too: only
+/// what comes before the last slash is a folder.
+pub(crate) fn purged_folder(prefix: &str) -> String {
+    let key = prefix.trim_start_matches('/');
+    format!("/{}", key.rfind('/').map_or("", |end| &key[..end]))
 }
 
 async fn legacy_ftp_list(
@@ -324,6 +343,7 @@ impl RemoteBackend for TauriRemoteBackend {
                 let provider = guard
                     .as_mut()
                     .ok_or("No active provider supports conditional upload")?;
+                Self::guard_raw_write(app, "Upload", &[remote])?;
                 crate::providers::create_only_upload(provider.as_mut(), local, remote)
                     .await
                     .map_err(|e| e.to_string())
@@ -645,6 +665,7 @@ impl RemoteBackend for TauriRemoteBackend {
         match self {
             TauriRemoteBackend::Active { app } => {
                 if let Some(ref mut p) = *Self::active_provider(app).lock().await {
+                    Self::guard_raw_write(app, "Delete", &[path])?;
                     return crate::providers::delete_non_recursive(p.as_mut(), path)
                         .await
                         .map_err(|e| e.to_string());
@@ -666,6 +687,7 @@ impl RemoteBackend for TauriRemoteBackend {
         match self {
             TauriRemoteBackend::Active { app } => {
                 if let Some(ref mut p) = *Self::active_provider(app).lock().await {
+                    Self::guard_raw_write(app, "Delete", &[path])?;
                     return crate::providers::delete_recursive(p.as_mut(), path)
                         .await
                         .map_err(|e| e.to_string());
@@ -810,6 +832,7 @@ impl RemoteBackend for TauriRemoteBackend {
         match self {
             TauriRemoteBackend::Active { app } => {
                 if let Some(ref mut p) = *Self::active_provider(app).lock().await {
+                    Self::guard_raw_write(app, "Set permissions", &[path])?;
                     return p.chmod(path, mode).await.map_err(|e| e.to_string());
                 }
                 Err("chmod is not supported on the FTP fallback".to_string())
@@ -899,6 +922,8 @@ impl RemoteBackend for TauriRemoteBackend {
         match self {
             TauriRemoteBackend::Active { app } => {
                 if let Some(ref mut p) = *Self::active_provider(app).lock().await {
+                    let named = version_path(p.provider_type(), path);
+                    Self::guard_raw_write(app, "Restore version", &[&named])?;
                     return p
                         .restore_version(path, version_id)
                         .await
@@ -919,6 +944,8 @@ impl RemoteBackend for TauriRemoteBackend {
         match self {
             TauriRemoteBackend::Active { app } => {
                 if let Some(ref mut p) = *Self::active_provider(app).lock().await {
+                    let named = version_path(p.provider_type(), path);
+                    Self::guard_raw_write(app, "Delete version", &[&named])?;
                     return crate::providers::purge_version_guarded(p.as_mut(), path, version_id)
                         .await
                         .map_err(|e| e.to_string());
@@ -967,6 +994,9 @@ impl RemoteBackend for TauriRemoteBackend {
         match self {
             TauriRemoteBackend::Active { app } => {
                 if let Some(ref mut p) = *Self::active_provider(app).lock().await {
+                    if !dry_run {
+                        Self::guard_raw_write(app, "Empty trash", &[&purged_folder(prefix)])?;
+                    }
                     return p
                         .empty_object_versions(prefix, include_noncurrent, dry_run)
                         .await

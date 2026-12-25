@@ -219,7 +219,13 @@ impl UploadRemote for LiveUploadRemote<'_> {
     async fn mkdir(&mut self, path: &str) {
         if has_provider(self.state).await {
             let mut provider = self.state.provider.lock().await;
-            if let Some(p) = provider.as_mut() {
+            // Asked again under the lock: the overlay may have been closed since
+            // the call began.
+            let refused = self
+                .state
+                .guard_no_raw_crypt_write_outside("upload_files", &[path])
+                .is_err();
+            if let Some(p) = provider.as_mut().filter(|_| !refused) {
                 let _ = p.mkdir(path).await;
             }
         } else if has_ftp(self.app_state).await {
@@ -234,6 +240,13 @@ impl UploadRemote for LiveUploadRemote<'_> {
             let provider = provider
                 .as_mut()
                 .ok_or_else(|| "No active provider connection".to_string())?;
+            // As in `mkdir`.
+            if let Err(refused) = self
+                .state
+                .guard_no_raw_crypt_write_outside("upload_files", &[remote])
+            {
+                return Ok(Err(refused));
+            }
             Ok(provider
                 .upload(local, remote, None)
                 .await
@@ -1135,13 +1148,17 @@ pub async fn dispatch_gui_tool(
                 let mut provider = state.provider.lock().await;
                 // No early return: the local temporary is removed below
                 // whatever happens here.
-                match provider.as_mut() {
-                    Some(p) => {
+                // Asked again under the lock: the overlay may have been closed
+                // since the file was read.
+                let allowed = guard_no_raw_crypt_write(&state, "remote_edit", &[&path]);
+                match (allowed, provider.as_mut()) {
+                    (Err(refused), _) => Err(refused),
+                    (Ok(()), Some(p)) => {
                         let publish =
                             publish_remote_edit(p.as_mut(), &tmp_path, &path, allow_non_atomic);
                         warnings.scope(publish).await
                     }
-                    None => Err("No active provider connection".to_string()),
+                    (Ok(()), None) => Err("No active provider connection".to_string()),
                 }
             } else if has_ftp(&app_state).await {
                 let mut manager = app_state.ftp_manager.lock().await;

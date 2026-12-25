@@ -51,7 +51,7 @@ export const CryptOverlayBadge: React.FC<CryptOverlayBadgeProps> = ({ kind, stat
             // Not `disabled`: that would take the menu away with the lock.
             aria-disabled={blocked ? true : undefined}
             onClick={blocked ? undefined : onToggle}
-            onContextMenu={onMenu}
+            onContextMenu={(event) => { event.preventDefault(); onMenu(event); }}
             className={`flex-shrink-0 inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold border transition-colors ${stateCls}`}
             title={title}
             aria-label={title}

@@ -697,7 +697,9 @@ describe('a tab switch and the overlay the tab had', () => {
         expect(backend).toMatchObject({ closed: '/A', wrapped: null });
     });
 
-    it.each([['its overlay did not come back', onOverlay('aerocrypt', '/B')], ['it was left locked', { ...onOverlay('aerocrypt', '/B'), cryptOverlay: null }]])('does not end connected in its folder when the backend cannot refuse the writes (%s)', async (_, overlay) => {
+    it.each([['its overlay did not come back', onOverlay('aerocrypt', '/B')], ['it was left locked', { ...onOverlay('aerocrypt', '/B'), cryptOverlay: null }],
+        ['it was left open, outside its folder', { ...onOverlay('aerocrypt', '/B'), remotePath: '/plain' }], ['it was left locked, outside its folder', { ...onOverlay('aerocrypt', '/B'), cryptOverlay: null, remotePath: '/plain' }],
+    ])('does not end connected when the backend cannot refuse the writes in its folder (%s)', async (_, overlay) => {
         const { failed } = await comeBack(overlay, { clearFails: true });
         expect(String(failed)).toContain('busy');
     });
@@ -723,6 +725,21 @@ describe('a tab switch and the overlay the tab had', () => {
     it('a tab with no overlay closes nothing', async () => {
         const { invoke } = await comeBack({ remotePath: '/plain' });
         expect(invoke.mock.calls.filter(([command]) => command.includes('crypt'))).toEqual([['provider_clear_crypt_overlay', { full: true, lockedScope: undefined }]]);
+    });
+});
+
+describe('a navigation that puts back the overlay of its tab', () => {
+    it('shows it locked, and does not hang, when its folder could not be closed again', async () => {
+        const shown = { setOverlayDecrypting: vi.fn(), setPendingOverlayUnlock: vi.fn(), showTabOverlayLocked: vi.fn() };
+        const reopen = await execute<(...args: unknown[]) => Promise<unknown>>(part('  const reopenTabOverlay = async (', '  // P3.3 (phase 1)'), {
+            isOverlayOfProfile, getEnabledProfileOverlay: async () => ({ kind: 'aerocrypt', anchor: '/B' }), overlayReloadedVaultRef: { current: 'v' },
+            maybeAutoUnlockProfileOverlay: async () => { throw new Error('busy'); }, ...shown,
+        }, 'return reopenTabOverlay;');
+        const session = { id: 'tab', savedServerId: 'p' };
+        // Null: the navigation into the folder is refused.
+        expect(await reopen(session, 'aerocrypt', '/B', () => true, 7, vi.fn())).toBeNull();
+        expect(shown.setOverlayDecrypting).toHaveBeenCalledExactlyOnceWith(false);
+        expect(shown.showTabOverlayLocked).toHaveBeenCalledExactlyOnceWith(session, 'aerocrypt', '/B', true);
     });
 });
 
@@ -772,6 +789,39 @@ describe('the unlock after a connect', () => {
         expect(applied).toEqual(['p']);
         expect(shown.setPendingOverlayUnlock).toHaveBeenCalledWith(null);
         expect(inFlight.current).toBe(false);
+    });
+
+    /** The attempt could not close the folder: `profiles` is what the profile list then says. */
+    async function notClosed(profiles: () => Promise<unknown[]>, { inPlace = false, kind = 'aerocrypt' as Kind | null } = {}) {
+        const dropUnguardedConnection = vi.fn(async (_owns: () => boolean, _why?: unknown) => {});
+        const setLockedOverlayProfile = vi.fn();
+        const quiet = ['setPendingOverlayUnlock', 'setAeroCryptVaultId', 'setRcloneCryptVaultId', 'setCryptOverlayOwner', 'setOverlayDecrypting', 'setOverlayUnlockRetry', 'markSessionOverlayKind'];
+        await execute(PHASE_1, {
+            useEffect: (effect: () => void) => { effect(); }, isConnected: true, pendingOverlayUnlock: 'p', aeroCryptVaultId: null, rcloneCryptVaultId: null,
+            overlayUnlockInFlightRef: { current: false }, overlayUnlockInPlaceRef: { current: inPlace ? 4 : null }, sessions: [{ id: 'new', savedServerId: 'p', cryptOverlayKind: kind }], activeSessionId: 'new',
+            maybeAutoUnlockProfileOverlay: async () => { throw new Error('The connection is busy'); }, quotaConnectionRef: { current: 4 }, latestActiveSessionId: () => 'new',
+            connectListingLogIdRef: { current: null }, overlaySuppressedRef: { current: false }, loadSavedServerProfiles: profiles, overlayUnlockRetry: 0, overlayRefusalRef: { current: null }, refusalFor,
+            knownCryptScope: () => '/B', placeOverlayScope: async () => '/B', profileOverlayScope: () => '/B',
+            dropUnguardedConnection, setLockedOverlayProfile, ...Object.fromEntries(quiet.map((name) => [name, vi.fn()])),
+        }, '');
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        return { drops: dropUnguardedConnection.mock.calls.length, says: String(dropUnguardedConnection.mock.calls[0]?.[1]), banner: setLockedOverlayProfile.mock.calls.flat()[0] };
+    }
+    const bound = async () => [{ id: 'p', aeroCryptOverlay: { enabled: true, kind: 'aerocrypt' } }];
+
+    it.each([
+        ['the profile has an overlay', bound], ['the profile cannot be read, and the tab has an overlay', async () => { throw new Error('locked'); }],
+    ])('drops the connection when the folder could not be closed and %s', async (_, profiles) => {
+        const { drops, says, banner } = await notClosed(profiles);
+        expect(drops).toBe(1);
+        expect(says).toContain('The connection is busy');
+        // Not the banner of an overlay that is only locked.
+        expect(banner).toBeUndefined();
+    });
+
+    it('keeps a connection with no encrypted folder, or with one closed before the badge was pressed', async () => {
+        expect((await notClosed(async () => [{ id: 'p' }], { kind: null })).drops).toBe(0);
+        expect(await notClosed(bound, { inPlace: true })).toMatchObject({ drops: 0, banner: { savedServerId: 'p' } });
     });
 
     it('opens nothing on a tab of another server', async () => {

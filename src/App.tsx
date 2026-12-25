@@ -5243,7 +5243,9 @@ const App: React.FC = () => {
     setAeroCryptVaultId(null);
     setRcloneCryptVaultId(null);
     setCryptOverlayOwner(null);
-    await loadRemoteFiles(undefined, true);
+    // Not waited for: a dialog drops its keys and its recovery kit as soon as
+    // the overlay is locked, however slow the listing is.
+    void loadRemoteFiles(undefined, true);
     return true;
   };
 
@@ -7302,14 +7304,18 @@ const App: React.FC = () => {
   );
 
   // A connect that opens outside the encrypted folder of its profile: until the
-  // user enters it, that folder is closed to the writes, not the others.
+  // user enters it, that folder is closed to the writes, not the others. When
+  // it cannot be closed the connection goes, and the connect with it: nothing
+  // else would refuse a write in the clear in that folder.
   const closeOverlayFolder = async (scope: string | null, isCurrent: () => boolean): Promise<void> => {
     try {
       const expectedGeneration = await invoke<number>('provider_connection_generation');
       if (!isCurrent()) return;
       await invoke('provider_arm_crypt_capability', { expectedGeneration, lockedScope: knownCryptScope(scope) });
     } catch (error) {
-      if (isCurrent()) notify.error(t('common.error'), String(error));
+      if (!isCurrent()) return;
+      await dropUnguardedConnection(isCurrent);
+      throw error;
     }
   };
 
@@ -7478,6 +7484,7 @@ const App: React.FC = () => {
   // list through it immediately without waiting for async state to settle.
   // `heldGeneration`: the connection the caller checked and works on. Without
   // it an attempt with `isCurrent` holds the one open when it starts.
+  // Null leaves the folder closed. An attempt that could not close it throws.
   // `targetLeft`: told the target an attempt left that did not get to the
   // overlay. It is the same connection, and the caller goes on with it.
   const maybeAutoUnlockProfileOverlay = useLatestCallback(async (
@@ -7491,6 +7498,7 @@ const App: React.FC = () => {
     // Only this attempt's refusal may reach the locked banner.
     overlayRefusalRef.current = null;
     let openingLogId: string | null = null;
+    let folderClosed = false;
     const settleOpeningLog = () => {
       if (openingLogId && overlayLogIdRef.current === openingLogId) {
         humanLog.updateEntry(openingLogId, { status: 'error', message: t('activity.overlay_failed') });
@@ -7509,6 +7517,7 @@ const App: React.FC = () => {
       // folder is closed to the writes, not the others.
       const closeFolder = async (scope: string) => {
         const armed = await invoke<number>('provider_arm_crypt_capability', { expectedGeneration: ownership?.generation, lockedScope: scope });
+        folderClosed = true;
         ownership?.targetLeft?.(armed);
         assertOverlayActivationCurrent(ownership);
       };
@@ -7602,6 +7611,8 @@ const App: React.FC = () => {
       if (String(e).includes('cannot read AeroCrypt keyfile')) {
         notify.error('AeroCrypt', `${String(e)}. ${t('aerocryptProfile.keyfileRepointHint')}`);
       }
+      // Not an overlay that stayed locked: its folder is not closed either.
+      if (!folderClosed) throw e;
     }
     return null;
   });
@@ -7643,7 +7654,9 @@ const App: React.FC = () => {
   ): Promise<Awaited<ReturnType<typeof maybeAutoUnlockProfileOverlay>>> => {
     const savedServerId = session.savedServerId;
     const ofProfile = isOverlayOfProfile(await getEnabledProfileOverlay(savedServerId), kind, scope);
-    const back = ofProfile ? await maybeAutoUnlockProfileOverlay(savedServerId, isCurrent, heldGeneration, targetLeft) : null;
+    // The folder of a tab that had its overlay is closed already: an attempt
+    // that could not close it again leaves it so, and the navigation is refused.
+    const back = ofProfile ? await maybeAutoUnlockProfileOverlay(savedServerId, isCurrent, heldGeneration, targetLeft).catch(() => null) : null;
     // A newer navigation, or another tab, has the page.
     if (!isCurrent()) return back;
     setOverlayDecrypting(false);
@@ -7671,8 +7684,10 @@ const App: React.FC = () => {
     // The unlock is of the tab that asked for it: another one has an overlay of
     // its own, or none. A connect that only began, and is refused before it puts
     // the tab aside, leaves the tab its connection and its unlock.
-    if (sessions.find((s) => s.id === activeSessionId)?.savedServerId !== savedId) return;
+    const tab = sessions.find((s) => s.id === activeSessionId);
+    if (tab?.savedServerId !== savedId) return;
     const tabId = activeSessionId;
+    const tabHadOverlay = !!tab.cryptOverlayKind;
     const isCurrent = () => connection === quotaConnectionRef.current && latestActiveSessionId() === tabId;
     overlayUnlockInFlightRef.current = connection;
     // pendingOverlayUnlock fires for EVERY saved-server connect, not just overlay
@@ -7685,8 +7700,11 @@ const App: React.FC = () => {
     let cancelled = false;
     void (async () => {
       let activated = false;
+      let notClosed: { error: unknown } | null = null;
       try {
         activated = !!(await maybeAutoUnlockProfileOverlay(savedId, isCurrent));
+      } catch (error) {
+        notClosed = { error };
       } finally {
         // Once a vault is set the vault guard blocks re-entry, so it is safe to
         // release here; on a no-op/failure we also stop waiting.
@@ -7717,10 +7735,12 @@ const App: React.FC = () => {
         // recovery: keep the path-bar capability badge and surface a locked
         // affordance so the user can re-enter the password in-panel.
         let locked: { savedServerId: string; kind: 'rclone-crypt' | 'aerocrypt'; reason?: string } | null = null;
+        let hasFolder = tabHadOverlay;
         try {
           const profiles = await loadSavedServerProfiles();
           const profile = profiles.find((p) => p.id === savedId);
           const binding = profile?.aeroCryptOverlay;
+          hasFolder = !!binding?.enabled;
           if (profile && binding?.enabled) {
             locked = {
               savedServerId: savedId,
@@ -7731,6 +7751,13 @@ const App: React.FC = () => {
           }
         } catch {
           // best-effort: fall through as plain if the profile re-read fails
+        }
+        // As closeOverlayFolder. Unlocked from the badge, the folder was closed
+        // before, and still is.
+        if (notClosed && hasFolder && overlayUnlockInPlaceRef.current !== connection) {
+          if (!isCurrent()) return;
+          await dropUnguardedConnection(isCurrent, notClosed.error);
+          return;
         }
         if (!cancelled) {
           setLockedOverlayProfile(locked);
@@ -9620,7 +9647,12 @@ const App: React.FC = () => {
         setCryptOverlayOwner({ savedServerId: overlaySavedId, sessionId: null });
         markSessionOverlayKind({ savedServerId: overlaySavedId }, overlayHint.kind, overlayHint.anchor);
         if (overlayHint.opensOutside) {
-          await closeOverlayFolder(overlayHint.anchor, () => connectPhase === remoteConnectPhaseVersionRef.current);
+          try {
+            await closeOverlayFolder(overlayHint.anchor, () => connectPhase === remoteConnectPhaseVersionRef.current);
+          } catch (error) {
+            notify.error(t('connection.connectionFailed'), String(error));
+            return;
+          }
           // Left, or replaced, while the folder was closing.
           if (connectPhase !== remoteConnectPhaseVersionRef.current || connectEpoch !== connectAbortEpochRef.current) return;
           // The Remote Path is above the island. Show that plaintext folder
@@ -11058,8 +11090,7 @@ const App: React.FC = () => {
           }
         } else {
           // The folder is closed until it is entered again.
-          await connectScope.step(() => invoke('provider_clear_crypt_overlay', { full: false, lockedScope: targetOverlay.remoteScope ?? '' })
-            .catch((error) => logger.warn('[switchSession] overlay not set aside:', error)));
+          await connectScope.step(() => invoke('provider_clear_crypt_overlay', { full: false, lockedScope: targetOverlay.remoteScope ?? '' }));
           response = await connectScope.step(() => listWithSpinner(() => restorePath && restorePath !== '/'
             ? invoke<FileListResponse>('provider_change_dir', { path: restorePath })
             : invoke<FileListResponse>('provider_list_files', { path: null })));
@@ -11070,11 +11101,11 @@ const App: React.FC = () => {
         setCryptOverlayOwner(null);
         setOverlayDecrypting(false);
         // A tab left with its overlay locked comes back as it was: in its folder,
-        // wherever the tab is, the backend refuses to write.
+        // wherever the tab is, the backend refuses to write. When it cannot, the
+        // tab does not come back.
         const lockedScope = targetSession.cryptOverlayKind ? resolveBoundCryptScope(targetSession) : undefined;
-        const inFolder = lockedScope !== undefined && isWithinCryptScope(lockedScope, targetSession.remotePath || '/');
         await connectScope.step(() => invoke('provider_clear_crypt_overlay', { full: true, lockedScope }).catch((error) => {
-          if (inFolder) throw error;
+          if (lockedScope !== undefined) throw error;
           logger.warn('[switchSession] overlay not cleared:', error);
         }));
       }
@@ -12352,12 +12383,9 @@ const App: React.FC = () => {
     setAeroVaultOverlaySession(null);
   };
 
-  /** Unwinds a cancelled connect: drops its backend, keeps the tabs it found
-   *  (parked) and removes the ones it added, then returns to My Servers. */
-  const abortConnectAfterCancel = async (owns: () => boolean, phaseVersion: number) => {
-    if (!owns()) return;
-    remoteConnectPhaseRef.current = false;
-    if (!await boundedTeardown(owns) || !owns()) return;
+  /** The page of a connect that did not come to a session: the tabs it found
+   *  stay (parked), the ones it added go, and My Servers is back. */
+  const leaveConnect = (phaseVersion: number) => {
     clearCryptOverlayState();
     setIsConnected(false);
     setLoading(false);
@@ -12377,6 +12405,26 @@ const App: React.FC = () => {
     setActiveSessionId(null);
     setShowConnectionScreen(true);
     setShowRemotePanel(false);
+  };
+
+  /** Ends a connection whose encrypted folder could not be closed. The page
+   *  leaves it also when the backend does not answer: the teardown then marks
+   *  that backend uncertain. Says `why`, or leaves that to the caller. */
+  const dropUnguardedConnection = useLatestCallback(async (owns: () => boolean, why?: unknown) => {
+    const phaseVersion = remoteConnectPhaseVersionRef.current;
+    if (!owns()) return;
+    if (why !== undefined) notify.error(t('connection.connectionFailed'), String(why));
+    setIsConnected(false);
+    await boundedTeardown(owns);
+    if (owns()) leaveConnect(phaseVersion);
+  });
+
+  /** Unwinds a cancelled connect: drops its backend, then leaves its page. */
+  const abortConnectAfterCancel = async (owns: () => boolean, phaseVersion: number) => {
+    if (!owns()) return;
+    remoteConnectPhaseRef.current = false;
+    if (!await boundedTeardown(owns) || !owns()) return;
+    leaveConnect(phaseVersion);
     // Close the story in the Activity Log too. The log had the connect succeed
     // and then went quiet while the user was bounced back to My Servers, which
     // reads as an app that lost the session on its own. Say who ended it and why.
@@ -19448,7 +19496,8 @@ const App: React.FC = () => {
           },
           divider: true,
         });
-        items.push({
+        // GitHub serves the raw content of a file only.
+        if (!file.is_dir) items.push({
           label: t('github.copyRawUrl') || 'Copy Raw URL',
           icon: <Link2 size={14} />,
           action: async () => {
@@ -23551,7 +23600,12 @@ const App: React.FC = () => {
                     markSessionOverlayKind({ savedServerId: savedOverlaySavedId }, savedOverlayHint.kind, savedOverlayHint.anchor);
                     if (savedOverlayHint.opensOutside) {
                       const closedFolder = savedOverlayHint.anchor;
-                      await connectScope.step(() => closeOverlayFolder(closedFolder, () => connectPhase === remoteConnectPhaseVersionRef.current));
+                      try {
+                        await connectScope.step(() => closeOverlayFolder(closedFolder, () => connectPhase === remoteConnectPhaseVersionRef.current));
+                      } catch (error) { connectScope.assert();
+                        notify.error(t('connection.connectionFailed'), String(error));
+                        return 'failed' as const;
+                      }
                       const listedPath = (savedOauthResp as (FileListResponse & { display_current_path?: string }) | null)?.display_current_path || savedOauthResp?.current_path || savedOauthInitialPath;
                       overlaySuppressedRef.current = false;
                       setRemoteFiles(savedOauthResp?.files ?? []);
