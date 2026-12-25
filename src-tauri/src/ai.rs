@@ -1588,7 +1588,6 @@ pub async fn test_provider(
 }
 
 /// Model ids a provider lists, without the ones that cannot run AeroAgent.
-/// Ollama is left whole: the user installed those models one by one.
 pub async fn list_models(
     provider_type: AIProviderType,
     base_url: String,
@@ -1598,10 +1597,7 @@ pub async fn list_models(
     let id = |entry: &serde_json::Value| entry["id"].as_str().map(str::to_string);
     Ok(entries
         .iter()
-        .filter(|entry| {
-            provider_type == AIProviderType::Ollama
-                || !crate::ai_model_catalog::unfit_for_agent(&provider_type, entry)
-        })
+        .filter(|entry| !crate::ai_model_catalog::unfit_for_agent(&provider_type, entry))
         .filter_map(id)
         .collect())
 }

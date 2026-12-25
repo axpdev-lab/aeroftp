@@ -87,8 +87,12 @@ const OTHER_KINDS: &[&str] = &[
 
 /// True when the provider's own entry, or failing that the model's name, says it
 /// cannot run AeroAgent, which needs text answers and tool calls. No evidence
-/// means it stays listed.
+/// means it stays listed. The models of Ollama all stay: the user installed them
+/// one by one, and one without tools can still chat.
 pub(crate) fn unfit_for_agent(provider: &AIProviderType, model: &Value) -> bool {
+    if *provider == AIProviderType::Ollama {
+        return false;
+    }
     let has = |list: &Value, name: &str| {
         list.as_array()
             .map(|l| l.iter().any(|v| v.as_str() == Some(name)))
@@ -98,6 +102,8 @@ pub(crate) fn unfit_for_agent(provider: &AIProviderType, model: &Value) -> bool 
     let declared = [
         // OpenRouter's schema, shared by Kilo and Neon.
         match provider {
+            // Listed, but not open to this account.
+            AIProviderType::Neon if no(&model["enabled"]) => Some(true),
             AIProviderType::OpenRouter | AIProviderType::Kilo | AIProviderType::Neon => {
                 has(&model["supported_parameters"], "tools").map(|tools| !tools)
             }
@@ -229,6 +235,22 @@ mod tests {
                 json!({"id":"v/image-reader","supported_parameters":["tools"]})
             ));
             assert!(unfit(p, json!({"id":"v/m","supported_parameters":[]})));
+        }
+        // Neon says which models the account can use.
+        for (enabled, want) in [
+            (json!(false), true),
+            (json!(true), false),
+            (json!(null), false),
+        ] {
+            let entry = json!({"id":"m","supported_parameters":["tools"],"enabled":enabled});
+            assert_eq!(unfit(Neon, entry), want, "{enabled}");
+        }
+        // What the user installed in Ollama is never hidden.
+        for id in ["whisper-9", "x-embedding", "m-guard:7b"] {
+            assert!(!unfit(
+                Ollama,
+                json!({"id":id,"capabilities":["completion"]})
+            ));
         }
         let mistral = |chat: bool, tools: bool| json!({"id":"m","capabilities":{"completion_chat":chat,"function_calling":tools}});
         assert!(!unfit(Mistral, mistral(true, true)));

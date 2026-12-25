@@ -1595,7 +1595,7 @@ aeroftp-cli agent --orchestrate
 aeroftp-cli agent --mcp
 ```
 
-The model comes from `--model <id>`, else from the default saved for that provider in AeroFTP desktop (Settings > AI). For `custom`, `ollama` and `neon` only a model saved for the same server counts. With neither, the agent asks the provider for its list: it runs the only model there is, or prints the available ids and exits with code 5. Models that cannot run the agent (images, voice, embeddings, no tool calls) are left out of that list when the provider says so or their name does. There are no built-in default models, because providers retire them often. `kilo` alone falls back to its own free router, `kilo-auto/free`.
+The model comes from `--model <id>`, else from the default saved for that provider in AeroFTP desktop (Settings > AI). For `custom`, `ollama` and `neon` only a model saved for the same server counts. With neither, the agent asks the provider for its list: it runs the only model there is, or prints the available ids and exits with code 5. Models that cannot run the agent (images, voice, embeddings, no tool calls) are left out of that list when the provider says so or their name does; the models installed in Ollama are all listed, and a model that turns out not to support tools answers without them. There are no built-in default models, because providers retire them often. `kilo` alone falls back to its own free router, `kilo-auto/free`.
 
 `neon` (Neon AI Gateway) reads `NEON_AI_GATEWAY_TOKEN` and `NEON_AI_GATEWAY_BASE_URL`, the two variables the Neon Console and `neon env pull` give you. Without `--provider` the agent picks Neon by itself only when both are set; with the token alone, pass `--provider neon`, and the address comes from the desktop settings.
 
