@@ -187,12 +187,12 @@ describe('signing region read back from an explicit endpoint', () => {
         // Read as Rust reads it: a Kelvin sign is not ASCII and does not fold to `k`.
         ['coritan', 'https://s3.fra\u212a.coritan.com:7337', undefined],
         // STRG, Telnyx and Scaleway: the region is the host label the template
-        // names. A bucket subdomain is not a region. The strg.com mirror is
-        // recognized as STRG by the host table but is not spelled by the
-        // .net template, so it reads back no region.
+        // names. A bucket subdomain is not a region. The strg.com mirror
+        // serves the same regions, so its label reads back too.
         ['strg', 'https://s3.eu-central-1.strg.net', 'eu-central-1'],
         ['strg', 'https://s3.us-east-1.strg.net', 'us-east-1'],
-        ['strg', 'https://s3.us-east-1.strg.com', undefined],
+        ['strg', 'https://s3.us-east-1.strg.com', 'us-east-1'],
+        ['strg', 'https://my-bucket.s3.us-east-1.strg.com', undefined],
         ['strg', 'https://my-bucket.s3.eu-central-1.strg.net', undefined],
         ['telnyx', 'https://us-central-1.telnyxcloudstorage.com', 'us-central-1'],
         ['telnyx', 'https://eu-central-1.telnyxcloudstorage.com', 'eu-central-1'],

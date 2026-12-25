@@ -1010,11 +1010,13 @@ const S3_NON_REGION_LABELS: [&str; 2] = ["accelerate", "accelerate-overseas"];
 pub fn s3_region_from_endpoint(provider_id: &str, endpoint: &str) -> Option<String> {
     let template = s3_profile_endpoint_template(provider_id)?;
     region_from_s3_template(template, endpoint).or_else(|| {
-        if provider_id == "mega-s4" {
-            region_from_s3_template(MEGA_S4_LEGACY_ENDPOINT_TEMPLATE, endpoint)
-        } else {
-            None
-        }
+        // A second domain of the service, which its preset does not offer.
+        let other = match provider_id {
+            "mega-s4" => MEGA_S4_LEGACY_ENDPOINT_TEMPLATE,
+            "strg" => STRG_COM_ENDPOINT_TEMPLATE,
+            _ => return None,
+        };
+        region_from_s3_template(other, endpoint)
     })
 }
 
@@ -1037,6 +1039,10 @@ pub fn r2_jurisdiction_segment(value: &str) -> &'static str {
 /// Previous MEGA S4 region ids. They still expand to `s4.mega.io`.
 /// The current preset does not offer them, and `megas4.com` rejects them.
 const MEGA_S4_LEGACY_ENDPOINT_TEMPLATE: &str = "s3.{region}.s4.mega.io";
+
+/// STRG serves the same regions on `strg.com` as on the preset's `strg.net`.
+/// Mirrored in `src/providers/registry.ts`.
+const STRG_COM_ENDPOINT_TEMPLATE: &str = "s3.{region}.strg.com";
 
 fn mega_s4_legacy_region(region: &str) -> bool {
     matches!(

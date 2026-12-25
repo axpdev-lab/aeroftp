@@ -14,15 +14,19 @@ export interface ConnectionTarget {
 
 /**
  * The region a form should switch to when the user picks `target`: the
- * target's own region, only when it differs from the current one and the
- * preset offers it. A region the preset does not list is never written.
+ * target's own region, only when the preset offers it and the form is not
+ * already there, by its region or by the region its endpoint names (an edited
+ * endpoint can name another one than the region field). A region the preset
+ * does not list is never written.
  */
 export const regionFromDiscoveredTarget = (
     target: ConnectionTarget | undefined,
     currentRegion: string | undefined,
     regionOptions: ReadonlyArray<{ value: string }> | undefined,
+    endpointRegion?: string,
 ): string | undefined =>
-    target?.region && target.region !== currentRegion && regionOptions?.some((option) => option.value === target.region)
+    target?.region && (target.region !== currentRegion || (!!endpointRegion && endpointRegion !== target.region))
+        && regionOptions?.some((option) => option.value === target.region)
         ? target.region
         : undefined;
 

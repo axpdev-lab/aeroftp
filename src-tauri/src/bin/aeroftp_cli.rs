@@ -11281,7 +11281,12 @@ fn dump_connection_info(cli: &Cli, config: &ProviderConfig) {
         );
         eprintln!(
             "  username: {}",
-            config.username.as_deref().unwrap_or("(none)")
+            Some(ftp_client_gui_lib::bridge_shared::shown_config_username(
+                config
+            ))
+            .filter(|name| !name.is_empty())
+            .as_deref()
+            .unwrap_or("(none)")
         );
         if has_auth {
             let pass = config.password.as_deref().unwrap_or("");
@@ -26307,6 +26312,13 @@ fn interactive_profiles_loop(
                         serde_json::Value::Null => String::new(),
                         v => v.to_string(),
                     };
+                    // The prompt names the label of a Telnyx key, not the key;
+                    // an empty answer still keeps the saved value.
+                    let current_str = if *key == "username" {
+                        ftp_client_gui_lib::bridge_shared::shown_profile_username(&profile)
+                    } else {
+                        current_str
+                    };
                     let suffix = if *allow_clear { " (`-` to clear)" } else { "" };
                     eprint!("{} [{}]{}: ", label, current_str, suffix);
                     let _ = io::stderr().flush();
@@ -34593,6 +34605,8 @@ fn opened_profile_destination(
 struct ConnectMetadata {
     host: String,
     port: u16,
+    /// The name `connect` reports, never the API key a Telnyx profile can
+    /// hold as its user name.
     username: String,
     /// The login a saved profile's connect resolved from the profile and its
     /// saved credential ([`profile_login_and_password`]); `None` for a URL,
@@ -34615,7 +34629,7 @@ impl ConnectMetadata {
                 config.host.clone()
             },
             port: config.effective_port(),
-            username: config.username.clone().unwrap_or_default(),
+            username: ftp_client_gui_lib::bridge_shared::shown_config_username(config),
             profile_login: None,
             destination: None,
         }
@@ -34641,11 +34655,7 @@ impl ConnectMetadata {
                 .unwrap_or_default()
                 .to_string(),
             port,
-            username: profile
-                .get("username")
-                .and_then(|value| value.as_str())
-                .unwrap_or_default()
-                .to_string(),
+            username: ftp_client_gui_lib::bridge_shared::shown_profile_username(profile),
             profile_login: None,
             destination: None,
         }
@@ -46761,19 +46771,17 @@ fn export_vault_secret(
             .unwrap_or_default()
     } else {
         match read_server_cred(store, uid, &format!("server_{}", id)) {
-            Some(stored) => {
-                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&stored) {
-                    v.get("password")
-                        .and_then(|x| x.as_str())
-                        .unwrap_or(stored.trim_matches('"'))
-                        .to_string()
-                } else {
-                    stored
-                }
-            }
+            Some(stored) => exported_secret(&stored),
             None => String::new(),
         }
     }
+}
+
+/// The secret in a stored credential, read as a connection reads it: a
+/// structured record (`{"api_key": ...}` from `--credential-json`) gives its
+/// value, never its JSON text.
+fn exported_secret(stored: &str) -> String {
+    ftp_client_gui_lib::profile_loader::parse_server_credential(stored, "").1
 }
 
 /// [`collect_export_scaffold`] with each profile's secret read by
@@ -46892,6 +46900,13 @@ fn collect_export_scaffold_with(
             true,
             Some(secret.as_str()),
         ) {
+            Some((access_key, _)) if access_key.is_empty() => {
+                out.skipped.push((
+                    name.to_string(),
+                    ftp_client_gui_lib::bridge_shared::TELNYX_KEY_MISSING.to_string(),
+                ));
+                continue;
+            }
             Some((access_key, telnyx_secret)) => (access_key, telnyx_secret.unwrap_or_default()),
             None => (username, secret),
         };
@@ -49044,7 +49059,10 @@ mod export_vault_secret_tests {
 
 #[cfg(test)]
 mod telnyx_bridge_cli_tests {
-    use super::{collect_export_scaffold_with, normalize_telnyx_import_servers};
+    use super::{
+        collect_export_scaffold_with, normalize_telnyx_import_servers, read_filezilla_import,
+        read_winscp_import, ConnectMetadata, ProviderConfig, ProviderType,
+    };
     use ftp_client_gui_lib::rclone_import::ServerProfileExport;
 
     /// `import rclone` keeps the Telnyx API key as the profile secret, with
@@ -49080,6 +49098,75 @@ mod telnyx_bridge_cli_tests {
         assert!(!servers[0].username.contains("KEY123"));
         assert_eq!(servers[1].username, "AKID");
         assert_eq!(servers[1].credential.as_deref(), Some("secret"));
+    }
+
+    /// `import winscp` and `import filezilla` print the user name of every
+    /// session, as text and as JSON: a Telnyx one holds the API key there.
+    #[test]
+    fn a_winscp_or_filezilla_listing_never_shows_a_telnyx_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let ini = dir.path().join("WinSCP.ini");
+        std::fs::write(
+            &ini,
+            "[Sessions\\Telnyx]\nHostName=us-central-1.telnyxcloudstorage.com\n\
+             UserName=KEY123\nFSProtocol=7\n",
+        )
+        .unwrap();
+        let xml = dir.path().join("sitemanager.xml");
+        std::fs::write(
+            &xml,
+            "<?xml version=\"1.0\"?><FileZilla3><Servers><Server>\
+             <Host>us-central-1.telnyxcloudstorage.com</Host><Port>443</Port>\
+             <Protocol>7</Protocol><User>KEY123</User><Name>Telnyx</Name>\
+             </Server></Servers></FileZilla3>",
+        )
+        .unwrap();
+        let label = ftp_client_gui_lib::bridge_shared::telnyx_profile_label("KEY123");
+        for (source, servers) in [
+            ("winscp", read_winscp_import(&ini).unwrap().servers),
+            ("filezilla", read_filezilla_import(&xml).unwrap().servers),
+        ] {
+            assert_eq!(servers.len(), 1, "{source}");
+            assert_eq!(servers[0].username, label, "{source}");
+            assert_eq!(servers[0].credential.as_deref(), Some("KEY123"), "{source}");
+        }
+    }
+
+    /// `connect` reports the user name it signed in with, as text and as
+    /// JSON: a profile that keeps the Telnyx key there, its address only in
+    /// the endpoint option, reports the key's label, and still signs in with
+    /// the key.
+    #[test]
+    fn connect_never_reports_a_telnyx_key() {
+        let label = ftp_client_gui_lib::bridge_shared::telnyx_profile_label("KEY123");
+        let endpoint = "https://us-central-1.telnyxcloudstorage.com";
+        let config = ProviderConfig {
+            name: "telnyx".to_string(),
+            provider_type: ProviderType::S3,
+            host: String::new(),
+            port: None,
+            username: Some("KEY123".to_string()),
+            password: None,
+            initial_path: None,
+            extra: std::collections::HashMap::from([(
+                "endpoint".to_string(),
+                endpoint.to_string(),
+            )]),
+        };
+        assert_eq!(ConnectMetadata::from_config(&config).username, label);
+        assert_eq!(config.username.as_deref(), Some("KEY123"));
+        let profile = serde_json::json!({"name": "telnyx", "protocol": "s3", "host": "",
+            "providerId": "custom-s3", "username": "KEY123", "options": {"endpoint": endpoint}});
+        assert_eq!(ConnectMetadata::from_profile(&profile).username, label);
+        // Another provider's access key id is reported as before.
+        let other = ProviderConfig {
+            extra: std::collections::HashMap::from([(
+                "endpoint".to_string(),
+                "https://s3.example.com".to_string(),
+            )]),
+            ..config
+        };
+        assert_eq!(ConnectMetadata::from_config(&other).username, "KEY123");
     }
 
     /// `profile-add` with the key as `--username`, as the password, or as
@@ -49149,6 +49236,43 @@ mod telnyx_bridge_cli_tests {
         assert_eq!(
             collected.passwords.get("w").map(String::as_str),
             Some("secret")
+        );
+    }
+
+    /// `profile-add --credential-json '{"api_key":"KEY..."}'` stores the
+    /// record: the export writes the key in it, not the JSON text. A profile
+    /// left with the placeholder alone is reported, not exported.
+    #[test]
+    fn a_cli_export_reads_the_key_in_a_structured_credential() {
+        let collect = |stored: &'static str| {
+            let profiles = serde_json::json!([{
+                "id": "t", "name": "telnyx", "protocol": "s3", "host": "",
+                "port": 443, "username": "telnyx-0123456789ab", "providerId": "telnyx",
+                "options": { "bucket": "photos", "region": "us-central-1" }
+            }]);
+            let supported = ftp_client_gui_lib::bridge_shared::bridge_supported_protocols("rclone");
+            collect_export_scaffold_with(&profiles, None, "rclone", supported, &[], |_, _| {
+                super::exported_secret(stored)
+            })
+            .unwrap()
+        };
+        for stored in [
+            r#"{"api_key":"KEY123"}"#,
+            r#"{"password":"KEY123"}"#,
+            r#""KEY123""#,
+            "KEY123",
+        ] {
+            let collected = collect(stored);
+            assert_eq!(collected.profiles[0].username, "KEY123", "{stored}");
+        }
+        let collected = collect("telnyx");
+        assert!(collected.profiles.is_empty());
+        assert_eq!(
+            collected.skipped,
+            vec![(
+                "telnyx".to_string(),
+                ftp_client_gui_lib::bridge_shared::TELNYX_KEY_MISSING.to_string()
+            )]
         );
     }
 }
@@ -50249,6 +50373,16 @@ fn _scaffold_secret_is_used(p: &ProfileExportScaffold) -> &str {
     &p.secret
 }
 
+/// The WinSCP sessions `import winscp` lists: a Telnyx session keeps the
+/// account API key as its user name, which is listed as its label.
+fn read_winscp_import(
+    path: &std::path::Path,
+) -> Result<ftp_client_gui_lib::winscp_import::WinScpImportResult, String> {
+    let mut result = ftp_client_gui_lib::winscp_import::import_winscp(path)?;
+    normalize_telnyx_import_servers(&mut result.servers);
+    Ok(result)
+}
+
 async fn cmd_import_winscp(path: Option<String>, json: bool) -> i32 {
     use ftp_client_gui_lib::winscp_import;
 
@@ -50295,7 +50429,7 @@ async fn cmd_import_winscp(path: Option<String>, json: bool) -> i32 {
         return 1;
     }
 
-    match winscp_import::import_winscp(&config_path) {
+    match read_winscp_import(&config_path) {
         Ok(result) => {
             if json {
                 // Redact credentials: never output plaintext passwords to stdout
@@ -50387,6 +50521,15 @@ async fn cmd_import_winscp(path: Option<String>, json: bool) -> i32 {
     }
 }
 
+/// The FileZilla sites `import filezilla` lists, as [`read_winscp_import`].
+fn read_filezilla_import(
+    path: &std::path::Path,
+) -> Result<ftp_client_gui_lib::filezilla_import::FileZillaImportResult, String> {
+    let mut result = ftp_client_gui_lib::filezilla_import::import_filezilla(path)?;
+    normalize_telnyx_import_servers(&mut result.servers);
+    Ok(result)
+}
+
 async fn cmd_import_filezilla(path: Option<String>, json: bool) -> i32 {
     use ftp_client_gui_lib::filezilla_import;
 
@@ -50423,7 +50566,7 @@ async fn cmd_import_filezilla(path: Option<String>, json: bool) -> i32 {
         return 1;
     }
 
-    match filezilla_import::import_filezilla(&config_path) {
+    match read_filezilla_import(&config_path) {
         Ok(result) => {
             if json {
                 let redacted: serde_json::Value = serde_json::json!({
@@ -50800,6 +50943,21 @@ struct CliCatalogCompany {
     protocols: Vec<CliCatalogMethod>,
 }
 
+impl CliCatalogCompany {
+    /// The tier of one of its methods: `free`, `card` (a free allowance behind
+    /// a card-gated signup) or `paid`. As in the list by company, `--free`
+    /// takes the first two and `--paid` only the last.
+    fn method_tier(&self, method: &CliCatalogMethod) -> &'static str {
+        if !method.paid {
+            "free"
+        } else if self.free_requires_card {
+            "card"
+        } else {
+            "paid"
+        }
+    }
+}
+
 fn load_cli_catalog() -> Result<Vec<CliCatalogCompany>, serde_json::Error> {
     serde_json::from_str(CLI_CATALOG_JSON)
 }
@@ -50921,10 +51079,8 @@ fn cmd_catalog(
                         continue;
                     }
                 }
-                if free_only && m.paid {
-                    continue;
-                }
-                if paid_only && !m.paid {
+                let is_paid = c.method_tier(m) == "paid";
+                if (free_only && is_paid) || (paid_only && !is_paid) {
                     continue;
                 }
                 if !method_matches(c, m) {
@@ -50955,6 +51111,7 @@ fn cmd_catalog(
                             "category": m.category,
                             "note": m.note,
                             "freeGb": c.free_gb,
+                            "freeRequiresCard": c.free_requires_card,
                             "regions": c.regions,
                         })
                     })
@@ -50980,7 +51137,7 @@ fn cmd_catalog(
                         truncate_display(&c.company, 24),
                         truncate_display(&m.label, 8),
                         truncate_display(m.provider_id.as_deref().unwrap_or("-"), 24),
-                        if m.paid { "paid" } else { "free" },
+                        c.method_tier(m),
                         m.category,
                     );
                 }
@@ -50993,7 +51150,7 @@ fn cmd_catalog(
     // One row per company (default). A free allowance via a card-gated signup
     // (free_requires_card) still counts as "has free", so it stays out of --paid.
     let company_has_free =
-        |c: &CliCatalogCompany| c.free_requires_card || c.protocols.iter().any(|m| !m.paid);
+        |c: &CliCatalogCompany| c.protocols.iter().any(|m| c.method_tier(m) != "paid");
     let mut companies: Vec<&CliCatalogCompany> = catalog
         .iter()
         .filter(|c| {
@@ -91468,6 +91625,25 @@ mod tests {
         assert!(
             render_section_actions(&profiles_section_verbs("\u{2665}")).contains("Fav\u{2665}(F)")
         );
+    }
+
+    /// A free allowance behind a card is neither hidden from `--free` nor
+    /// listed by `--paid`, by method as by company.
+    #[test]
+    fn a_card_gated_allowance_has_its_own_method_tier() {
+        let catalog = load_cli_catalog().expect("embedded catalog parses");
+        for (company, tier) in [
+            ("STRG", "card"),
+            ("Edge Storage", "card"),
+            ("Telnyx", "free"),
+            ("Scaleway", "paid"),
+        ] {
+            let found = catalog.iter().find(|c| c.company == company).unwrap();
+            assert!(!found.protocols.is_empty(), "{company}");
+            for method in &found.protocols {
+                assert_eq!(found.method_tier(method), tier, "{company}");
+            }
+        }
     }
 
     #[test]

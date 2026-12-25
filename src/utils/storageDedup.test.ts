@@ -9,7 +9,7 @@
 
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import { ServerProfile } from '../types';
+import { ServerProfile, telnyxProfileLabel } from '../types';
 import hostedNextcloudDedupCases from '../shared/hosted-nextcloud-dedup-cases.json';
 import {
     aggregateByDedupKey,
@@ -110,6 +110,30 @@ describe('storageDedup', () => {
         const summary = aggregateByDedupKey([dav, sftp]);
         expect(summary.uniqueCount).toBe(1);
         expect(summary.totalUsed).toBe(1_000);
+    });
+
+    // One Telnyx key is one storage, held as the key (a Custom S3 profile) or
+    // as its label (the form, an import). Rust twin
+    // `a_telnyx_key_and_its_label_are_one_storage`.
+    it('a Telnyx key and its label are one storage', async () => {
+        const label = await telnyxProfileLabel('KEY123');
+        const make1 = (username: string, providerId: string, host: string, options = {}) =>
+            make({ id: `${username}${host}`, protocol: 's3', providerId, host, port: 443, username, options, used: 1_000, total: 5_000 });
+        const preset = make1(label, 'telnyx', '');
+        const raw = make1(' KEY123 ', 'custom-s3', 'https://eu-central-1.telnyxcloudstorage.com');
+        const byOption = make1('KEY123', 'custom-s3', '', { endpoint: 'https://us-central-1.telnyxcloudstorage.com' });
+        expect(getStorageDedupKey(raw)).toBe(getStorageDedupKey(preset));
+        expect(getStorageDedupKey(byOption)).toBe(getStorageDedupKey(preset));
+        expect(getStorageDedupKey(preset)).not.toContain('KEY123');
+        const summary = aggregateByDedupKey([preset, raw, byOption]);
+        expect(summary.uniqueCount).toBe(1);
+        expect(summary.totalUsed).toBe(1_000);
+        // Another key, and another service with a key of that shape, stay apart.
+        expect(getStorageDedupKey(make1('KEY124', 'telnyx', ''))).not.toBe(getStorageDedupKey(preset));
+        expect(getStorageDedupKey(make1('KEY123', 'custom-s3', 'https://s3.example.com'))).not.toBe(getStorageDedupKey(preset));
+        // A key long enough for a second SHA-256 block reads the same label too.
+        const long = `KEY${'0123456789abcdef'.repeat(5)}`;
+        expect(getStorageDedupKey(make1(long, 'telnyx', ''))).toBe(getStorageDedupKey(make1(await telnyxProfileLabel(long), 'telnyx', '')));
     });
 
     it('Proton profiles of one account are one drive, in either mode', () => {

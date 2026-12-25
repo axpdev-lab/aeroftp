@@ -1642,7 +1642,7 @@ mod webdav_config_tests {
 }
 
 /// S3-specific configuration
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct S3Config {
     /// S3-compatible endpoint URL (empty for AWS S3)
     pub endpoint: Option<String>,
@@ -1722,6 +1722,60 @@ pub struct S3Config {
     /// `rclone serve s3`, which answers from its own cache and sends uploads
     /// on to Filen afterwards, so a benchmark measures the bridge, not Filen.
     pub filen_desktop_bridge: bool,
+}
+
+/// The access key id is redacted next to the secret ones: a Telnyx profile
+/// signs with its account API key there. Every field is named, so a new one
+/// does not compile until it is placed here.
+impl std::fmt::Debug for S3Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            endpoint,
+            region,
+            access_key_id: _,
+            secret_access_key,
+            session_token,
+            role_arn,
+            role_external_id,
+            role_session_name,
+            role_duration_seconds,
+            role_mfa_serial,
+            role_mfa_token_code,
+            bucket,
+            prefix,
+            path_style,
+            storage_class,
+            sse_mode,
+            sse_kms_key_id,
+            verify_cert,
+            allow_cleartext_endpoint,
+            skip_dir_markers,
+            filen_desktop_bridge,
+        } = self;
+        f.debug_struct("S3Config")
+            .field("endpoint", endpoint)
+            .field("region", region)
+            .field("access_key_id", &"<redacted>")
+            .field("secret_access_key", secret_access_key)
+            .field("session_token", session_token)
+            .field("role_arn", role_arn)
+            .field("role_external_id", role_external_id)
+            .field("role_session_name", role_session_name)
+            .field("role_duration_seconds", role_duration_seconds)
+            .field("role_mfa_serial", role_mfa_serial)
+            .field("role_mfa_token_code", role_mfa_token_code)
+            .field("bucket", bucket)
+            .field("prefix", prefix)
+            .field("path_style", path_style)
+            .field("storage_class", storage_class)
+            .field("sse_mode", sse_mode)
+            .field("sse_kms_key_id", sse_kms_key_id)
+            .field("verify_cert", verify_cert)
+            .field("allow_cleartext_endpoint", allow_cleartext_endpoint)
+            .field("skip_dir_markers", skip_dir_markers)
+            .field("filen_desktop_bridge", filen_desktop_bridge)
+            .finish()
+    }
 }
 
 /// Which MEGA S4 zone an endpoint host belongs to.
@@ -1868,7 +1922,7 @@ impl S3Config {
             .filter(|s| !s.is_empty())
             .map(|s| secrecy::SecretString::from(s.to_string()));
 
-        let (access_key_id, secret_access_key) = s3_access_key_pair(config);
+        let (access_key_id, secret_access_key) = s3_access_key_pair(config, endpoint.as_deref())?;
 
         Ok(Self {
             endpoint,
@@ -1910,28 +1964,41 @@ pub const TELNYX_PLACEHOLDER_SECRET: &str = "telnyx";
 /// Telnyx authenticates with the account API key as the access key id: see
 /// [`crate::bridge_shared::telnyx_api_key`] for where a profile keeps it.
 /// Every other provider signs with `username` / `password` as stored.
-fn s3_access_key_pair(config: &ProviderConfig) -> (String, secrecy::SecretString) {
-    let endpoint = config.extra.get("endpoint").map(String::as_str);
-    if crate::bridge_shared::is_telnyx_s3_profile(
-        s3_provider_id(config),
-        Some("s3"),
-        [Some(config.host.as_str()), endpoint],
-    ) {
+///
+/// `endpoint` is the address the requests go to, and it alone says whether the
+/// account is a Telnyx one: the same lookup refuses share links and redacts
+/// the key ([`super::s3_vendor_limits`]). The preset with another address is
+/// refused, since the key would go there in every request, unprotected.
+fn s3_access_key_pair(
+    config: &ProviderConfig,
+    endpoint: Option<&str>,
+) -> Result<(String, secrecy::SecretString), ProviderError> {
+    if super::s3_vendor_limits::S3VendorLimits::for_endpoint(endpoint).access_key_is_secret {
         let api_key = crate::bridge_shared::telnyx_api_key(
             config.username.as_deref().unwrap_or_default(),
             config.password.as_deref(),
         )
         .unwrap_or_default()
         .to_string();
-        return (
+        return Ok((
             api_key,
             secrecy::SecretString::from(TELNYX_PLACEHOLDER_SECRET.to_string()),
-        );
+        ));
     }
-    (
+    if s3_provider_id(config).map(crate::connection_manifest::canonical_preset_id)
+        == Some(crate::bridge_shared::TELNYX_PROVIDER_ID)
+    {
+        return Err(ProviderError::InvalidConfig(
+            "This Telnyx profile has an endpoint outside telnyxcloudstorage.com, and its API key \
+             is sent only to Telnyx. Restore the Telnyx endpoint, or use a Custom S3 profile for \
+             another service."
+                .to_string(),
+        ));
+    }
+    Ok((
         config.username.clone().unwrap_or_default(),
         secrecy::SecretString::from(config.password.clone().unwrap_or_default()),
-    )
+    ))
 }
 
 /// Preset id as each surface writes it. The GUI and `apply_profile_options`
@@ -4328,6 +4395,32 @@ mod s3_config_assume_role_tests {
         S3Config::from_provider_config(&config).unwrap()
     }
 
+    /// A Telnyx profile signs with its account API key as the access key id.
+    #[test]
+    fn a_debug_print_of_the_config_never_shows_its_keys() {
+        let config = ProviderConfig {
+            name: "test".to_string(),
+            provider_type: ProviderType::S3,
+            host: String::new(),
+            port: None,
+            username: Some("telnyx-0123456789ab".to_string()),
+            password: Some("KEY0199abcdef".to_string()),
+            initial_path: None,
+            extra: [
+                ("bucket", "data"),
+                ("endpoint", "https://us-central-1.telnyxcloudstorage.com"),
+            ]
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect(),
+        };
+        let config = S3Config::from_provider_config(&config).unwrap();
+        assert_eq!(config.access_key_id, "KEY0199abcdef");
+        let shown = format!("{config:?}");
+        assert!(!shown.contains("KEY0199abcdef"), "{shown}");
+        assert!(shown.contains("data"), "{shown}");
+    }
+
     #[test]
     fn assume_role_fields_absent_by_default() {
         let mut extra = std::collections::HashMap::new();
@@ -4591,6 +4684,41 @@ mod s3_config_telnyx_credential_tests {
                 S3Config::from_provider_config(&config(provider_id, "KEY123", "anything")).unwrap();
             assert_eq!(cfg.access_key_id, "KEY123", "{provider_id:?}");
         }
+    }
+
+    /// The requests go to `endpoint`, whatever the preset or the host say: the
+    /// key is read out of the secret only for an address that is Telnyx's.
+    #[test]
+    fn a_telnyx_key_goes_only_to_a_telnyx_address() {
+        for (username, password) in [("label", "KEY123"), ("KEY123", "anything")] {
+            let mut preset = config(Some("telnyx"), username, password);
+            preset
+                .extra
+                .insert("endpoint".into(), "https://s3.example.com".into());
+            match S3Config::from_provider_config(&preset) {
+                Err(ProviderError::InvalidConfig(message)) => {
+                    assert!(message.contains("telnyxcloudstorage.com"), "{message}");
+                    assert!(!message.contains("KEY123"), "{message}");
+                }
+                other => panic!("{username}: {:?}", other.map(|c| c.endpoint)),
+            }
+        }
+        // The host names Telnyx, but the explicit endpoint is where it goes.
+        let mut custom = config(Some("custom-s3"), "label", "KEY123");
+        custom
+            .extra
+            .insert("endpoint".into(), "https://s3.example.com".into());
+        let cfg = S3Config::from_provider_config(&custom).unwrap();
+        assert_eq!(cfg.access_key_id, "label");
+        // The bare domain is Telnyx's too, with the same protection.
+        let mut apex = config(Some("custom-s3"), "label", "KEY123");
+        apex.host = "telnyxcloudstorage.com".to_string();
+        let cfg = S3Config::from_provider_config(&apex).unwrap();
+        assert_eq!(cfg.access_key_id, "KEY123");
+        let limits = crate::providers::s3_vendor_limits::S3VendorLimits::for_endpoint(
+            cfg.endpoint.as_deref(),
+        );
+        assert!(limits.access_key_is_secret && !limits.presigned_urls);
     }
 
     #[test]

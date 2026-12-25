@@ -606,6 +606,8 @@ const OPTIONS_OFF_WHEN_ABSENT: [&str; 4] = [
 /// apart: a backup that only changes a bucket, or any other setting, stays an
 /// overwrite. Absent, null and empty values are the same absence, an absent
 /// `protocol` is FTP and an absent `verifyCert` is true, as when connecting.
+/// A Telnyx API key kept as the user name and the label an import or an export
+/// writes for that key are one account.
 pub fn same_target(a: &serde_json::Value, b: &serde_json::Value) -> bool {
     let present = |value: Option<&serde_json::Value>| -> serde_json::Value {
         match value {
@@ -640,6 +642,12 @@ pub fn same_target(a: &serde_json::Value, b: &serde_json::Value) -> bool {
             name.to_ascii_lowercase(),
             &host[end..]
         )
+    };
+    let account = |p: &serde_json::Value| match present(p.get("username")) {
+        serde_json::Value::String(_) => {
+            serde_json::Value::String(crate::bridge_shared::shown_profile_username(p))
+        }
+        other => other,
     };
     // The value a connection would use when a field is left out.
     let protocol = |p: &serde_json::Value| match present(p.get("protocol")) {
@@ -685,7 +693,8 @@ pub fn same_target(a: &serde_json::Value, b: &serde_json::Value) -> bool {
     };
     host(a) == host(b)
         && protocol(a) == protocol(b)
-        && ["port", "username", "providerId"]
+        && account(a) == account(b)
+        && ["port", "providerId"]
             .iter()
             .all(|key| present(a.get(key)) == present(b.get(key)))
         && OPTIONS_THAT_GUARD_THE_SECRET
@@ -712,6 +721,19 @@ pub fn overwrite_profile(
                 continue;
             }
             target.insert(key.clone(), value.clone());
+        }
+        // A stored Telnyx profile can hold its API key as the user name, and
+        // the file only that key's label (an export without credentials): the
+        // same account, but the label signs nothing, so the key stays.
+        let stored_name = existing.get("username").and_then(|v| v.as_str());
+        if source.get("hasStoredCredential").and_then(|v| v.as_bool()) != Some(true)
+            && stored_name.is_some_and(|name| {
+                let shown = crate::bridge_shared::shown_profile_username(existing);
+                shown != name
+                    && source.get("username").and_then(|v| v.as_str()) == Some(shown.as_str())
+            })
+        {
+            target.insert("username".to_string(), existing["username"].clone());
         }
         // When the import replaces credentials OR restores a vaulted session
         // token, the token state is owned by the import (the vault write plus
@@ -917,6 +939,16 @@ pub(crate) fn same_target_shared_vectors(
         "username": "alice",
         "options": {}
     });
+    let telnyx = |username: &str| {
+        json!({
+            "protocol": "s3",
+            "host": "",
+            "port": 443,
+            "username": username,
+            "providerId": "telnyx",
+            "options": { "region": "us-central-1" }
+        })
+    };
     vec![
         (
             "same target keeps existing credential",
@@ -984,6 +1016,18 @@ pub(crate) fn same_target_shared_vectors(
                 "username": "alice",
                 "options": { "verifyCert": false }
             }),
+            false,
+        ),
+        (
+            "a Telnyx key as the user name and its label are one account",
+            telnyx("KEY123"),
+            telnyx("telnyx-b80026d579eb"),
+            true,
+        ),
+        (
+            "the label of another Telnyx key clears credential",
+            telnyx("KEY124"),
+            telnyx("telnyx-b80026d579eb"),
             false,
         ),
         (
@@ -2076,6 +2120,27 @@ mod tests {
                 .map(String::as_str),
             Some("old-modes")
         );
+    }
+
+    /// A profile that keeps its Telnyx key as the user name keeps signing in
+    /// after an export without credentials of itself is laid over it: the file
+    /// holds only the label. A file that brings the key as its secret brings
+    /// the label too.
+    #[test]
+    fn a_telnyx_label_never_replaces_the_stored_key() {
+        let stored = json!({"id": "t", "name": "t", "host": "", "port": 443, "protocol": "s3",
+            "providerId": "telnyx", "username": "KEY123", "options": {"bucket": "old"}});
+        let label = "telnyx-b80026d579eb";
+        let mut file = stored.clone();
+        file["username"] = json!(label);
+        file["options"]["bucket"] = json!("new");
+        file["hasStoredCredential"] = json!(false);
+        let merged = overwrite_profile(&stored, &file);
+        assert_eq!(merged["username"], "KEY123");
+        assert_eq!(merged["options"]["bucket"], "new");
+
+        file["hasStoredCredential"] = json!(true);
+        assert_eq!(overwrite_profile(&stored, &file)["username"], label);
     }
 
     #[test]

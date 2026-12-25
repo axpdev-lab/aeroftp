@@ -23,15 +23,19 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::time::Instant;
 
-/// Minimal profile metadata exposed to agents: all fields safe to log
-/// (no secrets). Everything else stays in the vault.
+/// The metadata of a saved profile a connect needs. What an agent is shown is
+/// [`profile_block`]; everything else stays in the vault.
 #[derive(Debug, Clone)]
 pub struct ProfileSummary {
     pub id: String,
     pub name: String,
     pub protocol: String,
     pub host: String,
+    /// The saved login, what the connection signs in with. It can be the API
+    /// key of a Telnyx profile: show `shown_username`, never this.
     pub username: String,
+    /// The name to show ([`crate::bridge_shared::shown_profile_username`]).
+    pub shown_username: String,
     pub port: Option<u16>,
     pub initial_path: String,
     /// True when the saved S3 profile recorded a vaulted AWS STS session token
@@ -153,6 +157,7 @@ fn profile_summary_from(matched: &Value) -> ProfileSummary {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string(),
+        shown_username: crate::bridge_shared::shown_profile_username(matched),
         port: matched
             .get("port")
             .and_then(|v| v.as_u64())
@@ -866,8 +871,8 @@ pub fn profile_block(profile: &ProfileSummary) -> Value {
     if !profile.host.is_empty() {
         obj["host"] = json!(profile.host);
     }
-    if !profile.username.is_empty() {
-        obj["username"] = json!(profile.username);
+    if !profile.shown_username.is_empty() {
+        obj["username"] = json!(profile.shown_username);
     }
     if let Some(p) = profile.port {
         obj["port"] = json!(p);
@@ -1845,6 +1850,26 @@ mod tests {
         assert_eq!(m.get("bucket"), Some(&"ok".to_string()));
     }
 
+    /// The connect answer names the profile to a model or an MCP client: a
+    /// Telnyx key saved as the user name, the address only in the endpoint
+    /// option, is shown as its label, while the connection keeps the key.
+    #[test]
+    fn the_connect_answer_never_shows_a_telnyx_key() {
+        let saved = [serde_json::json!({
+            "id": "t", "name": "telnyx", "protocol": "s3", "host": "",
+            "providerId": "custom-s3", "username": "KEY123",
+            "options": {"endpoint": "https://us-central-1.telnyxcloudstorage.com"}
+        })];
+        let profile = lookup_profile_in(&saved, "telnyx").unwrap();
+        assert_eq!(profile.username, "KEY123", "what the connection signs with");
+        let shown = profile_block(&profile);
+        assert_eq!(
+            shown["username"],
+            serde_json::json!(crate::bridge_shared::telnyx_profile_label("KEY123"))
+        );
+        assert!(!shown.to_string().contains("KEY123"), "{shown}");
+    }
+
     #[test]
     fn extras_for_connect_overwrites_options_borne_profile_id() {
         let profile = ProfileSummary {
@@ -1853,6 +1878,7 @@ mod tests {
             protocol: "jottacloud".to_string(),
             host: String::new(),
             username: String::new(),
+            shown_username: String::new(),
             port: None,
             initial_path: "/".to_string(),
             has_stored_session_token: false,
@@ -1873,6 +1899,7 @@ mod tests {
             protocol: "sftp".to_string(),
             host: "192.0.2.1".to_string(),
             username: "root".to_string(),
+            shown_username: "root".to_string(),
             port: None,
             initial_path: "/".to_string(),
             has_stored_session_token: false,

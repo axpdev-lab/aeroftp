@@ -466,6 +466,34 @@ describe('A 4shared sign-in of the connection form', () => {
     });
 });
 
+describe('An address the user completes', () => {
+    const openWebDav = async (providerId: string, host: string) => {
+        profiles = [{ id: 'edited', name: 'Account', host, port: 443, username: 'me@example.com', protocol: 'webdav', providerId, password: 'fixture-password' } as ServerProfile];
+        await renderEditor();
+        return [...container.querySelectorAll<HTMLInputElement>('input')].find(input => input.value === host);
+    };
+
+    it('is an open field of the Dosya WebDAV form, with its help and nothing under Advanced', async () => {
+        const server = await openWebDav('dosya-webdav', 'https://api.dosya.dev/webdav/');
+        expect(server, 'server field').toBeDefined();
+        expect(server!.readOnly || server!.disabled).toBe(false);
+        expect(container.textContent).toContain('/webdav/<workspace id or name>/All/');
+        const full = 'https://api.dosya.dev/webdav/ws_1/All/';
+        await act(async () => {
+            Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(server, full);
+            server!.dispatchEvent(new Event('input', { bubbles: true }));
+        });
+        await act(async () => button('common.save').click());
+        expect(profiles[0].host).toBe(full);
+        expect([...container.querySelectorAll('button')].some(b => b.textContent?.trim() === 'protocol.advanced')).toBe(false);
+    });
+
+    it('stays under Advanced for a preset that manages its address', async () => {
+        expect(await openWebDav('koofr', 'https://app.koofr.net/dav/Koofr')).toBeUndefined();
+        expect(button('protocol.advanced')).toBeDefined();
+    });
+});
+
 describe('IntroHub form drafts across tab switches', () => {
     async function openHub() {
         profiles = ['First', 'Second'].map((name, index) => ({
@@ -3158,13 +3186,13 @@ describe('The quota refresh an upload schedules', () => {
     describe('on a WebDAV server that reports no quota', () => {
         const refused = new Error('Failed to get storage info: Operation not supported: storage_info');
         const cached = { used: 40, total: 0, usedSource: 'scan', fileCount: 3 };
-        async function connect(options: Record<string, unknown>, extra: Record<string, unknown> = {}, answer = refused) {
-            const params = { protocol: 'webdav', server: 'https://dav.example.test/', username: 'u', password: '', options, savedServerId: 'W', ...(extra.providerId ? { providerId: extra.providerId } : {}) } as ConnectionParams;
+        async function connect(options: Record<string, unknown>, extra: Record<string, unknown> = {}, answer = refused, live: Partial<ConnectionParams> = {}) {
+            const params = { protocol: 'webdav', server: 'https://dav.example.test/', username: 'u', password: '', options, savedServerId: 'W', ...(extra.providerId ? { providerId: extra.providerId } : {}), ...live } as ConnectionParams;
             const profile = { id: 'W', name: 'W', protocol: 'webdav', host: 'https://dav.example.test/', username: 'u', options, ...extra };
             const rig = await uploadRig(answer);
-            rig.store.set('W', structuredClone(profile));
+            if (params.savedServerId) rig.store.set('W', structuredClone(profile));
             await rig.slice.fetchStorageQuota('webdav', params, { newConnection: true,
-                tab: quotaTabOf({ id: 'w', savedServerId: 'W', connectionParams: params, remotePath: '/', scanCapture: scanCaptureOf(params, '/') } as Parameters<typeof quotaTabOf>[0]) });
+                tab: quotaTabOf({ id: 'w', savedServerId: params.savedServerId, connectionParams: params, remotePath: '/', scanCapture: scanCaptureOf(params, '/') } as Parameters<typeof quotaTabOf>[0]) });
             await rig.settle();
             return { first: rig.shown[0], last: rig.shown[rig.shown.length - 1], scans: rig.calls('provider_scan_used') };
         }
@@ -3179,6 +3207,15 @@ describe('The quota refresh an upload schedules', () => {
         it('starts the first scan the profile opted in to, once', async () => {
             expect((await connect({ autoScanUsedOnConnect: true })).scans).toBe(1);
             expect((await connect({ autoScanUsedOnConnect: true }, { lastQuota: cached })).scans).toBe(0);
+        });
+        it('does both for a connection that is not saved, from its own options', async () => {
+            const unsaved = { savedServerId: undefined };
+            expect(await connect({ manualTotalBytes: 100 }, {}, refused, unsaved)).toMatchObject({ last: { used: 0, total: 100, free: 100 }, scans: 0 });
+            expect((await connect({ autoScanUsedOnConnect: true }, {}, refused, unsaved)).scans).toBe(1);
+            // Without either, nothing is shown and nothing scanned; and a cap
+            // is still ignored where the provider serves its own quota.
+            expect(await connect({}, {}, refused, unsaved)).toMatchObject({ last: null, scans: 0 });
+            expect((await connect({ manualTotalBytes: 100 }, { providerId: 'koofr' }, refused, unsaved)).last).toBeNull();
         });
         it('ignores a leftover manual total where the provider serves its own quota', async () => {
             expect((await connect({ manualTotalBytes: 100 }, { providerId: 'koofr' })).last).toBeNull();

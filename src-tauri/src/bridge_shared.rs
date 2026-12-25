@@ -135,8 +135,10 @@ fn s3_host_map() -> &'static [(S3HostEntry, Vec<regex::Regex>)] {
 /// table: the host equals one of its domains or ends with `.` + domain, or
 /// matches one of its host patterns. Never a substring, so a bucket named
 /// after another vendor stays with the host's vendor and a lookalike matches
-/// nothing (#1506 Requested 173).
+/// nothing (#1506 Requested 173). The trailing dot of a fully qualified name
+/// is not part of the host.
 fn s3_provider_for_host(host: &str) -> Option<&'static str> {
+    let host = host.trim_end_matches('.');
     s3_host_map().iter().find_map(|(entry, patterns)| {
         let by_domain = entry.domains.iter().any(|domain| {
             host == domain
@@ -165,7 +167,7 @@ pub(crate) fn map_s3_provider_from_endpoint(endpoint: &str) -> &'static str {
     if h.is_empty() {
         return "amazon-s3";
     }
-    let host = h.split(':').next().unwrap_or("");
+    let host = h.split(':').next().unwrap_or("").trim_end_matches('.');
     if let Some(provider_id) = s3_provider_for_host(host) {
         return provider_id;
     }
@@ -2010,9 +2012,12 @@ impl ExportReport for crate::rclone_import::RcloneExportOutcome {
 // in an import) and a non-secret label in `username`, because `username` is
 // shown in lists, search, MCP and exports without credentials. Third-party
 // tools hold the key as their access key id, so imports move it into the
-// secret and exports move it back.
+// secret and exports move it back. A profile saved before that, or made as
+// Custom S3, still holds the key in `username`: every surface that hands the
+// name out reads it through `shown_profile_username` or
+// `shown_config_username`, never from the field.
 
-const TELNYX_PROVIDER_ID: &str = "telnyx";
+pub(crate) const TELNYX_PROVIDER_ID: &str = "telnyx";
 const TELNYX_LABEL_PREFIX: &str = "telnyx-";
 
 /// The non-secret `username` an imported Telnyx profile is saved with:
@@ -2080,7 +2085,7 @@ pub fn telnyx_api_key<'a>(username: &'a str, secret: Option<&'a str>) -> Option<
 /// profile can hold its API key as `username` (one made as Custom S3, or saved
 /// before the form kept only the key's label): its label is shown instead. The
 /// profile is not changed, since that key is what it signs with.
-pub fn shown_username(
+fn shown_username(
     username: &str,
     provider_id: Option<&str>,
     protocol: Option<&str>,
@@ -2101,6 +2106,44 @@ pub fn shown_profile_username(profile: &serde_json::Value) -> String {
         text("protocol"),
         [text("host"), endpoint_option(profile.get("options"))],
     )
+}
+
+/// The account a profile's S3 storage is counted under: the label of a Telnyx
+/// key, the same for a profile that holds the key and one that holds its
+/// label, or `None` for any other profile. A Telnyx account is one storage
+/// whichever regional host a profile names.
+pub(crate) fn telnyx_storage_account(
+    username: &str,
+    provider_id: Option<&str>,
+    protocol: &str,
+    host: &str,
+    options: Option<&serde_json::Value>,
+) -> Option<String> {
+    let hosts = [Some(host), endpoint_option(options)];
+    is_telnyx_s3_profile(provider_id, Some(protocol), hosts)
+        .then(|| shown_username(username.trim(), provider_id, Some(protocol), hosts))
+}
+
+/// [`shown_username`] of the configuration a connection is opened with.
+pub fn shown_config_username(config: &crate::providers::ProviderConfig) -> String {
+    let extra = |key: &str| config.extra.get(key).map(String::as_str);
+    shown_username(
+        config.username.as_deref().unwrap_or_default(),
+        extra("provider_id"),
+        (config.provider_type == crate::providers::ProviderType::S3).then_some("s3"),
+        [Some(&config.host), extra("endpoint")],
+    )
+}
+
+/// Leaves the label in place of an API key kept as `username`, for an export
+/// without credentials.
+pub fn drop_telnyx_key_from_username(server: &mut crate::profile_export::ServerProfileExport) {
+    server.username = shown_username(
+        &server.username,
+        server.provider_id.as_deref(),
+        server.protocol.as_deref(),
+        [Some(&server.host), endpoint_option(server.options.as_ref())],
+    );
 }
 
 /// Moves the API key of a Telnyx profile into `credential` (see
@@ -2139,17 +2182,20 @@ pub fn normalize_telnyx_import(server: &mut crate::profile_export::ServerProfile
     move_telnyx_key_into_credential(&mut server.username, &mut server.credential)
 }
 
+/// [`is_telnyx_s3_profile`] of a saved or imported profile in its JSON shape.
+pub fn is_telnyx_s3_record(profile: &serde_json::Value) -> bool {
+    let text = |key: &str| profile.get(key).and_then(serde_json::Value::as_str);
+    is_telnyx_s3_profile(
+        text("providerId"),
+        text("protocol"),
+        [text("host"), endpoint_option(profile.get("options"))],
+    )
+}
+
 /// [`normalize_telnyx_import`] for an import record in its camelCase JSON
 /// shape (`username`, `credential`, `providerId`, `protocol`).
 pub fn normalize_telnyx_import_json(server: &mut serde_json::Value) -> bool {
-    let is_telnyx = is_telnyx_s3_profile(
-        server.get("providerId").and_then(serde_json::Value::as_str),
-        server.get("protocol").and_then(serde_json::Value::as_str),
-        [
-            server.get("host").and_then(serde_json::Value::as_str),
-            endpoint_option(server.get("options")),
-        ],
-    );
+    let is_telnyx = is_telnyx_s3_record(server);
     let Some(object) = server.as_object_mut().filter(|_| is_telnyx) else {
         return false;
     };
@@ -2173,6 +2219,12 @@ pub fn normalize_telnyx_import_json(server: &mut serde_json::Value) -> bool {
     true
 }
 
+/// Why an export with credentials leaves out a Telnyx profile that
+/// [`telnyx_export_credentials`] gives an empty access key: the remote would
+/// be written, and counted, without the key it signs in with.
+pub const TELNYX_KEY_MISSING: &str =
+    "no Telnyx API key to write: the vault holds none for this profile, or its endpoint is not telnyxcloudstorage.com";
+
 /// The access key id and secret a third-party export writes for a Telnyx S3
 /// profile, or `None` for any other profile. With credentials and the API key
 /// from the vault, the access key is the API key and the secret is the
@@ -2192,8 +2244,21 @@ pub fn telnyx_export_credentials(
     ) {
         return None;
     }
+    // As a connection does, the key goes only next to a Telnyx address: the
+    // one the export writes. The preset's own is built from the stored region,
+    // and one with a `/` in it (`evil.example/`) moves the host.
+    let address = crate::rclone_import::s3_export_endpoint(
+        crate::connection_manifest::canonical_preset_id(field("providerId").unwrap_or("custom-s3")),
+        field("host").unwrap_or_default(),
+        entry.get("options"),
+    );
+    let include_credentials = include_credentials
+        && crate::providers::s3_vendor_limits::S3VendorLimits::for_endpoint(address.as_deref())
+            .access_key_is_secret;
+    // The placeholder alone, as an export without credentials leaves it, is no
+    // key.
     let api_key = telnyx_api_key(field("username").unwrap_or_default(), vault_secret)
-        .filter(|_| include_credentials);
+        .filter(|key| include_credentials && *key != crate::providers::TELNYX_PLACEHOLDER_SECRET);
     Some(match api_key {
         Some(key) => (
             key.to_string(),
@@ -3331,6 +3396,11 @@ mod tests {
                 "host": "eu-central-1.telnyxcloudstorage.com"}),
             serde_json::json!({"username": "KEY123", "protocol": "s3",
                 "options": {"endpoint": "https://us-central-1.telnyxcloudstorage.com"}}),
+            // The same hosts as fully qualified names.
+            serde_json::json!({"username": "KEY123", "protocol": "s3", "providerId": "custom-s3",
+                "host": "eu-central-1.telnyxcloudstorage.com."}),
+            serde_json::json!({"username": "KEY123", "protocol": "s3",
+                "options": {"endpoint": "https://us-central-1.telnyxcloudstorage.com.:443/"}}),
         ] {
             assert_eq!(shown(profile.clone()), label, "{profile}");
         }
@@ -3465,6 +3535,15 @@ mod tests {
         for secret in [None, Some("  ")] {
             assert_eq!(
                 telnyx_export_credentials(&entry("telnyx", "", &label), true, secret),
+                Some((String::new(), None))
+            );
+        }
+        // The preset with another address: the key is not written next to it.
+        let mut elsewhere = entry("telnyx", "", &label);
+        elsewhere["options"] = serde_json::json!({ "endpoint": "https://s3.example.com" });
+        for elsewhere in [elsewhere, entry("telnyx", "s3.example.com", "KEY123")] {
+            assert_eq!(
+                telnyx_export_credentials(&elsewhere, true, Some("KEY123")),
                 Some((String::new(), None))
             );
         }

@@ -44,7 +44,7 @@ import { getVersion } from '@tauri-apps/api/app';
 import {
   FileListResponse, ConnectionParams, DownloadParams, UploadParams,
   LocalFile, TransferEvent, TransferProgress, RemoteFile, FtpSession, ServerProfile,
-  ProviderType, isOAuthProvider, isFourSharedProvider, isNativeApiProtocol, isNonFtpProvider, usesProviderApi, isFtpProtocol, isSshProtocol, providerSupportsCryptOverlay, connectionSupportsStorageQuota, s3PresetReportsUsage, s3PresetOffersObjectTags, s3OffersShareLinks, supportsNativeShareLink, sharesFoldersByLink,
+  ProviderType, isOAuthProvider, isFourSharedProvider, isNativeApiProtocol, isNonFtpProvider, usesProviderApi, isFtpProtocol, isSshProtocol, providerSupportsCryptOverlay, connectionSupportsStorageQuota, s3PresetReportsUsage, s3PresetOffersObjectTags, s3OffersShareLinks, shownConnectionUsername, supportsNativeShareLink, sharesFoldersByLink,
   resolveEffectiveQuota, effectiveManualCap,
   AeroVaultOverlaySession,
   DeltaEligibilityProbeResult,
@@ -4356,19 +4356,20 @@ const App: React.FC = () => {
         // opt-in (review on #1712).
         const owner = resolveQuotaOwner(all, tab);
         const prof = owner.owns ? owner.profile : undefined;
-        if (prof) {
-          const q = prof.lastQuota;
+        // An unsaved connection has no cache; its cap and opt-in are the form's.
+        {
+          const q = prof?.lastQuota;
           // The saved profile is the source of truth for the manual cap
           // and the opt-in (the form persists them there), not the live
           // session options which may be stale after edit+reconnect.
           // As above, never for a provider that serves its own quota.
           const manualTotal = effectiveManualCap(
-            (typeof prof.options?.manualTotalBytes === 'number' && prof.options.manualTotalBytes > 0)
+            (typeof prof?.options?.manualTotalBytes === 'number' && prof.options.manualTotalBytes > 0)
               ? prof.options.manualTotalBytes
               : opts?.manualTotalBytes,
-            prof.protocol, prof.providerId, prof.host, prof.options,
+            prof?.protocol ?? liveCp.protocol, prof?.providerId ?? liveCp.providerId, prof?.host ?? liveCp.server, prof?.options ?? liveCp.options,
           );
-          const autoScan = !!(prof.options?.autoScanUsedOnConnect || opts?.autoScanUsedOnConnect);
+          const autoScan = !!(prof?.options?.autoScanUsedOnConnect || opts?.autoScanUsedOnConnect);
           // After a refused usage call the cached figure may be the one the API
           // gave before, which is no scan: only a real scan counts as the
           // baseline there, so the opted-in first scan can still run.
@@ -18828,7 +18829,7 @@ const App: React.FC = () => {
 
     // Add native Share Link for providers that support it (OAuth + S3 pre-signed URLs + MEGA)
     const hasNativeShareLink = currentProtocol && supportsNativeShareLink(currentProtocol)
-      && (currentProtocol !== 's3' || s3OffersShareLinks(liveConnectionParams.providerId, liveConnectionParams.server))
+      && (currentProtocol !== 's3' || s3OffersShareLinks(liveConnectionParams.providerId, liveConnectionParams.server, liveConnectionParams.options?.endpoint))
       && (!file.is_dir || sharesFoldersByLink(currentProtocol));
     if (hasNativeShareLink) {
       // Resolve share link icon from provider logo map (supports S3/WebDAV sub-providers)
@@ -25441,7 +25442,7 @@ const App: React.FC = () => {
           selectedFiles={Array.from(selectedRemoteFiles)}
           serverHost={liveConnectionParams.server}
           serverPort={liveConnectionParams.port}
-          serverUser={liveConnectionParams.username}
+          serverUser={shownConnectionUsername(liveConnectionParams)}
           activeFilePanel={activePanel}
           isCloudConnection={isCloudActive}
           sshConnection={isConnected && isSshProtocol(liveConnectionParams.protocol) ? {
@@ -25602,7 +25603,7 @@ const App: React.FC = () => {
             isConnected={isConnected}
             connectionParams={{
               server: liveConnectionParams.server || '',
-              username: liveConnectionParams.username || '',
+              username: shownConnectionUsername(liveConnectionParams),
               // No default: an unknown protocol shows as unknown ('-').
               protocol: liveConnectionParams.protocol,
             }}

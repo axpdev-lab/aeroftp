@@ -1430,6 +1430,13 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
         // same for a manual connect, #128 item E).
         window.dispatchEvent(new CustomEvent('aeroftp-cancel-totp-autoretry'));
 
+        // The effect above labels the key when its digest arrives, which can be
+        // after this click: the label and the key saved are the ones of the key
+        // in the form now.
+        const telnyxCredentials = protocol === 's3' && telnyxKeyOnly
+            ? await telnyxFormCredentials(connectionParams.username, connectionParams.password)
+            : null;
+        const passwordToSave = telnyxCredentials?.password ?? connectionParams.password;
         const normalizedParams = protocol === 'mtp'
             ? {
                 ...connectionParams,
@@ -1444,7 +1451,7 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
                 ...connectionParams,
                 server: connectionParams.server || connectionProfileDefaults(protocol, connectionParams.providerId).server,
                 port: connectionParams.port || connectionProfileDefaults(protocol, connectionParams.providerId).port,
-                username: connectionParams.username || connectionProfileDefaults(protocol, connectionParams.providerId).username,
+                username: telnyxCredentials?.username || connectionParams.username || connectionProfileDefaults(protocol, connectionParams.providerId).username,
                 providerId: connectionParams.providerId || connectionProfileDefaults(protocol, connectionParams.providerId).providerId,
             };
 
@@ -1509,7 +1516,7 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
                 }
                 if (switched.kind === 'switched') protonInitialPath = switched.initialPath;
             }
-            const credentialStored = await tryStoreCredential(`server_${editingProfileId}`, connectionParams.password, credentials.write);
+            const credentialStored = await tryStoreCredential(`server_${editingProfileId}`, passwordToSave, credentials.write);
             const prevProfile = existingServers.find((s) => s.id === editingProfileId);
             const filenKeyStored = await stashFilenApiKey(editingProfileId, optionsToSave, prevProfile?.hasStoredFilenApiKey, credentials.write);
             // #389: `server_<id>` holds the password of the profile's active mode
@@ -1552,7 +1559,7 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
                         username: protocol === 'mtp' ? '' : normalizedParams.username,
                         hasStoredCredential: protocol === 'mtp'
                             ? false
-                            : (credentialStored || (s.hasStoredCredential && !connectionParams.password && !passwordExplicitlyCleared)),
+                            : (credentialStored || (s.hasStoredCredential && !passwordToSave && !passwordExplicitlyCleared)),
                         hasStoredFilenApiKey: filenKeyStored,
                         protocol: protocol as ProviderType,
                         options: protocol === 'mtp' ? undefined : optionsToSave,
@@ -1610,7 +1617,7 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
             }
         } else if (saveConnection) {
             const newId = `srv_${Date.now()}_${Math.random().toString(36).slice(2, 11)}`;
-            const credentialStored = await tryStoreCredential(`server_${newId}`, connectionParams.password, credentials.write);
+            const credentialStored = await tryStoreCredential(`server_${newId}`, passwordToSave, credentials.write);
             const filenKeyStored = await stashFilenApiKey(newId, optionsToSave, undefined, credentials.write);
             const newName = connectionName || normalizedParams.server || protocol;
             const duplicate = findDuplicateProfile(
@@ -6375,7 +6382,12 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
                                         )}
                                         {(() => {
                                             const isNonGenericS3 = protocol === 's3' && selectedProviderId && !getProviderById(selectedProviderId)?.isGeneric;
-                                            const hasPresetServer = selectedProvider && selectedProvider.defaults?.server && !selectedProvider.isGeneric;
+                                            // An address the user completes is no managed endpoint: it is
+                                            // shown here, with its help, and not in Advanced Options.
+                                            const serverHelp = selectedProvider?.serverCompletedByUser
+                                                ? selectedProvider.fields?.find(f => f.key === 'server')?.helpText : undefined;
+                                            const hasPresetServer = selectedProvider && selectedProvider.defaults?.server && !selectedProvider.isGeneric
+                                                && !selectedProvider.serverCompletedByUser;
                                             // Reinforce the preset: a preset endpoint stays hidden from the
                                             // main form in EVERY mode (add and edit), so switching modes in
                                             // edit behaves like add and the managed endpoint is never shown
@@ -6407,6 +6419,7 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
                                                 </div>
                                             );
                                             return (
+                                                <div>
                                                 <div className="flex gap-2">
                                                     <div className="flex-1 min-w-0">
                                                         <div className="flex items-center gap-2 mb-1.5">
@@ -6435,6 +6448,8 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
                                                             readOnly={!!hasPresetServer}
                                                         />
                                                     </div>
+                                                </div>
+                                                {serverHelp && <p className="text-xs text-gray-500 mt-1">{presetText(serverHelp)}</p>}
                                                 </div>
                                             );
                                         })()}
@@ -6646,7 +6661,8 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
                                             // Server/Port row is hidden for a preset provider in both, so edit
                                             // must expose the managed endpoint here too (collapsed, unlock-
                                             // gated), matching add mode and keeping it overridable.
-                                            const hasPresetServer = selectedProvider && selectedProvider.defaults?.server && !selectedProvider.isGeneric;
+                                            const hasPresetServer = selectedProvider && selectedProvider.defaults?.server && !selectedProvider.isGeneric
+                                                && !selectedProvider.serverCompletedByUser;
                                             // Z.4.5 R1: providers marked `serverLocked` ALWAYS surface the
                                             // accordion (even in edit mode) because the main Server/Port
                                             // row is unconditionally hidden for them. Without this branch

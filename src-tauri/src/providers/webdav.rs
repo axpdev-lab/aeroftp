@@ -1097,15 +1097,16 @@ fn quota_from_props(props: &HashMap<String, String>) -> Result<super::StorageInf
 /// answers that root with an empty listing (it used to be a 400) and every
 /// write there with 404, so a profile without its workspace looked connected
 /// to an empty account. The start folder counts when it names the workspace,
-/// and may repeat the `/webdav/` of the address.
-fn names_no_dosya_workspace(url: &str, start: Option<&str>) -> bool {
+/// and may repeat the `/webdav/` of the address. A route outside `/webdav`
+/// (the bare host with the start folder `/ws_1/All`) names none either.
+pub(crate) fn names_no_dosya_workspace(url: &str, start: Option<&str>) -> bool {
     let Ok(url) = url::Url::parse(url) else {
         return false;
     };
-    if !url
-        .host_str()
-        .is_some_and(|host| host.eq_ignore_ascii_case("api.dosya.dev"))
-    {
+    if !url.host_str().is_some_and(|host| {
+        host.trim_end_matches('.')
+            .eq_ignore_ascii_case("api.dosya.dev")
+    }) {
         return false;
     }
     let names_none = |path: &str| {
@@ -1118,7 +1119,16 @@ fn names_no_dosya_workspace(url: &str, start: Option<&str>) -> bool {
     let start_names_none = names_none(start)
         || (url.path().trim_matches('/').eq_ignore_ascii_case("webdav")
             && start.trim().trim_matches('/').eq_ignore_ascii_case("mount"));
-    names_none(url.path()) && start_names_none
+    let first = |path: &str| {
+        path.split('/')
+            .map(str::trim)
+            .find(|step| !step.is_empty())
+            .map(str::to_ascii_lowercase)
+    };
+    let outside_webdav = first(url.path())
+        .or_else(|| first(start))
+        .is_some_and(|step| step != "webdav");
+    outside_webdav || (names_none(url.path()) && start_names_none)
 }
 
 /// Pure boundary check used by `cd()` and `cd_up()`.
@@ -9181,6 +9191,11 @@ mod tests {
             ("https://api.dosya.dev", Some("/webdav/")),
             ("https://api.dosya.dev/webdav/mount/", None),
             ("https://api.dosya.dev/webdav/", Some("/mount")),
+            ("https://api.dosya.dev./webdav/", None),
+            // The request would go to `/ws_1/All`, outside the gateway.
+            ("https://api.dosya.dev", Some("/ws_1/All")),
+            ("https://api.dosya.dev/ws_1/All/", None),
+            ("https://api.dosya.dev/s3", None),
         ] {
             assert!(names_no_dosya_workspace(url, start), "{url} {start:?}");
         }
@@ -9189,6 +9204,7 @@ mod tests {
             ("https://api.dosya.dev/webdav/mount/ws_1/Disk/All/", None),
             ("https://api.dosya.dev/webdav/", Some("/ws_1/All")),
             ("https://api.dosya.dev", Some("/webdav/ws_1/All")),
+            ("https://api.dosya.dev./webdav/ws_1/All/", None),
             ("https://dav.example.com/webdav/", None),
         ] {
             assert!(!names_no_dosya_workspace(url, start), "{url} {start:?}");
@@ -9245,6 +9261,58 @@ mod tests {
         ] {
             assert_eq!(webdav_request_body_ceiling(other), None, "{other}");
         }
+    }
+
+    /// The two Dosya limits, through the provider: `api.dosya.dev` is made to
+    /// answer from a loopback stub, which counts what reaches it.
+    #[tokio::test]
+    async fn the_dosya_limits_are_refused_before_any_request() {
+        const OK: &str = "HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let (base, hits) = spawn_http_stub(vec![OK]).await;
+        let stub: std::net::SocketAddr = base.trim_start_matches("http://").parse().unwrap();
+        let make = |path: &str| {
+            let mut config = test_config(&format!("http://api.dosya.dev:{}{path}", stub.port()));
+            config.provider_id = Some("dosya-webdav".to_string());
+            let mut provider = WebDavProvider::new(config).unwrap();
+            provider.client = Client::builder()
+                .no_proxy()
+                .resolve("api.dosya.dev", stub)
+                .build()
+                .unwrap();
+            provider
+        };
+
+        let no_workspace = make("/webdav/").connect().await;
+        assert!(
+            matches!(&no_workspace, Err(ProviderError::InvalidConfig(said)) if said.contains("workspace")),
+            "{no_workspace:?}"
+        );
+
+        let mut provider = make("/webdav/ws_1/All/");
+        provider.connected = true;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("big.bin");
+        let local = path.to_str().unwrap();
+        // Sparse: a length and no bytes on the disk.
+        let max = 95 * 1024 * 1024;
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(max + 1).unwrap();
+        let refused = provider.upload(local, "/big.bin", None).await;
+        assert!(
+            matches!(refused, Err(ProviderError::FileTooLarge(_))),
+            "{refused:?}"
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 0, "nothing was sent");
+
+        // At the limit the upload is sent; how the stub takes 95 MiB is not
+        // this test's business.
+        file.set_len(max).unwrap();
+        let sent = provider.upload(local, "/big.bin", None).await;
+        assert!(
+            !matches!(sent, Err(ProviderError::FileTooLarge(_))),
+            "{sent:?}"
+        );
+        assert!(hits.load(Ordering::SeqCst) > 0, "{sent:?}");
     }
 
     /// A window the connection drops is resumed from its mark: a body cut

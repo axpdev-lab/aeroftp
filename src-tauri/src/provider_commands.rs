@@ -3197,6 +3197,7 @@ pub async fn provider_discover_targets(
     // discovery bound already used elsewhere; 10s was rejected because kDrive
     // discovery needs several round trips and would fail on a slow link.
     const DISCOVERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45);
+    let started = std::time::Instant::now();
     let discovery = async {
         Ok::<Vec<ConnectionTarget>, String>(match config.provider_type {
             ProviderType::S3 => {
@@ -3211,7 +3212,17 @@ pub async fn provider_discover_targets(
                     .discover_buckets()
                     .await
                     .map_err(|error| error.to_string())?;
-                let regions = provider.discovered_bucket_regions(&buckets).await;
+                // Inside what is left of the discovery's own limit, or the
+                // list would be lost with a region that stalls.
+                let left = DISCOVERY_TIMEOUT
+                    .saturating_sub(started.elapsed())
+                    .saturating_sub(std::time::Duration::from_secs(1));
+                let regions = provider
+                    .discovered_bucket_regions(
+                        &buckets,
+                        crate::providers::s3::REGION_LOOKUP_LIMIT.min(left),
+                    )
+                    .await;
                 buckets
                     .into_iter()
                     .zip(regions)

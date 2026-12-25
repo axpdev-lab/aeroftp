@@ -170,7 +170,7 @@ impl S3VendorLimits {
             DOSYA_LIMITS
         } else if is_telnyx_eu_host(&host) {
             TELNYX_EU_LIMITS
-        } else if under_domain(&host, "telnyxcloudstorage.com") {
+        } else if on_domain(&host, "telnyxcloudstorage.com") {
             TELNYX_LIMITS
         } else if on_domain(&host, "altare.global") {
             ALTARE_LIMITS
@@ -206,6 +206,8 @@ mod tests {
             ("https://bucket.s3.it-mil.scw.cloud/key", "scaleway"),
             ("https://api.dosya.dev/s3", "dosya"),
             ("https://us-central-1.telnyxcloudstorage.com", "telnyx"),
+            // The bare domain too, as `s3-host-map.json` maps it.
+            ("https://telnyxcloudstorage.com", "telnyx"),
             ("https://bucket.us-west-1.telnyxcloudstorage.com", "telnyx"),
             ("https://eu-central-1.telnyxcloudstorage.com", "telnyx-eu"),
             (
@@ -236,7 +238,6 @@ mod tests {
             "https://s3.fr-par.scw.cloud.example.com",
             "https://api.dosya.dev.example",
             "https://notdosya.dev",
-            "https://telnyxcloudstorage.com",
             "https://telnyxcloudstorage.com.evil.net",
             "https://eu-central-1.telnyxcloudstorage.com.evil.net",
             "https://nottelnyxcloudstorage.com",

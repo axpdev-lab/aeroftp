@@ -42,7 +42,7 @@ export function deriveProviderId(server: SearchableServer): string | undefined {
         // 'cloud.' and must match on a real domain boundary before Nextcloud.
         // Any scheme (`https://`, or `webdav://` / `webdavs://` from an
         // imported profile) before the authority.
-        const davHost = host.replace(/^[a-z][a-z0-9+.-]*:\/\//i, '').split(/[/?#]/)[0].split('@').pop()!.split(':')[0];
+        const davHost = host.replace(/^[a-z][a-z0-9+.-]*:\/\//i, '').split(/[/?#]/)[0].split('@').pop()!.split(':')[0].replace(/\.$/, '');
         if (davHost === 'mail.ru' || davHost.endsWith('.mail.ru')) return 'mailru-cloud';
         // Puter WebDAV: exact dav.puter.com or a subdomain of it.
         if (davHost === 'dav.puter.com' || davHost.endsWith('.dav.puter.com')) return 'puter-webdav';

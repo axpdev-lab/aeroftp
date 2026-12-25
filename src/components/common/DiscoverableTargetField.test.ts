@@ -3,6 +3,7 @@
 
 import { describe, expect, it } from 'vitest';
 import { discoveryResetKey, regionFromDiscoveredTarget } from './DiscoverableTargetField';
+import { s3RegionFromPresetHost } from '../../providers';
 import selectorSource from '../ProtocolSelector.tsx?raw';
 import fieldSource from './DiscoverableTargetField.tsx?raw';
 import { withoutComments } from '../../utils/jsxTag';
@@ -66,6 +67,13 @@ describe('a fetched bucket brings its region', () => {
         expect(regionFromDiscoveredTarget(target, 'us-central-1', undefined)).toBeUndefined();
     });
 
+    it('switches too when only the endpoint names another region', () => {
+        expect(regionFromDiscoveredTarget(target, 'eu-central-1', telnyxRegions, 'us-central-1')).toBe('eu-central-1');
+        expect(regionFromDiscoveredTarget(target, 'eu-central-1', telnyxRegions, 'eu-central-1')).toBeUndefined();
+        expect(regionFromDiscoveredTarget(target, 'eu-central-1', telnyxRegions, undefined)).toBeUndefined();
+        expect(s3RegionFromPresetHost('https://us-central-1.telnyxcloudstorage.com')).toBe('us-central-1');
+    });
+
     it('passes the picked target to the form, which takes its region and endpoint', () => {
         const field = withoutComments(fieldSource);
         // Typing passes no target; leaving the field or Enter does.
@@ -76,7 +84,7 @@ describe('a fetched bucket brings its region', () => {
         const start = selector.indexOf('onChange={(bucket, target) => {');
         expect(start).toBeGreaterThan(-1);
         const handler = selector.slice(start, selector.indexOf('onDiscover={discoverS3Targets', start));
-        expect(handler).toContain('regionFromDiscoveredTarget(target, options.region, regionField?.options)');
+        expect(handler).toMatch(/regionFromDiscoveredTarget\(\s*target, options\.region, regionField\?\.options, s3RegionFromPresetHost\(s3EndpointShown\),?\s*\)/);
         expect(handler).toContain('resolveS3Endpoint(selectedProviderId, region, endpointExtraParams())');
     });
 });

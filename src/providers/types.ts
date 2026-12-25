@@ -104,6 +104,14 @@ export interface ProviderConfig {
      */
     serverLocked?: boolean;
 
+    /**
+     * When true, `defaults.server` is only the start of the address and the
+     * user has to complete it (Dosya's WebDAV: `/webdav/<workspace>/All/`).
+     * The connection form then shows the server field with the other fields,
+     * editable, instead of unlock-gated under Advanced Options.
+     */
+    serverCompletedByUser?: boolean;
+
     /** Form fields for connection */
     fields: ProviderField[];
 

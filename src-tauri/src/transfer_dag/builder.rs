@@ -371,10 +371,27 @@ impl TransferGraphProfile {
         // effective chunk so the parts always cover the whole file. This only
         // changes anything in the clamped case: when unclamped,
         // `div_ceil(file_size, upload_parts) <= chunk_hint`.
+        //
+        // An S3 part must begin on a cell of the file's delta grid, or
+        // `MultipartBaseline::finish` keeps no baseline and the next upload of
+        // the file is a full one. So the chunk is rounded up to whole cells,
+        // unless that passes the largest part the vendor takes.
         let preferred_chunk_size = if multipart_eligible {
-            chunk_hint.max(file_size.div_ceil(upload_parts as u64))
+            let needed = chunk_hint.max(file_size.div_ceil(upload_parts as u64));
+            caps.multipart_delta_part_max
+                .and_then(|max| {
+                    let grid = crate::providers::s3_delta_plan::delta_grid_size(file_size)?;
+                    Some(needed.next_multiple_of(grid)).filter(|aligned| *aligned <= max)
+                })
+                .unwrap_or(needed)
         } else {
             0
+        };
+        // Larger parts cover the file with fewer of them.
+        let upload_parts = if multipart_eligible {
+            upload_parts.min(file_size.div_ceil(preferred_chunk_size).max(1) as usize)
+        } else {
+            upload_parts
         };
 
         Self {
@@ -1998,6 +2015,42 @@ mod tests {
         let built =
             TransferDagBuilder::shaped_file(TransferDirection::Upload, &loose, 20_000 * MIB);
         assert_eq!(built.profile.upload_parts, MAX_MULTIPART_PARTS);
+    }
+
+    /// Every part of an S3 upload begins on a cell of the file's delta grid,
+    /// also when the vendor's part limit makes the parts larger.
+    #[test]
+    fn a_grown_part_stays_on_the_delta_grid() {
+        use crate::providers::s3_delta_plan::{delta_grid_size, S3_PART_MAX};
+        const MIB: u64 = 1024 * 1024;
+        const GIB: u64 = 1024 * MIB;
+        let profile = |file_size: u64, max_parts: Option<u64>, part_max: u64| {
+            let caps = TransferCapabilities {
+                max_multipart_parts: max_parts,
+                multipart_delta_part_max: Some(part_max),
+                ..caps_multipart(16 * MIB)
+            };
+            TransferGraphProfile::resolve(TransferDirection::Upload, &caps, file_size)
+        };
+        for (file_size, max_parts) in [
+            (20 * GIB, Some(1_000)),
+            (20 * GIB + 1, Some(1_000)),
+            (200 * GIB, Some(1_000)),
+            (200 * GIB, None),
+            (GIB, None),
+        ] {
+            let shaped = profile(file_size, max_parts, S3_PART_MAX);
+            let (parts, chunk) = (shaped.upload_parts as u64, shaped.preferred_chunk_size);
+            let grid = delta_grid_size(file_size).unwrap();
+            assert_eq!(chunk % grid, 0, "{file_size}: {chunk} on a grid of {grid}");
+            assert!(parts <= max_parts.unwrap_or(10_000), "{file_size}: {parts}");
+            assert_eq!(parts, file_size.div_ceil(chunk), "{file_size}");
+        }
+        // Dosya takes 95 MiB in one request: 12 cells would be 96, so the part
+        // stays legal and off the grid.
+        let shaped = profile(900 * GIB, None, 95 * MIB);
+        assert!(shaped.preferred_chunk_size <= 95 * MIB);
+        assert!(shaped.upload_parts as u64 * shaped.preferred_chunk_size >= 900 * GIB);
     }
 
     #[test]
