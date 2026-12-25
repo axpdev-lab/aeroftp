@@ -336,6 +336,64 @@ mod reply_end_tests {
         }
     }
 
+    /// Stop reached only a reply already being written: before it, the user
+    /// waited for the whole refusal, and for the second request after it.
+    #[tokio::test]
+    async fn a_stop_before_the_first_answer_ends_the_wait_and_asks_nothing_more() {
+        // The two that can ask twice are stopped in the middle of the refusal.
+        for (provider, refusal, begun) in [
+            ("custom", "temperature is not supported", true),
+            ("ollama", "does not support tools", true),
+            ("anthropic", "no", false),
+            ("google", "no", false),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let request: AIRequest = serde_json::from_value(serde_json::json!({
+                "provider_type": provider, "model": "fixture", "api_key": "fixture-key",
+                "base_url": format!("http://{}", listener.local_addr().unwrap()),
+                "messages": [{"role": "user", "content": "hello"}], "temperature": 0.3,
+                "tools": [{"name": "t", "description": "d", "parameters": {"type": "object"}}],
+            }))
+            .unwrap();
+            let sink = Chunks::default();
+            let id = format!("stop-test-{}", uuid::Uuid::new_v4());
+            let slow = async {
+                // Ollama is asked about its context window before the chat.
+                let mut chat = loop {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    let mut part = [0; 4096];
+                    let read = socket.read(&mut part).await.unwrap();
+                    let head = String::from_utf8_lossy(&part[..read]).to_string();
+                    if !head.contains("/api/ps") && !head.contains("/api/show") {
+                        break socket;
+                    }
+                };
+                let start = format!(
+                    "HTTP/1.1 400 X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    refusal.len()
+                );
+                let (before, after) = if begun {
+                    (start, refusal.to_string())
+                } else {
+                    (String::new(), start + refusal)
+                };
+                chat.write_all(before.as_bytes()).await.unwrap();
+                ai_cancel_stream(id.clone()).await.unwrap();
+                tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                let _ = chat.write_all(after.as_bytes()).await;
+                let again = std::time::Duration::from_millis(200);
+                tokio::time::timeout(again, listener.accept()).await.is_ok()
+            };
+            let (result, asked_again) =
+                tokio::join!(ai_chat_stream_with_sink(&sink, request, &id), slow);
+            assert_eq!(result, Ok(()), "{provider}");
+            assert!(!asked_again, "{provider}");
+            let chunks = sink.0.into_inner().unwrap();
+            assert_eq!(chunks.len(), 1, "{provider}: {chunks:?}");
+            assert!(chunks[0].done && chunks[0].content.is_empty(), "{provider}");
+        }
+    }
+
     /// The same for a reply that comes in one piece.
     #[tokio::test]
     async fn a_whole_reply_with_a_broken_call_does_not_run_it() {
@@ -440,8 +498,28 @@ pub(crate) async fn wait_for_cancel(cancel: &AtomicBool) {
     }
 }
 
+/// Waits for the first answer of a provider unless the user stops before it
+/// comes: a slow refusal, or a model being loaded, takes minutes. `None` once
+/// stopped, with the last chunk sent as for a reply stopped while it is written.
+async fn unless_stopped<T>(
+    cancel: &AtomicBool,
+    sink: &dyn EventSink,
+    stream_id: &str,
+    answer: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    tokio::select! {
+        biased;
+        _ = wait_for_cancel(cancel) => {
+            let last = StreamChunk { done: true, ..StreamChunk::default() };
+            sink.emit_stream_chunk(stream_id, &last);
+            None
+        }
+        answer = answer => Some(answer),
+    }
+}
+
 /// Stream chunk emitted to frontend
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct StreamChunk {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub native_turn: Option<crate::ai_native::NativeTurn>,
@@ -926,7 +1004,11 @@ async fn stream_openai(
         }
     }
 
-    let response = match crate::ai::post_openai_chat(client, &url, headers, body).await? {
+    let answer = crate::ai::post_openai_chat(client, &url, headers, body);
+    let Some(answer) = unless_stopped(cancel, sink, stream_id, answer).await else {
+        return Ok(());
+    };
+    let response = match answer? {
         Ok(response) => response,
         Err((status, error)) => {
             let error = provider_error_text(&error, request.api_key.as_deref(), 500);
@@ -1268,11 +1350,14 @@ async fn stream_anthropic(
         }
     }
 
-    let response = crate::ai::with_anthropic_auth(client.post(&url), api_key)
+    let answer = crate::ai::with_anthropic_auth(client.post(&url), api_key)
         .header("content-type", "application/json")
         .json(&body)
-        .send()
-        .await?;
+        .send();
+    let Some(response) = unless_stopped(cancel, sink, stream_id, answer).await else {
+        return Ok(());
+    };
+    let response = response?;
 
     if !response.status().is_success() {
         let status = response.status();
@@ -1644,12 +1729,15 @@ async fn stream_gemini(
         body["cachedContent"] = serde_json::json!(cache_name);
     }
 
-    let response = client
+    let answer = client
         .post(&url)
         .header("x-goog-api-key", api_key)
         .json(&body)
-        .send()
-        .await?;
+        .send();
+    let Some(response) = unless_stopped(cancel, sink, stream_id, answer).await else {
+        return Ok(());
+    };
+    let response = response?;
     if !response.status().is_success() {
         let status = response.status();
         let err_body = response.text().await.unwrap_or_default();
@@ -1993,7 +2081,11 @@ async fn stream_ollama(
     stream_id: &str,
     cancel: &AtomicBool,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let response = crate::ai_ollama::send(client, request, true).await?;
+    let answer = crate::ai_ollama::send(client, request, true);
+    let Some(answer) = unless_stopped(cancel, sink, stream_id, answer).await else {
+        return Ok(());
+    };
+    let response = answer?;
     let mut turn = crate::ai_native::OllamaTurn::default();
     let mut stream = response.bytes_stream();
     let mut buffer = String::new();

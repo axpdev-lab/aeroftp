@@ -1425,6 +1425,22 @@ pub(crate) fn provider_base_url(provider_type: &AIProviderType, base_url: &str) 
     }
 }
 
+/// What an error is about: the parameter it names, else its message. The rest of
+/// a JSON body can repeat the whole request. Text that is not JSON is read whole.
+fn refused_field(error: &str) -> String {
+    let Ok(body) = serde_json::from_str::<serde_json::Value>(error) else {
+        return error.to_string();
+    };
+    let body = body.get(0).unwrap_or(&body);
+    let detail = body.get("error").unwrap_or(body);
+    ["param", "message", "detail"]
+        .into_iter()
+        .filter_map(|field| detail.get(field))
+        .find(|value| !value.is_null())
+        .unwrap_or(detail)
+        .to_string()
+}
+
 /// Some models accept only their own sampling values and answer 400 to any
 /// other. Drops the sampling fields when that is what the provider refused, so
 /// the caller sends the request once more with the model's defaults.
@@ -1433,9 +1449,11 @@ pub(crate) fn drop_refused_sampling(
     error: &str,
     body: &mut serde_json::Value,
 ) -> bool {
-    if status != reqwest::StatusCode::BAD_REQUEST
-        || !["temperature", "top_p"].iter().any(|f| error.contains(f))
-    {
+    if status != reqwest::StatusCode::BAD_REQUEST {
+        return false;
+    }
+    let refused = refused_field(error);
+    if !["temperature", "top_p"].iter().any(|f| refused.contains(f)) {
         return false;
     }
     let Some(fields) = body.as_object_mut() else {
@@ -2162,7 +2180,29 @@ mod api_key_tests {
         assert!(!ok);
         assert_eq!(bodies, [full.clone(), bare]);
 
-        for other in [(400, "unknown model"), (429, refusal), (500, refusal)] {
+        // The error names the field, in its own words or as the parameter.
+        for named in [
+            r#"{"error":{"message":"Unsupported value: 'temperature'","param":null}}"#,
+            r#"{"error":{"message":"Unsupported value","param":"temperature"}}"#,
+            r#"[{"error":{"message":"top_p is fixed for this model"}}]"#,
+            r#"{"detail":[{"loc":["body","top_p"],"msg":"not allowed"}]}"#,
+            r#"{"error":"temperature is not supported"}"#,
+        ] {
+            let (ok, bodies) = chat_bodies_sent(&[(400, named), (200, "{}")]).await;
+            assert!(ok, "{named}");
+            assert_eq!(bodies.len(), 2, "{named}");
+        }
+
+        // Repeating the request, or naming another parameter, is not refusing it.
+        let repeated = r#"{"error":{"message":"unknown model"},"request":{"temperature":0.3}}"#;
+        let another = r#"{"error":{"message":"max_tokens is too high with this temperature","param":"max_tokens"}}"#;
+        for other in [
+            (400, "unknown model"),
+            (400, repeated),
+            (400, another),
+            (429, refusal),
+            (500, refusal),
+        ] {
             let (ok, bodies) = chat_bodies_sent(&[other, (200, "{}")]).await;
             assert!(!ok);
             assert_eq!(bodies, std::slice::from_ref(&full), "{other:?}");
