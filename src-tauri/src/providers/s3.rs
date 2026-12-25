@@ -22836,8 +22836,9 @@ mod tests {
             axum::Router::new().fallback(axum::routing::any(move |req: axum::extract::Request| {
                 let store = std::sync::Arc::clone(&store);
                 async move {
-                    let method = req.method().clone();
-                    let url = reqwest::Url::parse(&format!("http://fixture{}", req.uri())).unwrap();
+                    let (head, body) = req.into_parts();
+                    let method = head.method.clone();
+                    let url = reqwest::Url::parse(&format!("http://fixture{}", head.uri)).unwrap();
                     let query: HashMap<String, String> = url.query_pairs().into_owned().collect();
                     let named = |path: &str| {
                         let path = urlencoding::decode(path).unwrap().into_owned();
@@ -22849,7 +22850,7 @@ mod tests {
                     };
                     let key = named(url.path());
                     let header = |name: &str| {
-                        req.headers()
+                        head.headers
                             .get(name)
                             .and_then(|value| value.to_str().ok())
                             .map(str::to_string)
@@ -22857,9 +22858,7 @@ mod tests {
                     let copy_from = header("x-amz-copy-source").map(|source| named(&source));
                     let content_type = header("content-type")
                         .unwrap_or_else(|| "application/octet-stream".to_string());
-                    let body = axum::body::to_bytes(req.into_body(), 1 << 20)
-                        .await
-                        .unwrap();
+                    let body = axum::body::to_bytes(body, 1 << 20).await.unwrap();
                     let etag = |data: &[u8]| {
                         use md5::{Digest, Md5};
                         format!("\"{}\"", hex::encode(Md5::digest(data)))
