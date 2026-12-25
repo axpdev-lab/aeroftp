@@ -4284,6 +4284,7 @@ mod windows_tests {
         CF_POPULATION_POLICY, CF_POPULATION_POLICY_ALWAYS_FULL, CF_POPULATION_POLICY_MODIFIER_NONE,
         CF_REGISTER_FLAG_NONE, CF_SYNC_POLICIES, CF_SYNC_REGISTRATION,
     };
+    use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_ARCHIVE;
 
     /// N1 Windows regression: clearing `READONLY | HIDDEN | SYSTEM` when the
     /// `ARCHIVE` bit is NOT set must normalize `0` to `FILE_ATTRIBUTE_NORMAL`
@@ -4964,11 +4965,30 @@ mod windows_tests {
         let info = query_sync_root_by_path(root).unwrap().expect("a root");
         assert_eq!(exact_root(root, &info), Ok(true));
         assert_eq!(info.identity, PACKAGED_SYNC_ROOT_CONTEXT);
+        assert_ne!(attributes(root) & PINNED, 0, "the root is pinned");
+        // No saved setup names this folder, so its files are left alone: they
+        // are marked here with what a registration marks them with.
+        let id = path_dir_identity(root).unwrap().1;
+        let mut files = collect_tree_entries(root, root, id, None, TreeWalkMode::Sync).unwrap();
+        convert_unconverted_for_registration(root, &mut files).unwrap();
+        pin_entries_non_recursive(&files).unwrap();
         assert_ne!(attributes(&file) & PINNED, 0, "setup: pinned");
+        // The icon named after this test program is not known as AeroFTP's.
+        let ini = root.join("desktop.ini");
+        std::fs::remove_file(&ini).unwrap();
+        let icon = root_icon_resource(r"C:\AeroFTP\AeroFTP.exe").unwrap();
+        ensure_root_attributes(root, &icon).unwrap();
+        assert!(ini.exists(), "setup: the icon of the folder");
 
         disable_and_unregister_packaged_root(root).unwrap();
         assert!(query_sync_root_by_path(root).unwrap().is_none());
-        assert_eq!([root, &file].map(attributes), before);
+        assert!(!ini.exists(), "the icon of the folder is gone");
+        // Windows sets the archive bit when it reverts a placeholder.
+        let but_archive = |now: [u32; 2]| now.map(|bits| bits & !FILE_ATTRIBUTE_ARCHIVE.0);
+        assert_eq!(
+            but_archive([root, &file].map(attributes)),
+            but_archive(before)
+        );
         assert_eq!(std::fs::read(&file).unwrap(), b"mine");
     }
 
