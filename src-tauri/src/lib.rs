@@ -36279,6 +36279,7 @@ mod background_sync_quit_guard_tests {
             file_index: None,
             usn: None,
             content_sha256: Some([0x5a; 32]),
+            change_time: None,
         };
         let make_scope = |outcome: RootBadgeOutcome| PackagedSyncScopeSnapshot {
             rule_sets: Vec::new(),

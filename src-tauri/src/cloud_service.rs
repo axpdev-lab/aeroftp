@@ -951,6 +951,7 @@ impl CloudService {
                 file_index,
                 usn: None,
                 content_sha256,
+                change_time: None,
             })
         }
     }
@@ -1023,11 +1024,11 @@ impl CloudService {
                     return Ok(Some(proof));
                 }
                 // No USN on this volume: the content takes its place, read now
-                // from the file that still has the scan's identity and version.
+                // from the file nothing was saved in since the scan, by its
+                // size, its date and, where the disk has one, its change time.
                 Self::capture_local_proof(&config.local_folder.join(local_rel))
                     .filter(|now| {
-                        now.can_authorize_a_replacement()
-                            && proof.matches_identity_and_version(now)
+                        now.can_authorize_a_replacement() && proof.is_unchanged_in(now)
                     })
                     .map(Some)
                     .ok_or_else(|| {

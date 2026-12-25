@@ -1202,7 +1202,7 @@ impl CloudService {
                         Self::capture_scan_proof(Path::new(&info.path)),
                     ) {
                         (Some(planned), Some(current))
-                            if planned == current
+                            if planned.is_unchanged_in(&current)
                                 && Self::proof_matches_file_info(&planned, info) =>
                         {
                             self.record_local_proof(key, planned);

@@ -614,7 +614,17 @@ pub struct VerifiedLocalProof {
     /// USN is available (exFAT, FAT32, SMB shares, Unix tests) and for
     /// post-close staged-install verification.
     pub content_sha256: Option<[u8; 32]>,
+    /// When anything last changed on the file, in the ticks of the disk: read
+    /// only where there is no NTFS USN, and kept only where it is not the
+    /// modification time again. It moves on a save that puts the date back,
+    /// and also when only the attributes change. FAT32 and exFAT have none.
+    pub change_time: Option<i64>,
 }
+
+/// How near its date a file is looked at for a later save to be able to leave
+/// that date as it is: FAT keeps it in steps of 2 s, and one more second covers
+/// the time the look takes.
+const DATE_STEP_NANOS: i128 = 3_000_000_000;
 
 impl VerifiedLocalProof {
     /// True when this proof carries a usable, non-zero NTFS USN together with
@@ -650,6 +660,27 @@ impl VerifiedLocalProof {
             }
         }
         true
+    }
+
+    /// Whether `now`, a later look, finds the file as this one left it, as far
+    /// as the disk says it: a digest that only one of the two has is no change.
+    pub fn is_unchanged_in(&self, now: &VerifiedLocalProof) -> bool {
+        self.matches_identity_and_version(now)
+            && self.usn == now.usn
+            && self.change_time == now.change_time
+    }
+
+    /// Whether a save made after this look, taken at `looked_at_nanos`, could
+    /// leave everything it read as it is, without anybody putting the date
+    /// back: the disk has nothing but the date, and the file was saved so
+    /// recently, or by a clock so little ahead, that the next save may get the
+    /// same one. The content of such a file has to be read.
+    pub fn may_hide_a_later_save(&self, looked_at_nanos: i128) -> bool {
+        !self.can_authorize_a_replacement()
+            && self.change_time.is_none()
+            && self
+                .modified_nanos
+                .is_none_or(|date| (date - looked_at_nanos).abs() <= DATE_STEP_NANOS)
     }
 
     /// Whether [`Self::matches_for_download_replace`] can say yes at all.

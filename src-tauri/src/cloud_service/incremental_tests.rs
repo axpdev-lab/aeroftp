@@ -3854,6 +3854,7 @@ fn record_aeroignore_raw_preserves_absent_and_empty_snapshots() {
         file_index: Some(1),
         usn: Some(10),
         content_sha256: None,
+        change_time: None,
     };
     let make_entry = |p: String| crate::cloud_filter_packaged_policy::VerifiedLocalEntry {
         relative_path: p,
@@ -5913,6 +5914,66 @@ fn packaged_download_artifact_reservation_is_symmetric_and_leaves_unpackaged_int
     });
 }
 
+/// Review of #1749: on a volume without USNs the content of the file a download
+/// replaces is read when the download starts, and it stands for the scan only
+/// if nothing was saved since. A save that keeps size and date shows by the
+/// change time, and the download is refused.
+#[test]
+fn a_download_does_not_replace_a_file_saved_after_the_scan() {
+    let root = tempfile::tempdir().unwrap();
+    let config = pair(root.path());
+    let file = root.path().join("doc.txt");
+    std::fs::write(&file, b"edited").unwrap();
+    set_mtime(&file, SYNCED_AT);
+    let row = crate::sync::FileComparison {
+        relative_path: "doc.txt".to_string(),
+        local_info: Some(crate::sync::FileInfo {
+            name: "doc.txt".to_string(),
+            path: file.to_string_lossy().to_string(),
+            size: 6,
+            modified: std::fs::metadata(&file)
+                .unwrap()
+                .modified()
+                .ok()
+                .map(DateTime::<Utc>::from),
+            is_dir: false,
+            checksum: None,
+            checksum_alg: None,
+        }),
+        baseline_key: None,
+        recovery_fence_keys: Vec::new(),
+        recovery_fence_tokens: Vec::new(),
+        local_relative_path: None,
+        remote_relative_path: None,
+        name_match_blocked: false,
+        status: SyncStatus::RemoteNewer,
+        remote_info: None,
+        is_dir: false,
+        sync_reason: String::new(),
+        previously_synced: true,
+    };
+    let now = CloudService::capture_local_proof(&file).unwrap();
+    let svc = CloudService::new();
+    // What a scan of such a volume has: no USN and no content.
+    let scanned = |change_time| {
+        svc.record_local_proof(
+            "doc.txt",
+            crate::cloud_filter_packaged_policy::VerifiedLocalProof {
+                usn: None,
+                content_sha256: None,
+                change_time,
+                ..now
+            },
+        );
+        svc.expected_download_destination_proof(&config, &row, "doc.txt")
+    };
+    if now.usn.is_none() {
+        assert_eq!(scanned(now.change_time), Ok(Some(now)), "setup: unchanged");
+    }
+    let refused = scanned(Some(1)).expect_err("a file saved since is kept");
+    assert!(refused.contains("changed after the scan"), "{refused}");
+}
+
 /// N6 regression: when an `Identical` file (via `record_verified_identical_files`)
 /// OR an `Identical` directory (via full-scan `SyncStatus::Identical` skip branch)
 /// lacks a matching local proof (e.g. edited between metadata collection and
@@ -5941,6 +6002,7 @@ fn missing_or_mismatched_identical_proof_sets_pending_and_retry_flags() {
             file_index: Some(42),
             usn: Some(10),
             content_sha256: None,
+            change_time: None,
         };
         svc.record_local_proof("doc.txt", stale_proof);
         let scanned_info = crate::sync::FileInfo {

@@ -614,6 +614,12 @@ fn read_handle_proof_with(
     );
     let file_index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
     let usn = read_usn(handle);
+    let date = info.ftLastWriteTime;
+    let date = (i64::from(date.dwHighDateTime) << 32) | i64::from(date.dwLowDateTime);
+    let change_time = match usn {
+        Some(_) => None,
+        None => handle_change_time(handle).filter(|&changed| changed != 0 && changed != date),
+    };
     Some((
         VerifiedLocalProof {
             size,
@@ -622,6 +628,7 @@ fn read_handle_proof_with(
             file_index: Some(file_index),
             usn,
             content_sha256: None,
+            change_time,
         },
         is_dir,
         is_placeholder,
@@ -664,10 +671,18 @@ fn read_path_proof(path: &Path) -> Option<(VerifiedLocalProof, bool)> {
 }
 
 /// [`capture_local_proof`] for a scan, which meets every file of the pair at
-/// every cycle: no content is read, whatever the volume. Where there is no USN
-/// the download that replaces a file reads that one file.
+/// every cycle: no content is read, except where a save made right after could
+/// not be told from this look. Where there is no USN the download that
+/// replaces a file reads that one file.
 pub(crate) fn capture_scan_proof(path: &Path) -> Option<VerifiedLocalProof> {
-    read_path_proof(path).map(|(proof, _)| proof)
+    let looked_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?;
+    let (proof, is_dir) = read_path_proof(path)?;
+    if !is_dir && proof.may_hide_a_later_save(looked_at.as_nanos() as i128) {
+        return capture_local_proof(path);
+    }
+    Some(proof)
 }
 
 /// Capture local file/directory identity and NTFS USN through a no-follow
@@ -4676,6 +4691,37 @@ mod windows_tests {
             "{outcome:?}"
         );
         assert_eq!(time(), Some(1_700_000_000_000_000_000));
+    }
+
+    /// With the change journal of the volume off, a save after the scan that
+    /// puts the date back shows by the change time, and reading the file does
+    /// not look like one.
+    #[test]
+    fn a_save_with_the_date_put_back_shows_without_a_usn() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("saved.bin");
+        std::fs::write(&file, b"before").unwrap();
+        let date = filetime::FileTime::from_unix_time(1_600_000_000, 0);
+        filetime::set_file_mtime(&file, date).unwrap();
+        let look = || {
+            let handle =
+                open_existing_handle(&file, FILE_READ_ATTRIBUTES.0, FILE_FLAG_OPEN_REPARSE_POINT)
+                    .unwrap();
+            read_handle_proof_with(handle.0, |_| None).unwrap().0
+        };
+        let scanned = look();
+        assert!(scanned.change_time.is_some(), "setup: {scanned:?}");
+        assert_eq!(std::fs::read(&file).unwrap(), b"before");
+        assert!(scanned.is_unchanged_in(&look()), "setup: only read");
+
+        std::fs::write(&file, b"edited").unwrap();
+        filetime::set_file_mtime(&file, date).unwrap();
+        let now = look();
+        assert!(
+            scanned.matches_identity_and_version(&now),
+            "setup: size and date say nothing"
+        );
+        assert!(!scanned.is_unchanged_in(&now), "the save shows");
     }
 
     /// R3-1 + R3-3 Windows regression: a packaged download without a usable
