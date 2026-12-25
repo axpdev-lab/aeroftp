@@ -66,6 +66,7 @@ export const CONNECTION_SECURITY_CASES: Array<{ name: string; source: Destinatio
     { name: 's3 on http with a session token of the AWS tools', source: { protocol: 's3', sendsSessionToken: true, options: { endpoint: 'http://minio.example.test:9000', launchSecret: 'fixture' } }, says: 'insecure', icon: 'lock-open' },
     { name: 's3 on http, connected before its profile had a session token', source: { protocol: 's3', sendsSessionToken: false, hasStoredSessionToken: true, options: { endpoint: 'http://minio.example.test:9000' } }, says: 'warning', icon: 'triangle-alert' },
     { name: 's3 on http, a session token typed in after a login without one', source: { protocol: 's3', sendsSessionToken: false, options: { endpoint: 'http://minio.example.test:9000', sessionToken: 'fixture' } }, says: 'insecure', icon: 'lock-open' },
+    { name: 's3 on http, a role typed in after a login without a token', source: { protocol: 's3', sendsSessionToken: false, options: { endpoint: 'http://minio.example.test:9000', roleArn: 'arn:aws:iam::1:role/x' } }, says: 'insecure', icon: 'lock-open' },
     { name: 's3 on port 9000 without a scheme', source: { protocol: 's3', server: 'minio.example.test', port: 9000 }, says: 'warning', icon: 'triangle-alert' },
     { name: 's3 on AWS', source: { protocol: 's3', server: 's3.amazonaws.com', port: 443 }, says: 'HTTPS', icon: 'shield-check' },
     { name: 's3 with the certificate check off', source: { protocol: 's3', options: { endpoint: 'https://minio.example.test', verify_cert: 'false' } }, says: 'warning', icon: 'shield-alert' },

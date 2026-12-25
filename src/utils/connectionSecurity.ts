@@ -101,14 +101,14 @@ const staysOnThisComputer = (token: string, address: string, source: Destination
 };
 
 /** Whether S3 requests carry a session token, which travels as it is next to
- *  the signature: one typed in, else what the connection says of itself, else
- *  one saved in the vault or a role's. One typed in is always sent, also from
- *  the form of a connection made without any. */
+ *  the signature: one typed in or a role's, else what the connection says of
+ *  itself, else one saved in the vault. The first two are always sent, also
+ *  from the form of a connection made without any. */
 export const sendsSessionToken = (source: DestinationSource): boolean => {
     const options = (source.options ?? {}) as Record<string, unknown>;
     return !loadedOptionOn(options, 'anonymous')
-        && !!(options.sessionToken || options.session_token
-            || (source.sendsSessionToken ?? (source.hasStoredSessionToken || options.roleArn || options.role_arn)));
+        && !!(options.sessionToken || options.session_token || options.roleArn || options.role_arn
+            || (source.sendsSessionToken ?? source.hasStoredSessionToken));
 };
 
 /** Whether an Azure address or profile carries a SAS token: it travels in
