@@ -1818,11 +1818,11 @@ async fn arguments_written_as_an_object_reach_the_tool() {
             of(Some(&Value::Null)),
             of(Some(&json!([]))),
         ];
-        let repeated = [&[call.clone()], nothing.as_slice()].concat();
+        let repeated = [std::slice::from_ref(&call), nothing.as_slice()].concat();
         let opened = [of(Some(&json!({}))), call.clone(), of(Some(&json!({})))];
         for (streamed, reply) in [
             (false, whole(&call)),
-            (true, stream(&[call.clone()])),
+            (true, stream(std::slice::from_ref(&call))),
             (true, stream(&repeated)),
             (true, stream(&opened)),
         ] {

@@ -987,6 +987,7 @@ fn credential_after_strict_check<T>(
 /// `dav` answer applied when the probe ran), the captured user id and the
 /// probe's answer, so the pool builds the provider on the settled start
 /// folder (`jianguoyun_dav_folder::settle_before_connect`).
+#[cfg(test)]
 pub(crate) async fn create_provider_from_vault(
     server_query: &str,
     identity: Option<&str>,
@@ -1117,6 +1118,7 @@ fn vault_profile_password(
     Ok(resolved?.map(|s| s.to_string()).unwrap_or_default())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn create_provider_from_vault_with_reader(
     server_query: &str,
     identity: Option<&str>,
@@ -1413,7 +1415,7 @@ async fn create_provider_from_vault_with_reader(
     // Where the provider lands, from the very config it is built with.
     let destinations =
         crate::ai_core::credential_provider::connection_destinations(&settled_profile, &config);
-    if let Some(slot) = connect_secrets.as_deref_mut() {
+    if let Some(slot) = connect_secrets {
         *slot = crate::providers::config_secret_values(&config);
     }
     let provider = ProviderFactory::create(&config)
