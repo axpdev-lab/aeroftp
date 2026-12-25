@@ -145,6 +145,54 @@ fn rename_source_delete_outcome(
     }
 }
 
+const COPY_STAGING_PREFIX: &str = "aeroftp-copy-";
+const COPY_STAGING_LOCK: &str = "in-use.lock";
+
+/// The folder a rename by transfer stages its object in, the user's alone. It
+/// goes when dropped; a killed process leaves it, with nobody holding its lock,
+/// and the next one removes it.
+struct CopyStaging {
+    // Dropped before the folder, which Windows removes only once it is closed.
+    _in_use: std::fs::File,
+    dir: tempfile::TempDir,
+}
+
+impl CopyStaging {
+    fn new(root: &std::path::Path) -> std::io::Result<Self> {
+        for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
+            let name = entry.file_name();
+            if name.to_string_lossy().starts_with(COPY_STAGING_PREFIX)
+                && entry.file_type().is_ok_and(|kind| kind.is_dir())
+                && std::fs::File::options()
+                    .write(true)
+                    .open(entry.path().join(COPY_STAGING_LOCK))
+                    .is_ok_and(|lock| lock.try_lock().is_ok())
+            {
+                let _ = std::fs::remove_dir_all(entry.path());
+            }
+        }
+        let mut builder = tempfile::Builder::new();
+        builder.prefix(COPY_STAGING_PREFIX);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(std::fs::Permissions::from_mode(0o700));
+        }
+        let dir = builder.tempdir_in(root)?;
+        // It takes its name once locked, so nobody finds it free meanwhile.
+        // Where files cannot be locked the folder is never taken for abandoned.
+        let unnamed = dir.path().join("in-use.new");
+        let in_use = std::fs::File::create_new(&unnamed)?;
+        if in_use.lock().is_ok() {
+            std::fs::rename(unnamed, dir.path().join(COPY_STAGING_LOCK))?;
+        }
+        Ok(Self {
+            _in_use: in_use,
+            dir,
+        })
+    }
+}
+
 /// The MD5 of a local file, read in chunks.
 async fn file_md5(path: &str) -> Result<String, ProviderError> {
     use md5::{Digest, Md5};
@@ -3935,22 +3983,16 @@ impl S3Provider {
         // The guard removes the folder however this ends, a cancelled rename
         // included. The folder is the user's alone: the download replaces the
         // file in it, with the permissions of any new file.
-        let mut builder = tempfile::Builder::new();
-        builder.prefix("aeroftp-copy-");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            builder.permissions(std::fs::Permissions::from_mode(0o700));
-        }
+        let temp_root = std::env::temp_dir();
         #[cfg(test)]
-        let temp = match &self.transfer_temp_dir {
-            Some(dir) => builder.tempdir_in(dir),
-            None => builder.tempdir(),
-        };
-        #[cfg(not(test))]
-        let temp = builder.tempdir();
-        let staging = temp.map_err(ProviderError::IoError)?;
-        let temp_str = staging.path().join("object").to_string_lossy().into_owned();
+        let temp_root = self.transfer_temp_dir.clone().unwrap_or(temp_root);
+        let staging = CopyStaging::new(&temp_root).map_err(ProviderError::IoError)?;
+        let temp_str = staging
+            .dir
+            .path()
+            .join("object")
+            .to_string_lossy()
+            .into_owned();
         let mut moved = false;
         let mut started = std::time::Instant::now();
         let transferred = async {
@@ -20192,6 +20234,40 @@ mod tests {
         ] {
             assert!(!is_dosya_host(endpoint), "{endpoint}");
         }
+    }
+
+    /// What a killed process left of a rename by transfer goes when the next
+    /// one starts. A folder still in use stays, and so does one that cannot
+    /// prove it is abandoned.
+    #[test]
+    fn a_rename_by_transfer_clears_what_a_killed_one_left() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = |name: &str, lock: bool| {
+            let path = root.path().join(name);
+            std::fs::create_dir(&path).unwrap();
+            std::fs::write(path.join("object"), b"plain").unwrap();
+            if lock {
+                std::fs::write(path.join(COPY_STAGING_LOCK), b"").unwrap();
+            }
+            path
+        };
+        let running = CopyStaging::new(root.path()).unwrap();
+        std::fs::write(running.dir.path().join("object"), b"in use").unwrap();
+        let killed = folder("aeroftp-copy-killed", true);
+        let unproven = folder("aeroftp-copy-unproven", false);
+        let other = folder("another-program", true);
+
+        let next = CopyStaging::new(root.path()).unwrap();
+        assert!(!killed.exists());
+        assert!(running.dir.path().join("object").exists());
+        assert!(unproven.join("object").exists());
+        assert!(other.join("object").exists());
+        let (running_dir, next_dir) = (
+            running.dir.path().to_path_buf(),
+            next.dir.path().to_path_buf(),
+        );
+        drop((running, next));
+        assert!(!running_dir.exists() && !next_dir.exists());
     }
 
     /// The file was taken for a folder, and its rename failed on `a.txt/`.
