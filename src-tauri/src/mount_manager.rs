@@ -1037,10 +1037,37 @@ fn validate_mountpoint(mp: &str) -> Result<(), String> {
 /// Save (insert or update) a mount config. A new mount, or one whose server
 /// was chosen by this edit, is of the active account: `server_chosen` says it
 /// when the name is the same, which servers of two accounts can share.
-pub fn upsert_config(mut config: MountConfig, server_chosen: bool) -> Result<MountConfig, String> {
+pub fn upsert_config(config: MountConfig, server_chosen: bool) -> Result<MountConfig, String> {
+    upsert_config_revoking(config, server_chosen, uninstall_autostart)
+}
+
+/// [`upsert_config`], with what removes the login entry of a mount that is
+/// given to another account: it names the account and the server of before. It
+/// goes before the save, so that a removal that fails saves nothing and the
+/// same save can be tried again.
+pub(crate) fn upsert_config_revoking(
+    mut config: MountConfig,
+    server_chosen: bool,
+    revoke: impl FnOnce(&str) -> Result<(), String>,
+) -> Result<MountConfig, String> {
     config.account = crate::cloud_account::active_account()?;
+    complete_and_validate(&mut config)?;
+    if load_registry().mounts.iter().any(|before| {
+        before.id == config.id
+            && before.auto_start
+            && !keeps_its_account(before, &config, server_chosen)
+            && before.account != config.account
+    }) {
+        revoke(&config.id)?;
+    }
     let store = CredentialStore::from_cache();
     upsert_config_at(config, server_chosen, &sidecar_path(), store.as_ref())
+}
+
+/// Renamed or given other options, a mount still names the same server, of the
+/// account that saved it.
+fn keeps_its_account(before: &MountConfig, config: &MountConfig, server_chosen: bool) -> bool {
+    !server_chosen && before.profile == config.profile
 }
 
 fn upsert_config_at(
@@ -1049,6 +1076,26 @@ fn upsert_config_at(
     sidecar: &Path,
     store: Option<&CredentialStore>,
 ) -> Result<MountConfig, String> {
+    complete_and_validate(&mut config)?;
+
+    let _guard = MOUNT_REGISTRY_WRITE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut registry = load_registry_strict_at(sidecar, store)?;
+    if let Some(slot) = registry.mounts.iter_mut().find(|m| m.id == config.id) {
+        if keeps_its_account(slot, &config, server_chosen) {
+            config.account = slot.account.clone();
+        }
+        *slot = config.clone();
+    } else {
+        registry.mounts.push(config.clone());
+    }
+    save_registry_at(&registry, sidecar, store)?;
+    Ok(config)
+}
+
+/// Fill what a draft leaves empty, and refuse what cannot be saved.
+fn complete_and_validate(config: &mut MountConfig) -> Result<(), String> {
     if config.id.trim().is_empty() {
         config.id = uuid::Uuid::new_v4().to_string();
     }
@@ -1072,22 +1119,7 @@ fn upsert_config_at(
     if config.created_at.is_empty() {
         config.created_at = Utc::now().to_rfc3339();
     }
-
-    let _guard = MOUNT_REGISTRY_WRITE_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let mut registry = load_registry_strict_at(sidecar, store)?;
-    if let Some(slot) = registry.mounts.iter_mut().find(|m| m.id == config.id) {
-        // Renamed or given other options, it still names the same server.
-        if !server_chosen && slot.profile == config.profile {
-            config.account = slot.account.clone();
-        }
-        *slot = config.clone();
-    } else {
-        registry.mounts.push(config.clone());
-    }
-    save_registry_at(&registry, sidecar, store)?;
-    Ok(config)
+    Ok(())
 }
 
 /// Outcome of a stop attempt, classified structurally: never by searching the

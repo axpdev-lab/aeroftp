@@ -1561,6 +1561,58 @@ pub(crate) mod tests {
         });
     }
 
+    /// The login entry of a mount names the account and the server it had: it
+    /// goes when the mount is given to another account, before a new one is
+    /// written, and stays when the mount is only edited.
+    #[test]
+    fn a_mount_given_to_another_account_loses_its_login_entry() {
+        use crate::mount_manager::{upsert_config_revoking, MountConfig};
+        with_isolated_index(async {
+            let bench = Bench::new().await;
+            let mountpoint = if cfg!(windows) { "Z:" } else { "/mnt/nas" };
+            let revoked = std::cell::RefCell::new(Vec::new());
+            let removal = std::cell::RefCell::new(Ok::<(), String>(()));
+            let try_save = |name: &str, auto_start: bool, server_chosen: bool| {
+                let draft: MountConfig = serde_json::from_value(serde_json::json!({
+                    "id": "m1", "name": name, "profile": "nas", "mountpoint": mountpoint,
+                    "auto_start": auto_start,
+                }))
+                .unwrap();
+                upsert_config_revoking(draft, server_chosen, |id| {
+                    revoked.borrow_mut().push(id.to_string());
+                    removal.borrow().clone()
+                })
+            };
+            let save = |name: &str, auto_start: bool, server_chosen: bool| {
+                try_save(name, auto_start, server_chosen).unwrap()
+            };
+            save("docs", true, true);
+            save("edited", true, true);
+            bench.activate(bench.second);
+            let renamed = save("renamed", true, false);
+            assert_eq!(renamed.account, bench.key(bench.first));
+            assert!(revoked.borrow().is_empty(), "the owner did not change");
+
+            // An entry that stays: the mount stays as it was, and the save can
+            // be tried again.
+            *removal.borrow_mut() = Err("not removed".to_string());
+            assert_eq!(try_save("mine", true, true).unwrap_err(), "not removed");
+            let kept = crate::mount_manager::load_registry().mounts.remove(0);
+            assert_eq!(kept.name, "renamed");
+            assert_eq!(kept.account, bench.key(bench.first));
+            *removal.borrow_mut() = Ok(());
+
+            let taken = save("mine", true, true);
+            assert_eq!(taken.account, bench.key(bench.second));
+            assert_eq!(*revoked.borrow(), ["m1", "m1"]);
+
+            save("mine", false, false);
+            bench.activate(bench.first);
+            save("back", false, true);
+            assert_eq!(revoked.borrow().len(), 2, "it had no login entry");
+        });
+    }
+
     /// A mount names a saved server, and another account may have another
     /// server under that name: it starts only in the account that saved it.
     /// Renaming it from another account does not take it; giving it another

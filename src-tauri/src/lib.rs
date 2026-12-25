@@ -38296,7 +38296,12 @@ async fn mount_save_config(
     config: mount_manager::MountConfig,
     server_chosen: Option<bool>,
 ) -> Result<mount_manager::MountConfig, String> {
-    mount_manager::upsert_config(config, server_chosen.unwrap_or(false))
+    // Removing a login entry waits for the system's service manager.
+    tokio::task::spawn_blocking(move || {
+        mount_manager::upsert_config(config, server_chosen.unwrap_or(false))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
