@@ -367,6 +367,9 @@ struct PlannedBlock {
     existing_target_digest: Option<String>,
     reset_target_secrets: bool,
     duplicate_in_template: bool,
+    /// Why the block cannot be imported over the profile of its name. It stops
+    /// the import only when the block is one of those chosen.
+    refusal: Option<String>,
 }
 
 /// Reads the secret saved for the profile of an id.
@@ -481,11 +484,15 @@ fn build_plan(
             }
         };
 
-        let written_name = match matched {
+        let same_account = match matched {
             Some(existing) if action == TemplatePlannedAction::Replace => {
-                written_name_of_same_account(existing, &server, &template_username, saved_secret)?
+                written_name_of_same_account(existing, &server, &template_username, saved_secret)
             }
-            _ => None,
+            _ => Ok(None),
+        };
+        let (written_name, refusal) = match same_account {
+            Ok(name) => (name, None),
+            Err(why) => (None, Some(why)),
         };
 
         let mut security = None;
@@ -545,7 +552,12 @@ fn build_plan(
                 (SecretDisposition::None, Some(note.to_string()))
             }
             TemplatePlannedAction::Replace => {
-                if matched.is_some() {
+                if refusal.is_some() {
+                    (
+                        SecretDisposition::None,
+                        Some("account not confirmed".to_string()),
+                    )
+                } else if matched.is_some() {
                     if server.credential.is_some() {
                         (
                             SecretDisposition::NewCredential,
@@ -621,6 +633,7 @@ fn build_plan(
             existing_target_digest,
             reset_target_secrets,
             duplicate_in_template,
+            refusal,
         });
     }
 
@@ -735,7 +748,7 @@ fn same_saved_target(existing: &Value, incoming: &Value, written_name: Option<&s
 /// in two ways. A name that is no key proves no account by itself: the keys
 /// are compared, and another key is another account, whose import must not
 /// keep the secrets of this one. A saved key that cannot be read answers
-/// neither way, so the import is refused rather than delete secrets or leave
+/// neither way, so the block is refused rather than delete secrets or leave
 /// them to another account; a profile that never had any is just another one.
 fn written_name_of_same_account<'a>(
     existing: &Value,
@@ -771,8 +784,9 @@ fn written_name_of_same_account<'a>(
     };
     Err(format!(
         "The key of template block '{}' could not be compared with the one saved in the profile \
-         of that name ({why}), so they may be two accounts: nothing was imported. Save the key in \
-         that profile and try again, or import without overwriting.",
+         of that name ({why}), so they may be two accounts and it is not imported over that one. \
+         Leave the block out, save the key in that profile and try again, or import without \
+         overwriting.",
         server.name
     ))
 }
@@ -847,6 +861,7 @@ fn compute_plan_digest_sha256(
                 "needsSecretFormChoice": entry.row.needs_secret_form_choice,
                 "secretChoiceInherited": entry.row.secret_choice_inherited,
                 "resetTargetSecrets": entry.reset_target_secrets,
+                "refused": entry.refusal.is_some(),
                 "relaxationResetKeys": relaxation_reset_keys,
                 "relaxationKeptKeys": relaxation_kept_keys,
             })
@@ -863,7 +878,8 @@ fn compute_plan_digest_sha256(
 /// touching the vault or profile partition.
 ///
 /// No saved secret is read: a block that can only be told from the profile it
-/// overwrites by its key is an error ([`preview_template_for_user`]).
+/// overwrites by its key gets a warning, and cannot be imported
+/// ([`preview_template_for_user`]).
 pub fn preview_template_with_current(
     input: &TemplateInput,
     options: &TemplatePreviewOptions,
@@ -927,8 +943,16 @@ fn preview_with_secrets(
     secret_choice_blocks.dedup();
 
     let mut security = Vec::new();
+    let mut warnings = eval.warnings;
     let mut rows = Vec::with_capacity(planned.len());
     for entry in planned {
+        if let Some(reason) = entry.refusal {
+            warnings.push(TemplateBlockWarning {
+                name: entry.row.block_name.clone(),
+                reason,
+                start_line: entry.row.start_line,
+            });
+        }
         if let Some(sec) = entry.security {
             security.push(sec);
         }
@@ -938,7 +962,7 @@ fn preview_with_secrets(
     Ok(TemplatePreviewReport {
         rows,
         skipped: eval.skipped,
-        warnings: eval.warnings,
+        warnings,
         parse_issues: eval.parse_issues,
         security,
         secret_choice_blocks,
@@ -1119,6 +1143,9 @@ fn apply_eval_with_slots<S: SecretSlots>(
                     skipped_unselected.push(entry.row.block_name.clone());
                     continue;
                 }
+            }
+            if let Some(refusal) = entry.refusal {
+                return Err(format!("{refusal} Nothing was imported."));
             }
             if entry.row.needs_secret_form_choice {
                 return Err(format!(
@@ -3553,13 +3580,17 @@ override.no_check_certificate = true
             },
             std::slice::from_ref(&saved),
         )
-        .unwrap_err();
-        assert!(unread.contains("the vault is not open"), "{unread}");
+        .unwrap();
+        // The preview still opens, so the block can be left out.
+        assert_eq!(unread.warnings.len(), 1);
+        let reason = &unread.warnings[0].reason;
+        assert!(reason.contains("the vault is not open"), "{reason}");
+        assert_eq!(unread.rows[0].secret_disposition, SecretDisposition::None);
 
         forget_telnyx_key(&env);
         let refused = apply_template_for_user(&env.store, env.user_id, &template, &overwriting())
             .unwrap_err();
-        assert!(refused.contains("nothing was imported"), "{refused}");
+        assert!(refused.contains("Nothing was imported"), "{refused}");
         assert!(!refused.contains("KEY123"), "{refused}");
         assert_eq!(env.store.get(&overlay_key).unwrap(), "overlay-pass");
         let (list, _) =
@@ -3578,6 +3609,57 @@ override.no_check_certificate = true
             env.store.get(&format!("server_{TELNYX_ID}")).unwrap(),
             "KEY123"
         );
+    }
+
+    /// The block that cannot be compared stops only an import it is part of:
+    /// left out, the others come in and its profile keeps every secret.
+    #[test]
+    fn a_refused_telnyx_block_left_out_does_not_stop_the_others() {
+        let env = TestVaultEnv::new();
+        let telnyx = telnyx_template("mine", "KEY123");
+        let (saved, overlay_key) = save_telnyx_profile(&env, &telnyx, "mine");
+        forget_telnyx_key(&env);
+        let TemplateInput::Text { content } = telnyx else {
+            unreachable!()
+        };
+        let both = TemplateInput::Text {
+            content: format!(
+                "{content}\n[nas]\ntype = sftp\nhost = nas.example.test\nuser = alice\n"
+            ),
+        };
+        let (current, _) =
+            user_partitions::cli_read_active_profiles_at_revision(&env.store, env.user_id).unwrap();
+        let preview = preview_template_for_user(
+            &env.store,
+            env.user_id,
+            &both,
+            &TemplatePreviewOptions {
+                existing: ExistingProfileMode::Overwrite,
+                ..Default::default()
+            },
+            &current,
+        )
+        .unwrap();
+        assert_eq!(preview.warnings.len(), 1, "{:?}", preview.warnings);
+        let chosen = |blocks: &[&str]| TemplateApplyOptions {
+            selected_blocks: Some(blocks.iter().map(|b| b.to_string()).collect()),
+            expected_plan_digest_sha256: Some(preview.plan_digest_sha256.clone()),
+            ..overwriting()
+        };
+        let all = chosen(&["telnyx", "nas"]);
+        let refused = apply_template_for_user(&env.store, env.user_id, &both, &all).unwrap_err();
+        assert!(refused.contains("Nothing was imported"), "{refused}");
+
+        let done =
+            apply_template_for_user(&env.store, env.user_id, &both, &chosen(&["nas"])).unwrap();
+        assert_eq!(done.applied.len(), 1);
+        assert_eq!(done.applied[0].block_name, "nas");
+        assert_eq!(done.skipped_unselected, ["telnyx"]);
+        let kept = done.stored.iter().find(|p| p["id"] == TELNYX_ID).unwrap();
+        for field in ["username", "aeroCryptOverlay", "hasStoredAeroCryptPassword"] {
+            assert_eq!(kept[field], saved[field], "{field}");
+        }
+        assert_eq!(env.store.get(&overlay_key).unwrap(), "overlay-pass");
     }
 
     /// A profile that signs in with the Telnyx key kept as its user name,
